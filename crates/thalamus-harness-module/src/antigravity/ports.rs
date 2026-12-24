@@ -663,13 +663,10 @@ impl Compaction for HistoryPort {
         let journal = host
             .journal(&session.session_ref)
             .ok_or("the session isn't open on the Antigravity host")?;
-        let rows = tokio::task::spawn_blocking(move || journal.page(after))
+        let rows = tokio::task::spawn_blocking(move || journal.sent_page(after))
             .await
             .map_err(|error| error.to_string())??;
-        Ok(rows
-            .into_iter()
-            .map(|(idx, body)| HistoryStep { idx, body })
-            .collect())
+        Ok(rows.into_iter().map(HistoryStep::from).collect())
     }
 
     async fn tail_steps(
@@ -767,6 +764,97 @@ impl Compaction for HistoryPort {
                     "a view edit the gateway couldn't render couldn't be reported");
                 false
             })
+    }
+
+    async fn pictures_of(
+        &self,
+        session: &Session,
+        idx: i64,
+    ) -> Result<Option<crate::runner::step_pictures::StepPictures>, String> {
+        let runner = self.runner.upgrade().ok_or("the runner isn't attached")?;
+        let host = self.host.upgrade().ok_or("the Antigravity host stopped")?;
+        let journal = host
+            .journal(&session.session_ref)
+            .ok_or("the session isn't open on the Antigravity host")?;
+        let mid = journal.names().mid(idx);
+        if let Some(kept) = runner
+            .pictures_of_stored_step(&session.session_ref, &mid)
+            .map_err(|error| error.to_string())?
+        {
+            return Ok(kept);
+        }
+        // The agent can ask before the runner has taken the step in. The runner will keep the
+        // same then.
+        tokio::task::spawn_blocking(move || match journal.point(idx)? {
+            Some(body) => journal.pictures(&body),
+            None => Ok(None),
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
+    async fn picture(
+        &self,
+        session: &Session,
+        idx: i64,
+        place: usize,
+    ) -> Option<(String, Vec<u8>)> {
+        let found = self.pictures_of(session, idx).await.ok().flatten()?;
+        let picture = found.pictures.into_iter().nth(place)?;
+        let journal = self.host.upgrade()?.journal(&session.session_ref)?;
+        let bytes = tokio::task::spawn_blocking(move || {
+            crate::runner::attachments::step_picture(
+                &*journal,
+                &journal.names().mid(idx),
+                place,
+                &picture.sha256,
+            )
+        })
+        .await
+        .ok()??;
+        Some((picture.mime, bytes))
+    }
+
+    async fn media_limits(&self, session: &Session) -> Option<serde_json::Value> {
+        self.runner
+            .upgrade()?
+            .request_media_limits(&session.session_ref)
+            .await
+    }
+
+    async fn media_notes(&self, session: &Session) -> Vec<serde_json::Value> {
+        let Some(runner) = self.runner.upgrade() else {
+            return Vec::new();
+        };
+        let notes = runner.media_notes(&session.session_ref).await;
+        notes.into_iter().map(|note| json!(note)).collect()
+    }
+
+    async fn media_step_ask(
+        &self,
+        session: &Session,
+        ask: &serde_json::Value,
+    ) -> serde_json::Value {
+        match self.runner.upgrade() {
+            Some(runner) => {
+                runner
+                    .answer_media_step_wire(&session.session_ref, ask)
+                    .await
+            }
+            None => serde_json::Value::Null,
+        }
+    }
+
+    async fn media_refused(&self, session: &Session, limit: Option<&str>) {
+        let Some(runner) = self.runner.upgrade() else {
+            return;
+        };
+        let limit = crate::runner::media_limits::refused_limit(limit).unwrap_or_default();
+        let ended = runner.refuse_media_step(&session.session_ref, &session.run.run_id, limit);
+        if let Err(error) = ended {
+            tracing::warn!(target: "antigravity", session = %session.session_ref,
+                error_message = %error.message, "a run whose request broke a media limit couldn't be ended");
+        }
     }
 
     async fn refused(&self, session: &Session, why: &str) {

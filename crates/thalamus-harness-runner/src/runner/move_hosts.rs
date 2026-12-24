@@ -57,6 +57,9 @@ pub enum AntigravityStep {
         output: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        /// The pictures of a result, in the order the tool gave them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        media: Vec<AntigravityMedia>,
         at_ms: u64,
     },
 }
@@ -70,7 +73,7 @@ pub struct AntigravityCall {
     pub args: Value,
 }
 
-/// Inline media of a moved prompt, `data` in standard base64.
+/// Inline media of a moved prompt or result, `data` in standard base64.
 #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AntigravityMedia {

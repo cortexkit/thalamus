@@ -296,6 +296,10 @@ pub struct StepFacts {
     pub row_kind: Option<RowKind>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCallFacts>,
+    /// The pictures of the step, which its body can't carry. Only an in-process host reads
+    /// them from its harness's store.
+    #[serde(skip)]
+    pub pictures: Option<crate::runner::step_pictures::StepPictures>,
 }
 
 /// Whether a stored assistant row came from the model or was written by the host.

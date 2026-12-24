@@ -344,6 +344,12 @@ impl Runner {
         {
             return Ok((Source::Stored { mid, path }, mime, size));
         }
+        if let Some((mid, place, mime, size)) = self
+            .store
+            .snapshot(key, |tx| tx.step_picture_with(&session.lineage, sha256))?
+        {
+            return Ok((Source::Step { mid, place }, mime, size));
+        }
         if let Some(original) = self.sent_upload(key, session, sha256)? {
             return Ok(original);
         }
@@ -409,6 +415,30 @@ impl Runner {
                 data_url_range(&url, start, end)
                     .ok_or_else(|| Refusal::transient("stored media is not base64 data"))?
             }
+            Source::Step { mid, place } => {
+                let reader = self.store.snapshot(key, |tx| tx.content_reader())?;
+                let digest = sha256.to_owned();
+                let bytes = tokio::task::spawn_blocking(move || {
+                    step_picture(reader.as_ref(), &mid, place, &digest)
+                })
+                .await
+                .ok()
+                .flatten();
+                match bytes {
+                    Some(bytes) => bytes
+                        .get(start.min(end) as usize..end as usize)
+                        .map(<[u8]>::to_vec)
+                        .ok_or_else(|| Refusal::invalid("offset"))?,
+                    // The agent's copy of a person's picture is gone. The upload it was sent
+                    // from lives as long as the message.
+                    None => match self.sent_upload(key, session, sha256)? {
+                        Some((Source::Upload { id }, ..)) => self
+                            .store
+                            .snapshot(key, |tx| tx.upload_range(&id, start, end))?,
+                        _ => return Err(refused(errors::UNKNOWN_MEDIA)),
+                    },
+                }
+            }
             Source::Upload { id } => self
                 .store
                 .snapshot(key, |tx| tx.upload_range(&id, start, end))?,
@@ -466,10 +496,36 @@ impl Runner {
 enum Source {
     /// A payload of a stored message, by message id and JSON path.
     Stored { mid: String, path: String },
+    /// A picture that Antigravity's agent keeps with step `mid`, at `place` among them.
+    Step { mid: String, place: usize },
     /// The chunks of a committed upload.
     Upload { id: String },
     /// An original upload retained with the moved history, not a local send upload.
     Imported,
+}
+
+/// The bytes of the picture at `place` of step `mid`, if they are still the ones the runner
+/// took in. The agent keeps some in files of its own, which can go or change.
+pub fn step_picture(
+    reader: &dyn super::store::harness_content::HarnessContent,
+    mid: &str,
+    place: usize,
+    sha256: &str,
+) -> Option<Vec<u8>> {
+    let gone = |why: &str| {
+        tracing::warn!(target: "runner", mid, place, why, "a picture of the chat can't be read any more");
+    };
+    match reader.step_picture(mid, place) {
+        Ok(Some(bytes)) => {
+            if cortexkit_role_llm_runner::content_digest::sha256_hex(&bytes) == sha256 {
+                return Some(bytes);
+            }
+            gone("its bytes changed");
+        }
+        Ok(None) => gone("its bytes are gone"),
+        Err(error) => gone(&error),
+    }
+    None
 }
 
 /// The decoded bytes `[start, end)` of a `data:<mime>;base64,<data>` URL, decoding only
@@ -553,6 +609,9 @@ pub fn has_media_refs(message: &Value) -> bool {
     fn items(value: &Value) -> &[Value] {
         value.as_array().map_or(&[], Vec::as_slice)
     }
+    if super::step_pictures::names_pictures(message) {
+        return true;
+    }
     // OpenCode 2 rows keep media in user files and tool result blocks.
     items(&message["files"]).iter().any(opencode2_ref)
         || items(&message["content"]).iter().any(|item| {
@@ -581,6 +640,9 @@ pub fn inline(message: &Value, harness: &str) -> Option<Value> {
     }
     if harness == crate::runner::host::CLAUDE_CODE {
         return inline_anthropic(message);
+    }
+    if harness == crate::runner::host::ANTIGRAVITY {
+        return super::step_pictures::without_pictures(message);
     }
     let mut result = message.clone();
     let mut changed = false;

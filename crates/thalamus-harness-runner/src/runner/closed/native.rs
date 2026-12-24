@@ -151,7 +151,7 @@ impl<'a> Rows<'a> {
             (None, Some(raw)) => Some(Arc::new(raw)),
             (None, None) => self.original(ordinal, &mid).await?.map(Arc::new),
         };
-        let raw =
+        let mut raw =
             raw.ok_or_else(|| refuse("the harness does not hold the message the index names"))?;
         if raw["id"] != mid {
             return Err(refuse("the native message id differs from the index"));
@@ -172,6 +172,15 @@ impl<'a> Rows<'a> {
             )
             .map_err(|why| refuse(&why))?
             .ok_or_else(|| refuse("the native message has changed since it was indexed"))?;
+            let mut served = served;
+            if harness == ANTIGRAVITY {
+                self.runner
+                    .store
+                    .read(reference, |tx| tx.show_step_pictures([&mut served]))?;
+                if served != *raw {
+                    raw = Arc::new(served.clone());
+                }
+            }
             if indexed.raw.is_empty() {
                 indexed.raw = served.to_string();
             }
@@ -843,11 +852,9 @@ fn result_blocks<'a>(harness: &str, row: &'a Value) -> Vec<(usize, &'a str, &'a 
             .flatten()
             .enumerate()
             .filter_map(|(at, block)| {
-                Some((
-                    at,
-                    block["functionResponse"]["id"].as_str()?,
-                    block["functionResponse"].get("response")?,
-                ))
+                let result = block.get("functionResponse")?;
+                result.get("response")?;
+                Some((at, result["id"].as_str()?, result))
             })
             .collect(),
         _ => Vec::new(),

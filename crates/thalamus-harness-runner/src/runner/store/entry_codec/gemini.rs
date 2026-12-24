@@ -123,6 +123,7 @@ impl EntryCodec for Gemini {
             finished_at: value["finishedAt"].as_u64(),
             native: true,
             turn: value["kind"] == "prompt",
+            pictures: None,
         }
     }
 

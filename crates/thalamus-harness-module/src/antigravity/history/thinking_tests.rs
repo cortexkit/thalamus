@@ -37,7 +37,8 @@ const EMPTIED: &[u8] = &[8, MODEL_STEP as u8, 32, STEP_CLEARED as u8];
 #[test]
 fn antigravity_thinking_leaves_the_steps_digest_and_parts_alone() {
     let step = recorded();
-    let body = body(mid(step.idx), &step.payload, &step.decoder).unwrap();
+    let decoded = step.decoder.step(&step.payload).unwrap();
+    let body = body(mid(step.idx), &step.payload, &decoded).unwrap();
     assert_eq!(
         crate::runner::store::harness_content::entry_digest(&body),
         step.digest

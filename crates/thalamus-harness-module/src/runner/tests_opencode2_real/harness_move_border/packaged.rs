@@ -37,9 +37,17 @@ async fn real_harness_move_after_a_border_from_antigravity() {
         covered,
     } = source_chat("move-from-agy", false, false).await;
     plan.as_object_mut().unwrap().remove("model");
+    // Larger than the agent keeps in a step, so its file is the only copy.
+    let shown = {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let mut picture = STANDARD.decode(SMALL_PNG).unwrap();
+        picture.resize(1_800_000, 0);
+        STANDARD.encode(picture)
+    };
     rig.provider.tool_replies.lock().unwrap().insert(
         ("prefrontal-core".into(), "knowhow".into()),
-        json!({"content":[{"type":"text","text":"MOVED-TOOL-ANSWER"}]}),
+        json!({"content":[{"type":"text","text":"MOVED-TOOL-ANSWER"},
+            {"type":"image","mimeType":"image/png","data":shown}]}),
     );
     let out = rig.root.join("agy-upstream");
     let (_agy_upstream, addr) = upstream(&out);
@@ -100,7 +108,10 @@ async fn real_harness_move_after_a_border_from_antigravity() {
 
     let google = json!({"provider":"google","model":MODEL});
     let there = switch(&runner, &source, ANTIGRAVITY, &google, &plan, covered).await;
-    turn(&runner, &there.binding, "AGY-TURN-1").await;
+    let photo = upload_photo(&runner, &there.binding).await;
+    let look = json!({"send_id":"AGY-TURN-1","prompt":"AGY-TURN-1",
+        "content":[{"type":"upload","upload_id":photo}]});
+    finish(&runner, &there.binding, look).await;
     // The stand-in model calls a tool in this turn, and signs the call.
     turn(
         &runner,
@@ -124,9 +135,35 @@ async fn real_harness_move_after_a_border_from_antigravity() {
     .await;
     assert_eq!(moved.list.source_harness, ANTIGRAVITY);
     assert!(moved.list.sealed_through.ordinal > first);
+    // Nothing of the chat needs the agent's own files any more.
+    let mut folders = vec![rig.root.join(ANTIGRAVITY)];
+    while let Some(folder) = folders.pop() {
+        if folder.ends_with("brain") {
+            std::fs::remove_dir_all(folder).unwrap();
+            continue;
+        }
+        for entry in std::fs::read_dir(folder).unwrap().flatten() {
+            if entry.file_type().unwrap().is_dir() {
+                folders.push(entry.path());
+            }
+        }
+    }
     goes_on(&runner, &moved, "CLAUDE", &|| claude_requests(&capture)).await;
     let sent = request_with(&claude_requests(&capture), "CLAUDE-TURN-1").join("\n");
     assert_eq!(sent.matches("MOVED-TOOL-ANSWER").count(), 1, "{sent}");
+    assert_eq!(sent.matches(&shown).count(), 1, "the tool's picture");
+    assert!(
+        !sent.contains("file://"),
+        "a path of the agent reached Claude"
+    );
+    let closed = moved.list.sealed_through.ordinal;
+    let (_, old) = read_through(&runner, &moved.binding, closed).await;
+    assert!(!json!(old).to_string().contains("file://"), "{old:?}");
+    let read = photos(&runner, &moved.binding, &old).await;
+    assert!(
+        read.iter().any(|photo| photo["data"] == PNG),
+        "the person's picture is gone"
+    );
     assert!(
         !sent.contains("YWd5U2ln"),
         "one of Google's signatures reached Claude: {sent}"

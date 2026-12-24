@@ -1313,6 +1313,11 @@ impl Runner {
         if verify {
             self.verify_view_rows(session_ref, session, &rows)?;
         }
+        if session.harness == crate::runner::host::ANTIGRAVITY {
+            self.store
+                .read(session_ref, |tx| tx.show_step_pictures(rows.values_mut()))
+                .map_err(|_| INDEX_UNREADABLE)?;
+        }
         // Every message read, oldest first: what the runner's facts are read for, and
         // where results are taken from.
         let read: Vec<Value> = order.values().map(|mid| rows[mid].clone()).collect();

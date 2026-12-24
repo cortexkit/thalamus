@@ -26,6 +26,7 @@ mod made_up_turn;
 mod neighbouring_steps;
 mod notes;
 mod parity;
+mod pictures;
 mod plain_feed;
 mod plan_changes;
 mod pre_tool;

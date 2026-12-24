@@ -1109,10 +1109,12 @@ async fn real_harness_move_after_a_border_from_claude_code() {
     rig.running.shutdown().await;
 }
 
+const SMALL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGM8ISfHwMDAxAAGAA0EAQijE05aAAAAAElFTkSuQmCC";
+
 /// Upload a small photo for the chat of `binding`.
 async fn upload_small(runner: &Runner, binding: &Binding) -> String {
     use base64::{engine::general_purpose::STANDARD, Engine};
-    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGM8ISfHwMDAxAAGAA0EAQijE05aAAAAAElFTkSuQmCC";
+    const PNG: &str = SMALL_PNG;
     let bytes = STANDARD.decode(PNG).unwrap();
     let digest = cortexkit_role_llm_runner::content_digest::sha256_hex(&bytes);
     let begin = json!({"mime": "image/png", "bytes": bytes.len(), "sha256": digest});
@@ -1188,6 +1190,14 @@ async fn real_harness_move_after_a_border_to_antigravity() {
     runner.background_recovery().await;
     let _agy = start_antigravity(&runner, &rig, &agy, addr).await;
     let _watcher = runner.spawn_watcher();
+    let photo = upload_small(&runner, &source).await;
+    finish(
+        &runner,
+        &source,
+        json!({"send_id": "SOURCE-PHOTO", "prompt": "SOURCE-PHOTO",
+            "content": [{"type": "upload", "upload_id": photo}]}),
+    )
+    .await;
 
     let mut plan = plan;
     plan.as_object_mut().unwrap().remove("model");
@@ -1218,15 +1228,29 @@ async fn real_harness_move_after_a_border_to_antigravity() {
     assert!(!hidden.is_empty() && !used.is_empty());
 
     turn(&runner, &moved.binding, "AGY-TURN-1").await;
-    let requests = std::fs::read_to_string(out.join("requests.jsonl")).unwrap();
-    let contents = requests
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .map(|row| row["request"].clone())
-        .filter(|request| request["tools"].is_array())
-        .map(|request| request["contents"].to_string())
-        .find(|contents| contents.contains("AGY-TURN-1"))
-        .expect("no planner request carries the prompt");
+    let contents_with = |prompt: &str| {
+        let requests = std::fs::read_to_string(out.join("requests.jsonl")).unwrap();
+        requests
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .map(|row| row["request"].clone())
+            .filter(|request| request["tools"].is_array())
+            .map(|request| request["contents"].to_string())
+            .find(|contents| contents.contains(prompt))
+            .expect("no planner request carries the prompt")
+    };
+    let contents = contents_with("AGY-TURN-1");
+    // The agent resumed the chat, and still has the picture that came with it.
+    assert_eq!(contents.matches(SMALL_PNG).count(), 1, "{contents}");
+    turn(&runner, &moved.binding, "AGY-TURN-2").await;
+    let next = contents_with("AGY-TURN-2");
+    assert_eq!(next.matches(SMALL_PNG).count(), 1, "{next}");
+    let (_, read) = read_through(&runner, &moved.binding, border.ordinal + 1_000).await;
+    let read = json!(read).to_string();
+    assert!(
+        read.contains("\"media_ref\"") && !read.contains("file://"),
+        "{read}"
+    );
     assert!(contents.contains(SUMMARY), "{contents}");
     let mut from = 0;
     for text in used {

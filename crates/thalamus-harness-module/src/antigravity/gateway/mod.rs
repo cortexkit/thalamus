@@ -49,7 +49,9 @@ use crate::Error;
 
 pub const SESSION_HEADER: &str = "x-thalamus-antigravity-key";
 
-const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+/// The agent sends every picture of the chat with every request. Google takes less than this,
+/// but what goes out is smaller: old pictures are left out first ([`history::pictures`]).
+const MAX_REQUEST_BYTES: usize = 128 * 1024 * 1024;
 /// How long the body of a request may take.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 

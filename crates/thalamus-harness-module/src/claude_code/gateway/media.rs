@@ -35,13 +35,13 @@ fn walk(Malformed(at): Malformed) -> String {
 /// than `above` items of any kind; `request_bytes` limits the whole request; the rest
 /// limit each image on its own.
 #[derive(Debug, Default, Deserialize)]
-pub(super) struct Limits {
+pub(crate) struct Limits {
     #[serde(default)]
     count: Option<Count>,
     #[serde(default)]
     long_edge_above: Vec<EdgeRule>,
     #[serde(default)]
-    request_bytes: Option<u64>,
+    pub(crate) request_bytes: Option<u64>,
     #[serde(default)]
     image_bytes: Option<u64>,
     #[serde(default)]
@@ -65,12 +65,77 @@ struct EdgeRule {
 
 impl Limits {
     /// The limits the runner stated, or `None` when it stated none it knows.
-    pub(super) fn from_value(value: &Value) -> Option<Self> {
+    pub(crate) fn from_value(value: &Value) -> Option<Self> {
         serde_json::from_value(value.clone()).ok()
     }
 
-    fn needs_edges(&self) -> bool {
+    pub(crate) fn needs_edges(&self) -> bool {
         self.image_long_edge_px.is_some() || !self.long_edge_above.is_empty()
+    }
+
+    /// Whether an image of `mime` breaks a limit of its own. `edge` is its longest side, when
+    /// that is known.
+    pub(crate) fn image_over(&self, mime: &str, bytes: u64, edge: Option<u64>) -> bool {
+        let format = self.image_formats.as_ref().is_some_and(|formats| {
+            !formats
+                .iter()
+                .any(|format| normalized(format) == normalized(mime))
+        });
+        format
+            || self.image_bytes.is_some_and(|max| bytes > max)
+            || edge
+                .zip(self.image_long_edge_px)
+                .is_some_and(|(edge, max)| edge > max)
+    }
+}
+
+/// How many media items of each kind a request carries, and the longest image side known.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Totals {
+    pub(crate) images: u64,
+    pub(crate) documents: u64,
+    pub(crate) edge: u64,
+}
+
+impl Totals {
+    /// The limits a request of `request_bytes` bytes with these items breaks, as the runner's
+    /// ask lists them.
+    pub(crate) fn over(&self, limits: &Limits, request_bytes: u64) -> Vec<Value> {
+        let mut over = Vec::new();
+        if let Some(count) = &limits.count {
+            let counts = |kind: &str| {
+                count
+                    .kinds
+                    .as_ref()
+                    .is_none_or(|kinds| kinds.iter().any(|k| k == kind))
+            };
+            let counted = if counts("image") { self.images } else { 0 }
+                + if counts("document") {
+                    self.documents
+                } else {
+                    0
+                };
+            if counted > count.max {
+                over.push(json!({"limit": "count", "value": count.max, "actual": counted}));
+            }
+        }
+        // The thresholds count every media item, whatever kinds the count limit counts.
+        let items = self.images + self.documents;
+        if let Some(px) = limits
+            .long_edge_above
+            .iter()
+            .filter(|rule| items > rule.above)
+            .map(|rule| rule.px)
+            .min()
+        {
+            if self.edge > px {
+                over.push(json!({"limit": "long_edge_above", "value": px, "actual": self.edge}));
+            }
+        }
+        if let Some(max) = limits.request_bytes.filter(|&max| request_bytes > max) {
+            over.push(json!({"limit": "request_bytes", "value": max, "actual": request_bytes}));
+        }
+        over
     }
 }
 
@@ -105,9 +170,7 @@ struct Item {
 /// it), and whether some image breaks a limit of its own.
 pub(super) struct Found {
     items: Vec<Item>,
-    images: u64,
-    documents: u64,
-    edge: u64,
+    totals: Totals,
     item_over: bool,
 }
 
@@ -136,7 +199,7 @@ fn payload(body: &[u8], members: &[Member]) -> Option<(bool, String, Span)> {
 }
 
 /// The bytes a base64 text decodes to.
-fn raw_bytes(data: &[u8]) -> u64 {
+pub(crate) fn raw_bytes(data: &[u8]) -> u64 {
     let padding = data.iter().rev().take_while(|&&byte| byte == b'=').count() as u64;
     (data.len() as u64 * 3 / 4).saturating_sub(padding)
 }
@@ -147,7 +210,7 @@ const HEAD_CHARS: usize = 349_528; // 256 KiB decoded
 
 /// The longest side of an image in pixels, read from its header, or `None` when it can't
 /// be read from what is decoded.
-fn image_edge(data: &[u8]) -> Option<u64> {
+pub(crate) fn image_edge(data: &[u8]) -> Option<u64> {
     let head = &data[..data.len().min(HEAD_CHARS)];
     let head = &head[..head.len() / 4 * 4];
     let bytes = crate::neutral::media::decode(std::str::from_utf8(head).ok()?)?;
@@ -181,9 +244,7 @@ pub(super) fn find(
         .ok_or("the request has no messages")?;
     let mut found = Found {
         items: Vec::new(),
-        images: 0,
-        documents: 0,
-        edge: 0,
+        totals: Totals::default(),
         item_over: false,
     };
     // The message holding each call, by the call's id.
@@ -192,23 +253,12 @@ pub(super) fn find(
     let add = |found: &mut Found, image: bool, mime: &str, data: Span, item: Item| {
         let payload = &body[data];
         if image {
-            found.images += 1;
+            found.totals.images += 1;
             let edge = if edges { image_edge(payload) } else { None };
-            found.edge = found.edge.max(edge.unwrap_or(0));
-            let format = limits.image_formats.as_ref().is_some_and(|formats| {
-                !formats
-                    .iter()
-                    .any(|format| normalized(format) == normalized(mime))
-            });
-            let bytes = limits
-                .image_bytes
-                .is_some_and(|max| raw_bytes(payload) > max);
-            let side = edge
-                .zip(limits.image_long_edge_px)
-                .is_some_and(|(edge, max)| edge > max);
-            found.item_over |= format || bytes || side;
+            found.totals.edge = found.totals.edge.max(edge.unwrap_or(0));
+            found.item_over |= limits.image_over(mime, raw_bytes(payload), edge);
         } else {
-            found.documents += 1;
+            found.totals.documents += 1;
         }
         found.items.push(item);
     };
@@ -325,44 +375,10 @@ pub(super) fn find(
 }
 
 impl Found {
-    /// The limits a request of `request_bytes` bytes holding these items breaks, as the
-    /// runner's ask lists them.
+    /// The limits a request of `request_bytes` bytes holding these items breaks
+    /// ([`Totals::over`]).
     pub(super) fn over(&self, limits: &Limits, request_bytes: u64) -> Vec<Value> {
-        let mut over = Vec::new();
-        if let Some(count) = &limits.count {
-            let counts = |kind: &str| {
-                count
-                    .kinds
-                    .as_ref()
-                    .is_none_or(|kinds| kinds.iter().any(|k| k == kind))
-            };
-            let counted = if counts("image") { self.images } else { 0 }
-                + if counts("document") {
-                    self.documents
-                } else {
-                    0
-                };
-            if counted > count.max {
-                over.push(json!({"limit": "count", "value": count.max, "actual": counted}));
-            }
-        }
-        // The thresholds count every media item, whatever kinds the count limit counts.
-        let items = self.images + self.documents;
-        if let Some(px) = limits
-            .long_edge_above
-            .iter()
-            .filter(|rule| items > rule.above)
-            .map(|rule| rule.px)
-            .min()
-        {
-            if self.edge > px {
-                over.push(json!({"limit": "long_edge_above", "value": px, "actual": self.edge}));
-            }
-        }
-        if let Some(max) = limits.request_bytes.filter(|&max| request_bytes > max) {
-            over.push(json!({"limit": "request_bytes", "value": max, "actual": request_bytes}));
-        }
-        over
+        self.totals.over(limits, request_bytes)
     }
 
     pub(super) fn item_over(&self) -> bool {

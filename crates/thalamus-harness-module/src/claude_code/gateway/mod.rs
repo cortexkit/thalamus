@@ -42,7 +42,7 @@ mod fork;
 mod forward;
 mod ingress;
 mod kept;
-mod media;
+pub(crate) mod media;
 mod outbound;
 #[cfg(feature = "test-support")]
 mod pass_through;

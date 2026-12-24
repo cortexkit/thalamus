@@ -35,6 +35,8 @@ pub struct Steps<W> {
     tail: Option<Tail>,
     /// Calls of the newest model step that no result has answered yet, by call id.
     open: Vec<AntigravityCall>,
+    /// The row of that step in the list.
+    reply: Option<usize>,
     /// Set for an OpenCode 2 source.
     mapping: Option<mapping::Mapping>,
     /// The newest step written for a numbered source entry. A source entry can become
@@ -74,6 +76,7 @@ impl<W: Write> Steps<W> {
             cut: None,
             tail: None,
             open: Vec::new(),
+            reply: None,
             mapping,
             carrier: None,
             names: StepNames::plain(),
@@ -170,7 +173,6 @@ impl<W: Write> Steps<W> {
         let at_ms = entry.time_ms;
         let mut steps = Vec::new();
         // What a step took when it holds the blocks `held`, each as the part named beside it.
-        // The agent's results are text, so no attachment is carried.
         let shares = |held: &[(usize, Option<String>)]| -> Vec<Share> {
             let mut ids = vec![None; entry.blocks.len()];
             for (block, id) in held {
@@ -180,13 +182,7 @@ impl<W: Write> Steps<W> {
                 .from
                 .iter()
                 .filter(|from| held.iter().any(|(block, _)| from.blocks.contains(block)))
-                .map(|from| {
-                    let mut share = from.share(&ids);
-                    for part in &mut share.parts {
-                        part.attachments.clear();
-                    }
-                    share
-                })
+                .map(|from| from.share(&ids))
                 .collect()
         };
         match entry.role {
@@ -254,13 +250,15 @@ impl<W: Write> Steps<W> {
                     match block["type"].as_str() {
                         Some("tool_result") => {
                             let id = block["tool_use_id"].as_str().unwrap_or_default();
-                            let (output, error) = result(block);
+                            let (output, error, pictures) = result(block);
                             match self.open.iter().position(|call| call.id == id) {
                                 Some(open) => {
+                                    self.name_pictures(id, Some(block));
                                     let step = AntigravityStep::Tool {
                                         call: self.open.remove(open),
                                         output,
                                         error,
+                                        media: pictures,
                                         at_ms,
                                     };
                                     steps.push((step, shares(&[(index, None)])));
@@ -338,15 +336,36 @@ impl<W: Write> Steps<W> {
         std::mem::take(&mut self.open)
             .into_iter()
             .map(|call| {
+                self.name_pictures(&call.id, None);
                 let step = AntigravityStep::Tool {
                     call,
                     output: None,
                     error: Some(INTERRUPTED.into()),
+                    media: Vec::new(),
                     at_ms,
                 };
                 (step, Vec::new())
             })
             .collect()
+    }
+
+    /// The answer `result` to call `id` has come, or never will. A reply's step names the
+    /// pictures of its calls' results, and it was written before them: only now is their place
+    /// in the agent's result known.
+    fn name_pictures(&mut self, id: &str, result: Option<&Value>) {
+        let Some((row, detail)) = self.reply.zip(self.list.detail.as_deref_mut()) else {
+            return;
+        };
+        let items = result.and_then(|result| result["content"].as_array());
+        let places = items
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter(|(_, item)| result.is_some_and(|result| picture(result, item).is_some()))
+            .enumerate()
+            .map(|(place, (at, _))| (at.to_string(), place.to_string()))
+            .collect();
+        detail.name_pictures(row, id, places);
     }
 
     fn write(
@@ -378,6 +397,9 @@ impl<W: Write> Steps<W> {
             .entry(source.as_ref(), mid)
             .map_err(|error| error.to_string())?;
         self.list.row(|| (body.clone(), shares));
+        if role == Role::Assistant {
+            self.reply = self.list.detail.as_deref().map(|detail| detail.last_row());
+        }
         if numbered {
             self.carrier = Some(ordinal);
         }
@@ -464,24 +486,43 @@ fn agent_name(name: &str) -> String {
     }
 }
 
-/// A result block's output, or its error when the call failed.
-fn result(block: &Value) -> (Option<String>, Option<String>) {
+/// The picture that item `item` of a result's content is, when the agent's result can hold it.
+/// The agent stores an error as text alone.
+fn picture(result: &Value, item: &Value) -> Option<AntigravityMedia> {
+    if item["type"] != "image" || result["is_error"] == true {
+        return None;
+    }
+    match inline(item) {
+        Inline::Media(media) if media.mime.starts_with("image/") => Some(media),
+        _ => None,
+    }
+}
+
+/// A result block's output, or its error when the call failed, and its pictures.
+fn result(block: &Value) -> (Option<String>, Option<String>, Vec<AntigravityMedia>) {
+    let mut pictures = Vec::new();
     let words = match &block["content"] {
         Value::String(text) => text.clone(),
         Value::Array(items) => items
             .iter()
-            .map(|item| match item["type"].as_str() {
-                Some("text") => item["text"].as_str().unwrap_or_default().to_owned(),
-                _ => "[attachment not carried]".to_owned(),
+            .filter_map(|item| match item["type"].as_str() {
+                Some("text") => Some(item["text"].as_str().unwrap_or_default().to_owned()),
+                _ => match picture(block, item) {
+                    Some(picture) => {
+                        pictures.push(picture);
+                        None
+                    }
+                    None => Some("[attachment not carried]".to_owned()),
+                },
             })
             .collect::<Vec<_>>()
             .join("\n"),
         _ => String::new(),
     };
     if block["is_error"] == true {
-        (None, Some(words))
+        (None, Some(words), pictures)
     } else {
-        (Some(words), None)
+        (Some(words), None, pictures)
     }
 }
 
@@ -506,16 +547,38 @@ fn inline(block: &Value) -> Inline {
 }
 
 /// The step as the Antigravity history reader serves it: the parts the neutral mapping
-/// reads, so the destination's newest entry can be sealed before the agent stores it.
+/// reads, so the destination's newest entry can be sealed before the agent stores it. Its
+/// pictures are references, as on a step that the runner took in.
 pub fn body(mid: &str, step: &AntigravityStep) -> Value {
+    use crate::runner::step_pictures::{Held, Owner, StepPictures};
+    let mut body = bare_body(mid, step);
+    let (owner, media) = match step {
+        AntigravityStep::Prompt { media, .. } => (Owner::Person, media),
+        AntigravityStep::Tool { media, .. } => (Owner::Tool, media),
+        AntigravityStep::Model { .. } => return body,
+    };
+    let held: Vec<Held> = media
+        .iter()
+        .filter_map(|item| {
+            Some(Held {
+                mime: item.mime.clone(),
+                bytes: crate::runner::descriptor::base64_bytes(&item.data)?,
+                line: None,
+            })
+        })
+        .collect();
+    if let Some(pictures) = StepPictures::of(&body, owner, &held) {
+        pictures.show(&mut body);
+    }
+    body
+}
+
+fn bare_body(mid: &str, step: &AntigravityStep) -> Value {
     match step {
-        AntigravityStep::Prompt { text, media, at_ms } => {
+        AntigravityStep::Prompt { text, at_ms, .. } => {
             let mut parts = Vec::new();
             if !text.is_empty() {
                 parts.push(json!({"text":text}));
-            }
-            for item in media {
-                parts.push(json!({"inlineData":{"mimeType":item.mime,"data":item.data}}));
             }
             json!({"id":mid,"role":"user","kind":"prompt","parts":parts,"createdAt":at_ms})
         }
@@ -534,6 +597,7 @@ pub fn body(mid: &str, step: &AntigravityStep) -> Value {
             call,
             output,
             error,
+            media: _,
             at_ms,
         } => {
             let response = match (output, error) {
@@ -680,6 +744,7 @@ mod tests {
                     call,
                     output: Some("a b".into()),
                     error: None,
+                    media: vec![],
                     at_ms: 3_000
                 },
                 AntigravityStep::Model {

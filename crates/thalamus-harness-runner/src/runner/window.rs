@@ -529,6 +529,27 @@ impl Runner {
         })
     }
 
+    /// The pictures kept with the stored step `mid`, `Some(None)` for a step without any and
+    /// `None` for one that isn't stored.
+    pub fn pictures_of_stored_step(
+        &self,
+        session_ref: &str,
+        mid: &str,
+    ) -> Result<Option<Option<super::step_pictures::StepPictures>>, crate::Error> {
+        let Some(session) = self
+            .session(session_ref)
+            .map_err(|refusal| refusal.message)?
+        else {
+            return Ok(None);
+        };
+        self.store.snapshot(session_ref, |tx| {
+            match tx.entry_index_by_mid(&session.lineage, mid)? {
+                Some(entry) => Ok(Some(tx.step_pictures(mid, &entry.entry_digest)?)),
+                None => Ok(None),
+            }
+        })
+    }
+
     /// The newest prompt of the run that the stored host message `mid` belongs to: the
     /// prompt whose turn `mid` is part of, as the runner reads a run's latest prompt when
     /// it decides how the run ended. `None` when `mid` isn't stored or belongs to no run

@@ -320,6 +320,8 @@ pub(crate) struct BodyRead {
     full_pages: bool,
     /// The notes Antigravity's agent stored with the results of these tool steps, by step.
     notes: std::collections::HashMap<String, StepNotes>,
+    /// The pictures to put on the steps that have any, by step.
+    pictures: std::collections::HashMap<String, crate::runner::step_pictures::StepPictures>,
 }
 
 /// The notes on the calls of the reply before a tool step.
@@ -423,6 +425,9 @@ impl BodyRead {
                 self.earlier.note(&self.session_ref, &entry.mid);
             }
             // Only now: the digest is of the step as the agent stored it.
+            if let Some(pictures) = self.pictures.get(&entry.mid) {
+                pictures.show(&mut served);
+            }
             if let Some(notes) = self.notes.get(&entry.mid) {
                 notes.leave_out(&mut served);
             }
@@ -705,6 +710,7 @@ mod recovery_body_tests {
             cached: false,
             full_pages: false,
             notes: Default::default(),
+            pictures: Default::default(),
         }
     }
 
@@ -805,8 +811,9 @@ impl Tx<'_> {
             ))
         })?;
         let reader = self.content_reader()?;
-        let notes = if reader.profile() == crate::compaction::GEMINI_SERIALIZER_PROFILE {
-            self.step_notes(entries)?
+        let (notes, pictures) = if reader.profile() == crate::compaction::GEMINI_SERIALIZER_PROFILE
+        {
+            (self.step_notes(entries)?, self.pictures_of(entries)?)
         } else {
             Default::default()
         };
@@ -819,6 +826,7 @@ impl Tx<'_> {
             cached: false,
             full_pages: false,
             notes,
+            pictures,
         }))
     }
 
@@ -861,6 +869,25 @@ impl Tx<'_> {
             };
             if !notes.is_empty() {
                 found.insert(entry.mid.clone(), StepNotes { reply, notes });
+            }
+        }
+        Ok(found)
+    }
+
+    /// The pictures of the Antigravity steps among `entries`.
+    fn pictures_of(
+        &self,
+        entries: &[Entry],
+    ) -> rusqlite::Result<
+        std::collections::HashMap<String, crate::runner::step_pictures::StepPictures>,
+    > {
+        let mut found = std::collections::HashMap::new();
+        if !self.has_step_pictures()? {
+            return Ok(found);
+        }
+        for entry in entries.iter().filter(|entry| entry.role == "user") {
+            if let Some(pictures) = self.step_pictures(&entry.mid, &entry.entry_digest)? {
+                found.insert(entry.mid.clone(), pictures);
             }
         }
         Ok(found)
@@ -1600,10 +1627,24 @@ impl Tx<'_> {
                     stripped.as_ref().unwrap_or(decoded[offset].value),
                 )?;
             }
-            let stored_raw = if readable && decoded[offset].native {
+            // Readers get the step with its pictures. Its digest above stays the one of the body
+            // alone, by which every later read knows the step. While the runner can't read the
+            // harness's store it keeps the body itself, serves it as it is and records no pictures:
+            // what a reader got once must stay the same.
+            let from_harness = readable && decoded[offset].native;
+            let shown_raw = match decoded[offset].pictures.as_ref().filter(|_| from_harness) {
+                Some(pictures) => {
+                    self.put_step_pictures(input.mid, entry_digest.as_ref(), pictures)?;
+                    let mut shown = decoded[offset].value.clone();
+                    pictures.show(&mut shown);
+                    std::borrow::Cow::Owned(shown.to_string())
+                }
+                None => std::borrow::Cow::Borrowed(served_raw.as_ref()),
+            };
+            let stored_raw = if from_harness {
                 self.fresh
                     .borrow_mut()
-                    .insert(input.mid.to_owned(), served_raw.to_string());
+                    .insert(input.mid.to_owned(), shown_raw.to_string());
                 None
             } else {
                 Some(served_raw.as_ref())
@@ -1629,7 +1670,7 @@ impl Tx<'_> {
                     input.delivered_as,
                     input.anchor_mid,
                     input.tag_rendered,
-                    sql_i64(served_raw.len())?
+                    sql_i64(shown_raw.len())?
                 ],
             )?;
             // A message stored again after a move to a new line removed its entry takes its

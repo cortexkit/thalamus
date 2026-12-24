@@ -39,11 +39,10 @@ pub(in crate::antigravity) fn read(journal: &Journal, slots: usize) -> Result<Ve
     // Include the predecessor so a real prompt saying Continue wins over padding.
     // Bound even a journal filled with steps that never enter a model request.
     while count <= slots && steps.len() < slots.saturating_mul(2) + history::PAGE {
-        let rows = journal.before(before, -1)?;
+        let rows = journal.sent_before(before, -1)?;
         let full = rows.len() == history::PAGE;
-        for (idx, body) in rows {
-            before = idx;
-            let step = Step { idx, body };
+        for step in rows.into_iter().map(Step::from) {
+            before = step.idx;
             count += usize::from(sent(&step) && !history::thrown_away(&step.body));
             steps.push(step);
         }
@@ -81,7 +80,7 @@ fn bounds(items: &[Value], steps: &[Step], cut: i64) -> Option<(usize, bool, i64
         while stored.next_if(|(_, s)| passes_over(item, s)).is_some() {}
         if is_notice(item)
             && !stored.peek().is_some_and(|(_, s)| {
-                s.body["kind"] == "prompt" && super::paired_parts(item, "prompt", &s.body).is_ok()
+                s.body["kind"] == "prompt" && super::paired_parts(item, "prompt", s).is_ok()
             })
         {
             continue;
@@ -120,6 +119,24 @@ pub(super) fn literal_first(items: &[Value], steps: &[Step], cut: i64) -> bool {
             && steps[start].body["kind"] == "prompt"
             && steps[start].body["parts"] == items[0]["parts"]
     })
+}
+
+/// What each of `items` is, when they end at the newest stored step. It doesn't matter what the
+/// agent left out before them.
+pub(super) fn align_newest(items: &[Value], steps: &[Step]) -> Result<Option<Vec<Known>>, String> {
+    let Some((start, padding, newest)) = bounds(items, steps, i64::MAX) else {
+        return Ok(None);
+    };
+    let Some(mut found) = pair(&items[usize::from(padding)..], &steps[start..])? else {
+        return Ok(None);
+    };
+    if found.known.iter().rev().find_map(Known::last_idx) != Some(newest) {
+        return Ok(None);
+    }
+    if padding {
+        found.known.insert(0, Known::Padding);
+    }
+    Ok(Some(found.known))
 }
 
 pub(super) fn align(items: &[Value], steps: &[Step], cut: i64) -> Result<Option<Pairing>, String> {

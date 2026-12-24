@@ -289,6 +289,9 @@ pub struct DecodedEntry<'a> {
     /// writes for itself, such as OpenCode 2's record of a model or folder switch. Only a
     /// turn starts a person's run or answers as the run's newest prompt.
     pub turn: bool,
+    /// The pictures the harness's store holds beside the body, as its host reported them.
+    /// Only Antigravity's steps have any.
+    pub pictures: Option<crate::runner::step_pictures::StepPictures>,
 }
 
 impl DecodedEntry<'_> {

@@ -45,7 +45,14 @@ fn a_request_s_media_are_counted_and_named_as_the_runner_resolves_them() {
     );
     let body = body();
     let found = find(&body, &limits, None).unwrap();
-    assert_eq!((found.images, found.documents, found.edge), (3, 0, 5000));
+    assert_eq!(
+        (
+            found.totals.images,
+            found.totals.documents,
+            found.totals.edge
+        ),
+        (3, 0, 5000)
+    );
     assert!(!found.item_over());
     // Three items is more than two, so the 2,000-pixel side applies and the 5,000 breaks
     // it; the body is larger than 100 bytes.
@@ -85,7 +92,7 @@ fn each_limit_is_checked_only_where_it_is_known() {
     let none = limits(json!({}));
     let found = find(&body, &none, None).unwrap();
     assert!(found.over(&none, body.len() as u64).is_empty());
-    assert_eq!(found.edge, 0, "no limit needed an image's sides");
+    assert_eq!(found.totals.edge, 0, "no limit needed an image's sides");
     let count = limits(json!({"count": {"max": 2, "kinds": ["document"]}}));
     assert!(find(&body, &count, None)
         .unwrap()

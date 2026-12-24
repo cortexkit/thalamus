@@ -215,8 +215,9 @@ pub(super) async fn answers(
     if crate::runner::reply_method::enabled(harness) {
         read["include_reply_method"] = json!(true);
     }
-    // Antigravity doesn't declare these, and its runner refuses them.
-    if crate::runner::declares_group(harness, "tool_media_refs") {
+    // The published samples of Antigravity were recorded before its chats had pictures, so they
+    // are read as they were then.
+    if harness != ANTIGRAVITY {
         read["media"] = json!("media_refs");
         read["tool_media"] = json!("refs");
     }

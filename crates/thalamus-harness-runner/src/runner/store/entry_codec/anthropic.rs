@@ -155,6 +155,7 @@ impl EntryCodec for Anthropic {
             finished_at: None,
             native: !runner,
             turn: is_turn(value),
+            pictures: None,
         }
     }
 

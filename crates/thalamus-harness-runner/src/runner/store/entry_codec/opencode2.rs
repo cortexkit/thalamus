@@ -259,6 +259,7 @@ impl EntryCodec for OpenCode2 {
                 value["type"].as_str(),
                 Some("model-switched" | "location-switched")
             ),
+            pictures: None,
         }
     }
 

@@ -89,8 +89,9 @@ Antigravity sessions declare less. Their ops are `role.describe`,
 `session.subscribe`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`,
 `run.result`, `run.status`, `run.cancel`, `session.adopt`, `session.retract`,
 `session.promote`, `session.stop_all`, `session.release`, `run.tool_calls`,
-`session.fork_prepare`, `session.fork_ask`, `session.fork_end`, `session.user_command`
-and `session.user_command_status`. Their
+`session.fork_prepare`, `session.fork_ask`, `session.fork_end`, `session.upload_begin`,
+`session.upload_append`, `session.upload_status`, `session.upload_commit`,
+`session.media_read`, `session.user_command` and `session.user_command_status`. Their
 capabilities are `tool_routes`, `plans`, `adopt`, `structured_output`,
 `submit_streamed_siblings`, `queue`, `steer`, `send_status`, `run_status`,
 `run_ops`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`,
@@ -104,7 +105,8 @@ capabilities are `tool_routes`, `plans`, `adopt`, `structured_output`,
 `system_text_default`, `rich_ui_stamp`, `streaming`, `live_events`, `message_senders`,
 `run_tool_calls`, `finish_reason`, `max_steps`, `max_output_tokens`, `no_tools`,
 `turn_directives`, `user_commands`, `tag_read`, `tag_read_history`,
-`admission_reports`, `retention`, `session_retention`, `fork_answer`, `reply_method`,
+`admission_reports`, `retention`, `session_retention`, `fork_answer`, `attachments`,
+`media_refs`, `tool_media_refs`, `reply_method`,
 `serves`, `agent-data/v1` and `harness_move`. With `app_readers`, the modules a plan
 names in `readers` (Chat Views, say) may read the session's head, its raw and display pages, a
 run's status and its subscription; any other module is refused `scope_owner_mismatch`,
@@ -222,6 +224,41 @@ hosts use, and nothing adds it again.
 
 Samples: [`antigravity-notices-v1`](../crates/thalamus-harness-module/test-vectors/antigravity-notices-v1/),
 with a call handed back.
+
+An Antigravity chat takes PNG, JPEG and WebP pictures with a message; any other type is refused
+`media_unsupported` at `session.upload_begin`. A message needs words. A picture sent during a
+turn goes in with its message.
+
+- **Where they are.** The agent keeps a person's picture as a file in the chat's folder, and a
+  tool's small one in the step of the result. A tool's large picture has only a file, too. The
+  runner stores no bytes: when it takes a step in, it writes one row per picture with its type,
+  size, dimensions and SHA-256 (`harness_runner_step_picture`). Every read of the bytes checks
+  that SHA-256. If a file is gone, the chat still reads the same, and `session.media_read` serves
+  the upload the message was sent with, or answers `unknown_media`.
+- **What differs from the upload.** The agent makes a person's large picture smaller before it
+  stores it. Readers then get that picture and its digest, because the model sees it.
+- **Reads.** A person's picture is an `inlineData` part after the text. A tool's stand in
+  `functionResponse.parts`, in the tool's order, and are the `files` of the result's display row
+  and the `attachments` of the call's part in `session.entries`. A plain read has markers
+  instead, `media: "blocks"` the bytes, and the reference reads the references. `digest` and
+  `part_digests` cover the bytes in every one of them.
+- **Paths.** The agent ends a result's text with one line per picture that names its own file.
+  No reader, package or sealed file gets these lines, and the model doesn't either. A line that a
+  tool wrote itself stays, whatever it looks like.
+- **What the model gets.** The gateway adds a tool's large picture to the result, where the agent
+  sends only the line. It puts the limits of the Model Catalog on each request as on Claude Code.
+  For a model without one, a request holds at most 14 MB of picture bytes: a picture that would
+  pass it takes the oldest ones out, down to half, so that old messages seldom change. Each one
+  left out is named by a `[media not shown: …]` note, as is one whose type Google's models don't
+  take or whose file is gone.
+- **Older messages.** A step stored before the module kept these rows is served, and sent to the
+  model, as it was then.
+- **Failed results.** The agent keeps only the text of a failed tool result, so its pictures are
+  lost.
+- **Harness switches.** A chat brings its pictures and takes them along, in the package and in the
+  sealed files with their bytes.
+
+Samples: [`antigravity-pictures-v1`](../crates/thalamus-harness-module/test-vectors/antigravity-pictures-v1/).
 
 An Antigravity session takes a plan change (`session_change`) under every rung, and under
 `notes_until_rebuild` (`plan_notes`). A change waits for a run whose first request rebuilds
@@ -831,7 +868,7 @@ there is one, and otherwise places the note according to the provider's message-
   Claude Code accepts an upload-only send. Reads refer to the media Claude Code
   records in its session file, which can differ from the original upload if Claude
   Code resizes it.
-- **Media references** (all three hosts). A `session.read` or raw `session.history` read with
+- **Media references** (every host). A `session.read` or raw `session.history` read with
   `media: "media_refs"` serves each message as an inline read does, with the same pages
   and limits, except that a photo or file holding its own bytes becomes, in place, the
   `media_ref` a `descriptors` read serves for it. Large text, tool arguments and
@@ -841,7 +878,8 @@ there is one, and otherwise places the note according to the provider's message-
   `sha256` is what `session.media_read` takes. A runner not declaring the group
   refuses the mode as `invalid_params` naming `media`. Display rows carry each photo as a
   file part with the same reference on every host.
-- **Tool-result pictures** (`tool_media_refs`, all three hosts). A `session.read` with
+- **Tool-result pictures** (`tool_media_refs`, OpenCode 2, Pi and Claude Code; on Antigravity
+  every read with references has them, with or without the option). A `session.read` with
   `media: "media_refs"` and `tool_media: "refs"` lists an indexed picture a tool returned
   (a `read` of a PNG, say) under its call as a `media_ref`, with the shape photos have.
   Unindexed pictures still appear as omission markers. The bytes stay in the host's

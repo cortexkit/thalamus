@@ -32,13 +32,10 @@ const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
     ("held_release", "OPCA", TO_BUILD),
     ("persistent_reasoning", "OPCA", TO_BUILD),
     ("temperature", "OPCA", TO_BUILD),
-    ("attachments", "A", TO_BUILD),
     ("block_order", "A", TO_BUILD),
     ("fork_effort", "A", TO_BUILD),
     ("media_only_send", "A", TO_BUILD),
-    ("media_refs", "A", TO_BUILD),
     ("output_refs", "PCA", TO_BUILD),
-    ("tool_media_refs", "A", TO_BUILD),
     // Served in part. A declaration promises every rule of the group.
     (
         "held_calls",

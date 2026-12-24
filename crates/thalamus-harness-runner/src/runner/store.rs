@@ -284,6 +284,7 @@ pub mod records;
 pub mod refusal_health;
 pub mod scenario_copies;
 pub(crate) mod sealed_moves;
+mod step_pictures;
 mod stopped_steps;
 
 /// A message a send delivered, with what its send says about who wrote it.

@@ -876,6 +876,7 @@ mod tests {
                     ("thalamus_closed_parts", 1_u32),
                     ("thalamus_client_messages", 1_u32),
                     ("thalamus_pre_tool", 1_u32),
+                    ("thalamus_step_pictures", 1_u32),
                     ("thalamus_import", 1_u32),
                     ("thalamus_import_prepare", 1_u32),
                 ]

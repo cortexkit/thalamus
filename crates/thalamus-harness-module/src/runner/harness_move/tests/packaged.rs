@@ -54,6 +54,25 @@ impl HarnessContent for Steps {
         let row = rows.iter().find(|row| row["id"] == message["id"]);
         Ok(row.and_then(|row| Some(row["thinking"].as_str()?.to_owned())))
     }
+    fn step_picture(&self, mid: &str, place: usize) -> Result<Option<Vec<u8>>, String> {
+        *PICTURES_READ
+            .lock()
+            .unwrap()
+            .entry(Arc::as_ptr(&self.0) as usize)
+            .or_default() += 1;
+        let rows = self.0.rows.lock().unwrap();
+        let row = rows.iter().find(|row| row["id"] == mid);
+        Ok(row.and_then(|row| bytes_of(&row["pictures"][place])))
+    }
+}
+
+/// How many pictures were read from each chat's agent.
+static PICTURES_READ: std::sync::Mutex<BTreeMap<usize, usize>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+fn bytes_of(picture: &Value) -> Option<Vec<u8>> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    STANDARD.decode(picture["data"].as_str()?).ok()
 }
 
 /// `row` as Antigravity's journal gives it to every reader: an emptied step with the parts of
@@ -61,6 +80,7 @@ impl HarnessContent for Steps {
 pub(super) fn saved_copy(row: &Value) -> Value {
     let mut row = row.clone();
     row.as_object_mut().unwrap().remove("thinking");
+    row.as_object_mut().unwrap().remove("pictures");
     if let Some(saved) = row.as_object_mut().unwrap().remove("saved_parts") {
         row["parts"] = saved;
     }
@@ -260,6 +280,189 @@ pub(super) fn index(rig: &Rig, harness: &str, reader: Option<&Steps>) {
             )
         })
         .unwrap();
+    if reader.is_some() {
+        keep_pictures(rig, &rows);
+    }
+}
+
+/// Keep what intake keeps of the pictures of `rows`, which the host's own rows name.
+fn keep_pictures(rig: &Rig, rows: &[Value]) {
+    use crate::runner::step_pictures::{Held, Owner, StepPictures};
+    let named = rig.host.rows.lock().unwrap().clone();
+    for (row, named) in rows.iter().zip(&named) {
+        let pictures = named["pictures"].as_array().into_iter().flatten();
+        let held: Vec<Held> = pictures
+            .map(|picture| Held {
+                mime: "image/png".into(),
+                bytes: bytes_of(picture).unwrap(),
+                line: picture["line"].as_u64().map(|line| line as usize),
+            })
+            .collect();
+        let owner = match row["kind"].as_str() {
+            Some("tool") => Owner::Tool,
+            _ => Owner::Person,
+        };
+        let Some(found) = StepPictures::of(row, owner, &held) else {
+            continue;
+        };
+        let (mid, digest) = (row["id"].as_str().unwrap(), entry_digest(row));
+        rig.runner
+            .store
+            .write(&rig.key, |tx| tx.put_step_pictures(mid, &digest, &found))
+            .unwrap();
+        // The runner keeps no body of an open chat's step: each read takes it from the agent.
+        rig.runner
+            .move_store_for_test()
+            .with_conn(|c| {
+                c.execute(
+                    "UPDATE harness_runner_entry SET raw=NULL WHERE session_ref=?1 AND mid=?2",
+                    [rig.key.as_str(), mid],
+                )
+            })
+            .unwrap();
+    }
+}
+
+const RED: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGO4IycHRAwQCgAhpgRhTxp8CQAAAABJRU5ErkJggg==";
+const BLUE: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGOQk7sDRAwQCgAbtgRhi9/FKQAAAABJRU5ErkJggg==";
+
+/// [`steps`] with a person's picture among the closed messages and a tool's among those in
+/// use. The agent has both outside the bodies, and its line names the tool's.
+fn pictured() -> Vec<Value> {
+    let mut rows = steps();
+    rows[2]["pictures"] = json!([{ "data": RED }]);
+    let line =
+        "[Resource offloaded to file:///home/agent/brain/c/.system_generated/steps/6/media_0.png]";
+    let response = &mut rows[6]["parts"][0]["functionResponse"]["response"];
+    response["output"] = json!(format!("the other result\n{line}"));
+    rows[6]["pictures"] = json!([{"data": BLUE, "line": 1}]);
+    rows
+}
+
+/// A read that asks for references, and a plain one, take no picture from the agent. Only the
+/// bytes of one do.
+#[tokio::test]
+async fn reads_name_pictures_without_reading_them() {
+    let (_world, rig) = leaving(ANTIGRAVITY, pictured(), 13).await;
+    let owner = owner_of(&rig);
+    let read_so_far = || {
+        let key = Arc::as_ptr(&rig.host) as usize;
+        PICTURES_READ
+            .lock()
+            .unwrap()
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
+    };
+    let before = read_so_far();
+    let read = async |method: &str, more: Value| {
+        let mut params = json!({"limit": 100});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        let answer = dispatch(&rig.runner, &owner, method, params).await.unwrap();
+        assert!(
+            !answer.to_string().contains("file://"),
+            "{method}: {answer}"
+        );
+        answer
+    };
+    let plain = read("session.read", json!({})).await;
+    let refs = json!({"media": "media_refs", "tool_media": "refs"});
+    let named = read("session.read", refs).await;
+    let described = read("session.read", json!({"media": "descriptors"})).await;
+    let rows = read("session.history", json!({"form": "display"})).await;
+    let entries = json!({"select": {"by": "after"}, "detail": "full"});
+    let entries = dispatch(&rig.runner, &rig.provider, "session.entries", entries)
+        .await
+        .unwrap();
+    assert!(!entries.to_string().contains("file://"), "{entries}");
+    assert_eq!(
+        read_so_far(),
+        before,
+        "a read of names took a picture's bytes"
+    );
+
+    let digest = |data: &str| {
+        cortexkit_role_llm_runner::content_digest::sha256_hex(
+            &bytes_of(&json!({ "data": data })).unwrap(),
+        )
+    };
+    let result =
+        |page: &Value| page["messages"][6]["message"]["parts"][0]["functionResponse"].clone();
+    for page in [&named, &described] {
+        assert_eq!(
+            page["messages"][2]["message"]["parts"][1]["inlineData"]["sha256"],
+            digest(RED)
+        );
+        assert_eq!(
+            result(page)["parts"][0]["inlineData"]["sha256"],
+            digest(BLUE)
+        );
+        assert_eq!(result(page)["response"]["output"], "the other result");
+        assert_eq!(
+            page["messages"][6]["digest"],
+            named["messages"][6]["digest"]
+        );
+    }
+    assert!(result(&plain).get("parts").is_none(), "{plain}");
+    assert_eq!(
+        rows["messages"][6]["parts"][0]["files"][0]["ref"]["sha256"],
+        digest(BLUE)
+    );
+    let calls = entries["entries"][5]["parts"].as_array().unwrap();
+    let other = calls
+        .iter()
+        .find(|part| part["call_id"] == "other")
+        .unwrap();
+    assert_eq!(other["output"], "the other result", "{other}");
+    assert_eq!(other["attachments"].as_array().unwrap().len(), 1, "{other}");
+    // A step without rows is served as it always was.
+    assert_eq!(plain["messages"][7], named["messages"][7]);
+
+    let whole = read("session.read", json!({"media": "blocks"})).await;
+    assert_eq!(result(&whole)["parts"][0]["inlineData"]["data"], BLUE);
+    assert_eq!(read_so_far(), before + 2);
+}
+
+/// The chat takes its pictures along as pictures, into the package and into the sealed files.
+/// The agent's own copies can go afterwards.
+#[tokio::test]
+async fn pictures_leave_antigravity_with_the_chat_and_outlast_its_files() {
+    let (system, tools) = surface();
+    for shape in [Shape::Opencode2, Shape::ClaudeCode, Shape::Pi] {
+        let to = shape.harness();
+        let (mut world, mut first) = leaving(ANTIGRAVITY, pictured(), 13).await;
+        let moved = move_chat(&mut world, &mut first, "one", to).await;
+        for row in first.host.rows.lock().unwrap().iter_mut() {
+            row.as_object_mut().unwrap().remove("pictures");
+        }
+        let border = border_of(&moved.frozen);
+        let (text, staged) = staged_entries(&world, &moved.intent, to, border);
+        assert_eq!(photos_of(&staged), (1, 1), "{to}");
+        assert!(text.contains(BLUE), "{to}: the picture's bytes: {text}");
+        assert!(
+            !text.contains("file://") && !text.contains("/brain/"),
+            "{to}: {text}"
+        );
+
+        let mut second = chat_at(&world, &first, shape, &moved.intent, &moved.view);
+        second.step(&system, &tools).await;
+        let owner = owner_of(&second);
+        let read = closed_messages(&second.runner, &owner, border).await;
+        let closed = json!(read).to_string();
+        assert!(!closed.contains("file://"), "{to}: {closed}");
+        let sha256 = cortexkit_role_llm_runner::content_digest::sha256_hex(
+            &bytes_of(&json!({ "data": RED })).unwrap(),
+        );
+        assert!(closed.contains(&sha256[..12]), "{to}: {closed}");
+        let params = json!({"sha256": sha256, "offset": 0, "length": 1_000});
+        let media = dispatch(&second.runner, &owner, "session.media_read", params)
+            .await
+            .unwrap();
+        assert_eq!(media["data"], RED, "{to}");
+    }
 }
 
 /// A chat on `harness` that holds `rows`, under a view that covers all but the newest `kept`.
@@ -579,7 +782,7 @@ fn expected_origins(from: &str, to: &str) -> Value {
                             ["0", []],
                             ["1", ["0"]],
                             ["again", ["again"]],
-                            ["other", ["other"], [["1", []]]]
+                            ["other", ["other"], [["1", ["0"]]]]
                         ]
                     ]]
                 ]),
@@ -646,8 +849,7 @@ async fn a_chat_leaves_antigravity_and_pi_with_everything_it_holds() {
         assert_eq!(calls[2].1, ToolStatus::Error, "{case}");
         assert!(calls[2].2.contains("it failed"), "{case}: {calls:?}");
         assert_eq!((calls.len(), calls[3].0.as_str()), (4, "open"), "{case}");
-        // Antigravity's results are text.
-        let results = usize::from(from == PI && to != ANTIGRAVITY);
+        let results = usize::from(from == PI);
         assert_eq!(photos_of(&staged), (1, results), "{case}");
 
         for secret in GOOGLES {

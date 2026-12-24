@@ -47,7 +47,12 @@ impl ReadBudget {
         let mut rows = runner
             .host_messages_if_present(reference, session, std::slice::from_ref(&mid))
             .await;
-        let value = rows.remove(&mid);
+        let mut value = rows.remove(&mid);
+        if session.harness == crate::runner::host::ANTIGRAVITY {
+            runner
+                .store
+                .read(reference, |tx| tx.show_step_pictures(value.as_mut()))?;
+        }
         let bytes = value.as_ref().map_or(indexed_bytes, |value| {
             indexed_bytes.max(crate::neutral::plan::encoded(value))
         });
@@ -96,6 +101,14 @@ fn tool_media<'a>(
     call: &str,
     at: usize,
 ) -> Option<(&'a str, Option<Content>, String)> {
+    if harness == crate::runner::host::ANTIGRAVITY {
+        let result = &row["parts"][0]["functionResponse"];
+        if result["id"] != call {
+            return None;
+        }
+        let picture = result["parts"].as_array()?.get(at)?;
+        return super::step_media(&picture["inlineData"], call.to_owned());
+    }
     let message = &row["message"];
     if harness == crate::runner::host::PI {
         if message["role"] != "toolResult" || message["toolCallId"] != call {
@@ -193,7 +206,9 @@ impl Runner {
                 continue;
             }
             let pi = session.harness == crate::runner::host::PI;
-            let count = if pi {
+            // Pi and Antigravity's agent store each result as a message of its own.
+            let apart = pi || session.harness == crate::runner::host::ANTIGRAVITY;
+            let count = if apart {
                 calls.as_ref().map_or(0, HashSet::len)
             } else {
                 1
@@ -213,6 +228,9 @@ impl Runner {
                         Some("toolResult" | "system")
                     )
                 {
+                    break;
+                }
+                if apart && !pi && row.value["kind"] == "model" {
                     break;
                 }
                 wants.retain(|&(index, item, call, at)| {

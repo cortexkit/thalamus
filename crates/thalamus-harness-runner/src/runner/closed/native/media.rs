@@ -64,7 +64,12 @@ pub(super) async fn collect(
                                 &part.id,
                                 Some(&attachment.id),
                                 file,
-                                result.and_then(|result| at(&result["content"], &attachment.id)),
+                                result.and_then(|result| match harness {
+                                    ANTIGRAVITY => {
+                                        at(&result["parts"], &attachment.id)?.get("inlineData")
+                                    }
+                                    _ => at(&result["content"], &attachment.id),
+                                }),
                             )
                             .await?,
                         );

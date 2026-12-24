@@ -146,18 +146,23 @@ impl Connection {
         Ok(id)
     }
 
-    /// Give the agent the user message `text`, with none of its words left for a command of
-    /// the agent's own ([`prompt_text`]).
+    /// Give the agent the user message made of `content`, with none of its words left for a
+    /// command of the agent's own ([`prompt_text`]).
     pub async fn prompt(
         &self,
         native: uuid::Uuid,
-        text: &str,
+        mut content: Vec<Value>,
         sent: &tokio::sync::Notify,
         updates: impl FnMut(Value) + Send,
     ) -> Result<Value, String> {
+        for part in &mut content {
+            if let Some(text) = part["text"].as_str() {
+                part["text"] = json!(prompt_text::to_agent(text));
+            }
+        }
         self.exchange(
             "session/prompt",
-            json!({"sessionId":native,"prompt":[{"type":"text","text":prompt_text::to_agent(text)}]}),
+            json!({"sessionId":native,"prompt":content}),
             Some(native),
             Some(sent),
             updates,

@@ -6,26 +6,10 @@ use crate::runner::store::harness_content::HarnessContent;
 const FILLED: i64 = 3300;
 const FILLED_BYTES: usize = 8192;
 
-/// The agent answers a long chat's first new prompt by writing a checkpoint and emptying
-/// its oldest steps. Every step must still read as it was stored, in the same process and
-/// after a restart, and the copy must reach the step the checkpoint covers.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, the module image and python3"]
-async fn real_antigravity_keeps_the_steps_it_empties_readable() {
-    let rig = Rig::new();
-    let binding = rig.binding();
-    let module = rig.start().await;
-    let seed = module.start_run(&binding, "seed", "List two labels.").await;
-    let ended = settle(&module.runner, &binding, &seed, 45).await;
-    assert_eq!(ended["state"], "completed", "{ended}");
-    let reference = binding.session_ref().unwrap();
-    let session = module.host.open_session(&reference).unwrap();
-    let file = history::path(&process::home(&session.folder), session.native);
-    let decoder = module.host.decoder().await.unwrap().1.clone();
-    drop(session);
-    module.stop().await;
-
-    let mut agent = rusqlite::Connection::open(&file).unwrap();
+/// Append so many long steps to the stopped agent's journal that its next request makes a
+/// checkpoint and empties the oldest ones. Answers the first step added.
+pub(super) fn fill(file: &Path, decoder: &descriptor::Decoder) -> i64 {
+    let mut agent = rusqlite::Connection::open(file).unwrap();
     let tx = agent.transaction().unwrap();
     let first: i64 = tx
         .query_row("SELECT max(idx)+1 FROM steps", [], |row| row.get(0))
@@ -47,7 +31,7 @@ async fn real_antigravity_keeps_the_steps_it_empties_readable() {
                 at_ms,
             }
         };
-        let row = steps::encode(&decoder, &step).unwrap();
+        let row = steps::encode(decoder, &step).unwrap();
         tx.execute(
             "INSERT INTO steps(idx, step_type, status, has_subtrajectory, metadata, step_payload)
              VALUES (?1, ?2, ?3, 0, ?4, ?5)",
@@ -63,6 +47,29 @@ async fn real_antigravity_keeps_the_steps_it_empties_readable() {
     }
     tx.commit().unwrap();
     drop(agent);
+    first
+}
+
+/// The agent answers a long chat's first new prompt by writing a checkpoint and emptying
+/// its oldest steps. Every step must still read as it was stored, in the same process and
+/// after a restart, and the copy must reach the step the checkpoint covers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, the module image and python3"]
+async fn real_antigravity_keeps_the_steps_it_empties_readable() {
+    let rig = Rig::new();
+    let binding = rig.binding();
+    let module = rig.start().await;
+    let seed = module.start_run(&binding, "seed", "List two labels.").await;
+    let ended = settle(&module.runner, &binding, &seed, 45).await;
+    assert_eq!(ended["state"], "completed", "{ended}");
+    let reference = binding.session_ref().unwrap();
+    let session = module.host.open_session(&reference).unwrap();
+    let file = history::path(&process::home(&session.folder), session.native);
+    let decoder = module.host.decoder().await.unwrap().1.clone();
+    drop(session);
+    module.stop().await;
+
+    let first = fill(&file, &decoder);
     let stored = |journal: &history::Journal| {
         let rows = journal.transcript_after(None).unwrap().unwrap();
         rows.iter().map(|row| (**row).clone()).collect::<Vec<_>>()

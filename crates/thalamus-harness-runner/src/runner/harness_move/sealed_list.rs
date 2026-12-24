@@ -503,6 +503,36 @@ impl Detail {
         self.shares.push(taken);
     }
 
+    /// The newest row's place among the rows.
+    pub(super) fn last_row(&self) -> usize {
+        self.rows.len().saturating_sub(1)
+    }
+
+    /// Name the pictures of the result of `call`, which row `row` made, as the destination
+    /// does. `places` gives each picture's place in the mapped result and its name there. A
+    /// source whose results are messages of their own names a picture by its place in the mapped
+    /// result. The other sources have already said which of the call's pictures stands where.
+    pub(super) fn name_pictures(&mut self, row: usize, call: &str, places: Vec<(String, String)>) {
+        let carried = self
+            .shares
+            .get_mut(row)
+            .into_iter()
+            .flatten()
+            .flat_map(|share| &mut share.parts)
+            .find(|carried| carried.to == call);
+        if let Some(carried) = carried {
+            carried.attachments = if carried.attachments.is_empty() {
+                places
+            } else {
+                let places: HashMap<_, _> = places.into_iter().collect();
+                std::mem::take(&mut carried.attachments)
+                    .into_iter()
+                    .filter_map(|(id, at)| Some((id, places.get(&at)?.clone())))
+                    .collect()
+            };
+        }
+    }
+
     /// Where the marker stands and how the rows are numbered; `None` without a row.
     ///
     /// The marker stands where the provider's first view cuts, so that both agree from the

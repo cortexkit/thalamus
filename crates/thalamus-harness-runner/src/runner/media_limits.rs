@@ -554,9 +554,41 @@ fn native_media<'a>(
             };
             return claude_media(block, view_part);
         }
+        (crate::runner::host::ANTIGRAVITY, Location::Media(index)) => {
+            let (at, part) = row["parts"]
+                .as_array()?
+                .iter()
+                .enumerate()
+                .filter(|(_, part)| part.get("inlineData").is_some())
+                .nth(index)?;
+            return step_media(&part["inlineData"], at.to_string());
+        }
         _ => return None,
     };
     Some((mime, bytes.as_deref().map(Content::of), view_part))
+}
+
+/// A picture of an Antigravity step. A step with picture rows gives its facts by reference.
+fn step_media(data: &Value, part: String) -> Option<(&str, Option<Content>, String)> {
+    if data["type"] != "media_ref" {
+        let bytes = data["data"].as_str().and_then(neutral::media::decode);
+        return Some((
+            data["mimeType"].as_str()?,
+            bytes.as_deref().map(Content::of),
+            part,
+        ));
+    }
+    let hex = data["sha256"].as_str()?;
+    let mut sha = [0; 32];
+    for (at, byte) in sha.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(hex.get(2 * at..2 * at + 2)?, 16).ok()?;
+    }
+    let content = Content {
+        size: data["byte_size"].as_u64()?,
+        edge: data["width"].as_u64().max(data["height"].as_u64()),
+        sha,
+    };
+    Some((data["mime"].as_str()?, Some(content), part))
 }
 
 fn claude_media(block: &Value, part: String) -> Option<(&str, Option<Content>, String)> {
@@ -574,6 +606,13 @@ fn claude_media(block: &Value, part: String) -> Option<(&str, Option<Content>, S
 }
 
 fn native_calls<'a>(harness: &str, row: &'a Value) -> impl Iterator<Item = &'a str> {
+    let steps = (harness == crate::runner::host::ANTIGRAVITY)
+        .then(|| row["parts"].as_array())
+        .flatten();
+    let step_calls = steps
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part["functionCall"]["id"].as_str());
     let kind = match harness {
         crate::runner::host::PI => Some("toolCall"),
         crate::runner::host::CLAUDE_CODE => Some("tool_use"),
@@ -591,6 +630,7 @@ fn native_calls<'a>(harness: &str, row: &'a Value) -> impl Iterator<Item = &'a s
                 None
             }
         })
+        .chain(step_calls)
 }
 
 fn is_finished_reply(harness: &str, row: &Value) -> bool {
@@ -610,6 +650,9 @@ fn is_finished_reply(harness: &str, row: &Value) -> bool {
         }
         crate::runner::host::CLAUDE_CODE => {
             row["role"] == "assistant" && row["message"]["content"].is_array()
+        }
+        crate::runner::host::ANTIGRAVITY => {
+            row["kind"] == "model" && row["status"] == 3 && row["finishedAt"].is_u64()
         }
         _ => false,
     }

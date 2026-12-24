@@ -121,6 +121,7 @@ pub mod signed_floor;
 mod steer_rows;
 pub mod step_asks;
 pub mod step_events;
+pub mod step_pictures;
 #[cfg(any(test, feature = "test-support", feature = "test-seams"))]
 pub mod test_queue;
 pub use step_events::causes::Facts as StepCauseFacts;
@@ -1297,6 +1298,13 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     // Forks are answered by the gateway from the head's kept requests, never by the agent
     // itself (`runner::fork::antigravity`).
     groups::FORK_ANSWER,
+    // A person's pictures go to the agent with the message they were sent with, and it keeps
+    // them as files of the chat's folder. A tool's stay in the step of its result. The runner
+    // records each when it takes the step in, and reads name them from there
+    // (`runner::step_pictures`).
+    groups::ATTACHMENTS,
+    groups::MEDIA_REFS,
+    groups::TOOL_MEDIA_REFS,
 ];
 
 /// The delivery modes Antigravity sessions take. The agent has no place for a system text in
@@ -1331,6 +1339,11 @@ pub const OPS_ANTIGRAVITY: &[&str] = &[
     ops::SESSION_FORK_PREPARE,
     ops::SESSION_FORK_ASK,
     ops::SESSION_FORK_END,
+    ops::SESSION_UPLOAD_BEGIN,
+    ops::SESSION_UPLOAD_APPEND,
+    ops::SESSION_UPLOAD_STATUS,
+    ops::SESSION_UPLOAD_COMMIT,
+    ops::SESSION_MEDIA_READ,
     ops::SESSION_USER_COMMAND,
     ops::SESSION_USER_COMMAND_STATUS,
 ];

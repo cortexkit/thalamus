@@ -92,6 +92,7 @@ fn a_person_can_quote_the_checkpoint_request_verbatim() {
     let step = Step {
         idx: 20,
         body: prompt,
+        pictures: Vec::new(),
     };
     assert_eq!(answer("chat", &body, &[step]).unwrap(), None);
 }
@@ -106,6 +107,7 @@ fn an_answer_names_its_own_session_and_anchor() {
         &[Step {
             idx: 20,
             body: row.clone(),
+            pictures: Vec::new(),
         }],
     )
     .unwrap()

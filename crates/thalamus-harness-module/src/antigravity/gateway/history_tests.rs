@@ -42,6 +42,7 @@ fn render(
 
 fn step(idx: i64, kind: &str, role: &str, parts: Value) -> Step {
     Step {
+        pictures: Vec::new(),
         idx,
         body: json!({"id": format!("step-{idx}"), "kind": kind, "role": role, "parts": parts}),
     }
@@ -126,6 +127,7 @@ fn entry(idx: i64, parts: &[Option<&str>]) -> Known {
         idx,
         mid: format!("step-{idx}"),
         parts: parts.iter().map(|part| part.map(str::to_owned)).collect(),
+        pictures: Vec::new(),
     }
 }
 
@@ -136,6 +138,7 @@ fn results(pairs: &[(i64, &str)]) -> Known {
             .iter()
             .map(|(idx, call)| (format!("step-{idx}"), (*call).to_owned()))
             .collect(),
+        pictures: pairs.iter().map(|(idx, _)| (*idx, Vec::new())).collect(),
     }
 }
 
@@ -619,7 +622,8 @@ fn a_stopped_calls_answer_pairs_with_its_step_without_a_result() {
         paired.known[2],
         Known::Results {
             last: 2,
-            results: vec![("step-2".into(), "c1".into())]
+            results: vec![("step-2".into(), "c1".into())],
+            pictures: vec![(2, Vec::new())],
         }
     );
     assert!(pair(&items("other"), &stopped(6)).is_err());

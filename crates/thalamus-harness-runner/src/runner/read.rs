@@ -2049,13 +2049,22 @@ impl Runner {
                     let asked = std::time::Instant::now();
                     let found = self.stored_description(session_ref, session, stored, true)?;
                     spent(1, asked);
-                    let mut rendered = super::attachments::media_refs(
-                        &message,
-                        &session.harness,
-                        &found.described.forced,
-                    )
-                    .map_err(|_| unreadable(index, "media_refs_unplaced"))?;
-                    if options.tool_media_refs || !keep_media {
+                    let antigravity = session.harness == crate::runner::host::ANTIGRAVITY;
+                    let mut forced = found.described.forced;
+                    if antigravity {
+                        forced.extend(self.unrecorded_step_pictures(
+                            session_ref,
+                            session,
+                            &row.id,
+                            &message,
+                        )?);
+                    }
+                    let mut rendered =
+                        super::attachments::media_refs(&message, &session.harness, &forced)
+                            .map_err(|_| unreadable(index, "media_refs_unplaced"))?;
+                    // An Antigravity result names its pictures beside its text in every mode
+                    // but the plain one, so its text gets no markers here.
+                    if !antigravity && (options.tool_media_refs || !keep_media) {
                         let codec = super::store::entry_codec::for_session(session)
                             .map_err(|_| unreadable(index, "entry_codec_missing"))?;
                         if options.tool_media_refs {
@@ -2081,6 +2090,20 @@ impl Runner {
                     Some(rendered)
                 }
                 MediaMode::Inline => shown,
+                MediaMode::Blocks if super::step_pictures::names_pictures(&message) => {
+                    let reader = self.store.snapshot(session_ref, |tx| tx.content_reader())?;
+                    Some(super::step_pictures::with_bytes(
+                        &message,
+                        |place, sha256| {
+                            super::attachments::step_picture(
+                                reader.as_ref(),
+                                &row.id,
+                                place,
+                                sha256,
+                            )
+                        },
+                    ))
+                }
                 _ => None,
             };
             // Last, since the media above is placed by its block's position.
@@ -2476,19 +2499,25 @@ impl Runner {
                         entry = self.entry_alone(session_ref, session, index).await?;
                     }
                     let stored = entry.as_ref().ok_or_else(|| unreadable("entry_missing"))?;
-                    self.store
-                        .snapshot(session_ref, |tx| {
-                            tx.described_entry(
-                                super::store::entry_codec::for_session(session)?,
-                                &session.lineage,
-                                index as u64,
-                                true,
-                                Some(stored),
-                            )
-                        })?
-                        .is_none_or(|described| {
-                            super::attachments::has_media_refs(&described.described.base)
-                        })
+                    let pictured = session.harness == crate::runner::host::ANTIGRAVITY
+                        && serde_json::from_str(&stored.raw).is_ok_and(|step: Value| {
+                            super::step_pictures::inline_data(&step).next().is_some()
+                        });
+                    pictured
+                        || self
+                            .store
+                            .snapshot(session_ref, |tx| {
+                                tx.described_entry(
+                                    super::store::entry_codec::for_session(session)?,
+                                    &session.lineage,
+                                    index as u64,
+                                    true,
+                                    Some(stored),
+                                )
+                            })?
+                            .is_none_or(|described| {
+                                super::attachments::has_media_refs(&described.described.base)
+                            })
                 } else {
                     true
                 };
@@ -2575,6 +2604,29 @@ impl Runner {
         {
             let mut message: Value = serde_json::from_str(&stored.raw)
                 .map_err(|_| Refusal::transient("the stored reply is not JSON"))?;
+            if super::step_pictures::names_pictures(&message) {
+                let unreadable =
+                    || Refusal::transient("the step's pictures cannot be described right now");
+                let pictures = self
+                    .store
+                    .snapshot(session_ref, |tx| {
+                        tx.step_pictures(&stored.mid, &stored.entry_digest)
+                    })?
+                    .ok_or_else(unreadable)?;
+                let (described, parts) = pictures.describe(&message).map_err(|error| {
+                    tracing::warn!(target: "runner", ordinal, %error, "a step's pictures can't be described");
+                    unreadable()
+                })?;
+                return Ok(store::media::DescribedEntry {
+                    ordinal,
+                    written_at: stored.written_at,
+                    run_id: stored.run_id.clone(),
+                    delivered_as: stored.delivered_as.clone(),
+                    digest: described.digest.clone(),
+                    parts,
+                    described,
+                });
+            }
             let shown_otherwise = if stored.role == "assistant" {
                 store::entry_codec::clean_gemini_answer(&mut message)
             } else {
@@ -2629,6 +2681,60 @@ impl Runner {
                     Refusal::transient("a transcript entry cannot be read right now")
                 }),
         }
+    }
+
+    /// References to the pictures that step `mid` holds with their bytes: a move wrote them there
+    /// before the runner kept rows of pictures ([`super::step_pictures`]). The media index gets
+    /// them too, so that the reference can be read.
+    fn unrecorded_step_pictures(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        mid: &str,
+        message: &Value,
+    ) -> Result<Vec<super::descriptor::Payload>, Refusal> {
+        let mut payloads = Vec::new();
+        let mut index = Vec::new();
+        for (at, part) in message["parts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let data = &part["inlineData"];
+            let Some((mime, bytes)) = data["mimeType"].as_str().zip(
+                data["data"]
+                    .as_str()
+                    .and_then(super::descriptor::base64_bytes),
+            ) else {
+                continue;
+            };
+            payloads.push(super::descriptor::media(
+                format!("/parts/{at}/inlineData"),
+                None,
+                mime,
+                &bytes,
+            ));
+            index.push(super::media::MediaPart {
+                sha256: cortexkit_role_llm_runner::content_digest::sha256_hex(&bytes),
+                path: format!("$.parts[{at}].inlineData.data"),
+                mime: mime.to_owned(),
+                size: bytes.len() as u64,
+            });
+        }
+        let known = |part: &super::media::MediaPart| {
+            self.store
+                .snapshot(session_ref, |tx| {
+                    tx.indexed_media(&session.lineage, &part.sha256)
+                })
+                .is_ok_and(|found| found.is_some())
+        };
+        if !index.iter().all(known) {
+            self.store.write(session_ref, |tx| {
+                tx.put_media_index(&session.lineage, mid, &index)
+            })?;
+        }
+        Ok(payloads)
     }
 
     fn read_reply_method(

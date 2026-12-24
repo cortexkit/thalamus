@@ -187,6 +187,8 @@ pub const TABLES: &[(&str, Treatment, SnapshotTreatment)] =
         ("harness_runner_moved_message", SessionRef, Keep),
         // The other computer makes these from the two tables of moved messages.
         ("harness_runner_client_message", SessionRef, Local),
+        // Without its rows a step would show other parts than the ones its readers have.
+        ("harness_runner_step_picture", SessionRef, Keep),
         // Names that only the readers on this computer have seen.
         ("harness_runner_live_name", SessionRef, Local),
         (

@@ -5,7 +5,7 @@ use std::borrow::Borrow;
 use std::collections::HashMap;
 
 use cortexkit_role_compaction::part::{
-    FileMedia, OutputFormat, Part, PartBody, Seal, ToolPart, ToolStatus,
+    Attachment, AttachmentItem, FileMedia, OutputFormat, Part, PartBody, Seal, ToolPart, ToolStatus,
 };
 use cortexkit_role_compaction::read::{Entry, Role};
 use serde_json::Value;
@@ -150,7 +150,7 @@ pub(crate) fn strip_notes(row: &mut Value, notes: &[&str]) {
 /// CANCELED (the turn was stopped) and INTERRUPTED (`CortexStepStatus`).
 const ENDED_UNANSWERED: [u64; 3] = [4, 6, 12];
 
-/// The response to each call among `rows`, by the step that made the call and the call's id:
+/// The `functionResponse` to each call among `rows`, by the step that made the call and the call's id:
 /// null for a call that ended without one, which the agent stores as a tool step without a
 /// result. The id alone doesn't name a call: a chat moved here may use one again in a later
 /// step, as OpenCode 2's models do, and each call then has the response that follows it.
@@ -167,7 +167,7 @@ pub(crate) fn results<R: Borrow<Value>>(rows: &[R]) -> HashMap<(&str, &str), &Va
             } else if let Some(response) = part.get("functionResponse") {
                 let id = response["id"].as_str().unwrap_or_default();
                 if let Some(&caller) = callers.get(id) {
-                    results.insert((caller, id), &response["response"]);
+                    results.insert((caller, id), response);
                 }
             }
         }
@@ -182,6 +182,18 @@ pub(crate) fn results<R: Borrow<Value>>(rows: &[R]) -> HashMap<(&str, &str), &Va
         }
     }
     results
+}
+
+/// The picture that `data` names by reference, as a step with picture rows shows it
+/// (`crate::runner::step_pictures`).
+fn named_picture(data: &Value) -> Option<FileMedia> {
+    if data["type"] != "media_ref" {
+        return None;
+    }
+    let mut media = FileMedia::inline(data["mime"].as_str()?, data["byte_size"].as_u64());
+    media.width = data["width"].as_u64();
+    media.height = data["height"].as_u64();
+    Some(media)
 }
 
 pub(super) fn entries<R: Borrow<Value>>(
@@ -248,6 +260,8 @@ pub(crate) fn entry(
                         PartBody::Text { text: text.into() }
                     };
                     (position.as_str(), body)
+                } else if let Some(media) = part.get("inlineData").and_then(named_picture) {
+                    (position.as_str(), PartBody::File(media))
                 } else if let Some(inline) = part.get("inlineData") {
                     let mime = inline["mimeType"].as_str()?;
                     let data = inline["data"].as_str()?;
@@ -262,7 +276,8 @@ pub(crate) fn entry(
                     let call = part.get("functionCall")?;
                     let id = call["id"].as_str()?;
                     let name = call["name"].as_str()?;
-                    let (status, output) = match results.get(&(mid, id)) {
+                    let result = results.get(&(mid, id)).copied();
+                    let (status, output) = match result.map(|result| &result["response"]) {
                         None => (ToolStatus::Running, None),
                         Some(response) => match response["output"].as_str() {
                             Some(output) if response["error"].is_null() => {
@@ -292,6 +307,19 @@ pub(crate) fn entry(
                         tool = tool
                             .with_output_bytes(output.len() as u64)
                             .with_output(output);
+                    }
+                    let pictures: Vec<Attachment> = result
+                        .and_then(|result| result["parts"].as_array())
+                        .into_iter()
+                        .flatten()
+                        .enumerate()
+                        .filter_map(|(at, picture)| {
+                            let media = named_picture(&picture["inlineData"])?;
+                            Some(Attachment::new(at.to_string(), AttachmentItem::File(media)))
+                        })
+                        .collect();
+                    if !pictures.is_empty() {
+                        tool = tool.with_attachments(pictures);
                     }
                     (id, PartBody::Tool(tool))
                 };

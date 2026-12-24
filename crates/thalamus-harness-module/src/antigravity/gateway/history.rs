@@ -16,9 +16,11 @@ use cortexkit_compaction_view::tags::tag_prefix;
 use cortexkit_role_compaction::read::Role;
 use serde_json::{json, Map, Value};
 
+use crate::antigravity::history::pictures::Mark;
 use crate::neutral::{antigravity::StepNames, plan::HostPlan};
 
 pub(crate) mod checkpoint;
+pub(crate) mod pictures;
 pub(crate) mod tail;
 
 /// Google's documented value for a call whose real signature is gone: it takes the place
@@ -32,6 +34,18 @@ const SKIP_SIGNATURE: &str = "skip_thought_signature_validator";
 pub struct Step {
     pub idx: i64,
     pub body: Value,
+    /// The pictures the step names, which its body doesn't show.
+    pub pictures: Vec<Mark>,
+}
+
+impl From<super::super::history::Sent> for Step {
+    fn from(step: super::super::history::Sent) -> Self {
+        Self {
+            idx: step.idx,
+            body: step.body,
+            pictures: step.pictures,
+        }
+    }
 }
 
 impl Step {
@@ -49,12 +63,16 @@ pub enum Known {
         idx: i64,
         mid: String,
         parts: Vec<Option<String>>,
+        /// The pictures the step names.
+        pictures: Vec<Mark>,
     },
     /// The tool steps answering the model item just before it: for each `functionResponse`,
-    /// the step's id and the call it answers. `last` is the newest of the steps.
+    /// the step's id and the call it answers, and the step's number and the pictures it names.
+    /// `last` is the newest of the steps.
     Results {
         last: i64,
         results: Vec<(String, String)>,
+        pictures: Vec<(i64, Vec<Mark>)>,
     },
     /// The notice a resumed agent adds to its next request ([`NOTICE_PREFIX`]), or its word
     /// that it threw a reply away ([`ERROR_PREFIX`]). The reader serves the step the agent
@@ -97,7 +115,7 @@ fn starts_with(item: &Value, prefix: &str) -> bool {
 /// Whether `item` can't be the stored step because the agent threw that reply away.
 fn passes_over(item: &Value, step: &Step) -> bool {
     super::super::history::thrown_away(&step.body)
-        && !(item["role"] == "model" && paired_parts(item, "model", &step.body).is_ok())
+        && !(item["role"] == "model" && paired_parts(item, "model", step).is_ok())
 }
 
 impl Known {
@@ -208,6 +226,7 @@ pub fn pair(items: &[Value], all: &[Step]) -> Result<Option<Pairing>, String> {
         }
         if is_results(item) {
             let mut results = Vec::new();
+            let mut pictures = Vec::new();
             let mut last = -1;
             for response in parts(item) {
                 let Some(step) = steps.next() else {
@@ -230,9 +249,14 @@ pub fn pair(items: &[Value], all: &[Step]) -> Result<Option<Pairing>, String> {
                     .as_str()
                     .ok_or_else(|| format!("tool step {} names no call", step.idx))?;
                 results.push((step.mid(), call.to_owned()));
+                pictures.push((step.idx, step.pictures.clone()));
                 last = step.idx;
             }
-            known.push(Known::Results { last, results });
+            known.push(Known::Results {
+                last,
+                results,
+                pictures,
+            });
             continue;
         }
         let kind = match item["role"].as_str() {
@@ -250,7 +274,7 @@ pub fn pair(items: &[Value], all: &[Step]) -> Result<Option<Pairing>, String> {
                     && stored_parts(&step.body).iter().any(
                         |part| matches!(part, Stored::Text { text, .. } if text.contains(NOTICE_PREFIX)),
                     )
-                    && paired_parts(item, kind, &step.body).is_ok()
+                    && paired_parts(item, kind, step).is_ok()
             })
         {
             known.push(Known::Notice);
@@ -268,8 +292,9 @@ pub fn pair(items: &[Value], all: &[Step]) -> Result<Option<Pairing>, String> {
         known.push(Known::Entry {
             idx: step.idx,
             mid: step.mid(),
-            parts: paired_parts(item, kind, &step.body)
+            parts: paired_parts(item, kind, step)
                 .map_err(|why| format!("item {at} and step {}: {why}", step.idx))?,
+            pictures: step.pictures.clone(),
         });
     }
     let through = known.iter().rev().find_map(Known::last_idx);
@@ -285,9 +310,15 @@ pub fn pair(items: &[Value], all: &[Step]) -> Result<Option<Pairing>, String> {
 /// What each of `item`'s parts is in the stored step, by the id the neutral mapping gives
 /// that part, in order: each text after the stored texts, each image after the stored
 /// files, each call after the stored calls. A prompt's text carries the agent's wrapper,
-/// so it must hold the stored text; a reply's text must equal it.
-fn paired_parts(item: &Value, kind: &str, body: &Value) -> Result<Vec<Option<String>>, String> {
-    let stored = stored_parts(body);
+/// so it must hold the stored text; a reply's text must equal it. A message's pictures follow
+/// its text, and the step can hold them outside its body.
+fn paired_parts(item: &Value, kind: &str, step: &Step) -> Result<Vec<Option<String>>, String> {
+    let stored = stored_parts(&step.body);
+    let first = parts(&step.body)
+        .iter()
+        .filter(|part| part.get("inlineData").is_none())
+        .count();
+    let mut named = (first..first + step.pictures.len()).map(|at| at.to_string());
     let mut texts = stored
         .iter()
         .filter(|part| matches!(part, Stored::Text { .. }));
@@ -313,10 +344,11 @@ fn paired_parts(item: &Value, kind: &str, body: &Value) -> Result<Vec<Option<Str
             }
             paired.push(Some(id.clone()));
         } else if part.get("inlineData").is_some() {
-            let Some(Stored::File { id }) = files.next() else {
-                return Err("the item has more images than the step".into());
+            let id = match files.next() {
+                Some(Stored::File { id }) if step.pictures.is_empty() => Some(id.clone()),
+                _ => named.next(),
             };
-            paired.push(Some(id.clone()));
+            paired.push(Some(id.ok_or("the item has more images than the step")?));
         } else if let Some(call) = part.get("functionCall") {
             let Some(Stored::Call { id, name }) = calls.next() else {
                 return Err("the item has more calls than the step".into());
@@ -595,6 +627,7 @@ fn rendered_entry(
     let mut prefixed = HashSet::new();
     let mut first_call_dropped = false;
     let mut calls_seen = 0;
+    let mut uploads = Vec::new();
     for (part, id) in parts_of(item).iter().zip(known) {
         let is_call = part.get("functionCall").is_some();
         let first_call = is_call && calls_seen == 0;
@@ -605,6 +638,7 @@ fn rendered_entry(
         };
         if dropped.contains(id.as_str()) {
             first_call_dropped |= first_call;
+            uploads.extend(pictures::upload(part));
             continue;
         }
         match parts.get(id.as_str()) {
@@ -632,6 +666,9 @@ fn rendered_entry(
     }
     let mut item = item.clone();
     item["parts"] = Value::Array(kept);
+    for file in uploads {
+        pictures::leave_out_upload(&mut item, &file);
+    }
     Ok(Some(item))
 }
 
@@ -783,6 +820,7 @@ fn rendered_result(
     }
     let (own, _) = crate::neutral::antigravity::without_notes(&text, &known);
     text.truncate(own.len());
+    let mut attachments = None;
     for replace in &plan_part.replace {
         match replace.field.as_str() {
             "output" => {
@@ -792,6 +830,7 @@ fn rendered_result(
                     .ok_or("the plan replaces output with something that isn't text")?
                     .to_owned();
             }
+            "attachments" => attachments = Some(&replace.value),
             "delivered" => {}
             field if field.starts_with("input.") => {}
             field => return Err(format!("the plan replaces tool result field {field}")),
@@ -823,6 +862,9 @@ fn rendered_result(
         }
     }
     *response = kept;
+    if let Some(kept) = attachments {
+        pictures::keep(&mut part["functionResponse"], kept)?;
+    }
     Ok(part)
 }
 
@@ -1033,6 +1075,66 @@ impl HistoryRender {
     }
 }
 
+fn step_refused(code: &str) -> super::Refusal {
+    super::Refusal::new(
+        hyper::StatusCode::BAD_REQUEST,
+        COMPACTION_REFUSED,
+        format!("the session's compaction refused the step ({code})"),
+    )
+}
+
+impl HistoryRender {
+    /// Put the pictures of a request right that goes out without a view over it
+    /// ([`pictures`]). Its last `own` items are the agent's own words and no stored steps.
+    async fn show_pictures(
+        &self,
+        body: &mut Value,
+        session: &super::Session,
+        own: usize,
+    ) -> Result<(), super::Refusal> {
+        let Some(items) = body["contents"].as_array_mut() else {
+            return Ok(());
+        };
+        if !pictures::any(items) {
+            return Ok(());
+        }
+        let steps = items.len().saturating_sub(own);
+        let items = &mut items[..steps];
+        let started = tokio::time::Instant::now();
+        let named = loop {
+            let found = match self
+                .compaction
+                .tail_steps(session, tail::slots(items))
+                .await
+            {
+                Ok(steps) => pictures::unplanned(items, &steps),
+                Err(why) => Err(why),
+            };
+            match found {
+                Ok(Some(known)) => {
+                    break pictures::name(&*self.compaction, session, items, &known).await
+                }
+                found if started.elapsed() >= NEWEST_WAIT => {
+                    break Err(match found {
+                        Err(why) => why,
+                        _ => "the request's items don't match the stored steps".into(),
+                    })
+                }
+                _ => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+            }
+        };
+        if let Err(why) = named {
+            // Without a view the model can go on without the large pictures. The limits below
+            // still hold.
+            tracing::warn!(target: "antigravity", session = %session.session_ref, reason = %why,
+                "a request goes out with its pictures as the agent wrote them");
+        }
+        let mut rode = true;
+        pictures::finish(&*self.compaction, session, body, &mut rode).await?;
+        Ok(())
+    }
+}
+
 /// Whether the agent sent its own summary in place of its history: after its checkpoint
 /// it opens the history with a `<CONTEXT_SUMMARY>` user item.
 pub(crate) fn summarized(items: &[Value]) -> bool {
@@ -1109,6 +1211,10 @@ impl super::Render for HistoryRender {
             }
         }
         if class != super::RequestClass::Planner {
+            if class == super::RequestClass::Checkpoint {
+                // The agent asks for its summary with the history, and then the request itself.
+                self.show_pictures(&mut request.body, session, 1).await?;
+            }
             return Ok(request);
         }
         let thinking = thinking_mode(&request.body);
@@ -1118,15 +1224,12 @@ impl super::Render for HistoryRender {
             Err(why) => return Err(self.refuse(session, why).await),
         };
         let mut step = match self.compaction.step(session, thinking).await {
-            Ok(None) => return Ok(request),
-            Ok(Some(step)) => step,
-            Err(code) => {
-                return Err(super::Refusal::new(
-                    hyper::StatusCode::BAD_REQUEST,
-                    COMPACTION_REFUSED,
-                    format!("the session's compaction refused the step ({code})"),
-                ))
+            Ok(None) => {
+                self.show_pictures(&mut request.body, session, 0).await?;
+                return Ok(request);
             }
+            Ok(Some(step)) => step,
+            Err(code) => return Err(step_refused(&code)),
         };
         // A view that cuts at the border names the last closed message. This conversation never
         // had it, so nothing of what the agent sends is cut.
@@ -1151,10 +1254,16 @@ impl super::Render for HistoryRender {
             Ok(paired) => paired,
             Err(why) => return Err(self.refuse(session, why).await),
         };
+        if pictures::any(items) {
+            if let Err(why) = pictures::name(&*self.compaction, session, items, &known).await {
+                return Err(self.refuse(session, why).await);
+            }
+        }
         // A view edit this request can't take is reported to the runner, which then serves
         // the view without that part's edits, and after a second failure without the view.
         let mut round = 0;
-        let rendered = loop {
+        let mut rode = false;
+        loop {
             let rendered = render(
                 items,
                 &known,
@@ -1165,7 +1274,34 @@ impl super::Render for HistoryRender {
                 &step.names,
             );
             let failed = match rendered {
-                Ok(rendered) => break rendered,
+                Ok(rendered) => {
+                    request.body["contents"] = Value::Array(rendered);
+                    let checked =
+                        pictures::finish(&*self.compaction, session, &mut request.body, &mut rode)
+                            .await?;
+                    if matches!(checked, pictures::Checked::Send) {
+                        break;
+                    }
+                    // The new view may cut further on, but never further back.
+                    match self.compaction.step(session, thinking).await {
+                        Ok(Some(next))
+                            if next.cut.as_deref().and_then(|cut| next.names.index(cut)) >= cut =>
+                        {
+                            step = next;
+                            continue;
+                        }
+                        Ok(_) => {
+                            return Err(self
+                                .refuse(
+                                    session,
+                                    "the view for a request with fewer pictures doesn't fit it"
+                                        .into(),
+                                )
+                                .await)
+                        }
+                        Err(code) => return Err(step_refused(&code)),
+                    }
+                }
                 Err(failed) => failed,
             };
             let moved = match (&failed.edit, step.view_version) {
@@ -1197,16 +1333,9 @@ impl super::Render for HistoryRender {
                             .to_owned(),
                     )
                     .await),
-                Err(code) => {
-                    return Err(super::Refusal::new(
-                        hyper::StatusCode::BAD_REQUEST,
-                        COMPACTION_REFUSED,
-                        format!("the session's compaction refused the step ({code})"),
-                    ))
-                }
+                Err(code) => return Err(step_refused(&code)),
             }
-        };
-        request.body["contents"] = Value::Array(rendered);
+        }
         request.reported_prompt_cap = Some(REPORTED_PROMPT_CAP);
         Ok(request)
     }

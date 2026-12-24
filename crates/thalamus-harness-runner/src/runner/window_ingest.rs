@@ -323,6 +323,9 @@ impl Runner {
                     if facts.continues_turn {
                         entry.turn = false;
                     }
+                    if facts.pictures.is_some() {
+                        entry.pictures.clone_from(&facts.pictures);
+                    }
                 }
             }
         }

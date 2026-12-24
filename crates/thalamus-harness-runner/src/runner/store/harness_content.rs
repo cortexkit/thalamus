@@ -206,6 +206,20 @@ pub trait HarnessContent: Send + Sync {
     fn thinking(&self, _message: &Value) -> Result<Option<String>, String> {
         Ok(None)
     }
+    /// The pictures of step `message`, a body that this reader gave, as its host reports them
+    /// when the runner takes the step in. For a step that the runner hasn't taken in yet, so
+    /// that a compaction provider reads it as it will stay. Only Antigravity's steps have any.
+    fn step_pictures(
+        &self,
+        _message: &Value,
+    ) -> Result<Option<crate::runner::step_pictures::StepPictures>, String> {
+        Ok(None)
+    }
+    /// The bytes of the picture at `place` among those of step `mid`. `None` when the store
+    /// has them no longer.
+    fn step_picture(&self, _mid: &str, _place: usize) -> Result<Option<Vec<u8>>, String> {
+        Ok(None)
+    }
     /// [`Self::messages`], awaited instead of blocking the calling thread. A harness read
     /// over HTTP (OpenCode 2's) runs on its own runtime and is awaited here. By default
     /// the read happens before the answer is returned, which suits a local file read.

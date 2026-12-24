@@ -753,10 +753,19 @@ impl AntigravityHost {
             Some(steer) => (&steer.text, &written),
             None => (resume.as_ref().unwrap_or(&turn.text), &turn.sent),
         };
+        let mut content = vec![json!({"type":"text","text":text})];
+        // A turn that goes on after a restart has its message, and its pictures, already.
+        let message = match steer {
+            Some(steer) => Some(&steer.id),
+            None => resume.is_none().then_some(&turn.id),
+        };
+        if let Some(message) = message {
+            content.extend(self.pictures_sent_with(message)?);
+        }
         let prompt = turn
             .live
             .acp
-            .prompt(turn.native, text, sent, move |update| {
+            .prompt(turn.native, content, sent, move |update| {
                 let _ = send.send(update);
             });
         tokio::pin!(prompt);
@@ -878,7 +887,14 @@ impl AntigravityHost {
                         .checked_sub(first)
                         .ok_or("Antigravity index is unordered")?,
                 )?;
-                let replacement = batch(record.lineage.clone(), [point]);
+                let pictures = step_pictures(&session.journal, &point)?;
+                let mut replacement = batch(record.lineage.clone(), [point]);
+                if let Some(facts) = pictures {
+                    replacement.steps.push(Step {
+                        step_facts: vec![facts],
+                        ..Default::default()
+                    });
+                }
                 runner
                     .replace_after_prefix(
                         &session.reference,
@@ -973,23 +989,30 @@ impl AntigravityHost {
                 } else {
                     0
                 };
+                let mut facts = step_pictures(&session.journal, &body)?;
+                let mut own = std::borrow::Cow::Borrowed(&body);
+                if let Some(found) = facts.as_ref().and_then(|facts| facts.pictures.as_ref()) {
+                    found.leave_out_lines(own.to_mut());
+                }
                 if turn
                     .as_ref()
                     .is_some_and(|turn| idx > turn.floor && turn.ending().is_none())
                 {
-                    tool_steps.extend(stored_tools(&body, notes));
+                    tool_steps.extend(stored_tools(&own, notes));
                 }
                 if submit_active && body["kind"] == "tool" {
                     if let Some(submit_step) =
                         tools::stored_submit(&session.journal, session.native, idx, &body)?
                     {
-                        step_facts.push(StepFacts {
-                            mid: session.journal.names().mid(idx),
-                            submit_step: Some(submit_step),
-                            ..Default::default()
-                        });
+                        facts
+                            .get_or_insert_with(|| StepFacts {
+                                mid: session.journal.names().mid(idx),
+                                ..Default::default()
+                            })
+                            .submit_step = Some(submit_step);
                     }
                 }
+                step_facts.extend(facts);
                 // The agent marks a reply that Google cut before its first word as failed and
                 // asks again.
                 // Its request was answered all the same, and says why the reply ended.
@@ -1330,6 +1353,23 @@ pub(super) fn matches_prompt(row: &Value, text: &str) -> bool {
     row["kind"] == "prompt" && row["parts"][0]["text"] == text
 }
 
+impl AntigravityHost {
+    /// The pictures sent with message `id`, in the sender's order, as the agent takes them.
+    fn pictures_sent_with(&self, id: &DeliveryId) -> Result<Vec<Value>, String> {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let runner = self.runner().ok_or("the runner isn't attached")?;
+        let files = runner
+            .delivery_uploads(&id.0)
+            .map_err(|error| format!("a message's pictures couldn't be read: {error}"))?;
+        Ok(files
+            .into_iter()
+            .map(|(mime, bytes)| {
+                json!({"type":"image","mimeType":mime,"data":STANDARD.encode(bytes)})
+            })
+            .collect())
+    }
+}
+
 async fn wait_for_refusal(refusal: &mut TerminalRefusal) {
     if let Some(signal) = refusal {
         if signal.wait_for(Option::is_some).await.is_ok() {
@@ -1363,6 +1403,15 @@ impl Session {
 
 pub(super) fn digest(value: &Value) -> String {
     crate::runner::store::harness_content::entry_digest(value)
+}
+
+/// What the runner keeps of the pictures of step `body`.
+fn step_pictures(journal: &history::Journal, body: &Value) -> Result<Option<StepFacts>, String> {
+    Ok(journal.pictures(body)?.map(|pictures| StepFacts {
+        mid: body["id"].as_str().unwrap_or_default().to_owned(),
+        pictures: Some(pictures),
+        ..Default::default()
+    }))
 }
 
 fn batch(lineage: String, bodies: impl IntoIterator<Item = Value>) -> Batch {

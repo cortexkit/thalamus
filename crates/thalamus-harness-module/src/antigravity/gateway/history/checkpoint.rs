@@ -4,6 +4,7 @@
 use super::{parts, tail, Step};
 use crate::antigravity::history::{self, Journal};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 
 const PREFIX: &str = "Thalamus keeps the conversation in its own view. [ck-view:";
 
@@ -114,17 +115,26 @@ pub(in crate::antigravity) fn restore(
     // carries every message, so all of them go back.
     let mut after = cut.unwrap_or(-1);
     while after < anchored {
-        let mut rows = journal.page(after)?;
+        let page = journal.sent_page(after)?;
+        let pictured: HashSet<i64> = page
+            .iter()
+            .filter(|step| !step.pictures.is_empty())
+            .map(|step| step.idx)
+            .collect();
+        let mut rows: Vec<_> = page.into_iter().map(|step| (step.idx, step.body)).collect();
         rows.retain(|(idx, _)| *idx < checkpoint);
         if rows.is_empty() {
             return Err("checkpoint history is incomplete".into());
         }
         verify(&rows)?;
-        for (idx, body) in rows {
+        for (idx, mut body) in rows {
             if !history::written(&body) || !journal.all_left_out_between(after, idx)? {
                 return Err("checkpoint history has a gap or unfinished step".into());
             }
             after = idx;
+            if pictured.contains(&idx) {
+                journal.add_sent_pictures(idx, &mut body)?;
+            }
             append(&mut before, body)?;
         }
     }

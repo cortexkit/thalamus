@@ -160,6 +160,9 @@ pub(super) async fn serve(
                 super::history::COMPACTION_UNAVAILABLE | super::history::COMPACTION_REFUSED => {
                     Some(super::history::run_error())
                 }
+                super::history::pictures::MEDIA_TOO_LARGE => {
+                    refusal.run_error.clone().map(|error| *error)
+                }
                 _ => None,
             };
             if let Some(error) = ending {
@@ -302,7 +305,7 @@ pub(super) async fn serve(
                 }
             };
             let mut kept = keeping.answering();
-            let observe = move |value: &Value, finish| {
+            let observe = move |value: &serde_json::Value, finish| {
                 attempt.observe(value, finish);
                 if let Some(kept) = &mut kept {
                     kept.observe(value, finish);

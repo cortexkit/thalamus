@@ -91,6 +91,10 @@ const PRE_TOOL_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("runner/store/pre_tool.sql"),
 }];
+const STEP_PICTURE_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: include_str!("runner/store/step_pictures.sql"),
+}];
 /// Agent moves: cut, reply and freeze state, the receiver's staging journal and pending
 /// runner records, and the session-ref stream cursors.
 /// They first ship in the same build, so they share one chain.
@@ -109,7 +113,7 @@ const AGENT_DATA_MIGRATIONS: &[Migration] = &[Migration {
 
 pub const LEGACY_LEDGER: &str = "harness_ledger";
 
-pub const CHAINS: [(&str, &[Migration]); 25] = [
+pub const CHAINS: [(&str, &[Migration]); 26] = [
     (
         thalamus_high_water::NAMESPACE,
         thalamus_high_water::MIGRATIONS,
@@ -147,6 +151,7 @@ pub const CHAINS: [(&str, &[Migration]); 25] = [
     ("thalamus_closed_parts", CLOSED_PART_MIGRATIONS),
     ("thalamus_client_messages", CLIENT_MESSAGE_MIGRATIONS),
     ("thalamus_pre_tool", PRE_TOOL_MIGRATIONS),
+    ("thalamus_step_pictures", STEP_PICTURE_MIGRATIONS),
 ];
 
 pub fn migrate(store: &SqliteStore) -> Result<(), VerifyError> {

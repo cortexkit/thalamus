@@ -52,6 +52,10 @@ use thalamus_harness::{
 use tokio::sync::{watch, Mutex as AsyncMutex, OnceCell};
 use uuid::Uuid;
 
+/// The picture types that every model behind the agent takes. The agent itself hands on any type
+/// unchecked, and Google refuses a request that holds one it doesn't know.
+pub(super) const PICTURE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/webp"];
+
 pub(crate) struct Tools {
     pub server: Arc<mcp::Server>,
     pub url: String,
@@ -1277,8 +1281,24 @@ impl Host for AntigravityHost {
     fn needs_settled_predecessor(&self) -> bool {
         true
     }
-    fn accepts_upload(&self, _mime: &str) -> bool {
-        false
+    fn accepts_upload(&self, mime: &str) -> bool {
+        PICTURE_TYPES.contains(&mime)
+    }
+    /// The runner refuses pictures of any other type before anything is sent.
+    async fn model_input(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        model: &crate::management::OpenModel,
+    ) -> Result<cortexkit_role_llm_runner::read::HeadInput, crate::Error> {
+        if !self.serves_provider(&model.provider) {
+            return Ok(cortexkit_role_llm_runner::read::HeadInput::new("unknown"));
+        }
+        Ok(serde_json::from_value(json!({
+            "attachments": "yes",
+            "modalities": ["text", "image"],
+            "mime_types": PICTURE_TYPES,
+        }))?)
     }
     fn serves_provider(&self, provider: &str) -> bool {
         provider == "google"

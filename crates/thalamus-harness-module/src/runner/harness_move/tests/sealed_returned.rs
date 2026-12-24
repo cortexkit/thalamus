@@ -28,6 +28,7 @@ fn turn_of(stay: &str, turn: usize) -> [AntigravityStep; PER_TURN] {
             call,
             output: Some(format!("{stay} output {turn}.")),
             error: None,
+            media: Vec::new(),
             at_ms,
         },
         reply(format!("{stay} answer {turn}."), Vec::new()),

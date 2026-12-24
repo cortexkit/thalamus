@@ -6,7 +6,7 @@
 use super::descriptor::{Decoder, STEP};
 use super::history::{STEP_DONE, STEP_ERROR};
 use super::prompt_text;
-use crate::runner::move_hosts::{AntigravityCall, AntigravityStep};
+use crate::runner::move_hosts::{AntigravityCall, AntigravityMedia, AntigravityStep};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 /// The agent's step types (its `CortexStepType`), as the history reader maps them.
@@ -58,17 +58,7 @@ pub(super) fn encode(decoder: &Decoder, step: &AntigravityStep) -> Result<Encode
                 if !text.is_empty() {
                     prompt = prompt.text("user_response", &prompt_text::to_agent(text))?;
                 }
-                for item in media {
-                    let data = STANDARD
-                        .decode(&item.data)
-                        .map_err(|error| format!("moved media isn't base64: {error}"))?;
-                    prompt = prompt.child("media", "", |media| {
-                        media
-                            .text_or("mime_type", 1, &item.mime)?
-                            .bytes_or("inline_data", 2, &data)
-                    })?;
-                }
-                Ok(prompt)
+                with_media(prompt, media)
             })?
         }
         AntigravityStep::Model { text, calls, .. } => {
@@ -82,7 +72,12 @@ pub(super) fn encode(decoder: &Decoder, step: &AntigravityStep) -> Result<Encode
                 Ok(reply)
             })?
         }
-        AntigravityStep::Tool { output, error, .. } => match error {
+        AntigravityStep::Tool {
+            output,
+            error,
+            media,
+            ..
+        } => match error {
             Some(error) => {
                 let kind = message_kind(decoder, STEP, "error")?;
                 let message = Message::new(decoder, kind)
@@ -93,7 +88,8 @@ pub(super) fn encode(decoder: &Decoder, step: &AntigravityStep) -> Result<Encode
             }
             None => payload.child("generic", "", |generic| {
                 generic.child("result", "", |result| {
-                    result.text("result", output.as_deref().unwrap_or_default())
+                    let result = result.text("result", output.as_deref().unwrap_or_default())?;
+                    with_media(result, media)
                 })
             })?,
         },
@@ -105,6 +101,25 @@ pub(super) fn encode(decoder: &Decoder, step: &AntigravityStep) -> Result<Encode
         error: error_bytes,
         payload: payload.out,
     })
+}
+
+/// `message` with `items` in its `media` field, each holding its bytes: nothing else of the
+/// chat has them.
+fn with_media<'d>(
+    mut message: Message<'d>,
+    items: &[AntigravityMedia],
+) -> Result<Message<'d>, String> {
+    for item in items {
+        let data = STANDARD
+            .decode(&item.data)
+            .map_err(|error| format!("moved media isn't base64: {error}"))?;
+        message = message.child("media", "", |media| {
+            media
+                .text_or("mime_type", 1, &item.mime)?
+                .bytes_or("inline_data", 2, &data)
+        })?;
+    }
+    Ok(message)
 }
 
 fn message_kind<'d>(decoder: &'d Decoder, kind: &str, name: &str) -> Result<&'d str, String> {

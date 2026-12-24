@@ -185,6 +185,7 @@ impl EntryCodec for Pi {
             // Pi writes an entry once, whole: a reply when its step has ended.
             finished_at: created.filter(|_| settled),
             turn: true,
+            pictures: None,
         }
     }
 

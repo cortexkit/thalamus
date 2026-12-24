@@ -10,6 +10,7 @@ use super::layouts::Layouts;
 use super::prompt_text;
 use super::resume;
 use crate::neutral::antigravity::StepNames;
+use crate::runner::step_pictures::StepPictures;
 use crate::runner::store::harness_content::HarnessContent;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -21,11 +22,16 @@ use std::sync::{Arc, RwLock};
 
 pub(super) const PAGE: usize = 32;
 const MAX_STEP: i64 = 16 * 1024 * 1024;
+/// The agent's type of a step holding a message that a person or the runner sent.
+const PROMPT_STEP: u64 = 14;
 /// The agent's type of a step holding a model's reply.
 const MODEL_STEP: i64 = 15;
+/// The agent's type of a step holding a tool's result.
+const TOOL_STEP: u64 = 132;
 const CONVERSATIONS: &str = ".gemini/antigravity-cli/conversations";
 
 mod kept;
+pub(super) mod pictures;
 #[cfg(test)]
 mod thinking_tests;
 
@@ -70,6 +76,15 @@ struct Stored {
     idx: i64,
     kind: u64,
     body: Value,
+    /// The pictures that the step names, in stored order.
+    pictures: Vec<pictures::Mark>,
+}
+
+/// A stored step for the gateway, which has to know the pictures a request holds for it.
+pub(super) struct Sent {
+    pub idx: i64,
+    pub body: Value,
+    pub pictures: Vec<pictures::Mark>,
 }
 
 pub(super) struct Journal {
@@ -114,11 +129,13 @@ impl Journal {
     /// original: its digest differs from the one recorded when the step was stored.
     fn row(&self, saved: &kept::Saved<'_>, idx: i64, payload: &[u8]) -> Result<Stored, String> {
         let read = |payload: &[u8]| -> Result<Stored, String> {
-            let kind = self.decoder.step(payload)?.number("type");
+            let step = self.decoder.step(payload)?;
+            let body = body(self.names.mid(idx), payload, &step)?;
             Ok(Stored {
                 idx,
-                kind: kind.unwrap_or_default(),
-                body: body(self.names.mid(idx), payload, &self.decoder)?,
+                kind: step.number("type").unwrap_or_default(),
+                pictures: pictures::marks(&step, idx),
+                body,
             })
         };
         let stored = read(payload)?;
@@ -355,15 +372,37 @@ impl Journal {
         bound: i64,
         count: usize,
     ) -> Result<Vec<(i64, Value)>, String> {
-        let Some(connection) = self.open()? else {
-            return Ok(Vec::new());
-        };
-        let saved = kept::Saved::new(&self.kept);
-        let steps = self.select(&connection, &saved, predicate, from, bound, count)?;
+        let steps = self.steps(predicate, from, bound, count)?;
         Ok(steps
             .into_iter()
             .map(|step| (step.idx, step.body))
             .collect())
+    }
+
+    fn steps(
+        &self,
+        predicate: &str,
+        from: i64,
+        bound: i64,
+        count: usize,
+    ) -> Result<Vec<Stored>, String> {
+        let Some(connection) = self.open()? else {
+            return Ok(Vec::new());
+        };
+        let saved = kept::Saved::new(&self.kept);
+        self.select(&connection, &saved, predicate, from, bound, count)
+    }
+
+    /// [`Self::page`], with the pictures that each step names.
+    pub(super) fn sent_page(&self, after: i64) -> Result<Vec<Sent>, String> {
+        let steps = self.steps(IN_ORDER, after, i64::MAX, PAGE)?;
+        Ok(steps.into_iter().map(Sent::from).collect())
+    }
+
+    /// [`Self::before`], with the pictures that each step names.
+    pub(super) fn sent_before(&self, before: i64, floor: i64) -> Result<Vec<Sent>, String> {
+        let steps = self.steps(NEWEST_FIRST, before, floor, PAGE)?;
+        Ok(steps.into_iter().map(Sent::from).collect())
     }
 
     pub fn point(&self, idx: i64) -> Result<Option<Value>, String> {
@@ -408,25 +447,8 @@ impl Journal {
     /// payload if the agent emptied it. Read apart from the body, which can't gain a member
     /// ([`Self::response_id`]).
     fn thinking_of(&self, idx: i64, digest: &str) -> Result<Option<String>, String> {
-        let Some(connection) = self.open()? else {
+        let Some(payload) = self.sealed_payload(idx, digest)? else {
             return Ok(None);
-        };
-        let stored: Option<Vec<u8>> = connection
-            .query_row(
-                "SELECT step_payload FROM steps WHERE idx=?1 AND length(step_payload)<=?2",
-                [idx, MAX_STEP],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|error| error.to_string())?;
-        let sealed = |payload: &Vec<u8>| format!("{:x}", Sha256::digest(payload)) == digest;
-        let payload = match stored {
-            Some(payload) if sealed(&payload) => payload,
-            Some(_) => match kept::Saved::new(&self.kept).payload(idx)?.filter(sealed) {
-                Some(payload) => payload,
-                None => return Ok(None),
-            },
-            None => return Ok(None),
         };
         let step = self.decoder.step(&payload)?;
         Ok(step
@@ -434,6 +456,43 @@ impl Journal {
             .and_then(|reply| reply.text("thinking"))
             .filter(|text| !text.is_empty())
             .map(str::to_owned))
+    }
+
+    fn stored_payload(&self, idx: i64) -> Result<Option<Vec<u8>>, String> {
+        let Some(connection) = self.open()? else {
+            return Ok(None);
+        };
+        connection
+            .query_row(
+                "SELECT step_payload FROM steps WHERE idx=?1 AND length(step_payload)<=?2",
+                [idx, MAX_STEP],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())
+    }
+
+    /// The payload of step `idx` whose SHA-256 is `digest`: the stored one, or the saved one
+    /// if the agent emptied the step.
+    fn sealed_payload(&self, idx: i64, digest: &str) -> Result<Option<Vec<u8>>, String> {
+        let sealed = |payload: &Vec<u8>| format!("{:x}", Sha256::digest(payload)) == digest;
+        match self.stored_payload(idx)? {
+            Some(payload) if sealed(&payload) => Ok(Some(payload)),
+            Some(_) => Ok(kept::Saved::new(&self.kept).payload(idx)?.filter(sealed)),
+            None => Ok(None),
+        }
+    }
+
+    /// The payload that step `idx` is read from: the stored one, or the saved one if the agent
+    /// emptied the step.
+    fn newest_payload(&self, idx: i64) -> Result<Option<Vec<u8>>, String> {
+        let Some(payload) = self.stored_payload(idx)? else {
+            return Ok(None);
+        };
+        if self.decoder.step(&payload)?.number("status") != Some(STEP_CLEARED) {
+            return Ok(Some(payload));
+        }
+        kept::Saved::new(&self.kept).payload(idx)
     }
 
     /// How many model steps the agent finished after step `after` and before step `before`.
@@ -453,12 +512,7 @@ impl Journal {
     }
 
     pub fn page(&self, after: i64) -> Result<Vec<(i64, Value)>, String> {
-        self.bodies(
-            "WHERE idx > ?1 AND idx < ?2 ORDER BY idx LIMIT ?3",
-            after,
-            i64::MAX,
-            PAGE,
-        )
+        self.bodies(IN_ORDER, after, i64::MAX, PAGE)
     }
 
     pub fn newest(&self, count: usize) -> Result<Vec<(i64, Value)>, String> {
@@ -472,6 +526,17 @@ impl Journal {
     }
 }
 
+impl From<Stored> for Sent {
+    fn from(step: Stored) -> Self {
+        Self {
+            idx: step.idx,
+            body: step.body,
+            pictures: step.pictures,
+        }
+    }
+}
+
+const IN_ORDER: &str = "WHERE idx > ?1 AND idx < ?2 ORDER BY idx LIMIT ?3";
 const NEWEST_FIRST: &str = "WHERE idx < ?1 AND idx > ?2 ORDER BY idx DESC LIMIT ?3";
 
 fn is_trigger(body: &Value, left_out: &BTreeSet<String>) -> bool {
@@ -582,6 +647,14 @@ impl HarnessContent for Reader {
         self.journal.thinking(message)
     }
 
+    fn step_pictures(&self, message: &Value) -> Result<Option<StepPictures>, String> {
+        self.journal.step_pictures(message)
+    }
+
+    fn step_picture(&self, mid: &str, place: usize) -> Result<Option<Vec<u8>>, String> {
+        self.journal.step_picture(mid, place)
+    }
+
     fn transcript_after(
         &self,
         after: Option<&str>,
@@ -622,6 +695,17 @@ impl HarnessContent for Journal {
         match (step, message["stepDigest"].as_str()) {
             (Some(idx), Some(digest)) => self.thinking_of(idx, digest),
             _ => Ok(None),
+        }
+    }
+
+    fn step_pictures(&self, message: &Value) -> Result<Option<StepPictures>, String> {
+        self.pictures(message)
+    }
+
+    fn step_picture(&self, mid: &str, place: usize) -> Result<Option<Vec<u8>>, String> {
+        match self.names.index(mid) {
+            Some(idx) => self.picture(idx, place),
+            None => Ok(None),
         }
     }
 
@@ -700,8 +784,8 @@ fn tool_response(step: &Message<'_>) -> Option<Value> {
     Some(json!({"output":output}))
 }
 
-fn body(mid: String, payload: &[u8], decoder: &Decoder) -> Result<Value, String> {
-    let step = decoder.step(payload)?;
+/// The body of the step that `payload` holds and `step` decodes, as message `mid`.
+fn body(mid: String, payload: &[u8], step: &Message<'_>) -> Result<Value, String> {
     let metadata = step.named("metadata");
     let created = timestamp(metadata.as_ref().and_then(|m| m.named("created_at")));
     let finished = timestamp(metadata.as_ref().and_then(|m| m.named("completed_at")));
@@ -712,7 +796,7 @@ fn body(mid: String, payload: &[u8], decoder: &Decoder) -> Result<Value, String>
     let mut tool_name = "";
     let mut trajectory = "";
     let (kind, role) = match step.number("type") {
-        Some(14) => {
+        Some(PROMPT_STEP) => {
             let prompt = step
                 .named("user_input")
                 .ok_or("Antigravity user input has no payload")?;
@@ -753,7 +837,7 @@ fn body(mid: String, payload: &[u8], decoder: &Decoder) -> Result<Value, String>
             }
             ("model", "model")
         }
-        Some(132) => {
+        Some(TOOL_STEP) => {
             let call = metadata.as_ref().and_then(|m| m.named("tool_call"));
             if let Some((id, name)) = call.as_ref().and_then(call_info) {
                 instance = id;
@@ -763,7 +847,7 @@ fn body(mid: String, payload: &[u8], decoder: &Decoder) -> Result<Value, String>
                     .and_then(|m| m.named("source_trajectory_step_info"))
                     .and_then(|source| source.text("trajectory_id"))
                     .unwrap_or_default();
-                if let Some(response) = tool_response(&step) {
+                if let Some(response) = tool_response(step) {
                     parts.push(
                         json!({"functionResponse":{"id":id,"name":name,"response":response}}),
                     );
@@ -855,12 +939,18 @@ pub(super) fn finished_turn(body: &Value) -> bool {
 
 #[cfg(test)]
 pub(super) fn read_step(payload: &[u8], decoder: &Decoder) -> Value {
-    body(mid(0), payload, decoder).unwrap()
+    let step = decoder.step(payload).unwrap();
+    body(mid(0), payload, &step).unwrap()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// How many of the agent's picture files this thread has read.
+        pub(super) static FILES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     fn recorded_step(name: &str, index: i64) -> Value {
         // These steps come from Antigravity 1.5.29 end-to-end tests with a local upstream.
@@ -876,12 +966,9 @@ mod tests {
             .map(decode)
             .collect::<Vec<_>>()
             .join(&0);
-        body(
-            mid(index),
-            &decode(&fixture[name]),
-            &Decoder::from_binary(&descriptors).unwrap(),
-        )
-        .unwrap()
+        let decoder = Decoder::from_binary(&descriptors).unwrap();
+        let payload = decode(&fixture[name]);
+        body(mid(index), &payload, &decoder.step(&payload).unwrap()).unwrap()
     }
 
     #[test]

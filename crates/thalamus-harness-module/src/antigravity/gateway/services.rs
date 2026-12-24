@@ -241,6 +241,50 @@ pub trait Compaction: Send + Sync {
         items: &mut Vec<serde_json::Value>,
         cut: Option<i64>,
     ) -> Result<(), String>;
+    /// What the runner keeps of the pictures of step `idx`. `None` for a step without any, and
+    /// for one that the runner took in before it kept them.
+    async fn pictures_of(
+        &self,
+        _session: &Session,
+        _idx: i64,
+    ) -> Result<Option<crate::runner::step_pictures::StepPictures>, String> {
+        Ok(None)
+    }
+
+    /// The type and the bytes of picture `place` of step `idx`, `None` when they are gone or
+    /// aren't the ones the runner took in.
+    async fn picture(
+        &self,
+        _session: &Session,
+        _idx: i64,
+        _place: usize,
+    ) -> Option<(String, Vec<u8>)> {
+        None
+    }
+
+    /// The media limits the model catalog names for the session's model.
+    async fn media_limits(&self, _session: &Session) -> Option<serde_json::Value> {
+        None
+    }
+
+    /// The pictures an earlier request of the session left out for a limit, each with the note
+    /// that stands for it.
+    async fn media_notes(&self, _session: &Session) -> Vec<serde_json::Value> {
+        Vec::new()
+    }
+
+    /// Ask the runner what to leave out of a request that is over a media limit.
+    async fn media_step_ask(
+        &self,
+        _session: &Session,
+        _ask: &serde_json::Value,
+    ) -> serde_json::Value {
+        serde_json::Value::Null
+    }
+
+    /// A request was refused because it can't be brought under the media limit `limit`.
+    async fn media_refused(&self, _session: &Session, _limit: Option<&str>) {}
+
     /// A planner request was refused for its compaction (`why`): never sent, so its run
     /// ends `compaction_unavailable`.
     async fn refused(&self, session: &Session, why: &str);

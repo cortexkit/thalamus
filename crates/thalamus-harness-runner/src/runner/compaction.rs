@@ -1112,7 +1112,7 @@ impl Runner {
             self.transcript_reads_from_start
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        match host.transcript_after(&session.key, &handle.id, after).await {
+        let rows = match host.transcript_after(&session.key, &handle.id, after).await {
             Ok(rows) => Ok(rows),
             Err(thalamus_harness::read_surface::ReadError::Unsupported) => {
                 let reader = self
@@ -1130,7 +1130,50 @@ impl Runner {
             Err(error) => Err(unavailable(format!(
                 "the host's transcript is unreadable: {error:?}"
             ))),
+        };
+        if session.harness != crate::runner::host::ANTIGRAVITY {
+            return rows;
         }
+        match rows? {
+            Some(rows) => self
+                .with_step_pictures(session_ref, session, rows)
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// `rows` with the pictures that readers get on them ([`super::step_pictures`]). A step the
+    /// runner hasn't taken in yet has no rows of pictures. The provider would get it changed
+    /// later, so the harness's reader says what it will show.
+    fn with_step_pictures(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        mut rows: Vec<Row>,
+    ) -> Result<Vec<Row>, Refusal> {
+        let (reader, new) = self.store.read(session_ref, |tx| {
+            let mut new = rows.len();
+            for (at, row) in rows.iter().enumerate().rev() {
+                let mid = row["id"].as_str().unwrap_or_default();
+                if tx.entry_ordinal(&session.lineage, mid)?.is_some() {
+                    break;
+                }
+                new = at;
+            }
+            tx.show_step_pictures(
+                rows[..new]
+                    .iter_mut()
+                    .filter(|row| row["role"] == "user")
+                    .map(std::sync::Arc::make_mut),
+            )?;
+            Ok((tx.content_reader()?, new))
+        })?;
+        for row in rows[new..].iter_mut().filter(|row| row["role"] == "user") {
+            if let Some(pictures) = reader.step_pictures(row).map_err(unavailable)? {
+                pictures.show(std::sync::Arc::make_mut(row));
+            }
+        }
+        Ok(rows)
     }
 
     /// `rows` as numbered entries. Read as `window` says: the window's entries continue
