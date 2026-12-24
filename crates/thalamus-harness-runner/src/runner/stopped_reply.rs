@@ -101,6 +101,17 @@ impl Runner {
         if let Some(facts) = &reply.facts {
             super::window_ingest::fill_step_facts(&mut entry.run_facts, facts);
         }
+        // A Claude Code message doesn't say in its body whether it was finished. The gateway
+        // knows, but not once the module has restarted since. Then the answer's row does: a
+        // finished one has the reason it ended for.
+        let facts = &mut entry.run_facts;
+        if session.harness == super::host::CLAUDE_CODE
+            && facts.finish.is_none()
+            && facts.step_timing.is_none()
+        {
+            facts.completed_step = false;
+            facts.errored = true;
+        }
         // Not a stopped reply, whatever the host took it for: it has its answer.
         if entry.run_facts.completed_step {
             return Ok(false);

@@ -680,6 +680,34 @@ async fn a_reply_that_no_stop_cut_or_that_is_known_stays() {
     );
 }
 
+/// A Claude Code answer whose request nobody watched to its end, because the module restarted
+/// after the stop: one without the reason it ended for is unfinished and goes, and one with
+/// it stays.
+#[tokio::test]
+async fn an_answer_stopped_before_a_restart_is_told_by_its_missing_reason() {
+    for finish in [None, Some("end_turn")] {
+        let rig = Rig::on(fixture_for_harness_move(host::OPENCODE2, host::CLAUDE_CODE)).await;
+        let mut session = rig.f.runner.session(&rig.key).unwrap().unwrap();
+        session.harness = host::CLAUDE_CODE.into();
+        let store = &rig.f.runner.store;
+        store
+            .write(&rig.key, |tx| tx.put_session(&session, 1_000_000))
+            .unwrap();
+        rig.stop();
+        let body = json!({"role": "assistant", "content": [{"type": "text", "text": "Half"}]});
+        let facts = StepFacts {
+            mid: REPLY.into(),
+            provider: "anthropic".into(),
+            model: "claude-opus-4-5".into(),
+            input_tokens: Some(7),
+            finish_reason: finish.map(str::to_owned),
+            ..Default::default()
+        };
+        let dropped = rig.drop_reply(REPLY, &body, Some(facts), &[REPLY]).await;
+        assert_eq!(dropped, finish.is_none(), "{finish:?}");
+    }
+}
+
 /// A reader keeps the words it had. It hears neither that the message finished nor that it
 /// is taken back, gets no more of it, and learns from the run's end that nothing follows.
 #[tokio::test]

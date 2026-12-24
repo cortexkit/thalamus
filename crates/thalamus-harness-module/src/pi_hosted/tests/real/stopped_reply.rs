@@ -117,7 +117,8 @@ async fn real_pi_a_stopped_reply_is_neither_shown_nor_sent() {
     )]));
     // The list counts whether or not cut runs are resumed after a restart.
     runner.set_resume_after_restart(false);
-    let mut stored = 0;
+    // The rig's own first turn.
+    let mut stored = 2;
     for (at, prompt, interrupts) in [
         (0, "STOP_HALF_WAY first", false),
         (1, "STOP_HALF_WAY_CALL second", false),
@@ -190,9 +191,10 @@ async fn real_pi_a_stopped_reply_is_neither_shown_nor_sent() {
                 .any(|event| event["type"] == "display_reset" || event["mid"] == mid.as_str()),
             "{events:#?}"
         );
-        // Each round leaves its two prompts and one answer.
+        // The rig's own first turn, and then two prompts and one answer of each round.
         let round = ["user", "user", "assistant"];
-        let wanted: Vec<&str> = round.iter().copied().cycle().take(3 * at + 2).collect();
+        let rounds = round.iter().copied().cycle().take(3 * at + 2);
+        let wanted: Vec<&str> = ["user", "assistant"].into_iter().chain(rounds).collect();
         let (roles, text) = sent(&rig, &format!("Another way {at}."));
         assert_eq!(roles, wanted, "{text}");
         assert_unmentioned(&text);
