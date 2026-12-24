@@ -87,9 +87,9 @@ impl Job {
     /// does after `within`.
     async fn end(&self, within: Duration) -> Option<Reply> {
         let mut ended = self.ended.subscribe();
-        let reply = tokio::time::timeout(within, ended.wait_for(Option::is_some)).await;
-        let reply = reply.ok()?.ok()?.clone();
-        reply
+        let waited = tokio::time::timeout(within, ended.wait_for(Option::is_some)).await;
+        let reply = waited.ok()?.ok()?;
+        reply.clone()
     }
 }
 

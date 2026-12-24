@@ -486,7 +486,6 @@ impl Copy<'_> {
             .prepare_cached(&format!("SELECT {columns} FROM main.\"{table}\" {filter}"))?;
         let names: Vec<_> = read
             .column_names()
-            .into_iter()
             .map(|name| format!("\"{}\"", name.replace('"', "\"\"")))
             .collect();
         let mut write = self.to.prepare_cached(&format!(
