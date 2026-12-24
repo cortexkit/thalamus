@@ -3876,6 +3876,7 @@ impl Runner {
                 Some(session) => self.host_for(session).ok(),
                 None => self.hosts.get(binding.harness()),
             };
+            let sends = method == ops::SESSION_SEND && !provider_notice;
             host.is_some_and(|host| {
                 host.held_classification(key) != host::HeldClassification::Attached
                     && host.holder_managed(
@@ -3883,6 +3884,8 @@ impl Runner {
                             .as_ref()
                             .and_then(|session| session.content.as_ref()),
                     )
+                    // Nothing of such a host is on its way back: the send is what starts it.
+                    && !(sends && host.program_waits())
             })
         };
         if held_recovering {

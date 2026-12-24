@@ -892,15 +892,32 @@ async fn own_program(prefix: &Path, person: &Path) {
             computer.serves().await == json!([])
         })
         .await;
-    // A chat needs it again. This computer has no version list to fetch the plugins by.
+    // The next message needs it again. This computer has no version list to fetch the
+    // plugins by, so the first try only says so.
+    let third = send("third", "Still there?", CLAUDE);
     let refused = computer
-        .call(
-            &binding,
-            "session.send",
-            send("third", "Still there?", CLAUDE),
-        )
-        .await;
+        .call(&binding, "session.send", third.clone())
+        .await
+        .unwrap_err();
     eprintln!("without the plugins: {refused:?}");
+    assert_eq!(refused.code, "transient", "{refused:?}");
+    by_hand::real_sign_ins(computer.live.programs.store(), "2.6.7+2", keep_on_loopback);
+    computer.completes(&binding, third).await;
+
+    // The same when the module was restarted since the removal.
+    computer
+        .until("the second removal waits only for reads", async || {
+            computer.remove().await.is_ok()
+        })
+        .await;
+    computer.restart().await;
+    row(&computer).await;
+    by_hand::real_sign_ins(computer.live.programs.store(), "2.6.7+3", keep_on_loopback);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(computer.pid().await, None, "nobody needed it");
+    computer
+        .completes(&binding, send("fourth", "Once more.", CLAUDE))
+        .await;
     assert_eq!(contents(person), theirs, "something of theirs was changed");
     computer.live.running.shutdown().await;
 }

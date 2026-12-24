@@ -71,6 +71,9 @@ pub struct StandInHost {
     /// What a look for the program answers, for a host that looks for one. `not_installed`
     /// goes before it.
     pub program: Mutex<Option<Option<super::program_refusal::NoProgram>>>,
+    /// While set, nothing runs because nobody has asked for the program. The first work that
+    /// needs it ends that.
+    pub program_waits: AtomicBool,
     /// How often work was admitted that needs the program.
     pub program_needed: std::sync::atomic::AtomicUsize,
     /// While set, a launch reports the session as one it found rather than created, as a
@@ -280,6 +283,7 @@ impl StandInHost {
             refuse: Mutex::default(),
             not_installed: AtomicBool::new(false),
             program: Mutex::default(),
+            program_waits: AtomicBool::new(false),
             program_needed: Default::default(),
             found: std::sync::atomic::AtomicBool::new(false),
             refuse_record: Mutex::default(),
@@ -738,9 +742,15 @@ impl host::Host for StandInHost {
     }
     fn program_needed(&self) {
         self.program_needed.fetch_add(1, Ordering::SeqCst);
+        if self.program_waits.swap(false, Ordering::SeqCst) {
+            *self.held_classification.lock().unwrap() = host::HeldClassification::Attached;
+        }
+    }
+    fn program_waits(&self) -> bool {
+        self.program_waits.load(Ordering::SeqCst)
     }
     fn reads_through_program(&self) -> bool {
-        self.not_installed.load(Ordering::SeqCst)
+        self.not_installed.load(Ordering::SeqCst) || self.program.lock().unwrap().is_some()
     }
     fn has_configured_model(&self) -> bool {
         self.configured_model.load(Ordering::SeqCst)

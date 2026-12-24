@@ -1183,7 +1183,7 @@ pub trait Host: std::any::Any + Send + Sync {
     /// Work that needs this host's program was admitted. A host that starts nothing until
     /// somebody asks for it may start from here on.
     fn program_needed(&self) {}
-    /// Whether this host starts nothing because nobody has asked for it yet, although there
+    /// Whether nothing of this host runs because nobody has asked for it yet, although there
     /// is a program.
     fn program_waits(&self) -> bool {
         false

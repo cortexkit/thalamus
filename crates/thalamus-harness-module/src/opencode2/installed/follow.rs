@@ -180,6 +180,12 @@ impl Opencode2Host {
         }
     }
 
+    /// Whether both servers are proven gone, whatever started them.
+    pub(in crate::opencode2) fn none_runs(&self) -> bool {
+        self.servers()
+            .all(|server| super::running::gone(&self.data_root, server.role.holder_id()))
+    }
+
     /// Wait until nothing keeps the installed versions any more. A holder's process keeps one
     /// until it has exited, which is a moment after its server's end is proven, and the
     /// removal would be refused for that with both servers stopped already.

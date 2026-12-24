@@ -3905,6 +3905,7 @@ impl Host for Opencode2Host {
         self.installed
             .as_ref()
             .is_some_and(|source| source.programs.own_opencode().waits())
+            && self.none_runs()
     }
 
     fn reads_through_program(&self) -> bool {

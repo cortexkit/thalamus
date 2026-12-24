@@ -180,7 +180,7 @@ impl Running {
     }
 }
 
-fn gone(root: &Path, holder: &str) -> bool {
+pub(super) fn gone(root: &Path, holder: &str) -> bool {
     let path = record::record_path(&thalamus_holder::holders_dir(root), holder);
     // A record that can't be read proves nothing about the server it names.
     match record::read_record(&path) {

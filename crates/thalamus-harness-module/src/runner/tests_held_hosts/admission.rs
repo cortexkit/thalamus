@@ -455,3 +455,27 @@ async fn an_unresolved_host_without_its_program_names_the_missing_program() {
     let refusal = f.call(&owner(), "session.send", params).await.unwrap_err();
     assert_eq!(refusal.code, "transient", "{refusal:?}");
 }
+
+/// The person has the program, and removed only what was set up for it. Nothing brings the
+/// host back by itself then, so the next message has to.
+#[tokio::test]
+async fn a_send_starts_an_unresolved_host_that_only_waits_to_be_needed() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let f = held_fixture();
+    answered(&f).await;
+    *f.host.held_classification.lock().unwrap() = HeldClassification::NotClassified;
+    *f.host.program.lock().unwrap() = Some(None);
+    f.host.program_waits.store(true, SeqCst);
+    // Other work doesn't start it, and is told why it can't be done.
+    let refusal = f
+        .call(&owner(), "harness.host_start", json!({"send_id": "start"}))
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "harness_not_installed", "{refusal:?}");
+    assert_eq!(f.host.program_needed.load(SeqCst), 0);
+
+    let params = send("still there?", "after-removal");
+    let reply = f.call(&owner(), "session.send", params).await.unwrap();
+    assert!(!reply["run_id"].is_null(), "{reply}");
+    assert_eq!(f.host.program_needed.load(SeqCst), 1);
+}
