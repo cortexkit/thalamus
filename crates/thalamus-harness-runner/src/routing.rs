@@ -54,6 +54,8 @@ pub(crate) const CAPACITY_WAIT_ENDED: &str =
 /// the daemon before routing read the request, the relay's own reply wait running out,
 /// an unreadable answer, or the module failing to read its own admission records.
 pub(crate) const SELECTION_UNAVAILABLE: &str = "account_selection_unavailable";
+/// Routing's word that it can't answer anything yet, while it starts or loads a new model list.
+const NOT_READY: &str = "routing_not_ready";
 
 /// The shortest and longest wait between two asks while routing doesn't answer a run
 /// that holds no account yet. The wait starts at the shortest and doubles on each ask
@@ -292,6 +294,10 @@ impl CallFailure {
     /// a refusal with no code, which the caller reads as unavailable too.
     fn into_account_error(self) -> AccountForError {
         match self {
+            // It weighed nothing yet, so this is no refusal of the request.
+            Self::Refused(body) if body["code"] == NOT_READY => {
+                AccountForError::Away(NOT_READY.to_owned())
+            }
             Self::Refused(body) => AccountForError::Refused(body),
             Self::Daemon(body) => {
                 AccountForError::Away(body["code"].as_str().unwrap_or("unknown").to_owned())
@@ -694,7 +700,8 @@ struct Counters {
 enum AccountForError {
     NoRouter,
     Unavailable,
-    /// The daemon refused the call before routing saw it, with this code.
+    /// The daemon refused the call before routing saw it, with this code, or routing isn't
+    /// ready to answer yet.
     Away(String),
     /// Routing's own refusal body; null when the call got no readable answer.
     Refused(Value),
@@ -2484,8 +2491,8 @@ impl Relay {
             ),
             Ok(Err(AccountForError::Away(code))) => {
                 tracing::debug!(target: "routing", session_ref = session, run_id = run, provider, model,
-                    daemon_code = %code,
-                    "the daemon refused the account request before routing saw it; no account was weighed, and the plugin is told no refusal");
+                    code = %code,
+                    "routing couldn't take the account request yet; no account was weighed, and the plugin is told no refusal");
                 (
                     "unavailable",
                     &counters.unavailable,
@@ -3675,7 +3682,10 @@ impl Sent {
                 duplicate: answer["observation"]["duplicate"] == true,
             },
             Ok(Err(CallFailure::Refused(refusal))) => match refusal["code"].as_str() {
-                Some(code) if retry_class(code, &refusal["detail"]) != RetryClass::Permanent => {
+                Some(code)
+                    if code == NOT_READY
+                        || retry_class(code, &refusal["detail"]) != RetryClass::Permanent =>
+                {
                     Self::Away(code.to_owned())
                 }
                 Some(code) => Self::Refused {

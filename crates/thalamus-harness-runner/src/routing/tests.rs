@@ -921,8 +921,15 @@ async fn a_daemon_refusal_of_the_account_call_is_routing_away_never_a_refusal() 
         assert_eq!(selection.refusal(false), None, "{code}");
         assert_eq!(selection.admission.choice(), Value::Null, "{code}");
     }
-    // Routing's own refusal is still one, once it answers again.
+    // Routing says it itself while it starts or loads a new model list.
     *fake.account_daemon.lock().unwrap() = None;
+    *fake.answer.lock().unwrap() = Err(json!({"code":"routing_not_ready","detail":{}}));
+    let selection = relay
+        .select("s", "r", "anthropic", "opus", None, None, None, || 100)
+        .await;
+    assert_eq!(selection.admission, Admission::Unavailable("routing_away"));
+    assert_eq!(selection.refusal(false), None);
+    // Routing's own refusal is still one, once it answers again.
     *fake.answer.lock().unwrap() = Err(json!({"code":"account_pool_exhausted","detail":null}));
     let selection = relay
         .select("s", "r", "anthropic", "opus", None, None, None, || 100)
