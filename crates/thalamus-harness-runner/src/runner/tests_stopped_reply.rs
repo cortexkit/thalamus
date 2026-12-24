@@ -112,7 +112,7 @@ impl Rig {
         let recorded = self
             .f
             .runner
-            .record_new_tool_call(&self.key, &call, Some(mid), None)
+            .record_new_tool_call(&self.key, &call, Some(mid), None, None)
             .unwrap();
         assert!(matches!(recorded, NewCall::Recorded(_)));
     }

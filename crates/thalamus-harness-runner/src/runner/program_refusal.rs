@@ -143,7 +143,7 @@ impl Runner {
             .ok()
             .and_then(|reference| Some((self.session(&reference).ok()??, reference)));
         let named = |host: &dyn host::Host, refusal: Refusal| match host.setup_trouble() {
-            Some(trouble) => Refusal::new(refusal.code, &trouble, refusal.detail),
+            Some(trouble) => Refusal::new(&refusal.code, &trouble, refusal.detail),
             None => refusal,
         };
         let Some((session, reference)) = session else {

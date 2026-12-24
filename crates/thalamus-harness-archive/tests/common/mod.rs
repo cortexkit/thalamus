@@ -106,7 +106,8 @@ pub fn snapshot(root: &Path) -> BTreeMap<PathBuf, (SystemTime, Vec<u8>)> {
             if item.file_type().unwrap().is_dir() {
                 walk(root, &path, out);
             } else {
-                let mut stamp = item.metadata().unwrap().modified().unwrap();
+                // Asked of the file: a folder on Windows can know an older time than its file.
+                let mut stamp = fs::metadata(&path).unwrap().modified().unwrap();
                 // On Windows nobody can read the file that a writer holds its lock on, and its
                 // time can still change after the lock was taken.
                 const LOCK_VIOLATION: i32 = 33;
