@@ -1171,7 +1171,10 @@ async fn a_package_made_by_hand_goes_to_every_harness_with_its_facts() {
         )
         .await;
         let page = page.unwrap();
-        assert_eq!(page["messages"][0]["model"], "acme/large-1", "{to}: {page}");
+        assert_eq!(
+            page["messages"][0]["row"]["model"], "acme/large-1",
+            "{to}: {page}"
+        );
     }
 }
 

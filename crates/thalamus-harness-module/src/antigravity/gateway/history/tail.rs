@@ -164,9 +164,7 @@ pub(super) fn align(items: &[Value], steps: &[Step], cut: i64) -> Result<Option<
     }
     // A view that cuts right before a reply the agent threw away keeps that reply. The request
     // carries it as little as the ones further on.
-    found
-        .unsent
-        .extend(between.map(|step| step.mid()));
+    found.unsent.extend(between.map(|step| step.mid()));
     if padding {
         found.known.insert(0, Known::Padding);
     }
