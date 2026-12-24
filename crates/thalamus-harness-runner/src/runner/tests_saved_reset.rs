@@ -529,9 +529,10 @@ async fn a_gateway_request_never_goes_back_to_a_refusing_account_without_a_wait(
             ),
             "the run must end on its account's limit"
         );
-        // Nothing went out on the answer, so routing can give its place to somebody else.
+        // Nothing went out on the answer, so routing can give its place to somebody else. A
+        // continued run keeps the admission that it was served under, until it ends.
         let mut count = 1;
-        while fake.observations(count).await[count - 1]["terminal_reason"] != "not_sent" {
+        while !typed && fake.observations(count).await[count - 1]["terminal_reason"] != "not_sent" {
             count += 1;
         }
 

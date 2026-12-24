@@ -3,7 +3,7 @@ use cortexkit_role_llm_runner::{errors, ops};
 use rig::*;
 use serde::Deserialize;
 use serde_json::value::RawValue;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 mod rig;
 
@@ -282,6 +282,66 @@ async fn a_fork_during_the_chats_answer_goes_without_that_answer() {
         appended(&base, &sent),
         json!([user("Q?"), model("Meanwhile."), user("R?")])
     );
+}
+
+/// Taking the base needs a moment, in which the chat goes on. What it does after the moment the
+/// fork was asked for isn't in the base: neither the end of an answer nor a newer request.
+#[tokio::test]
+async fn a_base_has_nothing_that_the_chat_did_after_the_fork_was_asked_for() {
+    // A moment with whole milliseconds between it and everything around it.
+    async fn moment() -> u64 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let now = crate::now().0;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        now
+    }
+    let rig = Rig::new().await;
+    let (reply, release) = held("Still ", "writing.");
+    let turn = rig.turn(reply);
+    tokio::pin!(turn);
+    let during_the_answer = tokio::select! {
+        _ = &mut turn => panic!("the chat's turn ended early"),
+        at = async {
+            rig.google.wait_for(1).await;
+            moment().await
+        } => at,
+    };
+    release.notify_one();
+    turn.await;
+    let after_the_answer = moment().await;
+    rig.turn(says("A later turn.")).await;
+
+    let lane = rig.module.host.fork_lane().unwrap();
+    for (name, at, answered) in [
+        ("during", during_the_answer, false),
+        ("after", after_the_answer, true),
+        ("newest", moment().await, true),
+    ] {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let base = lane.wait_base(&rig.reference, at, deadline).await.unwrap();
+        let path = rig.folder.join(name);
+        lane.save_base(&base, &path, "head", name).unwrap();
+        let saved = ForkBase::load(&path, "head", name).unwrap();
+        assert_eq!(saved.answer_joins(), answered, "{name}");
+        // The chat's second request repeats the prompt that followed the first answer.
+        let body = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+        assert_eq!(body.contains("Go on 0."), name == "newest", "{name}");
+    }
+}
+
+/// The requests kept as bases for side questions hold a chat's whole prompt, so they are dropped
+/// when the chat is deleted.
+#[tokio::test]
+async fn a_deleted_chat_leaves_none_of_its_requests_in_memory() {
+    let rig = Rig::new().await;
+    rig.turn(says("Notes read.")).await;
+    let lane = rig.module.host.fork_lane().unwrap();
+    assert!(lane.has_base(&rig.reference));
+    let chat = rig.module.runner.session(&rig.reference).unwrap().unwrap();
+    let id = thalamus_harness::contract::SessionId(chat.session.clone());
+    let host: &dyn crate::runner::host::Host = &*rig.module.host;
+    assert!(host.delete_recorded(&chat.key, &id, &chat.launch).await);
+    assert!(!lane.has_base(&rig.reference));
 }
 
 #[tokio::test]

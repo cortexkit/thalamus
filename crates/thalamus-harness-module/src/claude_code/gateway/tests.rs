@@ -149,6 +149,9 @@ struct Sessions {
     /// What the session's requests are rendered from; `None` sends them as written.
     rendering: Mutex<Option<Rendering>>,
     exact_output_limit: Mutex<Option<u64>>,
+    /// The run's exact limit from the next question after a usage limit on, as routing's
+    /// answer to it can lower the limit.
+    limit_of_next_account: Mutex<Option<u64>>,
     /// The compaction step's answer on a session that compacts; `None` for one that
     /// doesn't.
     step: Mutex<Option<Result<crate::neutral::plan::HostPlan, String>>>,
@@ -274,6 +277,9 @@ impl GatewaySessions for Sessions {
             .lock()
             .unwrap()
             .push(request.refused.to_vec());
+        if let Some(limit) = self.limit_of_next_account.lock().unwrap().take() {
+            *self.exact_output_limit.lock().unwrap() = Some(limit);
+        }
         self.continued.lock().unwrap().pop_front()
     }
 
@@ -2156,6 +2162,16 @@ async fn a_request_that_met_a_usage_limit_goes_out_again_on_the_account_routing_
         .map(|(_, _, limit)| limit.account.credential_id.clone())
         .collect();
     assert_eq!(limited, [ONE, TWO]);
+    // The spending limits are asked before each attempt, about the account that sends it.
+    let checked: Vec<_> = rig
+        .sessions
+        .spend_checks
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, _, credential)| credential.clone().unwrap())
+        .collect();
+    assert_eq!(checked, [ONE, TWO, ONE]);
     let last = rig.sessions.account_request_ids.lock().unwrap()[2].clone();
     let served = eventually(|| rig.sessions.routing_reports().pop()).await;
     assert_eq!(served["report"]["request_id"], last);
@@ -2182,6 +2198,84 @@ async fn a_request_that_met_a_usage_limit_goes_out_again_on_the_account_routing_
     );
     // Only the answer Claude Code got is told as the provider's answer.
     assert_eq!(rig.sessions.answered.lock().unwrap().len(), 1);
+}
+
+/// The next account may be one that costs money. A spending limit that pauses the step there
+/// keeps the request from it, and only the first attempt is billed.
+#[tokio::test]
+async fn a_spending_limit_keeps_a_limited_request_from_the_next_account() {
+    use crate::claude_code::spend_gate::Answer;
+    let rig = rig().await;
+    rig.sessions.answer([chosen("acct-1", ONE)]);
+    let next = login("acct-2", TWO);
+    rig.sessions.continued.lock().unwrap().push_back(next);
+    rig.sessions.spend_answers.lock().unwrap().extend([
+        Answer::Forward { step_token: None },
+        Answer::Pause {
+            spend_limit: spend_limit(),
+        },
+    ]);
+    rig.provider
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(usage_limit());
+    let refused = rig.send_captured(&main_requests()[0], |_| {}).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert!(String::from_utf8_lossy(&refused.body).contains("spend_limit:"));
+    assert_eq!(rig.received(), 1);
+    assert_eq!(rig.sessions.spend_pauses.lock().unwrap().len(), 1);
+    eventually(|| rig.sessions.billing_reports().pop()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let billed = rig.sessions.billing_reports();
+    assert_eq!(billed.len(), 1, "{billed:?}");
+    assert_eq!(billed[0]["credential_id"], ONE);
+}
+
+/// The next account can allow a shorter reply than the one that refused.
+#[tokio::test]
+async fn a_limited_request_goes_out_again_with_the_next_accounts_reply_limit() {
+    let rig = rig().await;
+    let captured = &main_requests()[0];
+    let value: Value = serde_json::from_str(&captured.body).unwrap();
+    let plan_text = value["system"][2]["text"].as_str().unwrap().to_owned();
+    *rig.sessions.rendering.lock().unwrap() = Some(Rendering {
+        plan_text: plan_text.clone(),
+        plan_text_from: "the test",
+        claude_version: None,
+        system: plan_text,
+        tools: Vec::new(),
+        notes: Vec::new(),
+        sends: Vec::new(),
+        answers: Vec::new(),
+        max_tokens: Some(72_000),
+        generation: Some(7),
+        effort_keeps_cache: false,
+        media_limits: None,
+        cache_ttl: None,
+        account: None,
+    });
+    rig.sessions.answer([chosen("acct-1", ONE)]);
+    let next = login("acct-2", TWO);
+    rig.sessions.continued.lock().unwrap().push_back(next);
+    *rig.sessions.exact_output_limit.lock().unwrap() = Some(41_000);
+    *rig.sessions.limit_of_next_account.lock().unwrap() = Some(23_000);
+    rig.provider
+        .replies
+        .lock()
+        .unwrap()
+        .extend([usage_limit(), default_reply()]);
+    let answer = rig.send_captured(captured, |_| {}).await;
+    assert_eq!(answer.status, StatusCode::OK);
+    let received = rig.provider.received.lock().unwrap();
+    let sent: Vec<Value> = received
+        .iter()
+        .map(|got| serde_json::from_slice(&got.body).unwrap())
+        .collect();
+    let limits: Vec<_> = sent.iter().map(|body| &body["max_tokens"]).collect();
+    assert_eq!(limits, [41_000, 23_000]);
+    assert_eq!(sent[0]["messages"], sent[1]["messages"]);
+    assert_eq!(sent[0]["system"], sent[1]["system"]);
 }
 
 /// Without an account to go on with, Claude Code gets the provider's own refusal, reported
