@@ -196,6 +196,35 @@ async fn a_request_that_never_arrived_is_sent_again() {
     call.abort();
 }
 
+/// The call's result is stored after the message came and before its provider could be asked:
+/// the call is about to take that result, so nobody asks to let it go.
+#[tokio::test(start_paused = true)]
+async fn a_call_whose_result_came_first_is_not_asked_for() {
+    let (rig, call) = held(
+        Yielding::new(Answer::NotYieldable),
+        Some(vec![Next::Refuse, accepted()]),
+    )
+    .await;
+    let asking = hand_back(&rig.provider, &rig.session.id.0, PERSON_MESSAGE);
+    while rig.yielding.release.opened.lock().unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    // Stored without waking the call, which would otherwise end at once.
+    rig.yielding.finish("msg_1/call_1", "Approved and ran.");
+    let entry = rig.yielding.late.lock().unwrap().pop().unwrap();
+    let entry = serde_json::to_string(&entry).unwrap();
+    let entry = ("event-1".to_owned(), "msg_1/call_1".to_owned(), entry);
+    rig.ledger
+        .lock()
+        .unwrap()
+        .store_late_entries("prefrontal-core", &[entry], 1)
+        .unwrap();
+    asking.await.unwrap();
+    assert!(rig.yielding.release.asked().is_empty());
+    assert_eq!(rig.yielding.release.opened.lock().unwrap().len(), 1);
+    call.abort();
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_call_that_cannot_be_let_go_is_not_asked_for() {
     let untagged = Arc::new(Yielding {

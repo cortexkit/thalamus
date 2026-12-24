@@ -162,3 +162,25 @@ async fn a_reply_cut_at_the_deadline_ends_its_run_with_an_error() {
     let read = f.call(&owner(), "session.read", json!({})).await.unwrap();
     assert!(read.to_string().contains("As far as I got"), "{read}");
 }
+
+/// OpenCode can ask for a run's first request before the runner knows that it has the prompt,
+/// also right after a run without the mode.
+#[tokio::test]
+async fn the_first_request_has_the_mode_before_the_hand_over_is_known() {
+    let f = serving(true);
+    let session = owner().session_ref().unwrap();
+    started(&f, send("first", "openai-platform")).await;
+    f.host.answer(&f.host.only(), "done");
+    f.observe(&session).await;
+    let (entered, arrived) = tokio::sync::oneshot::channel();
+    let (go_on, paused) = tokio::sync::oneshot::channel();
+    *f.host.pause_next_delivery.lock().unwrap() = Some((entered, paused));
+    let sent = persistent("second");
+    f.call(&owner(), "session.send", sent).await.unwrap();
+    arrived.await.unwrap();
+    assert_eq!(f.runner.run_start_asks(&session), Some("limit"));
+    let limits = f.runner.step_limits(&session).unwrap();
+    assert_eq!(limits["reasoning_mode"], "persistent", "{limits}");
+    go_on.send(()).unwrap();
+    f.handover_finished(&session).await;
+}

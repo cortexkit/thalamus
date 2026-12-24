@@ -100,7 +100,7 @@ async fn run_endings_share_stable_awaits_on_reads_and_replay() {
         ("cancelled", "auth_required", json!({}), None),
     ];
     for (state, code, mut error, expected) in cases {
-        // Once the time has passed, the wait is told without it.
+        // Once `next_ms` has passed, the wait is told without it.
         let mut later = expected.clone();
         if let Some(wait) = &mut later {
             wait.as_object_mut().unwrap().remove("next_ms");

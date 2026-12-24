@@ -693,6 +693,8 @@ impl HeadTools {
             .unwrap()
             .get(&map_key)
             .map(|entry| entry.hook_times.clone());
+        // Taken before the call goes out, so that no hold of it is missed.
+        let holds = self.runner.holds.subscribe();
         let starting = Starting {
             target,
             reference: reference.to_owned(),
@@ -727,11 +729,11 @@ impl HeadTools {
                     }
                 };
             self.check_keyed(starting, lane, tool, hooks, loop_ticket);
-            return Ok(self.answer_of_wait(&map_key, answer, until).await);
+            return Ok(self.answer_of_new(&map_key, answer, until, holds).await);
         }
         let sent = self.send_new(starting, lane, tool, handle, &record, None);
         match sent.await? {
-            Sent::Out => Ok(self.answer_of_wait(&map_key, answer, until).await),
+            Sent::Out => Ok(self.answer_of_new(&map_key, answer, until, holds).await),
             Sent::Not(reply) => Ok(reply),
         }
     }
@@ -977,7 +979,34 @@ impl HeadTools {
         answer: watch::Receiver<Option<Value>>,
         until: Instant,
     ) -> Option<Value> {
-        match self.settle_keyed(map_key, answer, until).await {
+        // Subscribe before the check, so a hold in between is not missed.
+        let holds = self.runner.holds.subscribe();
+        let held = answer.borrow().is_none() && self.runner.call_is_held(&map_key.0, &map_key.1);
+        self.answer_while(map_key, answer, until, holds, held).await
+    }
+
+    /// [`Self::answer_of_wait`] for a call that this request sent. `holds` was taken before
+    /// it went out, so nothing has to be read to know that it wasn't held yet.
+    async fn answer_of_new(
+        &self,
+        map_key: &(String, String),
+        answer: watch::Receiver<Option<Value>>,
+        until: Instant,
+        holds: watch::Receiver<u64>,
+    ) -> Option<Value> {
+        self.answer_while(map_key, answer, until, holds, false)
+            .await
+    }
+
+    async fn answer_while(
+        &self,
+        map_key: &(String, String),
+        answer: watch::Receiver<Option<Value>>,
+        until: Instant,
+        holds: watch::Receiver<u64>,
+        held: bool,
+    ) -> Option<Value> {
+        match self.settle_keyed(map_key, answer, until, holds, held).await {
             Settled::Answer(answer) => Some(answer),
             Settled::Pending { held: true } => Some(json!({"pending": true, "held": true})),
             Settled::Pending { held: false } => Some(json!({"pending": true})),
@@ -986,18 +1015,18 @@ impl HeadTools {
     }
 
     /// Wait up to `until` for a keyed call's answer, or until its provider holds it: the
-    /// host learns at once that the call's time limit no longer counts. A collected answer
-    /// stays in memory for [`UNCOLLECTED`] in case its durable write failed.
+    /// host learns at once that the call's time limit no longer counts. `held` says whether
+    /// it already was when `holds` was taken. A collected answer stays in memory for
+    /// [`UNCOLLECTED`] in case its durable write failed.
     async fn settle_keyed(
         &self,
         map_key: &(String, String),
         mut answer: watch::Receiver<Option<Value>>,
         until: Instant,
+        mut holds: watch::Receiver<u64>,
+        held: bool,
     ) -> Settled {
         let (reference, key) = map_key;
-        // Subscribe before the check, so a hold in between is not missed.
-        let mut holds = self.runner.holds.subscribe();
-        let held = answer.borrow().is_none() && self.runner.call_is_held(reference, key);
         let settled = loop {
             tokio::select! {
                 biased;

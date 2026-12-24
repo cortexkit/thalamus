@@ -6,7 +6,7 @@
 //! that run. A model that takes no temperature is sent none, and a value outside its range
 //! is moved to the nearest end; neither refuses the send.
 use super::{
-    provider_names::OPENAI_PLATFORM, service_tier::ServiceTier, store, Refusal, RunRecord, Runner,
+    provider_names::OPENAI_PLATFORM, service_tier::ServiceTier, Refusal, RunRecord, Runner,
     SendRecord,
 };
 use serde::{Deserialize, Serialize};
@@ -87,6 +87,15 @@ pub(super) struct OwnTerms {
 }
 
 impl OwnTerms {
+    /// What live run `run` asks of its next request, for a host that is answered before it
+    /// writes the request. A run that thinks has no temperature here: Claude takes none then.
+    pub(super) fn of(run: &RunRecord) -> Self {
+        Self {
+            temperature: of(run).filter(|_| !thinks(run)),
+            persistent: run.persistent,
+        }
+    }
+
     pub(super) fn parse(object: &serde_json::Map<String, Value>) -> Result<Self, Refusal> {
         Ok(Self {
             temperature: super::run_params::parse(object)?.temperature,
@@ -156,19 +165,6 @@ impl Runner {
         Ok(self.store.read(session_ref, |tx| {
             Ok(tx.run_state::<RunRecord>(run_id)?.and_then(|run| of(&run)))
         })?)
-    }
-
-    /// What the run asks of the request that the session's host sends next, for a host that
-    /// is answered before it writes the request. A run that thinks has no temperature here:
-    /// Claude takes none then.
-    pub(super) fn request_terms_in(&self, tx: &store::Tx<'_>) -> rusqlite::Result<OwnTerms> {
-        Ok(self
-            .admitted_run_in(tx)?
-            .filter(|run| !run.terminal())
-            .map_or_else(OwnTerms::default, |run| OwnTerms {
-                temperature: of(&run).filter(|_| !thinks(&run)),
-                persistent: run.persistent,
-            }))
     }
 }
 

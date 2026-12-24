@@ -357,7 +357,6 @@ impl Runner {
         let tool_loop = cortexkit_role_llm_runner::errors::provider_codes::TOOL_LOOP;
         let (own, (run_id, steps, cut, three_cuts, loop_stopped, exact_output)) =
             self.store.read(session_ref, |tx| {
-                let own = self.request_terms_in(tx)?;
                 let runs = tx.live_runs::<RunRecord>()?;
                 let newest =
                     |state: &str| runs.iter().rev().find(|run| run.state == state).cloned();
@@ -397,11 +396,19 @@ impl Runner {
                 let Some(run_id) = run_id else {
                     let exact =
                         routed_limits(tx, &session, None)?.exact_output(limits.max_output_tokens);
-                    return Ok((own, (None, 0, false, false, false, exact)));
+                    return Ok((Default::default(), (None, 0, false, false, false, exact)));
                 };
                 let facts = tx.run_facts(&session.lineage, &run_id)?;
                 let (three_cuts, cut) = super::cut_steps::decision(tx, &session.lineage, &run_id)?;
                 let run = tx.run_state::<RunRecord>(&run_id)?;
+                let own = match &run {
+                    Some(run) if !run.terminal() => super::temperature::OwnTerms::of(run),
+                    // Pi's newest entry can still be of the run before this one.
+                    _ => self
+                        .admitted_run_in(tx)?
+                        .as_ref()
+                        .map_or_else(Default::default, super::temperature::OwnTerms::of),
+                };
                 let loop_stopped = run.as_ref().is_some_and(|run| {
                     run.error
                         .as_ref()

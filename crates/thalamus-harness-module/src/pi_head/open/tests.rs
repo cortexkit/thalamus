@@ -354,21 +354,36 @@ async fn tools_execute_after_restart_keeps_reading_a_delayed_held_result() {
     );
     // Dropping this runtime stops its detached tool task, not just its HTTP request.
     std::thread::scope(|threads| {
-        threads.spawn(|| {
-            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-            runtime.block_on(async {
-                tokio::select! {
-                    answer = head_request(&f.endpoint, "pi-one", shim_v4::PI_TOOLS_EXECUTE, call.clone()) =>
-                        panic!("the provider still holds the call: {answer:?}"),
-                    waited = tokio::time::timeout(Duration::from_secs(10), async {
-                        while !f.endpoint.runner.tool_call_record(&reference, key).unwrap()
-                            .is_some_and(|record| record.state == CallState::Held) {
-                            tokio::time::sleep(Duration::from_millis(1)).await;
-                        }
-                    }) => waited.expect("the earlier instance must dispatch and hold the call")
-                }
-            });
-        }).join().unwrap();
+        threads
+            .spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async {
+                    // The extension learns at once that the tool's own limit no longer counts.
+                    let execute = head_request(
+                        &f.endpoint,
+                        "pi-one",
+                        shim_v4::PI_TOOLS_EXECUTE,
+                        call.clone(),
+                    );
+                    let answer = tokio::time::timeout(Duration::from_secs(10), execute)
+                        .await
+                        .expect("a held call is told at once")
+                        .unwrap();
+                    assert_eq!(answer, json!({"pending": true, "held": true}));
+                    let record = f
+                        .endpoint
+                        .runner
+                        .tool_call_record(&reference, key)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(record.state, CallState::Held);
+                });
+            })
+            .join()
+            .unwrap();
     });
     crate::native_tools::end_late_feeds(&f.endpoint.host.ledger());
     tokio::task::yield_now().await;
@@ -382,6 +397,7 @@ async fn tools_execute_after_restart_keeps_reading_a_delayed_held_result() {
             if answer["pending"] != true {
                 break answer;
             }
+            assert_eq!(answer, json!({"pending": true, "held": true}));
             path = shim_v4::PI_TOOLS_WAIT;
         }
     };

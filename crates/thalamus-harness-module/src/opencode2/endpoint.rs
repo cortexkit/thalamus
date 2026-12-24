@@ -2983,9 +2983,20 @@ mod tests {
                 let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
                 runtime.block_on(async {
                     let endpoint = endpoint_for(&f);
+                    if case == RestartReply::Held {
+                        // The plugin learns at once that the tool's own limit no longer counts.
+                        let execute = endpoint.exchange(endpoint.token(), TOOLS_EXECUTE, call.clone());
+                        let (status, answer) = tokio::time::timeout(Duration::from_secs(10), execute)
+                            .await
+                            .expect("a held call is told at once");
+                        assert_eq!(status, StatusCode::OK, "{answer}");
+                        assert_eq!(answer, json!({"pending": true, "held": true}));
+                        assert_eq!(f.runner.tool_call_record(&reference, key).unwrap().unwrap().state, outstanding);
+                        return;
+                    }
                     tokio::select! {
                         answer = endpoint.exchange(endpoint.token(), TOOLS_EXECUTE, call.clone()) =>
-                            panic!("the provider still holds the call: {answer:?}"),
+                            panic!("the call has no answer yet: {answer:?}"),
                         waited = tokio::time::timeout(Duration::from_secs(10), async {
                             while !f.runner.tool_call_record(&reference, key).unwrap()
                                 .is_some_and(|record| record.state == outstanding)
@@ -3038,6 +3049,9 @@ mod tests {
                 assert_eq!(status, StatusCode::OK, "{answer}");
                 if answer["pending"] != true {
                     break answer;
+                }
+                if case == RestartReply::Held {
+                    assert_eq!(answer, json!({"pending": true, "held": true}));
                 }
             }
         };
