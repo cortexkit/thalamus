@@ -137,6 +137,8 @@ pub mod steps;
 mod stop_all;
 pub(crate) mod stopped_reply;
 pub use stopped_reply::StoppedReply;
+#[cfg(any(test, feature = "test-seams"))]
+pub use stopped_reply::KEEPS_STOPPED_REPLIES;
 pub mod store;
 mod tag_read;
 mod temperature;
@@ -200,6 +202,8 @@ mod tests_reply_method;
 mod tests_result_cut;
 #[cfg(test)]
 mod tests_steer_before_start;
+#[cfg(test)]
+mod tests_stopped_reply;
 #[cfg(test)]
 mod tests_tag_read;
 #[cfg(test)]
@@ -2086,6 +2090,12 @@ pub struct SessionRecord {
     /// keeps them in its own transcript.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     excluded_message_ids: std::collections::BTreeSet<String>,
+    /// Those of `excluded_message_ids` that a stop left out, written with them
+    /// ([`stopped_reply`]): the unfinished reply of a stopped run, and a harness's own
+    /// sentence about the stop. What a restart left behind keeps its ordinal in the window
+    /// the compaction provider reads; what a stop left out never has one.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    stopped_message_ids: std::collections::BTreeSet<String>,
     pub owner: Owner,
     /// True when the daemon stamped this session's own scope as a head scope: the
     /// session is a long-lived agent a person talks to. The routing relay tells the

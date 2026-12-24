@@ -45,13 +45,21 @@ const MEMBERS: &[Member] = &[
     Member::new::<Option<plan_notes::NotedSurface>>(&["change", "noted"], false),
     Member::new::<Vec<usize>>(&["change", "replayed_notes"], false),
     LEFT_OUT,
+    STOPPED,
 ];
 
-/// What a restart left behind in the harness's own store, which every read leaves out. It
-/// travels only for Antigravity: its reader is told what to leave out
-/// (`HarnessContent::leaves_out`), so without this a moved chat would show it.
+/// What the session leaves out of the messages in the harness's own store. It travels whole
+/// for Antigravity: its reader is told what to leave out (`HarnessContent::leaves_out`), so
+/// without this a moved chat would show it. Of the other harnesses' lists only what is in
+/// [`STOPPED`] travels.
 const LEFT_OUT: Member =
     Member::new::<std::collections::BTreeSet<String>>(&["excluded_message_ids"], false);
+
+/// The messages that a stop left out: the harness still stores them after the move, and no
+/// request may carry them. A receiver from before this member refuses a chat that has any: it
+/// would show them and number the messages after them otherwise.
+const STOPPED: Member =
+    Member::new::<std::collections::BTreeSet<String>>(&["stopped_message_ids"], false);
 
 const MEDIA_SIZE_BOUNDARY: Member = Member::new::<u64>(&["media_size_boundary"], false);
 
@@ -90,10 +98,13 @@ fn set(record: &mut Map<String, Value>, path: &[&str], value: Option<&Value>) {
 pub(super) fn portable(record: &Value) -> Map<String, Value> {
     let mut copy = Map::new();
     for &Member { path, .. } in members() {
-        if path == LEFT_OUT.path && record["harness"] != crate::runner::host::ANTIGRAVITY {
-            continue;
-        }
-        set(&mut copy, path, field(record, path));
+        let from = if path == LEFT_OUT.path && record["harness"] != crate::runner::host::ANTIGRAVITY
+        {
+            STOPPED.path
+        } else {
+            path
+        };
+        set(&mut copy, path, field(record, from));
     }
     copy
 }

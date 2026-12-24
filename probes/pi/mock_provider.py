@@ -16,6 +16,9 @@ sent, and answers from markers in the newest user text:
 - `SAY_LIVE_TURN`: call the plan's `say` tool, then answer `Done.` after its result.
 - `STREAM_TOOL_INPUT`: a `bash` tool call in three chunks, held after the second until
   `POST /release`, then `PROBE_DONE` after the tool result.
+- `STOP_HALF_WAY`: `Half of an answer`, and then nothing until the client goes away, for a
+  stop in the middle of a reply; with `STOP_HALF_WAY_CALL` a call whose arguments are still
+  arriving follows the words.
 - `EDIT_TURN`: while the newest message is that user text, the answer is an `edit` tool
   call on `notes.txt`; once a tool result follows it the answer is plain text `PROBE_DONE`.
 - `GATE_DENY`: as `TOOL_TURN`, but the command prints `PROBE_GATE`, which the probe
@@ -155,6 +158,8 @@ class Mock(BaseHTTPRequestHandler):
             return self._error(429, "PROBE_USAGE_LIMIT")
         if "STREAM_TOOL_INPUT" in newest_user and messages[-1].get("role") == "user":
             return self._stream_tool_input()
+        if "STOP_HALF_WAY" in newest_user:
+            return self._stop_half_way("STOP_HALF_WAY_CALL" in newest_user)
         delta: dict[str, object] = {"role": "assistant", "content": "PROBE_DONE"}
         finish = "stop"
         usage = {"prompt_tokens": 11, "completion_tokens": 2, "total_tokens": 13}
@@ -290,6 +295,28 @@ class Mock(BaseHTTPRequestHandler):
             self.wfile.write(payload.encode())
         except (BrokenPipeError, ConnectionResetError):
             pass
+
+    def _stop_half_way(self, with_call):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        deltas = [{"role": "assistant", "content": "Half of "}, {"content": "an answer"}]
+        if with_call:
+            deltas.append({"tool_calls": [{"index": 0, "id": "call_half", "type": "function",
+                                           "function": {"name": "bash", "arguments": '{"command":"tr'}}]})
+        try:
+            for delta in deltas:
+                piece = {"id": "chatcmpl-probe", "object": "chat.completion.chunk", "created": 1, "model": "probe",
+                         "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+                self.wfile.write(("data: " + json.dumps(piece) + "\n\n").encode())
+                self.wfile.flush()
+                time.sleep(0.1)
+            for _ in range(150):
+                time.sleep(0.2)
+                self.wfile.write(b": waiting\n\n")
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            return
 
     def _stream_tool_input(self):
         self.send_response(200)

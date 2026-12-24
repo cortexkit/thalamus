@@ -678,13 +678,15 @@ impl Endpoint {
                 {
                     // Read again after a restart: the reply that a stop dropped is still
                     // Pi's word that the turn is over. One a restart cut says nothing.
-                    if abandoned_reply(&found.entry)
-                        && self
-                            .runner
-                            .stop_under_way(reference)
-                            .map_err(|_| "shim_unavailable")?
-                    {
+                    let prompt = self
+                        .runner
+                        .stopped_prompt(reference)
+                        .map_err(|_| "shim_unavailable")?;
+                    if abandoned_reply(&found.entry) && prompt.is_some() {
+                        turn.user = turn.user.or(prompt);
                         turn.take(&found.entry, found.last_edit.as_ref());
+                        *reader.turn.lock().unwrap() = turn.clone();
+                        self.stored_by_pi(reference, true).await;
                     }
                     continue;
                 }
@@ -732,6 +734,12 @@ impl Endpoint {
                             .drop_stopped_reply(reference, &found, run, read_at, &reader.replay)
                             .await?
                         {
+                            if turn.user.is_none() {
+                                turn.user = self
+                                    .runner
+                                    .stopped_prompt(reference)
+                                    .map_err(|_| "shim_unavailable")?;
+                            }
                             turn.take(&found.entry, found.last_edit.as_ref());
                             *reader.turn.lock().unwrap() = turn.clone();
                             // The run ends now, before a later prompt is taken in.

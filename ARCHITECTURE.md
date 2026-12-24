@@ -528,7 +528,10 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   `runner_shutdown` for a stop this module sent), the holder lost with the host proven
   gone (`holder_lost`), or a start that finds every process the holder recorded gone
   (`host_gone_at_start`). If a held Pi's stdin fails partway through a command, the
-  module stops it through its holder and ends its runs with `host_stdin_broken`.
+  module stops it through its holder and ends its runs with `host_stdin_broken`. When a
+  person stops a run while the model is writing, the unfinished reply is left out of the
+  session on every harness: only its usage is counted, and neither a read
+  nor a later request has it (`runner/stopped_reply.rs`).
   Neither the delivery reconcile deadline (an unsettled delivery
   given up after 120 s) nor the idle backstop (a run ended after its idle host stored
   nothing new for five minutes) ends one: a held host that goes quiet on a run keeps it

@@ -3394,6 +3394,150 @@ async fn pi_a_live_turn_abort_is_host_interrupted() {
     assert_eq!(end["reason"], "host_interrupted", "{end}");
 }
 
+/// Pi wrote the reply of a stopped run as aborted: it is left out, and the run ends at once,
+/// by Pi's own word about its turn. A read of the journal from the start says the same: the
+/// module may have stopped after it left the reply out and before it ended the run.
+#[tokio::test]
+async fn pi_a_stopped_reply_is_left_out_and_ends_its_run() {
+    for left_out_before in [false, true] {
+        let f = fixture();
+        let handed = handed_send(&f).await;
+        let runner = runner(&f);
+        f.pi.emit(json!({"type": "agent_start"}));
+        f.pi.until_busy(Some(true)).await;
+        store_entries(&f, &handed.key, &[pi_user("user", 10, "hello")]).await;
+        runner.request_stop_for_test(&handed.key, &handed.run);
+        f.pi.emit(json!({"type": "agent_settled", "aborted": true}));
+        f.pi.until_busy(Some(false)).await;
+        if left_out_before {
+            runner
+                .exclude_host_message(&handed.key, "aborted")
+                .await
+                .unwrap();
+            f.endpoint.intake.forget(&handed.key);
+        }
+        store_entries(&f, &handed.key, &[pi_aborted("aborted", 20)]).await;
+        runner.host_reported(&handed.key).await;
+        let status = call_as(
+            &runner,
+            &handed.core,
+            "run.status",
+            json!({"run_id": handed.run}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status["state"], "cancelled", "{left_out_before}: {status}");
+        assert!(!runner.message_stored(&handed.key, "aborted").unwrap());
+        assert!(runner
+            .excluded_host_messages(&handed.key)
+            .unwrap()
+            .contains("aborted"));
+    }
+}
+
+/// Entries that come with the stopped reply in one read keep their places: those before it
+/// and the next prompt after it. A reply that Pi finished in the moment of the stop, one
+/// whose call was handed out, and one the line already held all stay.
+#[tokio::test]
+async fn pi_only_an_unfinished_reply_of_a_stopped_run_is_left_out() {
+    for case in [
+        "left out",
+        "finished",
+        "handed out",
+        "held before",
+        "not stopped",
+    ] {
+        let f = fixture();
+        let handed = handed_send(&f).await;
+        let runner = runner(&f);
+        f.pi.emit(json!({"type": "agent_start"}));
+        f.pi.until_busy(Some(true)).await;
+        store_entries(&f, &handed.key, &[pi_user("user", 10, "hello")]).await;
+        if case == "held before" {
+            crate::runner::KEEPS_STOPPED_REPLIES
+                .lock()
+                .unwrap()
+                .insert(handed.key.clone());
+        }
+        if case != "not stopped" {
+            runner.request_stop_for_test(&handed.key, &handed.run);
+        }
+        let mut reply = if case == "finished" {
+            pi_reply("reply", 30)
+        } else {
+            pi_aborted("reply", 30)
+        };
+        if case == "handed out" {
+            reply["message"]["content"] = json!([{"type": "toolCall", "id": "call_1",
+                "name": "bash", "arguments": {"command": "true"}}]);
+            hand_out(&runner, &handed.key, "reply", "call_1");
+        }
+        store_entries(&f, &handed.key, &[reply, pi_user("next", 40, "next")]).await;
+        if case == "held before" {
+            crate::runner::KEEPS_STOPPED_REPLIES
+                .lock()
+                .unwrap()
+                .remove(&handed.key);
+            f.endpoint.intake.forget(&handed.key);
+            f.endpoint.take_in(&handed.key, false).await.unwrap();
+        }
+        let left_out = case == "left out";
+        assert_eq!(
+            runner.message_stored(&handed.key, "reply").unwrap(),
+            !left_out,
+            "{case}"
+        );
+        let page = call_as(
+            &runner,
+            &handed.core,
+            "session.read",
+            json!({"from_ordinal": 0}),
+        )
+        .await
+        .unwrap();
+        let mids: Vec<&str> = page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["mid"].as_str().unwrap())
+            .collect();
+        let wanted: &[&str] = if left_out {
+            &["user", "next"]
+        } else {
+            &["user", "reply", "next"]
+        };
+        assert_eq!(mids, wanted, "{case}: {page}");
+    }
+}
+
+/// Hand call `call` of reply `mid` to its tool, as the module's lane records it.
+fn hand_out(runner: &Runner, key: &str, mid: &str, call: &str) {
+    use crate::runner::store::tool_call_records::{CallState, ToolCallRecord};
+    let session = runner.session(key).unwrap().unwrap().session;
+    let call_key = format!("{session}/{mid}/{call}");
+    let record = ToolCallRecord {
+        tool_route: None,
+        call_key: call_key.clone(),
+        tool_call_id: call.into(),
+        incarnation: "this-instance".into(),
+        provider: "aft".into(),
+        tool: "bash".into(),
+        schema_pin: "pin".into(),
+        args_digest: "digest".into(),
+        args: None,
+        execution_mode: Some("mutating".into()),
+        scope: "{}".into(),
+        deadline_at: u64::MAX / 2,
+        state: CallState::Dispatched,
+        outcome: None,
+        provider_key: call_key,
+        dispatches: 1,
+        withdrawal: None,
+        pre_tool: None,
+    };
+    assert!(runner.record_tool_call(key, &record).unwrap());
+}
+
 #[tokio::test]
 async fn pi_an_active_run_observation_needs_no_turn_ending_io() {
     let f = fixture();

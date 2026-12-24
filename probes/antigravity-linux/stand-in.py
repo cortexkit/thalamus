@@ -294,6 +294,10 @@ class StandIn(BaseHTTPRequestHandler):
                 if 'ANTIGRAVITY_HOLD_THOUGHT' in prompt:
                     self.send_part({'text': 'Holding comes later.', 'thought': True}, False)
                 self.send_part({'text': 'Held partial response.'}, False)
+                if 'ANTIGRAVITY_HOLD_CALL' in prompt:
+                    # A call the model wrote, in a reply that isn't over: the agent runs it
+                    # only once the reply is.
+                    self.send_part({'functionCall': {'name': echo, 'args': {'text': 'held call', 'toolSummary': 'Echo text'}}}, False)
                 self.hold()
                 self.send_part({'text': 'Released final response.'}, True)
             else:

@@ -143,16 +143,28 @@ impl Runner {
     }
 
     /// Why the first model request of the run a prompt starts must ask the module, when
-    /// the prompt is admitted: `plan` when a pending plan change has work at this run's
-    /// start ([`Runner::run_start_owes_plan`]), `steer` when a send waits to join the run
-    /// as a steer, which only an asked step delivers ([`Runner::steer_waits`]),
-    /// `structured_output` for a run with
-    /// structured output, `effort_change` for a compacted session whose new effort loses
-    /// its cache, or what [`Runner::step_asks`] names except `send` and `limit`: a send
-    /// has no tool result to ride at a run's start, and the surface already answers the cap.
+    /// the prompt is admitted. These are all the reasons:
+    ///
+    /// - `stopped`: the prompt follows a run that a caller stopped, and only an answer says
+    ///   that its unfinished reply is left out ([`Runner::follows_a_stop`]);
+    /// - `resume`: a restart cut the run, which needs a full step;
+    /// - `plan`: a pending plan change has work at this run's start
+    ///   ([`Runner::run_start_owes_plan`]);
+    /// - `steer`: a send waits to join the run as a steer, which only an asked step delivers
+    ///   ([`Runner::steer_waits`]);
+    /// - `structured_output`: the run has structured output;
+    /// - `effort_change`: a compacted session's new effort loses its cache;
+    /// - what [`Runner::step_asks`] names except `send` and `limit`: a send has no tool result
+    ///   to ride at a run's start, and the surface already answers the cap.
+    ///
     /// `None` when the run starts with nothing to do at its first request, which then
     /// appends the prompt to the session's last request like any other.
     pub fn run_start_asks(&self, session_ref: &str) -> Option<&'static str> {
+        match self.follows_a_stop(session_ref) {
+            Ok(true) => return Some("stopped"),
+            Err(_) => return Some("unknown"),
+            Ok(false) => {}
+        }
         match self.restart_needs_full_step(session_ref) {
             Ok(true) => return Some("resume"),
             Err(_) => return Some("unknown"),

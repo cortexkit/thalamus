@@ -32,6 +32,7 @@ mod seal;
 mod send_answers_early;
 mod shared_groups;
 mod sign_in_plugins;
+mod stopped_reply;
 mod stopped_usage;
 mod tool_input_delta;
 mod turn_end;

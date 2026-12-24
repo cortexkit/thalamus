@@ -3450,6 +3450,8 @@ mod marker_refused_tests;
 
 #[cfg(test)]
 mod rewrite_tests;
+#[cfg(test)]
+mod stopped_reply_tests;
 
 #[cfg(test)]
 mod tests {

@@ -35,6 +35,53 @@ pub(crate) fn write_sample(dir: impl AsRef<std::path::Path>, name: &str, row: &V
     std::fs::write(dir.join(name), format!("{text}\n")).unwrap();
 }
 
+/// The part numbers that `request` showed the model are the ones the module gives the same
+/// parts in `entries`, a full `session.entries` page read after the request was answered.
+#[track_caller]
+pub(crate) fn assert_numbers_agree(request: &str, entries: &Value) {
+    let shown: Vec<u64> = request
+        .split('\u{a7}')
+        .filter_map(|text| text.parse().ok())
+        .collect();
+    let given: Vec<u64> = entries["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|entry| entry["parts"].as_array().into_iter().flatten())
+        .filter_map(|part| part["tag"].as_u64())
+        .collect();
+    assert!(
+        !shown.is_empty() && given.starts_with(&shown),
+        "the request shows {shown:?}, the module gave {given:?}: {request}"
+    );
+    let wanted: Vec<u64> = (given[0]..given[0] + given.len() as u64).collect();
+    assert_eq!(given, wanted, "a number is missing");
+}
+
+/// Record what a reader and the model get of a chat with a stopped reply on `harness`, one
+/// file per page, when `THALAMUS_STOPPED_REPLY_SAMPLES` names a folder. `scratch` is the
+/// test's own folder, whose name changes with every run.
+pub(crate) fn record_stopped_reply(
+    harness: &str,
+    scratch: &std::path::Path,
+    pages: &[(&str, &Value)],
+) {
+    let Some(dir) = std::env::var_os("THALAMUS_STOPPED_REPLY_SAMPLES") else {
+        return;
+    };
+    for (name, page) in pages {
+        let text = page
+            .to_string()
+            .replace(&*scratch.to_string_lossy(), "/scratch");
+        assert!(
+            crate::runner::tests::private(&text).is_none(),
+            "personal data in {harness}-{name}"
+        );
+        let page: Value = serde_json::from_str(&text).unwrap();
+        write_sample(&dir, &format!("{harness}-{name}.json"), &page);
+    }
+}
+
 /// The payer row the runner's intake makes of `report`, a row-less billing report (one
 /// whose row kind is its own `request_kind`, such as `keep_warm`) sent for the host
 /// session `native` of `harness`, read back whole from a fresh runner and payer store.

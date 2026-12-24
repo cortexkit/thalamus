@@ -412,6 +412,22 @@ class Mock(BaseHTTPRequestHandler):
                     self.wfile.flush()
                 time.sleep(30)
                 return
+            if "STOP_HALF_WAY" in asked:
+                # A reply that stands half written until the test stops it: some words, and
+                # with STOP_HALF_WAY_CALL a call whose arguments are still arriving.
+                self.end_headers()
+                chunks = [{"role": "assistant", "content": "Half of "}, {"content": "an answer"}]
+                if "STOP_HALF_WAY_CALL" in asked:
+                    chunks.append({"tool_calls": [{"index": 0, "id": "call_half", "type": "function",
+                                                   "function": {"name": "bash", "arguments": '{"command":"tr'}}]})
+                for delta in chunks:
+                    piece = {"id": "chatcmpl-probe", "object": "chat.completion.chunk", "created": 1,
+                             "model": "probe", "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+                    self.wfile.write(("data: " + json.dumps(piece) + "\n\n").encode())
+                    self.wfile.flush()
+                    time.sleep(0.1)
+                time.sleep(30)
+                return
             if "TRUNCATED_STREAM" in asked:
                 self.send_header("Content-Length", "999999")
             self.end_headers()

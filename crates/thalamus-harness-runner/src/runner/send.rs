@@ -2627,6 +2627,7 @@ impl Runner {
             user_grants,
             imported_calls: Vec::new(),
             excluded_message_ids: Default::default(),
+            stopped_message_ids: Default::default(),
             // Set by the store when it writes a new record (`Tx::put_session`).
             serves_server_fallback: false,
         };

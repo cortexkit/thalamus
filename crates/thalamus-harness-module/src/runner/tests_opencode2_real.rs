@@ -69,6 +69,7 @@ mod send_answers_early;
 mod senders_refresh;
 mod serves;
 mod steer_before_start;
+mod stopped_reply;
 mod stopped_usage;
 mod structured_output;
 mod subscribe_replay_reach;

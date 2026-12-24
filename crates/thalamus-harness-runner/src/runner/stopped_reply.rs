@@ -5,7 +5,11 @@
 //! it takes no number, and no later request carries it. A harness still keeps that part in
 //! its own store, so the id it has there goes on the session's list of left-out messages
 //! (`SessionRecord::excluded_message_ids`), which every read, fork, export and request path
-//! already goes by.
+//! already goes by. The same write puts it into `SessionRecord::stopped_message_ids`, by which
+//! the window that a compaction provider reads tells it from what a restart left behind: that
+//! keeps an ordinal there, and what a stop left out has none. The list also holds a harness's
+//! own sentence about a stop ([`Runner::leave_out_stop_note`]), and goes with a chat that moves
+//! to another computer.
 //!
 //! The provider bills what it produced before the stop. So the step is counted as if its
 //! reply had been stored: its record in `harness_runner_stopped_step`, its `step.finished`
@@ -16,6 +20,12 @@ use crate::bridge::shim_v4::{Message, StepFacts};
 /// The capability group that says so in `role.describe`. The pinned contract library has no
 /// name for it before 0.10.70.
 pub(crate) const GROUP: &str = "stopped_reply";
+
+/// The sessions, by reference, whose stopped replies a test has stored as versions before
+/// this rule did.
+#[cfg(any(test, feature = "test-seams"))]
+pub static KEEPS_STOPPED_REPLIES: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// Whether `harness` leaves a stopped reply's unfinished part out of the chat.
 pub(crate) fn declared(harness: &str) -> bool {
@@ -60,7 +70,11 @@ impl Runner {
         mut reply: StoppedReply<'_>,
         read_at: super::DispatchMark,
     ) -> Result<bool, &'static str> {
-        let _guard = self.bridge_lock(session_ref).await?;
+        #[cfg(any(test, feature = "test-seams"))]
+        if KEEPS_STOPPED_REPLIES.lock().unwrap().contains(session_ref) {
+            return Ok(false);
+        }
+        let guard = self.bridge_lock(session_ref).await?;
         let session = self
             .session(session_ref)
             .map_err(super::window::unreadable!())?
@@ -101,7 +115,7 @@ impl Runner {
             .store
             .write(session_ref, |tx| {
                 let Some(mut session) = tx.session::<SessionRecord>()? else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 let owner = match (reply.run, entry.parent_mid) {
                     (Some(run), _) => Some(run),
@@ -120,36 +134,35 @@ impl Runner {
                     .flatten()
                     .filter(was_stopped)
                 else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 for id in ids.iter().map(String::as_str).chain([mid]) {
                     if tx.entry_by_mid(&session.lineage, id)?.is_some()
                         || tx.message_assignment(id)?.is_some()
                         || was_handed_out(tx, &keys, id)?
                     {
-                        return Ok(false);
+                        return Ok(None);
                     }
                 }
-                let before = session.excluded_message_ids.len();
                 session.excluded_message_ids.extend(ids.iter().cloned());
-                if session.excluded_message_ids.len() != before {
-                    tx.put_session(&session, now)?;
-                }
+                session.stopped_message_ids.extend(ids.iter().cloned());
+                tx.put_session(&session, now)?;
+                let next = tx.entry_catalog(&session.lineage)?.end;
                 tx.count_dropped_reply(&super::step_events::RecordedStep {
                     lineage: &session.lineage,
-                    ordinal: tx.entry_catalog(&session.lineage)?.end,
+                    ordinal: next,
                     mid,
                     run_id: &run.run_id,
                     row: entry.value,
                     facts: &entry.run_facts,
                 })?;
                 super::subscribe::drop_live_message(tx, mid)?;
-                Ok(true)
+                Ok(Some(next))
             })
             .map_err(super::window::unreadable!())?;
-        if !dropped {
+        let Some(next) = dropped else {
             return Ok(false);
-        }
+        };
         // The calls handed out before the reply was read belong to the steps before it, as
         // when a reply is stored.
         if entry.run_facts.step {
@@ -161,11 +174,52 @@ impl Runner {
         self.drop_display(session_ref, mid);
         tracing::info!(target: "runner", session = session_ref, mid,
             "the unfinished reply of a stopped run is left out of the session");
+        drop(guard);
+        // The harness had written the reply before the runner took it in, so a page the
+        // compaction provider read in between may hold it. It hears of that as of an undo:
+        // the history changed from the place the reply had.
+        self.record_transcript_change(session_ref, next).await;
         Ok(true)
     }
 }
 
 impl Runner {
+    /// Record that run `run` was stopped, without telling the host: a module that goes away
+    /// right after it recorded the stop.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn request_stop_for_test(&self, session_ref: &str, run: &str) {
+        self.store
+            .write(session_ref, |tx| {
+                let mut record: RunRecord = tx.run_state(run)?.expect("the run is recorded");
+                record.cancel_requested = true;
+                tx.put_run_state(run, &record)
+            })
+            .unwrap();
+    }
+
+    /// Whether the session's newest stored message belongs to a run that a caller stopped. The
+    /// harness may take the next prompt before the runner has read how the stopped reply
+    /// ended, so the first request after a stop has to ask what to leave out.
+    pub(crate) fn follows_a_stop(&self, session_ref: &str) -> Result<bool, super::Error> {
+        self.store.snapshot(session_ref, |tx| {
+            // Read only the one member: an agent's record also holds its whole plan.
+            let Some((Some(lineage), _)) = tx
+                .session_projection::<(Option<String>, serde::de::IgnoredAny)>(&[
+                    "$.lineage",
+                    "$.harness",
+                ])?
+            else {
+                return Ok(false);
+            };
+            Ok(match tx.newest_entry_run(&lineage)?.flatten() {
+                Some(run) => tx
+                    .run_state::<RunRecord>(&run)?
+                    .is_some_and(|run| run.cancel_requested),
+                None => false,
+            })
+        })
+    }
+
     /// Leave message `id` of the harness's store, its own sentence about a stop, out of the
     /// session for good: the model isn't told about a stop. Answers `false`, with nothing
     /// changed, when no caller stopped the turn it was written in. The host asks before
@@ -196,21 +250,28 @@ impl Runner {
                         None => false,
                     };
                 }
-                if stopped && session.excluded_message_ids.insert(id.to_owned()) {
-                    tx.put_session(&session, now)?;
+                if stopped {
+                    let listed = session.excluded_message_ids.insert(id.to_owned());
+                    if session.stopped_message_ids.insert(id.to_owned()) || listed {
+                        tx.put_session(&session, now)?;
+                    }
                 }
                 Ok(stopped)
             })
             .map_err(super::window::unreadable!())
     }
 
-    /// Whether a run of the session was stopped and hasn't ended yet.
-    pub fn stop_under_way(&self, session_ref: &str) -> Result<bool, super::Error> {
+    /// The newest prompt of the session's stopped run, while that run hasn't ended yet. A
+    /// host that says which prompt a turn answered needs it once it reads the stopped reply
+    /// without the entries before it, as after a restart.
+    pub fn stopped_prompt(&self, session_ref: &str) -> Result<Option<String>, super::Error> {
         self.store.snapshot(session_ref, |tx| {
-            Ok(tx
-                .live_runs::<RunRecord>()?
-                .iter()
-                .any(|run| run.cancel_requested))
+            for run in tx.live_runs::<RunRecord>()? {
+                if run.cancel_requested {
+                    return tx.latest_native_user_mid(&run.lineage, &run.run_id);
+                }
+            }
+            Ok(None)
         })
     }
 }

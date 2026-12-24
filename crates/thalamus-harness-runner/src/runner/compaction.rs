@@ -1131,10 +1131,22 @@ impl Runner {
                 "the host's transcript is unreadable: {error:?}"
             ))),
         };
+        // What a stop left out, such as a run's unfinished reply, is no part of the chat: it
+        // takes no ordinal and no part number, so it goes before anything counts these rows.
+        let rows = rows?.map(|mut rows| {
+            if !session.stopped_message_ids.is_empty() {
+                rows.retain(|row| {
+                    !row["id"]
+                        .as_str()
+                        .is_some_and(|id| session.stopped_message_ids.contains(id))
+                });
+            }
+            rows
+        });
         if session.harness != crate::runner::host::ANTIGRAVITY {
-            return rows;
+            return Ok(rows);
         }
-        match rows? {
+        match rows {
             Some(rows) => self
                 .with_step_pictures(session_ref, session, rows)
                 .map(Some),
@@ -3865,6 +3877,8 @@ mod reuse_tests;
 pub mod rig;
 #[cfg(test)]
 mod speaks_for_tests;
+#[cfg(test)]
+mod stopped_tests;
 #[cfg(test)]
 mod surface_tests;
 #[cfg(test)]

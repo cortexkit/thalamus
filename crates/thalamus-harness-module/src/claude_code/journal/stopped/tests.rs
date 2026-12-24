@@ -376,3 +376,101 @@ fn a_decision_that_comes_after_the_request_still_holds() {
     let mut late = file.reader();
     assert!(!late.leave_out(["msg_2".to_owned(), "m2".to_owned()]));
 }
+
+/// On another computer, the chat still leaves out what a stop left in its session file: the
+/// ids travel with it. Neither the unfinished answer nor the sentence about the stop is a
+/// message there, and the gateway takes both out of the next request.
+#[tokio::test]
+async fn a_moved_chat_leaves_out_what_its_stop_left() {
+    use crate::bridge::shim_v4::{Message, StepFacts};
+    use crate::runner::host::CLAUDE_CODE;
+    use crate::runner::stand_in::{fixture_for, owner, Fixture};
+    use crate::runner::RunRecord;
+    use crate::runner_snapshot;
+
+    async fn started() -> (Fixture, String, String) {
+        let f = fixture_for(CLAUDE_CODE);
+        let mut binding = owner();
+        binding.identity = subc_protocol::BindIdentity::new(CLAUDE_CODE, "s1");
+        binding.set_folder("/tmp/project");
+        let send = crate::runner::tests::send("second", "stopped");
+        let sent = f.call(&binding, "session.send", send).await.unwrap();
+        let key = binding.session_ref().unwrap();
+        f.handover_finished(&key).await;
+        (f, key, sent["run_id"].as_str().unwrap().to_owned())
+    }
+
+    let mut file = asked();
+    file.answer("msg_2", text("half an ans"), None);
+    file.marker("m2");
+
+    let (here, key, run) = started().await;
+    here.runner.request_stop_for_test(&key, &run);
+    let half = json!({"role": "assistant", "content": [text("half an ans")]});
+    let lineage = here.runner.session(&key).unwrap().unwrap().lineage;
+    let reply = crate::runner::StoppedReply {
+        lineage: &lineage,
+        message: Message {
+            mid: "msg_2".into(),
+            live: false,
+            point_read: false,
+            tag_rendered: None,
+            digest: crate::runner::store::transcript::digest(&half),
+            edit: None,
+            tags: Vec::new(),
+            message: half.clone(),
+        },
+        facts: Some(StepFacts {
+            mid: "msg_2".into(),
+            ..Default::default()
+        }),
+        run: Some(run.clone()),
+        ids: vec!["msg_2".into()],
+    };
+    let mark = here.runner.dispatch_mark();
+    let dropped = here.runner.drop_stopped_reply(&key, reply, mark).await;
+    assert!(dropped.unwrap());
+    let quiet = here.runner.leave_out_stop_note(&key, "m2").await;
+    assert!(quiet.unwrap());
+    let snapshot = here
+        .runner
+        .store
+        .write(&key, |tx| {
+            let mut ended: RunRecord = tx.run_state(&run)?.unwrap();
+            ended.state = "cancelled".into();
+            ended.ended_at = Some(1);
+            tx.put_run(&run, &ended)?;
+            Ok(runner_snapshot::snapshot(tx.tx, &key).unwrap())
+        })
+        .unwrap();
+
+    let (there, same, _) = started().await;
+    assert_eq!(same, key);
+    there
+        .runner
+        .store
+        .write(&key, |tx| {
+            runner_snapshot::reopen(tx.tx, &snapshot).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let left_out = there.runner.excluded_host_messages(&key).unwrap();
+    let mut moved = Journal::new(&file.path).leaving_out(left_out);
+    moved.refresh().unwrap();
+    assert_eq!(texts(&moved), ["first", "one", "second"]);
+    assert_eq!(moved.undecided_stop().unwrap(), None);
+
+    file.user("u3", json!("third"));
+    let whole = user(&[text(&format!("{MARKER}\n")), text("third")]);
+    moved.refresh().unwrap();
+    let cut = moved
+        .stop_cut(&message_hash(&whole), Some(&message_hash(&half)))
+        .unwrap()
+        .expect("the request holds what the stop left");
+    assert!(cut.unfinished);
+    assert_eq!(cut.parts.len(), 1);
+    assert_eq!(cut.parts[0].blocks, [1], "the marker's block goes");
+    file.request(3, &[half, whole]);
+    moved.refresh().unwrap();
+    assert_eq!(texts(&moved), ["first", "one", "second", "third"]);
+}

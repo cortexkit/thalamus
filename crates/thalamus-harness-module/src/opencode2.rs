@@ -4879,7 +4879,8 @@ impl Host for Opencode2Host {
 
     /// The server's own export of the session (`/api/experimental/session/:id/export`),
     /// written byte for byte as the server sent it, so the importer reads exactly what
-    /// OpenCode 2 projects. Its `messages` list is what the answer counts. An export that
+    /// OpenCode 2 projects, unless the session leaves out messages of it
+    /// ([`ExportFile::left_out`]). Its `messages` list is what the answer counts. An export that
     /// doesn't list `newest` was taken after the history changed under the runner.
     async fn export(
         &self,
@@ -4920,8 +4921,24 @@ impl Host for Opencode2Host {
                 return Err(ExportError::Changed);
             }
         }
-        let messages = listed.messages.len() as u64;
+        let left_out = |row: &Listed<'_>| {
+            row.id
+                .as_deref()
+                .is_some_and(|id| file.left_out().contains(id))
+        };
+        let kept = listed.messages.iter().filter(|row| !left_out(row)).count();
+        let messages = kept as u64;
+        let whole = kept == listed.messages.len();
         drop(listed);
+        let export = if whole {
+            export
+        } else {
+            without_messages(&export, file.left_out())
+                .map_err(|error| {
+                    ExportError::Unavailable(format!("the server's export is unreadable: {error}"))
+                })?
+                .into()
+        };
         let file = tokio::task::spawn_blocking(move || file.write_all(&export).map(|()| file))
             .await
             .map_err(|error| ExportError::Unavailable(error.to_string()))?
@@ -4934,6 +4951,35 @@ impl Host for Opencode2Host {
             },
         ))
     }
+}
+
+/// `export`, OpenCode 2's own export of a session, without the messages `left_out` names.
+/// Every other member and message keeps its bytes.
+fn without_messages(
+    export: &[u8],
+    left_out: &std::collections::BTreeSet<String>,
+) -> serde_json::Result<Vec<u8>> {
+    use serde_json::value::{to_raw_value, RawValue};
+    #[derive(Deserialize)]
+    struct Id {
+        #[serde(default)]
+        id: Option<String>,
+    }
+    let mut members: std::collections::BTreeMap<String, Box<RawValue>> =
+        serde_json::from_slice(export)?;
+    let messages: Vec<Box<RawValue>> = match members.get("messages") {
+        Some(messages) => serde_json::from_str(messages.get())?,
+        None => Vec::new(),
+    };
+    let mut kept = Vec::with_capacity(messages.len());
+    for message in messages {
+        let Id { id } = serde_json::from_str(message.get())?;
+        if !id.is_some_and(|id| left_out.contains(&id)) {
+            kept.push(message);
+        }
+    }
+    members.insert("messages".into(), to_raw_value(&kept)?);
+    serde_json::to_vec(&members)
 }
 
 #[cfg(test)]

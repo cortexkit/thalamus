@@ -252,6 +252,16 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// Line `new` is a copy of line `old`, run totals included, and takes its place.
+    pub(super) fn rename_dropped_line(&self, old: &str, new: &str) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "UPDATE harness_runner_stopped_step SET facts=json_set(facts,'$.dropped.lineage',?3)
+             WHERE session_ref=?1 AND json_extract(facts,'$.dropped.lineage')=?2",
+            params![self.session_ref, old, new],
+        )?;
+        Ok(())
+    }
+
     /// The session moved from line `old` to line `new`, whose entries keep their numbers:
     /// the dropped replies of the runs that went along stay in those runs' totals.
     pub(in crate::runner) fn move_dropped_steps(
@@ -269,11 +279,7 @@ impl Tx<'_> {
             )?
             .query_map(params![self.session_ref, old], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<String>>>()?;
-        self.tx.execute(
-            "UPDATE harness_runner_stopped_step SET facts=json_set(facts,'$.dropped.lineage',?3)
-             WHERE session_ref=?1 AND json_extract(facts,'$.dropped.lineage')=?2",
-            params![self.session_ref, old, new],
-        )?;
+        self.rename_dropped_line(old, new)?;
         for run in runs {
             // A run none of whose entries went along has no totals on the new line.
             if let Some(mut summary) = self.run_facts(new, &run)? {

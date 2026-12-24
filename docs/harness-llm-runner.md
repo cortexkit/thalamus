@@ -59,7 +59,7 @@ and the freeze answer name those that a chat's own files need. They leave the na
 the files can't be read just now, and Agent Coordination then offers no move to another
 runner. `exports` and
 `imports` then name OpenCode 2, Claude Code, Pi and Antigravity
-([both answers as recorded](../crates/thalamus-harness-module/test-vectors/thalamus-sealed-history-describe-v5/)).
+([both answers as recorded](../crates/thalamus-harness-module/test-vectors/thalamus-sealed-history-describe-v5.1/)).
 It lists `harness_move.freeze`, `harness_move.export`,
 `harness_move.import`, `harness_move.abort`, `harness_move.package_page`,
 `harness_move.media_page`, `harness_move.release_package`, `sealed_history.leave`,
@@ -110,7 +110,7 @@ capabilities are `tool_routes`, `plans`, `adopt`, `structured_output`,
 `run_tool_calls`, `finish_reason`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`,
 `turn_directives`, `user_commands`, `tag_read`, `tag_read_history`,
 `admission_reports`, `retention`, `session_retention`, `fork_answer`, `attachments`,
-`media_refs`, `tool_media_refs`, `reply_method`,
+`media_refs`, `tool_media_refs`, `reply_method`, `stopped_reply`,
 `serves`, `agent-data/v1` and `harness_move`. With `app_readers`, the modules a plan
 names in `readers` (Chat Views, say) may read the session's head, its raw and display pages, a
 run's status, result and tool calls, and its subscription; any other module is refused
@@ -1125,6 +1125,37 @@ there is one, and otherwise places the note according to the provider's message-
   end when it matches an admission; without an admission it is dropped. On Claude Code
   a request refused by the gateway also counts a step without usage: Claude Code
   writes its own error row for the request the gateway answered itself.
+
+### What a stop keeps (`stopped_reply`)
+
+A person can stop an answer (`run.cancel`, `session.stop_all`, or a message sent with
+`delivery: "interrupt"`) while the model is still writing it. What a chat shows as part of
+the conversation is what the model has, and the unfinished part of such an answer is
+neither. On every harness:
+
+- **Nothing of that reply is stored**: no text, no reasoning and no call that wasn't handed
+  to a tool. No read, export or fork has it. It takes no ordinal and no `§N§` number, so
+  the next message gets the one it would have had. The steps of the run that ended before
+  the stop stay, with their calls and results.
+- **The model isn't told.** The next request holds neither the unfinished part nor a
+  sentence about the stop.
+- **The harness still has the reply** in its own store. The runner keeps its id on the
+  session's list of left-out messages, the list a restart also uses for the reply it cut,
+  and every read and every request goes by that list, whether or not runs are resumed after
+  a restart.
+- **Its usage counts as before.** The provider bills what it wrote before the stop, so the
+  run's and the session's usage, `run.status`, the `step.finished` event and the payer
+  record all include the stopped step.
+- **Live readers** hear `run_finished` with `cancelled`, and no `message_finished` for the
+  reply. They may keep showing the words they had, and get no more of them. One that
+  attaches later gets none.
+
+A reply stays an ordinary message, stored whole, when it ended by itself in the moment of
+the stop, or when one of its calls was already handed to a tool: the model has to know what
+was done. The rule says nothing about a run that the module ends itself (at a step limit, an
+output cap or a refusal), nor about a reply that a restart or a lost connection cut. A
+stopped reply that an earlier version stored stays too, since leaving it out now would
+change requests that already went out.
 
 ### Runs cut by a restart
 
@@ -2279,7 +2310,9 @@ may call it, and `session_ref` must be the route's own session.
   - The export: on OpenCode 2, the server's own export of the session
     (`GET /api/experimental/session/{id}/export`, its `data` member byte for byte), as
     `<name>.json`; on Pi, a copy of the session's journal up to its last complete line,
-    as `<name>.jsonl`. The live journal is only read.
+    as `<name>.jsonl`. The live journal is only read. Messages the session leaves out, such
+    as the [unfinished reply of a stopped run](#what-a-stop-keeps-stopped_reply), aren't in
+    the export; on Pi, the entry after one names the entry before it as its parent.
   - The side file, `<name>.sends.json`: a JSON array, one row per send, oldest first.
     A send that wrote a message is `{mid, send_id, client_message_id?, sender, marks?,
     delivered_as, template?}`; a send that rode a tool result is listed by the carrying

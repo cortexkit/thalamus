@@ -8,8 +8,9 @@
 //! `<data home>/cortexkit/broca/import-sources/` (Broca's only default import root):
 //!
 //! - the host's own history: OpenCode 2's export of the session (`<name>.json`), or a copy
-//!   of the Pi journal cut at its last complete line (`<name>.jsonl`). The live journal is
-//!   only ever read;
+//!   of the Pi journal cut at its last complete line (`<name>.jsonl`), without the messages
+//!   the session leaves out, such as the unfinished reply of a stopped run. The live journal
+//!   is only ever read;
 //! - `<name>.sends.json`, what no transcript holds and the apps show: for each message a
 //!   send wrote, its sender, `client_message_id` and marks, and each send that rode a tool
 //!   result, listed by the call it rode with the text it carried;
@@ -40,6 +41,7 @@ use super::*;
 use crate::runner::host::{ExportCount, ExportError, HostState};
 use cortexkit_role_llm_runner::delivery_order::Mode;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use thalamus_harness::contract::SessionId;
 
@@ -160,9 +162,19 @@ pub struct ExportFile {
     staged: PathBuf,
     digest: Sha256,
     bytes: u64,
+    /// The messages in the harness's store that the session leaves out
+    /// ([`Runner::excluded_host_messages`]).
+    left_out: BTreeSet<String>,
 }
 
 impl ExportFile {
+    /// The ids of the messages the host has to leave out of what it writes here: no read of
+    /// the session serves them and its model never gets them, so neither may what goes on
+    /// with it from this file.
+    pub fn left_out(&self) -> &BTreeSet<String> {
+        &self.left_out
+    }
+
     pub(super) fn stage(folder: &Path, name: &str) -> std::io::Result<Self> {
         let staged = folder.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
         #[cfg(unix)]
@@ -181,6 +193,7 @@ impl ExportFile {
             staged,
             digest: Sha256::new(),
             bytes: 0,
+            left_out: BTreeSet::new(),
         })
     }
 
@@ -231,6 +244,13 @@ impl ExportFile {
     /// A file staged in `folder`, for a test of what a host writes into one.
     pub fn stage_for_test(folder: &Path) -> Self {
         Self::stage(folder, "test").unwrap()
+    }
+
+    /// [`Self::stage_for_test`], for a session that leaves out `left_out`.
+    pub fn leaving_out_for_test(folder: &Path, left_out: &[&str]) -> Self {
+        let mut file = Self::stage_for_test(folder);
+        file.left_out = left_out.iter().map(|id| (*id).to_owned()).collect();
+        file
     }
 
     /// What was written into the staged file so far, read back from disk.
@@ -507,7 +527,10 @@ impl Runner {
         let folder = import_folder().map_err(unavailable)?;
         ensure_folder(&folder).map_err(unavailable)?;
         let name = export_name(&session.harness, &session.session);
-        let staged = ExportFile::stage(&folder, &name).map_err(unavailable)?;
+        let mut staged = ExportFile::stage(&folder, &name).map_err(unavailable)?;
+        staged.left_out = self
+            .excluded_host_messages(&reference)
+            .map_err(unavailable)?;
         let (file, made) = host
             .export(
                 &session.key,

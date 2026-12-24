@@ -794,9 +794,14 @@ impl Runner {
         let lineage = session.lineage.clone();
         // Only OpenCode 2's intake leaves a restart's leftovers out of the index while its
         // window numbers them: Pi indexes the replies it excludes, and Claude Code's
-        // mapping reads its journal, not this record.
+        // mapping reads its journal, not this record. What a stop left out isn't in the
+        // window either ([`Runner::host_rows`]), so nothing is counted in for it.
         let candidates: Vec<String> = if session.harness == crate::runner::host::OPENCODE2 {
-            session.excluded_message_ids.iter().cloned().collect()
+            session
+                .excluded_message_ids
+                .difference(&session.stopped_message_ids)
+                .cloned()
+                .collect()
         } else {
             Vec::new()
         };

@@ -48,6 +48,7 @@ pub(crate) fn carry_concurrent_writes(
         compaction: _,
         serving_facts: _,
         excluded_message_ids: _,
+        stopped_message_ids: _,
         // `session.adopt` of a head records its owner.
         owner: _,
         awaiting_adopt: _,
@@ -129,6 +130,7 @@ pub(crate) fn carry_concurrent_writes(
     carry!(parked_recovery);
     carry!(restore_recovery);
     carry!(excluded_message_ids);
+    carry!(stopped_message_ids);
     // A plan change replaces the item's composition, or adds an item to a session that
     // had none; the pass itself never changes it.
     carry!(compaction);

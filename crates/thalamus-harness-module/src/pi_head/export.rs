@@ -11,7 +11,9 @@ use thalamus_harness_pi::content::MAX_LINE_BYTES;
 /// Copy session `session`'s journal `journal` into `file`, up to its last complete line.
 /// The journal's first line must be that session's header, as for every read of it.
 /// `newest` is the newest entry the runner holds: a copy holding no entry by that id was
-/// taken from a journal that changed under the runner ([`ExportError::Changed`]).
+/// taken from a journal that changed under the runner ([`ExportError::Changed`]). Entries the
+/// session leaves out ([`ExportFile::left_out`]) aren't copied, and an entry written after one
+/// of them follows the entry before it instead. Every other line is copied as it stands.
 pub(crate) fn copy_journal(
     journal: &Path,
     session: &str,
@@ -35,6 +37,8 @@ pub(crate) fn copy_journal(
     let mut line = Vec::new();
     let mut first = true;
     let mut found = newest.is_none();
+    // Each left-out entry met so far, with the entry it followed.
+    let mut before = std::collections::HashMap::new();
     loop {
         line.clear();
         // One extra byte permits a newline after a line of exactly MAX_LINE_BYTES.
@@ -63,6 +67,31 @@ pub(crate) fn copy_journal(
         } else if !found {
             found = fields.as_ref().and_then(|fields| fields.id.as_deref()) == newest;
         }
+        if let Some(fields) = &fields {
+            // An entry it followed may be a left-out one, too, and that one's place is known.
+            let parent = fields.parent.as_deref().map(|parent| {
+                let kept: Option<&Option<String>> = before.get(parent);
+                kept.cloned().unwrap_or_else(|| Some(parent.to_owned()))
+            });
+            if let Some(id) = fields
+                .id
+                .as_deref()
+                .filter(|id| file.left_out().contains(*id))
+            {
+                before.insert(id.to_owned(), parent.flatten());
+                continue;
+            }
+            if fields
+                .parent
+                .as_deref()
+                .is_some_and(|parent| before.contains_key(parent))
+            {
+                let followed = following(&line, parent.flatten().as_deref())
+                    .map_err(|error| unreadable(error.into()))?;
+                file.write_all(&followed).map_err(unreadable)?;
+                continue;
+            }
+        }
         file.write_all(&line).map_err(unreadable)?;
     }
     if first {
@@ -76,6 +105,16 @@ pub(crate) fn copy_journal(
     Ok(())
 }
 
+/// Journal line `line` with `parent` as the entry it follows, and nothing else changed.
+fn following(line: &[u8], parent: Option<&str>) -> serde_json::Result<Vec<u8>> {
+    let mut entry: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
+        serde_json::from_slice(line)?;
+    entry.insert("parentId".into(), serde_json::value::to_raw_value(&parent)?);
+    let mut line = serde_json::to_vec(&entry)?;
+    line.push(b'\n');
+    Ok(line)
+}
+
 /// The members of a journal line the copy reads.
 #[derive(serde::Deserialize)]
 struct Fields<'a> {
@@ -83,6 +122,8 @@ struct Fields<'a> {
     kind: Option<std::borrow::Cow<'a, str>>,
     #[serde(borrow, default)]
     id: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow, default, rename = "parentId")]
+    parent: Option<std::borrow::Cow<'a, str>>,
 }
 
 #[cfg(test)]
@@ -129,6 +170,37 @@ mod tests {
         let path = journal(dir.path(), &whole);
         let copied = copy(dir.path(), &path, Some("a1")).unwrap();
         assert_eq!(copied, whole.as_bytes());
+    }
+
+    /// What the session leaves out isn't handed on, and the entries after it still form one
+    /// chain. The other lines keep their bytes.
+    #[test]
+    fn a_copy_leaves_out_what_the_session_leaves_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let entries = [
+            ("a1", "x"),
+            ("a2", "a1"),
+            ("a3", "a2"),
+            ("a4", "a3"),
+            ("a5", "a4"),
+        ]
+        .map(|(id, parent)| entry(id, parent));
+        let path = journal(dir.path(), &format!("{HEADER}\n{}\n", entries.join("\n")));
+        let mut file = ExportFile::leaving_out_for_test(dir.path(), &["a2", "a3"]);
+        copy_journal(&path, "pi-session", Some("a5"), &mut file).unwrap();
+        let copied = String::from_utf8(file.written_for_test()).unwrap();
+        let lines: Vec<&str> = copied.lines().collect();
+        assert_eq!(lines.len(), 4, "{copied}");
+        assert_eq!(
+            [lines[0], lines[1], lines[3]],
+            [HEADER, &entries[0], &entries[4]]
+        );
+        let mut wanted: serde_json::Value = serde_json::from_str(&entries[3]).unwrap();
+        wanted["parentId"] = "a1".into();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(lines[2]).unwrap(),
+            wanted
+        );
     }
 
     #[test]
