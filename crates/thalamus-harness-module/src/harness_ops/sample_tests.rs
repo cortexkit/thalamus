@@ -11,7 +11,7 @@ use crate::{
     opencode2::installed::own::SIGN_INS,
 };
 
-const VECTORS: &str = "test-vectors/thalamus-harness-install-v1.3";
+const VECTORS: &str = "test-vectors/thalamus-harness-install-v1.5";
 const OUTPUT: &str = "THALAMUS_HARNESS_INSTALL_VECTOR_OUTPUT";
 const STATUS: &str = "harness.status";
 const INSTALL: &str = "harness.install";
