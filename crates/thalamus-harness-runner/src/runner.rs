@@ -153,6 +153,8 @@ pub mod tests;
 #[cfg(test)]
 mod tests_isolation;
 #[cfg(test)]
+mod tests_restored_use;
+#[cfg(test)]
 mod tests_runner_costs;
 #[cfg(any(test, feature = "test-seams"))]
 pub mod tests_sweep_cost;
@@ -2041,9 +2043,13 @@ pub struct SessionRecord {
     /// A crash-tail reconciliation deferred until this parked host is needed.
     #[serde(default)]
     pub parked_recovery: bool,
-    /// A store restore moved this session to a fresh lineage and cleared its Setup.
-    /// Startup recovery relaunches it eagerly, even when quiescent, so the new
-    /// history line is published before anything reads it; recovery clears this.
+    /// The open repaired this session's numbers, because the store was replaced by an older
+    /// copy or the computer stopped without a clean stop, and gave it a new history line.
+    /// Its host may hold messages the store lacks. A session with work left is recovered at
+    /// the start. For any other, this alone starts no host, and it can stay set for days:
+    /// the first operation that needs the host takes those messages in before it numbers
+    /// or sends anything, and clears this
+    /// ([`Runner::finish_restore_recovery`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restore_recovery: bool,
     #[serde(default)]
@@ -2787,6 +2793,11 @@ pub(crate) fn cleans_replies(
 }
 
 impl SessionRecord {
+    /// Whether an operation that needs the host has to wake it, or finish a recovery that
+    /// was put off until then, before it goes on.
+    fn waits_for_wake(&self) -> bool {
+        self.parked || self.parked_recovery || self.restore_recovery
+    }
     /// The host server the session was placed on, which a relaunch keeps it on.
     fn recorded_server(&self) -> Option<&str> {
         self.content.as_ref()?.server()

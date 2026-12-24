@@ -39,6 +39,38 @@ pub(super) fn path(home: &Path, id: uuid::Uuid) -> PathBuf {
     home.join(CONVERSATIONS).join(format!("{id}.db"))
 }
 
+/// Whether the agent ever stored a step in a conversation of the chat folder `folder`, or
+/// this module saved one.
+pub(super) fn holds_steps(folder: &Path) -> Result<bool, String> {
+    let text = |error: std::io::Error| error.to_string();
+    if folder.is_dir() {
+        for entry in std::fs::read_dir(folder).map_err(text)? {
+            if kept::is_file(&entry.map_err(text)?.file_name()) {
+                return Ok(true);
+            }
+        }
+    }
+    let conversations = super::process::home(folder).join(CONVERSATIONS);
+    let entries = match std::fs::read_dir(conversations) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        entries => entries.map_err(text)?,
+    };
+    for entry in entries {
+        let path = entry.map_err(text)?.path();
+        if path.extension().is_none_or(|extension| extension != "db") {
+            continue;
+        }
+        let Some(steps) = open_steps(&path)? else {
+            continue;
+        };
+        let holds = steps.query_row("SELECT EXISTS(SELECT 1 FROM steps)", [], |row| row.get(0));
+        if holds.map_err(|error| error.to_string())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The chat's own folder, which holds the agent's home and with it the step database
 /// `journal` ([`path`]).
 pub(super) fn chat_folder(journal: &Path) -> Option<&Path> {

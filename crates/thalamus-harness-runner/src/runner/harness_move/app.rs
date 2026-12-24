@@ -328,6 +328,8 @@ impl Runner {
         source_ref(reference)?;
         self.move_root()?;
         let _source = self.send_gate(reference).await;
+        // Before the hold, which refuses the writes this makes.
+        self.recover_restored(reference).await?;
         let _guard = self.lock(reference).await;
         let cuts = &self.store.cuts;
         // Once translation took the write fence, a repeated freeze is a read.

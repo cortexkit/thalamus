@@ -375,8 +375,8 @@ impl Runner {
             tracing::info!(target: "runner", session_ref, %error,
                 "a held session's first observation after the restart runs again later");
         }
-        // A held session a restored store moved to a new history line is recovered now:
-        // left set, the flag would keep the session from ever parking again.
+        // A held session a restored store moved to a new history line is recovered now, so its
+        // next use has nothing left to take in first.
         if session.restore_recovery {
             self.store
                 .write(session_ref, |tx| tx.clear_restore_recovery())?;

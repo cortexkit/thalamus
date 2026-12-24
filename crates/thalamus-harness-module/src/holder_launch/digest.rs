@@ -299,6 +299,17 @@ pub fn note_placed_image() {
     PLACED_IMAGE.get_or_init(|| std::env::current_exe().ok());
 }
 
+/// The path this instance was launched from ([`PLACED_IMAGE`]), for a program outside the
+/// module that starts it by that path later: after a deploy replaced the file,
+/// `current_exe` names a file that is gone on Linux (`... (deleted)`). A process that noted
+/// no path uses its current one.
+pub fn placed_image() -> io::Result<PathBuf> {
+    match PLACED_IMAGE.get() {
+        Some(Some(placed)) => Ok(placed.clone()),
+        _ => std::env::current_exe(),
+    }
+}
+
 /// How long the next build's `stage-compatibility` may take at a restart, at most: the
 /// restart's own stop still has to fit inside the drain deadline after it.
 pub const NEXT_BUILD_CHECK_BOUND: std::time::Duration = std::time::Duration::from_secs(10);

@@ -568,6 +568,11 @@ impl Runner {
     }
 
     async fn move_prepare(&self, request: &Request, req: &CutRequest) -> Result<Value, ErrorBody> {
+        for (key, _) in self.move_sessions(&req.refs)? {
+            self.recover_restored(&key)
+                .await
+                .map_err(|refusal| data::unavailable(refusal.message))?;
+        }
         let heads = self.freeze_move_sessions(req)?;
         let covered = tokio::time::timeout(
             COVER_LIMIT,

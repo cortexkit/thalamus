@@ -213,6 +213,13 @@ affected sessions onto new history lines and records a `store_restored` event, b
 anything is served. [The module README](../crates/thalamus-harness-module/README.md#operator-placing-a-restored-store)
 describes placing a restored store with `restore-install`.
 
+The same repair runs after the computer stopped without a clean stop of the module and
+then started again, because the last numbers may not have reached the disk. In both cases
+a session with an unfinished run or message is recovered at the start. The repair starts no
+host for the others: each is marked, and the first operation that needs its host (a
+message, a history read, a side question, a move) first takes in what the host holds beyond
+the store.
+
 `restore-install` checks holder records before taking the store lease and again after
 taking it, before placing the copy. It refuses with `hosts-may-be-alive` (exit `1`) if a
 record cannot be read or names processes not proven gone. A refusal on the second check

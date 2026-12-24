@@ -22,9 +22,16 @@ pub(super) fn file(journal: &Path) -> PathBuf {
         super::chat_folder(journal),
         journal.file_stem().and_then(|stem| stem.to_str()),
     ) {
-        (Some(folder), Some(id)) => folder.join(format!("kept-steps-{id}.db")),
+        (Some(folder), Some(id)) => folder.join(format!("{PREFIX}{id}.db")),
         _ => journal.with_extension("kept.db"),
     }
+}
+
+const PREFIX: &str = "kept-steps-";
+
+/// Whether `name` is the name of a file of saved steps in a chat's folder.
+pub(super) fn is_file(name: &std::ffi::OsStr) -> bool {
+    name.to_string_lossy().starts_with(PREFIX)
 }
 
 /// The saved payloads one read may need. The file is opened only when the read meets an

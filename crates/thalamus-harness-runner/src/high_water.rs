@@ -220,3 +220,31 @@ pub fn test_handle(store: &Arc<SqliteStore>) -> Arc<HighWater> {
     handles.push((Arc::downgrade(store), Arc::downgrade(&handle)));
     handle
 }
+
+/// Open `store` again as the start after a power loss does: the last run stopped without a
+/// clean stop, and the computer has started since. The numbers are repaired with the real
+/// check and repair, and every later [`test_handle`] of the store is the repaired one.
+#[cfg(any(test, feature = "test-seams"))]
+pub fn test_power_loss(store: &Arc<SqliteStore>) -> Arc<HighWater> {
+    test_handle(store);
+    let path: String = store
+        .with_read(|c| {
+            c.query_row(
+                "SELECT file FROM pragma_database_list WHERE name='main'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    let mut config = thalamus_high_water::Config::new(crate::MODULE_ID, Path::new(&path), FAMILIES);
+    config.boot = Some("the boot after the power loss".into());
+    let handle = thalamus_high_water::check(store, &config)
+        .unwrap()
+        .finish(store.clone(), repair)
+        .unwrap();
+    assert!(handle.report().scrubbed, "{:?}", handle.report());
+    let mut handles = TEST_HANDLES.lock().unwrap_or_else(|p| p.into_inner());
+    handles.retain(|(held, _)| !held.ptr_eq(&Arc::downgrade(store)));
+    handles.push((Arc::downgrade(store), Arc::downgrade(&handle)));
+    handle
+}

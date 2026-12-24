@@ -87,7 +87,7 @@ fn line(f: &Fixture, key: &str) -> (String, bool) {
 
 /// A session whose held host holds exactly what the store holds keeps its history line:
 /// the open leaves it alone, and its recovery reads only the first page of the host's
-/// history and settles it. Nothing flags it as recovering, so it can park again.
+/// history and settles it. Nothing flags it as recovering.
 #[tokio::test]
 async fn a_held_session_in_sync_with_its_host_keeps_its_history_line() {
     let mut f = held_fixture();
@@ -179,10 +179,11 @@ async fn a_held_session_whose_host_is_behind_keeps_its_line() {
     assert!(listed(&f).is_empty());
 }
 
-/// A host on another line than the store moves the session to a new history line, and
-/// the held session's recovery then clears its restore flag, so it can park again.
+/// A host on another line than the store moves the session to a new history line. The
+/// finished session is then parked with its restore flag, and its next use clears it, so it
+/// can park again.
 #[tokio::test]
-async fn a_diverged_held_session_gets_a_new_line_and_its_recovery_clears_the_restore_flag() {
+async fn a_diverged_held_session_gets_a_new_line_and_its_next_use_clears_the_restore_flag() {
     let mut f = held_fixture();
     let (key, native) = answered(&f, &owner()).await;
     let before = line(&f, &key);
@@ -200,9 +201,12 @@ async fn a_diverged_held_session_gets_a_new_line_and_its_recovery_clears_the_res
     f.runner.recover().await.unwrap();
     let (lineage, restoring) = line(&f, &key);
     assert_ne!(lineage, before.0, "a diverged session kept its line");
-    assert!(
-        !restoring,
-        "the held session's recovery left its restore flag set"
+    assert!(restoring && f.runner.session(&key).unwrap().unwrap().parked);
+    f.runner.awaken(&key).await.unwrap();
+    assert_eq!(
+        line(&f, &key),
+        (lineage, false),
+        "the held session's first use left its restore flag set"
     );
     assert!(listed(&f).is_empty());
 }

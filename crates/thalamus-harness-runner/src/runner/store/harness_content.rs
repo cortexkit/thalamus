@@ -116,6 +116,39 @@ impl crate::runner::Runner {
         self.store.snapshot(reference, |tx| tx.content_locator())
     }
 
+    /// Every id that a recorded Antigravity chat, or a move of any chat that is under way,
+    /// names anywhere in its records. A folder of the Antigravity host with such an id as
+    /// its name may be in use: by the chat's launch, by its conversation, or by a
+    /// conversation a move is placing. Reading the records as text also finds an id in a
+    /// place that a later build adds.
+    pub fn ids_antigravity_uses(
+        &self,
+    ) -> Result<std::collections::HashSet<uuid::Uuid>, crate::Error> {
+        Ok(self.store.db.with_read(|conn| {
+            let mut ids = std::collections::HashSet::new();
+            for query in [
+                "SELECT record FROM harness_runner_session WHERE json_extract(record,'$.harness')='antigravity'",
+                "SELECT locator FROM harness_runner_content_source WHERE harness='antigravity'",
+                "SELECT request FROM runner_move_reply",
+                "SELECT reply FROM runner_move_reply",
+                "SELECT metadata FROM runner_move_receive",
+            ] {
+                let mut rows = conn.prepare(query)?;
+                let mut rows = rows.query([])?;
+                while let Some(row) = rows.next()? {
+                    let text = row.get_ref(0)?.as_str()?;
+                    ids.extend(
+                        text.as_bytes()
+                            .windows(36)
+                            .filter(|id| id[8] == b'-' && id[13] == b'-' && id[18] == b'-')
+                            .filter_map(|id| uuid::Uuid::try_parse_ascii(id).ok()),
+                    );
+                }
+            }
+            Ok(ids)
+        })?)
+    }
+
     /// Every executable a recorded Antigravity chat needs to be read, as its SHA-256, its
     /// path and its version.
     pub fn recorded_step_executables(

@@ -435,29 +435,32 @@ async fn permanent_relaunch_failure_does_not_poll_only_for_restore() {
                 .delivered
                 .is_none());
         }
-        // A foreground repair that removes the permanent failure must make
-        // the unresolved restore actionable again without waiting a minute.
+        // Without the failure the mark still waits for something that needs the host.
         session.relaunch_failure = None;
         rig.runner
             .store
             .write(&reference, |tx| tx.put_session(&session, rig.runner.now()))
             .unwrap();
         sweep(&rig).await;
-        assert!(!rig.runner.session(&reference).unwrap().unwrap().parked);
+        let saved = rig.runner.session(&reference).unwrap().unwrap();
+        assert!(saved.parked && saved.restore_recovery);
     }
 }
 
+/// A marked chat with a message waiting to start is woken by the sweep. One the sweep finds
+/// locked is tried again on the next tick, and its recovery is done before the message goes.
 #[tokio::test(start_paused = true)]
-async fn a_restore_whose_lock_was_busy_is_retried_on_the_next_sweep() {
+async fn a_marked_session_with_work_whose_lock_was_busy_is_woken_on_the_next_sweep() {
     let rig = stand_in::fixture();
     let reference = parked(&rig).await;
     let mut session = rig.runner.session(&reference).unwrap().unwrap();
     session.restore_recovery = true;
-    session.relaunch_failure = None;
     rig.runner
         .store
         .write(&reference, |tx| tx.put_session(&session, rig.runner.now()))
         .unwrap();
+    let queued = waiting_send(&rig, &reference, &[Mode::IdleStart]);
+    store_send(&rig, &reference, &queued);
     let held = rig.runner.lock(&reference).await;
     sweep(&rig).await;
     assert!(rig.runner.session(&reference).unwrap().unwrap().parked);
@@ -465,7 +468,15 @@ async fn a_restore_whose_lock_was_busy_is_retried_on_the_next_sweep() {
     drop(held);
     // No time passes and nothing is written meanwhile.
     sweep(&rig).await;
-    assert!(!rig.runner.session(&reference).unwrap().unwrap().parked);
+    let woken = rig.runner.session(&reference).unwrap().unwrap();
+    assert!(!woken.parked && !woken.restore_recovery);
+    assert_eq!(
+        stored_send(&rig, &reference, &queued.send_id)
+            .ordered
+            .unwrap()
+            .landed_as,
+        Some(Mode::IdleStart)
+    );
     assert!(rig.runner.sweep_skips.lock().unwrap().is_empty());
 }
 

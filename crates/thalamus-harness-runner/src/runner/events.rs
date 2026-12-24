@@ -910,7 +910,7 @@ impl Runner {
 
     /// Answers the host state the observation found, or `Unknown` when it has no usable
     /// one: it did not ask the host, or the host's state could not be read.
-    async fn observe_inner(
+    pub(super) async fn observe_inner(
         &self,
         session_ref: &str,
         recovering: bool,
@@ -4432,12 +4432,9 @@ impl Runner {
         let work = state.as_ref().copied().unwrap_or_default();
         let (outstanding, commands) = (work.outstanding, work.commands);
         let unquiet = session.parked()
-            && !work.quiescent.unwrap_or_else(|| {
-                self.quiescent_with_restore(
-                    session_ref,
-                    Some(session.restore_recovery.unwrap_or(false)),
-                )
-            });
+            && !work
+                .quiescent
+                .unwrap_or_else(|| self.quiescent(session_ref));
         if outstanding || unquiet {
             // A queued send is still outstanding, but only a foreground wake should
             // retry a relaunch that failed for good.
@@ -4629,15 +4626,7 @@ impl Runner {
                     if cut {
                         Some(false)
                     } else {
-                        // Only a foreground wake can retry a permanent launch failure.
-                        // A pending restore alone must not poll that parked host each
-                        // second. Keep the durable flag and check all other work.
-                        let can_retry_restore = session.restore_recovery.unwrap_or(false)
-                            && !session
-                                .relaunch_failure
-                                .as_deref()
-                                .is_some_and(super::recovery::Failure::is_permanent_reason);
-                        Self::quiescent_in(tx, can_retry_restore, commands, &boundary_sends).ok()
+                        Self::quiescent_in(tx, commands, &boundary_sends).ok()
                     }
                 })
             } else {

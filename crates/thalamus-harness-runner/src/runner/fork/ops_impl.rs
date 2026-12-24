@@ -32,6 +32,7 @@ impl Runner {
         }
         let host = self.fork_host(binding.harness()).ok_or_else(unsupported)?;
         let forks = host.forks();
+        self.recover_restored(&session_ref).await?;
         let session = self
             .session(&session_ref)?
             .ok_or_else(|| base_unavailable("the session has sent no model request"))?;

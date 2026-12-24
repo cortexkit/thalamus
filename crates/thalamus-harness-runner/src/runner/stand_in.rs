@@ -66,6 +66,8 @@ pub struct StandInHost {
     pub fail_retirement_delete: std::sync::atomic::AtomicBool,
     /// The reply the next launch refuses with, if any.
     pub refuse: Mutex<Option<Value>>,
+    /// While set, the harness isn't installed on this computer: no launch can succeed.
+    pub not_installed: AtomicBool,
     /// While set, a launch reports the session as one it found rather than created, as a
     /// host does for a head moved in with its history.
     pub found: std::sync::atomic::AtomicBool,
@@ -269,6 +271,7 @@ impl StandInHost {
             retirement_reader_ready: std::sync::atomic::AtomicBool::new(true),
             fail_retirement_delete: std::sync::atomic::AtomicBool::new(false),
             refuse: Mutex::default(),
+            not_installed: AtomicBool::new(false),
             found: std::sync::atomic::AtomicBool::new(false),
             refuse_record: Mutex::default(),
             parked: Mutex::default(),
@@ -713,6 +716,14 @@ impl host::Host for StandInHost {
         runner.batch_read_at(&reference, batch, read_at).await?;
         Ok(())
     }
+    fn program_refusal<'a>(
+        &'a self,
+        _key: Option<&'a str>,
+    ) -> Option<super::program_refusal::ProgramCheck<'a>> {
+        self.not_installed
+            .load(Ordering::SeqCst)
+            .then(|| Box::pin(async { Some(super::program_refusal::NoProgram::NotInstalled) }) as _)
+    }
     fn has_configured_model(&self) -> bool {
         self.configured_model.load(Ordering::SeqCst)
     }
@@ -784,6 +795,9 @@ impl host::Host for StandInHost {
         _stamp: Option<&subc_protocol::scope::ScopeStamp>,
     ) -> Result<Launched, Value> {
         super::tests_sweep_cost::count("host launch", 1);
+        if self.not_installed.load(Ordering::SeqCst) {
+            return Err(super::program_refusal::NoProgram::NotInstalled.launch_reply("opencode2"));
+        }
         if let Some(refusal) = self.refuse.lock().unwrap().take() {
             return Err(refusal);
         }

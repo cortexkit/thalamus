@@ -1367,7 +1367,7 @@ impl Tx<'_> {
         self.change_session_record(self.session_ref, "UPDATE harness_runner_session SET record=json_set(record,'$.parked_recovery',json('false')) WHERE session_ref=?1", &[])?;
         self.session()
     }
-    /// Startup recovery published the restored session's new history line.
+    /// The session's host was read again after the repair of a restored store.
     pub(crate) fn clear_restore_recovery(&self) -> rusqlite::Result<()> {
         self.change_session_record(self.session_ref, "UPDATE harness_runner_session SET record=json_remove(record,'$.restore_recovery') WHERE session_ref=?1", &[])
     }

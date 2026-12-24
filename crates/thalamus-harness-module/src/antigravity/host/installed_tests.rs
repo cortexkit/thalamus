@@ -290,3 +290,43 @@ async fn antigravity_a_moved_chat_needs_a_release_this_build_knows() {
     );
     assert!(!log.exists());
 }
+
+/// The agent starts, but refuses the new session. Its folder holds a home and the plan's
+/// text, and no chat was recorded that would ever remove it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_a_refused_first_start_leaves_no_folder() {
+    let module = Module::new().await;
+    let log = module.rig.path("starts");
+    let folders = || {
+        fs::read_dir(module.programs.root().join(HARNESS))
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                    .filter(|name| name.parse::<Uuid>().is_ok())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    // The stand-in agent answers `session/new` without a session.
+    module.own(&agent(&log, "1.7.0"));
+    let chat = module.binding();
+    let send = json!({"send_id": "one", "prompt": "hi",
+        "model": {"provider": "google", "model": ANTIGRAVITY}});
+    let refusal = module.call(&chat, "session.send", send).await.unwrap_err();
+    assert_eq!(
+        fs::read_to_string(&log).unwrap(),
+        "1.7.0\n",
+        "the agent never ran: {refusal:?}"
+    );
+    assert!(module
+        .runner
+        .session(&chat.session_ref().unwrap())
+        .unwrap()
+        .is_none());
+    assert!(folders().is_empty(), "{:?}", folders());
+
+    // A chat that did start keeps its folder.
+    module.host_start(&module.binding()).await.unwrap();
+    assert_eq!(folders().len(), 1);
+    module.host.shutdown().await;
+}

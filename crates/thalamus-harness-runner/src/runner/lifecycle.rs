@@ -622,6 +622,8 @@ impl Runner {
             };
             if !current.parked || current.ended_reason.is_some() {
                 self.finish_parked_recovery(reference, &mut current)?;
+                self.finish_restore_recovery(reference, &mut current, guard)
+                    .await?;
                 return Ok(Some(current));
             }
             if current.lineage_no != previous.lineage_no
@@ -659,6 +661,8 @@ impl Runner {
                 .await?;
         }
         self.finish_parked_recovery(reference, &mut session)?;
+        self.finish_restore_recovery(reference, &mut session, guard)
+            .await?;
         self.host_activity(reference);
         Ok(Some(session))
     }
@@ -712,6 +716,8 @@ impl Runner {
                 .await?;
         }
         self.finish_parked_recovery(reference, &mut session)?;
+        self.finish_restore_recovery(reference, &mut session, guard)
+            .await?;
         self.host_activity(reference);
         Ok(Some(session))
     }
@@ -823,11 +829,11 @@ impl Runner {
 
     /// A live Pi fork needs the head's host even when the head has no unsettled runs.
     /// Otherwise, only durable window and run metadata can authorize skipping a relaunch.
+    ///
+    /// A pending restore repair (`SessionRecord::restore_recovery`) doesn't count: it waits
+    /// for the session's next use, so it neither starts a parked host nor keeps an idle one
+    /// from being stopped.
     pub fn quiescent(&self, reference: &str) -> bool {
-        self.quiescent_with_restore(reference, None)
-    }
-
-    pub(super) fn quiescent_with_restore(&self, reference: &str, restored: Option<bool>) -> bool {
         let proven = || -> Result<bool, Error> {
             if self.pi_fork_in_flight(reference) || self.cut_work_pending(reference)? {
                 return Ok(false);
@@ -835,13 +841,7 @@ impl Runner {
             #[cfg(any(test, feature = "test-seams"))]
             super::tests_sweep_cost::count("standalone quiescence snapshot", 1);
             self.store.snapshot(reference, |tx| {
-                let restored = match restored {
-                    Some(restored) => restored,
-                    None => tx
-                        .session_projection::<(Value, Value)>(&["$.restore_recovery", "$.lineage"])?
-                        .is_some_and(|(restored, _)| restored == true),
-                };
-                Self::quiescent_in(tx, restored, tx.commands_pending()?, &BTreeSet::new())
+                Self::quiescent_in(tx, tx.commands_pending()?, &BTreeSet::new())
             })
         };
         proven().unwrap_or(false)
@@ -853,11 +853,10 @@ impl Runner {
     /// that wait for an event it cannot produce.
     pub(super) fn quiescent_in(
         tx: &store::Tx<'_>,
-        restored: bool,
         commands_pending: bool,
         boundary_sends: &BTreeSet<&str>,
     ) -> rusqlite::Result<bool> {
-        if restored || commands_pending {
+        if commands_pending {
             return Ok(false);
         }
         let (_, transport) = tx.transport()?;
@@ -1141,12 +1140,7 @@ impl Runner {
             let can_apply = session.pending_policy.is_none()
                 || !host.reinstalls_in_place()
                 || host.applies_between_runs();
-            if can_apply
-                && self.quiescent_with_restore(
-                    reference,
-                    Some(session.restore_recovery.unwrap_or(false)),
-                )
-            {
+            if can_apply && self.quiescent(reference) {
                 Box::pin(self.apply_change(reference, guard)).await?;
                 updated = self
                     .sweep_session(reference)

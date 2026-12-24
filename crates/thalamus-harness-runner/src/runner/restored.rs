@@ -15,7 +15,7 @@
 //!
 //! In sync, ahead and behind keep the session's history line; only a divergence moves it.
 
-use super::{Error, Runner, SessionRecord};
+use super::{Error, Refusal, Runner, SessionRecord};
 use crate::high_water::runner_state::{Lost, LostSession};
 
 /// How a held session's history on its host stands against the restored store's.
@@ -157,6 +157,97 @@ impl Runner {
         }
         self.continue_after_restore(lost)?;
         Ok(Lost::Settled)
+    }
+
+    /// Finish the recovery of a session [`Runner::continue_after_restore`] moved to a new
+    /// history line, once an operation has its host running: take in what the host holds
+    /// beyond the store, look at the host once, and only then clear the mark. The caller
+    /// has numbered and sent nothing yet. Every operation that finds the mark on a running
+    /// host does this itself, also when another one started the host and is still at it, so
+    /// none of them overtakes the recovery.
+    ///
+    /// While the session waits for its startup recovery, that does all of this.
+    pub(super) async fn finish_restore_recovery(
+        &self,
+        reference: &str,
+        session: &mut SessionRecord,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<(), Refusal> {
+        let waits = |session: &SessionRecord| {
+            session.restore_recovery
+                && !session.parked
+                && session.ended_reason.is_none()
+                && session.expired_at.is_none()
+        };
+        let mut attempts = 0;
+        while waits(session) && self.recovery_ready(reference).is_ok() {
+            attempts += 1;
+            let read = self.read_host_after_restore(reference, guard).await;
+            *session = self.session(reference)?.ok_or_else(|| {
+                Refusal::transient("session vanished while its host was read again")
+            })?;
+            // Another operation can have finished the recovery while the host was read.
+            if !waits(session) {
+                return Ok(());
+            }
+            match read {
+                Ok(()) => {
+                    self.store
+                        .write(reference, |tx| tx.clear_restore_recovery())?;
+                    session.restore_recovery = false;
+                }
+                // What the host reported changed the session: look at it as it is now.
+                Err(error) if super::io_phase::stale(&error) && attempts < 3 => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// The session has no unfinished run or message here: one that had was recovered at the
+    /// start. So this is an ordinary observation, which leaves alone a run that another
+    /// operation starts meanwhile.
+    async fn read_host_after_restore(
+        &self,
+        reference: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<(), Error> {
+        self.session_io_host(reference, guard, self.catch_up(reference))
+            .await?;
+        // Boxed: this runs inside every operation that can start a host.
+        Box::pin(self.observe_inner(reference, false, guard, false))
+            .await
+            .map(drop)
+    }
+
+    /// Recover the session `reference` if it is still marked after the repair of a restored
+    /// store, for an operation that reads or copies it without starting its host: a side
+    /// question, or a move to another harness or computer. A session that a move already
+    /// holds takes no writes, so it stays as it is. So does one whose harness can't run on
+    /// this computer: waiting would keep a person from taking the chat to a harness that can.
+    pub(super) async fn recover_restored(&self, reference: &str) -> Result<(), Refusal> {
+        let marked = self.session(reference)?.filter(|session| {
+            session.restore_recovery
+                && session.ended_reason.is_none()
+                && session.expired_at.is_none()
+        });
+        let Some(session) = marked else {
+            return Ok(());
+        };
+        if self.store.cuts.gate.check(reference).is_err() {
+            return Ok(());
+        }
+        let missing = match self.host_for(&session) {
+            Err(_) => true,
+            Ok(host) => match host.program_refusal(Some(&session.key)) {
+                Some(check) => check.await.is_some(),
+                None => false,
+            },
+        };
+        if !missing {
+            self.awaken(reference).await?;
+        }
+        Ok(())
     }
 
     /// Whether session `session_ref` of a restored store still waits for its repair.

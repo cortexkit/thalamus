@@ -7,6 +7,7 @@
     target_arch = "x86_64"
 ))]
 mod installed_tests;
+mod leftovers;
 #[cfg(all(test, unix))]
 mod listing_tests;
 mod moved;
@@ -21,7 +22,7 @@ mod steers;
 mod tests_real;
 mod turns;
 
-use super::{acp, descriptor, gateway, history, process, route, tools, Config, HARNESS};
+use super::{acp, descriptor, gateway, history, hook, process, route, tools, Config, HARNESS};
 use crate::bridge::shim_v4::{StepEnding, StepFacts, StepTiming};
 use crate::claude_code::mcp;
 use crate::harness_programs::Hold;
@@ -78,6 +79,8 @@ pub(crate) struct AntigravityHost {
     forks: Arc<crate::runner::fork::Forks>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     launching: AsyncMutex<()>,
+    /// The folders of first starts an earlier module didn't finish, until they are removed.
+    leftovers: Arc<leftovers::Leftovers>,
     closing: AtomicBool,
     /// The steers claimed for an agent whose receipts still say `accepted`. A leaf lock: it is
     /// taken with the ledger held, and nothing is taken while it is held.
@@ -266,6 +269,7 @@ impl AntigravityHost {
             forks: Arc::default(),
             sessions: Mutex::default(),
             launching: AsyncMutex::new(()),
+            leftovers: Arc::default(),
             closing: AtomicBool::new(false),
             steers_with_agent: Mutex::default(),
             #[cfg(test)]
@@ -274,7 +278,11 @@ impl AntigravityHost {
     }
 
     pub fn attach_runner(&self, runner: &Arc<Runner>) {
-        let _ = self.runner.set(Arc::downgrade(runner));
+        if self.runner.set(Arc::downgrade(runner)).is_ok() {
+            // Nothing has started a chat here yet, so every folder there is now is an
+            // earlier module's.
+            drop(self.leftovers.remove_unused(&self.root, runner));
+        }
     }
 
     /// Give the host its gateway and the plan-tool server, once both listen.
@@ -464,6 +472,7 @@ impl AntigravityHost {
             .unwrap()
             .clone()
             .ok_or("Antigravity services did not start")?;
+        self.leftovers.claim(launch_id).await;
         let host = self.me.upgrade().ok_or("Antigravity host stopped")?;
         let folder = self.root.join(launch_id.to_string());
         let gate = Arc::new(tools::Gate::new(surface.tools.clone()));
@@ -498,11 +507,7 @@ impl AntigravityHost {
         if let Some(registration) = &registration {
             registration.bind("", model, None);
         }
-        let module = std::env::current_exe().map_err(|error| error.to_string())?;
-        #[cfg(test)]
-        let module = std::env::var_os("THALAMUS_TEST_HOLDER_IMAGE")
-            .map(PathBuf::from)
-            .unwrap_or(module);
+        let module = hook::image().map_err(|error| error.to_string())?;
         let url = format!("{}{}", services.tools.url, mcp::PATH);
         let spec = process::Spec {
             executable: &program.path,
@@ -1422,12 +1427,20 @@ impl Host for AntigravityHost {
             let (path, version) = (program.path.clone(), program.version.clone());
             let (sha256, decoder) = (program.sha256.clone(), program.decoder.clone());
             let opened = (program, decoder.clone());
-            let (id, journal, live) = self
+            let started = self
                 .start_live(
                     opened, reference, launch_id, native, surface, &selected, route_id,
                 )
-                .await
-                .map_err(refused)?;
+                .await;
+            let (id, journal, live) = match started {
+                Ok(started) => started,
+                Err(error) => {
+                    if native.is_none() {
+                        leftovers::remove_refused(self.root.join(launch_id.to_string())).await;
+                    }
+                    return Err(refused(error));
+                }
+            };
             if native.is_some() {
                 // A steer an earlier module instance wrote to the agent may be in its history
                 // without a receipt that says so. It must land before the runner reads that

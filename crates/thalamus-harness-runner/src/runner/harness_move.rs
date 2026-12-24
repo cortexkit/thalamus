@@ -1006,6 +1006,7 @@ impl Runner {
             return Err(moving());
         }
         if !recorded {
+            self.recover_restored(reference).await?;
             if let Some(border) = &request.border {
                 let head = self
                     .store
@@ -1475,6 +1476,7 @@ impl Runner {
         request: Translate,
     ) -> Result<Value, Refusal> {
         let reference = &request.session_ref;
+        self.recover_restored(reference).await?;
         let (head, busy, existing, held) = self.store.snapshot(reference, |tx| {
             let existing = state::at_source(tx.tx, reference)?;
             let held = if let (None, Some(name)) = (&existing, &request.session_name) {

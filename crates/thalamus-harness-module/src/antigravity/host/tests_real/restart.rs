@@ -48,6 +48,12 @@ impl Life {
         if let Some(mc) = mc {
             crate::runner::test_providers::attach_to_runner(&module.runner, &rig.store, mc);
         }
+        crate::high_water::runner_state::settle_lost_sessions(
+            &rig.store,
+            &crate::high_water::test_handle(&rig.store),
+            &mut crate::high_water::Transition(&module.runner),
+        )
+        .unwrap();
         module.runner.background_recovery().await;
         Self {
             module,
@@ -785,4 +791,92 @@ async fn real_antigravity_goes_on_around_its_own_checkpoint() {
     );
     check_unseen(&rig, &life.module, &binding).await;
     check_goes_on(&rig, life, &binding, Some(&mc)).await;
+}
+
+/// After a power loss a finished chat starts no agent, also once the watcher has looked at
+/// every chat. Its next message starts the agent, takes in what it had stored, and goes on
+/// with the whole conversation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_a_power_loss_starts_no_agent_before_the_next_message() {
+    let rig = Rig::new();
+    let binding = rig.binding();
+    let reference = binding.session_ref().unwrap();
+    let life = Life::start(&rig, None).await;
+    let run = life
+        .module
+        .start_run(&binding, "start", "Please answer.")
+        .await;
+    let status = settle(&life.module.runner, &binding, &run, 60).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    life.crash(&binding).await;
+
+    crate::high_water::test_power_loss(&rig.store);
+    let life = Life::start(&rig, None).await;
+    let record = || life.module.runner.session(&reference).unwrap().unwrap();
+    assert!(record().restore_recovery, "the power loss was not noticed");
+    let line = record().lineage;
+    for _ in 0..3 {
+        life.module.runner.sweep().await;
+    }
+    assert!(
+        life.module.host.sessions.lock().unwrap().is_empty(),
+        "an agent was started for a finished chat"
+    );
+    assert!(record().parked && record().restore_recovery);
+
+    let next = life
+        .module
+        .start_run_planned(&binding, "next", "And one more thing.", plan())
+        .await;
+    assert!(!record().restore_recovery);
+    let status = settle(&life.module.runner, &binding, &next, 60).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(record().lineage, line);
+    let requests = planners_from(&rig, 0);
+    let seen = items(requests.last().unwrap());
+    assert!(
+        seen.iter().any(|item| item == "user: Please answer."),
+        "the earlier conversation is missing: {seen:?}"
+    );
+    let stored = life
+        .module
+        .runner
+        .stored_entries_before(&reference, None, 50)
+        .unwrap();
+    let mut ordinals: Vec<_> = stored.entries.iter().map(|entry| entry.ordinal).collect();
+    ordinals.sort_unstable();
+    let expected: Vec<_> = (1..=ordinals.len() as u64).collect();
+    assert_eq!(ordinals, expected, "the messages have a gap");
+    life.stop().await;
+}
+
+/// A run that a power loss cut goes on at the start, by itself, with the same request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_a_run_cut_by_a_power_loss_goes_on() {
+    let rig = Rig::new();
+    let binding = rig.binding();
+    let life = Life::start(&rig, None).await;
+    let run = life.module.start_run(&binding, "start", HOLDS_REPLY).await;
+    rig.held().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let cut = sent(&rig);
+    std::fs::remove_file(rig.out.join("held")).unwrap();
+    life.crash(&binding).await;
+
+    crate::high_water::test_power_loss(&rig.store);
+    let life = Life::start(&rig, None).await;
+    rig.held().await;
+    let resumed = sent(&rig);
+    assert_eq!(resumed.len(), cut.len() + 1);
+    assert_eq!(resumed.last(), cut.last(), "the request changed");
+    release(&rig);
+    let status = settle(&life.module.runner, &binding, &run, 60).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let reference = binding.session_ref().unwrap();
+    let record = life.module.runner.session(&reference).unwrap().unwrap();
+    assert!(!record.restore_recovery);
+    check_unseen(&rig, &life.module, &binding).await;
+    life.stop().await;
 }

@@ -44,6 +44,49 @@ fn copy_receipt_preserves_original_database_across_a_restart() {
     }
 }
 
+/// A copy cut off by a stop leaves a folder that can hold a whole database. The next copy
+/// deletes it, but never one of a copy that still runs, in this process or another.
+#[test]
+fn a_copy_deletes_the_folders_of_copies_that_were_cut_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("opencode.db");
+    fs::write(&database, b"the database").unwrap();
+    let folders = || {
+        fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with(".opencode-db-copy-"))
+            .collect::<Vec<_>>()
+    };
+    // What a module killed in the middle of its copy leaves: nothing removes the folder.
+    let cut_off = |bytes: &[u8]| {
+        let stage = std::mem::ManuallyDrop::new(Staging::new(dir.path()).unwrap());
+        fs::write(stage.0.join("database"), bytes).unwrap();
+        stage.0.clone()
+    };
+    let key = |executable: &str| Receipt {
+        holder: identity(),
+        executable: executable.into(),
+    };
+    let unfinished = cut_off(b"half of the data");
+    assert_eq!(folders().len(), 1);
+
+    let running = remove_cut_off_copies(dir.path()).unwrap();
+    assert!(folders().is_empty(), "the unfinished copy stayed");
+    let staging = cut_off(b"a copy that still runs");
+    preserve(&database, "2.3.2", &key("second")).unwrap();
+    assert!(staging.exists(), "a running copy's folder was deleted");
+    assert!(!unfinished.exists());
+    drop(running);
+
+    preserve(&database, "2.3.3", &key("third")).unwrap();
+    assert!(folders().is_empty(), "{:?}", folders());
+    assert_eq!(
+        fs::read(dir.path().join("opencode.db.before-2.3.3")).unwrap(),
+        b"the database"
+    );
+}
+
 #[test]
 fn a_copy_includes_committed_rows_left_in_a_wal_at_server_exit() {
     use rusqlite::{config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, Connection};

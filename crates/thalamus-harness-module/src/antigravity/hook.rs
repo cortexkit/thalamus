@@ -2,13 +2,24 @@
 
 use serde_json::{json, Value};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(crate) const COMMAND: &str = "antigravity-pre-tool-use";
 const PLAN_TOOLS: &str = "thalamus-plan-tools.json";
 /// The hook's one argument, in a session started without tools (`tools: []`): none of the
 /// agent's own tools runs there.
 const NO_TOOLS: &str = "no-tools";
+
+/// The program the hook runs: this module's own, by the path it was placed at. The agent
+/// starts the hook by this path later, so it has to name a file also after an update
+/// replaced the one this process runs.
+pub(super) fn image() -> io::Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(image) = std::env::var_os("THALAMUS_TEST_HOLDER_IMAGE") {
+        return Ok(image.into());
+    }
+    crate::holder_launch::digest::placed_image()
+}
 
 /// `tools` are the plan's tools the session is offered, and `no_tools` says that it was
 /// started without tools.
@@ -102,6 +113,49 @@ pub fn run(args: Vec<std::ffi::OsString>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On Linux the path of a running program whose file was replaced ends in
+    /// " (deleted)", and no hook can be started by that. The check runs in a process of its
+    /// own, from a copy of this test program that it can delete.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_hook_names_the_placed_program_after_an_update_replaced_its_file() {
+        const FOLDER: &str = "THALAMUS_TEST_HOOK_FOLDER";
+        const NAME: &str =
+            "antigravity::hook::tests::the_hook_names_the_placed_program_after_an_update_replaced_its_file";
+        if let Some(folder) = std::env::var_os(FOLDER) {
+            crate::holder_launch::digest::note_placed_image();
+            let placed = std::env::current_exe().unwrap();
+            std::fs::remove_file(&placed).unwrap();
+            std::fs::write(&placed, b"the updated program").unwrap();
+            let running = std::env::current_exe().unwrap();
+            assert!(running.to_str().unwrap().ends_with(" (deleted)"));
+
+            let folder = PathBuf::from(folder);
+            install(&folder, &image().unwrap(), &[], false).unwrap();
+            let hooks: Value =
+                serde_json::from_slice(&std::fs::read(folder.join("hooks.json")).unwrap()).unwrap();
+            let command = &hooks["thalamus-tool-gate"]["PreToolUse"][0]["hooks"][0]["command"];
+            assert_eq!(*command, format!("'{}' {COMMAND}", placed.display()));
+            println!("the hook was checked");
+            return;
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let program = folder.path().join("ck-thalamus-harness");
+        std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+        let output = std::process::Command::new(&program)
+            .args([NAME, "--exact", "--nocapture"])
+            .env(FOLDER, folder.path())
+            .env_remove("THALAMUS_TEST_HOLDER_IMAGE")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && said.contains("the hook was checked"),
+            "{said}"
+        );
+    }
 
     #[test]
     fn antigravity_hook_denies_task_manager_and_names_plan_tools() {

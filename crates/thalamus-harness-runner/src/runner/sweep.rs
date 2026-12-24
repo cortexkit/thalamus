@@ -33,7 +33,6 @@ pub(super) struct SweepSession {
     system_changed: Option<bool>,
     pub flush_requested: Option<bool>,
     pub reconcile: Option<Value>,
-    pub restore_recovery: Option<bool>,
 }
 
 #[derive(Clone, Deserialize, PartialEq)]
@@ -95,7 +94,6 @@ impl SweepSession {
         "$.change.pending.system_changed",
         "$.change.flush_requested",
         "$.change.reconcile",
-        "$.restore_recovery",
     ];
 
     fn check_window(
@@ -219,7 +217,6 @@ impl From<&SessionRecord> for SweepSession {
                 .reconcile
                 .as_ref()
                 .map(|reconcile| json!(reconcile)),
-            restore_recovery: Some(session.restore_recovery),
         }
     }
 }

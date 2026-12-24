@@ -71,6 +71,7 @@ impl Runner {
                 )
             })?;
         let _gate = self.send_gate(&reference).await;
+        self.recover_restored(&reference).await?;
         let _guard = self.lock(&reference).await;
 
         let root = self.move_root()?;

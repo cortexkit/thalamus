@@ -1279,11 +1279,7 @@ impl Runner {
                 self.catch_up_send(&session_ref, &mut _guard).await?;
                 super::send_clock::mark("catch_up");
             }
-            if catch_up
-                || record
-                    .as_ref()
-                    .is_some_and(|session| session.parked || session.parked_recovery)
-            {
+            if catch_up || record.as_ref().is_some_and(SessionRecord::waits_for_wake) {
                 self.awaken_guarded(&session_ref, &mut _guard).await?;
                 super::send_clock::mark("awaken");
             }
@@ -1453,9 +1449,7 @@ impl Runner {
             self.catch_up_send(&session_ref, &mut _guard).await?;
             super::send_clock::mark("catch_up");
         }
-        let parked = record
-            .as_ref()
-            .is_some_and(|s| s.parked || s.parked_recovery);
+        let parked = record.as_ref().is_some_and(SessionRecord::waits_for_wake);
         if catch_up || parked {
             let woken = self.awaken_guarded(&session_ref, &mut _guard).await?;
             super::send_clock::mark("awaken");
@@ -1634,7 +1628,7 @@ impl Runner {
         let Some(session) = record.as_ref() else {
             return Ok(None);
         };
-        let parked = session.parked || session.parked_recovery;
+        let parked = session.waits_for_wake();
         if parked && !self.resume_after_restart() {
             return Ok(None);
         }

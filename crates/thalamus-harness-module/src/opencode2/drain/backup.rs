@@ -13,6 +13,12 @@ use thalamus_holder::record;
 
 const BACKUP_PREFIX: &str = "opencode.db.before-";
 const RECEIPT: &str = "opencode.db.backup-receipt";
+/// The folder a copy is made in before it gets its name.
+const STAGING_PREFIX: &str = ".opencode-db-copy-";
+/// Locked shared by every copy while it runs, and exclusively to delete the folders of
+/// copies that were cut off. The operating system releases it when a process ends, however
+/// it ends.
+const STAGING_LOCK: &str = ".opencode-db-copy.lock";
 
 #[cfg(test)]
 mod tests;
@@ -112,6 +118,7 @@ fn preserve(database: &Path, version: &str, key: &Receipt) -> io::Result<()> {
         .ok_or_else(|| io::Error::other("database has no parent directory"))?;
     let output = parent.join(format!("{BACKUP_PREFIX}{version}"));
     let receipt = parent.join(RECEIPT);
+    let copies = remove_cut_off_copies(parent)?;
     let done = match fs::read(&receipt) {
         Ok(bytes) => {
             serde_json::from_slice::<Receipt>(&bytes).is_ok_and(|candidate| candidate == *key)
@@ -143,6 +150,7 @@ fn preserve(database: &Path, version: &str, key: &Receipt) -> io::Result<()> {
         fs::rename(proof, &receipt)?;
         sync_dir(parent)?;
     }
+    drop(copies);
     for entry in fs::read_dir(parent)? {
         let entry = entry?;
         if entry
@@ -155,6 +163,47 @@ fn preserve(database: &Path, version: &str, key: &Receipt) -> io::Result<()> {
         }
     }
     sync_dir(parent)
+}
+
+/// Delete the folders of copies that were cut off when the module or the computer stopped:
+/// each can hold a whole database. While another copy runs, nothing is deleted and the next
+/// copy tries again. Returns the lock file with a shared lock held: the caller keeps it until
+/// its own copy is done, so that no other start deletes that one's folder.
+fn remove_cut_off_copies(parent: &Path) -> io::Result<fs::File> {
+    let path = parent.join(STAGING_LOCK);
+    let lock = match private_file(&path) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            fs::OpenOptions::new().write(true).open(&path)?
+        }
+        created => created?,
+    };
+    match lock.try_lock() {
+        Ok(()) => {
+            for entry in fs::read_dir(parent)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with(STAGING_PREFIX) && entry.file_type()?.is_dir()
+                {
+                    // One that can't be deleted only takes space: the copy goes on.
+                    match fs::remove_dir_all(entry.path()) {
+                        Ok(()) => {
+                            tracing::info!(target: "opencode2", folder = %entry.path().display(),
+                                "deleted an unfinished copy of the OpenCode database");
+                        }
+                        Err(error) => {
+                            tracing::warn!(target: "opencode2", folder = %entry.path().display(), %error,
+                                "an unfinished copy of the OpenCode database could not be deleted; the next copy tries again");
+                        }
+                    }
+                }
+            }
+            lock.unlock()?;
+        }
+        Err(fs::TryLockError::WouldBlock) => {}
+        Err(fs::TryLockError::Error(error)) => return Err(error),
+    }
+    lock.lock_shared()?;
+    Ok(lock)
 }
 
 fn checkpoint_wal(database: &Path) -> io::Result<()> {
@@ -196,7 +245,7 @@ fn checkpoint_wal(database: &Path) -> io::Result<()> {
 struct Staging(PathBuf);
 impl Staging {
     fn new(parent: &Path) -> io::Result<Self> {
-        let path = parent.join(format!(".opencode-db-copy-{}", uuid::Uuid::new_v4()));
+        let path = parent.join(format!("{STAGING_PREFIX}{}", uuid::Uuid::new_v4()));
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;

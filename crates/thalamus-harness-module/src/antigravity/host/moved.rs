@@ -98,6 +98,7 @@ impl AntigravityHost {
 
     /// Remove conversation `id`'s folder, if a move created it and the chat never started.
     pub(crate) async fn abort_moved(&self, id: Uuid) -> Result<(), String> {
+        self.leftovers.claim(id).await;
         let folder = self.moved_folder(id);
         match std::fs::symlink_metadata(&folder) {
             Ok(meta) if meta.is_dir() => {
