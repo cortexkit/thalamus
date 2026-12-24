@@ -89,6 +89,7 @@ pub mod pi_hosted;
 pub mod preflight;
 #[cfg(test)]
 mod program_only_data;
+mod publish_new;
 pub mod reclaim_lines;
 pub mod repair_hidden_pi_replies;
 pub use thalamus_harness_runner::removals;

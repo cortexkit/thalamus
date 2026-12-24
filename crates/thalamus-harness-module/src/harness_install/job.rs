@@ -7,6 +7,7 @@ use std::{
 use thalamus_harness_support::private_fs;
 
 use crate::harness_versions::{EligibleDefault, Label, ListClient};
+use crate::publish_new::publish_new;
 
 use super::{
     archive,
@@ -273,6 +274,7 @@ impl InstallJob {
 
     async fn run(mut self, list: &ListClient, #[cfg(test)] hook: Option<Hook>) -> Result<()> {
         self.store.check_paths(self.harness)?;
+        self.forget_missing()?;
         let candidate = self.existing_candidate()?;
         if let Some((entry, identity)) = candidate.as_ref() {
             let version = &self.target.version;
@@ -439,6 +441,33 @@ impl InstallJob {
         Ok(())
     }
 
+    /// Drop the target's record when its folder is gone, so that the version is downloaded
+    /// like a new one. The folder goes missing when somebody or a virus scanner deletes it,
+    /// or when the computer stops before the staged folder gets the version's name.
+    fn forget_missing(&self) -> Result<()> {
+        let _active = self.store.lock(self.harness)?;
+        let layout = self.store.layout(self.harness);
+        let mut state = layout.read()?;
+        let version = &self.target.version;
+        if self.occupied(&layout)? {
+            return Ok(());
+        }
+        let Some(record) = state.versions.remove(version) else {
+            return Ok(());
+        };
+        if let Some(name) = &record.staging_name {
+            layout.delete_owned_tree(name, record.directory)?;
+        }
+        if state.selected.as_ref() == Some(version) {
+            // A state without a selection can't name a rollback either.
+            state.selected = None;
+            state.rollback = None;
+        } else if state.rollback.as_ref() == Some(version) {
+            state.rollback = None;
+        }
+        layout.write(&state)
+    }
+
     #[cfg(test)]
     pub(super) fn existing(&self) -> Result<Option<PathBuf>> {
         Ok(self.existing_candidate()?.map(|(entry, _)| entry))
@@ -579,7 +608,7 @@ impl InstallJob {
                 "version path is occupied",
             ));
         }
-        disk::publish_new(&stage.path, &path).map_err(|error| {
+        publish_new(&stage.path, &path).map_err(|error| {
             let code = if error.kind() == io::ErrorKind::AlreadyExists {
                 ErrorCode::Conflict
             } else {

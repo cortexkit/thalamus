@@ -1618,6 +1618,7 @@ async fn run_inner(
             };
             hold.over();
             runner.set_carry_containment(carry_containment);
+            runner.wait_for_steady_clock();
             if config.closed_history.enabled {
                 let keys = crate::archive_key::ArchiveKeys::new(resolver.clone());
                 let files = crate::runner::closed::files::ClosedFiles::new(&root, Arc::new(keys));
@@ -1627,6 +1628,10 @@ async fn run_inner(
             observe(&runner, &serving);
             #[cfg(any(unix, windows))]
             crate::pi_hosted::sessions::check_at_start(&root, &health);
+            // Only the holder of the store lease may clean up: until then an earlier
+            // instance can still be installing. Nothing waits for it.
+            let installs = management.store().clone();
+            tokio::task::spawn_blocking(move || installs.recover_at_start());
             if !config.hosts_claude_code() {
                 crate::harness_sign_ins::forget(&root);
             }
@@ -4038,6 +4043,50 @@ mod runner_wire_tests {
             "startup did not reach ready while the tombstone prune was blocked"
         );
         stopped.expect("the module did not stop").unwrap().unwrap();
+    }
+
+    /// A start removes what a stopped program install left, and lets no time limit erase a
+    /// chat before it has seen the computer's date for an hour.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_cleans_up_installs_and_distrusts_the_date_at_first() {
+        let root = crate::tests::module_data_dir();
+        std::fs::write(
+            root.path().join("user.jsonc"),
+            br#"{"claude_code":{"enabled":false},"antigravity":{"enabled":false}}"#,
+        )
+        .unwrap();
+        let harnesses = root.path().join("harnesses");
+        let leftover = harnesses
+            .join("claude-code")
+            .join(format!(".install-{}", uuid::Uuid::new_v4()));
+        for folder in [&harnesses, leftover.parent().unwrap(), &leftover] {
+            crate::private_fs::create_dir(folder).unwrap();
+        }
+        let (observe, expiry) = tokio::sync::oneshot::channel();
+        let (module, control, sdk) = launch_for_wire_test(root.path(), move |runner, _| {
+            let long_past = crate::runner::retention::Deadline::after(1, 1);
+            let _ = observe.send(runner.expiry_for("chat", "lineage", Some(long_past)));
+        })
+        .await;
+        let expiry = tokio::time::timeout(Duration::from_secs(10), expiry)
+            .await
+            .expect("the module did not open its runner")
+            .unwrap();
+        assert_eq!(expiry, None);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while leftover.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the start kept a stopped install's files");
+        drop(control);
+        tokio::time::timeout(Duration::from_secs(10), module)
+            .await
+            .expect("the module did not stop")
+            .unwrap()
+            .unwrap();
+        sdk.abort();
     }
 
     async fn carry_containment_start(enabled: bool, expected_message: &str) {

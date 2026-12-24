@@ -12,7 +12,7 @@ use std::{
 use sha2::{Digest, Sha256};
 use thalamus_harness::files;
 
-use crate::private_fs;
+use crate::{private_fs, publish_new::publish_new};
 
 /// Where the trees are written, in the module's data folder.
 const FOLDER: &str = "host-plugins";
@@ -365,29 +365,6 @@ fn lock_before(path: &Path, lock: File, deadline: Instant) -> io::Result<File> {
             Err(fs::TryLockError::Error(error)) => return Err(at(path, error)),
         }
     }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn publish_new(from: &Path, to: &Path) -> io::Result<()> {
-    use rustix::fs::{renameat_with, RenameFlags, CWD};
-    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(Into::into)
-}
-
-#[cfg(windows)]
-fn publish_new(from: &Path, to: &Path) -> io::Result<()> {
-    if files::move_new(from, to)? {
-        Ok(())
-    } else {
-        Err(io::ErrorKind::AlreadyExists.into())
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn publish_new(_from: &Path, _to: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "exclusive directory rename is unavailable",
-    ))
 }
 
 #[cfg(test)]

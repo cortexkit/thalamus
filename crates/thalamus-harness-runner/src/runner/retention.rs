@@ -278,6 +278,8 @@ impl SessionRecord {
 #[derive(Clone, Copy)]
 pub struct Deadline {
     pub at: u64,
+    /// The owner asked for the deletion; no time limit decides it.
+    released: bool,
     #[cfg(feature = "test-support")]
     since: u64,
 }
@@ -286,6 +288,7 @@ impl Deadline {
     pub fn after(since: u64, delay: u64) -> Self {
         Self {
             at: since.saturating_add(delay),
+            released: false,
             #[cfg(feature = "test-support")]
             since,
         }
@@ -315,10 +318,10 @@ pub fn deadline(
     last_run_end: impl FnOnce() -> Option<u64>,
 ) -> Option<Deadline> {
     if let Some(released) = released {
-        return Some(Deadline::after(
-            released.delete_after_ms.max(last_activity),
-            0,
-        ));
+        return Some(Deadline {
+            released: true,
+            ..Deadline::after(released.delete_after_ms.max(last_activity), 0)
+        });
     }
     match frozen.map(|f| &f.policy.keep) {
         Some(Keep::None) => last_run_end().map(|end| Deadline::after(end, UNRELEASED_HOLD_MS)),
@@ -365,6 +368,36 @@ impl Runner {
         })
     }
 
+    /// From here on, a time limit erases a chat only once the module has seen the date run
+    /// evenly for an hour ([`super::steady_clock`]).
+    pub fn wait_for_steady_clock(&self) {
+        // The conformance rig moves the time of single sessions itself.
+        #[cfg(feature = "test-support")]
+        if TestClockRequest::path().is_some() {
+            return;
+        }
+        let _ = self
+            .steady_clock
+            .set(super::steady_clock::SteadyClock::new(self.now()));
+    }
+
+    /// How many milliseconds the date must still run evenly before `deadline` counts.
+    fn unsteady_ms(&self, deadline: Deadline) -> u64 {
+        match self.steady_clock.get() {
+            Some(clock) if !deadline.released => clock.remaining(|| self.now()).as_millis() as u64,
+            _ => 0,
+        }
+    }
+
+    /// When the watcher should look at `deadline` again, on its wall clock.
+    pub(super) fn expiry_visit(&self, session_ref: &str, deadline: Deadline) -> u64 {
+        let due = deadline.wall_due(session_ref);
+        match self.unsteady_ms(deadline) {
+            0 => due,
+            wait => due.max(self.now().saturating_add(wait)),
+        }
+    }
+
     pub fn expiry_for(
         &self,
         session_ref: &str,
@@ -372,7 +405,7 @@ impl Runner {
         deadline: Option<Deadline>,
     ) -> Option<u64> {
         let deadline = deadline?;
-        if self.now() < deadline.wall_due(session_ref) {
+        if self.now() < deadline.wall_due(session_ref) || self.unsteady_ms(deadline) > 0 {
             return None;
         }
         // Its chat went on in another session and still reads the messages it wrote.

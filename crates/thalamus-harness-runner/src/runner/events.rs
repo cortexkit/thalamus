@@ -4535,7 +4535,7 @@ impl Runner {
             }
         }
         if let Some(deadline) = deadline {
-            next = next.and(Next::At(Some(deadline.wall_due(session_ref))));
+            next = next.and(Next::At(Some(self.expiry_visit(session_ref, deadline))));
         }
         // `park_if_idle` stops an idle private host once the session has been quiet for
         // the idle wait; a host event since moves that time on, and an early visit only

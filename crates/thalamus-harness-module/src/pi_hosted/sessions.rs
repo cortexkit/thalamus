@@ -83,7 +83,20 @@ pub(super) fn remove_launch_folder(launch_dir: &Path) -> io::Result<()> {
     })
 }
 
+/// Where the session folder stored as `stored` is today. Its full path is stored, so after
+/// the data folder came to another place, by a restore or a move, the folder is the one of
+/// the same name in today's tree. Without one there, the answer is the stored path.
+pub(crate) fn current_dir(data: &Path, stored: &Path) -> PathBuf {
+    let today = || {
+        let tree = super::session_tree(&fs::canonicalize(data).ok()?);
+        let dir = tree.join(stored.file_name()?);
+        fs::symlink_metadata(&dir).ok()?.is_dir().then_some(dir)
+    };
+    today().unwrap_or_else(|| stored.to_owned())
+}
+
 pub(super) fn launch_dir(data: &Path, session_dir: &Path) -> Option<PathBuf> {
+    let session_dir = current_dir(data, session_dir);
     let data = fs::canonicalize(data).ok()?;
     (session_dir.parent()? == super::session_tree(&data)).then(|| {
         data.join(LAUNCH_TREE)
@@ -91,23 +104,24 @@ pub(super) fn launch_dir(data: &Path, session_dir: &Path) -> Option<PathBuf> {
     })
 }
 
-/// Reuse the stored directory, including its hash component, rather than
-/// regenerating either the journal path or the launch path from the key.
+/// Reuse the stored directory's name, its hash, rather than regenerating either the
+/// journal path or the launch path from the key.
 pub(crate) fn stored_paths(
     data: &Path,
     stored: &crate::runner::host::PrivateHostPaths,
 ) -> Option<SessionPaths> {
     let root = fs::canonicalize(data).ok()?;
+    let session_dir = current_dir(data, &stored.session_dir);
     if !is_session_holder(&stored.holder_id)
-        || stored.session_dir.parent()? != super::session_tree(&root)
-        || fs::canonicalize(&stored.session_dir).ok()? != stored.session_dir
+        || session_dir.parent()? != super::session_tree(&root)
+        || fs::canonicalize(&session_dir).ok()? != session_dir
     {
         return None;
     }
     Some(SessionPaths {
         host_id: stored.holder_id.clone(),
-        session_file: stored.session_dir.join("session.jsonl"),
-        launch_dir: root.join(LAUNCH_TREE).join(stored.session_dir.file_name()?),
+        session_file: session_dir.join("session.jsonl"),
+        launch_dir: root.join(LAUNCH_TREE).join(session_dir.file_name()?),
     })
 }
 
@@ -240,7 +254,7 @@ fn ensure_agent(data: &Path, before_publish: impl FnOnce()) -> Result<PathBuf, S
     before_publish();
     // Ordinary rename can replace an empty directory that appeared after the first check.
     // The filesystem must arbitrate this race so even an invalid winner stays untouched.
-    match publish_agent(stage.path(), &path) {
+    match crate::publish_new::publish_new(stage.path(), &path) {
         Ok(()) => {
             let _ = stage.keep();
         }
@@ -248,29 +262,6 @@ fn ensure_agent(data: &Path, before_publish: impl FnOnce()) -> Result<PathBuf, S
         Err(error) => return Err(format!("installing {}: {error}", path.display())),
     }
     existing_agent(&path)?.ok_or_else(|| format!("{} disappeared", path.display()))
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn publish_agent(stage: &Path, path: &Path) -> io::Result<()> {
-    use rustix::fs::{renameat_with, RenameFlags, CWD};
-    renameat_with(CWD, stage, CWD, path, RenameFlags::NOREPLACE).map_err(Into::into)
-}
-
-#[cfg(windows)]
-fn publish_agent(stage: &Path, path: &Path) -> io::Result<()> {
-    if thalamus_harness::files::move_new(stage, path)? {
-        Ok(())
-    } else {
-        Err(io::ErrorKind::AlreadyExists.into())
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn publish_agent(_stage: &Path, _path: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "exclusive directory rename is unavailable",
-    ))
 }
 
 #[cfg(all(test, unix))]

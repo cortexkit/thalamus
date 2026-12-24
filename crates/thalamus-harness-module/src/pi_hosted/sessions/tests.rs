@@ -102,6 +102,46 @@ fn pi_on_demand_invalid_existing_agent_is_untouched_and_named_in_health() {
     assert!(health.report().2["host_errors"][AGENT].is_null());
 }
 
+/// The stored folder is looked for by its name in today's tree, under the same checks as
+/// one that never moved.
+#[test]
+fn pi_on_demand_a_session_folder_is_found_after_the_data_folder_moved() {
+    let root = tempfile::tempdir().unwrap();
+    let old = root.path().canonicalize().unwrap().join("old");
+    fs::create_dir(&old).unwrap();
+    let paths = choose_paths(&old, "runner:one:1").unwrap();
+    fs::write(&paths.session_file, "journal").unwrap();
+    let stored = crate::runner::host::PrivateHostPaths {
+        holder_id: paths.host_id.clone(),
+        session_dir: paths.session_file.parent().unwrap().to_owned(),
+    };
+    let new = old.with_file_name("new");
+    fs::rename(&old, &new).unwrap();
+
+    let found = stored_paths(&new, &stored).unwrap();
+    assert_eq!(fs::read_to_string(&found.session_file).unwrap(), "journal");
+    assert_eq!(found.host_id, paths.host_id);
+    let expected = plan_paths(&new, "runner:one:1").unwrap();
+    assert_eq!(found.session_file, expected.session_file);
+    assert_eq!(found.launch_dir, expected.launch_dir);
+    assert_eq!(
+        launch_dir(&new, &stored.session_dir),
+        Some(expected.launch_dir)
+    );
+
+    let mut other_holder = stored.clone();
+    other_holder.holder_id = "pi-demo".into();
+    assert!(stored_paths(&new, &other_holder).is_none());
+    // A link in the folder's place leads out of the tree.
+    let folder = found.session_file.parent().unwrap();
+    let outside = new.join("outside");
+    fs::rename(folder, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, folder).unwrap();
+    assert!(stored_paths(&new, &stored).is_none());
+    fs::remove_file(folder).unwrap();
+    assert!(stored_paths(&new, &stored).is_none());
+}
+
 fn command(data: &Path, path: &SessionPaths) -> SessionLaunch {
     SessionLaunch {
         executable: data.join("stand-in-pi"),

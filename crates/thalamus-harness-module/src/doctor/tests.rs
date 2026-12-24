@@ -63,7 +63,7 @@ fn every_summary_fits_the_wire_limit() {
         );
         finding(&mut findings, id, vec![]);
     }
-    assert_eq!(findings.len(), 17);
+    assert_eq!(findings.len(), 18);
     CheckOutput::new(findings).unwrap();
 }
 
@@ -409,7 +409,7 @@ fn each_store_with_a_sidecar_is_skipped_before_opening_sqlite() {
     let (_temp, paths) = rig();
     let check = || {
         let mut findings = Vec::new();
-        store::check(&paths, &mut findings).unwrap();
+        store::check(&paths, &mut findings);
         findings
     };
     assert_eq!(ids(&check()), ["store.missing"]);
@@ -429,12 +429,79 @@ fn each_store_with_a_sidecar_is_skipped_before_opening_sqlite() {
     assert!(!payer.with_file_name("payer.db-wal").exists());
 }
 
+/// A store that can't be read is a finding of its own, and everything else is still checked.
+#[test]
+fn a_damaged_store_is_a_finding_beside_the_others() {
+    let (_temp, paths) = rig();
+    let payer = thalamus_harness_runner::payer::store::path(paths.root());
+    write(&paths.settings, r#"{"pi":{"env":{"NODE_OPTIONS":"x"}}}"#);
+    deploy(&paths, json!({"format": 1}));
+    // Cut off inside the header, another kind of file, and a store whose tables are gone.
+    let whole = {
+        database(&payer, &[("payer", 1)]);
+        fs::read(&payer).unwrap()
+    };
+    let mut broken_tables = whole;
+    broken_tables[100..].fill(0xff);
+    for damaged in [&b"SQLite format 3\0"[..], &[b'x'; 4096], &broken_tables] {
+        write(&paths.store, damaged);
+        fs::remove_file(&payer).unwrap();
+        database(&payer, &[("payer_runs", 3)]);
+        let findings = paths.check(Mode::Quick).unwrap();
+        CheckOutput::new(findings.clone()).unwrap();
+        let found = ids(&findings);
+        for id in [
+            "store.unreadable",
+            "store.schema_ahead",
+            "settings.invalid",
+            "deployment.invalid",
+        ] {
+            assert!(found.contains(&id), "{id} is missing from {found:?}");
+        }
+        let store = findings
+            .iter()
+            .find(|finding| finding.id().as_str() == "store.unreadable")
+            .unwrap();
+        assert_eq!(store.severity(), Severity::Error);
+        assert_eq!(value(store, "count"), &count(1));
+        assert_eq!(
+            value(store, "store_1"),
+            &path_value(&paths.store, PathCategory::Data)
+        );
+        assert_eq!(value(store, "reason_1"), &code("damaged"));
+    }
+    // A folder in the file's place is something the system refuses to read as a file.
+    fs::remove_file(&paths.store).unwrap();
+    fs::create_dir(&paths.store).unwrap();
+    let findings = paths.check(Mode::Quick).unwrap();
+    let store = findings
+        .iter()
+        .find(|finding| finding.id().as_str() == "store.unreadable")
+        .unwrap();
+    assert_eq!(value(store, "reason_1"), &code("not_readable"));
+}
+
+/// The folder can't be looked into at all, so neither can its permissions be checked.
+#[cfg(unix)]
+#[test]
+fn a_data_folder_that_cannot_be_read_does_not_end_the_check() {
+    let (temp, paths) = rig();
+    let elsewhere = temp.path().join("elsewhere");
+    write(&elsewhere.join("store.db"), b"never read");
+    fs::create_dir_all(paths.root().parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, paths.root()).unwrap();
+    write(&paths.settings, r#"{"pi":{"env":{"NODE_OPTIONS":"x"}}}"#);
+    let findings = paths.check(Mode::Quick).unwrap();
+    assert!(ids(&findings).starts_with(&["store.unreadable", "settings.invalid"]));
+    assert_eq!(value(&findings[0], "reason_1"), &code("not_readable"));
+}
+
 #[test]
 fn main_and_payer_use_their_own_migration_versions_not_user_version() {
     let (_temp, paths) = rig();
     let check = || {
         let mut findings = Vec::new();
-        store::check(&paths, &mut findings).unwrap();
+        store::check(&paths, &mut findings);
         findings
     };
     let payer = thalamus_harness_runner::payer::store::path(paths.root());

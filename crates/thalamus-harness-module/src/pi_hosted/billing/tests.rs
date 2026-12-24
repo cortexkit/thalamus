@@ -80,6 +80,44 @@ fn pi_billing_declares_a_pending_move_only_for_its_matching_existing_journal() {
     assert_eq!(fs::read(journal).unwrap(), original);
 }
 
+/// After the data folder came to another path, the declarations and the stored launches
+/// both still name the old one.
+#[test]
+fn pi_billing_follows_a_moved_data_folder() {
+    let rig = Rig::new();
+    let launch = rig.launch("moved", OWNER);
+    rig.declare(&launch).unwrap();
+    rig.billing.bind(&launch, "native", false).unwrap();
+    fs::write(
+        dir(&launch).join(JOURNAL),
+        "{\"type\":\"session\",\"id\":\"native\"}\n",
+    )
+    .unwrap();
+    let data = rig.billing.data.with_file_name("restored");
+    fs::rename(&rig.billing.data, &data).unwrap();
+    let rig = Rig {
+        _temp: rig._temp,
+        billing: Billing::new(&data),
+    };
+    let mut today = rig.launch("moved", OWNER);
+    today.native_id = Some(thalamus_harness::contract::NativeSessionId("native".into()));
+    assert_ne!(dir(&today), dir(&launch));
+
+    let keep = [dir(&launch).to_owned()].into();
+    rig.billing.reconcile(&keep, AT).unwrap();
+    let root = &rig.file()["roots"][0];
+    assert_eq!(root["state"], "active", "the chat still exists");
+    assert_eq!(
+        root["path"],
+        json!(dir(&today)),
+        "its reader needs today's path"
+    );
+    rig.declare(&today).unwrap();
+    // The chat is deleted before it ever started again, so its launch has the old path.
+    assert!(!rig.billing.finish(&launch, AT).unwrap());
+    assert_eq!(rig.file()["roots"][0]["state"], "done");
+}
+
 #[test]
 fn pi_billing_never_shrinks_an_advanced_return_cutoff() {
     let rig = Rig::new();

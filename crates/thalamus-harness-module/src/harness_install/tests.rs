@@ -669,7 +669,7 @@ fn install_state_exclusive_publication_keeps_an_empty_destination() {
     fs::create_dir(&from).unwrap();
     fs::write(from.join("entry"), b"new image").unwrap();
     fs::create_dir(&to).unwrap();
-    assert!(disk::publish_new(&from, &to).is_err());
+    assert!(crate::publish_new::publish_new(&from, &to).is_err());
     assert_eq!(fs::read_dir(to).unwrap().count(), 0);
     assert!(from.join("entry").is_file());
 }

@@ -357,14 +357,30 @@ impl InstallStore {
         Ok(())
     }
 
-    /// Recover abandoned placements and prune unpinned extras. For carried hosts, recover
-    /// only after the owner has restored their pins.
+    /// Recover abandoned placements, prune unpinned extras and delete the staging and work
+    /// folders that stopped installs left. For carried hosts, recover only after the owner
+    /// has restored their pins.
     pub fn recover(&self, harness: Harness) -> Result<()> {
         let _jobs = self.idle(harness)?;
         let active = self.try_lock(harness)?;
         let layout = self.layout(harness);
         let state = layout.read()?;
-        prune(&layout, state, &active)
+        prune(&layout, state, &active)?;
+        layout.delete_leftovers()
+    }
+
+    /// [`Self::recover`] for every harness, once, after this process took over the data
+    /// folder from an earlier instance. An install that already runs keeps its files.
+    pub(crate) fn recover_at_start(&self) {
+        for harness in [Harness::ClaudeCode, Harness::Antigravity] {
+            match self.recover(harness) {
+                Err(error) if error.kind != ErrorCode::Busy => {
+                    tracing::warn!(?harness, %error,
+                        "could not clean up after an interrupted program install");
+                }
+                _ => (),
+            }
+        }
     }
 
     fn idle(&self, harness: Harness) -> Result<MutexGuard<'_, Option<JobState>>> {

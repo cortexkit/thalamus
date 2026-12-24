@@ -121,10 +121,7 @@ impl State {
             }
             if let Some(name) = &record.staging_name {
                 if record.phase == Phase::Committed
-                    || !name.strip_prefix(".install-").is_some_and(|id| {
-                        uuid::Uuid::parse_str(id)
-                            .is_ok_and(|uuid| uuid.hyphenated().to_string() == id)
-                    })
+                    || !name.strip_prefix(".install-").is_some_and(is_stage_id)
                 {
                     return Err(InstallError::at(
                         ErrorCode::UnsafePath,
@@ -437,6 +434,34 @@ impl<'a> Layout<'a> {
         Ok(())
     }
 
+    /// Delete the staging and work folders that no record names. Only for a moment without a
+    /// running install, whose folders have no record either until it is unpacked.
+    pub fn delete_leftovers(&self) -> Result<()> {
+        let state = self.read()?;
+        for name in self.names()? {
+            let Some(name) = name.to_str().filter(|name| {
+                name.strip_prefix(".install-")
+                    .is_some_and(|id| is_stage_id(id.strip_prefix("work-").unwrap_or(id)))
+            }) else {
+                continue;
+            };
+            let recorded = state
+                .versions
+                .values()
+                .any(|record| record.staging_name.as_deref() == Some(name));
+            if recorded || self.child_id(name)?.is_none() {
+                continue;
+            }
+            // A stopped program may have left anything in its work folder. Links in it are
+            // removed, never followed.
+            let path = self.child(name);
+            fs::remove_dir_all(&path)
+                .and_then(|()| files::sync_dir(&self.harness))
+                .map_err(|error| InstallError::io(ErrorCode::InstallFailed, &path, error))?;
+        }
+        Ok(())
+    }
+
     pub fn sync_publication(&self) -> Result<()> {
         if self.chain()?.is_none() {
             return Err(InstallError::at(
@@ -448,6 +473,11 @@ impl<'a> Layout<'a> {
         files::sync_dir(&self.harness)
             .map_err(|error| InstallError::io(ErrorCode::InstallFailed, &self.harness, error))
     }
+}
+
+/// The unique end of a staging or work folder's name.
+fn is_stage_id(id: &str) -> bool {
+    uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.hyphenated().to_string() == id)
 }
 
 fn directory_metadata(path: &Path) -> Result<Option<Metadata>> {
@@ -656,27 +686,4 @@ fn check_tree_directories(root: &Path, leaf: &Path) -> Result<()> {
         }
     }
     Ok(())
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) fn publish_new(from: &Path, to: &Path) -> io::Result<()> {
-    use rustix::fs::{renameat_with, RenameFlags, CWD};
-    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(Into::into)
-}
-
-#[cfg(windows)]
-pub(super) fn publish_new(from: &Path, to: &Path) -> io::Result<()> {
-    if files::move_new(from, to)? {
-        Ok(())
-    } else {
-        Err(io::ErrorKind::AlreadyExists.into())
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-pub(super) fn publish_new(_from: &Path, _to: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "exclusive directory rename is unavailable",
-    ))
 }

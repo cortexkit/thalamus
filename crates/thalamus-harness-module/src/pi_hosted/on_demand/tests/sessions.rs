@@ -1314,6 +1314,64 @@ async fn pi_session_relaunch_rebinds_an_empty_journal_at_the_persisted_path() {
     rig.close().await;
 }
 
+/// The data folder was restored for another user name: the store and the declarations name
+/// folders that aren't there, and the journal is in today's folder under the same name.
+#[tokio::test]
+async fn pi_session_from_a_moved_data_folder_runs_on_its_journal() {
+    use crate::runner::store::harness_content::ContentLocator;
+
+    let rig = SessionRig::new();
+    let (first, pid, _) = rig.first_prompt().await;
+    rig.journal_prompt(&first, true).await;
+    rig.supervisor.park_idle(Duration::ZERO).await;
+    assert!(!alive(pid));
+    let today = first.request.paths.session_file.parent().unwrap();
+    let old =
+        Path::new("/home/before/thalamus-harness/pi-sessions").join(today.file_name().unwrap());
+    let store = crate::runner::store::Store::open(open_tests::sqlite(&rig.fixture)).unwrap();
+    let mut record = rig.runner.session(&rig.reference).unwrap().unwrap();
+    record
+        .launch
+        .private_host_paths
+        .as_mut()
+        .unwrap()
+        .session_dir = old.clone();
+    let Some(ContentLocator::Pi { file, .. }) = &mut record.content else {
+        panic!("a Pi session's content is its journal");
+    };
+    *file = old.join("session.jsonl");
+    store
+        .write(&rig.reference, |tx| tx.put_session(&record, 1))
+        .unwrap();
+    let roots = rig.layout.data.join("pi/roots.json");
+    let text = std::fs::read_to_string(&roots).unwrap();
+    let moved = text.replace(today.to_str().unwrap(), old.to_str().unwrap());
+    assert_ne!(moved, text);
+    std::fs::write(&roots, moved).unwrap();
+    rig.supervisor.billing.forget_loaded();
+
+    let (second, pid, _) = rig
+        .attach_send(
+            rig.send(json!({"send_id":"next", "prompt":"wake"}), None),
+            Some(first.id()),
+        )
+        .await;
+    assert!(alive(pid));
+    assert_eq!(
+        second.request.paths.session_file,
+        first.request.paths.session_file
+    );
+    let record = rig.runner.session(&rig.reference).unwrap().unwrap();
+    assert_eq!(record.launch.private_host_paths.unwrap().session_dir, today);
+    assert!(
+        matches!(record.content, Some(ContentLocator::Pi { file, .. })
+        if file == first.request.paths.session_file)
+    );
+    let roots: Value = serde_json::from_slice(&std::fs::read(roots).unwrap()).unwrap();
+    assert_eq!(roots["roots"][0]["path"], json!(today));
+    rig.close().await;
+}
+
 #[tokio::test]
 async fn pi_session_failed_model_rpc_never_commits_or_sends_a_prompt() {
     refuse_start(json!({"provider":"mock", "model":"missing"}), None).await;

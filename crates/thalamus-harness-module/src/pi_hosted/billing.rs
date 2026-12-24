@@ -91,7 +91,7 @@ impl Billing {
                     "expected a regular roots file in a real directory".into(),
                 ));
             }
-            let document = match fs::read(file) {
+            let mut document = match fs::read(file) {
                 Ok(bytes) => serde_json::from_slice::<Document>(&bytes)
                     .map_err(|error| read_error(error.to_string()))?,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Document {
@@ -103,9 +103,24 @@ impl Billing {
             if document.version != 1 {
                 return Err(read_error(format!("unknown version {}", document.version)));
             }
+            // The data folder can have come to another path since. The reader of this file
+            // finds the journals only at today's paths, so they are written back.
+            let mut moved = false;
+            for root in &mut document.roots {
+                let today = self.current_dir(&root.path);
+                moved |= today != root.path;
+                root.path = today;
+            }
+            if moved {
+                self.write(&document)?;
+            }
             *slot = Some(document);
         }
         Ok(slot.as_mut().expect("document loaded"))
+    }
+
+    fn current_dir(&self, stored: &Path) -> PathBuf {
+        super::sessions::current_dir(&self.data, stored)
     }
 
     pub(super) fn declare(
@@ -335,12 +350,13 @@ impl Billing {
         };
         let mut slot = self.source.lock();
         let current = self.loaded(&mut slot)?;
+        let session_dir = self.current_dir(&paths.session_dir);
         let Some(at) = current
             .roots
             .iter()
-            .position(|root| root.path == paths.session_dir)
+            .position(|root| root.path == session_dir)
         else {
-            return Ok(!self.check_path(&paths.session_dir)?);
+            return Ok(!self.check_path(&session_dir)?);
         };
         if !current.roots[at].owned_by(launch) {
             return Err("the Pi folder is declared for another owner".into());
@@ -390,6 +406,8 @@ impl Billing {
         keep: &std::collections::BTreeSet<PathBuf>,
         now: u64,
     ) -> Result<(), String> {
+        let keep: std::collections::BTreeSet<_> =
+            keep.iter().map(|path| self.current_dir(path)).collect();
         let mut slot = self.source.lock();
         let current = self.loaded(&mut slot)?;
         for at in (0..current.roots.len()).rev() {
@@ -584,6 +602,12 @@ impl Billing {
             *done -= ms;
         }
         self.replace(current, next).unwrap();
+    }
+
+    /// Read the declarations from disk again, as the next start of the module does.
+    #[cfg(all(test, unix))]
+    pub(super) fn forget_loaded(&self) {
+        *self.source.lock() = None;
     }
 
     #[cfg(all(test, unix))]

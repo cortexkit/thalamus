@@ -24,6 +24,7 @@ const FINDINGS: &[(&str, Severity, &str)] = &[
     ("store.in_use", Severity::Info, "Third-Party Harnesses' store is in use, so this check skipped it."),
     ("store.missing", Severity::Info, "Third-Party Harnesses hasn't started on this computer yet, so there's no store to check."),
     ("store.schema_ahead", Severity::Error, "Third-Party Harnesses' store was upgraded by a newer version, so this version won't start on it. Run `ck upgrade` to install the newest release."),
+    ("store.unreadable", Severity::Error, "Third-Party Harnesses can't read one of its data files: it's damaged, or your account may not open it. Its agents may not start. Send a doctor report so it can be repaired."),
     ("settings.invalid", Severity::Error, "Third-Party Harnesses' settings break a rule it checks at start-up, so its agents can't run. Open Settings in Alfonso Desktop, choose Third-Party Harnesses, and correct the value shown."),
     ("deployment.none", Severity::Info, "No agent program is set up for Third-Party Harnesses on this computer yet. Model Runner's agents work without one."),
     ("host.not_installed", Severity::Info, deployment::NEITHER_INSTALLED),
@@ -112,11 +113,13 @@ impl Paths {
 
     fn check(&self, mode: Mode) -> Result<Vec<Finding>, CheckError> {
         let mut findings = Vec::new();
-        store::check(self, &mut findings).map_err(|_| CheckError)?;
+        store::check(self, &mut findings);
         let settings = deployment::settings(self, &mut findings);
         deployment::check(self, settings.as_ref(), mode, &mut findings);
+        // This fails only when the module's data folder can't be looked into. The store in
+        // it is then unreadable too, and `store::check` has reported that.
         #[cfg(unix)]
-        permissions::check(self, &mut findings).map_err(|_| CheckError)?;
+        let _ = permissions::check(self, &mut findings);
         if let Some(settings) = &settings {
             machine::check(settings, &mut findings);
         }

@@ -5,8 +5,9 @@ use std::io::{self, Read};
 use std::path::Path;
 use thalamus_harness_runner::payer::store as payer;
 
-pub(super) fn check(paths: &Paths, out: &mut Vec<Finding>) -> Result<(), crate::Error> {
+pub(super) fn check(paths: &Paths, out: &mut Vec<Finding>) {
     let mut in_use = Targets::default();
+    let mut unreadable = Targets::default();
     let mut ahead = Targets::default();
     let mut main_missing = false;
     let payer_path = payer::path(paths.root());
@@ -15,11 +16,15 @@ pub(super) fn check(paths: &Paths, out: &mut Vec<Finding>) -> Result<(), crate::
         (payer_path.as_path(), payer::chain_versions().collect()),
     ] {
         let value = || path_value(path, PathCategory::Data);
-        match inspect(path, &paths.data_home, chains)? {
-            Store::InUse => in_use.push([("store", value())]),
-            Store::Missing if path == paths.store => main_missing = true,
-            Store::Missing => (),
-            Store::Versions(versions) => {
+        match inspect(path, &paths.data_home, chains) {
+            Err(error) => unreadable.push([
+                ("store", value()),
+                ("reason", code(unreadable_reason(error.as_ref()))),
+            ]),
+            Ok(Store::InUse) => in_use.push([("store", value())]),
+            Ok(Store::Missing) if path == paths.store => main_missing = true,
+            Ok(Store::Missing) => (),
+            Ok(Store::Versions(versions)) => {
                 for (chain, recorded, supported) in versions {
                     ahead.push([
                         ("store", value()),
@@ -43,7 +48,16 @@ pub(super) fn check(paths: &Paths, out: &mut Vec<Finding>) -> Result<(), crate::
         );
     }
     ahead.report(out, "store.schema_ahead");
-    Ok(())
+    unreadable.report(out, "store.unreadable");
+}
+
+/// Whether the file itself is damaged, or the system refused to read it. A file too short
+/// for SQLite's header is a damaged one.
+fn unreadable_reason(error: &(dyn std::error::Error + 'static)) -> &'static str {
+    match error.downcast_ref::<io::Error>() {
+        Some(error) if error.kind() != io::ErrorKind::UnexpectedEof => "not_readable",
+        _ => "damaged",
+    }
 }
 
 enum Store {

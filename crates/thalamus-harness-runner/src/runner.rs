@@ -22,6 +22,7 @@ pub mod answer_notes;
 pub mod closed;
 pub mod compaction;
 mod send_clock;
+mod steady_clock;
 // Test-only crash points for the conformance kit; see the module's doc.
 mod admission;
 pub mod agent_data;
@@ -2456,6 +2457,8 @@ pub struct Runner {
     pub(crate) stream_discard_wake: Arc<tokio::sync::Notify>,
     pub(crate) stream_discard_watch_wake: Arc<tokio::sync::Notify>,
     clock: Clock,
+    /// Set by a module start, and empty for an offline command ([`steady_clock`]).
+    steady_clock: std::sync::OnceLock<steady_clock::SteadyClock>,
     pub compaction: std::sync::RwLock<Option<Arc<Compacting>>>,
     pub recovery: Mutex<events::Recovery>,
     recovery_changed: tokio::sync::Notify,
@@ -2941,6 +2944,7 @@ impl Runner {
             stream_discard_wake: Arc::default(),
             stream_discard_watch_wake: Arc::default(),
             clock,
+            steady_clock: Default::default(),
             compaction: std::sync::RwLock::new(None),
             recovery: Mutex::new(events::Recovery::default()),
             recovery_changed: tokio::sync::Notify::new(),

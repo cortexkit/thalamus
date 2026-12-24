@@ -570,6 +570,131 @@ async fn install_job_restart_retries_unpublished_and_reselects_published() {
     }
 }
 
+/// The person or a virus scanner deleted the installed folder. Its record is worth nothing
+/// then, and the version is downloaded again.
+#[tokio::test]
+async fn install_job_downloads_a_deleted_version_again() {
+    for selected in [true, false] {
+        let rig = Rig::new();
+        rig.old_selection();
+        let fixture = tempfile::tempdir().unwrap();
+        let bytes = tar_file(ENTRY, &native_fixture(fixture.path(), "2 (Claude Code)"));
+        let (url, transfer) = serve(bytes.clone()).await;
+        let two = target("2", url, "tgz", ENTRY, &bytes);
+        let mut job = rig
+            .begin(CC, two.clone())
+            .unwrap()
+            .download_and_stage(|_| ())
+            .await
+            .unwrap();
+        bounded(transfer).await.unwrap();
+        job.record_placement(|| Ok(two.clone())).unwrap();
+        job.publish_placement().unwrap();
+        if selected {
+            job.commit("2", OutgoingSelection::Usable("1"), || Ok(two.clone()))
+                .unwrap();
+        }
+        job.simulate_stop();
+        fs::remove_dir_all(rig.store.layout(CC).child("2")).unwrap();
+
+        let (url, transfer) = serve(bytes.clone()).await;
+        let (list, _) = client(
+            &rig,
+            &document(1, "2", vec![listed("2", &two.artifact, &url)]),
+        );
+        let list = Arc::new(list);
+        let restarted = InstallStore::new(rig.temp.path().canonicalize().unwrap());
+        restarted.start_or_join(CC, eligible(&list), list).unwrap();
+        assert_eq!(finished(&restarted).await, None, "selected: {selected}");
+        bounded(transfer).await.unwrap();
+        ready_path(&restarted, "2");
+    }
+}
+
+/// The computer stopped between the record and the rename, and the person asks for the
+/// install again before anything cleaned up.
+#[tokio::test]
+async fn install_job_downloads_a_recorded_but_unpublished_version_again() {
+    let rig = Rig::new();
+    rig.old_selection();
+    let fixture = tempfile::tempdir().unwrap();
+    let bytes = tar_file(ENTRY, &native_fixture(fixture.path(), "2 (Claude Code)"));
+    let (url, transfer) = serve(bytes.clone()).await;
+    let two = target("2", url, "tgz", ENTRY, &bytes);
+    let mut job = rig
+        .begin(CC, two.clone())
+        .unwrap()
+        .download_and_stage(|_| ())
+        .await
+        .unwrap();
+    bounded(transfer).await.unwrap();
+    job.record_placement(|| Ok(two.clone())).unwrap();
+    job.simulate_stop();
+
+    let (url, transfer) = serve(bytes.clone()).await;
+    let (list, _) = client(
+        &rig,
+        &document(1, "2", vec![listed("2", &two.artifact, &url)]),
+    );
+    let list = Arc::new(list);
+    let restarted = InstallStore::new(rig.temp.path().canonicalize().unwrap());
+    restarted.start_or_join(CC, eligible(&list), list).unwrap();
+    assert_eq!(finished(&restarted).await, None);
+    bounded(transfer).await.unwrap();
+    ready_path(&restarted, "2");
+    let state = restarted.layout(CC).read().unwrap();
+    assert_eq!(state.rollback.as_deref(), Some("1"));
+    assert_eq!(leftovers(&restarted), [""; 0]);
+}
+
+fn leftovers(store: &InstallStore) -> Vec<String> {
+    let names = store.layout(CC).names().unwrap();
+    names
+        .into_iter()
+        .map(|name| name.into_string().unwrap())
+        .filter(|name| name.starts_with(".install-") && name != ".install-state.json")
+        .collect()
+}
+
+/// A stop before any record leaves the unpacked files and the work folder. Only the start
+/// of the module may delete them, and never those of an install that runs.
+#[tokio::test]
+async fn install_start_removes_leftovers_but_not_a_running_install() {
+    let rig = Rig::new();
+    rig.old_selection();
+    let harness = rig.store.layout(CC).child("");
+    let work = format!(".install-work-{}", uuid::Uuid::new_v4());
+    fs::create_dir(harness.join(&work)).unwrap();
+    std::os::unix::fs::symlink(rig.temp.path(), harness.join(&work).join("link")).unwrap();
+    let foreign = [".install-notes", "notes"];
+    for name in foreign {
+        fs::create_dir(harness.join(name)).unwrap();
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let bytes = tar_file(ENTRY, &native_fixture(fixture.path(), "2 (Claude Code)"));
+    let (url, transfer) = serve(bytes.clone()).await;
+    let job = rig
+        .begin(CC, target("2", url, "tgz", ENTRY, &bytes))
+        .unwrap()
+        .download_and_stage(|_| ())
+        .await
+        .unwrap();
+    bounded(transfer).await.unwrap();
+    let before = leftovers(&rig.store);
+    assert_eq!(before.len(), 3, "{before:?}");
+
+    rig.store.recover_at_start();
+    assert_eq!(leftovers(&rig.store), before, "the install still runs");
+
+    job.simulate_stop();
+    let restarted = InstallStore::new(rig.temp.path().canonicalize().unwrap());
+    restarted.recover_at_start();
+    assert_eq!(leftovers(&restarted), [".install-notes"]);
+    assert!(foreign.iter().all(|name| harness.join(name).is_dir()));
+    assert!(rig.temp.path().exists(), "a link was followed");
+    ready_path(&restarted, "1");
+}
+
 #[tokio::test]
 async fn install_job_reselection_uses_its_own_probe_even_when_pinned() {
     for pinned in [false, true] {

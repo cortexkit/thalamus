@@ -153,6 +153,51 @@ async fn projected_expiry_still_waits_for_the_running_turn_then_expires() {
         .is_some());
 }
 
+/// A date far ahead makes every time limit look long past. It counts only after an hour, and
+/// not at all when it was corrected before that. The owner's own release never waits.
+#[tokio::test]
+async fn a_date_that_jumps_ahead_erases_no_chat_within_the_hour() {
+    use cortexkit_role_llm_runner::session_retention::Released;
+
+    let (f, reference) = started(true, true).await;
+    let mut session = inflate(&f, &reference, true);
+    session.retention = Some(3 * 3600);
+    f.runner
+        .store
+        .write(&reference, |tx| tx.put_session(&session, f.runner.now()))
+        .unwrap();
+    tokio::time::pause();
+    f.runner.wait_for_steady_clock();
+    let pass = async |seconds: u64| {
+        tokio::time::advance(std::time::Duration::from_secs(seconds)).await;
+        f.clock.fetch_add(seconds * 1000, Ordering::SeqCst);
+        f.runner.sweep().await;
+        let session = f.runner.session(&reference).unwrap().unwrap();
+        session.expired_at.is_some()
+    };
+    assert!(!pass(2 * 3600).await, "the limit isn't over");
+
+    const YEAR_MS: u64 = 365 * 86_400_000;
+    f.clock.fetch_add(YEAR_MS, Ordering::SeqCst);
+    assert!(!pass(1).await, "the date has just jumped");
+    assert!(!pass(3000).await, "the hour isn't over");
+    let now = f.runner.now();
+    session.released = Some(Released::new(now, now));
+    assert_eq!(f.runner.expiry(&reference, &session), Some(now));
+
+    f.clock.fetch_sub(YEAR_MS, Ordering::SeqCst);
+    assert!(!pass(1).await, "the date is right again");
+    assert!(!pass(3599).await, "the hour began again");
+    // The watcher noted its next visit on the wrong date, so its regular pass finds the
+    // chat. By now the limit is over.
+    for _ in 0..120 {
+        if pass(60).await {
+            return;
+        }
+    }
+    panic!("a limit that is really over still ends the chat");
+}
+
 #[tokio::test]
 async fn projected_poll_still_deletes_terminal_commands_at_the_retention_boundary() {
     let (f, reference) = started(true, true).await;

@@ -203,6 +203,12 @@ impl PiHeadHost {
             return Ok(None);
         }
         supervisor.await_startup().await?;
+        // A start stores the paths it used, so the session then has today's.
+        let mut launch = launch.clone();
+        if let Some(stored) = &mut launch.private_host_paths {
+            stored.session_dir = pi_hosted::sessions::current_dir(data, &stored.session_dir);
+        }
+        let launch = &launch;
         if let Some(stored) = &launch.private_host_paths {
             let file = stored.session_dir.join("session.jsonl");
             let held = self
