@@ -54,6 +54,7 @@ pub mod endpoint;
 mod fetch_budget;
 mod loader;
 pub(crate) mod machine_config;
+mod program;
 mod prompt;
 #[cfg(test)]
 mod prompt_tests;
@@ -2354,64 +2355,6 @@ impl Opencode2Host {
     pub(crate) fn leave_out_vault_accessor(&self) {
         self.without_vault_accessor
             .store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// The configuration of a server started now, and what keeps its program from being
-    /// deleted. Its error is the reply to a launch.
-    async fn launch_config(&self) -> Result<installed::Found, Value> {
-        let Some(source) = &self.installed else {
-            return Ok(installed::Found {
-                config: self.config.clone(),
-                pin: None,
-            });
-        };
-        source.launch(&self.config).await
-    }
-
-    /// What the launcher starts a server with: its folders and the host side of `config`,
-    /// from [`Self::launch_config`].
-    fn host_config(&self, config: &Config) -> launcher::HostConfig {
-        launcher::HostConfig {
-            executable: config.executable.clone(),
-            state_dir: self.state_dir.clone(),
-            inventory_dir: self.inventory_dir.clone(),
-            plugins: config.hosts.plugins.clone(),
-            vault_accessor: self.vault_accessor(),
-            env: self.host_env(),
-            auth: self.config.hosts.auth.clone(),
-            logins: config.hosts.logins.clone(),
-        }
-    }
-
-    /// The version the configured executable reports, probed exactly as a launch probes
-    /// it before spawning the server.
-    pub(crate) async fn executable_version(&self) -> Result<String, String> {
-        // Held until the probe ended: the installed version may not be deleted under it.
-        let found = self
-            .launch_config()
-            .await
-            .map_err(|refused| refused.to_string())?;
-        launcher::executable_version(&self.host_config(&found.config))
-            .await
-            .map_err(|error| error.to_string())
-    }
-
-    /// The version of the server that runs, or else of the executable the next one starts
-    /// from. `None` when neither says. Doesn't wait for a server that is starting.
-    async fn serving_version(&self) -> Option<String> {
-        if let Ok(server) = self.server.try_lock() {
-            if let Some(version) = server.as_ref().and_then(|s| s.held.version.clone()) {
-                return Some(version);
-            }
-        }
-        let executable = self.launch_config().await.ok()?.config.executable;
-        let probed = self.probed.lock().unwrap().clone();
-        if let Some((_, version)) = probed.filter(|(of, _)| *of == executable) {
-            return Some(version);
-        }
-        let version = self.executable_version().await.ok()?;
-        *self.probed.lock().unwrap() = Some((executable, version.clone()));
-        Some(version)
     }
 
     /// Whether a model request's step of `native` needs [`Self::bring_in`] before it

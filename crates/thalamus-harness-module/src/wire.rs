@@ -1331,11 +1331,17 @@ pub(crate) fn log_startup_phase(phase: &'static str, started: tokio::time::Insta
 mod config_gate;
 mod daemon_features;
 pub(crate) mod disabled_hosts;
+mod gateway_hosts;
 mod registration;
 pub(crate) mod start_hold;
 mod stream_services;
 #[cfg(feature = "test-support")]
 mod test_grants;
+#[cfg(test)]
+use gateway_hosts::claude_code_gateway_ends;
+use gateway_hosts::{start_antigravity, start_claude_code};
+#[cfg(test)]
+pub(crate) use gateway_hosts::{start_antigravity_with_deps, Antigravity};
 
 #[cfg(all(feature = "runner-crash-hooks", debug_assertions, unix))]
 mod control_close_hook;
@@ -2224,132 +2230,6 @@ async fn run_inner(
     registration::connection_result(result, registered_channel, end.restart || notice.is_some())
 }
 
-/// An Antigravity host and the loopback servers its sessions use.
-pub(crate) struct Antigravity {
-    host: Arc<crate::antigravity::host::AntigravityHost>,
-    _tools: crate::claude_code::mcp::Listener,
-    _gateway: Arc<crate::antigravity::gateway::GatewayHandle>,
-    _models: Option<[crate::harness_programs::Following; 2]>,
-}
-
-async fn start_antigravity(
-    runner: &Arc<crate::runner::Runner>,
-    ledger: &SharedLedger,
-    host: Arc<crate::antigravity::host::AntigravityHost>,
-    resolver: Arc<dyn cortexkit_claustrum_client::CredentialResolver>,
-) -> Result<Antigravity, Error> {
-    use crate::antigravity::ports::{deps, Upstream};
-    #[cfg(feature = "test-support")]
-    if let Some(upstream) = std::env::var_os("THALAMUS_TEST_ANTIGRAVITY_UPSTREAM") {
-        let addr: std::net::SocketAddr = upstream
-            .to_str()
-            .ok_or("invalid Antigravity test address")?
-            .parse()?;
-        let upstream = Upstream::Loopback {
-            addr,
-            synthetic_account: false,
-        };
-        let deps = deps(runner, &host, upstream, Some(resolver))?;
-        return start_antigravity_with_deps(runner, ledger, host, deps).await;
-    }
-    let deps = deps(runner, &host, Upstream::Google, Some(resolver))?;
-    start_antigravity_with_deps(runner, ledger, host, deps).await
-}
-
-pub(crate) async fn start_antigravity_with_deps(
-    runner: &Arc<crate::runner::Runner>,
-    ledger: &SharedLedger,
-    host: Arc<crate::antigravity::host::AntigravityHost>,
-    deps: crate::antigravity::gateway::GatewayDeps,
-) -> Result<Antigravity, Error> {
-    use crate::antigravity::{gateway, host::Tools, HARNESS};
-    use crate::claude_code::mcp;
-    let gateway = Arc::new(gateway::start(deps).await?);
-    let server = mcp::Server::new();
-    let listener = mcp::listen(server.clone()).await?;
-    host.set_services(
-        gateway.clone(),
-        Tools {
-            server,
-            url: listener.url.clone(),
-            lane: mcp::ModuleLane::with_host(
-                runner.clone(),
-                ledger.clone(),
-                runner.host_of_harness(HARNESS),
-            ),
-        },
-    );
-    Ok(Antigravity {
-        // Routing places work on a harness only for the models its serves list names, so
-        // the host's are listed now that it can take a session.
-        _models: host.publish_models(runner),
-        host,
-        _tools: listener,
-        _gateway: gateway,
-    })
-}
-
-/// A configured Claude Code host and the servers its sessions use, kept alive together:
-/// dropping the listener or the gateway stops them taking connections.
-struct ClaudeCode {
-    host: Arc<crate::claude_code::host::ClaudeCodeHost>,
-    _tools: crate::claude_code::mcp::Listener,
-    _gateway: crate::claude_code::gateway::Gateway,
-    _serves: crate::runner::serves::RefreshTask,
-    _program: crate::harness_programs::Following,
-}
-
-/// Start the MCP server and the gateway for `host`, and hand both to it before any of
-/// its sessions launches.
-async fn start_claude_code(
-    runner: &Arc<crate::runner::Runner>,
-    ledger: &SharedLedger,
-    host: Arc<crate::claude_code::host::ClaudeCodeHost>,
-    resolver: Arc<dyn cortexkit_claustrum_client::CredentialResolver>,
-    programs: &Arc<crate::harness_programs::Programs>,
-    antigravity_on: bool,
-) -> Result<ClaudeCode, Error> {
-    use crate::claude_code::{gateway, mcp};
-    let server = mcp::Server::new();
-    let tools = mcp::listen(server.clone()).await?;
-    host.set_tools(crate::claude_code::host::Tools {
-        server,
-        url: tools.url.clone(),
-        lane: mcp::ModuleLane::new(runner.clone(), ledger.clone()),
-    });
-    let (upstream, vault) = claude_code_gateway_ends(resolver.clone())?;
-    let gateway = gateway::Gateway::start(gateway::GatewayConfig {
-        upstream,
-        sessions: host.clone(),
-        vault,
-    })
-    .await?;
-    host.set_gateway(gateway.base_url());
-    host.set_fork_lane(gateway.forks());
-    tracing::info!(target: "lifecycle", gateway = %gateway.base_url(), tools = %tools.url,
-        "Claude Code host ready");
-    let old_plugins = host.clone();
-    tokio::task::spawn_blocking(move || old_plugins.remove_other_plugins());
-    let catalog_host = host.clone();
-    let root = programs.root().to_owned();
-    let harness = crate::harness_discovery::DiscoverableHarness::ClaudeCode;
-    Ok(ClaudeCode {
-        host,
-        _tools: tools,
-        _gateway: gateway,
-        _serves: runner.serves.watch_vault(
-            resolver,
-            programs.changes(harness),
-            move || {
-                let host = catalog_host.clone();
-                async move { host.unserved_models().await }
-            },
-            move |rows| crate::harness_sign_ins::listed(&root, rows, antigravity_on),
-        ),
-        _program: programs.follow(harness),
-    })
-}
-
 /// What a live module does to its runs and hosts as it stops, for `row` (`crate::drain`).
 /// `close_pi` closes the Pi heads' routes, `stop_held` stops the hosts the daemon can
 /// carry to the next instance (the hosted Pi heads and the OpenCode 2 server),
@@ -2421,32 +2301,6 @@ const _: () = {
             <= crate::drain::STOP_BOUND.as_millis()
     );
 };
-
-/// Where Claude Code's gateway sends model requests, and the vault their accounts are read
-/// from: Anthropic, with the module's own vault. A build with the `test-support` feature
-/// sends them instead to the loopback stand-in model its environment names, with one fixed
-/// test account (`claude_code::gateway::stand_in`); a shipped build has no such code.
-fn claude_code_gateway_ends(
-    resolver: Arc<dyn cortexkit_claustrum_client::CredentialResolver>,
-) -> Result<
-    (
-        crate::claude_code::gateway::Upstream,
-        crate::claude_code::gateway::Vault,
-    ),
-    Error,
-> {
-    use crate::claude_code::gateway;
-    #[cfg(feature = "test-support")]
-    if let Some(stand_in) = gateway::stand_in::from_environment()? {
-        tracing::warn!(target: "lifecycle",
-            "Claude Code's gateway sends to a test stand-in model with a test account");
-        return Ok(stand_in);
-    }
-    Ok((
-        gateway::Upstream::anthropic(),
-        gateway::Vault::new(resolver),
-    ))
-}
 
 pub(crate) async fn shutdown_with_hosts(
     runner: Option<&crate::runner::Runner>,
