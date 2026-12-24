@@ -1,10 +1,10 @@
-use std::{io::Cursor, path::Path, process::Command};
+use std::process::Command;
 
 use ed25519_dalek::{Signer, SigningKey};
-use flate2::{write::GzEncoder, Compression};
 use tokio::net::TcpStream;
 
 use super::*;
+use crate::{harness_install::download_tests, harness_versions::HARNESS_LIST_LEVEL};
 
 const CC: DiscoverableHarness = DiscoverableHarness::ClaudeCode;
 const CLAUDE: &[u8] = br#"{"harness":"claude-code"}"#;
@@ -86,10 +86,14 @@ fn disk_state(rig: &Rig) -> Value {
 }
 
 pub(super) fn signed_bundle(harnesses: Value) -> Vec<u8> {
+    signed_list(1, harnesses)
+}
+
+pub(super) fn signed_list(seq: u64, harnesses: Value) -> Vec<u8> {
     // Reuse the public RFC 8032 example signer already trusted by the list fixtures.
     let signer = SigningKey::from_bytes(b"\x4c\xcd\x08\x9b\x28\xff\x96\xda\x9d\xb6\xc3\x46\xec\x11\x4e\x0f\x5b\x8a\x31\x9f\x35\xab\xa6\x24\xda\x8c\xf6\xed\x4f\xb8\xa6\xfb");
     let document = json!({
-        "format":"harness-versions/v1", "seq":1, "issued_at":fixture::now().to_string(),
+        "format":"harness-versions/v1", "seq":seq, "issued_at":fixture::now().to_string(),
         "valid_until":fixture::expired().to_string(), "harnesses":harnesses,
     })
     .to_string();
@@ -102,7 +106,7 @@ pub(super) fn signed_bundle(harnesses: Value) -> Vec<u8> {
     .unwrap()
 }
 
-pub(crate) fn listed(version: &str, min_level: u32, artifacts: Value) -> Value {
+pub(crate) fn listed(version: &str, min_level: u64, artifacts: Value) -> Value {
     json!({"claude-code":{"default":version,"versions":[{
         "version":version,"label":"verified","min_level":min_level,"artifacts":artifacts
     }]}})
@@ -122,7 +126,6 @@ async fn mutation_decoding_refuses_before_changing_job_or_install_state() {
             "invalid_params",
         ),
         (br#"{"harness":"other"}"#, "invalid_params"),
-        (br#"{"harness":"opencode"}"#, "unsupported_harness"),
         (br#"{"harness":"pi"}"#, "unsupported_harness"),
     ] {
         assert_eq!(rig.reader.install(params).await.unwrap_err().code, code);
@@ -248,16 +251,16 @@ async fn mutation_antigravity_finds_the_personal_copy_when_disabled_but_honors_a
 async fn mutation_install_checks_damage_before_private_noop_but_after_personal_copy() {
     let rig = Rig::new();
     let config = rig.config(json!({"format":2}));
-    let entry = seed(&rig, DEFAULT, Some("2.1.8"));
+    let entry = seed(&rig, "2.1.401", Some("2.1.400"));
     let state = fs::read(rig.path(STATE)).unwrap();
-    let rollback = rig.path("harnesses/claude-code/2.1.8/package/claude");
+    let rollback = rig.path("harnesses/claude-code/2.1.400/package/claude");
     fs::remove_file(&rollback).unwrap();
     symlink(&entry, &rollback).unwrap();
     assert_eq!(install(&rig, CLAUDE).await.unwrap_err().code, "unsafe_path");
     assert_eq!(remove(&rig, CLAUDE).await.unwrap_err().code, "unsafe_path");
     assert!(fs::symlink_metadata(rollback).unwrap().is_symlink());
     assert_eq!(rig.rows(&config).await[0]["state"], "ready");
-    assert_eq!(selected(&rig), DEFAULT);
+    assert_eq!(selected(&rig), "2.1.401");
 
     fs::write(rig.path(STATE), "broken JSON").unwrap();
     assert_eq!(
@@ -290,11 +293,11 @@ async fn mutation_install_checks_damage_before_private_noop_but_after_personal_c
     let row = &rig.rows(&config).await[0];
     assert_eq!(row["state"], "ready");
     assert_eq!(row["label"], "not_verified_yet");
-    assert_eq!(selected(&rig), DEFAULT);
+    assert_eq!(selected(&rig), "2.1.401");
     assert_eq!(job(&rig), None);
     assert_eq!(
         Command::new(entry).output().unwrap().stdout,
-        b"2.1.10 (Claude Code)\n"
+        b"2.1.401 (Claude Code)\n"
     );
 }
 
@@ -335,7 +338,10 @@ async fn mutation_install_refuses_each_ineligible_default_without_a_usable_copy(
     assert_eq!(job(&rig), None);
     for (harnesses, code) in [
         (listed("2", 1, json!({})), "unsupported_platform"),
-        (listed("2", 2, json!({})), "update_required"),
+        (
+            listed("2", HARNESS_LIST_LEVEL + 1, json!({})),
+            "update_required",
+        ),
         (
             json!({"pi":{"default":"1","versions":[{"version":"1","label":"verified"}]}}),
             "not_listed",
@@ -375,32 +381,7 @@ pub(crate) async fn respond(mut stream: TcpStream, body: &[u8]) {
 }
 
 pub(crate) fn archive(version: &str) -> Vec<u8> {
-    let temp = tempfile::tempdir().unwrap();
-    let executable = temp.path().join("probe");
-    let output = Command::new("cc")
-        .arg(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/harness-install/native-version.c"),
-        )
-        .arg(format!("-DPROBE_OUTPUT=\"{version} (Claude Code)\""))
-        .arg("-o")
-        .arg(&executable)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let executable = fs::read(executable).unwrap();
-    let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
-    let mut header = tar::Header::new_ustar();
-    header.set_mode(0o755);
-    header.set_size(executable.len() as u64);
-    header.set_cksum();
-    tar.append_data(&mut header, ENTRY, Cursor::new(executable))
-        .unwrap();
-    tar.into_inner().unwrap().finish().unwrap()
+    download_tests::program(ENTRY, &format!("{version} (Claude Code)"))
 }
 
 #[tokio::test]

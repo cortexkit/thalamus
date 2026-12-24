@@ -191,6 +191,10 @@ fn arguments_name_one_action_and_the_program_it_is_for() {
             args(Action::Install("antigravity"), true, Some("c.json")),
         ),
         ("remove claude-code", args(REMOVE_CLAUDE, false, None)),
+        (
+            "remove opencode",
+            args(Action::Remove("opencode"), false, None),
+        ),
     ] {
         assert_eq!(given(line), Ok(expected), "{line}");
     }
@@ -221,7 +225,7 @@ async fn status_says_where_each_program_comes_from_and_how_to_get_a_missing_one(
         shown.out,
         "Claude Code 2.1.357: found on this computer\n\
          Antigravity: not installed. To install it, run `ck harness install antigravity`.\n\
-         OpenCode: not installed\n\
+         OpenCode: not installed. To install it, run `ck harness install opencode`.\n\
          Pi: found on this computer, named in CortexKit's settings\n"
     );
     assert_eq!(shown.err, "");

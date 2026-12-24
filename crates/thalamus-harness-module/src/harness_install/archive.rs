@@ -31,6 +31,27 @@ pub(super) fn extract(
         return Err(invalid("unsupported artifact kind"));
     }
 
+    unpack_tar(verified, stage, Some(&artifact.entry), check_stage)
+}
+
+/// Unpack npm's tarball of a package into `folder`, which must be empty: npm keeps the files
+/// under `package/`, and Node looks for them in the package's own folder.
+pub(super) fn extract_package(
+    verified: impl Read,
+    folder: &Path,
+    check_stage: impl Fn() -> Result<()>,
+) -> Result<()> {
+    unpack_tar(verified, folder, None, check_stage)
+}
+
+/// `entry` is the program in it, or `None` for a package.
+fn unpack_tar(
+    verified: impl Read,
+    stage: &Path,
+    entry: Option<&str>,
+    check_stage: impl Fn() -> Result<()>,
+) -> Result<()> {
+    let expected = entry.unwrap_or("package.json");
     let mut archive = Archive::new(MultiGzDecoder::new(verified));
     let mut tree = BTreeMap::new();
     let mut pax = None;
@@ -54,8 +75,15 @@ pub(super) fn extract(
         let name =
             std::str::from_utf8(extension.path.as_deref().unwrap_or(&raw_name)).map_err(invalid)?;
         let is_dir = kind == EntryType::Directory;
-        let name = clean_name(name, is_dir)?;
-        let is_entry = name == artifact.entry;
+        let mut name = clean_name(name, is_dir)?;
+        if entry.is_none() {
+            name = match name.strip_prefix("package/") {
+                Some(name) => name,
+                None if is_dir && matches!(name, "" | "package") => continue,
+                None => return Err(invalid(format!("{name:?} is outside package/"))),
+            };
+        }
+        let is_entry = name == expected;
         let size = member.size();
         if is_dir && (size != 0 || is_entry) {
             return Err(invalid(
@@ -66,7 +94,7 @@ pub(super) fn extract(
         add_path(stage, name, is_dir, &mut tree)?;
         if !is_dir {
             let mode = member.header().mode().map_err(invalid)?;
-            let executable = is_entry || mode & 0o111 != 0;
+            let executable = is_entry && entry.is_some() || mode & 0o111 != 0;
             let path = stage.join(name);
             if write_file(&mut member, &path, executable)? != size {
                 return Err(invalid(format!("truncated tar entry {path:?}")));
@@ -96,10 +124,7 @@ pub(super) fn extract(
         }
     }
     if !found {
-        return Err(invalid(format!(
-            "missing expected tar entry {:?}",
-            artifact.entry
-        )));
+        return Err(invalid(format!("missing expected tar entry {expected:?}")));
     }
     Ok(())
 }

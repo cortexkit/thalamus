@@ -52,6 +52,7 @@ fn target(version: &str, url: String, kind: &str, entry: &str, bytes: &[u8]) -> 
             sha256: sha256(bytes),
             bytes: None,
         },
+        sign_ins: None,
     })
 }
 
@@ -658,7 +659,10 @@ fn artifact_staging_never_extracts_into_a_replaced_staging_folder() {
             fs::create_dir_all(stage.join("package")).unwrap();
         }),
     };
-    fail(job.unpack(source, platform), "different identity");
+    fail(
+        job.unpack(source, Vec::new(), platform),
+        "different identity",
+    );
     drop(job);
 
     assert!(moved.join(ENTRY).is_file());

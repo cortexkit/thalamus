@@ -148,6 +148,7 @@ pub(super) fn report_missing(
         let id = match harness {
             DiscoverableHarness::ClaudeCode => "harness.claude_code_needed",
             DiscoverableHarness::Antigravity => "harness.antigravity_needed",
+            DiscoverableHarness::OpenCode => "harness.opencode_needed",
         };
         finding(
             out,

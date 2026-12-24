@@ -61,6 +61,7 @@ impl WireRequest {
         let name = |harness| match harness {
             DiscoverableHarness::ClaudeCode => "Claude Code",
             DiscoverableHarness::Antigravity => "Antigravity",
+            DiscoverableHarness::OpenCode => "OpenCode",
         };
         // A person reads this in the question whether it's them.
         Ok(Some(match self.op {
@@ -99,6 +100,7 @@ fn the_question_names_cortexkit_and_the_program() {
     for (method, harness, summary) in [
         (INSTALL, "claude-code", "Install Claude Code for CortexKit"),
         (INSTALL, "antigravity", "Install Antigravity for CortexKit"),
+        (INSTALL, "opencode", "Install OpenCode for CortexKit"),
         (
             REMOVE,
             "claude-code",
@@ -109,6 +111,7 @@ fn the_question_names_cortexkit_and_the_program() {
             "antigravity",
             "Remove CortexKit's copy of Antigravity",
         ),
+        (REMOVE, "opencode", "Remove CortexKit's copy of OpenCode"),
     ] {
         let body = serde_json::json!({"method": method, "params": {"harness": harness}});
         let request = WireRequest::parse(body.to_string().as_bytes()).unwrap();

@@ -50,9 +50,9 @@ fn title(row: &Row) -> String {
     }
 }
 
-/// Only these two have an install of CortexKit's own.
+/// Only these have an install of CortexKit's own.
 fn installable(harness: &str) -> bool {
-    matches!(harness, "claude-code" | "antigravity")
+    matches!(harness, "claude-code" | "antigravity" | "opencode")
 }
 
 fn whence(row: &Row) -> &'static str {
@@ -273,6 +273,11 @@ fn refused(asked: Asked<'_>, body: &ErrorBody) -> String {
         Asked::Install(harness) | Asked::Remove(harness) => name(harness),
         Asked::Status => "",
     };
+    // CortexKit runs no OpenCode but its own.
+    let found = match asked {
+        Asked::Install("opencode") => "",
+        _ => " If you install it yourself, CortexKit finds it.",
+    };
     if let Some(sentence) = confirmation::sentence(body.detail.as_ref()) {
         return sentence.into();
     }
@@ -294,11 +299,11 @@ fn refused(asked: Asked<'_>, body: &ErrorBody) -> String {
             "CortexKit doesn't have a current list of the versions it may install, {nothing_done}. Check this computer's internet connection, then run {again} again."
         ),
         ("not_listed", _) => format!(
-            "CortexKit doesn't offer {harness} at the moment, {nothing_done}. If you install it yourself, CortexKit finds it."
+            "CortexKit doesn't offer {harness} at the moment, {nothing_done}.{found}"
         ),
-        ("unsupported_platform", _) => format!(
-            "CortexKit can't install {harness} on this kind of computer. If you install it yourself, CortexKit finds it."
-        ),
+        ("unsupported_platform", _) => {
+            format!("CortexKit can't install {harness} on this kind of computer.{found}")
+        }
         ("update_required", _) => format!(
             "This version of CortexKit is too old to install {harness}. Run `ck upgrade`, then run {again} again."
         ),

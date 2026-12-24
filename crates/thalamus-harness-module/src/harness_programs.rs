@@ -18,7 +18,7 @@ use tokio::{
 
 use crate::{
     harness_discovery::{DiscoverableHarness, FailureKind, Selection, SelectionMode},
-    harness_install::VersionPin,
+    harness_install::{SignInPlugin, VersionPin},
     harness_ops::StatusReader,
     harness_versions::Harness,
     runner::program_refusal::NoProgram,
@@ -34,6 +34,8 @@ const GONE_POLL: Duration = Duration::from_secs(1);
 pub(crate) struct Program {
     pub path: PathBuf,
     pub version: String,
+    /// The sign-in plugins installed with OpenCode; empty for every other harness.
+    pub sign_ins: Vec<SignInPlugin>,
     /// Keeps Thalamus's own copy from being removed. Hold it until the process is proven
     /// gone; the person's copy has none.
     pub pin: Option<VersionPin>,
@@ -54,7 +56,7 @@ pub(crate) type Found = Result<String, NoProgram>;
 /// list and the finished probes with `harness.status` ([`StatusReader`]).
 pub(crate) struct Programs {
     reader: Arc<StatusReader>,
-    harnesses: [Watched; 2],
+    harnesses: [Watched; 3],
 }
 
 #[derive(Default)]
@@ -95,6 +97,7 @@ impl Programs {
         &self.harnesses[match harness {
             DiscoverableHarness::ClaudeCode => 0,
             DiscoverableHarness::Antigravity => 1,
+            DiscoverableHarness::OpenCode => 2,
         }]
     }
 
@@ -111,6 +114,7 @@ impl Programs {
                     Selection::Ready(copy) => Ok(Program {
                         path: copy.path,
                         version: copy.version,
+                        sign_ins: copy.sign_ins,
                         pin: copy.guard,
                     }),
                     Selection::NotInstalled => Err(NotStarted::Missing(NoProgram::NotInstalled)),

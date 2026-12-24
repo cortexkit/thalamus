@@ -104,7 +104,13 @@ async fn question(stream: &mut (impl AsyncRead + Unpin), operation: &str) -> u64
     assert_eq!((prompt.route_channel, prompt.route_epoch), (CHANNEL, EPOCH));
     assert_eq!(prompt.kind, Some(OperatorConfirmKind::Operation));
     assert_eq!(prompt.operation.as_deref(), Some(operation));
-    assert!(prompt.summary.contains("Claude Code"), "{}", prompt.summary);
+    assert!(
+        ["Claude Code", "OpenCode"]
+            .iter()
+            .any(|name| prompt.summary.contains(name)),
+        "{}",
+        prompt.summary
+    );
     frame.header.corr
 }
 
@@ -151,7 +157,6 @@ async fn harness_management_decodes_mutations_before_confirmation_and_never_prom
         for (params, code) in [
             (json!({"harness": "unknown"}), "invalid_params"),
             (json!({"harness": "pi"}), "unsupported_harness"),
-            (json!({"harness": "opencode"}), "unsupported_harness"),
             (
                 json!({"harness": "claude-code", "extra":true}),
                 "invalid_params",
@@ -178,9 +183,11 @@ async fn harness_management_decodes_mutations_before_confirmation_and_never_prom
         json!({"result":{"harnesses":[
             {"harness":"claude-code", "state":"not_installed", "sign_ins":["oauth:anthropic"],
             "can_install":true},
-            {"harness":"antigravity", "state":"not_installed", "sign_ins":["antigravity:google"]},
-            {"harness":"opencode", "state":"not_installed", "sign_ins":["apikey:opencode-zen"]},
-            {"harness":"pi", "state":"not_installed", "sign_ins":[]},
+            {"harness":"antigravity", "state":"not_installed", "sign_ins":["antigravity:google"],
+            "can_install":true},
+            {"harness":"opencode", "state":"not_installed", "sign_ins":["apikey:opencode-zen"],
+            "can_install":false},
+            {"harness":"pi", "state":"not_installed", "sign_ins":[], "can_install":false},
         ]}})
     );
 }

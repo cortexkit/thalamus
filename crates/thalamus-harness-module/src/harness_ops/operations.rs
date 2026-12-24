@@ -34,7 +34,8 @@ pub fn decode_mutation(params: &[u8]) -> Result<DiscoverableHarness, Refusal> {
     match params.harness.as_str() {
         "claude-code" => Ok(DiscoverableHarness::ClaudeCode),
         "antigravity" => Ok(DiscoverableHarness::Antigravity),
-        "opencode" | "pi" => Err(default_refusal(DefaultRefusal::UnsupportedHarness)),
+        "opencode" => Ok(DiscoverableHarness::OpenCode),
+        "pi" => Err(default_refusal(DefaultRefusal::UnsupportedHarness)),
         name => Err(refusal(
             "invalid_params",
             &format!("unknown harness {name:?}"),
@@ -89,6 +90,7 @@ impl StatusReader {
                 now,
             };
             let mut private_refusal = None;
+            let mut folder = None;
             let mut row = self
                 .discover_with(harness, explicit, paths, &list, || {
                     // This callback runs only after explicit and personal candidates.
@@ -100,6 +102,7 @@ impl StatusReader {
                     }
                     self.store
                         .selected(harness, SelectionMode::Status)
+                        .inspect(|copy| folder = copy.as_ref().map(|copy| copy.version.clone()))
                         .map_err(|why| {
                             let unusable = Unusable::new(why.cause, why.reason.clone());
                             if matches!(
@@ -160,7 +163,12 @@ impl StatusReader {
                     .as_deref()
                     .expect("ready private copy has a version");
                 let keep = match &default {
-                    Ok(target) => keeps_installed(installed, target.version),
+                    Ok(target) => {
+                        keeps_installed(installed, target.version)
+                            && !folder
+                                .as_deref()
+                                .is_some_and(|folder| target.renews_sign_ins(installed, folder))
+                    }
                     Err(_) => true,
                 };
                 if keep {
@@ -249,6 +257,7 @@ fn explicit_path(config: &HarnessPaths, harness: DiscoverableHarness) -> Option<
     match harness {
         DiscoverableHarness::ClaudeCode => config.claude_code.as_deref(),
         DiscoverableHarness::Antigravity => config.antigravity.as_deref(),
+        DiscoverableHarness::OpenCode => config.opencode.as_deref(),
     }
 }
 

@@ -1,0 +1,41 @@
+{
+  "result": {
+    "harnesses": [
+      {
+        "can_install": true,
+        "download_bytes": 4,
+        "harness": "claude-code",
+        "path": "/fixture/explicit",
+        "reason": "/fixture/explicit is not a regular file",
+        "reason_code": "doesnt_start",
+        "sign_ins": [
+          "oauth:anthropic"
+        ],
+        "source": "config",
+        "state": "failed"
+      },
+      {
+        "can_install": true,
+        "harness": "antigravity",
+        "sign_ins": [
+          "antigravity:google"
+        ],
+        "state": "not_installed"
+      },
+      {
+        "can_install": false,
+        "harness": "opencode",
+        "sign_ins": [
+          "apikey:opencode-zen"
+        ],
+        "state": "not_installed"
+      },
+      {
+        "can_install": false,
+        "harness": "pi",
+        "sign_ins": [],
+        "state": "not_installed"
+      }
+    ]
+  }
+}

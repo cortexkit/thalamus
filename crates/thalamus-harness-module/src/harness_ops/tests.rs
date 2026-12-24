@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fs,
     os::unix::fs::{symlink, MetadataExt},
     sync::atomic::{AtomicBool, Ordering},
@@ -22,6 +23,10 @@ use crate::{
 #[path = "decision_tests.rs"]
 mod decisions;
 pub(crate) use decisions::{archive, listed, receive as receive_download, respond};
+#[path = "opencode_tests.rs"]
+mod opencode;
+#[path = "opencode_real_tests.rs"]
+mod opencode_real;
 
 pub(crate) struct Rig {
     temp: tempfile::TempDir,
@@ -81,6 +86,19 @@ impl Rig {
         });
         self.config(json!({"format": 2}));
         self
+    }
+
+    /// Start the module again, with `harnesses` as a newer version list.
+    pub(crate) fn relist(&mut self, seq: u64, harnesses: Value) {
+        let root = self.reader.root.clone();
+        let trust = Arc::new(fixture::active());
+        let bundle = decisions::signed_list(seq, harnesses);
+        let list = ListState::open(&root, Some(&trust), fixture::now(), Some(&bundle));
+        assert_eq!(list.held_seq(), Some(seq));
+        let list = ListClient::new(list, move || (Some(trust.clone()), fixture::now()));
+        let mut reader = StatusReader::new(root.clone(), InstallStore::new(root), Arc::new(list));
+        reader.search = self.reader.search.clone();
+        self.reader = Arc::new(reader);
     }
 
     pub(crate) fn expire_list(&self) {
@@ -169,8 +187,14 @@ impl Rig {
     }
 }
 
-/// `row` without the sign-ins every row of its harness names, checked here once.
+/// `row` without the sign-ins every row of its harness names, checked here once, and without
+/// `can_install`, which has tests of its own.
 fn bare(mut row: Value) -> Value {
+    assert!(row
+        .as_object_mut()
+        .unwrap()
+        .remove("can_install")
+        .is_some_and(|can| can.is_boolean()));
     let sign_ins = row.as_object_mut().unwrap().remove("sign_ins");
     let expected = match row["harness"].as_str().unwrap() {
         "claude-code" => json!(["oauth:anthropic"]),
@@ -492,6 +516,7 @@ async fn status_rows_overlay_real_job_counts_and_failures_without_losing_baselin
                         sha256: "1".repeat(64),
                         bytes: None,
                     },
+                    sign_ins: None,
                 }),
                 rig.reader.list.clone(),
             )
@@ -597,6 +622,7 @@ async fn status_rows_overlay_antigravity_install_jobs() {
                     sha256: "2".repeat(64),
                     bytes: None,
                 },
+                sign_ins: None,
             }),
             rig.reader.list.clone(),
         )

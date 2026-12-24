@@ -3,9 +3,9 @@ use std::cmp::Ordering::{Equal, Greater, Less};
 use serde_json::{json, Value};
 
 use super::{
-    compare_versions, parse_claude_code_version_output, parse_opencode_version_output,
+    compare_versions, list_tests, parse_claude_code_version_output, parse_opencode_version_output,
     parse_pi_version_output, valid_version_token, DefaultRefusal, Document, Harness, Label,
-    ProbeVersionError,
+    ProbeVersionError, HARNESS_LIST_LEVEL,
 };
 
 const FIXTURE: &str = include_str!("../../tests/fixtures/harness-versions/document.json");
@@ -145,7 +145,9 @@ fn document_header_requires_an_exact_safe_sequence_and_current_window() {
 fn labels_use_exact_versions_and_the_current_build_level() {
     use Harness::{Antigravity, ClaudeCode, OpenCode, Pi};
     let now = stamp(ISSUED);
-    let document = Document::parse(FIXTURE, now).unwrap();
+    let mut value = json_fixture();
+    value["harnesses"]["claude-code"]["versions"][2]["min_level"] = json!(HARNESS_LIST_LEVEL + 1);
+    let document = parse_changed(&value).unwrap();
     for (harness, version) in [
         (ClaudeCode, "2.1"),
         (Antigravity, "1.5.29"),
@@ -321,12 +323,16 @@ fn eligible_defaults_use_the_literal_platform_artifact_matrix_not_the_url() {
         .artifact;
     assert_eq!(artifact.url, "https://artifacts.example.invalid/claude.tgz");
     assert_eq!(artifact.sha256, "1".repeat(64));
-    for harness in [OpenCode, Pi] {
+    for (harness, refusal) in [
+        // The fixture's OpenCode has no sign-in plugins.
+        (OpenCode, DefaultRefusal::NotListed),
+        (Pi, DefaultRefusal::UnsupportedHarness),
+    ] {
         assert_eq!(
             document
                 .eligible_default(harness, "linux-x64", now)
                 .unwrap_err(),
-            DefaultRefusal::UnsupportedHarness
+            refusal
         );
     }
     for platform in ["darwin-x64", "freebsd-x64"] {
@@ -477,4 +483,236 @@ fn a_zip_from_google_is_eligible_on_windows() {
         let default = document.eligible_default(Harness::Antigravity, platform, now);
         assert_eq!(default.unwrap().artifact.kind, "zip");
     }
+}
+
+/// A list whose OpenCode has `versions`, each with sign-in plugins and all platforms. The
+/// last one is the list's default.
+fn opencode_list(versions: &[&str]) -> Value {
+    let entries: Vec<_> = versions
+        .iter()
+        .map(|version| {
+            let artifact = |entry: &str| {
+                json!({"url": "https://registry.npmjs.org/@opencode/cli/-/cli.tgz", "kind": "tgz",
+                    "sha256": "4".repeat(64), "bytes": 100, "entry": entry})
+            };
+            let (unix, windows) = ("package/bin/opencode", "package/bin/opencode.exe");
+            json!({"version": version, "label": "verified", "min_level": 2,
+            "artifacts": {
+                "darwin-arm64": artifact(unix), "linux-x64": artifact(unix),
+                "linux-arm64": artifact(unix), "win32-x64": artifact(windows),
+                "win32-arm64": artifact(windows),
+            },
+            "sign_ins": list_tests::sign_ins("20261224-1", |name, version| {
+                json!({"url": format!("https://registry.npmjs.org/{name}/-/{version}.tgz"),
+                    "sha256": "5".repeat(64), "bytes": 7})
+            })})
+        })
+        .collect();
+    let mut value = json_fixture();
+    value["harnesses"]["opencode"] = json!({"default": versions.last(), "versions": entries});
+    value
+}
+
+#[test]
+fn an_opencode_entry_offers_the_program_with_its_sign_in_plugins() {
+    let now = stamp(ISSUED);
+    let document = parse_changed(&opencode_list(&["2.6.7"])).unwrap();
+    for (platform, entry) in [
+        ("darwin-arm64", "package/bin/opencode"),
+        ("linux-x64", "package/bin/opencode"),
+        ("linux-arm64", "package/bin/opencode"),
+        ("win32-x64", "package/bin/opencode.exe"),
+        ("win32-arm64", "package/bin/opencode.exe"),
+    ] {
+        let default = document
+            .eligible_default(Harness::OpenCode, platform, now)
+            .unwrap();
+        assert_eq!(default.version, "2.6.7");
+        assert_eq!(default.folder(), "2.6.7+20261224-1");
+        assert_eq!(default.artifact.entry, entry);
+        let plugins = default.sign_ins.unwrap().plugins();
+        assert_eq!(plugins.len(), 4);
+        assert_eq!(plugins[2].packages[2].name(), Some("zod"));
+        assert!(default.renews_sign_ins("2.6.7", "2.6.7+20261201-1"));
+        assert!(!default.renews_sign_ins("2.6.7", "2.6.7+20261224-1"));
+        assert!(!default.renews_sign_ins("2.6.6", "2.6.6+20261201-1"));
+    }
+    assert_eq!(
+        document
+            .eligible_default(Harness::OpenCode, "darwin-x64", now)
+            .unwrap_err(),
+        DefaultRefusal::UnsupportedPlatform
+    );
+}
+
+/// The launcher starts only the versions this build was checked against, so a list that goes
+/// on to a newer one leaves an older build at the newest one it can run.
+#[test]
+fn an_opencode_that_this_build_does_not_know_is_not_offered() {
+    let now = stamp(ISSUED);
+    let offered = |value: &Value| {
+        let document = parse_changed(value).unwrap();
+        let default = document.eligible_default(Harness::OpenCode, "linux-x64", now);
+        let update =
+            |probed| document.update_available(Harness::OpenCode, "linux-x64", Some(probed), now);
+        (
+            default.map(|default| default.version.to_owned()),
+            update("2.6.6"),
+            update("2.6.7"),
+        )
+    };
+    let known = (Ok("2.6.7".to_owned()), Some(true), Some(false));
+    assert_eq!(
+        offered(&opencode_list(&["2.6.7", "2.6.0", "99.0.0"])),
+        known
+    );
+    let none = (Err(DefaultRefusal::UpdateRequired), None, None);
+    assert_eq!(offered(&opencode_list(&["99.0.0"])), none);
+
+    // The newest one that also has what this build needs of an entry.
+    let mut value = opencode_list(&["2.6.6", "2.6.7", "99.0.0"]);
+    value["harnesses"]["opencode"]["versions"][1] =
+        json!({"version": "2.6.7", "label": "known_broken", "reason": "test"});
+    assert_eq!(offered(&value).0.as_deref(), Ok("2.6.6"));
+    let mut value = opencode_list(&["2.6.7"]);
+    value["harnesses"]["opencode"]["versions"][0]["min_level"] = json!(HARNESS_LIST_LEVEL + 1);
+    assert_eq!(offered(&value), none);
+}
+
+/// A later level may give the member another form. An older build must still read the rest of
+/// the list, or it would lose every update.
+#[test]
+fn sign_ins_of_a_later_level_are_not_read() {
+    let now = stamp(ISSUED);
+    let mut value = opencode_list(&["2.6.6", "2.6.7"]);
+    let entry = &mut value["harnesses"]["opencode"]["versions"][1];
+    entry["sign_ins"] = json!([{"another": "form"}]);
+    assert!(parse_changed(&value).unwrap_err().contains("sign_ins"));
+    let entry = &mut value["harnesses"]["opencode"]["versions"][1];
+    entry["min_level"] = json!(HARNESS_LIST_LEVEL + 1);
+    let document = parse_changed(&value).unwrap();
+    assert_eq!(
+        document.label(Harness::OpenCode, "2.6.7", now),
+        Label::NotVerifiedYet
+    );
+    let default = document.eligible_default(Harness::OpenCode, "linux-x64", now);
+    assert_eq!(default.unwrap().version, "2.6.6");
+    assert!(document
+        .eligible_default(Harness::ClaudeCode, "linux-x64", now)
+        .is_ok());
+}
+
+#[test]
+fn a_list_with_wrong_sign_ins_is_refused() {
+    fn refused(change: impl FnOnce(&mut Value), why: &str) {
+        let mut value = opencode_list(&["2.6.7"]);
+        change(&mut value["harnesses"]["opencode"]["versions"][0]);
+        let error = parse_changed(&value).expect_err(why);
+        assert!(error.contains(why), "expected {why:?}, got {error}");
+    }
+    assert!(parse_changed(&opencode_list(&["2.6.7"])).is_ok());
+    refused(|entry| entry["min_level"] = json!(1), "below min_level 2");
+    refused(|entry| entry["sign_ins"] = Value::Null, "sign_ins");
+    for revision in ["", "a+b", "../a", "a/b", "a.", &"9".repeat(64)] {
+        let set = |entry: &mut Value| entry["sign_ins"]["revision"] = json!(revision);
+        refused(set, "unsafe revision");
+    }
+
+    let all = "must name each of anthropic-auth, openai-auth, antigravity-auth, claustrum-auth";
+    let plugins = |entry: &mut Value, change: fn(&mut Vec<Value>)| {
+        change(entry["sign_ins"]["plugins"].as_array_mut().unwrap());
+    };
+    refused(|entry| plugins(entry, |all| drop(all.pop())), all);
+    refused(|entry| plugins(entry, |all| all.push(all[0].clone())), all);
+    refused(|entry| plugins(entry, |all| all[3] = all[0].clone()), all);
+    refused(
+        |entry| plugins(entry, |all| all[0]["plugin"] = json!("google-auth")),
+        all,
+    );
+
+    // The folder is one of the packages, and of this plugin.
+    for folder in [
+        "node_modules/@cortexkit/opencode-openai-auth",
+        "node_modules/jsonc-parser",
+        "../x",
+    ] {
+        let set = |entry: &mut Value| entry["sign_ins"]["plugins"][0]["folder"] = json!(folder);
+        refused(set, "not the plugin's own package");
+    }
+    refused(
+        |entry| {
+            drop(
+                entry["sign_ins"]["plugins"][0]["packages"]
+                    .as_array_mut()
+                    .unwrap()
+                    .remove(0),
+            )
+        },
+        "not the plugin's own package",
+    );
+
+    let package = |entry: &mut Value, index: usize, field: &str, new: Value| {
+        entry["sign_ins"]["plugins"][2]["packages"][index][field] = new;
+    };
+    for path in [
+        "",
+        "zod",
+        "node_modules",
+        "node_modules/",
+        "node_modules/zod/",
+        "node_modules/zod/dist",
+        "/node_modules/zod",
+        "node_modules//zod",
+        "node_modules/../zod",
+        "node_modules/..",
+        "node_modules/.bin",
+        "node_modules/Zod",
+        "node_modules/con",
+        "node_modules/zod.",
+        "node_modules/a\\b",
+        "node_modules/a:b",
+        "node_modules/@cortexkit",
+        "node_modules/@/zod",
+        "node_modules/@cortexkit/../zod",
+        "node_modules/node_modules",
+        // The module decides by a plugin's id in its path which logins it may see, so a
+        // package with such a name would pass for that plugin.
+        "node_modules/openai-auth",
+        "node_modules/@cortexkit/openai-auth",
+    ] {
+        refused(
+            |entry| package(entry, 3, "path", json!(path)),
+            "not a package's path",
+        );
+    }
+    refused(
+        |entry| package(entry, 3, "path", json!("node_modules/jsonc-parser")),
+        "two packages at",
+    );
+    refused(
+        |entry| package(entry, 4, "path", json!("node_modules/@cortexkit/store")),
+        "is inside no package",
+    );
+    for bytes in [json!(0), json!(null), json!("7"), json!(1.5)] {
+        refused(|entry| package(entry, 0, "bytes", bytes), "bytes");
+    }
+    refused(
+        |entry| {
+            drop(
+                entry["sign_ins"]["plugins"][0]["packages"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("bytes"),
+            )
+        },
+        "bytes",
+    );
+
+    let mut value = opencode_list(&["2.6.7"]);
+    let mut entry = value["harnesses"]["opencode"]["versions"][0].clone();
+    entry["version"] = json!("2.1.10");
+    value["harnesses"]["claude-code"] = json!({"default": "2.1.10", "versions": [entry]});
+    assert!(parse_changed(&value)
+        .unwrap_err()
+        .contains("only opencode has"));
 }

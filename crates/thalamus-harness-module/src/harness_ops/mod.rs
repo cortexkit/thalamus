@@ -26,7 +26,8 @@ use crate::{
         Selection, SelectionMode, SelectionRequest, Source, Unusable,
     },
     harness_install::{
-        ArtifactPlatform, DownloadProgress, FailureCause, InstallStore, JobState, VersionPin,
+        ArtifactPlatform, DownloadProgress, FailureCause, InstallStore, InstallTarget, JobState,
+        VersionPin,
     },
     harness_versions::{
         Document, Harness, Label, ListClient, ListEndpoint, ListError, ListState, Trust,
@@ -56,6 +57,9 @@ pub struct StatusRow {
     pub harness: &'static str,
     /// The vault id prefixes of the sign-ins that need this harness.
     pub sign_ins: &'static [&'static str],
+    /// Whether the current version list has a version for this computer that CortexKit can
+    /// install.
+    pub can_install: bool,
     pub state: State,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<&'static str>,
@@ -86,6 +90,7 @@ impl StatusRow {
         Self {
             harness: harness.as_str(),
             sign_ins: harness.sign_ins(),
+            can_install: false,
             state: State::NotInstalled,
             source: None,
             path: None,
@@ -339,7 +344,7 @@ impl StatusReader {
                 document: document.as_ref(),
                 now,
             };
-            let (mut claude, mut antigravity, opencode, pi) = tokio::join!(
+            let (mut claude, mut antigravity, mut opencode, pi) = tokio::join!(
                 self.discover(
                     DiscoverableHarness::ClaudeCode,
                     config.claude_code.as_deref(),
@@ -352,7 +357,12 @@ impl StatusReader {
                     paths,
                     &list
                 ),
-                self.config_only(Harness::OpenCode, config.opencode.as_deref(), None, &list),
+                self.discover(
+                    DiscoverableHarness::OpenCode,
+                    config.opencode.as_deref(),
+                    paths,
+                    &list
+                ),
                 self.pi(config, &list),
             );
             // A probe may have finished after a list refresh, expiry or change in key
@@ -364,6 +374,7 @@ impl StatusReader {
             for (harness, row) in [
                 (DiscoverableHarness::ClaudeCode, &mut claude),
                 (DiscoverableHarness::Antigravity, &mut antigravity),
+                (DiscoverableHarness::OpenCode, &mut opencode),
             ] {
                 if let Some(job) = self.store.job_state(harness).map_err(|why| why.reason)? {
                     // Copy only the progress and outcome; a job never changes selection.
@@ -417,7 +428,18 @@ impl StatusReader {
                 let path = path.to_owned();
                 async move { self.probes.get(harness.into(), &path, None, reuse).await }
             },
-            move |harness, version| list.label(harness, version),
+            // OpenCode's launcher refuses what this build doesn't know. A copy that a newer
+            // build installed before this one took its place is such a version.
+            move |harness, version| match (harness, explicit) {
+                (Harness::OpenCode, None)
+                    if !thalamus_harness_opencode::host::accepted(version) =>
+                {
+                    Label::KnownBroken {
+                        reason: "This version of CortexKit can't run it.",
+                    }
+                }
+                _ => list.label(harness, version),
+            },
         )
         .await
     }
@@ -441,9 +463,11 @@ impl StatusReader {
             )
             .await;
         let usable = matches!(selection, Selection::Ready(_));
+        let mut installed = None;
         let mut row = StatusRow::new(harness.into());
         match selection {
             Selection::Ready(copy) => {
+                installed = copy.installed;
                 row.candidate(copy.source, Some(copy.path));
                 row.probed(copy.version, copy.label);
             }
@@ -465,11 +489,19 @@ impl StatusReader {
                 row.version.as_deref(),
                 list.now,
             );
-            if !usable {
-                row.download_bytes = document
-                    .eligible_default(harness.into(), platform.as_str(), list.now)
-                    .ok()
-                    .and_then(|default| default.artifact.bytes);
+            let default = document.eligible_default(harness.into(), platform.as_str(), list.now);
+            if let Ok(default) = default {
+                row.can_install = true;
+                if !usable {
+                    row.download_bytes = InstallTarget::from(&default).download_bytes();
+                }
+                let version = row.version.as_deref();
+                if version
+                    .zip(installed.as_deref())
+                    .is_some_and(|(version, folder)| default.renews_sign_ins(version, folder))
+                {
+                    row.update_available = Some(true);
+                }
             }
         }
         row

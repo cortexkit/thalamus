@@ -1,0 +1,13 @@
+{
+  "result": {
+    "can_install": true,
+    "download_bytes": 145000000,
+    "harness": "opencode",
+    "received_bytes": 0,
+    "sign_ins": [
+      "apikey:opencode-zen"
+    ],
+    "state": "installing",
+    "total_bytes": 145000000
+  }
+}

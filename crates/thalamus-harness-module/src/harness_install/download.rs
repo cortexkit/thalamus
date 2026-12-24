@@ -61,7 +61,16 @@ const PLACES: &[Place] = &[
         prefix: "https://storage.googleapis.com/antigravity-public/antigravity-cli/",
         sends_to: &[],
     },
+    Place {
+        harness: DiscoverableHarness::OpenCode,
+        prefix: "https://registry.npmjs.org/@opencode/",
+        sends_to: &[],
+    },
 ];
+
+/// The packages of others that OpenCode's sign-in plugins load. A list that names one more
+/// needs a build that knows it.
+const THIRD_PARTIES: &[&str] = &["jsonc-parser", "xxhash-wasm", "zod"];
 
 /// Where the list's `url` for `harness` is fetched. The list also names the file's digest;
 /// this holds a mistake in the list to the publishers' own places.
@@ -70,28 +79,49 @@ pub(super) fn source(harness: DiscoverableHarness, url: &str) -> Result<Source> 
     if let Ok(uri) = loopback_uri(url) {
         return Ok(Source { uri, sends_to: &[] });
     }
-    let place = PLACES.iter().find(|place| {
-        let path = url
-            .strip_prefix(place.prefix)
-            .filter(|_| place.harness == harness);
-        path.is_some_and(|path| {
-            // No other place under that address, however it is written.
-            path.bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-_./".contains(&byte))
-                && !path.split('/').any(|part| matches!(part, "" | "." | ".."))
-        })
-    });
+    let place = PLACES
+        .iter()
+        .find(|place| place.harness == harness && lies_under(place.prefix, url));
     let place = place.ok_or_else(|| failed("artifact URL is not its publisher's"))?;
-    let uri = url
-        .parse()
-        .map_err(|why| failed(format!("invalid artifact URL: {why}")))?;
-    Ok(Source {
-        uri,
-        sends_to: place.sends_to,
+    Source::new(url, place.sends_to)
+}
+
+/// Where the list's `url` for the package `name` of a sign-in plugin is fetched: npm's own
+/// tarball of a package by CortexKit, or of one of the few others it knows.
+pub(super) fn package_source(name: &str, url: &str) -> Result<Source> {
+    let ours = name.strip_prefix("@cortexkit/");
+    if !ours.is_some_and(|name| !name.contains('/')) && !THIRD_PARTIES.contains(&name) {
+        return Err(failed(format!(
+            "{name:?} is not a package that a sign-in plugin may bring"
+        )));
+    }
+    #[cfg(test)]
+    if let Ok(uri) = loopback_uri(url) {
+        return Ok(Source { uri, sends_to: &[] });
+    }
+    if !lies_under(&format!("https://registry.npmjs.org/{name}/-/"), url) {
+        return Err(failed(format!("URL of {name:?} is not npm's")));
+    }
+    Source::new(url, &[])
+}
+
+/// Whether `url` is an address under `prefix` and no other place, however it is written.
+fn lies_under(prefix: &str, url: &str) -> bool {
+    url.strip_prefix(prefix).is_some_and(|path| {
+        path.bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_./".contains(&byte))
+            && !path.split('/').any(|part| matches!(part, "" | "." | ".."))
     })
 }
 
 impl Source {
+    fn new(url: &str, sends_to: &'static [&'static str]) -> Result<Self> {
+        let uri = url
+            .parse()
+            .map_err(|why| failed(format!("invalid artifact URL: {why}")))?;
+        Ok(Self { uri, sends_to })
+    }
+
     /// The address that `reply`, a redirect, sends a request on to.
     fn sent_on(&self, reply: &Response<Incoming>) -> Option<Uri> {
         let to = reply.headers().get(header::LOCATION)?.to_str().ok()?;

@@ -8,11 +8,16 @@ use std::{
 use jiff::Timestamp;
 use serde::{Deserialize, Deserializer};
 
-use super::{compare_versions, safe_version_component, Harness, Label};
+use super::{
+    compare_versions, safe_version_component,
+    sign_ins::{self, SignIns},
+    Harness, Label,
+};
 
 const FORMAT: &str = "harness-versions/v1";
 pub(super) const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
-pub const HARNESS_LIST_LEVEL: u64 = 1;
+/// Level 2 added OpenCode's sign-in plugins ([`SignIns`]).
+pub const HARNESS_LIST_LEVEL: u64 = 2;
 
 /// A structurally valid document. Parsing does not establish signature authorization or
 /// sequence eligibility; the signed-list reader must check those before using it.
@@ -30,7 +35,7 @@ impl Document {
             return Err("list document must be a JSON object".into());
         }
         let mut reader = serde_json::Deserializer::from_str(json);
-        let wire: WireDocument = serde_path_to_error::deserialize(&mut reader)
+        let mut wire: WireDocument = serde_path_to_error::deserialize(&mut reader)
             .map_err(|why| format!("invalid list document: {why}"))?;
         reader
             .end()
@@ -41,7 +46,7 @@ impl Document {
         if !(1..=MAX_SAFE_INTEGER).contains(&wire.seq) {
             return Err("list seq must be a positive safe integer".into());
         }
-        let document = Self {
+        let mut document = Self {
             seq: wire.seq,
             issued_at: wire
                 .issued_at
@@ -51,7 +56,7 @@ impl Document {
                 .valid_until
                 .parse()
                 .map_err(|why| format!("invalid list valid_until: {why}"))?,
-            harnesses: Arc::new(wire.harnesses),
+            harnesses: Arc::default(),
         };
         document.check_current(now)?;
         for harness in [
@@ -60,10 +65,11 @@ impl Document {
             Harness::OpenCode,
             Harness::Pi,
         ] {
-            if let Some(versions) = document.harnesses.get(harness) {
+            if let Some(versions) = wire.harnesses.get_mut(harness) {
                 versions.validate(harness)?;
             }
         }
+        document.harnesses = Arc::new(wire.harnesses);
         Ok(document)
     }
 
@@ -96,7 +102,8 @@ impl Document {
             })
     }
 
-    /// Pick only the named default. Labels do not depend on install eligibility.
+    /// The version an install takes: the named default, and for OpenCode the newest one that
+    /// this build can run. Labels do not depend on install eligibility.
     pub fn eligible_default(
         &self,
         harness: Harness,
@@ -112,22 +119,16 @@ impl Document {
             .harnesses
             .get(harness)
             .ok_or(DefaultRefusal::NotListed)?;
+        if harness == Harness::OpenCode {
+            return versions.newest_accepted(platform);
+        }
         let entry = versions
             .find(&versions.default)
             .expect("validated list default");
         if entry.min_level > HARNESS_LIST_LEVEL {
             return Err(DefaultRefusal::UpdateRequired);
         }
-        let accepted = accepted_artifacts(harness, platform);
-        let artifact = entry
-            .artifacts
-            .get(platform)
-            .filter(|artifact| accepted.contains(&(&*artifact.kind, &*artifact.entry)))
-            .ok_or(DefaultRefusal::UnsupportedPlatform)?;
-        Ok(EligibleDefault {
-            version: &entry.version,
-            artifact,
-        })
+        entry.eligible(harness, platform)
     }
 
     pub fn update_available(
@@ -153,7 +154,7 @@ struct WireDocument {
 }
 
 // Name only the harnesses we read, so unknown harness bodies need not follow our schema.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct Harnesses {
     #[serde(default, deserialize_with = "deserialize_listed")]
@@ -182,6 +183,15 @@ impl Harnesses {
             Harness::Pi => self.pi.as_ref(),
         }
     }
+
+    fn get_mut(&mut self, harness: Harness) -> Option<&mut HarnessList> {
+        match harness {
+            Harness::ClaudeCode => self.claude_code.as_mut(),
+            Harness::Antigravity => self.antigravity.as_mut(),
+            Harness::OpenCode => self.opencode.as_mut(),
+            Harness::Pi => self.pi.as_mut(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -195,8 +205,47 @@ impl HarnessList {
         self.versions.iter().find(|entry| entry.version == version)
     }
 
-    fn validate(&self, harness: Harness) -> Result<(), String> {
+    /// OpenCode's launcher starts only the versions this build was checked against, so the
+    /// list may go on to a newer one without taking a working OpenCode from an older build.
+    fn newest_accepted(&self, platform: &str) -> Result<EligibleDefault<'_>, DefaultRefusal> {
+        let newer_level = |entry: &Entry| entry.min_level > HARNESS_LIST_LEVEL;
+        // OpenCode is installed only together with its sign-in plugins, so an entry without
+        // them offers nothing. What an entry of a later level has isn't read.
+        let mut offers = self
+            .versions
+            .iter()
+            .filter(|entry| matches!(entry.label, EntryLabel::Verified))
+            .filter(|entry| entry.sign_ins.is_some() || newer_level(entry))
+            .peekable();
+        if offers.peek().is_none() {
+            return Err(DefaultRefusal::NotListed);
+        }
+        let mut refusal = DefaultRefusal::UpdateRequired;
+        let mut newest: Option<EligibleDefault<'_>> = None;
+        for entry in offers.filter(|entry| {
+            !newer_level(entry) && thalamus_harness_opencode::host::accepted(&entry.version)
+        }) {
+            match entry.eligible(Harness::OpenCode, platform) {
+                Ok(found) => {
+                    if !newest.as_ref().is_some_and(|newest| {
+                        compare_versions(found.version, newest.version) != Some(Ordering::Greater)
+                    }) {
+                        newest = Some(found);
+                    }
+                }
+                Err(why) => refusal = why,
+            }
+        }
+        newest.ok_or(refusal)
+    }
+
+    fn validate(&mut self, harness: Harness) -> Result<(), String> {
         let name = harness.as_str();
+        for entry in &mut self.versions {
+            entry
+                .read_sign_ins(harness)
+                .map_err(|why| format!("{name} version {:?} {why}", entry.version))?;
+        }
         let mut exact = HashSet::new();
         let mut folded = HashSet::new();
         for entry in &self.versions {
@@ -246,6 +295,59 @@ struct Entry {
     min_level: u64,
     #[serde(default)]
     artifacts: HashMap<String, Artifact>,
+    /// As the list has them. A later level may give them another form, so they are read only
+    /// once the entry's level is known.
+    #[serde(default, rename = "sign_ins", deserialize_with = "deserialize_any")]
+    listed_sign_ins: Option<serde_json::Value>,
+    #[serde(skip)]
+    sign_ins: Option<SignIns>,
+}
+
+impl Entry {
+    fn eligible(
+        &self,
+        harness: Harness,
+        platform: &str,
+    ) -> Result<EligibleDefault<'_>, DefaultRefusal> {
+        let accepted = accepted_artifacts(harness, platform);
+        let artifact = self
+            .artifacts
+            .get(platform)
+            .filter(|artifact| accepted.contains(&(&*artifact.kind, &*artifact.entry)))
+            .ok_or(DefaultRefusal::UnsupportedPlatform)?;
+        Ok(EligibleDefault {
+            version: &self.version,
+            artifact,
+            sign_ins: self.sign_ins.as_ref(),
+        })
+    }
+
+    fn read_sign_ins(&mut self, harness: Harness) -> Result<(), String> {
+        let Some(listed) = self.listed_sign_ins.take() else {
+            return Ok(());
+        };
+        if self.min_level > HARNESS_LIST_LEVEL {
+            return Ok(());
+        }
+        if harness != Harness::OpenCode {
+            return Err("names sign_ins, which only opencode has".into());
+        }
+        if self.min_level < sign_ins::LEVEL {
+            return Err(format!(
+                "names sign_ins below min_level {}",
+                sign_ins::LEVEL
+            ));
+        }
+        self.sign_ins = Some(SignIns::read(listed, &self.version)?);
+        Ok(())
+    }
+}
+
+fn deserialize_any<'de, D: Deserializer<'de>>(
+    reader: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    // Null is a wrong value here, not a missing one.
+    serde_json::Value::deserialize(reader).map(Some)
 }
 
 fn first_level() -> u64 {
@@ -271,9 +373,13 @@ pub struct Artifact {
 }
 
 fn deserialize_bytes<'de, D: Deserializer<'de>>(reader: D) -> Result<Option<u64>, D::Error> {
+    download_size(reader).map(Some)
+}
+
+pub(super) fn download_size<'de, D: Deserializer<'de>>(reader: D) -> Result<u64, D::Error> {
     let bytes = u64::deserialize(reader)?;
     if (1..=MAX_SAFE_INTEGER).contains(&bytes) {
-        Ok(Some(bytes))
+        Ok(bytes)
     } else {
         Err(serde::de::Error::custom(
             "artifact bytes must be a positive safe integer",
@@ -285,6 +391,28 @@ fn deserialize_bytes<'de, D: Deserializer<'de>>(reader: D) -> Result<Option<u64>
 pub struct EligibleDefault<'a> {
     pub version: &'a str,
     pub artifact: &'a Artifact,
+    /// The plugins installed with the program. Always there for OpenCode, and only there.
+    pub sign_ins: Option<&'a SignIns>,
+}
+
+impl EligibleDefault<'_> {
+    /// The name of the folder an install puts this version in.
+    pub fn folder(&self) -> String {
+        match self.sign_ins {
+            Some(sign_ins) => sign_ins.folder(self.version),
+            None => self.version.to_owned(),
+        }
+    }
+
+    /// Whether this is the installed `version` of the program with other sign-in plugins.
+    /// `folder` is the installed version's folder. The list names one set per version, so a
+    /// set other than its own is an older one.
+    pub fn renews_sign_ins(&self, version: &str, folder: &str) -> bool {
+        self.sign_ins.is_some()
+            && (version == self.version
+                || compare_versions(self.version, version) == Some(Ordering::Equal))
+            && folder != self.folder()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -317,7 +445,7 @@ impl fmt::Display for DefaultRefusal {
             Self::NoList => "no current harness version list",
             Self::ListDamaged => "the harness version list high-water record is damaged",
             Self::NotListed => "the current list does not name this harness",
-            Self::UpdateRequired => "the default requires a newer harness list level",
+            Self::UpdateRequired => "the listed version requires a newer build of CortexKit",
             Self::UnsupportedPlatform => "the default has no supported artifact for this platform",
         })
     }
@@ -347,6 +475,10 @@ pub(crate) fn accepted_artifacts(
             ("zip", "antigravity.exe"),
             ("file", "cli_windows_arm64.exe"),
         ],
+        (Harness::OpenCode, "darwin-arm64" | "linux-x64" | "linux-arm64") => {
+            &[("tgz", "package/bin/opencode")]
+        }
+        (Harness::OpenCode, "win32-x64" | "win32-arm64") => &[("tgz", "package/bin/opencode.exe")],
         _ => &[],
     }
 }

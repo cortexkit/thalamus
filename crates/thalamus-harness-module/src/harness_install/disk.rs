@@ -36,10 +36,24 @@ struct InventoryFile {
     sha256: String,
 }
 
+/// Where one of OpenCode's sign-in plugins lies in the version's folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SignInFolder {
+    pub plugin: String,
+    pub folder: String,
+    /// The SHA-256 of each package's download by the folder it was unpacked into. It tells an
+    /// installed set from one that a list gives under the same name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub packages: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Record {
     pub artifact: ArtifactId,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sign_ins: Vec<SignInFolder>,
     inventory: Inventory,
     pub directory: DirectoryId,
     pub phase: Phase,
@@ -52,6 +66,7 @@ impl Record {
         path: &Path,
         directory: DirectoryId,
         artifact: ArtifactId,
+        sign_ins: Vec<SignInFolder>,
         name: String,
     ) -> Result<Self> {
         let (files, directories) = walk(path)?;
@@ -70,6 +85,7 @@ impl Record {
         }
         Ok(Self {
             artifact,
+            sign_ins,
             inventory,
             directory,
             phase: Phase::Placed,
@@ -127,6 +143,24 @@ impl State {
                         ErrorCode::UnsafePath,
                         path,
                         "invalid staging directory name",
+                    ));
+                }
+            }
+            for sign_in in &record.sign_ins {
+                check_relative(&sign_in.folder)?;
+                let inside = format!("{}/", sign_in.folder);
+                if !record
+                    .inventory
+                    .keys()
+                    .any(|name| name.starts_with(&inside))
+                {
+                    return Err(InstallError::at(
+                        ErrorCode::InstallStateDamaged,
+                        path,
+                        format!(
+                            "{version} has no files of sign-in plugin {}",
+                            sign_in.plugin
+                        ),
                     ));
                 }
             }
@@ -561,6 +595,23 @@ pub(super) fn staged_entry(root: &Path, entry: &str) -> Result<PathBuf> {
         )),
         Err(error) => Err(InstallError::at(ErrorCode::UnsafePath, &path, error)),
     }
+}
+
+/// Create the folder `name` below `root` and those on the way to it. Refuses one that is
+/// there already, so that what is unpacked into it mixes with nothing.
+pub(super) fn create_below(root: &Path, name: &str) -> Result<()> {
+    check_relative(name)?;
+    let mut path = root.to_owned();
+    let mut parts = name.split('/').peekable();
+    while let Some(part) = parts.next() {
+        path.push(part);
+        if parts.peek().is_some() && directory_metadata(&path)?.is_some() {
+            continue;
+        }
+        private_fs::create_dir(&path)
+            .map_err(|error| InstallError::io(ErrorCode::InstallFailed, &path, error))?;
+    }
+    Ok(())
 }
 
 type Files = BTreeMap<String, Stamp>;

@@ -1,4 +1,4 @@
-//! Find Claude Code and Antigravity copies without reading config or launching hosts.
+//! Find the copies of the harness programs without reading config or launching hosts.
 
 use cortexkit_role_llm_runner::errors;
 use std::{
@@ -10,7 +10,7 @@ use std::{
 };
 
 use crate::{
-    harness_install::{FailureCause, InstallError},
+    harness_install::{FailureCause, InstallError, SignInPlugin},
     harness_versions::{safe_version_component, Harness, Label},
     private_fs,
 };
@@ -19,6 +19,9 @@ use crate::{
 pub enum DiscoverableHarness {
     ClaudeCode,
     Antigravity,
+    /// Only the copy Thalamus installed: a person's own is often an older major version, and
+    /// it brings the person's own setup.
+    OpenCode,
 }
 
 impl From<DiscoverableHarness> for Harness {
@@ -26,6 +29,7 @@ impl From<DiscoverableHarness> for Harness {
         match harness {
             DiscoverableHarness::ClaudeCode => Self::ClaudeCode,
             DiscoverableHarness::Antigravity => Self::Antigravity,
+            DiscoverableHarness::OpenCode => Self::OpenCode,
         }
     }
 }
@@ -54,6 +58,7 @@ impl SearchPaths<'_> {
             (DiscoverableHarness::ClaudeCode, true) => &["claude.exe"],
             (DiscoverableHarness::Antigravity, false) => &["agy", "antigravity"],
             (DiscoverableHarness::Antigravity, true) => &["agy.exe", "antigravity.exe"],
+            (DiscoverableHarness::OpenCode, _) => &[],
         };
         let home_bin = self
             .home
@@ -110,6 +115,8 @@ pub struct PrivateCandidate<G> {
     pub version: String,
     /// Path relative to the selected version directory.
     pub entry: PathBuf,
+    /// The sign-in plugins installed with OpenCode; empty for every other harness.
+    pub sign_ins: Vec<SignInPlugin>,
     pub guard: Option<G>,
 }
 
@@ -119,6 +126,10 @@ pub struct Selected<'list, G> {
     pub path: PathBuf,
     pub version: String,
     pub label: Label<'list>,
+    /// [`PrivateCandidate::sign_ins`].
+    pub sign_ins: Vec<SignInPlugin>,
+    /// The name of the version's folder, for a copy that Thalamus installed.
+    pub installed: Option<String>,
     /// A caller launching a private copy keeps this until the host is proven gone.
     pub guard: Option<G>,
 }
@@ -237,6 +248,7 @@ pub async fn select<'list, G, P: Future<Output = Result<String, Unusable>>>(
         Ok(Some(PrivateCandidate {
             version,
             entry,
+            sign_ins,
             guard,
         })) => {
             let folder = request
@@ -258,7 +270,13 @@ pub async fn select<'list, G, P: Future<Output = Result<String, Unusable>>>(
                 match private_entry(request.data_root, harness, &version, &entry) {
                     Ok(()) => {
                         let probing = probe(&path);
-                        probe_path(source, path, guard, probing, harness, &mut label).await
+                        probe_path(source, path, guard, probing, harness, &mut label)
+                            .await
+                            .map(|copy| Selected {
+                                sign_ins,
+                                installed: Some(version),
+                                ..copy
+                            })
                     }
                     Err(reason) => Err(failed(source, Some(path), reason)),
                 }
@@ -297,6 +315,8 @@ async fn probe_path<'list, G>(
         path,
         version,
         label,
+        sign_ins: Vec::new(),
+        installed: None,
         guard,
     })
 }
@@ -651,6 +671,8 @@ mod tests {
                 path: same_dir.clone(),
                 version: "3.preview".into(),
                 label: Label::NotVerifiedYet,
+                sign_ins: Vec::new(),
+                installed: None,
                 guard: None,
             })
         );
@@ -736,6 +758,8 @@ mod tests {
                 path: explicit,
                 version: GOOD.into(),
                 label: Label::Verified,
+                sign_ins: Vec::new(),
+                installed: None,
                 guard: None,
             })
         );
@@ -833,6 +857,7 @@ mod tests {
             Ok(Some(PrivateCandidate {
                 version: GOOD.into(),
                 entry: format!("package/{CLAUDE}").into(),
+                sign_ins: Vec::new(),
                 guard: None,
             }))
         };
@@ -919,6 +944,7 @@ mod tests {
                     Ok(Some(PrivateCandidate {
                         version: version.into(),
                         entry,
+                        sign_ins: Vec::new(),
                         guard: None::<()>,
                     }))
                 },
@@ -960,6 +986,7 @@ mod tests {
         PrivateCandidate {
             version: GOOD.into(),
             entry: format!("package/{CLAUDE}").into(),
+            sign_ins: Vec::new(),
             guard,
         }
     }

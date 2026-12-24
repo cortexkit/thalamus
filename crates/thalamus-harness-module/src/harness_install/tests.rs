@@ -104,6 +104,7 @@ fn target_with_digest(version: &str, digest_pair: &str) -> InstallTarget {
             sha256: digest_pair.repeat(32),
             bytes: None,
         },
+        sign_ins: None,
     })
 }
 
@@ -727,4 +728,70 @@ fn install_state_changed_default_is_refused_before_recording_and_before_switch()
     assert!(!stage.exists() && !rig.folder("2").exists());
     assert!(!rig.read().versions.contains_key("2"));
     rig.selected("1");
+}
+
+/// What the list offers for OpenCode with this set of plugins, whose packages all have the
+/// digest `package`.
+fn opencode(revision: &str, package: &str) -> InstallTarget {
+    use crate::harness_versions::{list_tests, Document};
+    let platform = ArtifactPlatform::native().unwrap().as_str();
+    let (entry, _) = opencode_entry();
+    let sign_ins = list_tests::sign_ins(revision, |name, _| {
+        serde_json::json!({"url": format!("http://127.0.0.1/{name}"),
+            "sha256": package.repeat(64), "bytes": 1})
+    });
+    let list = serde_json::json!({
+        "format": "harness-versions/v1", "seq": 1, "issued_at": "2040-01-01T00:00:00Z",
+        "valid_until": "2040-01-02T00:00:00Z",
+        "harnesses": {"opencode": {"default": "2.6.7", "versions": [{
+            "version": "2.6.7", "label": "verified", "min_level": 2, "sign_ins": sign_ins,
+            "artifacts": {platform: {"url": "http://127.0.0.1/opencode", "kind": "tgz",
+                "sha256": "a".repeat(64), "entry": entry}},
+        }]}},
+    });
+    let now = list_tests::now();
+    let list = Document::parse(&list.to_string(), now).unwrap();
+    let default = list.eligible_default(Harness::OpenCode.into(), platform, now);
+    InstallTarget::from(&default.unwrap())
+}
+
+fn opencode_entry() -> (&'static str, &'static str) {
+    let name = if cfg!(windows) {
+        "package/bin/opencode.exe"
+    } else {
+        "package/bin/opencode"
+    };
+    (name, "package/bin")
+}
+
+/// A list that changes during a download decides about it, also when only the plugins or
+/// only their revision changed.
+#[test]
+fn install_state_refuses_a_set_of_plugins_the_list_no_longer_names() {
+    for (now_listed, taken) in [
+        (opencode("1", "b"), true),
+        (opencode("2", "b"), false),
+        (opencode("1", "c"), false),
+    ] {
+        let rig = Rig::new();
+        let target = opencode("1", "b");
+        let mut job = rig.store.begin(Harness::OpenCode, target.clone()).unwrap();
+        let stage = job.create_stage().unwrap().to_owned();
+        let (entry, folder) = opencode_entry();
+        fs::create_dir_all(stage.join(folder)).unwrap();
+        fs::write(stage.join(entry), b"synthetic executable bytes").unwrap();
+        for plugin in ["anthropic", "openai", "antigravity", "claustrum"] {
+            let own =
+                format!("sign-ins/{plugin}-auth/node_modules/@cortexkit/opencode-{plugin}-auth");
+            fs::create_dir_all(stage.join(&own)).unwrap();
+            fs::write(stage.join(own).join("package.json"), b"{}").unwrap();
+        }
+        let recorded = job.record_placement(|| Ok(now_listed));
+        if taken {
+            recorded.unwrap();
+        } else {
+            refuse(recorded, "conflict");
+        }
+        job.abort().unwrap();
+    }
 }

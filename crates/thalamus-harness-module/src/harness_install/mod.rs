@@ -143,6 +143,14 @@ impl From<&Artifact> for ArtifactId {
     }
 }
 
+/// A sign-in plugin installed with OpenCode, which OpenCode loads from `folder`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignInPlugin {
+    /// Its name in the signed version list, such as `anthropic-auth`.
+    pub plugin: String,
+    pub folder: PathBuf,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Phase {
@@ -166,6 +174,7 @@ fn slot(harness: Harness) -> usize {
     match harness {
         Harness::ClaudeCode => 0,
         Harness::Antigravity => 1,
+        Harness::OpenCode => 2,
     }
 }
 
@@ -191,8 +200,8 @@ pub struct InstallStore(Arc<Inner>);
 
 struct Inner {
     root: PathBuf,
-    activity: [Mutex<Activity>; 2],
-    jobs: [Mutex<Option<JobState>>; 2],
+    activity: [Mutex<Activity>; 3],
+    jobs: [Mutex<Option<JobState>>; 3],
     selection: watch::Sender<()>,
     verified: Verified,
 }
@@ -273,9 +282,18 @@ impl InstallStore {
             (version, record, None)
         };
         layout.agree(&version, &record)?;
+        let folder = layout.child(&version);
         Ok(Some(PrivateCandidate {
             version,
             entry: record.artifact.entry.into(),
+            sign_ins: record
+                .sign_ins
+                .into_iter()
+                .map(|sign_in| SignInPlugin {
+                    plugin: sign_in.plugin,
+                    folder: folder.join(sign_in.folder),
+                })
+                .collect(),
             guard,
         }))
     }

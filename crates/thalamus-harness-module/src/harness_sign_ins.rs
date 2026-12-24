@@ -49,6 +49,7 @@ impl SignIns {
         match harness {
             DiscoverableHarness::ClaudeCode => self.claude_code,
             DiscoverableHarness::Antigravity => self.antigravity,
+            DiscoverableHarness::OpenCode => false,
         }
     }
 }

@@ -55,6 +55,7 @@ impl ClaudeCodeHost {
                 Ok(Program {
                     path: config.executable.clone(),
                     version: version.to_owned(),
+                    sign_ins: Vec::new(),
                     pin: None,
                 })
             }

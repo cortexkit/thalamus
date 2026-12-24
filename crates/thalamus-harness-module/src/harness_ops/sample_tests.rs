@@ -4,11 +4,12 @@ use tokio::io::AsyncWriteExt;
 
 use super::*;
 use crate::{
-    harness_install::{DownloadProgress, JobState},
+    harness_install::{download_tests::Registry, DownloadProgress, JobState},
     harness_ops::tests::until,
+    harness_versions::HARNESS_LIST_LEVEL,
 };
 
-const VECTORS: &str = "test-vectors/thalamus-harness-install-v1.1";
+const VECTORS: &str = "test-vectors/thalamus-harness-install-v1.2";
 const OUTPUT: &str = "THALAMUS_HARNESS_INSTALL_VECTOR_OUTPUT";
 const STATUS: &str = "harness.status";
 const INSTALL: &str = "harness.install";
@@ -212,7 +213,7 @@ async fn record_refusals(capture: &mut Capture, daemon: &Daemon) {
     let mut not_listed = loopback_list();
     not_listed.as_object_mut().unwrap().remove("claude-code");
     let mut update_required = loopback_list();
-    update_required["claude-code"]["versions"][0]["min_level"] = json!(2);
+    update_required["claude-code"]["versions"][0]["min_level"] = json!(HARNESS_LIST_LEVEL + 1);
     let mut unsupported_platform = loopback_list();
     unsupported_platform["claude-code"]["versions"][0]["artifacts"]
         .as_object_mut()
@@ -455,6 +456,172 @@ async fn record_remove(capture: &mut Capture, daemon: &Daemon) {
     assert_eq!(empty, removed);
 }
 
+const OPENCODE: DiscoverableHarness = DiscoverableHarness::OpenCode;
+
+fn opencode() -> Value {
+    json!({"harness":"opencode"})
+}
+
+/// The usual list with `entry` as its OpenCode. The sizes in it are round numbers, because
+/// those of the test's own archives change with the compiler that builds them.
+fn opencode_list(mut entry: Value) -> Value {
+    entry["artifacts"]["linux-x64"]["bytes"] = json!(129_000_000);
+    for plugin in entry["sign_ins"]["plugins"].as_array_mut().unwrap() {
+        for package in plugin["packages"].as_array_mut().unwrap() {
+            package["bytes"] = json!(2_000_000);
+        }
+    }
+    let mut harnesses = loopback_list();
+    harnesses["opencode"] = json!({"default": entry["version"], "versions": [entry]});
+    harnesses
+}
+
+async fn opencode_ended(rig: &Rig) {
+    until(|| {
+        !matches!(
+            rig.store().job_state(OPENCODE).unwrap(),
+            Some(JobState::Running(_))
+        )
+    })
+    .await;
+}
+
+async fn record_opencode_failure(capture: &mut Capture, daemon: &Daemon) {
+    const FIRST: (&str, &str) = ("@cortexkit/opencode-anthropic-auth", "2.29.0");
+    let npm = Registry::start().await;
+    let mut entry = npm.opencode("2.6.7", "20261224-1");
+    // No program at all, but one of the listed digest: the downloads come before the look
+    // into them.
+    let program = npm.put("@opencode/cli-linux-x64", "2.6.7", vec![0; 4096]);
+    entry["artifacts"]["linux-x64"]["sha256"] = program["sha256"].clone();
+    // Not the file that the list names.
+    npm.put(FIRST.0, FIRST.1, vec![0; 512]);
+    npm.hold(FIRST.0, FIRST.1, 100);
+    let rig = Rig::for_wire_with_list(opencode_list(entry));
+    let mut wire = Recorder::new(daemon, &rig).await;
+
+    let before = wire.status(capture, "opencode-before").await;
+    let row = &before["result"]["harnesses"][2];
+    assert_eq!(row["state"], "not_installed");
+    // Eight packages, each counted once although plugins share some.
+    assert_eq!(row["download_bytes"], 145_000_000);
+    let started = wire
+        .record(
+            capture,
+            "opencode-install",
+            INSTALL,
+            opencode(),
+            Outcome::Confirmed,
+        )
+        .await;
+    assert_eq!(started["result"]["state"], "installing");
+    assert_eq!(started["result"]["total_bytes"], 145_000_000);
+    let received = || match rig.store().job_state(OPENCODE).unwrap() {
+        Some(JobState::Running(progress)) => progress.received_bytes,
+        other => panic!("not running: {other:?}"),
+    };
+    until(|| received() == 4196).await;
+    let running = wire.status(capture, "opencode-in-progress").await;
+    let row = &running["result"]["harnesses"][2];
+    assert_eq!(row["state"], "installing");
+    assert_eq!(row["received_bytes"], 4196);
+    assert_eq!(row["total_bytes"], 145_000_000);
+    npm.go_on();
+    opencode_ended(&rig).await;
+    let failed = wire.status(capture, "opencode-failed").await;
+    let row = &failed["result"]["harnesses"][2];
+    assert_eq!(row["state"], "failed");
+    assert_eq!(row["reason_code"], "checksum_mismatch");
+    assert_eq!(row["received_bytes"], 4096 + 512);
+}
+
+async fn record_opencode(capture: &mut Capture, daemon: &Daemon) {
+    let npm = Registry::start().await;
+    let first = npm.opencode("2.6.7", "20261224-1");
+    let mut rig = Rig::for_wire_with_list(opencode_list(first));
+    {
+        let mut wire = Recorder::new(daemon, &rig).await;
+        rig.reader
+            .install(opencode().to_string().as_bytes())
+            .await
+            .unwrap();
+        opencode_ended(&rig).await;
+        let ready = wire.status(capture, "opencode-ready").await;
+        let row = &ready["result"]["harnesses"][2];
+        assert_eq!(row["state"], "ready", "{row}");
+        assert_eq!(row["source"], "thalamus");
+        assert_eq!(row["update_available"], false);
+        let kept = wire
+            .record(
+                capture,
+                "opencode-install-kept",
+                INSTALL,
+                opencode(),
+                Outcome::Confirmed,
+            )
+            .await;
+        assert_eq!(kept["result"], *row);
+    }
+
+    // The same program with newer sign-in plugins.
+    rig.relist(2, opencode_list(npm.opencode("2.6.7", "20261225-1")));
+    {
+        let mut wire = Recorder::new(daemon, &rig).await;
+        let old = wire.status(capture, "opencode-update-available").await;
+        let row = &old["result"]["harnesses"][2];
+        assert_eq!(
+            (&row["state"], &row["version"]),
+            (&json!("ready"), &json!("2.6.7"))
+        );
+        assert_eq!(row["update_available"], true);
+        npm.hold("@opencode/cli-linux-x64", "2.6.7", 1);
+        let updating = wire
+            .record(
+                capture,
+                "opencode-update",
+                INSTALL,
+                opencode(),
+                Outcome::Confirmed,
+            )
+            .await;
+        assert_eq!(updating["result"]["state"], "installing");
+        npm.go_on();
+        opencode_ended(&rig).await;
+        let removed = wire
+            .record(
+                capture,
+                "opencode-remove",
+                REMOVE,
+                opencode(),
+                Outcome::Confirmed,
+            )
+            .await;
+        assert_eq!(removed["result"]["state"], "not_installed");
+    }
+
+    // A list that has gone on to a version this build can't run, and one that has expired.
+    let mut unknown = opencode_list(npm.opencode("2.6.7", "20261226-1"));
+    unknown["opencode"]["default"] = json!("99.0.0");
+    unknown["opencode"]["versions"][0]["version"] = json!("99.0.0");
+    let rig = Rig::for_wire_with_list(unknown);
+    let mut wire = Recorder::new(daemon, &rig).await;
+    wire.record(
+        capture,
+        "opencode-refusal-update-required",
+        INSTALL,
+        opencode(),
+        Outcome::ConfirmedRefusal("update_required"),
+    )
+    .await;
+    let rows = wire.status(capture, "opencode-too-new").await;
+    assert_eq!(rows["result"]["harnesses"][2]["can_install"], false);
+    assert_eq!(rows["result"]["harnesses"][0]["can_install"], true);
+    rig.expire_list();
+    let rows = wire.status(capture, "status-no-list").await;
+    let rows = rows["result"]["harnesses"].as_array().unwrap();
+    assert!(rows.iter().all(|row| row["can_install"] == false));
+}
+
 #[tokio::test]
 async fn harness_management_install_vectors_match_recorded_wire_bodies() {
     let daemon = Daemon::new();
@@ -464,5 +631,7 @@ async fn harness_management_install_vectors_match_recorded_wire_bodies() {
     record_download(&mut capture, &daemon).await;
     record_failed_rows(&mut capture, &daemon).await;
     record_remove(&mut capture, &daemon).await;
+    record_opencode_failure(&mut capture, &daemon).await;
+    record_opencode(&mut capture, &daemon).await;
     capture.finish();
 }

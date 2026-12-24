@@ -62,10 +62,11 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
                 harness = Some(match name {
                     "claude-code" => "claude-code",
                     "antigravity" => "antigravity",
+                    "opencode" => "opencode",
                     other => {
                         return Err(format!(
-                            "CortexKit can install claude-code and antigravity, not {other}."
-                        ))
+                        "CortexKit can install claude-code, antigravity and opencode, not {other}."
+                    ))
                     }
                 });
             }

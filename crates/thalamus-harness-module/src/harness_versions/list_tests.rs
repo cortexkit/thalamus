@@ -87,6 +87,51 @@ pub(crate) fn expired() -> Timestamp {
     "2040-01-02T00:00:00Z".parse().unwrap()
 }
 
+/// OpenCode's four sign-in plugins as the list names them. `file` gives the download of each
+/// package, by its name and version. Plugins share some packages, and one has a package of
+/// its own inside another.
+pub(crate) fn sign_ins(revision: &str, file: impl Fn(&str, &str) -> Value) -> Value {
+    let package = |path: &str, name: &str, version: &str| {
+        let mut package = file(name, version);
+        package["path"] = json!(path);
+        package
+    };
+    let plugins: Vec<_> = [
+        ("anthropic-auth", "2.29.0"),
+        ("openai-auth", "1.32.0"),
+        ("antigravity-auth", "3.2.14"),
+        ("claustrum-auth", "0.6.6"),
+    ]
+    .into_iter()
+    .map(|(plugin, version)| {
+        let name = format!("@cortexkit/opencode-{plugin}");
+        let folder = format!("node_modules/{name}");
+        let mut packages = vec![
+            package(&folder, &name, version),
+            package("node_modules/jsonc-parser", "jsonc-parser", "3.3.1"),
+        ];
+        if plugin == "antigravity-auth" {
+            // The outer package comes last, as nothing promises an order.
+            packages.extend([
+                package(
+                    "node_modules/@cortexkit/subc-client/node_modules/zod",
+                    "zod",
+                    "3.0.0",
+                ),
+                package("node_modules/zod", "zod", "4.6.7"),
+                package(
+                    "node_modules/@cortexkit/subc-client",
+                    "@cortexkit/subc-client",
+                    "0.28.0",
+                ),
+            ]);
+        }
+        json!({"plugin": plugin, "folder": folder, "packages": packages})
+    })
+    .collect();
+    json!({"revision": revision, "plugins": plugins})
+}
+
 fn bundle_wire() -> Value {
     serde_json::from_slice(BUNDLE).unwrap()
 }

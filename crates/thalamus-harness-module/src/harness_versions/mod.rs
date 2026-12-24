@@ -5,6 +5,7 @@ mod document;
 mod envelope;
 mod high_water;
 mod list;
+mod sign_ins;
 mod trust;
 mod version;
 
@@ -12,13 +13,14 @@ pub use client::{ListClient, ListEndpoint};
 pub(crate) use document::accepted_artifacts;
 pub use document::{Artifact, DefaultRefusal, Document, EligibleDefault, HARNESS_LIST_LEVEL};
 pub use list::{ListError, ListState};
+pub use sign_ins::{Package, SignIn, SignIns};
 pub use trust::Trust;
 pub use version::{
     compare_versions, parse_claude_code_version_output, parse_opencode_version_output,
     parse_pi_version_output, safe_version_component, valid_version_token, ProbeVersionError,
 };
 
-/// A harness understood by this build; OpenCode and Pi have labels but no managed installs.
+/// A harness understood by this build; Pi has labels but no managed installs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Harness {
     ClaudeCode,
@@ -54,14 +56,15 @@ impl Harness {
         let oldest = match self {
             Self::ClaudeCode => "2.1.330",
             Self::Antigravity => "1.5.29",
-            // Found only where the deployment file names them, with their version.
+            // Not looked for among the programs a person installed: the deployment file names
+            // them, or the signed list chose the version.
             Self::OpenCode | Self::Pi => return false,
         };
         compare_versions(version, oldest) == Some(std::cmp::Ordering::Less)
     }
 
     fn managed(self) -> bool {
-        matches!(self, Self::ClaudeCode | Self::Antigravity)
+        !matches!(self, Self::Pi)
     }
 }
 

@@ -1,17 +1,19 @@
 use std::{
-    io,
+    collections::BTreeMap,
+    fs::File,
+    io::{self, Seek},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
 use thalamus_harness_support::private_fs;
 
-use crate::harness_versions::{EligibleDefault, Label, ListClient};
+use crate::harness_versions::{EligibleDefault, Label, ListClient, SignIns};
 use crate::publish_new::publish_new;
 
 use super::{
     archive,
-    disk::{self, DirectoryId, Layout, Record, State},
+    disk::{self, DirectoryId, Layout, Record, SignInFolder, State},
     download, name_key, probe, prune, ArtifactId, ArtifactPlatform, DownloadProgress, ErrorCode,
     FailureCause, Harness, InstallError, InstallStore, JobState, Phase, Result,
 };
@@ -20,20 +22,90 @@ use super::{
 /// Construct from a current, authorized list; the URL does not enter the identity.
 #[derive(Debug, Clone)]
 pub struct InstallTarget {
+    /// What the program calls itself.
     version: String,
+    /// The version's folder. OpenCode's also names the set of its sign-in plugins.
+    folder: String,
     artifact: ArtifactId,
     url: String,
     bytes: Option<u64>,
+    sign_ins: Vec<SignInFolder>,
+    /// The packages of `sign_ins`. Plugins share some, and each is downloaded once.
+    packages: Vec<PackageDownload>,
+}
+
+#[derive(Debug, Clone)]
+struct PackageDownload {
+    name: String,
+    url: String,
+    sha256: String,
+    bytes: u64,
 }
 
 impl From<&EligibleDefault<'_>> for InstallTarget {
     fn from(default: &EligibleDefault<'_>) -> Self {
-        Self {
+        let mut target = Self {
             version: default.version.into(),
+            folder: default.folder(),
             artifact: default.artifact.into(),
             url: default.artifact.url.clone(),
             bytes: default.artifact.bytes,
+            sign_ins: Vec::new(),
+            packages: Vec::new(),
+        };
+        for plugin in default.sign_ins.into_iter().flat_map(SignIns::plugins) {
+            // One folder per plugin, by the id from which the vault relay tells whose
+            // logins the plugin may see.
+            let root = format!("sign-ins/{}", plugin.plugin);
+            let mut packages = BTreeMap::new();
+            for package in &plugin.packages {
+                packages.insert(format!("{root}/{}", package.path), package.sha256.clone());
+                // By the name too: each name has to be one this build knows.
+                let name = package.name().unwrap_or_default();
+                if !target
+                    .packages
+                    .iter()
+                    .any(|known| known.sha256 == package.sha256 && known.name == name)
+                {
+                    target.packages.push(PackageDownload {
+                        name: name.into(),
+                        url: package.url.clone(),
+                        sha256: package.sha256.clone(),
+                        bytes: package.bytes,
+                    });
+                }
+            }
+            target.sign_ins.push(SignInFolder {
+                plugin: plugin.plugin.clone(),
+                folder: format!("{root}/{}", plugin.folder),
+                packages,
+            });
         }
+        target
+    }
+}
+
+impl InstallTarget {
+    /// How much an install downloads, when the list says it.
+    pub fn download_bytes(&self) -> Option<u64> {
+        Some(self.bytes? + self.package_bytes())
+    }
+
+    fn package_bytes(&self) -> u64 {
+        self.packages.iter().map(|package| package.bytes).sum()
+    }
+
+    /// The counts of a job that has just started. A single program's size is told by the
+    /// reply to its download; of several downloads only the list knows the sum.
+    fn progress(&self) -> DownloadProgress {
+        DownloadProgress {
+            received_bytes: 0,
+            total_bytes: self.download_bytes().filter(|_| !self.packages.is_empty()),
+        }
+    }
+
+    fn same_files(&self, record: &Record) -> bool {
+        record.artifact == self.artifact && record.sign_ins == self.sign_ins
     }
 }
 
@@ -67,13 +139,21 @@ pub(super) struct InstallJob {
 }
 
 fn validate_target(target: &InstallTarget) -> Result<()> {
-    disk::check_version(&target.version)?;
+    disk::check_version(&target.folder)?;
     disk::check_relative(&target.artifact.entry)?;
     if !disk::is_digest(&target.artifact.sha256) {
         return Err(InstallError::new(
             ErrorCode::InstallFailed,
             "listed artifact has an invalid SHA-256",
         ));
+    }
+    for package in &target.packages {
+        if !disk::is_digest(&package.sha256) {
+            return Err(InstallError::new(
+                ErrorCode::InstallFailed,
+                format!("listed package {:?} has an invalid SHA-256", package.name),
+            ));
+        }
     }
     Ok(())
 }
@@ -138,7 +218,7 @@ pub(super) fn start_or_join(
             format!("install job requires Tokio: {error}"),
         )
     })?;
-    let progress = DownloadProgress::default();
+    let progress = target.progress();
     let job = InstallJob::new(store, harness, target);
     *state = Some(JobState::Running(progress));
     drop(state);
@@ -344,7 +424,7 @@ impl InstallJob {
         let Some((version, record)) = layout.read()?.into_selected() else {
             return Ok(None);
         };
-        if version == self.target.version {
+        if version == self.target.folder {
             return Ok(Some((version, None)));
         }
         match layout.agree(&version, &record) {
@@ -383,35 +463,74 @@ impl InstallJob {
         platform: ArtifactPlatform,
         mut report: impl FnMut(DownloadProgress) + Send,
     ) -> Result<Self> {
-        report(DownloadProgress::default());
+        report(self.target.progress());
         platform.check_artifact(self.harness, &self.target.artifact)?;
         let source = download::source(self.harness, &self.target.url)?;
+        let packages = &self.target.packages;
+        let sources = packages
+            .iter()
+            .map(|package| download::package_source(&package.name, &package.url))
+            .collect::<Result<Vec<_>>>()?;
         self.create_stage()?;
         self.scratch = Some(new_stage(
             &self.store.layout(self.harness),
             ".install-work",
         )?);
         let folder = self.checked_stage(self.scratch.as_ref())?;
-        let file = tempfile::tempfile_in(&folder)
-            .map_err(|error| InstallError::io(ErrorCode::InstallFailed, &folder, error))?;
-        let file = download::verified(
+        let spool = || {
+            tempfile::tempfile_in(&folder)
+                .map_err(|error| InstallError::io(ErrorCode::InstallFailed, &folder, error))
+        };
+        let mut sums = Sums {
+            before: 0,
+            after: self.target.package_bytes(),
+            listed: self.target.progress().total_bytes,
+        };
+        let artifact = &self.target.artifact;
+        let program = download::verified(
             source,
-            file,
-            &self.target.artifact.sha256,
+            spool()?,
+            &artifact.sha256,
             self.target.bytes,
-            report,
+            |progress| report(sums.with(progress)),
         )
         .await?;
+        let mut files = Vec::with_capacity(sources.len());
+        for (source, package) in sources.into_iter().zip(&self.target.packages) {
+            let done: u64 = files.iter().map(|(_, bytes)| bytes).sum();
+            sums = Sums {
+                before: file_size(&program, &folder)? + done,
+                after: sums.after - package.bytes,
+                ..sums
+            };
+            let file = download::verified(
+                source,
+                spool()?,
+                &package.sha256,
+                Some(package.bytes),
+                |progress| report(sums.with(progress)),
+            )
+            .await
+            .map_err(|error| {
+                let reason = format!("package {:?}: {}", package.name, error.reason);
+                InstallError { reason, ..error }
+            })?;
+            let size = file_size(&file, &folder)?;
+            files.push((file, size));
+        }
         // The blocking task owns the job while it writes. If the waiter is dropped, the
         // staging cleanup cannot race the still-running extractor.
-        tokio::task::spawn_blocking(move || self.unpack(file, platform).map(|()| self))
+        let packages = files.into_iter().map(|(file, _)| file).collect();
+        tokio::task::spawn_blocking(move || self.unpack(program, packages, platform).map(|()| self))
             .await
             .map_err(|error| InstallError::new(ErrorCode::InstallFailed, error.to_string()))?
     }
 
+    /// `packages` are the downloads of the target's packages, in its order.
     fn unpack(
         &mut self,
         artifact: impl io::Read + io::Seek,
+        packages: Vec<File>,
         platform: ArtifactPlatform,
     ) -> Result<()> {
         let stage = self.checked_stage(self.stage.as_ref())?;
@@ -420,7 +539,35 @@ impl InstallJob {
         })?;
         let entry = self.staged_entry()?;
         platform.check_entry(&entry)?;
+        self.unpack_packages(&stage, packages)?;
         self.prepared = Some(self.inventory_stage()?);
+        Ok(())
+    }
+
+    fn unpack_packages(&self, stage: &Path, mut files: Vec<File>) -> Result<()> {
+        let wanted = self.target.sign_ins.iter().flat_map(|it| &it.packages);
+        // In the order of their folders, so that a package is there before one inside it.
+        for (place, sha256) in wanted.collect::<BTreeMap<_, _>>() {
+            let index = self
+                .target
+                .packages
+                .iter()
+                .position(|package| package.sha256 == *sha256)
+                .expect("every package has a download");
+            let folder = stage.join(place);
+            self.checked_stage(self.stage.as_ref())?;
+            disk::create_below(stage, place)?;
+            let file = &mut files[index];
+            file.rewind()
+                .map_err(|error| InstallError::io(ErrorCode::InstallFailed, &folder, error))?;
+            archive::extract_package(file, &folder, || {
+                self.checked_stage(self.stage.as_ref()).map(|_| ())
+            })
+            .map_err(|error| {
+                let reason = format!("{place}: {}", error.reason);
+                InstallError { reason, ..error }
+            })?;
+        }
         Ok(())
     }
 
@@ -478,10 +625,10 @@ impl InstallJob {
         let layout = self.store.layout(self.harness);
         let state = layout.read()?;
         if !self.occupied(&layout)? {
-            if state.versions.contains_key(&self.target.version) {
+            if state.versions.contains_key(&self.target.folder) {
                 return Err(InstallError::at(
                     ErrorCode::Conflict,
-                    &layout.child(&self.target.version),
+                    &layout.child(&self.target.folder),
                     "version has a record but its directory is missing",
                 ));
             }
@@ -490,7 +637,7 @@ impl InstallJob {
         let (record, identity) = self.matching(&layout, &state)?;
         Ok(Some((
             layout
-                .child(&self.target.version)
+                .child(&self.target.folder)
                 .join(&record.artifact.entry),
             identity,
         )))
@@ -535,6 +682,7 @@ impl InstallJob {
             &stage.path,
             stage.directory,
             self.target.artifact.clone(),
+            self.target.sign_ins.clone(),
             stage.name.clone(),
         )?;
         inspect_stage(&layout, stage)?;
@@ -566,7 +714,7 @@ impl InstallJob {
         let stage = self.stage.as_ref().expect("inventory belongs to staging");
         layout.agree(&stage.name, &record)?;
         self.pending = Some(record.directory);
-        state.versions.insert(self.target.version.clone(), record);
+        state.versions.insert(self.target.folder.clone(), record);
         authorization.apply(self, None, |_| layout.write(&state))
     }
 
@@ -586,7 +734,7 @@ impl InstallJob {
                 "job's placed record is missing or changed",
             ));
         }
-        let version = &self.target.version;
+        let version = &self.target.folder;
         let path = layout.child(version);
         if self.occupied(&layout)? {
             return Err(InstallError::at(
@@ -630,7 +778,7 @@ impl InstallJob {
         if probed_version != self.target.version {
             return Err(InstallError::at(
                 ErrorCode::Conflict,
-                &self.store.layout(self.harness).child(&self.target.version),
+                &self.store.layout(self.harness).child(&self.target.folder),
                 format!(
                     "probe reported {probed_version:?}, expected {:?}",
                     self.target.version
@@ -659,7 +807,7 @@ impl InstallJob {
         let active = self.store.lock(self.harness)?;
         let layout = self.store.layout(self.harness);
         let mut state = layout.read()?;
-        let version = &self.target.version;
+        let version = &self.target.folder;
         if self.stage.is_some()
             || (self.pending.is_some() && self.pending_record(&state).is_none())
             || !self.occupied(&layout)?
@@ -752,7 +900,12 @@ impl InstallJob {
     }
 
     fn check_target(&self, current: &InstallTarget) -> Result<()> {
-        if current.version == self.target.version && current.artifact == self.target.artifact {
+        let target = &self.target;
+        if current.version == target.version
+            && current.folder == target.folder
+            && current.artifact == target.artifact
+            && current.sign_ins == target.sign_ins
+        {
             Ok(())
         } else {
             Err(InstallError::new(
@@ -763,9 +916,9 @@ impl InstallJob {
     }
 
     fn pending_record<'a>(&self, state: &'a State) -> Option<&'a Record> {
-        state.versions.get(&self.target.version).filter(|record| {
+        state.versions.get(&self.target.folder).filter(|record| {
             record.phase == Phase::Placed
-                && record.artifact == self.target.artifact
+                && self.target.same_files(record)
                 && Some(record.directory) == self.pending
         })
     }
@@ -776,13 +929,13 @@ impl InstallJob {
         let placed = (|| {
             if let Some(identity) = self.pending.take() {
                 let mut state = layout.read()?;
-                if let Some(record) = state.versions.get(&self.target.version).filter(|record| {
+                if let Some(record) = state.versions.get(&self.target.folder).filter(|record| {
                     record.directory == identity
                         && record.phase == Phase::Placed
-                        && record.artifact == self.target.artifact
+                        && self.target.same_files(record)
                 }) {
-                    layout.delete_version(&self.target.version, record, &active)?;
-                    state.versions.remove(&self.target.version);
+                    layout.delete_version(&self.target.folder, record, &active)?;
+                    state.versions.remove(&self.target.folder);
                     layout.write(&state)?;
                 }
             }
@@ -806,7 +959,7 @@ impl InstallJob {
 
     fn occupied(&self, layout: &Layout<'_>) -> Result<bool> {
         let mut exact = false;
-        let version = &self.target.version;
+        let version = &self.target.folder;
         let key = name_key(version);
         for name in layout.names()? {
             let Some(name) = name.to_str() else { continue };
@@ -827,10 +980,10 @@ impl InstallJob {
     }
 
     fn vacant(&self, layout: &Layout<'_>, state: &State) -> Result<()> {
-        if self.occupied(layout)? || state.versions.contains_key(&self.target.version) {
+        if self.occupied(layout)? || state.versions.contains_key(&self.target.folder) {
             return Err(InstallError::at(
                 ErrorCode::Conflict,
-                &layout.child(&self.target.version),
+                &layout.child(&self.target.folder),
                 "version path or its record is occupied",
             ));
         }
@@ -842,11 +995,11 @@ impl InstallJob {
         layout: &Layout<'_>,
         state: &'a State,
     ) -> Result<(&'a Record, DirectoryId)> {
-        let version = &self.target.version;
+        let version = &self.target.folder;
         let record = state
             .versions
             .get(version)
-            .filter(|record| record.artifact == self.target.artifact)
+            .filter(|record| self.target.same_files(record))
             .ok_or_else(|| {
                 InstallError::at(
                     ErrorCode::Conflict,
@@ -857,6 +1010,35 @@ impl InstallJob {
         let directory = layout.agree(version, record)?;
         Ok((record, directory))
     }
+}
+
+/// The other downloads of a job, around the one that runs.
+#[derive(Clone, Copy)]
+struct Sums {
+    /// Received by those that are done.
+    before: u64,
+    /// The listed sizes of those still to come.
+    after: u64,
+    /// The size of all of them, when the list says it.
+    listed: Option<u64>,
+}
+
+impl Sums {
+    /// The counts over all downloads.
+    fn with(self, progress: DownloadProgress) -> DownloadProgress {
+        let around = |bytes| self.before + bytes + self.after;
+        DownloadProgress {
+            received_bytes: self.before + progress.received_bytes,
+            total_bytes: self.listed.or(progress.total_bytes.map(around)),
+        }
+    }
+}
+
+fn file_size(file: &File, folder: &Path) -> Result<u64> {
+    let metadata = file.metadata();
+    metadata
+        .map(|metadata| metadata.len())
+        .map_err(|error| InstallError::io(ErrorCode::InstallFailed, folder, error))
 }
 
 fn new_stage(layout: &Layout<'_>, prefix: &str) -> Result<Stage> {

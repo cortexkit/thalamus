@@ -354,9 +354,9 @@ async fn refresh_is_opt_in_deadline_bounded_and_does_not_block_local_reads() {
         "stalled socket should close"
     );
     assert!(!dir.path().join(CACHE_FILE).exists());
-    // The attempt failed, so the next one doesn't wait for the hourly one.
-    peer.assert_no_connection();
-    time::advance(started + FIRST_RETRY - time::Instant::now()).await;
+    // The attempt failed, so the next one doesn't wait for the hourly one. It took as long as
+    // the first retry waits, so that one is due now.
+    assert!(time::Instant::now() >= started + FIRST_RETRY);
     let (request, second) = peer.request().await;
     assert_get(&request, None);
     reply(second, "200 OK", "", BUNDLE).await;
