@@ -1530,8 +1530,9 @@ impl Task {
                 let position = cursor.position.clone();
                 let edits = match (stream.full_scan, stream.compared) {
                     (true, last) => Edits::All {
-                        // What an earlier start compared last isn't known, only that no run
-                        // ended much later than this without it.
+                        // This module start hasn't compared the session yet. The one before it
+                        // compared all rows at least once in this time, so older ones need no
+                        // second look.
                         since: last.map_or_else(
                             || {
                                 let Position::Records { time_updated, .. } = &position else {
