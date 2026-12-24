@@ -1374,6 +1374,7 @@ mod relay {
     /// from a listing that the vault still stands by.
     #[tokio::test]
     async fn a_plugin_has_no_login_only_when_a_current_listing_says_so() {
+        use super::super::share::Plugin;
         let dir = tempfile::tempdir().unwrap();
         let (relay, vault) = start(dir.path());
         let hosted = relay.hosted();
