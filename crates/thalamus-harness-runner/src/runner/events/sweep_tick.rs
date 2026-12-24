@@ -271,6 +271,7 @@ impl Runner {
             self.settle_media_backfill();
             let known: BTreeSet<&String> = refs.iter().collect();
             self.forget_unlisted_sessions(&known);
+            self.forget_upload_copies(&known);
             self.sweep_skips
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -289,6 +290,7 @@ impl Runner {
             }
         }
         let now = self.now();
+        let over = self.idle_processes_over();
         let written = self.store.written.take();
         #[cfg(any(test, feature = "test-seams"))]
         crate::runner::tests_sweep_cost::count("written", written.len());
@@ -321,7 +323,7 @@ impl Runner {
         for session in written {
             tick.visits.entry(session).or_default().written = true;
         }
-        for session in sets.active.iter().cloned().chain(due) {
+        for session in sets.active.iter().cloned().chain(due).chain(over) {
             tick.visits.entry(session).or_default();
         }
         Some(tick)
@@ -346,6 +348,7 @@ impl Runner {
         let (next, media) = self
             .sweep_visit(session_ref, visit.listed, &mut stats)
             .await;
+        self.leave_uploads_to_harness(session_ref).await;
         let session = session_ref.to_owned();
         let mut sets = self.sweep_sets.lock().unwrap_or_else(|p| p.into_inner());
         let next = if sets.visiting.get(session_ref) == Some(&true) {

@@ -4487,6 +4487,24 @@ async fn real_opencode2_sends_an_upload_in_the_prompt_and_reads_it_back() {
         )
         .await;
     assert_eq!(second["state"], "completed", "{second}");
+    // From here on only OpenCode has the photo. A message that names the upload again gets
+    // its bytes from there.
+    let reference = binding.session_ref().unwrap();
+    rig.runner.uploads_left_for_test(&reference).await;
+    let before = rig.captures().len();
+    let again = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Once more.", "send_id": "uploads-again",
+                "content": [{"type": "upload", "upload_id": id}]}),
+        )
+        .await;
+    assert_eq!(again["state"], "completed", "{again}");
+    let sent = rig.captures().split_off(before);
+    assert!(sent
+        .iter()
+        .any(|request| request.to_string().matches(PNG).count() == 2));
+    rig.runner.uploads_left_for_test(&reference).await;
     let looked: Vec<String> = rig
         .captures()
         .into_iter()

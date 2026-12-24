@@ -6,6 +6,9 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use cortexkit_role_llm_runner::attachments as wire;
 use cortexkit_role_llm_runner::read::HeadInput;
 
+pub(super) mod harness_copy;
+use super::store::uploads::Place;
+
 fn input_key(session: &SessionRecord, host: &SessionHandle, model: &OpenModel) -> String {
     format!(
         "{}\n{:?}\n{}\n{}",
@@ -85,11 +88,12 @@ impl Runner {
             let id = uuid::Uuid::new_v4().to_string();
             if !self
                 .store
-                .write(&key, |tx| tx.reserve_upload(&id, &request))?
+                .write(&key, |tx| tx.reserve_upload(&id, &request, self.now()))?
             {
                 let mut error = refused("upload_quota_exceeded");
                 error.message =
-                    "This session is limited to 2,000 uploads and 1 GiB of upload data.".into();
+                    "This session is limited to 2,000 uploads and 1 GiB of upload data in 30 days."
+                        .into();
                 return Err(error);
             }
             return Ok(json!(wire::UploadBeginReply::new(id)));
@@ -102,7 +106,7 @@ impl Runner {
         if method == ops::SESSION_UPLOAD_STATUS {
             let _: wire::UploadStatusRequest = decode_strict(params, &["upload_id"])?;
             return Ok(json!(match upload {
-                Some(u) if u.gone => wire::UploadStatusReply::new("gone", 0),
+                Some(u) if u.place == Place::Lost => wire::UploadStatusReply::new("gone", 0),
                 Some(u) => wire::UploadStatusReply::new(
                     if u.committed_at.is_some() {
                         "committed"
@@ -115,7 +119,7 @@ impl Runner {
             }));
         }
         let upload = upload.ok_or_else(|| refused(errors::UNKNOWN_UPLOAD))?;
-        if upload.gone {
+        if upload.place == Place::Lost {
             return Err(refused(errors::UPLOAD_GONE));
         }
         if method == ops::SESSION_UPLOAD_APPEND {
@@ -247,7 +251,7 @@ impl Runner {
                 .store
                 .snapshot(key, |tx| tx.upload(id))?
                 .ok_or_else(|| refused(errors::UNKNOWN_UPLOAD))?;
-            if upload.gone {
+            if upload.place == Place::Lost {
                 return Err(refused(errors::UPLOAD_GONE));
             }
             if upload.committed_at.is_none() {
@@ -483,7 +487,7 @@ impl Runner {
                 continue;
             }
             if let Some(upload) = self.store.snapshot(key, |tx| tx.upload(&id))? {
-                if upload.committed_at.is_some() && !upload.gone {
+                if upload.committed_at.is_some() && upload.place == Place::Here {
                     return Ok(Some((Source::Upload { id }, upload.mime, upload.size)));
                 }
             }

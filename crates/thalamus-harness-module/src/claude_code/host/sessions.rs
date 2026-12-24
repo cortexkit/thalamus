@@ -56,6 +56,16 @@ impl Sessions {
         Some(session)
     }
 
+    /// The references of the sessions whose Claude Code runs.
+    pub(super) fn with_a_process(&self) -> Vec<String> {
+        let runs = |session: &&Arc<Session>| {
+            let process = session.process.lock().unwrap_or_else(|p| p.into_inner());
+            process.is_some()
+        };
+        let running = self.by_key.values().filter(runs);
+        running.map(|session| session.reference.clone()).collect()
+    }
+
     pub(super) fn take(&mut self) -> Vec<Arc<Session>> {
         std::mem::take(self).by_key.into_values().collect()
     }

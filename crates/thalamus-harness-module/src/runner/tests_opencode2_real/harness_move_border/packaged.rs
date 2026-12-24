@@ -29,13 +29,24 @@ pub(super) async fn cover_older_turns(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, a move-proven Claude Code release, the module image and python3; loopback models"]
 async fn real_harness_move_after_a_border_from_antigravity() {
+    leaves_antigravity("move-from-agy", false).await;
+}
+
+/// The same when the agent was stopped because the chat stood idle for long.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, a move-proven Claude Code release, the module image and python3; loopback models"]
+async fn real_harness_move_after_a_border_from_a_stopped_antigravity() {
+    leaves_antigravity("move-from-stopped-agy", true).await;
+}
+
+async fn leaves_antigravity(label: &str, stopped: bool) {
     let Source {
         mut rig,
         mc,
         binding: source,
         mut plan,
         covered,
-    } = source_chat("move-from-agy", false, false).await;
+    } = source_chat(label, false, false).await;
     plan.as_object_mut().unwrap().remove("model");
     // Larger than the agent keeps in a step, so its file is the only copy.
     let shown = {
@@ -122,6 +133,11 @@ async fn real_harness_move_after_a_border_from_antigravity() {
     turn(&runner, &there.binding, "AGY-TURN-3").await;
     let first = there.list.sealed_through.ordinal;
     let covered = cover_older_turns(&runner, &there.binding, 2, first, "AGY-TURN-4").await;
+    if stopped {
+        let reference = there.binding.session_ref().unwrap();
+        runner.idle_for_long(&reference).await;
+        assert!(agy.running_processes().is_empty());
+    }
 
     let anthropic = json!({"provider":"anthropic","model":"claude-haiku-5-5"});
     let moved = switch(
@@ -333,6 +349,7 @@ async fn real_harness_move_after_a_border_from_pi() {
     let look = json!({"send_id":"PI-TURN-3","prompt":"PI-TURN-3",
         "content":[{"type":"upload","upload_id":photo}]});
     finish(&first, &source, look).await;
+    only_the_harness_has_the_photo(&first, &source).await;
     let covered = cover_older_turns(&first, &source, 1, 0, "PI-TURN-4").await;
 
     let opencode = Arc::new(crate::opencode2::Opencode2Host::new(

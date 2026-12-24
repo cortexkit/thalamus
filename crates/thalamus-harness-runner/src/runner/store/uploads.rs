@@ -8,13 +8,50 @@ use super::*;
 use crate::sqlite_integer::{read_optional_u64, read_u64, sql_i64};
 use crate::stream_digest;
 
+/// What a session may have of uploads that the runner holds and that came in the last
+/// [`COUNTED_MS`]. Older ones, and those that only the harness keeps, don't count.
 pub(crate) const SESSION_UPLOAD_COUNT: u64 = 2_000;
 pub(crate) const SESSION_UPLOAD_BYTES: u64 = 1 << 30;
+const COUNTED_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 const UNREFERENCED_UPLOAD_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Where an upload's bytes are, as the `gone` column holds it. A build that knows only 0 and
+/// 1 takes every other number for 1 and refuses such an upload by name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// In the runner's store.
+    Here,
+    /// Nowhere: the upload was open when the module stopped.
+    Lost,
+    /// In a message that the harness stored.
+    Harness,
+}
+
+/// A message of the harness that names an upload's bytes.
+pub(crate) struct StoredCopy {
+    pub upload_id: String,
+    pub sha256: String,
+    pub size: u64,
+    pub mid: String,
+    /// The JSON path of the bytes in the message.
+    pub path: String,
+}
+
+impl StoredCopy {
+    fn of(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            upload_id: row.get(0)?,
+            sha256: row.get(1)?,
+            size: read_u64(row, 2)?,
+            mid: row.get(3)?,
+            path: row.get(4)?,
+        })
+    }
+}
 
 /// An upload's metadata and progress, never its bytes.
 pub(crate) struct Upload {
-    pub gone: bool,
+    pub place: Place,
     pub mime: String,
     pub size: u64,
     pub sha256: String,
@@ -57,7 +94,11 @@ fn upload_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Upload> {
         committed_at: read_optional_u64(r, 3)?,
         received: read_u64(r, 4)?,
         digest_state: r.get(5)?,
-        gone: r.get(6)?,
+        place: match r.get::<_, i64>(6)? {
+            0 => Place::Here,
+            2 => Place::Harness,
+            _ => Place::Lost,
+        },
     };
     count_io(
         upload.mime.len()
@@ -139,11 +180,12 @@ impl Tx<'_> {
         &self,
         id: &str,
         request: &cortexkit_role_llm_runner::attachments::UploadBeginRequest,
+        now: u64,
     ) -> rusqlite::Result<bool> {
         let (count, bytes): (u64, u64) = self.tx.query_row(
             "SELECT count(*), coalesce(sum(size),0) FROM harness_runner_upload
-             WHERE session_ref=?1 AND gone=0",
-            [self.session_ref],
+             WHERE session_ref=?1 AND gone=0 AND (committed_at IS NULL OR committed_at>?2)",
+            params![self.session_ref, sql_i64(now.saturating_sub(COUNTED_MS))?],
             |row| Ok((read_u64(row, 0)?, read_u64(row, 1)?)),
         )?;
         if count >= SESSION_UPLOAD_COUNT
@@ -255,6 +297,108 @@ impl Tx<'_> {
         )?;
         Ok(())
     }
+    /// Uploads that the runner holds although a message of `lineage` that they were sent
+    /// with names the same bytes. None while a send or run of the session is open, because
+    /// the host may still ask for the files.
+    pub(crate) fn uploads_the_harness_has(
+        &self,
+        lineage: &str,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<StoredCopy>> {
+        let mut statement = self.tx.prepare_cached(
+            "SELECT u.upload_id, u.sha256, u.size, m.mid, m.path
+               FROM harness_runner_upload u
+               JOIN harness_runner_upload_digest i ON i.session_ref=u.session_ref
+                    AND i.sha256=u.sha256 AND i.upload_id=u.upload_id
+               JOIN harness_delivery d ON d.id=i.delivery_id
+               JOIN harness_runner_media m ON m.session_ref=u.session_ref AND m.lineage=?2
+                    AND m.sha256=u.sha256
+                    AND m.mid=json_extract(d.receipt,'$.host_metadata.message_id')
+              WHERE u.session_ref=?1 AND u.gone=0 AND u.committed_at IS NOT NULL
+              GROUP BY u.upload_id LIMIT ?3",
+        )?;
+        let found: Vec<StoredCopy> = statement
+            .query_map(
+                params![self.session_ref, lineage, sql_i64(limit)?],
+                StoredCopy::of,
+            )?
+            .collect::<Result<_, _>>()?;
+        if found.is_empty() || self.names_open_work(lineage)? {
+            return Ok(Vec::new());
+        }
+        Ok(found)
+    }
+
+    fn names_open_work(&self, lineage: &str) -> rusqlite::Result<bool> {
+        Ok(!self
+            .live_sends_on::<serde::de::IgnoredAny>(lineage)?
+            .is_empty()
+            || !self
+                .live_runs_on::<serde::de::IgnoredAny>(lineage)?
+                .is_empty())
+    }
+
+    /// Drop the runner's bytes of the upload, unless the session changed since `copy` was
+    /// found.
+    pub(crate) fn leave_upload_to_harness(
+        &self,
+        lineage: &str,
+        copy: &StoredCopy,
+    ) -> rusqlite::Result<()> {
+        if self.names_open_work(lineage)? {
+            return Ok(());
+        }
+        let left = self.tx.execute(
+            "UPDATE harness_runner_upload SET gone=2 WHERE session_ref=?1 AND upload_id=?2
+             AND gone=0 AND EXISTS(SELECT 1 FROM harness_runner_media WHERE session_ref=?1
+                 AND lineage=?3 AND sha256=?4 AND mid=?5 AND path=?6)",
+            params![
+                self.session_ref,
+                copy.upload_id,
+                lineage,
+                copy.sha256,
+                copy.mid,
+                copy.path
+            ],
+        )?;
+        if left > 0 {
+            self.tx.execute(
+                "DELETE FROM harness_runner_upload_chunk WHERE session_ref=?1 AND upload_id=?2",
+                params![self.session_ref, copy.upload_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Every message of `lineage` that names the bytes of upload `id`.
+    pub(crate) fn harness_copies(
+        &self,
+        lineage: &str,
+        id: &str,
+    ) -> rusqlite::Result<Vec<StoredCopy>> {
+        let mut statement = self.tx.prepare_cached(
+            "SELECT u.upload_id, u.sha256, u.size, m.mid, m.path
+               FROM harness_runner_upload u
+               JOIN harness_runner_media m ON m.session_ref=u.session_ref AND m.lineage=?2
+                    AND m.sha256=u.sha256
+              WHERE u.session_ref=?1 AND u.upload_id=?3",
+        )?;
+        let copies = statement.query_map(params![self.session_ref, lineage, id], StoredCopy::of)?;
+        copies.collect()
+    }
+
+    /// Hold the bytes of an upload again that only the harness had.
+    pub(crate) fn take_upload_back(&self, id: &str, bytes: &[u8]) -> rusqlite::Result<()> {
+        let taken = self.tx.execute(
+            "UPDATE harness_runner_upload SET gone=0 WHERE session_ref=?1 AND upload_id=?2 AND gone=2",
+            params![self.session_ref, id],
+        )?;
+        if taken > 0 {
+            write_chunk(self.tx, self.session_ref, id, 0, bytes)?;
+        }
+        Ok(())
+    }
+
     /// The uploads with digest `sha256` that a send named, with that send's delivery.
     pub(crate) fn sent_uploads_with_digest(
         &self,
@@ -353,7 +497,7 @@ fn delivery_upload_types(
         .map(|id| {
             conn.query_row(
                 "SELECT mime FROM harness_runner_upload
-                 WHERE session_ref=?1 AND upload_id=?2 AND committed_at IS NOT NULL AND gone=0",
+                 WHERE session_ref=?1 AND upload_id=?2 AND committed_at IS NOT NULL AND gone<>1",
                 params![session, id],
                 |r| r.get(0),
             )

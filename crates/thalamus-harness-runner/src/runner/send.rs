@@ -1462,6 +1462,18 @@ impl Runner {
                 record = woken;
             }
         }
+        let left =
+            self.uploads_left_to_harness(&session_ref, &super::attachments::upload_ids(&object)?)?;
+        if !left.is_empty() {
+            let lineage = self.session(&session_ref)?.map(|session| session.lineage);
+            let lineage = lineage.unwrap_or_default();
+            self.session_io_host(
+                &session_ref,
+                &mut _guard,
+                Box::pin(self.take_uploads_back(&session_ref, &lineage, &left)),
+            )
+            .await??;
+        }
         let (prompt, delivery, ordered, urgent) = if template || parked {
             let numbering = if template {
                 self.session_io_host(

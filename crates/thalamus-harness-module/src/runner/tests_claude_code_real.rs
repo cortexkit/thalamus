@@ -38,6 +38,7 @@ mod groups;
 mod host_parts;
 #[cfg(unix)]
 mod host_unavailable;
+mod idle_stop;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod installed;
 mod length_refusal;

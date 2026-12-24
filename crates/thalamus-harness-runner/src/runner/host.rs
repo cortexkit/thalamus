@@ -548,6 +548,25 @@ pub trait Host: std::any::Any + Send + Sync {
     /// none was read for `unused_for`.
     async fn let_go_of_window(&self, _session: &SessionId, _unused_for: std::time::Duration) {}
 
+    /// How long an agent's chat (a head) stays idle before its own process is stopped; its
+    /// next message starts it again. `None` leaves the process running: it serves other
+    /// chats too, or a supervisor of its own looks after it.
+    fn stops_idle_heads_after(&self) -> Option<std::time::Duration> {
+        None
+    }
+
+    /// The sessions, by the runner's reference, that have a process of their own running
+    /// now, on a host whose idle processes the runner stops.
+    fn running_processes(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Whether resuming a session starts its process at once. Reads of a session that was
+    /// stopped while idle are then answered from what is stored, without resuming it.
+    fn resumes_with_a_process(&self) -> bool {
+        false
+    }
+
     /// A private process supervisor can own idle parking instead of the runner's timer.
     fn supervises_idle_parking(&self) -> bool {
         false

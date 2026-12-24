@@ -910,7 +910,11 @@ there is one, and otherwise places the note according to the provider's message-
   it to the model as text (a line naming the file, then its text), so every model takes
   one, and under a compaction provider it is numbered as any text part is.
   `session.media_read` reads stored media by digest, only for digests the session's
-  history references.
+  history references. On OpenCode 2, Pi and Claude Code the runner drops its bytes of a sent
+  file once the harness stored the same ones with the message (`SECURITY.md`); every read
+  goes on as before, and `session.upload_status` still answers `committed`. A send can name
+  such an upload again as long as the harness has the message; afterwards it is refused
+  `upload_gone`.
 - **Pi uploads**. The same upload operations hand committed images to Pi's `prompt`
   and `steer` RPCs. Pi accepts PNG, JPEG (`image/jpeg` and `image/jpg`), GIF and WebP;
   other MIME types are refused `media_unsupported` at upload begin. Sends also check

@@ -283,7 +283,7 @@ async fn read(
 
 impl Session {
     /// Whether its agent runs, or is just being started or stopped.
-    fn runs(&self) -> bool {
+    pub(super) fn runs(&self) -> bool {
         match self.live.try_lock() {
             Ok(live) => live.as_ref().is_some_and(|live| {
                 live.process

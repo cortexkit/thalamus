@@ -1027,6 +1027,7 @@ async fn real_harness_move_after_a_border_from_claude_code() {
     let with_photo = json!({"send_id": "PHOTO", "prompt": "PHOTO-PROMPT",
         "content": [{"type": "upload", "upload_id": photo}]});
     finish(&runner, &source, with_photo).await;
+    only_the_harness_has_the_photo(&runner, &source).await;
     turn(&runner, &source, "[[script:works]] TOOL-WORKS").await;
     let tool = ("prefrontal-core".into(), "echo".into());
     let failed = json!({"isError": true, "content": [{"type": "text", "text": "ECHO-FAILED"}]});
@@ -1107,6 +1108,12 @@ async fn real_harness_move_after_a_border_from_claude_code() {
     let again = photos(&runner, &back.binding, &all[..old.len()]).await;
     assert_eq!(again, old_photos);
     rig.running.shutdown().await;
+}
+
+/// The move then takes the photo from the harness's store alone.
+async fn only_the_harness_has_the_photo(runner: &Runner, binding: &Binding) {
+    let reference = binding.session_ref().unwrap();
+    runner.uploads_left_for_test(&reference).await;
 }
 
 const SMALL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGM8ISfHwMDAxAAGAA0EAQijE05aAAAAAElFTkSuQmCC";
@@ -1198,6 +1205,7 @@ async fn real_harness_move_after_a_border_to_antigravity() {
             "content": [{"type": "upload", "upload_id": photo}]}),
     )
     .await;
+    only_the_harness_has_the_photo(&runner, &source).await;
 
     let mut plan = plan;
     plan.as_object_mut().unwrap().remove("model");

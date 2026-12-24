@@ -188,6 +188,10 @@ async fn landed_alone(
     delivered: &str,
     before: usize,
 ) {
+    // Pi stored the photo as it was sent, so every read below is from Pi's journal.
+    runner
+        .uploads_left_for_test(&owner.session_ref().unwrap())
+        .await;
     let status = open_tests::call_as(
         runner,
         owner,

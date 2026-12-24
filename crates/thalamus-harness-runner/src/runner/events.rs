@@ -4161,10 +4161,15 @@ impl Runner {
             Next::At(None)
         };
         let upload_now = self.now();
-        let uploads_due = self
-            .store
-            .snapshot(session_ref, |tx| tx.has_expired_uploads(upload_now));
-        if matches!(uploads_due, Ok(true)) {
+        let looks = self.looks_for_upload_copies(session_ref, &session.harness);
+        let uploads_due = self.store.snapshot(session_ref, |tx| {
+            let left = looks && !tx.uploads_the_harness_has(&session.lineage, 1)?.is_empty();
+            Ok((tx.has_expired_uploads(upload_now)?, left))
+        });
+        if matches!(uploads_due, Ok((_, true))) {
+            self.found_upload_copies(session_ref);
+        }
+        if matches!(uploads_due, Ok((true, _))) {
             // A send holds its gate across the gap between checking file references and
             // committing them, even if it has to release the session's mutation lock.
             if let Ok(_send) = self.send_mutex(session_ref).try_lock_owned() {
@@ -4382,14 +4387,12 @@ impl Runner {
         // `park_if_idle` stops an idle private host once the session has been quiet for
         // the idle wait; a host event since moves that time on, and an early visit only
         // finds it again. Past it, the host wasn't idle yet: ask again each tick.
-        if !session.parked()
-            && !session.head()
-            && live
-            && session.host.is_some()
-            && !self.supervises_idle_parking(&session.harness)
-        {
+        let stop = (!session.parked() && live && session.host.is_some())
+            .then(|| self.idle_stop(session_ref, &session.harness, session.head()))
+            .flatten();
+        if let Some(stop) = stop {
             next = next.and(
-                match self.idle_wait_ends(session_ref, session.last_activity) {
+                match self.idle_wait_ends(session_ref, session.last_activity, stop) {
                     Some(ends) => Next::At(Some(ends)),
                     None => {
                         stats.reason("now/idle_wait");

@@ -63,6 +63,7 @@ pub mod host_journal;
 pub mod host_parts;
 pub mod host_retry;
 mod host_wait;
+mod idle_processes;
 pub mod io_phase;
 mod lifecycle;
 pub mod lineage;
@@ -163,6 +164,8 @@ pub mod test_providers;
 pub mod test_senders_refresh;
 #[cfg(any(test, feature = "test-seams"))]
 pub mod tests;
+#[cfg(test)]
+mod tests_idle_heads;
 #[cfg(test)]
 mod tests_isolation;
 #[cfg(test)]
@@ -2642,6 +2645,8 @@ pub struct Runner {
     /// Set once the media backfill is recorded finished, so later sweeps skip it.
     media_backfill_done: std::sync::atomic::AtomicBool,
     recovery_priority: tokio::sync::Notify,
+    idle_processes: Mutex<idle_processes::IdleProcesses>,
+    upload_copies: Mutex<attachments::harness_copy::Copies>,
     relaunch_slots: tokio::sync::Semaphore,
     command_tasks: user_commands::Tasks,
     /// What each running model can take as input, keyed by session, host session and
@@ -3134,6 +3139,8 @@ impl Runner {
             media_backfill_retry: Default::default(),
             media_backfill_done: Default::default(),
             recovery_priority: tokio::sync::Notify::new(),
+            idle_processes: Default::default(),
+            upload_copies: Default::default(),
             relaunch_slots: tokio::sync::Semaphore::new(events::RECOVERY_CONCURRENCY),
             command_tasks: user_commands::Tasks::new(weak.clone(), commands_started),
             live_events: Mutex::new(BTreeMap::new()),

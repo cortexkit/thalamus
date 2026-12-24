@@ -521,7 +521,12 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   later module instance can adopt the holder. The heads server starts when a session
   needs it or when startup finds recorded live sessions. The workers server starts
   on demand and stops after two idle minutes, keeping its session store. An unexpected
-  exit ends only the runs of that server. A server that has answered no
+  exit ends only the runs of that server. An agent's chat on Claude Code or Antigravity
+  has a process of its own, which the runner stops after 30 idle minutes
+  (`Host::stops_idle_heads_after`). When more stand idle than one for every 2 GiB of
+  installed memory, the ones idle the longest go sooner, down to one minute
+  (`runner/idle_processes.rs`). The next message starts the process again; reads don't,
+  and keeping the provider's cache warm goes on without it. A server that has answered no
   liveness probe for 120 s (at least 8 in a row) is kept and named degraded on health,
   because stopping it ends every session's turn in flight; the operator's remedy is to
   disable the module and enable it again. A hosted Pi that exits is started again after

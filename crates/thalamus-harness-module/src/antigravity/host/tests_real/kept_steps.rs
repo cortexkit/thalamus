@@ -1,5 +1,4 @@
 use super::*;
-use crate::antigravity::steps;
 use crate::runner::move_hosts::AntigravityStep;
 use crate::runner::store::harness_content::HarnessContent;
 
@@ -9,14 +8,24 @@ const FILLED_BYTES: usize = 8192;
 /// Append so many long steps to the stopped agent's journal that its next request makes a
 /// checkpoint and empties the oldest ones. Answers the first step added.
 pub(super) fn fill(file: &Path, decoder: &descriptor::Decoder) -> i64 {
+    fill_with(file, decoder, FILLED, FILLED_BYTES)
+}
+
+/// Append `steps` steps of `bytes` bytes each to the stopped agent's journal.
+pub(super) fn fill_with(
+    file: &Path,
+    decoder: &descriptor::Decoder,
+    steps: i64,
+    bytes: usize,
+) -> i64 {
     let mut agent = rusqlite::Connection::open(file).unwrap();
     let tx = agent.transaction().unwrap();
     let first: i64 = tx
         .query_row("SELECT max(idx)+1 FROM steps", [], |row| row.get(0))
         .unwrap();
-    for n in 0..FILLED {
-        let mut text = format!("{n:08} {}", "sample words ".repeat(FILLED_BYTES / 13));
-        text.truncate(FILLED_BYTES);
+    for n in 0..steps {
+        let mut text = format!("{n:08} {}", "sample words ".repeat(bytes / 13));
+        text.truncate(bytes);
         let at_ms = 1_700_000_000_000 + n as u64 * 1000;
         let step = if n % 2 == 0 {
             AntigravityStep::Prompt {
@@ -31,7 +40,7 @@ pub(super) fn fill(file: &Path, decoder: &descriptor::Decoder) -> i64 {
                 at_ms,
             }
         };
-        let row = steps::encode(decoder, &step).unwrap();
+        let row = crate::antigravity::steps::encode(decoder, &step).unwrap();
         tx.execute(
             "INSERT INTO steps(idx, step_type, status, has_subtrajectory, metadata, step_payload)
              VALUES (?1, ?2, ?3, 0, ?4, ?5)",

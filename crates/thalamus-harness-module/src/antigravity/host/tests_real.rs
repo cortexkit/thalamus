@@ -19,6 +19,7 @@ mod call_identity;
 mod cancelled_call;
 mod compaction_resume;
 mod early_checkpoint;
+mod idle_stop;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod installed;
 mod kept_steps;

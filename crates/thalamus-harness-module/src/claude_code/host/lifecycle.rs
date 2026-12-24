@@ -8,6 +8,23 @@ pub(crate) static RELAUNCH_PAUSES: Mutex<std::collections::BTreeMap<String, Arc<
     Mutex::new(std::collections::BTreeMap::new());
 
 impl ClaudeCodeHost {
+    /// `session` is no longer hosted here: the MCP server stops serving it and stops the
+    /// calls it still runs, and its record of the plan its calls ran on goes, so a later
+    /// registration of the same Claude Code session starts on a lane of its own plan.
+    pub(super) fn ended(&self, session: &Session) {
+        if let Some(tools) = self
+            .tools
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            tools.server.release(&session.id.to_string());
+            tools
+                .lane
+                .ended(&session.reference, &session.id.to_string());
+        }
+    }
+
     /// Whether the Claude Code last launched for `session` is proven gone, so a new one may
     /// start: no launch was ever recorded, or an identity read finds no process with the
     /// recorded pid and start time. A failed read, or a record that can't be read, is not

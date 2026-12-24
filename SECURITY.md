@@ -234,9 +234,16 @@ Each session's live queue holds at most 4,096 events or 1 MiB; overflow also req
 catch-up read rather than applying incomplete live changes. Moved-row files are capped
 at 4 GiB and 2,000,000 rows, with a 64 MiB line cap and 1 KiB message ID cap.
 
-Each session can reserve 1 GiB across at most 2,000 uploads, counting open and committed
-uploads. Retention sweeps remove committed uploads not referenced by any accepted send
-once they are 24 hours old. Referenced uploads count until the session is retired.
+Each session can reserve 1 GiB across at most 2,000 uploads, counting open uploads and
+those committed in the last 30 days. Retention sweeps remove committed uploads not
+referenced by any accepted send once they are 24 hours old. Once OpenCode 2, Pi or Claude
+Code stored a sent file with its message, and its copy has the same SHA-256, the module
+drops its own bytes, and the upload no longer counts. Reads then take the bytes from the
+harness's store, and check each message against the digest taken when it came in. A send
+that names the upload again gets the bytes from there, checked by SHA-256, or is refused
+`upload_gone`. The module keeps its copy where the harness changed the file (Pi and Claude
+Code make a large picture smaller), and on Antigravity, which keeps a person's picture as
+a loose file. That copy stays until the session is retired.
 
 ### What a same-user process can and cannot do
 

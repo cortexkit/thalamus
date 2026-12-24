@@ -1,4 +1,5 @@
 //! Private-host parking and the idle-run watchdog. Neither timer runs on a model step.
+use super::idle_processes::IdleStop;
 use super::pi_attach::{Model, OpenRequest, PiAttachment};
 use super::record_patch::RecordPatch;
 use super::*;
@@ -608,6 +609,10 @@ impl Runner {
         let Some(mut session) = self.readable_snapshot(reference)? else {
             return Ok(None);
         };
+        let stored = session.parked && !session.parked_recovery && !session.restore_recovery;
+        if stored && self.host_resumes_with_a_process(&session.harness) {
+            return Ok(Some(session));
+        }
         if session.parked
             && session.ended_reason.is_none()
             && !(session.has_session_retention() && self.expiry(reference, &session).is_some())
@@ -878,13 +883,23 @@ impl Runner {
     /// When [`Self::park_if_idle_from`] next asks whether the private host may stop:
     /// `None` once its idle wait has passed, else the time of the runner's clock at which
     /// it passes. A host event since moves that time on, so it is a lower bound.
-    pub(super) fn idle_wait_ends(&self, reference: &str, last_activity: u64) -> Option<u64> {
+    pub(super) fn idle_wait_ends(
+        &self,
+        reference: &str,
+        last_activity: u64,
+        IdleStop(wait_ms): IdleStop,
+    ) -> Option<u64> {
         let quiet_since = self.quiet_since(reference, last_activity);
-        (self.now().saturating_sub(quiet_since) < self.lifecycle.idle_ms)
-            .then(|| quiet_since.saturating_add(self.lifecycle.idle_ms))
+        (self.now().saturating_sub(quiet_since) < wait_ms)
+            .then(|| quiet_since.saturating_add(wait_ms))
     }
 
-    fn quiet_since(&self, reference: &str, last_activity: u64) -> u64 {
+    /// The wait of [`Self::idle_wait_ends`] that every private host has at least.
+    pub(super) fn shortest_idle_ms(&self) -> u64 {
+        self.lifecycle.idle_ms
+    }
+
+    pub(super) fn quiet_since(&self, reference: &str, last_activity: u64) -> u64 {
         let event_at = self
             .lifecycle
             .sessions
@@ -991,10 +1006,28 @@ impl Runner {
         recovering: bool,
         generation: Option<&str>,
     ) -> Result<bool, Error> {
-        // A head's host is the one a person attaches to; it is never stopped for idling.
-        if session.parked || session.head || session.host.is_none() || !self.quiescent(reference) {
+        if session.parked || session.host.is_none() {
             return Ok(false);
         }
+        // A person may be waiting for a head's next answer, so its process goes only after
+        // the longer wait of its host, also when a start would bring it back.
+        if session.head {
+            let Some(stop) = self.idle_stop(reference, &session.harness, true) else {
+                return Ok(false);
+            };
+            if self
+                .idle_wait_ends(reference, session.last_activity, stop)
+                .is_some()
+            {
+                return Ok(false);
+            }
+        }
+        if !self.quiescent(reference) {
+            return Ok(false);
+        }
+        // Nothing of an idle head is left for its next use to recover, and a record that
+        // says otherwise can't be moved.
+        let recovering = recovering && !session.head;
         if let Some(generation) = generation {
             let host = session.host.as_ref().expect("host checked above");
             if !self
@@ -1153,17 +1186,17 @@ impl Runner {
                 session = current;
             }
         }
-        if session.parked()
-            || session.head()
-            || session.ended_reason.is_some()
-            || session.host.is_none()
-            || self.supervises_idle_parking(&session.harness)
-        {
+        if session.parked() || session.ended_reason.is_some() || session.host.is_none() {
             return Ok(updated);
         }
+        let Some(stop) = self.idle_stop(reference, &session.harness, session.head()) else {
+            return Ok(updated);
+        };
         if self
-            .idle_wait_ends(reference, session.last_activity)
+            .idle_wait_ends(reference, session.last_activity, stop)
             .is_some()
+            // A chat that is being moved isn't stopped for idleness before the move ends.
+            || self.store.cuts.gate.check(reference).is_err()
         {
             return Ok(updated);
         }
@@ -1203,12 +1236,6 @@ impl Runner {
                 .await?;
         }
         Ok(Some(super::sweep::SweepSession::from(&full)))
-    }
-
-    pub(super) fn supervises_idle_parking(&self, harness: &str) -> bool {
-        self.hosts
-            .get(harness)
-            .is_some_and(|host| host.supervises_idle_parking())
     }
 }
 

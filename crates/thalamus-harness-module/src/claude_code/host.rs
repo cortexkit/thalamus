@@ -106,6 +106,8 @@ const JOURNAL_WAIT: Duration = Duration::from_secs(3);
 const BUSY_POLL: Duration = Duration::from_millis(200);
 /// How often an idle session's file is looked at.
 const IDLE_POLL: Duration = Duration::from_secs(2);
+/// How long an agent's chat stays idle before its process is stopped.
+const IDLE_HEAD_STOP: Duration = Duration::from_secs(30 * 60);
 /// How long after a turn ends its session is still read at the busy rate.
 const SETTLE: Duration = Duration::from_secs(4);
 
@@ -1207,23 +1209,6 @@ impl ClaudeCodeHost {
     fn read_marks(&self) -> super::journal::ReadMarks {
         let me = self.me.clone();
         Arc::new(move || me.upgrade()?.runner().map(|runner| runner.dispatch_mark()))
-    }
-
-    /// `session` is no longer hosted here: the MCP server stops serving it and stops the
-    /// calls it still runs, and its record of the plan its calls ran on goes, so a later
-    /// registration of the same Claude Code session starts on a lane of its own plan.
-    fn ended(&self, session: &Session) {
-        if let Some(tools) = self
-            .tools
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-        {
-            tools.server.release(&session.id.to_string());
-            tools
-                .lane
-                .ended(&session.reference, &session.id.to_string());
-        }
     }
 
     /// Stop every tool call of `session` still out, as a cancel of its run or an
@@ -4846,6 +4831,15 @@ impl Host for ClaudeCodeHost {
         let found = self.matching(key, session)?;
         let state = found.state.lock().unwrap_or_else(|p| p.into_inner());
         state.start_unavailable.then_some("host_start_failed")
+    }
+
+    fn stops_idle_heads_after(&self) -> Option<Duration> {
+        Some(IDLE_HEAD_STOP)
+    }
+
+    fn running_processes(&self) -> Vec<String> {
+        let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        sessions.with_a_process()
     }
 
     async fn stop(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {

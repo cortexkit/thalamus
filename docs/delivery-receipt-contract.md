@@ -164,15 +164,17 @@ and `ledger::tests::failed_receipt_write_rolls_back_and_reports_no_change`.
   one of its own deliveries notifies its watcher (`wake_on_outcome`, registered in
   `Runner::with_hosts`, `crates/thalamus-harness-module/src/runner.rs`). Between
   sweeps the watcher waits until it is notified or until one second has passed, then
-  runs a sweep and waits for the whole sweep to finish before it waits again
-  (`Runner::spawn_watcher` and `Runner::sweep`,
-  `crates/thalamus-harness-module/src/runner/events.rs`). A sweep in progress is not
-  cut short by a notification: it visits only the sessions selected for that sweep,
-  one after another. An outcome that arrives meanwhile starts the next sweep as soon
-  as this one ends. The one-second figure bounds the idle wait, not the time between
-  sweeps. After a start, the runner's recovery scans every stored session and the
-  watcher's first sweep visits every session, including one whose delivery got an
-  outcome while no runner listened. Later sweeps retry sessions whose recovery is pending.
+  runs a sweep (`Runner::spawn_watcher`,
+  `crates/thalamus-harness-runner/src/runner/events.rs`, and `Runner::sweep_beside` in
+  `events/sweep_tick.rs`). A sweep in progress is not cut short by a notification: it
+  visits the sessions selected for that sweep. A visit that has to wait, for its harness
+  above all, goes on in a task of its own while the sweep takes the next session; at most
+  four visits go on at a time, and a session is never visited twice at once. An outcome
+  that arrives meanwhile starts the next sweep as soon as this one ends. The one-second
+  figure bounds the idle wait, not the time between sweeps. After a start, the runner's
+  recovery scans every stored session and the watcher's first sweep visits every session,
+  including one whose delivery got an outcome while no runner listened. Later sweeps retry
+  sessions whose recovery is pending.
 - Receipts survive reopening the store:
   `ledger::tests::every_receipt_state_survives_reopening`.
 

@@ -267,6 +267,9 @@ async fn real_claude_code_sends_photos_and_a_document_as_stdin_blocks_with_their
         )
         .await;
     assert_eq!(looked["state"], "completed", "{looked}");
+    // From here on only Claude Code has the files.
+    let reference = binding.session_ref().unwrap();
+    rig.runner.uploads_left_for_test(&reference).await;
     assert!(
         received(&routed).iter().any(|request| {
             request["model"] == named_model
@@ -353,6 +356,17 @@ async fn real_claude_code_sends_photos_and_a_document_as_stdin_blocks_with_their
             "{mime}"
         );
     }
+
+    // A message that names the uploads again gets their bytes from Claude Code's file.
+    let again = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:plain]] Once more.", "send_id": "media-again",
+                "content": content(&ids)}),
+        )
+        .await;
+    assert_eq!(again["state"], "completed", "{again}");
+    assert_eq!(media_of(&sent_message(&routed, "Once more.")), expected);
 
     // A type Claude Code isn't sent uploads and commits, and a send attaching it is refused
     // before anything is sent.

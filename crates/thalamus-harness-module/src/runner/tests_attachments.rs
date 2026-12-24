@@ -258,10 +258,48 @@ async fn upload_admission_reserves_bytes_and_count_for_each_session() {
         })
         .unwrap();
     let refused = f
-        .call(&binding, "session.upload_begin", params)
+        .call(&binding, "session.upload_begin", params.clone())
         .await
         .unwrap_err();
     assert_eq!(refused.code, "upload_quota_exceeded");
+}
+
+/// Only what the runner still holds and what came in the last 30 days counts, so a chat of
+/// many weeks goes on taking photos.
+#[tokio::test]
+async fn uploads_stop_counting_after_30_days_or_once_only_the_harness_has_them() {
+    const DAY: u64 = 24 * 60 * 60 * 1000;
+    let f = fixture();
+    let binding = owner();
+    admit(&f, &binding).await;
+    f.clock
+        .store(100 * DAY, std::sync::atomic::Ordering::Relaxed);
+    let key = binding.session_ref().unwrap();
+    let id = upload(&f, b"x").await;
+    let full = |committed_at: u64, gone: i64| {
+        let at = i64::try_from(committed_at).unwrap();
+        f.store
+            .with_conn(|db| {
+                db.execute(
+                    "UPDATE harness_runner_upload SET size=?3, committed_at=?4, gone=?5
+                     WHERE session_ref=?1 AND upload_id=?2",
+                    rusqlite::params![key, id, 1_i64 << 30, at, gone],
+                )
+            })
+            .unwrap();
+    };
+    let begin = async || {
+        let params = json!({"mime":"image/png","bytes":1,"sha256":sha256_hex(b"y")});
+        f.call(&binding, "session.upload_begin", params).await
+    };
+    full(71 * DAY, 0);
+    let refused = begin().await.unwrap_err();
+    assert_eq!(refused.code, "upload_quota_exceeded");
+    assert!(refused.message.contains("in 30 days"), "{refused:?}");
+    full(100 * DAY, 2);
+    begin().await.unwrap();
+    full(70 * DAY, 0);
+    begin().await.unwrap();
 }
 
 #[tokio::test]

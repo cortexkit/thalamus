@@ -14,6 +14,7 @@ use thalamus_harness::contract::SessionId;
 mod attest;
 mod forks;
 mod host_parts;
+mod idle_stop;
 mod kit;
 mod limits;
 mod live;
@@ -28,6 +29,7 @@ mod tool_calls;
 mod tools;
 mod turn_receipt;
 mod untaken_steers;
+mod uploads;
 
 const SESSION: &str = include_str!("../claude_code/fixtures/session-2.1.318.jsonl");
 

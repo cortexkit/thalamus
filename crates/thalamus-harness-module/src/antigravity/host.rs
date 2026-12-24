@@ -162,6 +162,9 @@ struct Live {
     model: RunModel,
 }
 
+/// How long an agent's chat stays idle before its process is stopped.
+const IDLE_HEAD_STOP: Duration = Duration::from_secs(30 * 60);
+
 /// The MCP connections Antigravity 1.5.29 opens to the plan-tool server in each
 /// process. Its ACP front process starts one worker process at `authenticate` and another,
 /// the one that serves the session, at `session/new` or `session/resume`; each worker opens
@@ -1699,6 +1702,20 @@ impl Host for AntigravityHost {
             HostState::Idle
         };
         Ok((state, turn.and_then(|turn| turn.usage())))
+    }
+
+    fn stops_idle_heads_after(&self) -> Option<Duration> {
+        Some(IDLE_HEAD_STOP)
+    }
+
+    fn running_processes(&self) -> Vec<String> {
+        let sessions = self.sessions.lock().unwrap();
+        let running = sessions.values().filter(|session| session.runs());
+        running.map(|session| session.reference.clone()).collect()
+    }
+
+    fn resumes_with_a_process(&self) -> bool {
+        true
     }
 
     async fn stop(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {

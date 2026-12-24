@@ -157,6 +157,9 @@ pub struct StandInHost {
     /// How many times the runner asked this host what it holds: a report of its changes
     /// (`catch_up`) or its state.
     pub observations: std::sync::atomic::AtomicUsize,
+    /// How long a head stays idle before its process is stopped.
+    pub idle_heads: Mutex<Option<std::time::Duration>>,
+    pub resumes_with_a_process: AtomicBool,
     /// The sessions whose kept window the host was told to drop.
     pub let_go: Mutex<BTreeSet<String>>,
     pub restart_answer: Mutex<Option<Result<bool, &'static str>>>,
@@ -314,6 +317,8 @@ impl StandInHost {
             delivered_steers: std::sync::atomic::AtomicBool::new(false),
             observations: std::sync::atomic::AtomicUsize::new(0),
             let_go: Mutex::default(),
+            idle_heads: Mutex::default(),
+            resumes_with_a_process: AtomicBool::new(false),
             restart_answer: Mutex::default(),
             restart_offers: std::sync::atomic::AtomicUsize::new(0),
             restart_waits_for_step: std::sync::atomic::AtomicBool::new(false),
@@ -1311,6 +1316,21 @@ impl host::Host for StandInHost {
 
     async fn let_go_of_window(&self, session: &SessionId, _unused_for: std::time::Duration) {
         self.let_go.lock().unwrap().insert(session.0.clone());
+    }
+
+    fn stops_idle_heads_after(&self) -> Option<std::time::Duration> {
+        *self.idle_heads.lock().unwrap()
+    }
+
+    fn running_processes(&self) -> Vec<String> {
+        let running = self.keys.lock().unwrap();
+        let references = self.references.lock().unwrap();
+        let known = |key: &String| references.get(key).cloned();
+        running.keys().filter_map(known).collect()
+    }
+
+    fn resumes_with_a_process(&self) -> bool {
+        self.resumes_with_a_process.load(Ordering::SeqCst)
     }
 
     async fn stop(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {
