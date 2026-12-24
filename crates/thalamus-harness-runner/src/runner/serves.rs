@@ -1,4 +1,5 @@
-use super::provider_names::{Gateways, ANTHROPIC_PLATFORM, OPENAI_PLATFORM};
+use super::key_providers::KeyProviders;
+use super::provider_names::Gateways;
 use cortexkit_claustrum_client::{
     CredentialResolver, CredentialResolverError, ListedCredential, ScopedCredentialListing,
 };
@@ -285,70 +286,37 @@ fn interval(period: Duration) -> tokio::time::Interval {
 
 const ANTHROPIC: &str = "anthropic";
 
-/// Providers whose every catalog model OpenCode 2 can drive here.
-const WHOLE_PROVIDERS: [&str; 15] = [
-    OPENAI_PLATFORM,
-    ANTHROPIC_PLATFORM,
-    "anthropic",
-    "openai",
-    "deepseek",
-    "cerebras",
-    "openrouter",
-    "ollama-cloud",
-    "fireworks-ai",
-    "kimi-code-plan-global",
-    "meta",
-    "xai",
-    "inception",
-    "minimax-coding-plan",
-    "synthetic",
-];
+/// Providers whose own sign-in plugin takes every model that OpenCode 2 lists for them.
+const SIGNED_IN: [&str; 2] = [ANTHROPIC, "openai"];
 
 /// Whether `provider` can have any model served here. The catalog read needn't wait
 /// for an enabled provider whose models are never served, such as `opencode`.
-fn may_serve(provider: &str) -> bool {
-    WHOLE_PROVIDERS.contains(&provider)
-        || matches!(
-            provider,
-            "google" | super::provider_names::GOOGLE_PLATFORM | "opencode-go"
-        )
+fn may_serve(keys: &KeyProviders, provider: &str) -> bool {
+    SIGNED_IN.contains(&provider) || provider == "google" || keys.has(provider)
 }
 
-/// Whether catalog model `id` of `provider`, driven by `driver`, is served here.
-fn served(provider: &str, id: &str, driver: Option<&str>) -> bool {
-    match provider {
-        // claustrum-auth 0.6 puts a key only on requests to Fireworks' main address, and the
-        // routers that stay in the US have one of their own.
-        "fireworks-ai" => {
-            let router = id.strip_prefix("accounts/fireworks/routers/");
-            !router.is_some_and(|name| name.ends_with("-us") || name.ends_with("-us-spot"))
-        }
-        provider if WHOLE_PROVIDERS.contains(&provider) => true,
-        "google" | super::provider_names::GOOGLE_PLATFORM => {
-            super::provider_names::serves_native_model(provider, id)
-        }
-        // OpenCode's own provider, `opencode`, is left out on purpose: without a key its service
-        // answers only requests that carry OpenCode's built-in tools, which no session here
-        // has, and refuses every other one with `FreeUsageLimitError`. `opencode-go` goes out
-        // with a key and isn't held to that.
-        "opencode-go" => driver.is_some_and(|driver| {
-            !matches!(
-                driver,
-                "@opencode/ai/providers/google"
-                    | "@opencode/ai/providers/google-vertex"
-                    | "@ai-sdk/google"
-                    | "@ai-sdk/google-vertex"
-            )
-        }),
-        _ => false,
-    }
+/// Whether catalog model `id` of `provider`, in `row` of OpenCode's list, is served here.
+///
+/// OpenCode's own provider, `opencode`, is left out on purpose: without a key its service
+/// answers only requests that carry OpenCode's built-in tools, which no session here has, and
+/// refuses every other one with `FreeUsageLimitError`.
+fn served(keys: &KeyProviders, provider: &str, id: &str, row: &Value) -> bool {
+    let driver = row["package"].as_str();
+    let driver = driver.or_else(|| row["api"]["npm"].as_str());
+    let address = row["settings"]["baseURL"].as_str();
+    SIGNED_IN.contains(&provider)
+        || (provider == "google" || keys.signs(provider, driver, address))
+            && super::provider_names::serves_native_model(provider, id)
 }
 
 /// The models that the `enabled` providers report, once each of them that may serve any has
 /// answered: routing refuses the chats of a provider that a list lacks. Only a provider that
 /// is known to be `without_login` isn't waited for, since it may never answer.
+///
+/// `keys` are the API-key providers that the sign-in plugin serves.
 pub async fn wait_for_providers<E: std::fmt::Display, F: Future<Output = Result<Vec<Value>, E>>>(
     enabled: &BTreeSet<&str>,
+    keys: &KeyProviders,
     poll_interval: Duration,
     without_login: impl Fn(&str) -> bool,
     mut read: impl FnMut() -> F,
@@ -358,13 +326,13 @@ pub async fn wait_for_providers<E: std::fmt::Display, F: Future<Output = Result<
     let awaited: BTreeSet<&str> = enabled
         .iter()
         .copied()
-        .filter(|provider| may_serve(provider))
+        .filter(|provider| may_serve(keys, provider))
         .collect();
     let poll = async {
         loop {
             match read().await {
                 Ok(rows) => {
-                    let models = opencode_models(enabled, rows);
+                    let models = opencode_models(enabled, keys, rows);
                     let ready = awaited
                         .iter()
                         .all(|provider| models.contains_key(*provider) || without_login(provider));
@@ -415,6 +383,7 @@ fn fleet_models(models: BTreeMap<String, BTreeSet<String>>) -> BTreeMap<String, 
 
 fn opencode_models(
     enabled: &BTreeSet<&str>,
+    keys: &KeyProviders,
     rows: Vec<Value>,
 ) -> BTreeMap<String, BTreeSet<String>> {
     let mut models = BTreeMap::<String, BTreeSet<String>>::new();
@@ -425,10 +394,7 @@ fn opencode_models(
         if id.is_empty() || !enabled.contains(provider) || row["enabled"] == false {
             continue;
         }
-        let driver = row["package"]
-            .as_str()
-            .or_else(|| row["api"]["npm"].as_str());
-        if served(provider, id, driver) {
+        if served(keys, provider, id, &row) {
             models.entry(provider.into()).or_default().insert(id.into());
         }
     }

@@ -11,7 +11,7 @@ use crate::{
     harness_install::{self, Installed, SignInPlugin},
     harness_programs::{NotStarted, Programs},
     private_fs,
-    runner::program_refusal::NoProgram,
+    runner::{key_providers::KeyProviders, program_refusal::NoProgram},
     runtime_trees::RuntimeTree,
     vault_relay::share::Plugin,
 };
@@ -38,27 +38,11 @@ pub(crate) const OPENCODE: DiscoverableHarness = DiscoverableHarness::OpenCode;
 /// enabled providers follow this order, and a running server with others is replaced, so
 /// changing it replaces every running server.
 ///
-/// The API-key providers are those that claustrum-auth supports on OpenCode 2, by the provider
-/// table in its repository. A key of any other provider has no plugin to put it on a request.
-const LOGINS: [(&str, &str, Plugin); 18] = [
+/// The API-key providers come after these ([`key_logins`]).
+const LOGINS: [(&str, &str, Plugin); 3] = [
     ("anthropic", "native-claude-vault", Plugin::Anthropic),
     ("openai", "openai-auth-vault", Plugin::OpenAi),
     ("google", "antigravity-vault", Plugin::Antigravity),
-    ("deepseek", CLAUSTRUM_METHOD, Plugin::Claustrum),
-    ("cerebras", CLAUSTRUM_METHOD, Plugin::Claustrum),
-    ("openrouter", CLAUSTRUM_METHOD, Plugin::Claustrum),
-    ("meta", CLAUSTRUM_METHOD, Plugin::Claustrum),
-    ("opencode-go", CLAUSTRUM_METHOD, Plugin::Claustrum),
-    ("ollama-cloud", CLAUSTRUM_METHOD, Plugin::Claustrum),
-    ("google-platform", CLAUSTRUM_METHOD, Plugin::Claustrum),
-    ("openai-platform", CLAUSTRUM_METHOD, Plugin::Claustrum),
-    ("anthropic-platform", CLAUSTRUM_METHOD, Plugin::Claustrum),
-    ("fireworks-ai", CLAUSTRUM_METHOD, Plugin::Claustrum),
-    ("kimi-code-plan-global", CLAUSTRUM_METHOD, Plugin::Claustrum),
-    ("xai", CLAUSTRUM_METHOD, Plugin::Claustrum),
-    ("inception", CLAUSTRUM_METHOD, Plugin::Claustrum),
-    ("minimax-coding-plan", CLAUSTRUM_METHOD, Plugin::Claustrum),
-    ("synthetic", CLAUSTRUM_METHOD, Plugin::Claustrum),
 ];
 
 const CLAUSTRUM_METHOD: &str = "claustrum-auth";
@@ -132,15 +116,54 @@ pub(crate) fn section(root: &Path, user_folder: &Path) -> OpenCodeDeployment {
             env,
             logins: LOGINS
                 .iter()
-                .map(|(provider, method, plugin)| launcher::Login {
-                    provider: (*provider).into(),
-                    method: (*method).into(),
-                    plugin: Some(plugin.id().into()),
-                })
+                .map(|(provider, method, plugin)| login(provider, method, *plugin))
+                .chain(key_logins(&KeyProviders::built_in()))
                 .collect(),
             cache_policy: CACHE_POLICY.map(String::from).to_vec(),
         },
     }
+}
+
+fn login(provider: &str, method: &str, plugin: Plugin) -> launcher::Login {
+    launcher::Login {
+        provider: provider.into(),
+        method: method.into(),
+        plugin: Some(plugin.id().into()),
+    }
+}
+
+/// The logins of the API-key providers that claustrum-auth can put a key on requests for. A
+/// key of any other provider has no plugin to do that.
+///
+/// Those of the built-in list keep their places, so that a plugin which only names them in
+/// another order replaces no running server.
+fn key_logins(keys: &KeyProviders) -> impl Iterator<Item = launcher::Login> {
+    let built_in = KeyProviders::built_in();
+    let known = built_in.names().filter(|name| keys.has(name));
+    let new = keys.names().filter(|name| !built_in.has(name));
+    let logins: Vec<_> = known
+        .chain(new)
+        .map(|name| login(name, CLAUSTRUM_METHOD, Plugin::Claustrum))
+        .collect();
+    logins.into_iter()
+}
+
+/// The API-key providers that the claustrum-auth in `folder` serves.
+pub(super) fn key_providers(folder: &Path) -> KeyProviders {
+    let file = folder.join("dist/providers.json");
+    let read = match std::fs::read(&file) {
+        Ok(bytes) => KeyProviders::read(&bytes),
+        // Before 0.7.0 the plugin has no such file.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return KeyProviders::built_in();
+        }
+        Err(_) => None,
+    };
+    read.unwrap_or_else(|| {
+        tracing::warn!(target: "opencode2", file = %file.display(),
+            "the key plugin's list of providers can't be read; the built-in one is used");
+        KeyProviders::built_in()
+    })
 }
 
 /// The folder of the plugin tree that OpenCode loads; it loads the rest itself.
@@ -176,7 +199,33 @@ impl Config {
     pub(crate) fn with_program(mut self, installed: Installed) -> Result<Self, String> {
         self.hosts.plugins = load_order(&installed.sign_ins)?;
         self.executable = installed.executable;
+        let keys = self.hosts.plugins.iter();
+        if let Some(folder) = keys
+            .into_iter()
+            .find(|folder| Plugin::from_path(folder) == Some(Plugin::Claustrum))
+        {
+            let keys = key_providers(folder);
+            self.sign_in_to(&keys);
+        }
         Ok(self)
+    }
+
+    /// Replace the API-key providers' logins, and the enabled providers with them unless the
+    /// person's settings chose those.
+    fn sign_in_to(&mut self, keys: &KeyProviders) {
+        let enabled = |logins: &[launcher::Login]| {
+            let names = logins.iter().map(|login| &login.provider);
+            json!(names.collect::<Vec<_>>())
+        };
+        let by_logins = self.providers["enabled_providers"] == enabled(&self.hosts.logins);
+        let claustrum = Some(Plugin::Claustrum.id());
+        self.hosts
+            .logins
+            .retain(|login| login.plugin.as_deref() != claustrum);
+        self.hosts.logins.extend(key_logins(keys));
+        if by_logins {
+            self.providers["enabled_providers"] = enabled(&self.hosts.logins);
+        }
     }
 }
 

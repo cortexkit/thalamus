@@ -12,6 +12,7 @@
 //! render, the plan's tools and the pre-user hook.
 //! The server's own config switches off project config, external skills and every built-in
 //! tool, so a session sees only its plan.
+use crate::runner::key_providers::KeyProviders;
 use crate::runner::program_refusal::NoProgram;
 use crate::runner::store::harness_content::{kept_row_heap, kept_windows_limit, Row};
 use crate::{
@@ -436,15 +437,39 @@ async fn read_catalog(
         .iter()
         .map(|id| id.as_str().ok_or("invalid launch provider id"))
         .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+    let keys = signed_providers(client, directory, &settings).await?;
     let mut list = crate::runner::serves::wait_for_providers(
         &enabled,
+        &keys,
         MODEL_POLL,
-        |provider| host.without_login(provider),
+        |provider| host.without_login(provider, &keys),
         || client.models(directory),
     )
     .await?;
     catalog_compat::check(&mut list, client, directory, &settings).await;
     Ok(list)
+}
+
+/// The API-key providers that the running server's own key plugin serves. The plugin can be
+/// replaced in a running server, so its folder is asked of the server.
+async fn signed_providers(
+    client: &Client,
+    directory: &str,
+    settings: &Value,
+) -> Result<KeyProviders, String> {
+    use crate::vault_relay::share::Plugin;
+    let listing = client.plugins(directory).await;
+    let listing = listing.map_err(|error| error.to_string())?;
+    let configured = settings["plugin"].as_array().map_or(&[][..], Vec::as_slice);
+    let folder = listing["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|plugin| plugin["source"]["path"].as_str())
+        .map(std::path::Path::new)
+        .filter(|path| Plugin::from_path(path) == Some(Plugin::Claustrum))
+        .find(|path| launcher::file_uri(path).is_ok_and(|uri| configured.contains(&json!(uri))));
+    Ok(folder.map_or_else(KeyProviders::built_in, installed::key_providers))
 }
 
 pub(crate) fn configure_fork_tools(runner: &crate::runner::Runner, config: &Config) {
@@ -1756,7 +1781,7 @@ impl Opencode2Host {
     }
 
     /// Whether the vault is known to hold nothing that `provider` could sign in with.
-    fn without_login(&self, provider: &str) -> bool {
+    fn without_login(&self, provider: &str, keys: &KeyProviders) -> bool {
         use crate::vault_relay::share::Plugin;
         let Some(relay) = self
             .module
@@ -1772,6 +1797,10 @@ impl Opencode2Host {
             .iter()
             .filter(|login| login.provider == provider)
             .peekable();
+        if logins.peek().is_none() && keys.has(provider) {
+            // The key plugin that was installed since knows more providers.
+            return relay.has_no_login(Plugin::Claustrum, provider);
+        }
         !hosts.auth.contains_key(provider)
             && logins.peek().is_some()
             && logins.all(|login| {
@@ -2421,7 +2450,7 @@ impl Opencode2Host {
             vault_accessor: self.vault_accessor(),
             env: self.host_env(),
             auth: self.config.hosts.auth.clone(),
-            logins: self.config.hosts.logins.clone(),
+            logins: config.hosts.logins.clone(),
         }
     }
 

@@ -1,4 +1,5 @@
 use crate::opencode2::MODEL_POLL;
+use crate::runner::key_providers::KeyProviders;
 use crate::runner::serves::all_models;
 use crate::runner::serves::bounded_list;
 use crate::runner::serves::claude_code_list;
@@ -132,6 +133,7 @@ async fn serves_catalog_waits_for_filtered_models_and_finishes_early_when_all_ar
     let start = tokio::time::Instant::now();
     let list = wait_for_providers(
         &enabled,
+        &KeyProviders::built_in(),
         MODEL_POLL,
         |_| false,
         || {
@@ -147,11 +149,13 @@ async fn serves_catalog_waits_for_filtered_models_and_finishes_early_when_all_ar
                     "accounts/fireworks/routers/glm-fast",
                     compatible,
                 ),
-                row(
-                    "fireworks-ai",
-                    "accounts/fireworks/routers/glm-fast-us",
-                    compatible,
-                ),
+                {
+                    // The built-in list's plugin signs requests to Fireworks' main address only.
+                    let id = "accounts/fireworks/routers/glm-fast-us";
+                    let mut us = row("fireworks-ai", id, compatible);
+                    us["settings"] = json!({"baseURL": "https://us.api.fireworks.ai/inference/v1"});
+                    us
+                },
                 row("openrouter", "open-router", compatible),
                 row("ollama-cloud", "ollama", compatible),
                 row("opencode", "paid", compatible),
@@ -217,6 +221,7 @@ async fn serves_catalog_does_not_wait_for_an_enabled_provider_it_never_serves() 
     let enabled = BTreeSet::from(["opencode", "openai"]);
     let list = wait_for_providers(
         &enabled,
+        &KeyProviders::built_in(),
         MODEL_POLL,
         |_| false,
         || {
@@ -242,6 +247,7 @@ async fn serves_catalog_lists_google_platform_models_under_google_and_waits_for_
     let mut reads = 0;
     let list = wait_for_providers(
         &enabled,
+        &KeyProviders::built_in(),
         MODEL_POLL,
         |_| false,
         || {
@@ -300,6 +306,7 @@ async fn paid_platform_serves_catalog_keeps_exact_ids_separate_from_subscription
         rows.push(package_row("anthropic-platform", "", "fixture"));
         let list = wait_for_providers(
             &enabled,
+            &KeyProviders::built_in(),
             MODEL_POLL,
             |_| false,
             || ready(Ok::<_, &str>(rows.clone())),
@@ -327,6 +334,7 @@ async fn paid_platform_serves_catalog_does_not_replace_an_overflow_with_all_mode
     for count in [MAX_MODEL_IDS, MAX_MODEL_IDS + 1] {
         let list = wait_for_providers(
             &enabled,
+            &KeyProviders::built_in(),
             MODEL_POLL,
             |_| false,
             || {
@@ -356,6 +364,7 @@ async fn paid_platform_serves_catalog_does_not_infer_an_enabled_provider_without
     let start = tokio::time::Instant::now();
     let list = wait_for_providers(
         &enabled,
+        &KeyProviders::built_in(),
         MODEL_POLL,
         |_| false,
         || {
@@ -378,6 +387,7 @@ async fn paid_platform_opencode2_dispatch_advertises_synthetic_catalog_rows() {
     let enabled = BTreeSet::from(["openai-platform", "anthropic-platform", "openai"]);
     let list = wait_for_providers(
         &enabled,
+        &KeyProviders::built_in(),
         MODEL_POLL,
         |_| false,
         || {
@@ -425,6 +435,7 @@ async fn serves_catalog_omits_an_enabled_provider_with_no_usable_models_after_on
     let enabled = BTreeSet::from(["google", "openai"]);
     let list = wait_for_providers(
         &enabled,
+        &KeyProviders::built_in(),
         MODEL_POLL,
         |_| false,
         || {
@@ -450,6 +461,7 @@ async fn serves_catalog_is_absent_when_unreadable_but_an_empty_read_is_known() {
     let enabled = BTreeSet::new();
     let result = wait_for_providers(
         &enabled,
+        &KeyProviders::built_in(),
         MODEL_POLL,
         |_| false,
         || ready(Err("unavailable")),
@@ -471,6 +483,7 @@ async fn serves_catalog_is_absent_when_unreadable_but_an_empty_read_is_known() {
     );
     let result = wait_for_providers(
         &enabled,
+        &KeyProviders::built_in(),
         MODEL_POLL,
         |_| false,
         || ready(Ok::<_, &str>(vec![])),
@@ -983,6 +996,7 @@ async fn serves_does_not_wait_for_a_provider_known_to_have_no_login() {
     let openai = row("openai", "gpt", "@ai-sdk/openai");
     let list = wait_for_providers(
         &enabled,
+        &KeyProviders::built_in(),
         MODEL_POLL,
         |provider| provider == "cerebras" && after(3),
         || {

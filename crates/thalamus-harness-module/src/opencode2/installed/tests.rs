@@ -290,6 +290,63 @@ fn an_installed_opencode_is_started_as_a_deployment_file_would_start_it() {
     assert!(here == file, "the two ways configure the host differently");
 }
 
+/// The key plugin says itself which providers it signs in to. A provider that it gained is
+/// enabled after the ones a running server already has, unless the person's settings chose.
+#[test]
+fn the_key_plugins_own_list_gives_the_api_key_logins() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = InstallStore::new(root.clone());
+    let installed = stand_in(&store, "2.6.7+1", "2.6.7", "plugin");
+    let config = found(&root);
+    let names = |config: &Config| {
+        let logins = config.hosts.logins.iter();
+        logins.map(|l| l.provider.clone()).collect::<Vec<_>>()
+    };
+    let before = config.with_installed(&root).opencode2.unwrap();
+    let claustrum = installed.sign_ins.iter();
+    let claustrum = claustrum
+        .into_iter()
+        .find(|each| each.plugin == "claustrum-auth")
+        .unwrap();
+    let mut file: Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/claustrum-providers-v1/providers.json"
+    ))
+    .unwrap();
+    let rows = file["providers"].as_array_mut().unwrap();
+    let position = |rows: &[Value], name: &str| {
+        let found = rows
+            .iter()
+            .position(|row| row["hosts"]["opencode2"]["provider"] == name);
+        found.unwrap()
+    };
+    let gone = position(rows, "synthetic");
+    rows.remove(gone);
+    let mut new = rows[position(rows, "xai")].clone();
+    new["hosts"]["opencode2"]["provider"] = json!("cloudflare-workers-ai");
+    rows.insert(0, new);
+    let dist = claustrum.folder.join("dist");
+    std::fs::create_dir_all(&dist).unwrap();
+    std::fs::write(dist.join("providers.json"), file.to_string()).unwrap();
+
+    let after = config.with_installed(&root).opencode2.unwrap();
+    let mut expected = names(&before);
+    assert_eq!(expected.pop().as_deref(), Some("synthetic"));
+    expected.push("cloudflare-workers-ai".into());
+    assert_eq!(names(&after), expected);
+    assert_eq!(after.providers["enabled_providers"], json!(expected));
+
+    let mut chosen = before.clone();
+    chosen.providers["enabled_providers"] = json!(["anthropic", "xai"]);
+    let installed = recorded(&root).unwrap();
+    let chosen = chosen.with_program(installed).unwrap();
+    assert_eq!(names(&chosen), expected);
+    assert_eq!(
+        chosen.providers["enabled_providers"],
+        json!(["anthropic", "xai"])
+    );
+}
+
 /// A program or a set of plugins that was installed since a server started replaces that
 /// server, and is never put into it: it holds only the version it was started from.
 #[tokio::test]
