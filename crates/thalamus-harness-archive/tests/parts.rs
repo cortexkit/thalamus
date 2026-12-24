@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use broca_neutral::{convert, Options, Results, Signatures, Unstored};
 use broca_protocol::caller::RunFinishReason;
 use broca_protocol::content::{ContentBlock, Message, Role as StoredRole};
 use broca_protocol::ids::{MessageId, ToolCallId};
@@ -16,11 +17,12 @@ use broca_session_store::backend::{LocalBackend, SessionAddr};
 use broca_session_store::codec::Digest as Digested;
 use broca_session_store::head::SessionTriple;
 use broca_session_store::record::{
-    Assistant, BatchStart, CallFacts, CallOutcome, EntryFacts, Input, Placement, Record, RunEnd,
-    RunStart, SetupStub, StepStart, ToolIntent, ToolOutcome, ToolReply, TurnFacts,
+    Assistant, BatchStart, CallFacts, CallOutcome, EntryFacts, ImportReceipt, Input, Placement,
+    Record, RunEnd, RunStart, SetupStub, StepStart, ToolIntent, ToolOutcome, ToolReply, TurnFacts,
 };
 use broca_session_store::session::{Carry, NewInputMedia, NewMedia, Session};
 use common::*;
+use cortexkit_compaction_view::PLAN_VERSION;
 use cortexkit_role_compaction::part::{
     Attachment, AttachmentItem, FileMedia, PartBody, ToolStatus,
 };
@@ -202,24 +204,16 @@ fn content(value: serde_json::Value) -> ContentBlock {
     serde_json::from_value(value).unwrap()
 }
 
-/// One run of Model Runner's own, numbered from 0: a question with a photo, a call, its result
-/// with the same photo, and an answer. It has the part numbers from `4n + 1` to `4n + 4`.
-async fn run(session: &mut Session<LocalBackend>, n: u64) {
-    let run = format!("run-{n}");
-    let base = n * 4;
-    let photo = json!({"kind": "image", "mime": "image/gif", "byte_size": GIF.len(),
-        "sha256": sha256(GIF), "width": 1, "height": 1});
-    let mut shown = photo.clone();
-    shown["type"] = json!("media");
-    let start = RunStart {
+fn run_start(run_id: String, send_id: Option<String>, seeded: Option<bool>) -> RunStart {
+    RunStart {
         named_speaker: None,
         kept_notice: None,
-        run_id: run.clone(),
+        run_id,
         model: model(),
         setup: Vec::new(),
         renderer_version: 1,
         submission_id: None,
-        send_id: Some(format!("send-{run}")),
+        send_id,
         request_identity_digest: None,
         ts_ms: Some(1_000),
         written_at_ms: None,
@@ -238,12 +232,36 @@ async fn run(session: &mut Session<LocalBackend>, n: u64) {
         hooks: None,
         keep_warm: None,
         on_restart: None,
-        seeded: None,
+        seeded,
         refusal_schedule: None,
         imported_ids: None,
         render_identity: None,
         message_marks: None,
-    };
+    }
+}
+
+fn run_end(run_id: String) -> Record {
+    Record::RunEnd(RunEnd {
+        run_id,
+        reason: RunFinishReason::Completed,
+        usage: None,
+        ts_ms: None,
+        retries_used: 0,
+        interrupt_reason: None,
+        error: None,
+    })
+}
+
+/// One run of Model Runner's own, numbered from 0: a question with a photo, a call, its result
+/// with the same photo, and an answer. It has the part numbers from `4n + 1` to `4n + 4`.
+async fn run(session: &mut Session<LocalBackend>, n: u64) {
+    let run = format!("run-{n}");
+    let base = n * 4;
+    let photo = json!({"kind": "image", "mime": "image/gif", "byte_size": GIF.len(),
+        "sha256": sha256(GIF), "width": 1, "height": 1});
+    let mut shown = photo.clone();
+    shown["type"] = json!("media");
+    let start = run_start(run.clone(), Some(format!("send-{run}")), None);
     let question = Input {
         media: Vec::new(),
         run_id: run.clone(),
@@ -410,15 +428,7 @@ async fn run(session: &mut Session<LocalBackend>, n: u64) {
         step(2),
         reply(2, answer),
         record_facts(base + 4, base + 3, &run),
-        Record::RunEnd(RunEnd {
-            run_id: run.clone(),
-            reason: RunFinishReason::Completed,
-            usage: None,
-            ts_ms: None,
-            retries_used: 0,
-            interrupt_reason: None,
-            error: None,
-        }),
+        run_end(run.clone()),
     ];
     session.append(&records, true).await.unwrap();
 }
@@ -426,21 +436,27 @@ async fn run(session: &mut Session<LocalBackend>, n: u64) {
 /// A session of Model Runner's own under `home`, sealed before its last run, and the reference
 /// that Model Runner gives for it.
 async fn native_session(home: &Path, runs: u64) -> SealedPart {
+    session_after(home, &[], runs).await
+}
+
+/// [`native_session`] of a chat that moved to Model Runner with the messages `came_along`, a
+/// multiple of four. `runs` counts the messages of the move, too, four to a run.
+async fn session_after(home: &Path, came_along: &[ClosedMessage], runs: u64) -> SealedPart {
     let durable = &part_folders(&home.join(HARNESSES), MODEL_RUNNER)[0];
     assert!(durable.ends_with("broca/session-store-durable"));
-    let mut session = Session::create(
-        LocalBackend::new(durable),
-        SessionAddr("0123456789abcdef".into()),
-        SessionTriple {
-            project_root: "/imaginary".into(),
-            harness: "broca".into(),
-            session: "native".into(),
-        },
-        &key(),
-        false,
-    )
-    .await
-    .unwrap();
+    let backend = LocalBackend::for_state_root(durable, durable.parent().unwrap());
+    let addr = SessionAddr("0123456789abcdef".into());
+    let triple = SessionTriple {
+        project_root: "/imaginary".into(),
+        harness: "broca".into(),
+        session: "native".into(),
+    };
+    let created = match came_along {
+        [] => Session::create(backend, addr, triple, &key(), false).await,
+        // As Model Runner starts a session that takes a chat from elsewhere.
+        _ => Session::create_at_ordinal(backend, addr, triple, &key(), false, 1, 0).await,
+    };
+    let mut session = created.unwrap();
     let setup = SetupStub {
         parts: Vec::new(),
         model: model(),
@@ -451,7 +467,45 @@ async fn native_session(home: &Path, runs: u64) -> SealedPart {
         .append(&[Record::SetupStub(setup)], false)
         .await
         .unwrap();
-    for n in 0..runs {
+    if !came_along.is_empty() {
+        let normal = came_along.iter().cloned().map(normalize);
+        let options = Options {
+            first: 1,
+            tag_before: 0,
+            results: Results::Inline,
+            signatures: Signatures::Drop,
+            unstored: Unstored::Refuse,
+        };
+        let rows = convert(normal.map(Result::unwrap).collect(), options);
+        let rows = rows.unwrap().rows;
+        let mut start = run_start("moved".into(), None, Some(true));
+        start.compaction_plan_version = Some(PLAN_VERSION);
+        let mut records = vec![Record::RunStart(Box::new(start))];
+        for row in rows {
+            row.into_records("moved", &mut records, &mut Vec::new())
+                .unwrap();
+        }
+        records.push(run_end("moved".into()));
+        let ids = came_along.iter().map(|message| &message.entry);
+        let ids: Vec<_> = ids
+            .map(|entry| (entry.mid.clone(), entry.ordinal))
+            .collect();
+        let receipt = ImportReceipt {
+            import_id: "moved".into(),
+            digest: sha256(b"moved"),
+            shape: "example/v1".into(),
+            moves: Vec::new(),
+            imported_messages: ids.len() as u64,
+            dropped_system_messages: 0,
+            sealed_move: None,
+            move_id: None,
+        };
+        let appended = session
+            .append_import(&records, Vec::new(), ids, &receipt)
+            .await;
+        appended.unwrap();
+    }
+    for n in came_along.len() as u64 / 4..runs {
         run(&mut session, n).await;
     }
     session
@@ -631,6 +685,50 @@ async fn model_runners_rows_leave_with_the_names_it_gives_them() {
         assert_eq!(named(&shown["parts"]), names);
     }
     assert!(pictures > 0);
+}
+
+/// A chat that moved to Model Runner keeps what its first harness told about each message. In
+/// Model Runner's part those messages read as they do in a part of ours, and its own ones after
+/// them as they always did, on whole pages and on pages that begin or end anywhere.
+#[tokio::test]
+async fn messages_that_came_along_keep_their_facts_in_model_runners_part() {
+    let mut called = row(3, 2, Role::Assistant, vec![tool("look", "found", 3)]);
+    call_facts(&mut called, &[("look", "first-key")]);
+    let mut chat = vec![text(1, 1), text(2, 2), called, result(4, 3, 3, "look")];
+    chat.extend((5..=8).map(|at| text(at, at - 1)));
+    for message in &mut chat {
+        let at = message.entry.ordinal;
+        let run = json!({"run_id": "their-run", "episode": "1", "final": at == 8});
+        message.facts.insert("run".into(), run);
+        message
+            .facts
+            .insert("completed_at".into(), json!(70_000 + at));
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().join(HARNESSES);
+    let ours = seal(&data, &chat).await;
+    let ours = open_part(&data, &key(), &ours).await.unwrap();
+    let expected = ours.rows(1, 100).await.unwrap();
+    assert_eq!(expected[6].closed.facts["completed_at"], 70_007);
+
+    let theirs = session_after(home.path(), &chat, 4).await;
+    let theirs = open_part(&data, &key(), &theirs).await.unwrap();
+    let whole = theirs.rows(1, 100).await.unwrap();
+    assert_eq!(whole[..8], expected[..]);
+    let own: Vec<_> = whole[8..]
+        .iter()
+        .map(|row| (row.closed.entry.ordinal, &row.closed.facts["run"]["run_id"]))
+        .collect();
+    assert_eq!(own[0], (9, &json!("run-2")));
+    assert_eq!(own.len(), 4, "the last run stays open");
+    for from in 1..=whole.len() {
+        for limit in 1..=whole.len() {
+            let page = theirs.rows(from as u64, limit).await.unwrap();
+            let last = whole.len().min(from - 1 + limit);
+            assert_eq!(page, whole[from - 1..last], "{limit} from {from}");
+        }
+    }
 }
 
 /// This module's own part is read the same way, without its writer.

@@ -12,7 +12,7 @@ mod formats;
 mod native;
 mod read;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -394,7 +394,9 @@ impl Reader {
             return Err(PartError::Damaged.into());
         }
         let through = entries.last().map_or(from, |entry| entry.ordinal);
-        if self.named.store == MODEL_RUNNER {
+        let theirs = self.named.store == MODEL_RUNNER;
+        let mut rows = BTreeMap::new();
+        if theirs {
             // The library gives each calling message its results. A run's last message is told
             // by the message after it.
             let after = match through < self.named.through.ordinal {
@@ -403,32 +405,47 @@ impl Reader {
             };
             let next = entries.iter().skip(1).chain(after.as_ref());
             let next = next.map(Some).chain(std::iter::repeat(None));
-            let rows = entries.iter().zip(next);
-            return rows
-                .map(|(entry, next)| {
+            for (entry, next) in entries.iter().zip(next) {
+                if !came_along(entry) {
                     let ClosedRow { closed, message } = native::decode(entry, next)?;
-                    Ok((closed, message))
-                })
-                .collect();
+                    rows.insert(entry.ordinal, (closed, message));
+                }
+            }
+            if rows.len() == entries.len() {
+                return Ok(rows.into_values().collect());
+            }
         }
         self.whole_turns(&mut entries).await?;
-        let mut rows = Vec::with_capacity(entries.len());
-        for entry in entries {
-            // A calling message shows the files of its results, also of those after the page.
-            let shown = entry.ordinal >= from;
-            rows.push(self.stored_row(entry, bytes && shown).await?);
-        }
-        let read = decode(&rows)?.into_iter().zip(&rows);
-        read.filter(|(_, row)| (from..=through).contains(&row.facts.ordinal))
-            .map(|(mut closed, row)| {
+        // Each stretch of rows that came from elsewhere is read by the shared rules. A move takes
+        // whole tool turns, so no stretch ends inside one.
+        let mut stretch = Vec::new();
+        let mut entries = entries.into_iter().peekable();
+        while let Some(entry) = entries.next() {
+            if !theirs || came_along(&entry) {
+                // A calling message shows the files of its results, also of those after the page.
+                let shown = entry.ordinal >= from;
+                stretch.push(self.stored_row(entry, bytes && shown).await?);
+            }
+            let goes_on = entries
+                .peek()
+                .is_some_and(|next| !theirs || came_along(next));
+            if goes_on || stretch.is_empty() {
+                continue;
+            }
+            for (mut closed, row) in decode(&stretch)?.into_iter().zip(&stretch) {
+                if !(from..=through).contains(&row.facts.ordinal) {
+                    continue;
+                }
                 if !bytes {
                     closed.media.clear();
                 }
                 let message = serde_json::to_value(&*row.message)
                     .map_err(|_| ArchiveError::Part(PartError::Unsupported))?;
-                Ok((closed, message))
-            })
-            .collect()
+                rows.insert(row.facts.ordinal, (closed, message));
+            }
+            stretch.clear();
+        }
+        Ok(rows.into_values().collect())
     }
 
     /// Add the rows that a tool turn at either end of the page needs to be read: a call's part
@@ -490,6 +507,13 @@ impl Reader {
             media,
         })
     }
+}
+
+/// Whether a row of a Model Runner part is one that a move brought there. Such a row has the facts
+/// that its first runner told, in the shared form and not where Model Runner has its own.
+fn came_along(entry: &StoredEntry) -> bool {
+    let facts = entry.state.facts.as_ref();
+    facts.is_some_and(|facts| facts.imported_display.is_some())
 }
 
 /// Whether the message's part numbers are lost.
