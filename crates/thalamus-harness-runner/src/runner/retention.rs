@@ -1144,9 +1144,8 @@ fn replay_removal_with_scope(
         [], |row| row.get::<_, bool>(0),
     )?;
     let closed = has_move_chain && crate::agent_data::cuts::is_closed(tx, session_ref)?;
-    let harness_release = has_move_chain
-        && reason == "deleted"
-        && super::harness_move::committed_source(tx, session_ref)?.is_some();
+    let harness_release =
+        has_move_chain && reason == "deleted" && super::harness_move::is_left(tx, session_ref)?;
     let mut retire = || {
         store::retention::erase::prepare_replay(tx)?;
         if closed || harness_release {

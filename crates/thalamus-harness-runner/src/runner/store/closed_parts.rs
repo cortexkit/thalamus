@@ -136,7 +136,7 @@ impl Tx<'_> {
              VALUES(?1,?2,?3,?4)",
             params![name, sql_i64(first)?, sql_i64(tag_before)?, sql_i64(now)?],
         )?;
-        self.join_closed_part(name, first, first.saturating_sub(1), earlier, &[])
+        self.join_closed_part(name, first, first.saturating_sub(1), earlier, earlier)
     }
 
     /// Continue part `name` of the session that this chat leaves. This session's own messages

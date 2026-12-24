@@ -2235,7 +2235,9 @@ impl Runner {
         {
             return Err(Refusal::invalid("model"));
         }
-        if translated.is_some() && (compaction_item.is_none() || self.compaction().is_none()) {
+        // Only a chat without a compaction provider moves without a first view.
+        let viewed = (translated.as_ref()).is_some_and(|(intent, _)| intent.setup.preset.is_some());
+        if viewed && (compaction_item.is_none() || self.compaction().is_none()) {
             return Err(Refusal::new(
                 "compaction_unavailable",
                 "a translated head needs a compaction provider to install its moved view",
@@ -2736,6 +2738,9 @@ impl Runner {
                 self.abandon_launch(session_ref, guard, selected_host, &session.key, &undo)
                     .await;
                 return Err(rejected.unwrap_or_else(|| error.into()));
+            }
+            if let Some((intent, ready)) = &translated {
+                self.drop_started_list(intent, ready.as_ref());
             }
             self.publish_billing_change(None, &session).await?;
             return Ok(json!({"started": true}));

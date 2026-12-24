@@ -7,7 +7,7 @@ use super::{
     result_cuts::{MappedCut, SourceCuts},
     sealed_list::{BlockPart, Blocks, Share},
     transcript::{Finished, MoveList, Position, Settled},
-    Direction, Numbers, SessionRecord,
+    Direction, Leaving, Numbers,
 };
 use cortexkit_role_llm_runner::tool_result_limit::ResultCut;
 use serde_json::{json, Value};
@@ -60,15 +60,16 @@ impl<'a, W: Write> Transcript<'a, W> {
         mut out: W,
         source_ref: &'a str,
         id: Uuid,
-        source: &'a SessionRecord,
+        source: impl Into<Leaving<'a>>,
         target: &Model,
         list: MoveList,
         hosts: &'a dyn MoveHosts,
     ) -> io::Result<Self> {
         let native = Direction::ToOpenCode.native(id);
-        let folder = &source.project_root;
+        let source = source.into();
+        let folder = source.project_root;
         let model = json!({"providerID":target.provider,"id":target.model});
-        let source_model = source.launch.model.as_ref().map_or_else(
+        let source_model = source.model.map_or_else(
             || json!({"providerID":"anthropic","id":"claude-code"}),
             |model| json!({"providerID":model.provider,"id":model.id}),
         );

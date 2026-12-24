@@ -48,10 +48,22 @@ pub fn check_value(value: serde_json::Value) -> Result<Waiting, String> {
     validate(serde_json::from_value(value).map_err(|error| error.to_string())?)
 }
 
-fn validate(waiting: Waiting) -> Result<Waiting, String> {
-    if !waiting.view.verify() {
-        return Err("the view's checksum doesn't hold".into());
+/// [`check_value`] for a chat that moves with its sealed history. Its first view needs a cut only
+/// when the chat has closed messages, which the caller knows.
+pub fn check_first(value: serde_json::Value) -> Result<Waiting, String> {
+    whole(serde_json::from_value(value).map_err(|error| error.to_string())?)
+}
+
+fn whole(waiting: Waiting) -> Result<Waiting, String> {
+    if waiting.view.verify() {
+        Ok(waiting)
+    } else {
+        Err("the view's checksum doesn't hold".into())
     }
+}
+
+fn validate(waiting: Waiting) -> Result<Waiting, String> {
+    let waiting = whole(waiting)?;
     if crate::neutral::views::cut_through(&waiting.view).is_none() {
         return Err("the view has no cut, so it wouldn't cover the moved history".into());
     }

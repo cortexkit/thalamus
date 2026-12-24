@@ -91,17 +91,19 @@ pub(super) fn expected_version(snapshot: &Snapshot) -> Result<u64, Error> {
             continue;
         };
         let views: crate::neutral::views::Views = serde_json::from_str(raw)?;
-        // With a border the marker can stand after the newest message, or nowhere, and the
-        // session has no numbering of a moved history.
-        let bordered = views.border.is_some();
+        // When the messages came in use, the marker can stand after the newest message, or
+        // nowhere, and the session has no numbering of a moved history. Without a border there
+        // is then no message to name as the cut.
+        let in_use = views.moved_in_use();
+        let whole = in_use && views.border.is_none();
         let first = views.first_ordinal();
         if let Some(seed) = views.translated_seed {
-            if seed.cut.is_empty()
+            if (seed.cut.is_empty() && !whole)
                 || seed.tail_mid.is_empty()
-                || (!bordered && seed.tail_mid == seed.cut)
-                || seed.tail_ordinal < first + u64::from(!bordered)
+                || (!in_use && seed.tail_mid == seed.cut)
+                || seed.tail_ordinal < first + u64::from(!in_use)
                 || seed.tail_ordinal >= i64::MAX as u64
-                || (!bordered
+                || (!in_use
                     && views
                         .moved
                         .as_ref()

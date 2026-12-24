@@ -18,6 +18,11 @@ pub(crate) struct Frozen {
     pub through: Option<FreezeThrough>,
     /// `None` when the chat's closed messages can't be sealed.
     pub sealed: Option<FreezeSealedAnswer>,
+    /// The other module that a package of this move was written for. It stays when the package
+    /// is deleted, because the source may be left after that, and goes with the next freeze,
+    /// whose answer a new package has to follow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exported_to: Option<String>,
 }
 
 /// A move at its source, from the freeze that took hold until its abort, or until the source

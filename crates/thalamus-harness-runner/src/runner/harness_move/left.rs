@@ -5,7 +5,7 @@
 //! border live on in the part, so neither the session nor the part can be deleted alone:
 //! `sealed_history.release_part` deletes the part with every session whose messages it holds.
 
-use super::{calls, state, unavailable, waiting, Intent, Refusal, Runner};
+use super::{border, calls, foreign, state, unavailable, waiting, Intent, Refusal, Runner};
 use crate::runner::{
     store::{closed_parts, sealed_moves},
     SessionRecord,
@@ -16,7 +16,7 @@ use cortexkit_role_llm_runner::{
     sealed::{LeaveRequest, ReleasePartAnswer, ReleasePartRequest},
     session_retention::Released,
 };
-use rusqlite::{Connection, Transaction};
+use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 use subc_protocol::Principal;
 use thalamus_harness_archive::HARNESSES;
@@ -47,7 +47,8 @@ impl Runner {
         let (left, sealed) = self.store.read(reference, |tx| {
             Ok((
                 sealed_moves::at_source(tx.tx, reference)?.is_some_and(|found| found.left),
-                tx.closed_session()?.is_some(),
+                tx.closed_session()?
+                    .is_some_and(|closed| closed.part.reference.is_some()),
             ))
         })?;
         match (left, method) {
@@ -112,8 +113,8 @@ impl Runner {
                 .unwrap_or(true)
     }
 
-    /// `sealed_history.leave`. The destination's start already left the source, so this only
-    /// says whether it did.
+    /// `sealed_history.leave` between two harnesses of this runner. The destination's start
+    /// already left the source, so this only says whether it did.
     pub(super) fn leave_source(
         &self,
         reference: &str,
@@ -124,10 +125,7 @@ impl Runner {
             .read(reference, |tx| sealed_moves::at_source(tx.tx, reference))?
             .is_some_and(|found| found.left && found.move_id == request.move_id);
         if !left {
-            return Err(calls::refusal(
-                SealedHistoryRefusal::session_not_frozen(),
-                "this move hasn't started a destination for the session",
-            ));
+            return Err(foreign::still_here());
         }
         Ok(json!({}))
     }
@@ -258,6 +256,22 @@ pub(super) fn join(
     tx: &rusqlite::Transaction<'_>,
     intent: &Intent,
 ) -> rusqlite::Result<()> {
+    // With nothing closed the chat is all in its new session, which begins a part as any chat does.
+    if intent.border.as_ref().is_some_and(border::is_start) {
+        return Ok(());
+    }
+    if let (Some(from), Some(border)) = (&intent.elsewhere, &intent.border) {
+        // The chat's parts so far are other stores' or were closed when it left this one, so
+        // its next sealed message begins a part of its own.
+        let name = format!("part_{}", uuid::Uuid::new_v4().simple());
+        return store.reading(tx, &intent.destination).start_closed_part(
+            &name,
+            border.ordinal + 1,
+            border.tag_checkpoint,
+            &from.parts,
+            crate::now().0,
+        );
+    }
     let Some((found, border)) = with_parts(tx, intent)? else {
         return Ok(());
     };
@@ -282,10 +296,20 @@ pub(super) fn join(
 
 /// Take back what [`join`] wrote for a destination that never started.
 pub(super) fn unjoin(tx: &Connection, intent: &Intent) -> rusqlite::Result<()> {
-    tx.execute(
-        "DELETE FROM harness_runner_closed_session WHERE session_ref=?1",
-        [&intent.destination],
-    )?;
+    let part: Option<String> = tx
+        .query_row(
+            "DELETE FROM harness_runner_closed_session WHERE session_ref=?1 RETURNING part",
+            [&intent.destination],
+            |row| row.get(0),
+        )
+        .optional()?;
+    // Only a chat from another module began a part here, and nothing was written to it yet.
+    if let Some(part) = part.filter(|_| intent.elsewhere.is_some()) {
+        tx.execute(
+            "DELETE FROM harness_runner_closed_part WHERE part=?1 AND reference IS NULL",
+            [part],
+        )?;
+    }
     Ok(())
 }
 
@@ -298,7 +322,9 @@ pub(super) fn mark(tx: &Transaction<'_>, intent: &Intent) -> rusqlite::Result<()
     let now = crate::now().0;
     // The move's fence keeps the frozen source's rows as they are, and these are some of them.
     crate::agent_data::fences::remove(tx, &found.cut)?;
-    closed_parts::leave(tx, &found.source, border.ordinal)?;
+    if !border::is_start(border) {
+        closed_parts::leave(tx, &found.source, border.ordinal)?;
+    }
     waiting::end(tx, &found.source, now)?;
     crate::agent_data::fences::install(tx, &found.cut)?;
     sealed_moves::mark_left(tx, &found.cut, now)

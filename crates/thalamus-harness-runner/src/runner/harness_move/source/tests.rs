@@ -115,6 +115,7 @@ fn write(entries: &[Entry]) -> (tempfile::TempDir, Package) {
         session_ref: "chat".into(),
         through: FreezeThrough::new(last.source_mid.clone(), last.source_entry),
         parts: parts(),
+        cut: 0,
     };
     (root, package)
 }

@@ -366,6 +366,7 @@ fn facts(after: Option<&Border>, ordinal: u64, mid: &str) -> HeaderFacts {
         model: Model::new("anthropic".into(), "claude-opus-5".into()),
         through: Through::new(mid.into(), ordinal),
         sealed,
+        list: None,
         summary: None,
         created_at_ms: 1_700_000_000_000,
     }

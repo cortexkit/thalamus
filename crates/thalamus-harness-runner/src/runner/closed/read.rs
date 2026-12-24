@@ -411,6 +411,32 @@ impl Runner {
         Ok(None)
     }
 
+    /// The first of `mids` that already names a message in one of `parts`.
+    pub(in crate::runner) async fn closed_id(
+        &self,
+        parts: &[SealedPart],
+        mids: Vec<String>,
+    ) -> Result<Option<String>, Refusal> {
+        let mids = Arc::new(mids);
+        for part in parts {
+            let reader = self.closed_part_reader(part, &part.through).await?;
+            let (mids, through) = (mids.clone(), part.through.ordinal);
+            let found = blocking(move || async move {
+                for mid in mids.iter() {
+                    let row = reader.row_by_id(mid).await?;
+                    if row.is_some_and(|row| row.closed.entry.ordinal <= through) {
+                        return Ok(Some(mid.clone()));
+                    }
+                }
+                Ok(None)
+            });
+            if let Some(mid) = found.await.map_err(|error| unreadable(through, &error))? {
+                return Ok(Some(mid));
+            }
+        }
+        Ok(None)
+    }
+
     /// What the chat's closed messages say about the `§N§` number `tag`.
     pub(in crate::runner) async fn closed_tag(
         &self,

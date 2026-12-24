@@ -1,6 +1,6 @@
 //! The complete request Magic Context's `ck-mc move-in` command reads for a staged head.
 
-use super::{transcript::MoveList, Refusal, Runner, SessionRecord};
+use super::{transcript::MoveList, Leaving, Refusal, Runner, SessionRecord};
 use crate::{management::OpenModel, neutral::setup};
 use cortexkit_role_compaction::rules::{EditCost, SignedParts};
 use serde::{Deserialize, Serialize};
@@ -24,21 +24,28 @@ impl Model {
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Setup {
-    pub preset: String,
+    /// `None` for a chat without a compaction provider. Only one that leaves sealed messages
+    /// behind moves without a provider: any other move gets its first view from one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
     pub model: Model,
 }
 
 impl Setup {
-    pub fn source(source: &SessionRecord, model: &Model) -> Result<Self, Refusal> {
-        let preset = &source
-            .compaction
-            .as_ref()
-            .ok_or_else(|| mismatch("plan.compaction_item.preset"))?
-            .preset;
-        Ok(Self {
-            preset: preset.clone(),
+    /// The setup of a move that needs a compaction provider.
+    pub fn source<'a>(source: impl Into<Leaving<'a>>, model: &Model) -> Result<Self, Refusal> {
+        let setup = Self::of(source.into(), model);
+        if setup.preset.is_none() {
+            return Err(mismatch("plan.compaction_item.preset"));
+        }
+        Ok(setup)
+    }
+
+    pub(super) fn of(source: Leaving<'_>, model: &Model) -> Self {
+        Self {
+            preset: source.preset.map(str::to_owned),
             model: model.clone(),
-        })
+        }
     }
 
     pub fn check(
@@ -49,7 +56,7 @@ impl Setup {
         if plan
             .get("compaction_item")
             .and_then(|item| item["preset"].as_str())
-            != Some(self.preset.as_str())
+            != self.preset.as_deref()
         {
             return Err(mismatch("plan.compaction_item.preset"));
         }

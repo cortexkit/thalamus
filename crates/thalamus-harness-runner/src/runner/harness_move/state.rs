@@ -4,6 +4,7 @@ use super::{
     Direction, Files, Translate, Value, ANTIGRAVITY, CLAUDE_CODE, FREEZE, INSTALL_VIEW, OPENCODE2,
     PI, TRANSLATE,
 };
+use crate::runner::store::sealed_moves;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::json;
@@ -116,20 +117,41 @@ pub struct Intent {
     /// takes the move for one to Claude Code: abort it before rolling back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
+    /// Set for a chat that comes from another module. A build that doesn't know the member
+    /// would start the destination before its first view: abort an open move before rolling
+    /// back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elsewhere: Option<Elsewhere>,
+}
+
+/// What a move whose source is another module's keeps in place of the source's own records.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Elsewhere {
+    pub move_id: String,
+    pub package_id: String,
+    /// The module that asked for the import, and alone may go on with it.
+    pub owner: subc_protocol::Principal,
+    /// The chat's sealed parts, oldest first. This module's own part begins after them.
+    pub parts: Vec<cortexkit_role_llm_runner::sealed::SealedPart>,
+    /// The compaction provider, which alone may read the move list. `None` for a chat without
+    /// one, which has no list and gets no first view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
 }
 
 impl Intent {
     pub fn cut_id(&self) -> String {
         self.id.simple().to_string()
     }
-    pub fn new(
+    pub fn new<'a>(
         id: Uuid,
-        source: &crate::runner::SessionRecord,
+        source: impl Into<super::Leaving<'a>>,
         direction: Direction,
         setup: super::Setup,
         session_name: Option<String>,
     ) -> Result<Self, super::Refusal> {
-        let folder = source.project_root.clone();
+        let source = source.into();
+        let folder = source.project_root.to_owned();
         let claude_project = if direction == Direction::ToClaude {
             let project =
                 crate::runner::host::canonicalize_project_root(&folder).map_err(|_| {
@@ -154,18 +176,14 @@ impl Intent {
             session_name,
             folder,
             claude_project,
-            project: source
-                .launch
-                .scope
-                .as_ref()
-                .and_then(|scope| scope.project_id.clone()),
+            project: source.project.map(str::to_owned),
             agent: source
-                .launch
                 .agent
-                .clone()
-                .expect("only a hosted agent can be translated"),
+                .expect("only a hosted agent can be translated")
+                .to_owned(),
             setup,
             border: None,
+            elsewhere: None,
         })
     }
 
@@ -308,13 +326,25 @@ pub fn committed_source(
     })
 }
 
+/// Whether the chat of `reference` runs in another session since a move.
+pub fn is_left(tx: &Connection, reference: &str) -> rusqlite::Result<bool> {
+    Ok(committed_source(tx, reference)?.is_some()
+        || sealed_moves::at_source(tx, reference)?.is_some_and(|found| found.left))
+}
+
 pub(super) fn release_cut(tx: &Connection, reference: &str) -> rusqlite::Result<Option<String>> {
     if let Some((intent, _)) = committed_source(tx, reference)? {
         return Ok(Some(intent.cut_id()));
     }
-    Ok(super::broca::at_source(tx, reference)?
-        .filter(super::broca::Record::published)
-        .map(|record| record.cut))
+    if let Some(record) =
+        super::broca::at_source(tx, reference)?.filter(super::broca::Record::published)
+    {
+        return Ok(Some(record.cut));
+    }
+    // A chat that went to another module: its destination has no record here.
+    Ok(sealed_moves::at_source(tx, reference)?
+        .filter(|found| found.left)
+        .map(|found| found.cut))
 }
 
 pub fn retiring_source<T>(
@@ -413,8 +443,13 @@ pub fn admission(
         params![cut, FREEZE],
         |row| row.get::<_, bool>(0),
     )?;
+    // Another module's chat has no hold here. It waits for its first view all the same. Only a
+    // move with sealed history can be of a chat without a compaction provider.
+    let intent = &record.intent;
+    let viewed = (held || intent.elsewhere.is_some())
+        && (intent.border.is_none() || intent.setup.preset.is_some());
     let ready =
-        if matches!(record.phase, Phase::Pending) && (!held || has_installed_view(tx, &cut)?) {
+        if matches!(record.phase, Phase::Pending) && (!viewed || has_installed_view(tx, &cut)?) {
             record.ready
         } else {
             None
@@ -505,6 +540,27 @@ pub(super) fn at_destination(tx: &Connection, reference: &str) -> rusqlite::Resu
         },
     )
     .optional()
+}
+
+/// The moves from other modules whose destinations have started.
+pub(super) fn started_from_elsewhere(
+    tx: &Connection,
+) -> rusqlite::Result<Vec<(Intent, Option<Ready>)>> {
+    let recorded = tx
+        .prepare(
+            "SELECT reply FROM runner_move_reply WHERE op IN (?1,?2,?3,?4)
+             AND json_type(reply,'$.intent.elsewhere')='object'",
+        )?
+        .query_map(
+            params![TRANSLATE, REVERSE, TO_ANTIGRAVITY, TO_PI],
+            decode::<Recorded>,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(recorded
+        .into_iter()
+        .filter(|recorded| matches!(recorded.phase, Phase::Committed))
+        .map(|recorded| (recorded.intent, recorded.ready))
+        .collect())
 }
 
 /// The Pi sessions that moves have staged and no start has committed.

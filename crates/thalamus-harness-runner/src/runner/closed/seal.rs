@@ -258,7 +258,7 @@ pub(in crate::runner) enum ForMove {
     Sealed(SealedThrough),
     /// Messages after `done` up to number `total` still have to be sealed.
     Behind { done: u64, total: u64 },
-    /// The chat has no message that could stay behind.
+    /// Nothing of the chat is closed yet: it moves whole.
     Nothing,
     /// The messages can't be sealed, for this contract reason.
     Unable(&'static str),
@@ -641,7 +641,7 @@ impl Runner {
         reference: &str,
     ) -> Result<ForMove, Refusal> {
         let Some(files) = self.closed_files.get() else {
-            return Ok(ForMove::Nothing);
+            return Ok(ForMove::Unable(reasons::UNSUPPORTED));
         };
         if !self.may_seal(files, reference)? {
             return Ok(ForMove::Unable(reasons::UNSUPPORTED));
@@ -666,10 +666,21 @@ impl Runner {
     }
 
     async fn sealed_now(&self, reference: &str) -> Result<ForMove, Refusal> {
-        let Some(border) = self.closed_border(reference).await? else {
-            return Ok(ForMove::Nothing);
-        };
         let closed = self.store.read(reference, |tx| tx.closed_session())?;
+        let Some(border) = self.closed_border(reference).await? else {
+            // Messages that were sealed once, or that a view cuts off, can't move as if they had
+            // never been closed.
+            let once = closed.as_ref().is_some_and(|closed| {
+                closed.part.reference.is_some()
+                    || !closed.earlier.is_empty()
+                    || !closed.given.is_empty()
+            });
+            return Ok(if once || self.cuts_off(reference)? {
+                ForMove::Unable(reasons::UNSUPPORTED)
+            } else {
+                ForMove::Nothing
+            });
+        };
         let part = closed.as_ref().map(|closed| &closed.part);
         if part.is_some_and(|part| part.damaged.is_some()) {
             return Ok(ForMove::Unable(reasons::DAMAGED));
@@ -706,6 +717,19 @@ impl Runner {
             }
         }
         Ok((history.first > 1).then(|| history.first - 1))
+    }
+
+    /// Whether the applied view has a cut, or the chat came here behind the cut of a view that
+    /// still waits.
+    fn cuts_off(&self, reference: &str) -> Result<bool, Refusal> {
+        let Some(compaction) = self.compaction() else {
+            return Ok(false);
+        };
+        let views = compaction.sessions.views(reference);
+        let views = views.map_err(|error| Refusal::transient(&error))?;
+        let applied = views.applied.as_ref();
+        Ok(views.moved.is_some()
+            || applied.is_some_and(|view| crate::neutral::views::cut_through(view).is_some()))
     }
 
     /// The message at the cut that the chat's requests are rendered from.

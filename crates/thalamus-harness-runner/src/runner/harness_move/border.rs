@@ -11,7 +11,24 @@ use crate::neutral::views::cut_through;
 use crate::runner::compaction::before::Line;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use thalamus_harness_archive::SealedPart;
 pub use thalamus_harness_archive::SealedThrough as Border;
+
+/// Stands for the border of a chat of which nothing is closed yet, so that it moves like every
+/// other chat with sealed history: its messages in use start after number 0. It exists only
+/// while the chat moves. The new session has no border, and no list or answer shows it.
+pub(super) fn start() -> Border {
+    Border::new(0, "", 0)
+}
+
+pub(super) fn is_start(border: &Border) -> bool {
+    border.ordinal == 0
+}
+
+/// Where the messages in use begin after `parts`, which can be none.
+pub(super) fn after_parts(parts: &[SealedPart]) -> Border {
+    parts.last().map_or_else(start, |last| last.through.clone())
+}
 
 /// What a destination whose messages start after a border keeps of its move. It is a chat
 /// like any other whose harness has written a compaction marker: the move's
@@ -161,9 +178,18 @@ impl Runner {
         line: &Line,
         border: &Border,
     ) -> Result<u64, Refusal> {
+        let own = self.border_of(reference, head.first)?;
+        if is_start(border) {
+            // The index has to hold the chat from its first message.
+            return if own.is_none() && head.first == 1 {
+                Ok(head.first)
+            } else {
+                Err(mismatch())
+            };
+        }
         // Nothing was sealed since the chat moved here: the border's message isn't in this
         // index, but the session remembers it.
-        if let Some(own) = self.border_of(reference, head.first)? {
+        if let Some(own) = own {
             if own.ordinal == border.ordinal {
                 return if own == *border {
                     Ok(head.first)
@@ -273,9 +299,13 @@ impl Runner {
                 "the border must lie before the tool group that holds the applied view's cut",
             )
         };
-        let (cut_at, cut) = self
-            .view_cut(reference, head, &line)?
-            .ok_or_else(past_cut)?;
+        let cut = self.view_cut(reference, head, &line)?;
+        if is_start(border) {
+            // A cut means that something is closed, and then a border has to say what. Nothing
+            // comes before the first message, so no tool group is split.
+            return cut.map_or(Ok(()), |_| Err(past_cut()));
+        }
+        let (cut_at, cut) = cut.ok_or_else(past_cut)?;
         // Nothing of the source's own is cut yet when its view still cuts at the border it
         // moved here with, and that border may be used again.
         let uncut = cut_at.is_none() && cut == border.ordinal;

@@ -13,9 +13,9 @@ use std::path::Path;
 /// The most bytes one page holds, and the most a reader may ask for.
 pub const PAGE_MAX: u64 = 1 << 20;
 
-pub(super) const PACKAGE: &str = "package.jsonl";
+pub(in crate::runner::harness_move) const PACKAGE: &str = "package.jsonl";
 pub(super) const LIST: &str = "media.jsonl";
-pub(super) const MEDIA: &str = "media";
+pub(in crate::runner::harness_move) const MEDIA: &str = "media";
 
 /// One media reference of the package, as `media.jsonl` lists it.
 #[derive(Debug, Deserialize, PartialEq, Serialize)]

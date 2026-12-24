@@ -47,13 +47,16 @@ Its delivery modes use `turn_system`, not `turn_system_cleared`.
 Every host's description also carries a `harness_move` member (llm-runner §9.29). It
 lists the moves between this runner's own harnesses that the module makes with its
 `harness_move` operations: OpenCode 2 to Claude Code and back, and OpenCode 2 or Claude
-Code to Antigravity. Its `exports` and `imports` lists are empty, because no move here
-goes through another runner's package. Agent Coordination offers a destination harness
-only when the pair is listed.
+Code to Antigravity. Its `exports` and `imports` lists are empty unless the deployment
+keeps sealed history: only then a chat goes to another runner or comes from one, as a
+package. Agent Coordination offers a destination harness only when the pair is listed.
 
 While the deployment keeps sealed history (`closed_history.enabled`), the description
-also carries `sealed_history: {store: "thalamus-harness", reads: ["thalamus-harness"]}`
-with its group, and lists `harness_move.freeze`, `harness_move.export`,
+also carries `sealed_history: {store: "thalamus-harness", reads: ["thalamus-harness", "broca"]}`
+with its group: it also opens the sealed files that Model Runner wrote. `exports` and
+`imports` then name OpenCode 2, Claude Code, Pi and Antigravity
+([both answers as recorded](../crates/thalamus-harness-module/test-vectors/thalamus-sealed-history-describe-v1/)).
+It lists `harness_move.freeze`, `harness_move.export`,
 `harness_move.import`, `harness_move.abort`, `harness_move.package_page`,
 `harness_move.media_page`, `harness_move.release_package`, `sealed_history.leave`,
 `sealed_history.release_part` and `session.install_view`. They serve the pairs in `within`,

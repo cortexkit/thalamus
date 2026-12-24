@@ -918,16 +918,32 @@ refuse these two as a source. A model's signed reasoning is kept only when Anthr
 the new session uses the same model. All other reasoning, and every part that a harness has no
 place for, stays behind and is named in the list with an empty `to`.
 
+A chat also goes to another module's runner and comes from one, always in a package. For a
+chat that comes, the module opens its own route to the other one's `llm-runner/v1` role and
+reads the package and its media in pages into a private folder. Every page is checked against
+its digest, and the whole against the size and digest in the request, which are also the most
+that is ever written. A package file has at most 64 MiB. The folder is deleted when the import
+is over, however it ended. While the other module is away, the import is refused
+`harness_move_source_unavailable` and can be repeated. No session is locked while it is asked.
+
+Both runners' sealed parts can alternate in one chat. After a time at the other runner this
+module begins a part of its own.
+
+A chat of which nothing is closed yet has an empty list of parts. Its package holds every
+message, its move list has no `sealed_through`, and the new session starts at number 1 with no
+part. It doesn't depend on sealed history before its first move with a part. A chat whose view
+already cuts, but so early that no message can stay behind, can't be sealed.
+
 | Call | Route | What it does |
 |---|---|---|
 | `harness_move.freeze` with `move_id` | source | While messages before the border are still to be sealed it answers `sealing: {done, total}` and holds nothing. The first answer without `sealing` takes the hold. `idle: true` comes with the parts and `fits`, and without `sealed` when the chat's messages can't be sealed. A chat that already depends on its parts is then refused `sealed_history_unavailable`, and stays held until the abort. |
-| `harness_move.export` | source | Writes the move's package. For another runner as `reader` it holds the messages after the border and their media. For this module it does so when the chat is on Antigravity or Pi. From OpenCode 2 and Claude Code it is then a header with the parts and no entries, because the import reads the source itself; its `through` is then the border. |
+| `harness_move.export` | source | Writes the move's package. For another runner as `reader` it holds the messages after the border and their media. For this module it does so when the chat is on Antigravity or Pi. From OpenCode 2 and Claude Code it is then a header with the parts and no entries, because the import reads the source itself; its `through` is then the border. With an empty list of parts it holds every message for every reader. The header names the session (`source.session`), the highest part number the chat ever gave (`tag_floor`), and the compaction provider with its preset and the view that applies now (`compaction`). |
 | `harness_move.package_page`, `harness_move.media_page` | any | Read the package in pages. Only the module that the export named as `reader` and the chat's owner may. |
-| `harness_move.import` | destination | Checks the package, opens every part, then stages the destination as `harness_move.translate` does, from the package's messages when it has any. A package or photo that isn't as it was exported is refused `harness_move_package_invalid`. `session_name` is required for every harness and is the route's session; the harness's own id for the session is another one. `list` still has the form described above, for the messages after the border. A package of another runner is refused `harness_move_source_unavailable`. |
-| `session.install_view` | destination | Installs the first view, version 1, on the staged session, and answers its `{version, checksum}`. `tag_checkpoint` may be left out; otherwise it has to be the highest part number the chat ever gave. The view cuts where the translation did, at the last message, or at the border: then every message that moved is in use. The same view gets the same answer again. |
+| `harness_move.import` | destination | Checks the package, opens every part, then stages the destination as `harness_move.translate` does. The messages come from the harness when the chat leaves OpenCode 2 or Claude Code here, and otherwise from the package. A package or photo that isn't as it was exported is refused `harness_move_package_invalid`. `session_name` is required for every harness and is the route's session; the harness's own id for the session is another one. `list` still has the form described above, for the messages after the border. For a package of another runner the route needs the scope of the agent with its folder, because this module has no record of the old session. Without a compaction provider in the package the answer has no `list`, and the new session starts without a first view. |
+| `session.install_view` | destination | Installs the first view, version 1, on the staged session, and answers its `{version, checksum}`. `tag_checkpoint` may be left out; otherwise it has to be the highest part number the chat ever gave. The view cuts where the translation did, at the last message, or at the border: then every message that moved is in use. It needs no cut when the chat has no part. The same view gets the same answer again. |
 | `harness_move.abort` with `move_id` | both | On the source's route it drops the staged chat, the package and the hold. On the destination's it drops the staged chat only. After the start it is refused `harness_move_started`. |
 | `harness_move.release_package` | any | Deletes a package. One that nobody releases is deleted after 24 hours. |
-| `sealed_history.leave` | source | Answers `{}` once the destination has started. |
+| `sealed_history.leave` | source | Answers `{}` once the destination has started. For a chat that went to another runner, whose start this module doesn't see, the call itself leaves the session. It has to name the move that exported the package. |
 | `sealed_history.release_part` | any | Deletes a part and every session whose messages it holds, once the chat has left them all. |
 
 A final answer is kept under its `request_key`, so a repeated call gets it again, also after a
@@ -945,7 +961,8 @@ Pi still runs on the file, and is refused `unavailable` while one might.
 The destination's start leaves the source for good. From then on it refuses every operation
 as `session_left`, except `session.send_status`, `run.status`, `run.result` and
 `role.describe`, and it doesn't expire. `session.release` is refused `sealed_part_in_use`
-while the part holds messages of the session.
+while the part holds messages of the session. A session that left no message in a part can be
+released.
 
 A closed message is served as Model Runner serves its own. `session.read` and raw
 `session.history` follow the asked `media` mode for it too, and every member that names a part

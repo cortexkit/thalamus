@@ -117,6 +117,27 @@ async fn source_rig(shape: Shape, rows: Vec<Value>) -> Rig {
     Rig::with_hosts(shape, rows, &[Shape::Opencode2, Shape::ClaudeCode]).await
 }
 
+/// A frozen-ready source holding `rows`, of which nothing was ever summarized.
+pub(super) async fn uncut_source_of(shape: Shape, rows: Vec<Value>) -> Rig {
+    let mut rig = source_rig(shape, rows).await;
+    let (system, tools) = surface();
+    rig.index();
+    rig.step(&system, &tools).await;
+    make_movable(&rig);
+    rig
+}
+
+/// A frozen-ready source holding `rows`, whose plan never named a compaction provider. How its
+/// messages are stored depends on that, so it is said before the first one is.
+pub(super) async fn unprovided_source_of(shape: Shape, rows: Vec<Value>) -> Rig {
+    let mut rig = source_rig(shape, rows).await;
+    rig.rewrite(|session| session.compaction = None);
+    rig.restart();
+    rig.index();
+    make_movable(&rig);
+    rig
+}
+
 /// A frozen-ready source holding `rows`, whose applied view cuts through the row `kept`
 /// rows before the newest.
 pub(super) async fn source_of(shape: Shape, rows: Vec<Value>, kept: usize) -> Rig {

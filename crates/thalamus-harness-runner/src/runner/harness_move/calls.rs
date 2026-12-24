@@ -11,10 +11,11 @@
 //! ([`Runner::closed_files`]). Without it each of these requests gets the answer it always got.
 
 use super::{
-    app::admit_session_route, files, first_view, invalid, moving, package, source, state,
+    app::admit_session_route, border, files, first_view, invalid, moving, package, source, state,
     unavailable, waiting::Waiting, Direction, Refusal, Runner, Translate, ABORT, ANTIGRAVITY,
     CLAUDE_CODE, FREEZE, OPENCODE2,
 };
+use crate::private_fs;
 use crate::runner::{
     closed::seal::ForMove,
     host::PI,
@@ -30,20 +31,23 @@ use cortexkit_role_compaction::read::Role;
 use cortexkit_role_llm_runner::{
     awaits::RunAwaits,
     errors::{self, SealedHistoryRefusal},
-    harness_move::{Encoder, Header, MediaTotals, Model, Source, Through},
+    harness_move::{
+        valid_harness_name, Compaction, Decoder, Encoder, Header, MediaTotals, Model, Source,
+        Through,
+    },
     live::run_reasons::SPEND_LIMIT,
     ops,
     run::RunReason,
     sealed::{
         check_parts, check_successor, ExportAnswer, ExportMedia, ExportRequest, FreezeAnswer,
-        FreezeRequest, FreezeSealedAnswer, FreezeThrough, ImportAnswer, ImportRequest,
-        LeaveRequest, ReleasePartRequest, SealedPart, SealedParts, SealingProgress,
+        FreezeRequest, FreezeSealedAnswer, FreezeThrough, ImportReply, ImportRequest, LeaveRequest,
+        ReleasePartRequest, SealedPart, SealedParts, SealingProgress,
     },
     send::delivered_as,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{path::PathBuf, time::Duration};
+use std::{io::BufReader, path::PathBuf, time::Duration};
 use subc_protocol::Principal;
 use thalamus_harness_support::MODULE_ID;
 
@@ -122,7 +126,7 @@ fn leaves_in_package(harness: &str) -> bool {
     matches!(harness, ANTIGRAVITY | PI)
 }
 
-fn package_invalid(reason: &str) -> Refusal {
+pub(super) fn package_invalid(reason: &str) -> Refusal {
     Refusal::new(
         errors::HARNESS_MOVE_PACKAGE_INVALID,
         "the package isn't the one that the source exported",
@@ -134,6 +138,14 @@ fn package_gone() -> Refusal {
     Refusal::new(
         errors::HARNESS_MOVE_PACKAGE_GONE,
         "the package was released, or its move was aborted",
+        None,
+    )
+}
+
+pub(super) fn started() -> Refusal {
+    Refusal::new(
+        errors::HARNESS_MOVE_STARTED,
+        "the new session has started; the move can only go forward",
         None,
     )
 }
@@ -279,7 +291,7 @@ pub async fn serve(
     match operation {
         ops::HARNESS_MOVE_EXPORT => runner.export_move(binding, params).await,
         ops::HARNESS_MOVE_IMPORT => runner.import_move(binding, params).await,
-        ops::SEALED_HISTORY_LEAVE => runner.leave_move(binding, params),
+        ops::SEALED_HISTORY_LEAVE => runner.leave_move(binding, params).await,
         _ => Err(invalid("unknown harness_move method")),
     }
 }
@@ -367,7 +379,13 @@ impl Runner {
     /// Whether the chat needs its sealed parts: it changed its harness with them, so that its
     /// older messages are nowhere else.
     pub(in crate::runner) fn depends_on_sealed(&self, reference: &str) -> Result<bool, Refusal> {
-        Ok(self.store.read(reference, |tx| tx.border())?.is_some())
+        Ok(self.store.read(reference, |tx| {
+            // A move that left nothing behind gave no parts, and the chat is still whole here.
+            let given = tx
+                .closed_session()?
+                .is_some_and(|closed| !closed.given.is_empty());
+            Ok(given || tx.border()?.is_some())
+        })?)
     }
 
     async fn freeze_for_move(&self, binding: &Binding, params: Value) -> Result<Value, Refusal> {
@@ -461,9 +479,9 @@ impl Runner {
             None if depends => return Err(required()),
             None => {}
             Some(sealed) => {
+                // It can be another runner's harness. The export then names its reader.
                 let to = &sealed.to.harness;
-                let direction = Direction::for_target(to).map_err(|_| unsupported(to))?;
-                if direction.target() == session.harness {
+                if !valid_harness_name(to) || *to == session.harness {
                     return Err(unsupported(to));
                 }
             }
@@ -508,7 +526,11 @@ impl Runner {
                 // The last turn moved the border on.
                 ForMove::Behind { .. } => return self.not_idle(reference, &session),
                 ForMove::Unable(reason) if depends => return Err(cannot_seal(reason)),
-                ForMove::Unable(_) | ForMove::Nothing => None,
+                ForMove::Unable(_) => None,
+                ForMove::Nothing => Some(FreezeSealedAnswer::new(
+                    Vec::new(),
+                    self.fits(reference, sealed.input_limit).await?,
+                )),
                 ForMove::Sealed(border) => Some(FreezeSealedAnswer::new(
                     self.parts_through(reference, &border)?,
                     self.fits(reference, sealed.input_limit).await?,
@@ -521,6 +543,7 @@ impl Runner {
         let frozen = Frozen {
             through: answer.through.clone(),
             sealed,
+            exported_to: None,
         };
         let now = self.now();
         let mut outdated = None;
@@ -742,7 +765,7 @@ impl Runner {
         let (Some(found), false) = (found, busy) else {
             return Err(not_frozen());
         };
-        let frozen = found.frozen.ok_or_else(not_frozen)?;
+        let mut frozen = found.frozen.ok_or_else(not_frozen)?;
         let newest = self.newest(reference).await?;
         let Some(through) = newest
             .clone()
@@ -750,9 +773,9 @@ impl Runner {
         else {
             return Err(source_advanced(newest.as_ref()));
         };
-        let sealed = match frozen.sealed {
+        let sealed = match &frozen.sealed {
             _ if !request.sealed => None,
-            Some(sealed) => Some(SealedParts::new(sealed.parts)),
+            Some(sealed) => Some(SealedParts::new(sealed.parts.clone())),
             None => return Err(cannot_seal(errors::sealed_part_reasons::UNSUPPORTED)),
         };
         let model = self
@@ -761,9 +784,29 @@ impl Runner {
             .ok_or_else(|| unavailable("the session has no model"))?;
         let model = Model::new(model.provider, model.model);
         let now = self.now();
+        let told = match &sealed {
+            Some(sealed) => {
+                let border = border::after_parts(&sealed.parts);
+                let told = self.told_list(reference, &session, &border, request);
+                Some(told.await?)
+            }
+            None => None,
+        };
         let written = match sealed {
-            Some(sealed) if request.reader == MODULE_ID && !leaves_in_package(&session.harness) => {
-                self.write_header(&found.cut, reference, &session.harness, model, sealed, now)?
+            // A chat without a part goes whole into the package, whoever reads it.
+            Some(sealed)
+                if request.reader == MODULE_ID
+                    && !leaves_in_package(&session.harness)
+                    && !sealed.parts.is_empty() =>
+            {
+                let source = Source::new(
+                    MODULE_ID.into(),
+                    session.harness.clone(),
+                    reference.to_owned(),
+                    model,
+                )
+                .with_session(&session.session);
+                self.write_header(&found.cut, source, sealed, told.clone(), now)?
             }
             sealed => {
                 let border = sealed
@@ -775,6 +818,7 @@ impl Runner {
                     model,
                     through: Through::new(through.mid, through.source_entry),
                     sealed,
+                    list: told.clone(),
                     summary: None,
                     created_at_ms: i64::try_from(now).unwrap_or(i64::MAX),
                 };
@@ -782,6 +826,15 @@ impl Runner {
                 package::write(self, reference, border.as_ref(), facts, &folder).await?
             }
         };
+        let view_now = self.told_compaction(reference, &session)?;
+        // The header says which view applied while the messages were read. A view that changed
+        // meanwhile could name others.
+        if told.is_some_and(|told| told.compaction != view_now) {
+            self.remove_package_files(&found.cut)?;
+            return Err(Refusal::transient(
+                "the chat's view changed while the package was written",
+            ));
+        }
         let media = (written.media.count, written.media.bytes);
         let package = Package {
             id: written.package_id.clone(),
@@ -793,10 +846,14 @@ impl Runner {
             media,
             created_at: now,
         };
+        frozen.exported_to = Some(request.reader.clone()).filter(|reader| reader != MODULE_ID);
         self.store
             .cuts
             .db
-            .with_conn_fenced(|tx| sealed_moves::put_package(tx, &package))
+            .with_conn_fenced(|tx| {
+                sealed_moves::set_frozen(tx, &package.cut, &frozen)?;
+                sealed_moves::put_package(tx, &package)
+            })
             .map_err(unavailable)?;
         Ok(ExportAnswer::new(
             written.package_id,
@@ -812,30 +869,25 @@ impl Runner {
     fn write_header(
         &self,
         cut: &str,
-        reference: &str,
-        harness: &str,
-        model: Model,
+        source: Source,
         sealed: SealedParts,
+        told: Option<package::ListTold>,
         now: u64,
     ) -> Result<package::Written, Refusal> {
         let id = format!("pkg_{}", uuid::Uuid::new_v4().simple());
         let border = &sealed.parts.last().ok_or_else(not_frozen)?.through;
         // The destination reads the messages in use from the source itself, so the package has
         // none and ends at the border.
-        let header = Header::new(
+        let mut header = Header::new(
             id.clone(),
-            Source::new(
-                MODULE_ID.into(),
-                harness.to_owned(),
-                reference.to_owned(),
-                model,
-            ),
+            source,
             Through::new(border.mid.clone(), border.ordinal),
             0,
             MediaTotals::new(0, 0),
             i64::try_from(now).unwrap_or(i64::MAX),
         )
         .with_sealed(sealed);
+        package::tell(&mut header, told);
         let bytes = Encoder::new(Vec::new(), header)
             .and_then(Encoder::finish)
             .map_err(unavailable)?;
@@ -852,6 +904,52 @@ impl Runner {
         })
     }
 
+    /// What a package after `border` says for the move list: the numbers go on from the same
+    /// floor as those of a move between this runner's own harnesses.
+    async fn told_list(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        border: &super::Border,
+        request: &ExportRequest,
+    ) -> Result<package::ListTold, Refusal> {
+        let told = package::ListTold {
+            tag_floor: self.move_floor(reference, session, Some(border))?,
+            compaction: self.told_compaction(reference, session)?,
+        };
+        let cuts = told
+            .compaction
+            .as_ref()
+            .is_some_and(|item| item.view.is_some());
+        // This runner's own import makes the same check. Another one can't: it doesn't know
+        // where the messages that it wasn't given stand.
+        if cuts && request.reader != MODULE_ID {
+            let head = self
+                .store
+                .snapshot(reference, |tx| super::Head::read_source(tx, None))??;
+            self.check_border(reference, &head, border).await?;
+        }
+        Ok(told)
+    }
+
+    /// The chat's compaction provider, its preset and the view that applies now. One that waits
+    /// isn't told: no request went out under it.
+    fn told_compaction(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+    ) -> Result<Option<Compaction>, Refusal> {
+        let (Some(item), Some(compaction)) = (&session.compaction, self.compaction()) else {
+            return Ok(None);
+        };
+        let views = compaction.sessions.views(reference).map_err(unavailable)?;
+        let told = Compaction::new(&item.provider, &item.preset);
+        Ok(Some(match &views.applied {
+            Some(view) => told.with_view(serde_json::to_value(view).map_err(unavailable)?),
+            None => told,
+        }))
+    }
+
     /// Where the package of the move that `cut` holds is.
     fn package_folder(&self, cut: &str) -> Result<PathBuf, Refusal> {
         Ok(self
@@ -861,7 +959,7 @@ impl Runner {
             .join(PACKAGE_FOLDER))
     }
 
-    fn remove_package_files(&self, cut: &str) -> Result<(), Refusal> {
+    pub(super) fn remove_package_files(&self, cut: &str) -> Result<(), Refusal> {
         let folder = self.package_folder(cut)?;
         package::remove(&folder)?;
         // Both folders go when nothing else is in them.
@@ -1023,7 +1121,7 @@ impl Runner {
         &self,
         binding: &Binding,
         request: &ImportRequest,
-    ) -> Result<ImportAnswer, Refusal> {
+    ) -> Result<ImportReply, Refusal> {
         let direction = Direction::for_target(&request.to).map_err(|_| unsupported(&request.to))?;
         if binding.harness() != direction.target() {
             return Err(Refusal::invalid("to"));
@@ -1036,17 +1134,14 @@ impl Runner {
         {
             return Err(Refusal::invalid("session_name"));
         }
-        if request.package.runner_module != MODULE_ID {
-            return Err(Refusal::new(
-                errors::HARNESS_MOVE_SOURCE_UNAVAILABLE,
-                "this runner can't read another runner's packages yet",
-                None,
-            ));
-        }
+        // A whole chat without sealed parts isn't imported yet, from no runner.
         let Some(sealed) = &request.sealed else {
             return Err(unsupported(&request.to));
         };
-        let (package, found, frozen) = self.exported(binding, request)?;
+        if request.package.runner_module != MODULE_ID {
+            return staged_list(self.import_elsewhere(binding, request, sealed).await?);
+        }
+        let (source, package, found, frozen) = self.exported(binding, request)?;
         let exported = frozen.sealed.ok_or_else(package_gone)?.parts;
         if sealed.parts != exported || check_parts(&sealed.parts).is_err() {
             return Err(package_invalid("sealed_mismatch"));
@@ -1056,17 +1151,16 @@ impl Runner {
         let Some(through) = newest.clone().filter(|_| newest == frozen.through) else {
             return Err(source_advanced(newest.as_ref()));
         };
-        let border = sealed
-            .parts
-            .last()
-            .ok_or_else(package_gone)?
-            .through
-            .clone();
-        // A package with entries is the source. One without them only says where the move starts,
-        // and the messages are read from the harness.
+        // For most harnesses the package only says where the move starts, and the messages are
+        // read from the harness, also when the package has them.
         let folder = self.package_folder(&package.cut)?;
-        let entries = (package.entries > 0).then(|| source::Package {
-            file: folder.join(PACKAGE_FILE),
+        let file = folder.join(PACKAGE_FILE);
+        let header = private_fs::open_regular(&file).map_err(unavailable)?;
+        let header = Decoder::new(BufReader::new(header)).map_err(source::broken)?;
+        let list = source::ListFacts::of(header.header())?;
+        let entries = leaves_in_package(&source.harness).then(|| source::Package {
+            cut: 0,
+            file,
             folder,
             sha256: package.sha256,
             id: package.id,
@@ -1086,10 +1180,13 @@ impl Runner {
                     session_name: Some(name.clone()),
                     through_mid: Some(through.mid),
                     dry_run: false,
-                    border: Some(border),
+                    border: Some(border::after_parts(&sealed.parts)),
                 },
                 true,
-                entries,
+                Some(&super::Import {
+                    list,
+                    package: entries,
+                }),
             )
             .await?;
         staged_list(staged)
@@ -1101,7 +1198,7 @@ impl Runner {
         &self,
         binding: &Binding,
         request: &ImportRequest,
-    ) -> Result<(Package, SealedMove, Frozen), Refusal> {
+    ) -> Result<(SessionRecord, Package, SealedMove, Frozen), Refusal> {
         let (package, found) = self.store.read("", |tx| {
             let package = sealed_moves::package(tx.tx, &request.package.package_id)?;
             let found = match &package {
@@ -1116,7 +1213,7 @@ impl Runner {
         if self.is_expired(&package) {
             return Err(package_gone());
         }
-        self.movable(binding, &found.source)?;
+        let source = self.movable(binding, &found.source)?;
         if found.move_id != request.move_id {
             return Err(package_invalid("move_mismatch"));
         }
@@ -1131,11 +1228,11 @@ impl Runner {
         }
         files::verified(&file, &package.sha256).map_err(|_| package_invalid("digest_mismatch"))?;
         let frozen = found.frozen.clone().ok_or_else(package_gone)?;
-        Ok((package, found, frozen))
+        Ok((source, package, found, frozen))
     }
 
     /// Open every part as it is named, and look at its first and its last message.
-    async fn open_parts(&self, parts: &[SealedPart]) -> Result<(), Refusal> {
+    pub(super) async fn open_parts(&self, parts: &[SealedPart]) -> Result<(), Refusal> {
         for part in parts {
             let unreadable = |reason: &str| {
                 refusal(
@@ -1172,6 +1269,8 @@ impl Runner {
         if let Some(answer) = self.replay(&asked)? {
             return Ok(answer);
         }
+        self.abort_elsewhere(binding, &route, &request.move_id)
+            .await?;
         let found = self
             .store
             .read("", |tx| sealed_moves::by_move(tx.tx, &request.move_id))?;
@@ -1188,13 +1287,6 @@ impl Runner {
     /// Drop the staged destination of `found` and, at its source, also the packages and the
     /// freeze.
     async fn undo_move(&self, found: &SealedMove, at_source: bool) -> Result<(), Refusal> {
-        let started = || {
-            Refusal::new(
-                errors::HARNESS_MOVE_STARTED,
-                "the new session has started; the move can only go forward",
-                None,
-            )
-        };
         if found.left {
             return Err(started());
         }
@@ -1220,7 +1312,7 @@ impl Runner {
         Ok(())
     }
 
-    fn leave_move(&self, binding: &Binding, params: Value) -> Result<Value, Refusal> {
+    async fn leave_move(&self, binding: &Binding, params: Value) -> Result<Value, Refusal> {
         const METHOD: &str = ops::SEALED_HISTORY_LEAVE;
         let request: LeaveRequest = strict(params)?;
         length("move_id", &request.move_id, 128)?;
@@ -1230,7 +1322,10 @@ impl Runner {
             return Ok(answer);
         }
         self.movable(binding, &reference)?;
-        let outcome = self.leave_source(&reference, &request);
+        let outcome = match self.leave_source(&reference, &request) {
+            Err(_) if self.leave_for_another(&reference, &request.move_id).await? => Ok(json!({})),
+            outcome => outcome,
+        };
         if outcome.is_ok() {
             self.stop_left(&reference);
         }
@@ -1282,7 +1377,7 @@ fn source_advanced(newest: Option<&FreezeThrough>) -> Refusal {
 
 /// The answer to an import, from what staging the destination answers. The only place that
 /// says which move list the compaction provider reads.
-fn staged_list(staged: Value) -> Result<ImportAnswer, Refusal> {
+fn staged_list(staged: Value) -> Result<ImportReply, Refusal> {
     serde_json::from_value(staged).map_err(unavailable)
 }
 

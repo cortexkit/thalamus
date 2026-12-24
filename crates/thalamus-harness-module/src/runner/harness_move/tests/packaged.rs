@@ -286,6 +286,7 @@ pub(super) async fn leaving(harness: &'static str, rows: Vec<Value>, kept: usize
         claude: Vec::new(),
         antigravity: (harness == ANTIGRAVITY).then(|| (rig.key.clone(), rig.host.clone())),
         clock: Arc::new(std::sync::atomic::AtomicU64::new(rig.runner.now())),
+        other: Arc::default(),
     };
     let project = world.root().join("project");
     std::fs::create_dir_all(&project).unwrap();

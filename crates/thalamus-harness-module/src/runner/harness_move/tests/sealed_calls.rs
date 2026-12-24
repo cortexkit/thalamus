@@ -72,6 +72,8 @@ struct Moves {
     pi: Arc<Mutex<Vec<PathBuf>>>,
     /// Whether a Pi can't be shown to have ended.
     pi_runs: Arc<AtomicBool>,
+    /// Whether OpenCode takes an import and never answers.
+    opencode_hangs: Arc<AtomicBool>,
 }
 
 #[async_trait::async_trait]
@@ -93,6 +95,9 @@ impl MoveHosts for Moves {
         before_send: BeforeImport<'_>,
     ) -> Result<(), Refusal> {
         before_send()?;
+        while self.opencode_hangs.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         let body = serde_json::from_reader(file).unwrap();
         self.opencode
             .lock()
@@ -411,6 +416,8 @@ struct World {
     /// The session on Antigravity and its rows, which the runner reads from the agent's store.
     antigravity: Option<(String, Arc<WindowHost>)>,
     clock: Arc<std::sync::atomic::AtomicU64>,
+    /// Another module's runner on this computer.
+    other: Arc<elsewhere::OtherRunner>,
 }
 
 impl World {
@@ -456,6 +463,7 @@ impl World {
             runner.store.install_test_reader(session, Arc::new(reader));
         }
         runner.set_harness_move_root(self.root());
+        runner.set_package_source(self.other.clone());
         if self.sealed {
             runner.set_closed_files(ClosedFiles::new(
                 &self.root().join("closed-history"),
@@ -468,13 +476,20 @@ impl World {
 
 /// A chat with an applied cut, and its computer.
 async fn world(shape: Shape, rows: Vec<Value>, kept: usize) -> (World, Rig) {
-    // The rig counts the ids of every chat from 0, and a chat's ids are unique across its
-    // sessions.
-    let rows = rows
-        .iter()
+    around(source_of(shape, unlike_the_rigs(rows), kept).await).await
+}
+
+/// The rig counts the ids of every chat from 0, and a chat's ids are unique across its
+/// sessions.
+fn unlike_the_rigs(rows: Vec<Value>) -> Vec<Value> {
+    rows.iter()
         .map(|row| serde_json::from_str(&row.to_string().replace("msg_0", "msg_5")).unwrap())
-        .collect();
-    let mut rig = source_of(shape, rows, kept).await;
+        .collect()
+}
+
+/// The world of a chat that `rig` holds.
+async fn around(mut rig: Rig) -> (World, Rig) {
+    let shape = rig.shape;
     let mut harnesses = BTreeMap::new();
     for other in [Shape::Opencode2, Shape::ClaudeCode, Shape::Pi] {
         let listed = if other == shape {
@@ -503,6 +518,7 @@ async fn world(shape: Shape, rows: Vec<Value>, kept: usize) -> (World, Rig) {
             .collect(),
         antigravity: None,
         clock: Arc::new(std::sync::atomic::AtomicU64::new(rig.runner.now())),
+        other: Arc::default(),
     };
     // The harness reads the project folder of a chat it takes over.
     let project = world.root().join("project");
@@ -738,7 +754,9 @@ async fn start(
     imported: &Value,
     first_cut: FirstCut,
 ) -> (Intent, View) {
-    let (intent, ready) = staged(rig);
+    let new = imported["session_ref_new"].as_str().unwrap();
+    let (intent, ready) = rig.runner.test_staged_at(new).unwrap();
+    let ready = ready.unwrap();
     let border = intent.border.clone().unwrap();
     let through = match first_cut {
         FirstCut::Translated => &ready.cut,
@@ -766,6 +784,17 @@ async fn start(
             .unwrap();
         assert_eq!(installed, answer);
     }
+    started(world, rig, imported, intent, view)
+}
+
+/// The second half of [`start`]: the host start itself.
+fn started(
+    world: &mut World,
+    rig: &Rig,
+    imported: &Value,
+    intent: Intent,
+    view: View,
+) -> (Intent, View) {
     let mut session = rig.runner.session(&rig.key).unwrap().unwrap();
     session.harness = intent.setup_target(imported).into();
     session.session = intent.route_name();
@@ -1001,6 +1030,14 @@ fn sealed_parts(frozen: &Value) -> Vec<SealedPart> {
 
 /// Every operation that a left session refuses, and the ones it still answers.
 async fn assert_left(rig: &Rig) {
+    assert_only_answers_what_was(rig).await;
+    let owner = owner_of(rig);
+    let release = dispatch(&rig.runner, &owner, "session.release", json!({})).await;
+    assert_eq!(release.unwrap_err().code, "sealed_part_in_use");
+}
+
+/// The chat has left the session, whoever holds its messages now.
+async fn assert_only_answers_what_was(rig: &Rig) {
     let owner = owner_of(rig);
     let provider = &rig.provider;
     for (binding, method, params) in [
@@ -1055,10 +1092,6 @@ async fn assert_left(rig: &Rig) {
             "{method}: {answer:?}"
         );
     }
-    let refused = dispatch(&rig.runner, &owner, "session.release", json!({}))
-        .await
-        .unwrap_err();
-    assert_eq!(refused.code, "sealed_part_in_use");
 }
 
 /// Nothing goes on for a session that its chat has left: its harness has ended it, and its
@@ -1617,8 +1650,10 @@ async fn an_import_takes_only_what_the_source_exported() {
             Some(json!({"reason": "sealed_mismatch"})),
         ),
         (
+            // This route has no agent and no folder, and this module has no record of another
+            // runner's chat to take them from.
             changed("/package/runner_module", json!("broca")),
-            "harness_move_source_unavailable",
+            "invalid_request",
             None,
         ),
         (
@@ -1804,17 +1839,29 @@ async fn without_sealed_history_a_move_id_is_an_unknown_member() {
         .await
         .unwrap();
     assert_ne!(with, describe);
+    let sealed_describe = with.clone();
     cortexkit_role_llm_runner::describe::check_describe(&with).unwrap();
     assert_eq!(
         with["sealed_history"],
-        json!({"store": "thalamus-harness", "reads": ["thalamus-harness"]})
+        json!({"store": "thalamus-harness", "reads": ["thalamus-harness", "broca"]})
     );
+    // Without sealed history no chat goes to another runner or comes from one.
+    let four = json!([OPENCODE2, CLAUDE_CODE, PI, ANTIGRAVITY]);
+    let moves = with["harness_move"].as_object_mut().unwrap();
+    for direction in ["exports", "imports"] {
+        assert_eq!(describe["harness_move"][direction], json!([]));
+        assert_eq!(
+            moves.insert(direction.into(), json!([])),
+            Some(four.clone())
+        );
+    }
     let within = with["harness_move"]["within"].as_array_mut().unwrap();
     let to_pi = within.split_off(within.len() - 2);
     assert_eq!(
         json!(to_pi),
         json!([{"from": OPENCODE2, "to": PI}, {"from": CLAUDE_CODE, "to": PI}])
     );
+    record_describes(&describe, &sealed_describe);
     // Only these pairs, the group, its member and the operations were added.
     with.as_object_mut().unwrap().remove("sealed_history");
     let groups = with["capabilities"].as_array_mut().unwrap();
@@ -1822,6 +1869,32 @@ async fn without_sealed_history_a_move_id_is_an_unknown_member() {
     let ops = with["majors"][0]["ops"].as_array_mut().unwrap();
     ops.truncate(describe["majors"][0]["ops"].as_array().unwrap().len());
     assert_eq!(with, describe);
+}
+
+/// The two answers as other modules read them. With `THALAMUS_DESCRIBE_SAMPLE_DIR` they are
+/// written there instead of compared.
+fn record_describes(without: &Value, with: &Value) {
+    let samples = [
+        (
+            "without-sealed-history.json",
+            without,
+            include_str!("../../../../test-vectors/thalamus-sealed-history-describe-v1/without-sealed-history.json"),
+        ),
+        (
+            "with-sealed-history.json",
+            with,
+            include_str!("../../../../test-vectors/thalamus-sealed-history-describe-v1/with-sealed-history.json"),
+        ),
+    ];
+    for (name, answer, recorded) in samples {
+        if let Some(folder) = std::env::var_os("THALAMUS_DESCRIBE_SAMPLE_DIR") {
+            let text = serde_json::to_string_pretty(answer).unwrap();
+            std::fs::write(Path::new(&folder).join(name), format!("{text}\n")).unwrap();
+            continue;
+        }
+        let recorded: Value = serde_json::from_str(recorded).unwrap();
+        assert_eq!(*answer, recorded, "{name}");
+    }
 }
 
 /// A file of the contract's recorded samples.
@@ -1904,10 +1977,25 @@ async fn the_answers_have_the_contracts_recorded_members() {
     let header = serde_json::to_value(decoder.header()).unwrap();
     decoder.finish().unwrap();
     assert_eq!(header["sealed"]["parts"], frozen["sealed"]["parts"]);
-    let recorded = recorded("export-empty-package.jsonl").as_bytes();
+    let recorded = recorded("export-package-compaction.jsonl").lines().next();
     let (mut ours, mut theirs) = (BTreeSet::new(), BTreeSet::new());
+    let mut header = header;
+    // The recorded view has no edits. Their form belongs to the compaction contract.
+    let edits = header["compaction"]["view"]["edits"]
+        .as_array_mut()
+        .unwrap();
+    assert!(!edits.is_empty());
+    edits.clear();
+    // The recorded package doesn't name its session, which the contract asks for since.
+    let source = header["source"].as_object_mut().unwrap();
+    let named = &rig.runner.session(&rig.key).unwrap().unwrap().session;
+    assert_eq!(source.remove("session"), Some(json!(named)));
     members(&header, "", &mut ours);
-    members(&serde_json::from_slice(recorded).unwrap(), "", &mut theirs);
+    members(
+        &serde_json::from_str(recorded.unwrap()).unwrap(),
+        "",
+        &mut theirs,
+    );
     assert_eq!(ours, theirs);
     let imported = call(
         &rig.runner,
@@ -2302,6 +2390,8 @@ async fn a_moved_chat_starts_under_its_name_and_the_harnesss_own_id() {
 #[path = "sealed_beside.rs"]
 mod beside;
 
+#[path = "sealed_calls_elsewhere.rs"]
+mod elsewhere;
 #[path = "left_out.rs"]
 mod left_out;
 #[path = "packaged.rs"]

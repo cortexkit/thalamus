@@ -16,7 +16,8 @@ pub struct Translation<'a> {
     pub newest: &'a str,
     pub ordinal: u64,
     pub numbers: crate::runner::store::message_numbers::Numbers,
-    /// Set when only the messages after a border moved.
+    /// Set when the messages moved in use: those after a border, or all of them when it has
+    /// the number 0.
     pub border: Option<AfterBorder>,
     /// What stands beside the moved messages, for a move after a border.
     pub messages: &'a [MovedMessage],
@@ -190,6 +191,8 @@ fn seed_tables(
     };
     let mut views = match seed.border {
         None => Views::seeded_move(seed.moved),
+        // Nothing of the chat was closed, so it is whole here, like a chat that never moved.
+        Some(after) if after.border.ordinal == 0 => Views::default(),
         Some(after) => Views {
             marker: after.marker.map(|id| Marker {
                 version: 0,

@@ -862,15 +862,21 @@ impl Views {
         })
     }
 
+    /// Whether the session's messages came here in use and with their own numbers: after a
+    /// border, or all of them when nothing of the chat was closed. Any other move brought its
+    /// history behind a cut ([`Self::moved`]).
+    pub fn moved_in_use(&self) -> bool {
+        self.translated_seed.is_some() && (self.border.is_some() || self.moved.is_none())
+    }
+
     /// The number the parts after message `through` start above, when it is the newest
-    /// message a move brought here after a border. The chat may have given higher numbers
+    /// message a move brought here in use. The chat may have given higher numbers
     /// than its messages still carry, to one an undo removed or to texts that became one
     /// part here, and no new part may take one of them again.
     pub fn resumes_above(&self, through: &str) -> Option<u64> {
-        self.border.as_ref()?;
         self.translated_seed
             .as_ref()
-            .filter(|seed| seed.tail_mid == through)
+            .filter(|seed| self.moved_in_use() && seed.tail_mid == through)
             .map(TranslatedSeed::checkpoint_after_tail)
     }
 
@@ -921,8 +927,8 @@ impl Views {
         Ok(())
     }
 
-    /// Install `view`, the first view of a session whose closed messages stayed in sealed
-    /// files when it moved here, before its first step. `entries` are all its own messages.
+    /// Install `view`, the first view of a session whose messages came here in use
+    /// ([`Self::moved_in_use`]), before its first step. Only after a border it has to cut. `entries` are all its own messages.
     /// They keep the numbers they have, so unlike [`Self::install_moved`] this starts no
     /// numbering of its own, and later views may cut at any of them.
     pub fn install_after_border(

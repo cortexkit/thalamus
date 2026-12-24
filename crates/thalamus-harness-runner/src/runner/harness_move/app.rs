@@ -32,7 +32,10 @@ pub fn admit(
     binding: Option<&Binding>,
 ) -> Result<Route, Refusal> {
     let allowed_module = if method == LIST_PAGE {
-        matches!(principal, Some(Principal::Reserved { module_id }) if module_id == MAGIC_CONTEXT)
+        // On a session's route the list itself says whose it is.
+        matches!(principal, Some(Principal::Reserved { module_id })
+            if module_id == MAGIC_CONTEXT
+                || binding.is_some_and(|binding| !binding.identity.session.is_empty()))
     } else {
         principal.is_some_and(crate::module_identity::is_prefrontal)
     };
@@ -159,6 +162,7 @@ pub async fn serve_route(runner: &Runner, route: Route, bytes: &[u8]) -> Result<
             runner
                 .harness_move_list_page(
                     &reference,
+                    binding.attested(),
                     serde_json::from_value(params).map_err(|_| Refusal::invalid("list_page"))?,
                 )
                 .await
@@ -390,8 +394,42 @@ impl Runner {
     async fn harness_move_list_page(
         &self,
         reference: &str,
+        caller: Option<&Principal>,
         page: ListPage,
     ) -> Result<Value, Refusal> {
+        let not_permitted = crate::runner::compaction::not_permitted;
+        let is = |module: &str| matches!(caller, Some(Principal::Reserved { module_id }) if module_id == module);
+        // The provider may ask on the route of either session: the chat's old one, or the new
+        // one that waits for its first view. The old one holds the list and names the provider,
+        // unless the chat came from another module: then the move itself says it.
+        let staged = || {
+            if self.session(reference)?.is_some() {
+                return Ok::<_, Refusal>(None);
+            }
+            let staged = self
+                .store
+                .read(reference, |tx| state::at_destination(tx.tx, reference));
+            Ok(staged?)
+        };
+        let source = staged()?.map_or_else(|| reference.to_owned(), |staged| staged.source);
+        let _source = self.send_gate(&source).await;
+        if let Some(staged) = staged()? {
+            if let Some(from) = &staged.intent.elsewhere {
+                match from.provider.as_deref() {
+                    None => return Err(not_permitted("no_compaction_item")),
+                    Some(provider) if !is(provider) => {
+                        return Err(not_permitted("provider_mismatch"))
+                    }
+                    Some(_) => {}
+                }
+                let recorded = Some((staged.intent, staged.phase, staged.ready));
+                return self.list_page_of(recorded, page).await;
+            }
+        }
+        let reference = source.as_str();
+        if !is(MAGIC_CONTEXT) {
+            return Err(not_permitted("provider_mismatch"));
+        }
         if page.list_id.starts_with("imp_") {
             return Err(Refusal::new(
                 "list_gone",
@@ -399,18 +437,7 @@ impl Runner {
                 None,
             ));
         }
-        // The provider may ask on the route of either session: the chat's old one, or the new
-        // one that waits for its first view. The old one holds the list and names the provider.
-        let staged = match self.session(reference)? {
-            Some(_) => None,
-            None => self
-                .store
-                .read(reference, |tx| state::at_destination(tx.tx, reference))?,
-        };
-        let reference = staged.as_ref().map_or(reference, |move_| &move_.source);
-        let _source = self.send_gate(reference).await;
         let session = self.session(reference)?;
-        let not_permitted = crate::runner::compaction::not_permitted;
         match session.as_ref().map(|session| session.compaction.as_ref()) {
             None => return Err(not_permitted("session_not_held")),
             Some(None) => return Err(not_permitted("no_compaction_item")),
@@ -419,15 +446,24 @@ impl Runner {
             }
             Some(Some(_)) => {}
         }
-        if page.limit == 0 {
-            return Err(Refusal::invalid("limit"));
-        }
         let record = self.store.read(reference, |tx| {
             if super::broca::at_source(tx.tx, reference)?.is_some() {
                 return Ok(Err(super::broca::served_by_destination()));
             }
             state::at_source(tx.tx, reference).map(Ok)
         })??;
+        self.list_page_of(record, page).await
+    }
+
+    /// A page of the list of the move `record`, while its destination waits for the start.
+    async fn list_page_of(
+        &self,
+        record: Option<(Intent, Phase, Option<Ready>)>,
+        page: ListPage,
+    ) -> Result<Value, Refusal> {
+        if page.limit == 0 {
+            return Err(Refusal::invalid("limit"));
+        }
         let Some((intent, Phase::Pending, Some(ready))) = record else {
             return Err(list_gone());
         };
@@ -526,7 +562,7 @@ impl Runner {
 }
 
 /// Put a move's first view on its staged destination, once. The same view again changes
-/// nothing. The caller has checked the view of a move after a border; any other has to cut
+/// nothing. The caller has checked the view of a move with sealed history; any other has to cut
 /// where the translation did or at its last message. The error says what is wrong.
 pub(super) fn place_view(
     tx: &rusqlite::Transaction<'_>,
@@ -546,11 +582,11 @@ pub(super) fn place_view(
     let Some(ready) = ready.filter(|_| matches!(phase, Phase::Pending)) else {
         return Ok(Err("the translation is not pending".into()));
     };
-    let cut = crate::neutral::views::cut_through(&waiting.view)
-        .expect("a checked moved view has a cut")
-        .as_str();
+    let cut = crate::neutral::views::cut_through(&waiting.view).map(String::as_str);
+    let covers = |mid: &str| cut == Some(mid);
     if intent.border.is_none()
-        && (waiting.tag_checkpoint < ready.tag_floor || (cut != ready.cut && cut != ready.tail.mid))
+        && (waiting.tag_checkpoint < ready.tag_floor
+            || !(covers(&ready.cut) || covers(&ready.tail.mid)))
     {
         return Ok(Err(
             "the moved view must cover the recorded cut and checkpoint".into(),
@@ -620,11 +656,16 @@ pub(super) fn translation_answer(intent: &Intent, ready: Option<&Ready>) -> Resu
     let (ready, info) = ready
         .and_then(|ready| Some((ready, ready.list_info.as_ref()?)))
         .ok_or_else(|| unavailable("the translation has no recorded move list"))?;
-    Ok(json!({
+    let mut answer = json!({
         "session_id_new": intent.route_name(),
         "session_ref_new": intent.destination,
         "list": {"id": intent.cut_id(), "messages": info.messages, "bytes": info.bytes, "sha256": ready.list.sha256()},
-    }))
+    });
+    // Without a compaction provider nobody reads the list.
+    if intent.setup.preset.is_none() {
+        answer.as_object_mut().expect("an object").remove("list");
+    }
+    Ok(answer)
 }
 
 #[cfg(any(test, feature = "test-seams"))]

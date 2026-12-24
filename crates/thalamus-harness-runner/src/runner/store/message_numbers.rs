@@ -269,7 +269,7 @@ impl Tx<'_> {
     }
 
     /// The number the parts after the message at `ordinal` start above when it is still the
-    /// newest one a move brought after a border: it can be higher than that message's own
+    /// newest one a move brought here in use: it can be higher than that message's own
     /// ([`crate::neutral::views::Views::resumes_above`]).
     fn numbers_resume_above(
         &self,
@@ -283,7 +283,8 @@ impl Tx<'_> {
                  FROM runner_compaction_session c JOIN harness_runner_message_numbers n
                    ON n.session_ref=c.session_ref AND n.ordinal=?2
                  WHERE c.session_ref=?1 AND json_valid(c.views)
-                   AND json_type(c.views,'$.border')='object'
+                   AND (json_type(c.views,'$.border')='object'
+                        OR json_type(c.views,'$.moved') IS NULL)
                    AND json_extract(c.views,'$.translated_seed.tail_ordinal')=?2
                    AND json_extract(c.views,'$.translated_seed.tail_mid')=n.mid
                    AND (?3 IS NULL OR n.mid=?3)",

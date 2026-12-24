@@ -24,19 +24,21 @@ mod signatures;
 #[cfg(test)]
 mod tests;
 
-pub use pages::{media_page, medium, page, remove};
 #[cfg(test)]
-use pages::{Page, PAGE_MAX};
+use pages::Page;
+pub use pages::{media_page, medium, page, remove, PAGE_MAX};
+pub(super) use pages::{MEDIA, PACKAGE};
 
 use super::{border, files, unavailable, Refusal, Runner};
 use crate::private_fs;
 use crate::runner::closed::{message_refusal, ClosedBase, ClosedHistory, InUse, LaterResult};
 use cortexkit_role_llm_runner::errors::HARNESS_MOVE_SOURCE_ADVANCED;
 use cortexkit_role_llm_runner::harness_move::{
-    CodecError, Decoder, Encoder, Entry, Header, MediaRef, MediaTotals, Model, Source, Through,
+    CodecError, Compaction, Decoder, Encoder, Entry, Header, MediaRef, MediaTotals, Model, Source,
+    Through,
 };
 use cortexkit_role_llm_runner::sealed::SealedParts;
-use pages::{Listed, LIST, MEDIA, PACKAGE};
+use pages::{Listed, LIST};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -59,12 +61,29 @@ pub struct HeaderFacts {
     pub model: Model,
     /// The newest message as the caller knows it. Another one refuses the package.
     pub through: Through,
-    /// The chat's sealed parts. Their last message is the border, so a package written after
-    /// a border has them, and one without a border has none.
+    /// The chat's sealed parts, `None` for a package without sealed history. Their last message
+    /// is the border. An empty list says that nothing of the chat is closed yet.
     pub sealed: Option<SealedParts>,
+    /// Only with `sealed`: an importer needs it to number and list what it writes.
+    pub list: Option<ListTold>,
     /// The compaction provider's newest summary, for display only.
     pub summary: Option<Value>,
     pub created_at_ms: i64,
+}
+
+/// What the header of a package after a border says about numbers and compaction.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListTold {
+    /// The highest part number that the chat ever gave, also to messages that are gone.
+    pub tag_floor: u64,
+    pub compaction: Option<Compaction>,
+}
+
+pub(super) fn tell(header: &mut Header, told: Option<ListTold>) {
+    if let Some(told) = told {
+        header.tag_floor = Some(told.tag_floor);
+        header.compaction = told.compaction;
+    }
 }
 
 /// A finished package.
@@ -158,12 +177,17 @@ async fn write_from(
         })
         .await?;
     }
-    let source = Source::new(
+    let mut source = Source::new(
         facts.runner_module,
         session.harness.clone(),
         reference.to_owned(),
         facts.model,
     );
+    // Only an importer of a chat with sealed parts needs it, and older ones refuse a member
+    // that they don't know.
+    if facts.sealed.is_some() {
+        source = source.with_session(&session.session);
+    }
     let mut header = Header::new(
         format!("pkg_{}", uuid::Uuid::new_v4().simple()),
         source,
@@ -174,6 +198,7 @@ async fn write_from(
     );
     header.summary = facts.summary;
     header.sealed = facts.sealed;
+    tell(&mut header, facts.list);
     let (draft, written) = blocking(move || {
         let mut draft = draft;
         let written = draft.encode(header)?;
@@ -231,8 +256,9 @@ fn check_after(
     let Some(after) = after else {
         return match (own, last) {
             (Some(_), _) => Err(border::required()),
-            (None, Some(_)) => Err(border::mismatch()),
-            (None, None) => Ok(()),
+            (None, Some(Some(_))) => Err(border::mismatch()),
+            // Without a part, or with none asked for, the package holds the chat from its start.
+            (None, Some(None) | None) => Ok(()),
         };
     };
     let named = last.flatten().is_some_and(|through| {

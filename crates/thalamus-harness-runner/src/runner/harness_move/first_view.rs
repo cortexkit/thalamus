@@ -4,8 +4,8 @@
 //! It puts the same view in the same place as `harness_move.install_view`, which goes to the
 //! old chat's route and stays for the moves that begin with `harness_move.translate`.
 
-use super::{app::place_view, files::Files, state, unavailable, Phase, Refusal, Runner};
-use crate::{moved_view, neutral::views::Views, runner::Binding};
+use super::{app::place_view, border, files::Files, state, unavailable, Phase, Refusal, Runner};
+use crate::{module_identity::same_principal, moved_view, neutral::views::Views, runner::Binding};
 use cortexkit_compaction_view::rules::Floor;
 use cortexkit_role_compaction::{move_list::MoveList, read::Entry, view::View};
 use cortexkit_role_llm_runner::errors;
@@ -55,19 +55,33 @@ impl Runner {
         let reference = binding.session_ref()?;
         let staged = |tx: &rusqlite::Connection| state::at_destination(tx, &reference);
         let not_staged = || refused("no staged session waits for a first view here");
-        let source = self
+        let found = self
             .store
             .read(&reference, |tx| staged(tx.tx))?
-            .map(|staged| staged.source)
             .ok_or_else(not_staged)?;
-        // The source's gate comes first, as in every other step of a move.
-        let _source = self.send_gate(&source).await;
+        // The source's gate comes first, as in every other step of a move. A chat from another
+        // module has no source here.
+        let _source = match &found.intent.elsewhere {
+            Some(from) => {
+                if !caller.is_some_and(|caller| same_principal(caller, &from.owner)) {
+                    return Err(owner_required());
+                }
+                None
+            }
+            None => Some(self.send_gate(&found.source).await),
+        };
         let _destination = self.send_gate(&reference).await;
-        self.movable(binding, &source)
-            .map_err(|refusal| match refusal.code.as_ref() {
-                errors::HARNESS_MOVE_NOT_PERMITTED => owner_required(),
-                _ => refusal,
+        if found.intent.elsewhere.is_none() {
+            self.movable(binding, &found.source).map_err(|refusal| {
+                match refusal.code.as_ref() {
+                    errors::HARNESS_MOVE_NOT_PERMITTED => owner_required(),
+                    _ => refusal,
+                }
             })?;
+        }
+        if found.intent.setup.preset.is_none() {
+            return Err(refused("the chat has no compaction provider"));
+        }
         self.check_first_view(&reference, &view).await?;
         self.store
             .cuts
@@ -102,7 +116,7 @@ impl Runner {
                 }
                 let applied = json!(view.applied());
                 let receipt = json!({"view": view, "tag_checkpoint": expected});
-                let waiting = match moved_view::check_value(receipt.clone()) {
+                let waiting = match moved_view::check_first(receipt.clone()) {
                     Ok(waiting) => waiting,
                     Err(why) => return Ok(Err(refused(&why))),
                 };
@@ -137,7 +151,7 @@ impl Runner {
             let list: MoveList = serde_json::from_reader(file).map_err(unavailable)?;
             let entries: Vec<Entry> = list.messages.into_iter().map(|row| row.entry).collect();
             let mut views = Views {
-                border: Some(after.border),
+                border: Some(after.border).filter(|border| !border::is_start(border)),
                 ..Views::default()
             };
             views

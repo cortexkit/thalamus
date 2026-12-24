@@ -363,6 +363,8 @@ pub struct Detail {
     pub(super) moved: Vec<String>,
     /// The harness's own messages of these entries. What stands beside them is read with them.
     pub(super) bodies: Bodies,
+    /// What stands beside these entries, when the package they came in is all that says it.
+    pub(super) told: beside::Sources,
     /// The digests a send's text can have in each text of a user message with several, by
     /// message and part: the text's own, and that of the words inside Claude Code's wrapper
     /// around a message sent during a turn.
@@ -399,6 +401,7 @@ impl Detail {
             origins: Vec::new(),
             moved: Vec::new(),
             bodies: Bodies::new(),
+            told: beside::Sources::new(),
             texts: HashMap::new(),
         }
     }
@@ -517,11 +520,15 @@ impl Detail {
         let Some(newest) = entries.last() else {
             return Ok(None);
         };
-        let covered = self
-            .listed(entries.len())
-            .iter()
-            .position(|sources| sources.iter().any(|source| source.ordinal > self.cut))
-            .unwrap_or(entries.len());
+        let listed = self.listed(entries.len());
+        let mut kept = listed.iter();
+        let covered = match self.cut {
+            // The view covers nothing, not even a row that no source message stands behind.
+            0 => 0,
+            cut => kept
+                .position(|sources| sources.iter().any(|source| source.ordinal > cut))
+                .unwrap_or(entries.len()),
+        };
         let answered = answered(&self.rows);
         let marker = (0..covered).rev().find(|at| {
             !answered

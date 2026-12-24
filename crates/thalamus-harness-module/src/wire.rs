@@ -811,6 +811,12 @@ pub(crate) fn open_runner(
         config.hosts_antigravity() && config.settings.antigravity.fork_tools,
     );
     runner.set_harness_move_root(root.to_path_buf());
+    runner.set_package_source(Arc::new(
+        crate::runner::harness_move::package_route::Daemon::new(
+            connection_file_path.to_path_buf(),
+            runner.daemon_upgrade.clone(),
+        ),
+    ));
     if let Some(config) = opencode2_config {
         crate::opencode2::configure_fork_tools(&runner, config);
     }

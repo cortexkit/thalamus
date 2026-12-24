@@ -2576,9 +2576,10 @@ impl Runner {
             super::harness_move::seed(tx.tx, session_ref, &session.lineage)
         })?;
         let seeded = translated.is_some() && views.applied.is_none() && views.base.is_none();
-        if let (Some(border), Some(seed)) = (&views.border, &translated) {
+        if let (true, Some(seed)) = (views.moved_in_use(), &translated) {
             if views.applied.is_none() && views.base.is_none() {
-                self.install_view_after_border(session_ref, session, facts, &waiting, border, seed)
+                let border = views.border.as_ref();
+                self.install_view_in_use(session_ref, session, facts, &waiting, border, seed)
                     .await?;
             }
         } else if views.moved.is_none() || seeded {
@@ -2712,15 +2713,15 @@ impl Runner {
         Ok(())
     }
 
-    /// Install the first view of a session whose closed messages stayed in sealed files when
-    /// it moved here. Its own messages are the ones in use, so they are all read.
-    async fn install_view_after_border(
+    /// Install the first view of a session whose messages came here in use. Its closed ones, up
+    /// to `border`, stayed in sealed files. All of its own are read.
+    async fn install_view_in_use(
         &self,
         session_ref: &str,
         session: &SessionRecord,
         facts: &Facts,
         waiting: &crate::moved_view::Waiting,
-        border: &thalamus_harness_archive::SealedThrough,
+        border: Option<&thalamus_harness_archive::SealedThrough>,
         seed: &crate::neutral::views::TranslatedSeed,
     ) -> Result<(), Refusal> {
         let version = waiting.view.version;
@@ -2741,18 +2742,21 @@ impl Runner {
         let compaction = self
             .compaction()
             .ok_or_else(|| unavailable("this module holds no compaction state"))?;
-        let installed = if self
-            .cuts_closed_history(session_ref, session, border, &waiting.view)
-            .await?
-        {
-            Err(crate::neutral::views::InstallRefusal::Refused(
-                crate::neutral::views::cut_before_border(border),
-            ))
-        } else {
-            compaction
-                .sessions
-                .install_after_border(session_ref, facts, waiting.view.clone(), &entries)
-                .await
+        let behind = match border {
+            Some(border) => self
+                .cuts_closed_history(session_ref, session, border, &waiting.view)
+                .await?
+                .then(|| crate::neutral::views::cut_before_border(border)),
+            None => None,
+        };
+        let installed = match behind {
+            Some(refusal) => Err(crate::neutral::views::InstallRefusal::Refused(refusal)),
+            None => {
+                compaction
+                    .sessions
+                    .install_after_border(session_ref, facts, waiting.view.clone(), &entries)
+                    .await
+            }
         };
         if let Err(refusal) = installed {
             tracing::warn!(target: "runner", session = %session_ref, version,
@@ -2762,7 +2766,7 @@ impl Runner {
             )));
         }
         tracing::info!(target: "runner", session = %session_ref, version,
-            "installed the first view of a session with sealed history");
+            "installed the first view of a session whose messages came in use");
         Ok(())
     }
 

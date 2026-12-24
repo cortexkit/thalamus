@@ -1398,15 +1398,28 @@ fn harness_moves() -> cortexkit_role_llm_runner::harness_move::HarnessMove {
 }
 
 /// What `role.describe` adds while the deployment keeps sealed history: the store that this
-/// runner writes, and the operations of a move that leaves the sealed messages there. The
-/// harness pairs stay in `within`: a package for or from another runner isn't served. Pi takes
-/// a chat only this way.
+/// runner writes and those it reads, and the operations of a move that leaves the sealed
+/// messages there. A chat then also goes to another runner and comes from one, as a package.
+/// The pairs of this runner's own harnesses stay in `within`. Pi takes a chat only this way.
 fn describe_sealed_history(description: &mut Value) {
     use cortexkit_role_llm_runner::harness_move::HarnessPair;
-    use thalamus_harness_archive::HARNESSES as STORE;
-    let member =
-        cortexkit_role_llm_runner::sealed::SealedHistory::new(STORE, vec![STORE.to_owned()]);
+    use thalamus_harness_archive::{HARNESSES as STORE, MODEL_RUNNER};
+    let reads = vec![STORE.to_owned(), MODEL_RUNNER.to_owned()];
+    let member = cortexkit_role_llm_runner::sealed::SealedHistory::new(STORE, reads);
     description["sealed_history"] = json!(member);
+    if let Some(moves) = description["harness_move"].as_object_mut() {
+        for direction in ["exports", "imports"] {
+            moves.insert(
+                direction.into(),
+                json!([
+                    host::OPENCODE2,
+                    host::CLAUDE_CODE,
+                    host::PI,
+                    host::ANTIGRAVITY
+                ]),
+            );
+        }
+    }
     if let Some(within) = description["harness_move"]["within"].as_array_mut() {
         within.extend(
             [host::OPENCODE2, host::CLAUDE_CODE]
@@ -2452,6 +2465,10 @@ pub struct Runner {
     move_cover: std::sync::OnceLock<crate::agent_streams::producer::Cover>,
     move_receiver: std::sync::OnceLock<crate::agent_data::receive::Receiver>,
     harness_move_root: std::sync::OnceLock<std::path::PathBuf>,
+    /// Reads the move packages of other modules.
+    package_source: std::sync::OnceLock<Arc<dyn harness_move::PackageSource>>,
+    /// The imports that read one now.
+    imports: harness_move::Running,
     import_gate: Arc<Mutex<std::collections::HashSet<String>>>,
     pub move_hosts: Arc<dyn move_hosts::MoveHosts>,
     /// The host versions a move refusal suggests (`agent_data::receive::check_format`).
@@ -2899,6 +2916,8 @@ impl Runner {
             move_cover: Default::default(),
             move_receiver: Default::default(),
             harness_move_root: Default::default(),
+            package_source: Default::default(),
+            imports: Default::default(),
             import_gate: Default::default(),
             move_hosts: move_hosts.into(),
             move_fallbacks,

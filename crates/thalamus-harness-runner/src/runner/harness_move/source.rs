@@ -11,25 +11,34 @@
 
 use super::{
     agy::{INTERRUPTED, MERGE_LIMIT},
+    beside,
     border::Border,
     mapping::{attachment, Mapping, Reply, Row, Source},
-    package,
+    package::{
+        self,
+        facts::{Slot, Told},
+    },
     result_cuts::MappedCut,
     sealed_list::BlockPart,
     spool::Spool,
-    unavailable, Destination, Direction, Finished, Head, Refusal, Runner, SOURCE_PAGE,
+    unavailable, Chat, Destination, Direction, Finished, Refusal, Runner, SOURCE_PAGE,
     SOURCE_PAGE_BYTES,
 };
+use crate::neutral::views::cut_through;
 use crate::runner::closed::message_refusal;
+use crate::runner_snapshot::display::Delivery;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use cortexkit_role_compaction::view::View;
 use cortexkit_role_llm_runner::{
     errors::HARNESS_MOVE_PACKAGE_INVALID,
     harness_move::{
-        Attachment, CodecError, Decoder, Entry, Header, Model, OriginalSlot, Part, ReasoningPart,
-        ResultPart, Role, ToolPart, ToolStatus,
+        Attachment, CodecError, Decoder, Entry, EntryFacts, Header, Model, OriginalSlot, Part,
+        ReasoningPart, ResultPart, Role, ToolPart, ToolStatus,
     },
+    message_marks::MessageMarks,
     sealed::{FreezeThrough, SealedPart},
 };
+use serde::Deserialize as _;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -55,9 +64,61 @@ pub(super) struct Package {
     /// The newest message as the freeze named it.
     pub through: FreezeThrough,
     pub parts: Vec<SealedPart>,
+    /// The number of the message at which the source's view cuts, 0 without a cut. Only for a
+    /// chat of another module: any other says it in its own records.
+    pub cut: u64,
 }
 
-fn invalid(reason: &str, line: Option<u64>) -> Refusal {
+/// What a package's header says for the move list that the compaction provider reads.
+#[derive(Clone, Debug)]
+pub(super) struct ListFacts {
+    /// The highest part number that the chat ever gave.
+    pub tag_floor: u64,
+    /// `None` for a chat without a compaction provider.
+    pub compaction: Option<ListProvider>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ListProvider {
+    /// The only module that may read the list.
+    pub provider: String,
+    pub preset: String,
+    /// The view that applied at the source, as its provider made it.
+    pub view: Option<View>,
+}
+
+impl ListFacts {
+    /// `None` for a header without `tag_floor`, which only an older build wrote.
+    pub fn of(header: &Header) -> Result<Option<Self>, Refusal> {
+        let Some(tag_floor) = header.tag_floor else {
+            return Ok(None);
+        };
+        let compaction = header.compaction.as_ref().map(|item| {
+            let view = item.view.as_ref().map(|view| {
+                View::deserialize(view)
+                    .ok()
+                    .filter(View::verify)
+                    .ok_or_else(|| invalid("invalid_compaction", Some(1)))
+            });
+            Ok::<_, Refusal>(ListProvider {
+                provider: item.provider.clone(),
+                preset: item.preset.clone(),
+                view: view.transpose()?,
+            })
+        });
+        Ok(Some(Self {
+            tag_floor,
+            compaction: compaction.transpose()?,
+        }))
+    }
+
+    pub fn cut(&self) -> Option<&str> {
+        let view = self.compaction.as_ref()?.view.as_ref()?;
+        cut_through(view).map(String::as_str)
+    }
+}
+
+pub(super) fn invalid(reason: &str, line: Option<u64>) -> Refusal {
     let mut detail = json!({ "reason": reason });
     if let Some(line) = line {
         detail["line"] = json!(line);
@@ -69,7 +130,7 @@ fn invalid(reason: &str, line: Option<u64>) -> Refusal {
     )
 }
 
-fn broken(error: CodecError) -> Refusal {
+pub(super) fn broken(error: CodecError) -> Refusal {
     invalid(error.reason.as_str(), Some(error.line))
 }
 
@@ -165,19 +226,25 @@ impl Reader {
 
 /// The digest and size of each file `entry` shows.
 fn references(entry: &Entry) -> Vec<(&str, u64)> {
+    let files = files(entry).into_iter();
+    files.map(|(_, sha256, bytes)| (sha256, bytes)).collect()
+}
+
+/// The reference, digest and size of each file `entry` shows.
+pub(super) fn files(entry: &Entry) -> Vec<(&str, &str, u64)> {
     let mut found = Vec::new();
     for part in &entry.parts {
         match part {
-            Part::File(file) => found.push((file.sha256.as_str(), file.bytes)),
+            Part::File(file) => found.push((&*file.media_ref, &*file.sha256, file.bytes)),
             Part::Tool(tool) => {
                 for attachment in tool.attachments.iter().flatten() {
                     if let Attachment::File(file) = attachment {
-                        found.push((&file.sha256, file.bytes));
+                        found.push((&file.media_ref, &file.sha256, file.bytes));
                     }
                 }
                 for part in tool.output_parts.iter().flatten() {
                     if let ResultPart::File(file) = part {
-                        found.push((&file.sha256, file.bytes));
+                        found.push((&file.media_ref, &file.sha256, file.bytes));
                     }
                 }
             }
@@ -539,18 +606,23 @@ impl Runner {
     /// [`Runner::map_translation`] does with the messages that it reads from the harness.
     pub(super) async fn map_package<W: Write>(
         &self,
-        reference: &str,
-        head: &Head,
+        chat: &Chat<'_>,
         package: &Package,
         (direction, target): (Direction, &super::move_in::Model),
         mut destination: Destination<'_, W>,
         border: &Border,
     ) -> Result<Finished, Refusal> {
-        let line = self.whole_line(reference, &head.session).await?;
-        self.after_border(reference, head, &line, border)?;
-        let cut = self.view_cut(reference, head, &line)?;
+        let cut = match chat.head {
+            Some(head) => {
+                let line = self.whole_line(chat.reference, &head.session).await?;
+                self.after_border(chat.reference, head, &line, border)?;
+                let cut = self.view_cut(chat.reference, head, &line)?;
+                cut.map_or(0, |(_, number)| number)
+            }
+            None => package.cut,
+        };
         if let Some(detail) = destination.detail() {
-            detail.cut = cut.map_or(0, |(_, number)| number);
+            detail.cut = cut;
         }
         let limit = match direction {
             Direction::ToClaude => self.move_hosts.claude_journal_format().line_limit,
@@ -562,6 +634,8 @@ impl Runner {
         let (mut reader, header) = package::blocking(move || Reader::open(&owned)).await?;
         let target = Model::new(target.provider.clone(), target.model.clone());
         let mut rows = Rows::new(mapping, target, header.created_at_ms);
+        // This module's store has no sends and facts of another module's chat. The package has them.
+        let mut told = chat.head.is_none().then(|| FromPackage::new(&header));
         loop {
             let (kept, page) = package::blocking(move || {
                 let page = reader.page()?;
@@ -576,6 +650,17 @@ impl Runner {
                 if let Some(detail) = destination.detail() {
                     detail.message(&message.entry, &message.slots);
                     detail.moved.push(message.entry.source_mid.clone());
+                    if let Some(told) = &mut told {
+                        let source = told.source(&message.entry, &message.slots);
+                        detail.told.insert(message.entry.source_entry, source);
+                    }
+                }
+                if let Some(send) = message.entry.facts.as_ref().and_then(sent_by) {
+                    if told.is_some() {
+                        let mid = &message.entry.source_mid;
+                        let kept = destination.spool().set_deliveries(mid, None, &[send]);
+                        kept.map_err(unavailable)?;
+                    }
                 }
                 let ready = rows.push(message, destination.spool());
                 for row in ready.map_err(unavailable)? {
@@ -588,6 +673,114 @@ impl Runner {
         }
         super::whole(destination.finish(None)?)
     }
+}
+
+/// Who sent each message of another module's chat, its times, its run and its other display
+/// facts, read from the package's entries.
+struct FromPackage {
+    runner_module: String,
+    written_at: u64,
+    /// The call id of each call, by its message and part: a later message names the results it
+    /// stores by these.
+    calls: HashMap<(u64, String), String>,
+}
+
+impl FromPackage {
+    fn new(header: &Header) -> Self {
+        Self {
+            runner_module: header.source.runner_module.clone(),
+            written_at: u64::try_from(header.created_at_ms).unwrap_or_default(),
+            calls: HashMap::new(),
+        }
+    }
+
+    fn source(&mut self, entry: &Entry, slots: &[OriginalSlot]) -> beside::Source {
+        let own = entry.parts.iter().filter_map(|part| match part {
+            Part::Tool(tool) => Some((tool.id.clone(), tool.call_id.clone())),
+            _ => None,
+        });
+        let own: Vec<(String, String)> = own.collect();
+        for (part, call) in &own {
+            let at = (entry.source_entry, part.clone());
+            self.calls.insert(at, call.clone());
+        }
+        // A message without a time was written after the one before it.
+        let at = entry.at_ms.and_then(|at| u64::try_from(at).ok());
+        let told = entry.facts.as_ref();
+        if let Some(at) = told.and_then(|facts| facts.written_at).or(at) {
+            self.written_at = at;
+        }
+        beside::Source {
+            written_at: self.written_at,
+            results_at: None,
+            told: told.map(|facts| {
+                let slots = slots.iter().map(|slot| match slot {
+                    OriginalSlot::Part(at) => Slot::Part(entry.parts[*at].id().to_owned()),
+                    OriginalSlot::Result(call) => {
+                        let at = (call.source_entry, call.part_id.clone());
+                        let id = self.calls.get(&at).cloned().unwrap_or_default();
+                        Slot::Result(call.source_entry, id)
+                    }
+                    // A place that this build doesn't know names nothing here.
+                    _ => Slot::Part(String::new()),
+                });
+                Told {
+                    facts: named_carrier(facts.clone(), &self.runner_module),
+                    incomplete_calls: Vec::new(),
+                    slots: slots.collect(),
+                    calls: own,
+                }
+            }),
+        }
+    }
+}
+
+/// Name the runner that made a call's key wherever its own rows leave it out: beside this
+/// runner's messages such a call would be taken for one of its own.
+fn named_carrier(mut facts: EntryFacts, runner: &str) -> EntryFacts {
+    let name = |key: bool, carrier: &mut Option<String>| {
+        if key && carrier.is_none() {
+            *carrier = Some(runner.to_owned());
+        }
+    };
+    for call in &mut facts.tool_calls {
+        name(call.call_key.is_some(), &mut call.call_carrier);
+    }
+    for time in &mut facts.tool_times {
+        name(time.call_key.is_some(), &mut time.call_carrier);
+    }
+    for notice in &mut facts.notices {
+        name(true, &mut notice.call_carrier);
+    }
+    if let Some(delivered) = &mut facts.delivered_as {
+        name(delivered.call_key.is_some(), &mut delivered.call_carrier);
+    }
+    facts
+}
+
+/// The send that wrote the message with these facts, as this module's own store would have it.
+/// `None` for a message that no send wrote.
+fn sent_by(facts: &EntryFacts) -> Option<Delivery> {
+    let sent = facts.sender.is_some()
+        || facts.send_id.is_some()
+        || facts.client_message_id.is_some()
+        || facts.notice;
+    sent.then(|| {
+        let mut marks = MessageMarks::default();
+        marks.speaks_for.clone_from(&facts.speaks_for);
+        marks.notice = facts.notice;
+        marks.keep = facts.keep;
+        Delivery {
+            sender: facts.sender.clone(),
+            send_id: facts.send_id.clone(),
+            client_message_id: facts.client_message_id.clone(),
+            marks,
+            text_sha256: None,
+            delivered_as: None,
+            template: None,
+            notice_maps: facts.notice,
+        }
+    })
 }
 
 #[cfg(test)]

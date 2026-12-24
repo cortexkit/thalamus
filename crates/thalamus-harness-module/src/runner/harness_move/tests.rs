@@ -552,11 +552,12 @@ fn harness_move_resumes_partial_publication_without_replacing_an_occupied_path()
         project: None,
         agent: "synthetic-agent".into(),
         setup: Setup {
-            preset: "head".into(),
+            preset: Some("head".into()),
             model: target_model(),
         },
         border: None,
         to: None,
+        elsewhere: None,
     };
     let files = Files::new(&root, &intent, hosts());
     files.prepare().unwrap();

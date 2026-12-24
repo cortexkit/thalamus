@@ -61,6 +61,13 @@ fn new_statement_epoch() -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// An entry in compact form for a provider that declares `speaks_for` and `host_parts`.
+pub(crate) fn compact_entry(entry: &Entry, speaks_for: bool, host_parts: bool) -> Entry {
+    let entry = super::host_parts_as_declared(std::slice::from_ref(entry), host_parts);
+    let compact = cortexkit_role_compaction::read::Detail::Compact;
+    super::read::form(&entry[0], &compact, None, speaks_for)
+}
+
 /// A session's statement stamps reserved in the store and not used yet: `next` up to and
 /// including `through`.
 #[derive(Clone, Copy, Debug)]
@@ -2894,11 +2901,7 @@ impl Compaction {
     ) -> Result<impl Fn(&Entry) -> Entry + Send + Sync + 'static, String> {
         let speaks_for = self.read(session_ref)?.setup.entry_speaks_for;
         let host_parts = self.host_parts_declared(session_ref);
-        Ok(move |entry: &Entry| {
-            let entry = super::host_parts_as_declared(std::slice::from_ref(entry), host_parts);
-            let compact = cortexkit_role_compaction::read::Detail::Compact;
-            super::read::form(&entry[0], &compact, None, speaks_for)
-        })
+        Ok(move |entry: &Entry| compact_entry(entry, speaks_for, host_parts))
     }
 
     /// Where the session's window starts: a step reads only the entries after it.
