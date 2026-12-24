@@ -147,7 +147,7 @@ async fn routing_hello_runner_entry_bytes() {
         {
             let shipping = if harnesses.is_none() {
                 include_str!(
-                    "../../test-vectors/thalamus-antigravity-surfaces-v2/routing-hello-runner.json"
+                    "../../test-vectors/thalamus-antigravity-surfaces-v3/routing-hello-runner.json"
                 )
             } else {
                 include_str!("../../test-vectors/routing-runner-serves-v2/opencode2-only.json")

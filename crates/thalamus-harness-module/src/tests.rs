@@ -572,7 +572,7 @@ fn manifest_declares_this_runner_to_routing() {
                 "claude-code": starts_sessions,
                 "antigravity": {
                     "starts_sessions": true,
-                    "capabilities": ["plans", "submit_tool", "final_text"],
+                    "capabilities": ["plans", "fork_answer", "submit_tool", "final_text"],
                 },
                 "pi": {
                     "starts_sessions": cfg!(any(unix, windows)),
