@@ -275,7 +275,7 @@ async fn a_sealed_reply_has_the_reasoning_from_beside_it_in_its_places() {
     }
 }
 
-const README: &str = include_str!("../../../../test-vectors/sealed-reasoning-entries-v1/README.md");
+const README: &str = include_str!("../../../../test-vectors/sealed-reasoning-entries-v2/README.md");
 
 /// The entry with a text part `text`, as the compaction provider reads it: the request for it
 /// alone and the answer, in full and in compact form.
@@ -323,66 +323,31 @@ fn entry_of((_, page): &(Value, Value)) -> &Value {
     entry
 }
 
-/// The tag number, digest and kind of each part of `entry` that isn't reasoning.
-fn other_parts(entry: &Value) -> Vec<[Value; 3]> {
-    let parts = entry["parts"].as_array().unwrap().iter();
-    let others = parts.filter(|part| part["kind"] != "reasoning");
-    others
-        .map(|part| ["tag", "digest", "kind"].map(|name| part[name].clone()))
-        .collect()
-}
-
-/// `sealed` is `in_use` once it is sealed: with `words` as reasoning, and otherwise the same
-/// parts.
-fn assert_only_reasoning_joined(
+/// `sealed` is `in_use` once it is sealed: the same parts with the same tag numbers, and no trace
+/// of `words`, which the harness showed beside the reply.
+fn assert_words_stay_beside(
     case: &str,
     in_use: &[(Value, Value); 2],
     sealed: &[(Value, Value); 2],
     words: &[&str],
 ) {
-    let (before, after) = (entry_of(&in_use[0]), entry_of(&sealed[0]));
-    let shown = json!(in_use.each_ref().map(entry_of)).to_string();
-    for word in words {
-        assert!(!shown.contains(word), "{case}: {shown}");
+    for (before, after) in in_use.iter().zip(sealed) {
+        let (before, after) = (entry_of(before), entry_of(after));
+        for word in words {
+            assert!(!before.to_string().contains(word), "{case}: {before}");
+            assert!(!after.to_string().contains(word), "{case}: {after}");
+        }
+        let parts = |entry: &Value| {
+            let mut parts = entry["parts"].as_array().unwrap().clone();
+            let ids = parts.iter_mut().map(|part| part["id"].take());
+            let ids: Vec<Value> = ids.collect();
+            (parts, ids)
+        };
+        let ((before, _), (after, ids)) = (parts(before), parts(after));
+        assert_eq!(after, before, "{case}");
+        // A part's id is its block's position in the sealed message, where the words stand first.
+        assert_eq!(ids[0], json!(words.len().to_string()), "{case}");
     }
-    assert_eq!(other_parts(after), other_parts(before), "{case}: {after}");
-    // A part's id is its block's position in the sealed message. A call's result is a block that is
-    // no part, so a number can be missing between two ids.
-    let ids = after["parts"].as_array().unwrap().iter();
-    let ids: Vec<usize> = ids
-        .map(|part| part["id"].as_str().unwrap().parse().unwrap())
-        .collect();
-    assert!(
-        ids.windows(2).all(|pair| pair[0] < pair[1]),
-        "{case}: {after}"
-    );
-    let first: Vec<usize> = (0..=words.len()).collect();
-    assert_eq!(ids[..=words.len()], first, "{case}: {after}");
-    let reasoning = |entry: &Value| -> Vec<Value> {
-        let parts = entry["parts"].as_array().unwrap().iter();
-        parts
-            .filter(|part| part["kind"] == "reasoning")
-            .cloned()
-            .collect()
-    };
-    let full = reasoning(after);
-    let texts: Vec<_> = full.iter().map(|part| part["text"].clone()).collect();
-    assert_eq!(texts, words, "{case}: {after}");
-    let compact = entry_of(&sealed[1]);
-    for (part, short) in full.iter().zip(reasoning(compact)) {
-        // Absent means the seal `none`.
-        assert!(part.get("seal").is_none(), "{case}: {part}");
-        assert!(part.get("tag").is_none(), "{case}: {part}");
-        assert!(short.get("text").is_none(), "{case}: {short}");
-        assert_eq!(short["digest"], part["digest"], "{case}");
-        assert_eq!(short["text_bytes"], part["text_bytes"], "{case}");
-    }
-    assert_eq!(reasoning(compact).len(), words.len(), "{case}");
-    for word in words {
-        assert!(!compact.to_string().contains(word), "{case}: {compact}");
-    }
-    // The entry's digest covers its parts and their ids.
-    assert_ne!(after["digest"], before["digest"], "{case}");
 }
 
 /// Write each page with its request, the README and their checksums into the new folder `dir`.
@@ -407,12 +372,11 @@ fn record(dir: &Path, samples: &[(&str, &[(Value, Value); 2])]) {
     std::fs::write(dir.join("SHA256SUMS"), sums).unwrap();
 }
 
-/// Once a reply is sealed, the compaction provider reads the thinking from beside it like any
-/// other reasoning: never as text, without a tag number, and left out in compact form. It is so
-/// for what Antigravity's agent stores and for what a change of harness left out. A message
+/// The compaction provider never reads the thinking that stood beside a reply, sealed or not. It
+/// is so for what Antigravity's agent stores and for what a change of harness left out. A message
 /// without any reads the same as before.
 #[tokio::test]
-async fn a_provider_reads_a_sealed_replys_thinking_only_as_reasoning() {
+async fn a_provider_never_reads_the_thinking_beside_a_reply() {
     let (system, tools) = surface();
     let mut rows = thinking_steps();
     // No view closes a message whose call has no result yet, so this chat has no such call.
@@ -424,7 +388,7 @@ async fn a_provider_reads_a_sealed_replys_thinking_only_as_reasoning() {
     let mut second = started(&mut world, &first, OPENCODE2, &moved);
     second.step(&system, &tools).await;
     let agents_sealed = provider_reads(&second, "closed 1").await;
-    assert_only_reasoning_joined("Antigravity", &agents, &agents_sealed, &AGENTS[..1]);
+    assert_words_stay_beside("Antigravity", &agents, &agents_sealed, &AGENTS[..1]);
     let plain_sealed = provider_reads(&second, "closed 0").await;
     assert_eq!(
         entry_of(&plain_sealed[0])["digest"],
@@ -441,7 +405,7 @@ async fn a_provider_reads_a_sealed_replys_thinking_only_as_reasoning() {
     third.step(&system, &tools).await;
     let left_out_sealed = provider_reads(&third, "I'll look.").await;
     let words = [AGENTS[1], GOOGLES[0]];
-    assert_only_reasoning_joined("after a switch", &left_out, &left_out_sealed, &words);
+    assert_words_stay_beside("after a switch", &left_out, &left_out_sealed, &words);
     let plain_sealed = provider_reads(&third, "It is a dot.").await;
     assert_eq!(
         entry_of(&plain_sealed[0])["digest"],

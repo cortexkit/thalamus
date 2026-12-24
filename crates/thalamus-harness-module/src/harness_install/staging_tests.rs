@@ -290,14 +290,15 @@ fn fixture_trust(state: &str) -> Trust {
         "fixture-root",
         &root,
     );
-    cortexkit_trust::verify(
+    let keys = cortexkit_trust::verify(
         &keys,
         &TrustRoot {
             key_id: "fixture-root".into(),
             public_key: root.verifying_key(),
         },
     )
-    .unwrap()
+    .unwrap();
+    Trust::Fleet(keys)
 }
 
 fn signed_list(seq: u64, harnesses: Value) -> Vec<u8> {
@@ -1101,7 +1102,7 @@ async fn a_windows_agent_is_staged_from_its_zip() {
             ("docs/LICENSE", 0o644, b"license"),
         ]);
         let (url, worker) = serve(body.clone()).await;
-        let mut job = rig
+        let job = rig
             .begin(AG, target("2", url, "zip", PROGRAM, &body))
             .unwrap()
             .download_for(platform, |_| ())
