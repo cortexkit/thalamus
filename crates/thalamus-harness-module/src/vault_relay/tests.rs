@@ -1373,14 +1373,15 @@ mod relay {
     /// "No login" decides which models the chats of a computer are offered, so it is said only
     /// from a listing that the vault still stands by.
     #[tokio::test]
-    async fn a_plugin_has_no_login_only_when_a_current_listing_says_so() {
+    async fn a_provider_has_no_login_only_when_a_current_listing_says_so() {
         use super::super::share::Plugin;
         let dir = tempfile::tempdir().unwrap();
         let (relay, vault) = start(dir.path());
         let hosted = relay.hosted();
         let mut client = Client::connect(&relay.launch(), "openai-auth").await;
-        let none = |plugin| hosted.has_no_login(plugin);
-        assert!(!none(Plugin::Anthropic), "nothing was listed yet");
+        let none = |plugin, provider| hosted.has_no_login(plugin, provider);
+        let no_claude = || none(Plugin::Anthropic, "anthropic");
+        assert!(!no_claude(), "nothing was listed yet");
         let refused = r#"{"result":{"error":{"class":"transient","code":"locked"}}}"#;
         let empty = r#"{"result":{"credentials":[],"grants":1,"view":"empty"}}"#;
         for (listing, expected) in [
@@ -1390,13 +1391,32 @@ mod relay {
         ] {
             *vault.listing.lock().unwrap() = listing.to_owned();
             let _ = client.call("credential.list_scoped", json!({})).await;
-            assert_eq!(none(Plugin::Anthropic), expected, "{listing}");
+            assert_eq!(no_claude(), expected, "{listing}");
         }
         let only_claude = json!({"result": {"credentials":
             [serde_json::from_str::<Value>(stand_in::ROWS[4]).unwrap()], "view": "one"}});
         *vault.listing.lock().unwrap() = only_claude.to_string();
         let _ = client.call("credential.list_scoped", json!({})).await;
-        assert!(!none(Plugin::Anthropic) && none(Plugin::OpenAi) && none(Plugin::Claustrum));
+        assert!(!no_claude() && none(Plugin::OpenAi, "openai"));
+        assert!(none(Plugin::Claustrum, "deepseek"));
+
+        // One API key says nothing about the providers of the others.
+        let key = |provider: &str, state: &str| {
+            json!({"id": format!("apikey:{provider}"), "type": "apikey", "auth_method": "apikey",
+                "categories": ["llm-provider"], "provider_ids": [provider], "state": state})
+        };
+        let keys = json!({"result": {"view": "keys", "credentials":
+            [key("deepseek", "active"), key("google", "active"), key("xai", "retired")]}});
+        *vault.listing.lock().unwrap() = keys.to_string();
+        let _ = client.call("credential.list_scoped", json!({})).await;
+        for (provider, expected) in [
+            ("deepseek", false),
+            ("google-platform", false),
+            ("openrouter", true),
+            ("xai", true),
+        ] {
+            assert_eq!(none(Plugin::Claustrum, provider), expected, "{provider}");
+        }
     }
 
     #[tokio::test]

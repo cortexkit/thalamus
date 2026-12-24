@@ -1776,7 +1776,7 @@ impl Opencode2Host {
             && logins.peek().is_some()
             && logins.all(|login| {
                 let plugin = login.plugin.as_deref().and_then(Plugin::from_id);
-                plugin.is_some_and(|plugin| relay.has_no_login(plugin))
+                plugin.is_some_and(|plugin| relay.has_no_login(plugin, provider))
             })
     }
 

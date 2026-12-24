@@ -96,12 +96,12 @@ impl HostedRelay {
         }
     }
 
-    /// Whether the vault holds no login for `plugin`, by what it listed for the module within
-    /// the last minute. `false` while that isn't known.
-    pub(crate) fn has_no_login(&self, plugin: Plugin) -> bool {
+    /// Whether the vault holds nothing that `plugin` could sign in to `provider` with, by what
+    /// it listed for the module within the last minute. `false` while that isn't known.
+    pub(crate) fn has_no_login(&self, plugin: Plugin, provider: &str) -> bool {
         self.shared
             .upgrade()
-            .is_some_and(|shared| shared.has_no_login(plugin))
+            .is_some_and(|shared| shared.has_no_login(plugin, provider))
     }
 
     pub(crate) fn offer(&self, bearer: Hash, plugins: Vec<Plugin>) -> Arc<Capability> {

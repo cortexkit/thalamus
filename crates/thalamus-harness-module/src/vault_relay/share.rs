@@ -93,6 +93,15 @@ impl Plugin {
         }
     }
 
+    /// Whether `row`, one of this plugin's share, signs in to `provider`, a provider of
+    /// OpenCode's. The API-key plugin serves many providers and each key names its own; every
+    /// other plugin serves one.
+    pub(crate) fn signs_in(self, row: &Row, provider: &str) -> bool {
+        let provider = crate::runner::provider_names::fleet_provider(provider);
+        row.state.as_deref() != Some("retired")
+            && (self != Self::Claustrum || row.provider_ids.iter().any(|id| id == provider))
+    }
+
     /// Whether `row` is in this plugin's share.
     pub fn shares(self, row: &Row) -> bool {
         if !row.categories.iter().any(|category| category == CATEGORY) {
@@ -167,6 +176,8 @@ pub struct Row {
     pub provider_ids: Vec<String>,
     #[serde(default)]
     pub account_id: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
     #[serde(default)]
     pub condition: Option<serde_json::Value>,
 }

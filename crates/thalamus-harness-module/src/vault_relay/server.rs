@@ -184,10 +184,12 @@ impl Shared {
                 .is_none_or(|view| listing.view.as_ref() == Some(view))
     }
 
-    pub(super) fn has_no_login(&self, plugin: Plugin) -> bool {
+    pub(super) fn has_no_login(&self, plugin: Plugin, provider: &str) -> bool {
         self.cached().is_some_and(|listing| {
             listing.rows.is_some()
-                && listing.rows_of(plugin).next().is_none()
+                && !listing
+                    .rows_of(plugin)
+                    .any(|row| plugin.signs_in(row, provider))
                 && self.fresh(&listing)
         })
     }
