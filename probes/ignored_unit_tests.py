@@ -219,6 +219,12 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module antigravity::host::tests_real::real_antigravity_offers_submit_result_to_the_runs_that_ask_for_it",
     "thalamus-harness-module antigravity::host::tests_real::real_antigravity_structured_final_text_uses_the_stored_reply",
     "thalamus-harness-module antigravity::host::tests_real::real_antigravity_keeps_history_while_a_tool_turn_streams",
+    "thalamus-harness-module antigravity::host::tests_real::ordered_feed::real_antigravity_ordered_feed_keeps_the_models_order",
+    "thalamus-harness-module antigravity::host::tests_real::ordered_feed::real_antigravity_ordered_feed_takes_a_reader_in_the_middle_of_a_reply",
+    "thalamus-harness-module antigravity::host::tests_real::ordered_feed::real_antigravity_ordered_feed_drops_a_reply_the_agent_threw_away",
+    "thalamus-harness-module antigravity::host::tests_real::parity::quiet_call::real_antigravity_a_long_call_costs_few_reads_and_its_answer_shows_at_once",
+    "thalamus-harness-module antigravity::host::tests_real::pictures::alone::real_antigravity_takes_a_photo_without_words",
+    "thalamus-harness-module antigravity::host::tests_real::plain_feed::real_antigravity_keeps_the_plain_feed_for_a_reader_that_asks_for_no_order",
     "thalamus-harness-module runner::import::tests_real::opencode2::real_opencode2_imports_stock_parts_and_applies_views",
     "thalamus-harness-module runner::import::tests_real::opencode2::real_opencode2_imports_inline_parts_unchanged",
     "thalamus-harness-module runner::import::tests_real::opencode2::real_opencode2_260_import_replays_signed_thinking_and_names_blob_refusal",
@@ -1427,6 +1433,7 @@ LOCAL_HOST_BINARY = {
     # THALAMUS_TEST_CLAUDE_CODE_UPSTREAM=standin sends it to the stand-in model instead.
     # Without either it refuses to run.
     "thalamus-harness-module runner::tests_claude_code_real::compaction_live::real_claude_code_renders_a_view_mid_tool_loop_on_a_live_model",
+    "thalamus-harness-module runner::tests_claude_code_real::stopped_reply::real_claude_code_leaves_a_stopped_answer_out_of_the_chat",
     # See probes/harness-llm-runner-conformance/README.md for CK_SUBC_BIN and the
     # selected KIT_HOST prerequisites.
     "harness-llm-runner-conformance::live real_runner_conformance",
