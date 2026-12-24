@@ -63,7 +63,15 @@ impl Turn {
     }
 
     async fn ask(&self, method: &str, params: Value) -> Value {
-        self.f.call(&self.binding, method, params).await.unwrap()
+        let call = self.f.call(&self.binding, method, params);
+        // The stand-in stores OpenCode 2's rows, which the other harnesses' readers can't
+        // take in. The answers under test come from the store, so those rows aren't read.
+        if self.binding.harness() == host::OPENCODE2 || method == "session.send" {
+            call.await
+        } else {
+            super::recovery_reads::LOCAL_BODIES.scope((), call).await
+        }
+        .unwrap()
     }
 
     async fn status(&self) -> Value {
@@ -154,14 +162,7 @@ async fn agrees(turn: &Turn, status: &Value) -> Value {
 #[tokio::test]
 async fn a_held_call_reads_the_same_on_every_surface_until_it_is_answered() {
     for harness in HARNESSES {
-        let check = a_held_call_on(harness);
-        if harness == host::OPENCODE2 {
-            check.await;
-        } else {
-            // The stand-in stores OpenCode 2's rows, which the other harnesses' readers can't
-            // take in. The answers under test come from the store, so nothing observes there.
-            super::recovery_reads::LOCAL_BODIES.scope((), check).await;
-        }
+        a_held_call_on(harness).await;
     }
 }
 

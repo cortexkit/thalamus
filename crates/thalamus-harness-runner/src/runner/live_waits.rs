@@ -244,7 +244,8 @@ impl Runner {
     }
 }
 
-/// How long a ride may take before the run is reported waiting for it.
+/// How long a compaction provider may take to answer a step before the run is reported
+/// waiting for it.
 pub(super) const REPORT_AFTER: Duration = Duration::from_millis(COMPACTION_WAIT_REPORT_AFTER_MS);
 
 /// A reported wait for a compaction provider's view ([`Runner::report_ride_wait`]).

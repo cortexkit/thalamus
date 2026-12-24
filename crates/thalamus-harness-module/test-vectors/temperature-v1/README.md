@@ -7,7 +7,7 @@ same on OpenCode 2, Pi, Claude Code and Antigravity.
   the send. Nothing is stored for such a send. A steer whose temperature isn't the one of the
   run it would join gets the same refusal.
 
-An accepted send is answered as without the member. The value holds for the run that the send
+An accepted send gets the same reply as one that names no temperature. The value holds for the run that the send
 starts, and only for it. The runner sends the model the nearest value it takes, and none if
 the model takes none or the request lets a Claude model think.
 

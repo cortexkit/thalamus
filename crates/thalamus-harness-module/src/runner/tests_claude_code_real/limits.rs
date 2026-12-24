@@ -307,7 +307,7 @@ async fn real_claude_code_a_sends_temperature_reaches_its_own_run_only() {
         let from = rig.requests().len();
         let binding = rig.binding(session);
         let first = json!({"prompt": "[[script:cc-echo]] call echo please", "send_id": "first",
-            "model": {"provider": "anthropic", "model": model}, "plan": default_text_plan(),
+            "model": {"provider": "anthropic", "model": model}, "plan": plan(),
             "generation": {"temperature": 0.2}});
         let second = json!({"prompt": "[[script:plain]] SECOND_RUN", "send_id": "second"});
         for send in [first, second] {

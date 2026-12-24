@@ -331,6 +331,11 @@ async fn real_opencode2_a_held_call_waits_for_its_late_answer() {
 #[ignore = "needs OpenCode 2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_message_lets_a_held_call_go() {
     opencode2(Ends::Person).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_an_urgent_message_lets_a_held_call_go() {
     opencode2(Ends::Urgent).await;
 }
 
