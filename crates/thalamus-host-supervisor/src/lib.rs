@@ -165,7 +165,7 @@ pub fn pin_self_executable(
 
 #[cfg(any(test, not(target_os = "linux")))]
 mod pin;
-#[cfg(any(test, not(target_os = "linux")))]
+#[cfg(not(target_os = "linux"))]
 use pin::pin_executable;
 
 /// The app folder that `program` lies in, for a program at `<name>.app/Contents/MacOS/`.

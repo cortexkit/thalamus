@@ -233,7 +233,7 @@ mod tests {
     fn a_stop_report_is_private_even_if_its_partial_was_not() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = crate::pin_tests::scratch("stop-report-mode");
+        let dir = crate::pin::tests::scratch("stop-report-mode");
         let path = dir.join("stop-report.json");
         let partial = dir.join(format!(".stop-report.json.{}.partial", std::process::id()));
         std::fs::write(&partial, b"leftover").unwrap();

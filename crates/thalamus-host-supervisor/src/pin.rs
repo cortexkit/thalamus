@@ -6,7 +6,7 @@ use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Put `source` into `dir` under a name derived from `identity`, then remove everything else
 /// in `dir` that `keep` doesn't ask to keep. Returns the program's path there.

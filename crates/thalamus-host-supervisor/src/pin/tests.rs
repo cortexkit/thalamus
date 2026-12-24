@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn scratch(name: &str) -> PathBuf {
+pub(crate) fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "pin-{name}-{}-{}",
         std::process::id(),
