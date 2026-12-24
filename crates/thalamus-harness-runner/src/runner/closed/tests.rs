@@ -1155,6 +1155,7 @@ fn the_read_entry_shape_has_an_explicit_facts_policy() {
             "thought", 0, "Thought.",
         )],
         attribution: None,
+        reply_model: None,
         reasoning_summaries: Vec::new(),
         file_names: Vec::new(),
         message: &raw,

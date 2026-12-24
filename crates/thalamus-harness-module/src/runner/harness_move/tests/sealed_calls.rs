@@ -590,7 +590,7 @@ async fn call(
     Box::pin(serve_route(runner, route, body)).await
 }
 
-async fn dispatch(
+pub(super) async fn dispatch(
     runner: &Arc<Runner>,
     binding: &Binding,
     method: &str,

@@ -1070,6 +1070,7 @@ fn made_by_hand(package: &Package) -> Package {
         .as_object_mut()
         .unwrap()
         .remove("sender");
+    entries[9]["facts"]["reply_model"] = json!({"provider": "acme", "model": "large-1"});
     header["source"]["runner_module"] = json!(MODEL_RUNNER);
     header["source"]["harness"] = json!(MODEL_RUNNER);
     header["source"]["session"] = json!(THEIR_SESSION);
@@ -1155,6 +1156,22 @@ async fn a_package_made_by_hand_goes_to_every_harness_with_its_facts() {
             "{to}"
         );
         assert_eq!(rows.last().unwrap(), last, "{to}");
+        // Which model wrote it, on the read page and on the display row.
+        let told = json!({"provider": "acme", "model": "large-1"});
+        assert_eq!(last["reply_model"], told, "{to}");
+        let sample = json!({"provider": "sample-provider", "model": "sample-model"});
+        assert_eq!(reply["reply_model"], sample, "{to}");
+        assert!(first.get("reply_model").is_none(), "{to}");
+        let page = json!({"form": "display", "limit": 1});
+        let page = super::sealed_calls::dispatch(
+            &second.runner,
+            &super::border::owner_of(&second),
+            "session.history",
+            page,
+        )
+        .await;
+        let page = page.unwrap();
+        assert_eq!(page["messages"][0]["model"], "acme/large-1", "{to}: {page}");
     }
 }
 

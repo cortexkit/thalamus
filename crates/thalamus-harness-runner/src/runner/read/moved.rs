@@ -54,6 +54,7 @@ pub(super) fn answer(entry: &mut Entry<'_>, beside: &Beside, options: ReadOption
         .collect();
     entry.host_parts = facts.host_parts;
     entry.model_fallback = facts.model_fallback;
+    entry.reply_model = facts.reply_model;
     entry.part_orders = facts.part_orders;
     entry.completed_at = facts.completed_at;
     entry.created_at = facts.created_at;

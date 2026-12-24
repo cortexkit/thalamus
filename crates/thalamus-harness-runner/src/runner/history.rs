@@ -893,6 +893,10 @@ impl Runner {
         row.notices.clone_from(&facts.notices);
         row.rich_ui.clone_from(&facts.rich_ui);
         row.model_fallback.clone_from(&facts.model_fallback);
+        row.model = facts
+            .reply_model
+            .as_ref()
+            .map(cortexkit_role_llm_runner::read::ReplyModel::display);
         // The facts have one item for each call, in the calls' order.
         for (call, time) in row.tool_calls_mut().zip(&facts.tool_times) {
             if let Some(name) = &time.name {

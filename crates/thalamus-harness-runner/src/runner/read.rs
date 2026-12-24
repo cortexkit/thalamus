@@ -1057,6 +1057,10 @@ pub(super) struct Entry<'a> {
     /// The model handoff a stored assistant boundary identifies, also on the display row.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_fallback: Option<cortexkit_role_llm_runner::display::ModelFallback>,
+    /// The model that wrote a reply which came here with a change of harness, when the source
+    /// told it. A session's own replies name theirs inside the stored message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_model: Option<cortexkit_role_llm_runner::read::ReplyModel>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub part_orders: Vec<cortexkit_role_llm_runner::read::PartOrder>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2213,6 +2217,7 @@ impl Runner {
                 tool_times: display_tool_times(beside.tool_times, &beside.cut_calls),
                 host_parts: beside.host_parts,
                 model_fallback: beside.model_fallback,
+                reply_model: None,
                 part_orders: self.read_part_orders(
                     session_ref,
                     session,
@@ -3240,6 +3245,7 @@ impl Runner {
             tool_times: display_tool_times(beside.tool_times, &beside.cut_calls),
             host_parts: beside.host_parts,
             model_fallback: beside.model_fallback,
+            reply_model: None,
             part_orders: self.read_part_orders(
                 session_ref,
                 session,
