@@ -1,24 +1,23 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
-use http_body_util::Full;
+use cortexkit_role_llm_runner::run::{RunError, RunReason};
 use hyper::header::{CONTENT_TYPE, RETRY_AFTER};
 use hyper::{Response, StatusCode};
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioExecutor;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::super::{prompt_text, resume};
 use super::kept::Keeping;
 use super::payer::Attempt;
-use super::provider_error::{self, Outcome};
+use super::provider_error::{self, NoAnswer, Outcome};
 use super::services::{AttemptTimes, CREDENTIAL_ROTATED};
+use super::stream::Told;
 use super::{
-    request, run_limits, stream, Account, AccountReport, Body, ForwardCall, ModelRequest, Receipt,
-    ReceiptRead, Refusal, Registration, RequestClass, State, VaultReport,
+    intake, request, run_limits, stream, upload, Account, AccountReport, Body, ForwardCall,
+    ModelRequest, Receipt, ReceiptRead, Refusal, Registration, RequestClass, State, VaultReport,
 };
+use crate::runner::host_retry::{RetryScheduled, RetryTime};
 
 const PROVIDER: &str = "google";
 const PLANE: &str = "antigravity";
@@ -28,23 +27,21 @@ pub(super) const RUN_STEERED: &str = "RUN_STEERED";
 /// The code the request after a run's last allowed model step (`stop_when.max_steps`) is
 /// refused with, once the agent's turn is over.
 const MAX_STEPS_REACHED: &str = "RUN_STEPS_REACHED";
-const MAX_TRANSIENT_RETRIES: u8 = 2;
-const MAX_RETRY_WAIT: Duration = Duration::from_secs(5);
-/// How long this gateway waits before it asks again when a rate limit names no time.
-const RETRY_UNNAMED: Duration = Duration::from_secs(1);
+/// The code the request after a run's `submit_result` is refused with.
+const RUN_COMPLETED: &str = "RUN_COMPLETED";
+/// How long this gateway waits before each further try of a request that Google couldn't
+/// answer, when Google names no time itself. After the last one the run ends.
+const PAUSES: [u32; 8] = [2, 4, 8, 16, 30, 30, 30, 30];
+/// The least it waits even if Google names a shorter time.
+const SHORTEST_PAUSE: Duration = Duration::from_millis(200);
+/// A run ends rather than wait longer than this for Google.
+const LONGEST_PAUSE: Duration = Duration::from_secs(120);
 /// How long routing is told to leave an account alone whose rate limit names no time, from
 /// when the refusal came.
 pub(super) const BACKOFF_UNNAMED: Duration = Duration::from_secs(5);
-pub(super) const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
+/// The longest a chat's title may take to begin.
+const TITLE_WAIT: Duration = Duration::from_secs(30);
 const MAX_ERROR_BYTES: usize = 64 * 1024;
-
-pub(super) type Client = hyper_util::client::legacy::Client<HttpConnector, Full<Bytes>>;
-
-pub(super) fn client() -> Client {
-    hyper_util::client::legacy::Client::builder(TokioExecutor::new())
-        .retry_canceled_requests(false)
-        .build_http()
-}
 
 #[derive(Default)]
 pub(super) struct RunAccount {
@@ -56,6 +53,9 @@ pub(super) struct RunAccount {
     /// How many limits the run has met. Each account after one is asked for, and reported
     /// about, under an id of its own, so that a late report can't be taken for the new one.
     limits: u32,
+    /// How often the run's request was tried again since Google last answered one. The agent
+    /// can close a request that waits and send it anew; the count goes on.
+    tries: u32,
 }
 
 struct Limit {
@@ -85,10 +85,33 @@ impl RunAccount {
     }
 }
 
+/// Serve one request of the agent's, `bytes` long as it came. What it is refused with is
+/// remembered until a later request is answered: the agent can end its turn on a refusal
+/// without a word of it, and the run then ends with this.
 pub(super) async fn serve(
     state: &State,
     registration: &Registration,
+    request: ModelRequest,
+    bytes: usize,
+    user_agent: Option<&hyper::header::HeaderValue>,
+) -> Result<Response<Body>, Refusal> {
+    let title = request::classify(&request.body) == RequestClass::Title;
+    let answer = answer(state, registration, request, bytes, user_agent).await;
+    if let Err(refusal) = &answer {
+        // These end the agent's turn on purpose, and the run knows why.
+        let meant = [RUN_COMPLETED, MAX_STEPS_REACHED, RUN_STEERED].contains(&refusal.code);
+        if !title && !meant {
+            registration.unanswered.set(refusal.error());
+        }
+    }
+    answer
+}
+
+async fn answer(
+    state: &State,
+    registration: &Registration,
     mut request: ModelRequest,
+    bytes: usize,
     user_agent: Option<&hyper::header::HeaderValue>,
 ) -> Result<Response<Body>, Refusal> {
     let deps = &state.deps;
@@ -130,7 +153,7 @@ pub(super) async fn serve(
     {
         return Err(Refusal::new(
             StatusCode::BAD_REQUEST,
-            "RUN_COMPLETED",
+            RUN_COMPLETED,
             "the run ended with submit_result",
         ));
     }
@@ -176,7 +199,20 @@ pub(super) async fn serve(
             "the renderer returned an invalid request for this run",
         ));
     }
-    let prompt_cap = rendered.reported_prompt_cap;
+    let managed = rendered.reported_prompt_cap.is_some();
+    // The agent sends its whole history until it writes a checkpoint of its own, which it does
+    // by the usage it reads. A history too large to go on with has to look like a full context
+    // to it, whatever Google counted: pictures are many bytes and few tokens, and under a view
+    // the agent never hears of its real size.
+    let told = match rendered.reported_prompt_cap {
+        _ if bytes > intake::bulky(managed) && class == RequestClass::Planner => {
+            tracing::info!(target: "antigravity", session = %session.session_ref, bytes,
+                "the agent's request has grown large; it is told to write a checkpoint");
+            Told::AtLeast(super::history::REPORTED_TO_COMPACT)
+        }
+        Some(cap) => Told::AtMost(cap),
+        None => Told::AsCounted,
+    };
     // Shared, not copied: the request is kept for forks as it is sent.
     let mut body = Arc::new(rendered.body);
     let generation = if class == RequestClass::Planner {
@@ -198,11 +234,12 @@ pub(super) async fn serve(
     }
     let mut receipt = receipt(state, &account, ReceiptRead::Current).await?;
     let mut refreshed = false;
-    let mut backed_off = 0;
-    let mut sent = false;
+    // Whether the request took its step in the chat, and whether the host knows it went out.
+    let mut tried = false;
+    let mut recorded = false;
     let mut reread_receipt = false;
     // The renderer caps what it reports exactly when the chat has a compaction provider.
-    let mut keeping = Keeping::new(prompt_cap.is_some());
+    let mut keeping = Keeping::new(managed);
     loop {
         check_live(registration)?;
         let admission_id = if class == RequestClass::Planner {
@@ -216,24 +253,31 @@ pub(super) async fn serve(
         if class == RequestClass::Planner {
             keeping.sending(state, session, started_at_ms);
         }
-        let response = deps
-            .forward
-            .send(ForwardCall {
-                session_ref: &session.session_ref,
-                project: &receipt.project,
-                route_id: &rendered.model,
-                body: &body,
-                account: &account,
-                record_version: receipt.record_version,
-                user_agent,
-                retry: sent,
-                fresh: refreshed,
-                catalog: super::CatalogGate {
-                    check: &*deps.catalog,
-                    session,
-                },
-            })
-            .await;
+        let send = deps.forward.send(ForwardCall {
+            session_ref: &session.session_ref,
+            project: &receipt.project,
+            route_id: &rendered.model,
+            body: &body,
+            account: &account,
+            record_version: receipt.record_version,
+            user_agent,
+            retry: tried,
+            fresh: refreshed,
+            catalog: super::CatalogGate {
+                check: &*deps.catalog,
+                session,
+            },
+        });
+        // The run's account is held meanwhile, so the chat's own request would wait for a
+        // title that Google is slow with.
+        let limit = if class == RequestClass::Title {
+            TITLE_WAIT
+        } else {
+            Duration::MAX
+        };
+        let response = tokio::time::timeout(limit, send)
+            .await
+            .unwrap_or_else(|_| Err(upload::silent()));
         let times = AttemptTimes {
             started_at_ms,
             observed_at_ms: crate::now().0,
@@ -263,13 +307,39 @@ pub(super) async fn serve(
                 }
                 return Err(refusal);
             }
-            response => response?,
+            Err(refusal) => {
+                let Some(failure) = NoAnswer::of(&refusal) else {
+                    // Refused on this computer, before any connection.
+                    attempt.not_sent();
+                    return Err(refusal);
+                };
+                if upload::was_sent(&refusal) {
+                    // Google may have worked on it. What that cost isn't known, and the billing
+                    // row says so.
+                    drop(attempt);
+                } else {
+                    attempt.not_sent();
+                }
+                tried = true;
+                let pause = failure
+                    .again()
+                    .then(|| run.pause(class, None, state.second))
+                    .flatten();
+                match pause {
+                    Some(pause) => {
+                        wait(state, registration, &run, pause, RunReason::ProviderRetry).await?;
+                    }
+                    None => return Err(end_run(registration, &mut run, class, refusal)),
+                }
+                continue;
+            }
+            Ok(response) => response,
         };
-        if let Some(generation) = generation.filter(|_| !sent) {
+        if let Some(generation) = generation.filter(|_| !recorded) {
             deps.render.forwarded(session, generation, &body).await;
         }
         keeping.answered(state, session, &body, user_agent, &account, generation);
-        sent = true;
+        (tried, recorded) = (true, true);
         reread_receipt = false;
         let status = response.status();
         if status.is_success() {
@@ -284,10 +354,16 @@ pub(super) async fn serve(
                         .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
                 });
             if !is_sse {
-                return Err(upstream_unavailable());
+                let refusal = Refusal::new(
+                    StatusCode::BAD_GATEWAY,
+                    "UNAVAILABLE",
+                    "Google's answer wasn't one of a model.",
+                );
+                return Err(end_run(registration, &mut run, class, refusal));
             }
             attempt.accept(response.headers());
             run.limit = None;
+            run.tries = 0;
             deps.routing
                 .report(
                     session,
@@ -305,14 +381,16 @@ pub(super) async fn serve(
                 }
             };
             let mut kept = keeping.answering();
-            let observe = move |value: &serde_json::Value, finish| {
+            let mut ending = Ending::new(registration, class);
+            let observe = move |value: &Value, finish| {
+                ending.observe(value, finish);
                 attempt.observe(value, finish);
                 if let Some(kept) = &mut kept {
                     kept.observe(value, finish);
                 }
             };
             let keeps_cut = class == RequestClass::Planner;
-            let body = stream::relay(response.into_body(), prompt_cap, keeps_cut, observe, cut);
+            let body = stream::relay(response.into_body(), told, keeps_cut, observe, cut);
             return Ok(Response::builder()
                 .header(CONTENT_TYPE, "text/event-stream")
                 .body(body)
@@ -320,11 +398,11 @@ pub(super) async fn serve(
         }
 
         let named = retry_after(&response);
-        let retry = named.unwrap_or(RETRY_UNNAMED);
         drop(attempt);
         let answer = super::native_forward::collect(response, MAX_ERROR_BYTES)
             .await
             .unwrap_or_default();
+        let named = named.or_else(|| provider_error::retry_delay(&answer));
         match provider_error::classify(status, &answer) {
             Outcome::Exhausted { resets_at_ms } => {
                 deps.routing
@@ -345,33 +423,43 @@ pub(super) async fn serve(
                 }
                 receipt = self::receipt(state, &account, ReceiptRead::Current).await?;
                 refreshed = false;
-                backed_off = 0;
+                run.tries = 0;
             }
-            Outcome::TransientBackoff => {
-                let gives_up = backed_off >= MAX_TRANSIENT_RETRIES || retry > MAX_RETRY_WAIT;
-                // While this gateway keeps retrying, routing is told when it tries again.
-                let blocked = named.unwrap_or(if gives_up { BACKOFF_UNNAMED } else { retry });
-                let retry_at_ms = times
-                    .observed_at_ms
-                    .saturating_add(blocked.as_millis().try_into().unwrap_or(u64::MAX));
-                deps.routing
-                    .report(
-                        session,
-                        &account,
-                        &run.request_id(&session.run.run_id),
-                        AccountReport::TransientBackoff { retry_at_ms },
-                        times,
-                    )
-                    .await;
-                if gives_up {
-                    return Err(Refusal::new(
-                        status,
-                        "RESOURCE_EXHAUSTED",
-                        "the upstream is temporarily rate limited",
-                    ));
+            Outcome::TransientBackoff | Outcome::Unavailable => {
+                let pause = run.pause(class, named, state.second);
+                let limited = status == StatusCode::TOO_MANY_REQUESTS;
+                if limited {
+                    // While this gateway keeps trying, routing is told when it tries again.
+                    let blocked = named.or(pause).unwrap_or(BACKOFF_UNNAMED);
+                    let retry_at_ms = times
+                        .observed_at_ms
+                        .saturating_add(blocked.as_millis().try_into().unwrap_or(u64::MAX));
+                    deps.routing
+                        .report(
+                            session,
+                            &account,
+                            &run.request_id(&session.run.run_id),
+                            AccountReport::TransientBackoff { retry_at_ms },
+                            times,
+                        )
+                        .await;
                 }
-                backed_off += 1;
-                tokio::time::sleep(retry).await;
+                let Some(pause) = pause else {
+                    let error = provider_error::refusal_error(status, &answer, named);
+                    let refusal = Refusal::new(
+                        status,
+                        if limited {
+                            "RESOURCE_EXHAUSTED"
+                        } else {
+                            "UNAVAILABLE"
+                        },
+                        error.message.clone(),
+                    )
+                    .ending_run(error);
+                    return Err(end_run(registration, &mut run, class, refusal));
+                };
+                let reason = RetryScheduled::reason(Some(status.as_u16().into()), None);
+                wait(state, registration, &run, pause, reason).await?;
             }
             Outcome::SignedOut { condition, reason } => {
                 let refusal = Refusal::new(
@@ -432,12 +520,119 @@ pub(super) async fn serve(
                 return Err(refusal);
             }
             Outcome::Refusal => {
-                return Err(Refusal::new(
-                    status,
-                    "UPSTREAM_REFUSAL",
-                    "the upstream refused the request",
-                ));
+                let error = provider_error::refusal_error(status, &answer, named);
+                let refusal = Refusal::new(status, "UPSTREAM_REFUSAL", error.message.clone())
+                    .ending_run(error);
+                // The agent can go on without its checkpoint. If it can't, its next request
+                // is refused as well, and ends the run.
+                if class == RequestClass::Checkpoint {
+                    return Err(refusal);
+                }
+                return Err(end_run(registration, &mut run, class, refusal));
             }
+        }
+    }
+}
+
+/// End the run with `refusal`, which every later request of it gets too. The agent doesn't end
+/// a turn whose request was refused, and would ask again and again. A chat's title is no part
+/// of its run.
+fn end_run(
+    registration: &Registration,
+    run: &mut RunAccount,
+    class: RequestClass,
+    refusal: Refusal,
+) -> Refusal {
+    if class != RequestClass::Title {
+        let error = refusal.error();
+        run.terminal = Some(refusal.clone());
+        registration.terminal.send_replace(Some(error));
+    }
+    refusal
+}
+
+impl RunAccount {
+    /// How long the request waits before it goes out again, or `None` when it has been tried
+    /// often enough or Google asks for more time than a run waits. `named` is the time Google
+    /// names. A title isn't worth a wait that holds up the chat's own requests.
+    fn pause(
+        &mut self,
+        class: RequestClass,
+        named: Option<Duration>,
+        second: Duration,
+    ) -> Option<Duration> {
+        if class == RequestClass::Title || named.is_some_and(|named| named > LONGEST_PAUSE) {
+            return None;
+        }
+        let own = second * *PAUSES.get(self.tries as usize)?;
+        self.tries += 1;
+        Some(named.map_or(own, |named| named.max(SHORTEST_PAUSE)))
+    }
+}
+
+/// Wait `pause` before the request goes out again, while the run says what it waits for. The
+/// wait ends early when the session's registration is replaced or forgotten.
+async fn wait(
+    state: &State,
+    registration: &Registration,
+    run: &RunAccount,
+    pause: Duration,
+    reason: RunReason,
+) -> Result<(), Refusal> {
+    struct Told<'a>(&'a State, &'a super::Session);
+    impl Drop for Told<'_> {
+        fn drop(&mut self) {
+            self.0.deps.routing.waiting(self.1, None);
+        }
+    }
+    let session = &registration.session;
+    let retry = RetryScheduled {
+        when: RetryTime::After(pause.as_millis().try_into().unwrap_or(u64::MAX)),
+        attempt: run.tries,
+        reason,
+    };
+    state.deps.routing.waiting(session, Some(retry));
+    let _told = Told(state, session);
+    let mut live = registration.live.subscribe();
+    tokio::select! {
+        _ = live.wait_for(|live| !live) => (),
+        () = tokio::time::sleep(pause) => (),
+    }
+    check_live(registration)
+}
+
+/// Follows an answer to its end. One that Google blocks ends the run, and one that breaks off
+/// is what the run ends with should the agent leave it at that.
+struct Ending {
+    class: RequestClass,
+    terminal: tokio::sync::watch::Sender<Option<RunError>>,
+    unanswered: super::Unanswered,
+}
+
+impl Ending {
+    fn new(registration: &Registration, class: RequestClass) -> Self {
+        let unanswered = registration.unanswered.clone();
+        if class != RequestClass::Title {
+            unanswered.set(provider_error::broke_off());
+        }
+        Self {
+            class,
+            terminal: registration.terminal.clone(),
+            unanswered,
+        }
+    }
+
+    fn observe(&mut self, value: &Value, finish: bool) {
+        if self.class == RequestClass::Title {
+            return;
+        }
+        if let Some(error) = provider_error::blocked(value) {
+            self.unanswered.set(error.clone());
+            if self.class == RequestClass::Planner {
+                self.terminal.send_replace(Some(error));
+            }
+        } else if finish {
+            self.unanswered.clear();
         }
     }
 }
@@ -577,12 +772,4 @@ pub(super) fn retry_after<B>(response: &Response<B>) -> Option<Duration> {
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok())
         .map(Duration::from_secs)
-}
-
-pub(super) fn upstream_unavailable() -> Refusal {
-    Refusal::new(
-        StatusCode::BAD_GATEWAY,
-        "UNAVAILABLE",
-        "the synthetic upstream did not answer with a model stream",
-    )
 }

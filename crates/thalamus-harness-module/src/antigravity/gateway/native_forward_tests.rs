@@ -268,29 +268,40 @@ async fn a_withdrawn_catalog_sends_no_generation_to_any_host() {
     assert_eq!(generations(&seen), 0);
 }
 
+fn closed_port() -> SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap()
+}
+
 #[tokio::test]
-async fn a_catalog_withdrawn_while_the_first_host_fails_does_not_reach_the_next() {
-    let (first, failed) = upstream(vec![
-        models("MODEL_PLACEHOLDER_M534"),
-        Answer {
-            status: 503,
-            content_type: "application/json",
-            body: b"{}".to_vec(),
-        },
-    ])
-    .await;
-    let (second, fallback) = upstream(vec![stream()]).await;
-    let refusal = send_while(
-        &forward(&[first, second]),
-        &gemini_request(),
-        false,
-        false,
-        1,
-    )
-    .await
-    .expect_err("the request reached the next host");
+async fn a_catalog_withdrawn_while_the_first_host_is_tried_does_not_reach_the_next() {
+    let (address, seen) = upstream(vec![models("MODEL_PLACEHOLDER_M534"), stream()]).await;
+    let forward = forward(&[closed_port(), address]);
+    let refusal = send_while(&forward, &gemini_request(), false, false, 1)
+        .await
+        .expect_err("the request reached the next host");
     assert_eq!(refusal.code, "CATALOG_WITHDRAWN");
-    assert_eq!((generations(&failed), generations(&fallback)), (1, 0));
+    assert_eq!(generations(&seen), 0);
+}
+
+/// The first host took the request and may bill it, whatever became of its answer.
+#[tokio::test]
+async fn a_request_the_first_host_took_never_goes_to_the_second() {
+    // Without a second answer the host closes the connection on the request.
+    for refusal in [Some(refused(503)), None] {
+        let breaks = refusal.is_none();
+        let models = models("MODEL_PLACEHOLDER_M534");
+        let (first, seen) = upstream([models].into_iter().chain(refusal).collect()).await;
+        let (second, fallback) = upstream(vec![stream()]).await;
+        let forward = forward(&[first, second]);
+        let answer = send_while(&forward, &gemini_request(), false, false, 9).await;
+        match answer {
+            Ok(response) => assert_eq!((response.status().as_u16(), breaks), (503, false)),
+            Err(refusal) => assert_eq!((refusal.code, breaks), (upload::BROKEN, true)),
+        }
+        assert_eq!(generations(&seen), 1);
+        assert_eq!(generations(&fallback), 0);
+    }
 }
 
 async fn text(response: Response<Body>) -> String {
@@ -517,12 +528,8 @@ async fn a_renewed_token_is_read_after_a_refusal() {
 
 #[tokio::test]
 async fn an_unreachable_host_falls_back_to_the_next() {
-    let closed = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap()
-    };
     let (address, seen) = upstream(vec![models("MODEL_PLACEHOLDER_M534"), stream()]).await;
-    let forward = forward(&[closed, address]);
+    let forward = forward(&[closed_port(), address]);
     assert_eq!(
         send(&forward, &gemini_request(), false, false)
             .await

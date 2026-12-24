@@ -345,7 +345,7 @@ impl Warmer {
         if mode == KeepWarm::ToolWaits && run_id.is_none() {
             return self.stop(&session_ref, Some(generation), Some(reasons::RUN_ENDED));
         }
-        let Ok(body) = warm_body(&request.body) else {
+        let Ok(body) = warm_body(&request.body.whole()) else {
             return self.stop(&session_ref, Some(generation), Some(reasons::UNSUPPORTED));
         };
         match self

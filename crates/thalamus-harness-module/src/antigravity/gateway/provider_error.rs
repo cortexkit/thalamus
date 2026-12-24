@@ -1,6 +1,9 @@
 use cortexkit_role_llm_runner::{errors::provider_codes, run::RunError};
 use hyper::StatusCode;
 use serde_json::Value;
+use std::time::Duration;
+
+use super::{payer, upload};
 
 const ERROR_INFO: &str = "type.googleapis.com/google.rpc.ErrorInfo";
 
@@ -10,6 +13,8 @@ pub(super) enum Outcome {
         resets_at_ms: Option<u64>,
     },
     TransientBackoff,
+    /// Google's own trouble. The same request may be answered a little later.
+    Unavailable,
     SignedOut {
         condition: &'static str,
         reason: &'static str,
@@ -53,8 +58,116 @@ pub(super) fn classify(status: StatusCode, body: &[u8]) -> Outcome {
             Outcome::Refusal
         }
         StatusCode::UNAUTHORIZED => Outcome::Unauthorized,
+        StatusCode::REQUEST_TIMEOUT => Outcome::Unavailable,
+        status if status.is_server_error() => Outcome::Unavailable,
         _ => Outcome::Refusal,
     }
+}
+
+/// A request that Google never answered.
+pub(super) enum NoAnswer {
+    /// No connection, or one that broke.
+    Lost,
+    /// Google had the request for as long as it is given.
+    Silent,
+}
+
+impl NoAnswer {
+    /// `None` when `refusal` isn't about Google at all.
+    pub(super) fn of(refusal: &super::Refusal) -> Option<Self> {
+        match refusal.code {
+            upload::UNREACHABLE | upload::BROKEN => Some(Self::Lost),
+            upload::SILENT => Some(Self::Silent),
+            _ => None,
+        }
+    }
+
+    /// Whether the request is sent again. Not after a silence: Google may have worked on it
+    /// all that time, and would again.
+    pub(super) fn again(&self) -> bool {
+        matches!(self, Self::Lost)
+    }
+}
+
+/// The time Google's refusal `body` asks to wait, when a header didn't name it.
+pub(super) fn retry_delay(body: &[u8]) -> Option<Duration> {
+    let payload: Value = serde_json::from_slice(body).ok()?;
+    let details = payload["error"]["details"].as_array()?;
+    let info = details
+        .iter()
+        .find(|detail| detail["@type"] == "type.googleapis.com/google.rpc.RetryInfo")?;
+    let seconds: f64 = info["retryDelay"]
+        .as_str()?
+        .strip_suffix('s')?
+        .parse()
+        .ok()?;
+    Duration::try_from_secs_f64(seconds).ok()
+}
+
+/// The most of Google's own words that go into a run's error.
+const MAX_WORDS: usize = 600;
+
+/// The error a run ends with when Google refused its request with `status` and `body`: what it
+/// means, then Google's own words.
+pub(super) fn refusal_error(status: StatusCode, body: &[u8], retry: Option<Duration>) -> RunError {
+    let payload: Value = serde_json::from_slice(body).unwrap_or_default();
+    let words = payload["error"]["message"].as_str().unwrap_or("").trim();
+    let too_long = crate::neutral::length_refusal::parse(words).is_some();
+    let meaning = match status {
+        _ if too_long => "The chat is too long for this model.",
+        StatusCode::TOO_MANY_REQUESTS => "Google is limiting this account's requests right now.",
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+            "Google refused this account's sign-in."
+        }
+        status if status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT => {
+            "Google's model service isn't available right now."
+        }
+        _ => "Google refused the request.",
+    };
+    let message = if words.is_empty() {
+        format!("{meaning} (HTTP {})", status.as_u16())
+    } else {
+        let words: String = words.chars().take(MAX_WORDS).collect();
+        format!("{meaning} Google says: {words}")
+    };
+    let mut error = crate::runner::read::provider_status_error(
+        status.as_u16(),
+        message,
+        payload["error"]["status"].as_str().map(str::to_owned),
+        too_long.then_some("prompt_too_long"),
+    );
+    error.retry_after_secs = retry.map(|wait| wait.as_secs_f64());
+    error
+}
+
+/// The error for an answer that ended before Google finished it.
+pub(super) fn broke_off() -> RunError {
+    RunError::new(
+        "transient",
+        "The connection to Google broke while it was answering.",
+        provider_codes::PROVIDER_ERROR,
+    )
+}
+
+/// The error for an answer, or a request, that Google's safety rules stopped, if `event` of a
+/// stream says so.
+pub(super) fn blocked(event: &Value) -> Option<RunError> {
+    let request = event["promptFeedback"]["blockReason"].as_str();
+    let answer = event["candidates"][0]["finishReason"]
+        .as_str()
+        .filter(|reason| payer::finish_word(Some(reason), false) == Some("content-filter"));
+    let (what, reason) = match (request, answer) {
+        (Some(reason), _) => ("this request", reason),
+        (None, Some(reason)) => ("the answer", reason),
+        (None, None) => return None,
+    };
+    let mut error = RunError::new(
+        "permanent",
+        format!("Google's safety rules blocked {what} ({reason}). Try to say it differently."),
+        provider_codes::CONTENT_FILTER,
+    );
+    error.provider_detail_code = Some(reason.to_owned());
+    Some(error)
 }
 
 pub(super) fn account_auth_error(status: StatusCode, reason: &str) -> RunError {

@@ -874,8 +874,13 @@ mod tests;
 
 /// The most prompt tokens the agent is told a request used, under a compaction view
 /// ([`super::ModelRequest::reported_prompt_cap`]). The agent's own summarizer starts
-/// between 240,000 and 256,000 reported tokens (measured on 1.5.29).
+/// between 200,000 and 300,000 reported tokens on 1.6.1, and between 300,000 and 600,000 on
+/// 1.5.29.
 pub(crate) const REPORTED_PROMPT_CAP: u64 = 200_000;
+/// The prompt tokens the agent is told of when its history has to become shorter: well past
+/// where its summarizer starts on either release. Nobody but the agent reads this number;
+/// billing and the run's usage have Google's own counts.
+pub(super) const REPORTED_TO_COMPACT: u64 = 1_000_000;
 
 /// The code a planner request is refused with when it can't be rendered from the
 /// session's compaction view.

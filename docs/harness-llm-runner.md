@@ -141,6 +141,19 @@ These work as on the other hosts, with what is particular to Antigravity:
   the turn ends without one. Each stored step of a running turn is announced with
   `message_started` and then `message_finished`, tool results as steps of their own; a call's
   `tool_started` follows its step.
+- **When Google can't answer.** The gateway asks again itself after a lost connection, an HTTP
+  408, 429 or 5xx: up to eight times over two and a half minutes, or at the time Google names
+  if that is at most two minutes away. The run shows this as a provider retry wait. After the last
+  try, or at once for any other refusal, the run ends with Google's status and words. An
+  answer that Google's safety rules block ends it with `content_filter`. Google has eleven
+  minutes from the end of the upload to its first byte. A request it took and didn't answer
+  isn't sent again, nor to a second host, and its billing row has no counts.
+- **Long chats.** The agent sends its whole history with every request until it writes its own
+  checkpoint. Past 12 MiB (64 MiB without a compaction provider) the gateway reports a nearly
+  full context to it, so that it writes one. With a compaction provider the model never sees
+  that checkpoint, since the gateway puts every message back; without one it reads the
+  agent's summary from then on. A request over
+  128 MiB ends the run, and the error says that the chat is too large.
 - **The model's thinking** isn't served yet: neither live nor in the stored pages
   (`runner::thinking::SERVED` is off until the llm-runner contract allows the two additions
   named here). Turned on, it streams as `reasoning_delta` under part `thought`, comes first in
@@ -1301,7 +1314,8 @@ routing module at all.
   The wait ends when routing answers, the request is abandoned (an agent can give up on a
   request without response headers after some minutes and send it again, which waits the
   same way), the run is cancelled or ends, or the module stops. Claude Code gives up after
-  about six minutes, Google's agent 1.6.1 after five.
+  about six minutes. Google's agent would after five, so the Antigravity gateway sends it
+  the head of an answer after one minute and keeps it waiting.
 - **A run with no account yet, on OpenCode 2 or Pi**, for a plugin that asks with
   `refusals: true` and `waits_for_selection: true`: the plugin is told
   `{refused: {code: "account_selection_refused", routing_code:
@@ -2097,7 +2111,8 @@ request prefix so a provider can serve that prefix from its prompt cache.
   to the head's journal.
 - **On Claude Code.** Every request of a Claude Code head passes through the module's
   gateway, which keeps each session's last eight main-thread requests in memory, as they
-  went out and with the time they did, and the reply to each. The gateway sends a fork's
+  went out and with the time they did, and the reply to each. A photo or file that several of
+  them hold is kept once, and past 64 MiB the oldest requests go. The gateway sends a fork's
   request itself, on the fork's account: the kept request as it went out, then the
   head's answer to it when that answer had ended a turn by the prepare without asking
   for a tool, the fork's earlier questions and answers, and the question. No Claude Code

@@ -461,6 +461,8 @@ impl ForkLane {
                     reread = true;
                     continue;
                 }
+                // Google may have worked on it: `sent` says that no answer came.
+                Err(refusal) if super::upload::was_sent(&refusal) => return Ok(()),
                 Err(refusal) => {
                     let untrusted = catalog
                         .refused
@@ -532,7 +534,7 @@ impl ForkLane {
                     self.report(receipt, VaultReport::AuthFailure { status })
                         .await;
                 }
-                Outcome::Refusal => {}
+                Outcome::Unavailable | Outcome::Refusal => {}
             }
             return Ok(());
         }

@@ -881,6 +881,13 @@ impl Surface {
 }
 
 impl Live {
+    /// Why the newest model request got no answer, if it got none.
+    fn unanswered(&self) -> Option<RunError> {
+        let gateway = self.gateway.lock().unwrap();
+        let session = gateway.as_ref()?;
+        session.handle.unanswered(&session.reference)
+    }
+
     /// Wait until the agent has listed the plan's tools on each of its MCP connections, and
     /// [`TOOLS_SETTLE`] after the last list, once per process: before that, a prompt's model
     /// request goes out without the plan's tools and nothing reports it. Refuses, with the

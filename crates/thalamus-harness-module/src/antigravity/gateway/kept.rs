@@ -6,14 +6,15 @@
 //! kept, and neither is one that never reached Google.
 use super::{fork::Reply, Account, Session, State};
 use crate::catalog_trust::Held;
-use crate::kept_requests::{Keepable, Ring};
+use crate::kept_requests::{Keepable, KeptBody, Ring};
+use bytes::Bytes;
 use hyper::header::HeaderValue;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
 pub(super) struct KeptRequest {
-    /// The rendered body the request went out with, shared with its sending.
-    pub(super) body: Arc<Value>,
+    /// The JSON text of the rendered body the request went out with.
+    pub(super) body: KeptBody,
     pub(super) user_agent: Option<HeaderValue>,
     /// The model as routing and billing name it, and the route of Google's it goes to.
     pub(super) model: String,
@@ -40,6 +41,14 @@ impl Keepable for KeptRequest {
     fn model(&self) -> &str {
         &self.model
     }
+
+    fn body(&self) -> &KeptBody {
+        &self.body
+    }
+
+    fn body_mut(&mut self) -> &mut KeptBody {
+        &mut self.body
+    }
 }
 
 pub(super) type Kept = Ring<KeptRequest>;
@@ -47,15 +56,16 @@ pub(super) type Kept = Ring<KeptRequest>;
 impl KeptRequest {
     pub(super) fn new(
         session: &Session,
-        body: Arc<Value>,
+        body: &Value,
         user_agent: Option<&HeaderValue>,
         account: &Account,
         generation: Option<u64>,
         has_provider: bool,
         sent_at_ms: u64,
     ) -> Self {
+        let body = serde_json::to_vec(body).expect("a JSON value writes to Vec");
         Self {
-            body,
+            body: Bytes::from(body).into(),
             user_agent: user_agent.cloned(),
             model: session.run.model.clone(),
             route_id: session.run.route_id.clone(),
@@ -152,7 +162,7 @@ impl Keeping {
         if let Some((sending, at_ms)) = self.sending.take() {
             let request = KeptRequest::new(
                 session,
-                body.clone(),
+                body,
                 user_agent,
                 account,
                 generation,

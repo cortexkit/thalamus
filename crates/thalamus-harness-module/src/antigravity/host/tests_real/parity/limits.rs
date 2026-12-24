@@ -163,7 +163,7 @@ async fn real_antigravity_a_run_says_why_its_answer_ended() {
 }
 
 /// Google limits an account's rate without naming a time. The runner itself tells routing
-/// to leave the account alone, for five seconds once the gateway gives up.
+/// to leave the account alone until the gateway asks again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_the_runner_reports_its_accounts_limits() {
@@ -214,12 +214,13 @@ async fn real_antigravity_the_runner_reports_its_accounts_limits() {
                 .unwrap()
         })
         .collect();
-    // One second passes between two tries.
+    // The gateway asks again after two, four and eight seconds, and routing hears each time
+    // when that will be.
     assert!(
-        (900..4_000).contains(&(until_ms[1] - until_ms[0])),
+        (3_900..7_000).contains(&(until_ms[1] - until_ms[0])),
         "{until_ms:?}"
     );
-    assert!(until_ms[2] - until_ms[1] >= 4_900, "{until_ms:?}");
+    assert!(until_ms[2] - until_ms[1] >= 7_900, "{until_ms:?}");
     let quota = module
         .start_run(&owner, "quota", "ANTIGRAVITY_QUOTA_EXHAUSTED")
         .await;

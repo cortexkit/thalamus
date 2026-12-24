@@ -31,7 +31,7 @@ fn an_answer_that_ends_in_the_millisecond_of_the_preparation_does_not_join_later
     let kept = || {
         Arc::new(KeptRequest::new(
             &session,
-            Arc::new(json!({"contents": []})),
+            &json!({"contents": []}),
             None,
             &account,
             None,

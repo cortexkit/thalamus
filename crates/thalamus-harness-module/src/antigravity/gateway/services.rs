@@ -50,6 +50,15 @@ pub trait Routing: Send + Sync {
         None
     }
 
+    /// The run's request waits before it goes to the provider again, or `None` once it goes
+    /// or was given up.
+    fn waiting(
+        &self,
+        _session: &Session,
+        _retry: Option<crate::runner::host_retry::RetryScheduled>,
+    ) {
+    }
+
     /// `request_id` is the one the account was asked for under.
     async fn report(
         &self,

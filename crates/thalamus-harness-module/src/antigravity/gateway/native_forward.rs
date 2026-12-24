@@ -32,7 +32,8 @@ use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 use super::native::{self, Conversation, Step};
-use super::{generate, Account, Body, BoxError, ForkCall, Forward, ForwardCall, Refusal};
+use super::upload::{self, Patience, Upload};
+use super::{Account, Body, BoxError, ForkCall, Forward, ForwardCall, Refusal};
 
 mod fork;
 
@@ -47,6 +48,8 @@ const MODELS_PATH: &str = "/v1internal:fetchAvailableModels";
 /// doesn't name is read again at once.
 const MODELS_TTL: Duration = Duration::from_secs(60 * 60);
 const MAX_MODELS_BYTES: usize = 1024 * 1024;
+/// How long a short answer, such as the model list or a refusal, may take to arrive in full.
+const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Sessions and logins remembered at once; the least recently used is forgotten first.
 const MAX_REMEMBERED: usize = 1024;
 
@@ -87,7 +90,8 @@ type ModelLists = HashMap<String, (Instant, HashMap<String, String>)>;
 pub struct NativeForward<C = hyper_rustls::HttpsConnector<HttpConnector>> {
     tokens: std::sync::Arc<dyn TokenVault>,
     hosts: Vec<Uri>,
-    client: Client<C, Full<Bytes>>,
+    client: Client<C, Upload>,
+    patience: Patience,
     models: Mutex<ModelLists>,
     /// Per session: the step its last request took.
     steps: Mutex<HashMap<String, Step>>,
@@ -140,6 +144,7 @@ impl<C: Connect + Clone + Send + Sync + 'static> NativeForward<C> {
             tokens,
             hosts,
             client,
+            patience: Patience::default(),
             models: Mutex::default(),
             steps: Mutex::default(),
         }
@@ -171,9 +176,10 @@ impl<C: Connect + Clone + Send + Sync + 'static> NativeForward<C> {
         step
     }
 
-    /// One request to each host in turn until one answers below 500. Returns the last
-    /// answer, or `None` when no host could be reached. `catalog` is asked before each host
-    /// when the request is one to the model; a read of the login's model list has none.
+    /// One request, to the first host a connection can be made to. Nothing goes to a second
+    /// host once some of it was sent: Google may be working on it, and may bill it. `catalog`
+    /// is asked before each host when the request is one to the model; a read of the login's
+    /// model list has none.
     async fn post(
         &self,
         path: &str,
@@ -181,8 +187,7 @@ impl<C: Connect + Clone + Send + Sync + 'static> NativeForward<C> {
         token: &HeaderValue,
         body: &Bytes,
         catalog: Option<&super::CatalogGate<'_>>,
-    ) -> Result<Option<Response<Incoming>>, Refusal> {
-        let mut answer = None;
+    ) -> Result<Response<Incoming>, Refusal> {
         for host in &self.hosts {
             let authority = host.authority().expect("hosts have an authority").as_str();
             let request = Request::builder()
@@ -198,31 +203,29 @@ impl<C: Connect + Clone + Send + Sync + 'static> NativeForward<C> {
                 .header(AUTHORIZATION, token.clone())
                 .header(CONTENT_TYPE, "application/json")
                 .header(ACCEPT_ENCODING, "gzip")
-                .body(Full::new(body.clone()))
+                .body(())
                 .expect("a valid upstream request");
             if let Some(catalog) = catalog {
                 catalog.clear().await?;
             }
-            match tokio::time::timeout(generate::UPSTREAM_TIMEOUT, self.client.request(request))
-                .await
-            {
-                Ok(Ok(response)) if response.status().is_server_error() => answer = Some(response),
-                Ok(Ok(response)) => return Ok(Some(response)),
-                Ok(Err(_)) | Err(_) => {}
+            match upload::send(&self.client, request, body.clone(), &self.patience).await {
+                Err(refusal) if refusal.code == upload::UNREACHABLE => {}
+                answer => return answer,
             }
         }
-        Ok(answer)
+        Err(upload::unreachable_host())
     }
 
     /// The model enum Google names `route_id` by for this login, read from the login's
     /// model list. On a refused read, the refusal itself, for the caller to classify as it
-    /// would a refused generation.
+    /// would a refused generation. Without an answer the model request wasn't sent, however far
+    /// the read came.
     async fn model_enum(
         &self,
         call: &ForwardCall<'_>,
         user_agent: &HeaderValue,
         token: &HeaderValue,
-    ) -> Result<String, Box<Response<Body>>> {
+    ) -> Result<Result<String, Box<Response<Body>>>, Refusal> {
         let key = &call.account.credential_id;
         {
             let models = self.models.lock().unwrap_or_else(|p| p.into_inner());
@@ -231,7 +234,7 @@ impl<C: Connect + Clone + Send + Sync + 'static> NativeForward<C> {
                 .filter(|(read, _)| read.elapsed() < MODELS_TTL)
                 .and_then(|(_, map)| map.get(call.route_id))
             {
-                return Ok(found.clone());
+                return Ok(Ok(found.clone()));
             }
         }
         let with_project = json!({"project": call.project}).to_string();
@@ -244,9 +247,7 @@ impl<C: Connect + Clone + Send + Sync + 'static> NativeForward<C> {
                 None,
             )
             .await
-            .ok()
-            .flatten()
-            .ok_or_else(|| Box::new(unavailable()))?;
+            .map_err(|_| upload::unreachable_host())?;
         // The agent's client asks once more without the project when Google refuses the
         // read with one.
         if response.status() == StatusCode::FORBIDDEN && !call.project.is_empty() {
@@ -259,17 +260,15 @@ impl<C: Connect + Clone + Send + Sync + 'static> NativeForward<C> {
                     None,
                 )
                 .await
-                .ok()
-                .flatten()
-                .ok_or_else(|| Box::new(unavailable()))?;
+                .map_err(|_| upload::unreachable_host())?;
         }
         if !response.status().is_success() {
-            return Err(Box::new(decoded(response)));
+            return Ok(Err(Box::new(decoded(response))));
         }
         let body = collect(decoded(response), MAX_MODELS_BYTES)
             .await
-            .ok_or_else(|| Box::new(unavailable()))?;
-        let list: Value = serde_json::from_slice(&body).map_err(|_| Box::new(unavailable()))?;
+            .ok_or_else(upload::unreachable_host)?;
+        let list: Value = serde_json::from_slice(&body).map_err(|_| upload::unreachable_host())?;
         let map: HashMap<String, String> = list["models"]
             .as_object()
             .into_iter()
@@ -281,13 +280,13 @@ impl<C: Connect + Clone + Send + Sync + 'static> NativeForward<C> {
             let mut models = self.models.lock().unwrap_or_else(|p| p.into_inner());
             remember(&mut models, key, (Instant::now(), map), |(read, _)| *read);
         }
-        found.ok_or_else(|| {
+        Ok(found.ok_or_else(|| {
             Box::new(refusal_response(Refusal::new(
                 StatusCode::NOT_FOUND,
                 "NOT_FOUND",
                 "the account's model list doesn't offer this model",
             )))
-        })
+        }))
     }
 }
 
@@ -303,7 +302,9 @@ impl<C: Connect + Clone + Send + Sync + 'static> Forward for NativeForward<C> {
             .token(call.account, call.record_version, call.fresh)
             .await?
             .header()?;
-        let model_enum = match self.model_enum(&call, &user_agent, &token).await {
+        // Taken before anything can fail, so a request that is sent again keeps its step.
+        let step = self.step(&call);
+        let model_enum = match self.model_enum(&call, &user_agent, &token).await? {
             Ok(model_enum) => model_enum,
             Err(refused) => return Ok(*refused),
         };
@@ -313,7 +314,7 @@ impl<C: Connect + Clone + Send + Sync + 'static> Forward for NativeForward<C> {
             &model_enum,
             call.body,
             &Conversation::for_session(call.session_ref),
-            self.step(&call),
+            step,
         )?;
         let response = self
             .post(
@@ -323,8 +324,7 @@ impl<C: Connect + Clone + Send + Sync + 'static> Forward for NativeForward<C> {
                 &Bytes::from(body),
                 Some(&call.catalog),
             )
-            .await?
-            .ok_or_else(generate::upstream_unavailable)?;
+            .await?;
         Ok(decoded(response))
     }
 
@@ -345,10 +345,6 @@ fn remember<V, A: Ord>(map: &mut HashMap<String, V>, key: &str, value: V, age: i
             map.remove(&oldest);
         }
     }
-}
-
-fn unavailable() -> Response<Body> {
-    refusal_response(generate::upstream_unavailable())
 }
 
 /// A refusal as an upstream answer in Google's error form, for the caller to classify.
@@ -439,9 +435,7 @@ pub(super) async fn collect(response: Response<Body>, limit: usize) -> Option<By
         }
         Some(())
     };
-    tokio::time::timeout(generate::UPSTREAM_TIMEOUT, read)
-        .await
-        .ok()??;
+    tokio::time::timeout(BODY_TIMEOUT, read).await.ok()??;
     Some(Bytes::from(collected))
 }
 

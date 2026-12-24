@@ -535,7 +535,7 @@ async fn a_start_resumes_the_warming_a_session_saved() {
     let (session_ref, request, clock) = record::load(&dir.join(record::FILE)).unwrap();
     assert_eq!(session_ref, SESSION);
     assert_eq!(clock, saved);
-    assert_eq!(request.body, BODY.as_bytes());
+    assert_eq!(request.body.whole(), BODY.as_bytes());
 
     let started = Warmer::with_clock(
         rig.sessions.clone(),

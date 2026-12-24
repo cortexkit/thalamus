@@ -15,7 +15,16 @@ use super::*;
 
 mod connections;
 mod limits;
+mod long_history;
 pub(in crate::antigravity) mod module_vault;
+mod outages;
+
+fn client() -> hyper_util::client::legacy::Client<
+    hyper_util::client::legacy::connect::HttpConnector,
+    Full<Bytes>,
+> {
+    hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new()).build_http()
+}
 
 const KEY: &str = "synthetic-session-key";
 const MODELS: &str = "/v1beta/models?pageSize=1000";
@@ -23,6 +32,8 @@ const GENERATE: &str = "/v1beta/models/test-route:streamGenerateContent?alt=sse"
 
 #[derive(Default)]
 struct Services {
+    /// What the run was said to wait for, in order; `None` when a wait ended.
+    waits_told: Mutex<Vec<Option<crate::runner::host_retry::RetryScheduled>>>,
     choices: Mutex<Vec<(String, String, String)>>,
     route_reports: Mutex<Vec<(Account, AccountReport)>>,
     /// The request id of each report, in order.
@@ -89,6 +100,14 @@ impl Services {
 
 #[async_trait]
 impl Routing for Services {
+    fn waiting(
+        &self,
+        _session: &Session,
+        retry: Option<crate::runner::host_retry::RetryScheduled>,
+    ) {
+        self.waits_told.lock().unwrap().push(retry);
+    }
+
     async fn account_for(
         &self,
         session: &Session,
@@ -308,9 +327,12 @@ impl Fixture {
             ..Upstream::default()
         });
         let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let gateway = start(make_deps(tcp.local_addr().unwrap(), services.clone()))
-            .await
-            .unwrap();
+        let gateway = start_at_pace(
+            make_deps(tcp.local_addr().unwrap(), services.clone()),
+            Duration::from_millis(5),
+        )
+        .await
+        .unwrap();
         let terminal = gateway.register_session("session", KEY.into(), binding("run"));
         let stand_in = upstream.clone();
         let upstream_task = tokio::spawn(async move {
@@ -355,7 +377,7 @@ impl Fixture {
         if let Some(key) = key {
             request = request.header(SESSION_HEADER, key);
         }
-        let response = generate::client()
+        let response = client()
             .request(
                 request
                     .body(Full::new(Bytes::from(body.to_string())))
@@ -370,6 +392,18 @@ impl Fixture {
             .unwrap()
             .to_bytes();
         (status, body)
+    }
+
+    /// Send a request whose answer may break off, and read what comes of it.
+    async fn begin(&self, body: Value) -> Result<Bytes, hyper::Error> {
+        let request = Request::post(format!("{}{GENERATE}", self.gateway.url()))
+            .header(SESSION_HEADER, KEY)
+            .body(Full::new(Bytes::from(body.to_string())))
+            .unwrap();
+        match client().request(request).await {
+            Ok(response) => Ok(response.into_body().collect().await?.to_bytes()),
+            Err(_) => Ok(Bytes::new()),
+        }
     }
 
     async fn generate(&self, body: Value) -> (StatusCode, Bytes) {
@@ -706,7 +740,7 @@ async fn malformed_sse_after_usage_records_one_cut_attempt() {
         .header(SESSION_HEADER, KEY)
         .body(Full::new(Bytes::from(planner().to_string())))
         .unwrap();
-    let response = generate::client().request(request).await;
+    let response = client().request(request).await;
     if let Ok(response) = response {
         assert!(response.into_body().collect().await.is_err());
     }
@@ -1053,9 +1087,9 @@ async fn plain_forbidden_does_not_report_a_condition_or_retry() {
 }
 
 #[tokio::test]
-async fn transient_429_retries_at_most_twice_on_the_same_account_with_a_row_per_attempt() {
+async fn transient_429_retries_on_the_same_account_with_a_row_per_attempt() {
     let fixture = Fixture::new(
-        (0..3)
+        (0..9)
             .map(|_| error(StatusCode::TOO_MANY_REQUESTS, "RATE_LIMIT_EXCEEDED"))
             .collect(),
         IdentityRender,
@@ -1065,24 +1099,24 @@ async fn transient_429_retries_at_most_twice_on_the_same_account_with_a_row_per_
         fixture.generate(planner()).await.0,
         StatusCode::TOO_MANY_REQUESTS
     );
-    assert_eq!(fixture.upstream.seen.lock().unwrap().len(), 3);
+    assert_eq!(fixture.upstream.seen.lock().unwrap().len(), 9);
     assert_eq!(fixture.services.reads.lock().unwrap().len(), 1);
     assert_eq!(
         fixture.services.choices.lock().unwrap().as_slice(),
         &[("run".into(), "google".into(), "antigravity".into())]
     );
-    assert_eq!(fixture.services.spend_checks.lock().unwrap().len(), 3);
+    assert_eq!(fixture.services.spend_checks.lock().unwrap().len(), 9);
     let routing = fixture.services.route_reports.lock().unwrap();
-    assert_eq!(routing.len(), 3);
+    assert_eq!(routing.len(), 9);
     assert!(routing.iter().all(|(account, observed)| account.account_id == "account-1" && matches!(observed, AccountReport::TransientBackoff { retry_at_ms } if *retry_at_ms > 0)));
     let rows = fixture.services.rows.lock().unwrap();
-    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.len(), 9);
     assert_eq!(
         rows.iter()
             .map(|row| &row.attempt_id)
             .collect::<HashSet<_>>()
             .len(),
-        3
+        9
     );
     assert!(rows.iter().all(
         |row| row.auth_selection == "credential-1" && row.outcome.as_deref() == Some("failed")

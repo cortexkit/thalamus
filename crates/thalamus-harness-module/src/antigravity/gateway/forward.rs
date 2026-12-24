@@ -2,12 +2,15 @@ use std::io;
 use std::net::SocketAddr;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::BodyExt;
 use hyper::header::{HeaderValue, CONTENT_TYPE};
 use hyper::{Method, Request, Response};
+use hyper_util::client::legacy::{connect::HttpConnector, Client};
+use hyper_util::rt::TokioExecutor;
 use serde_json::{json, Value};
 
-use super::{generate, Account, Body, Refusal};
+use super::upload::{self, Patience, Upload};
+use super::{Account, Body, Refusal};
 use crate::Error;
 
 #[async_trait::async_trait]
@@ -19,7 +22,7 @@ pub trait Forward: Send + Sync {
 
     /// Send a fork's request, as [`Self::send`] does a chat's.
     async fn send_fork(&self, _call: ForkCall<'_>) -> Result<Response<Body>, Refusal> {
-        Err(generate::upstream_unavailable())
+        Err(upload::unreachable_host())
     }
 }
 
@@ -54,7 +57,7 @@ pub struct ForkCall<'a> {
 /// Send to a synthetic upstream at a loopback socket address without following redirects.
 pub struct SyntheticForward {
     upstream: SocketAddr,
-    client: generate::Client,
+    client: Client<HttpConnector, Upload>,
 }
 
 impl SyntheticForward {
@@ -68,7 +71,9 @@ impl SyntheticForward {
         }
         Ok(Self {
             upstream,
-            client: generate::client(),
+            client: Client::builder(TokioExecutor::new())
+                .retry_canceled_requests(false)
+                .build_http(),
         })
     }
 }
@@ -81,14 +86,11 @@ impl Forward for SyntheticForward {
             .method(Method::POST)
             .uri(format!("http://{}/stream", self.upstream))
             .header(CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(payload.to_string())))
+            .body(())
             .expect("a loopback socket address forms a valid HTTP URI");
         call.catalog.clear().await?;
-        let response =
-            tokio::time::timeout(generate::UPSTREAM_TIMEOUT, self.client.request(upstream))
-                .await
-                .map_err(|_| generate::upstream_unavailable())?
-                .map_err(|_| generate::upstream_unavailable())?;
+        let body = Bytes::from(payload.to_string());
+        let response = upload::send(&self.client, upstream, body, &Patience::default()).await?;
         Ok(response.map(|body| body.map_err(super::BoxError::from).boxed_unsync()))
     }
 }

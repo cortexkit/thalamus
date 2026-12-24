@@ -10,25 +10,39 @@ use super::{Body, BoxError};
 use crate::neutral::antigravity::next_turn::{answer_in, Answer};
 
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// How long an answer that has begun may stay silent.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 struct Lines {
     body: Body,
     chunk: Bytes,
     line: Vec<u8>,
+    /// How long the next piece may take. The head of an answer can come long before its
+    /// first word.
+    patience: Duration,
 }
 
 impl Lines {
+    fn new(body: Body) -> Self {
+        Self {
+            body,
+            chunk: Bytes::new(),
+            line: Vec::new(),
+            patience: super::upload::ANSWER,
+        }
+    }
+
     async fn next(&mut self) -> Result<Option<&[u8]>, BoxError> {
         self.line.clear();
         loop {
             if self.chunk.is_empty() {
-                let Some(frame) = tokio::time::timeout(IDLE_TIMEOUT, self.body.frame()).await?
+                let Some(frame) = tokio::time::timeout(self.patience, self.body.frame()).await?
                 else {
                     return Ok((!self.line.is_empty()).then_some(self.line.as_slice()));
                 };
                 if let Ok(data) = frame?.into_data() {
                     self.chunk = data;
+                    self.patience = IDLE_TIMEOUT;
                 }
                 continue;
             }
@@ -146,15 +160,22 @@ impl AnswerText {
     }
 }
 
+/// How many prompt tokens the agent is told an answer's request used.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Told {
+    AsCounted,
+    AtMost(u64),
+    AtLeast(u64),
+}
+
 /// Whether `part` is text of the answer, not a thought.
 fn is_answer_text(part: &Value) -> bool {
     part["text"].is_string() && part["thought"] != true
 }
 
 /// Observe usage before emitting each event. The observer is dropped on EOF, stream
-/// error, or reader cancellation, even if the agent never polls the response body. With
-/// `prompt_cap`, the usage the agent reads reports at most that many prompt tokens; the
-/// observer sees the upstream's own counts. A reply ends where the model makes up the next
+/// error, or reader cancellation, even if the agent never polls the response body. The agent
+/// reads the prompt tokens of `told`; the observer sees the upstream's own counts. A reply ends where the model makes up the next
 /// message ([`AnswerText`]), and `cut` is told so.
 ///
 /// The agent throws away a reply that Google ended at its output limit, and asks again. With
@@ -163,16 +184,12 @@ fn is_answer_text(part: &Value) -> bool {
 /// cut before its first word is the agent's to deal with.
 pub(super) fn relay(
     body: Body,
-    prompt_cap: Option<u64>,
+    told: Told,
     keeps_cut: bool,
     observe: impl FnMut(&Value, bool) + Send + 'static,
     on_cut: impl Fn() + Send + 'static,
 ) -> Body {
-    let lines = Lines {
-        body,
-        chunk: Bytes::new(),
-        line: Vec::new(),
-    };
+    let lines = Lines::new(body);
     let state = Some((lines, observe, on_cut, AnswerText::new()));
     let frames = futures_util::stream::unfold(state, move |state| async move {
         let (mut lines, mut observe, on_cut, mut text) = state?;
@@ -193,9 +210,7 @@ pub(super) fn relay(
             if keeps_cut && text.says {
                 end_normally(&mut response);
             }
-            if let Some(cap) = prompt_cap {
-                capped(&mut response, cap);
-            }
+            tell(&mut response, told, finish || cut);
             let mut event = b"data: ".to_vec();
             serde_json::to_writer(&mut event, &response).expect("a JSON value writes to Vec");
             event.extend_from_slice(b"\n\n");
@@ -225,11 +240,7 @@ fn end_normally(response: &mut Value) {
 
 /// Read a reply to its end here instead of relaying it, showing `observe` each event.
 pub(super) async fn read(body: Body, mut observe: impl FnMut(&Value)) -> Result<(), BoxError> {
-    let mut lines = Lines {
-        body,
-        chunk: Bytes::new(),
-        line: Vec::new(),
-    };
+    let mut lines = Lines::new(body);
     loop {
         let response = next_response(&mut lines).await?;
         observe(&response);
@@ -261,30 +272,27 @@ async fn next_response(lines: &mut Lines) -> Result<Value, BoxError> {
     .into())
 }
 
-/// Report at most `cap` prompt tokens in `response`'s usage, taking the difference off
-/// the total and keeping the cached count within the prompt count.
-fn capped(response: &mut Value, cap: u64) {
-    let Some(usage) = response
-        .get_mut("usageMetadata")
-        .and_then(Value::as_object_mut)
-    else {
-        return;
+/// Put the prompt tokens of `told` into the usage `response` reports, with the total moved by
+/// as much and the cached count no larger than the prompt count. The `last` event of an answer
+/// that never reported any gets them if the agent has to hear of a full context.
+fn tell(response: &mut Value, told: Told, last: bool) {
+    let counted = response["usageMetadata"]["promptTokenCount"].as_u64();
+    let prompt = match (told, counted) {
+        (Told::AtMost(cap), Some(count)) if count > cap => cap,
+        (Told::AtLeast(floor), Some(count)) if count < floor => floor,
+        (Told::AtLeast(floor), None) if last => floor,
+        _ => return,
     };
-    let Some(prompt) = usage.get("promptTokenCount").and_then(Value::as_u64) else {
-        return;
-    };
-    if prompt <= cap {
-        return;
+    let count = counted.unwrap_or(0);
+    let usage = &mut response["usageMetadata"];
+    usage["promptTokenCount"] = prompt.into();
+    let total = usage["totalTokenCount"].as_u64();
+    if total.is_some() || counted.is_none() {
+        let rest = total.unwrap_or(0).saturating_sub(count);
+        usage["totalTokenCount"] = prompt.saturating_add(rest).into();
     }
-    usage.insert("promptTokenCount".into(), cap.into());
-    if let Some(total) = usage.get("totalTokenCount").and_then(Value::as_u64) {
-        usage.insert(
-            "totalTokenCount".into(),
-            (total - (prompt - cap).min(total)).into(),
-        );
-    }
-    if let Some(cached) = usage.get("cachedContentTokenCount").and_then(Value::as_u64) {
-        usage.insert("cachedContentTokenCount".into(), cached.min(cap).into());
+    if let Some(cached) = usage["cachedContentTokenCount"].as_u64() {
+        usage["cachedContentTokenCount"] = cached.min(prompt).into();
     }
 }
 
@@ -332,7 +340,7 @@ mod answer_tests {
         let done = finished.clone();
         let body = relay(
             body,
-            None,
+            Told::AsCounted,
             true,
             move |_, finish| *done.lock().unwrap() |= finish,
             move || *told.lock().unwrap() += 1,
@@ -457,7 +465,7 @@ mod answer_tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let told = seen.clone();
         let observe = move |event: &Value, _| told.lock().unwrap().push(event.clone());
-        let relayed = relay(body, None, true, observe, || ());
+        let relayed = relay(body, Told::AsCounted, true, observe, || ());
         relayed.collect().await.unwrap();
         assert_eq!(*seen.lock().unwrap(), [sent]);
     }
@@ -501,23 +509,48 @@ mod answer_tests {
 }
 
 #[cfg(test)]
-mod capped_tests {
+mod told_tests {
     use super::*;
     use serde_json::json;
 
+    fn told(mut response: Value, told: Told, last: bool) -> Value {
+        tell(&mut response, told, last);
+        response["usageMetadata"].take()
+    }
+
     #[test]
     fn the_reported_prompt_is_capped_and_the_rest_follows() {
-        let mut response = json!({"usageMetadata": {"promptTokenCount": 300_000, "candidatesTokenCount": 50,
+        let response = json!({"usageMetadata": {"promptTokenCount": 300_000, "candidatesTokenCount": 50,
             "totalTokenCount": 300_050, "cachedContentTokenCount": 250_000}});
-        capped(&mut response, 200_000);
         assert_eq!(
-            response["usageMetadata"],
+            told(response.clone(), Told::AtMost(200_000), true),
             json!({"promptTokenCount": 200_000, "candidatesTokenCount": 50,
                 "totalTokenCount": 200_050, "cachedContentTokenCount": 200_000})
         );
-        let mut small =
-            json!({"usageMetadata": {"promptTokenCount": 1000, "totalTokenCount": 1010}});
-        capped(&mut small, 200_000);
-        assert_eq!(small["usageMetadata"]["promptTokenCount"], 1000);
+        for as_counted in [
+            Told::AsCounted,
+            Told::AtLeast(300_000),
+            Told::AtMost(300_000),
+        ] {
+            let usage = told(response.clone(), as_counted, true);
+            assert_eq!(usage, response["usageMetadata"], "{as_counted:?}");
+        }
+    }
+
+    #[test]
+    fn a_full_context_is_reported_whatever_google_counted() {
+        let full = Told::AtLeast(300_000);
+        let small = json!({"usageMetadata": {"promptTokenCount": 1000, "totalTokenCount": 1010,
+            "cachedContentTokenCount": 900}});
+        assert_eq!(
+            told(small, full, false),
+            json!({"promptTokenCount": 300_000, "totalTokenCount": 300_010,
+                "cachedContentTokenCount": 900})
+        );
+        assert_eq!(
+            told(json!({}), full, true),
+            json!({"promptTokenCount": 300_000, "totalTokenCount": 300_000})
+        );
+        assert_eq!(told(json!({}), full, false), Value::Null);
     }
 }

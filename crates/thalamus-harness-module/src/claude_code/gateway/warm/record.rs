@@ -61,7 +61,7 @@ pub(super) fn save(
         let mut writer = BufWriter::new(&mut file);
         serde_json::to_writer(&mut writer, &metadata)?;
         writer.write_all(b"\n")?;
-        writer.write_all(&request.body)?;
+        writer.write_all(&request.body.whole())?;
         writer.flush()?;
     }
     file.as_file().sync_all()?;

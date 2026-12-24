@@ -22,9 +22,11 @@ mod early_checkpoint;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod installed;
 mod kept_steps;
+mod long_history;
 mod made_up_turn;
 mod neighbouring_steps;
 mod notes;
+mod outages;
 mod parity;
 mod pictures;
 mod plain_feed;

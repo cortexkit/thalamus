@@ -1,6 +1,8 @@
 //! How many connections the gateway serves, and what one too many is told.
 use super::super::listen::{FIRST_REQUEST_WITHIN, MAX_CONNECTIONS, MAX_UNPROVEN};
 use super::*;
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -37,7 +39,8 @@ impl Fixture {
                 .body(Full::new(Bytes::from(planner().to_string())))
                 .unwrap();
             held.spawn(async move {
-                let _ = generate::client().request(request).await;
+                let client = Client::builder(TokioExecutor::new()).build_http();
+                let _ = client.request(request).await;
             });
             tokio::time::timeout(SOON, self.services.waiting.notified())
                 .await

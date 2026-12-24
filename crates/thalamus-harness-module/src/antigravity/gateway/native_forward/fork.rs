@@ -15,7 +15,7 @@ impl<C: Connect + Clone + Send + Sync + 'static> NativeForward<C> {
             .token(call.account, call.record_version, call.fresh)
             .await?
             .header()?;
-        let model_enum = match self.model_enum(call, &user_agent, &token).await {
+        let model_enum = match self.model_enum(call, &user_agent, &token).await? {
             Ok(model_enum) => model_enum,
             Err(refused) => return Ok(*refused),
         };
@@ -39,8 +39,7 @@ impl<C: Connect + Clone + Send + Sync + 'static> NativeForward<C> {
                 &Bytes::from(body),
                 Some(&call.catalog),
             )
-            .await?
-            .ok_or_else(generate::upstream_unavailable)?;
+            .await?;
         Ok(decoded(response))
     }
 }

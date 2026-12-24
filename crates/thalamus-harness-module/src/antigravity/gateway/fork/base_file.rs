@@ -36,7 +36,7 @@ impl KeptBase {
         before_publish: impl FnOnce(),
     ) -> io::Result<()> {
         let request = &self.request;
-        let body = serde_json::to_vec(&*request.body)?;
+        let body = request.body.whole();
         let metadata = Metadata {
             head: head.to_owned(),
             fork_id: fork_id.to_owned(),

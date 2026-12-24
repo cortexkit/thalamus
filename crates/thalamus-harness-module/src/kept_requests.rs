@@ -2,16 +2,23 @@
 //! can be asked for (`runner::fork`). It knows no provider's format: each gateway says what a
 //! request of its own is ([`Keepable`]).
 //!
-//! A session keeps its last [`KEPT`] requests, and only its newest once it has sent
-//! nothing for an hour. They live in memory alone: a prepared fork saves its own base.
+//! A session keeps its last [`KEPT`] requests in at most [`MOST_BYTES`], and only its newest
+//! once it has sent nothing for an hour. They live in memory alone: a prepared fork saves its
+//! own base.
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
 };
 
-/// How many requests a session keeps. A request is roughly 0.3 to 1 MB, so this bounds a
-/// head's kept requests at about 8 MB.
+mod body;
+pub(crate) use body::KeptBody;
+
+/// How many requests a session keeps.
 pub(crate) const KEPT: usize = 8;
+
+/// The most memory a session's kept requests take. The oldest go first, and a request larger
+/// than this isn't kept at all, so no fork can be based on it.
+const MOST_BYTES: usize = 64 * 1024 * 1024;
 
 /// How long a session sends nothing before it keeps only its newest request.
 const IDLE_KEEPS_ONE_MS: u64 = 60 * 60 * 1_000;
@@ -22,17 +29,21 @@ pub(crate) trait Keepable {
     fn sent_at_ms(&self) -> u64;
     /// The model the request named.
     fn model(&self) -> &str;
+    fn body(&self) -> &KeptBody;
+    fn body_mut(&mut self) -> &mut KeptBody;
 }
+
+type Sessions<R> = Arc<Mutex<HashMap<String, VecDeque<Arc<Sent<R>>>>>>;
 
 /// Every hosted session's kept requests, oldest first.
 pub(crate) struct Ring<R> {
-    sessions: Mutex<HashMap<String, VecDeque<Arc<Sent<R>>>>>,
+    sessions: Sessions<R>,
 }
 
 impl<R> Default for Ring<R> {
     fn default() -> Self {
         Self {
-            sessions: Mutex::default(),
+            sessions: Sessions::default(),
         }
     }
 }
@@ -71,20 +82,53 @@ impl<R> Sent<R> {
 }
 
 /// A registered send. Dropped before it is answered, it can never be a base.
-pub(crate) struct Sending<R: Keepable>(Arc<Sent<R>>);
+pub(crate) struct Sending<R: Keepable> {
+    sent: Arc<Sent<R>>,
+    sessions: Sessions<R>,
+    session_ref: String,
+}
 
 impl<R: Keepable> Sending<R> {
-    pub(crate) fn keep(self, request: R) -> Arc<R> {
-        debug_assert_eq!(self.0.at_ms, request.sent_at_ms());
+    pub(crate) fn keep(self, mut request: R) -> Arc<R> {
+        debug_assert_eq!(self.sent.at_ms, request.sent_at_ms());
+        let earlier: Vec<_> = {
+            let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            let ring = sessions.get(&self.session_ref);
+            let newest_first = ring.into_iter().flatten().rev();
+            newest_first.filter_map(|sent| sent.request()).collect()
+        };
+        request
+            .body_mut()
+            .share(earlier.iter().map(|request| request.body()));
         let request = Arc::new(request);
-        self.0.headers.send_replace(Headers::Kept(request.clone()));
+        self.sent
+            .headers
+            .send_replace(Headers::Kept(request.clone()));
+        let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(ring) = sessions.get_mut(&self.session_ref) {
+            drop_oldest(ring);
+        }
         request
     }
 }
 
+/// Drop the oldest requests of `ring` until the rest fits [`MOST_BYTES`].
+fn drop_oldest<R: Keepable>(ring: &mut VecDeque<Arc<Sent<R>>>) {
+    let mut files = HashSet::new();
+    let mut held = 0;
+    let fit = ring.iter().rev().take_while(|sent| {
+        held += sent
+            .request()
+            .map_or(0, |request| request.body().held(&mut files));
+        held <= MOST_BYTES
+    });
+    let fit = fit.count();
+    ring.drain(..ring.len() - fit);
+}
+
 impl<R: Keepable> Drop for Sending<R> {
     fn drop(&mut self) {
-        self.0.headers.send_if_modified(|state| {
+        self.sent.headers.send_if_modified(|state| {
             if matches!(state, Headers::Pending) {
                 *state = Headers::Unavailable;
                 true
@@ -126,7 +170,11 @@ impl<R: Keepable> Ring<R> {
         while ring.len() > KEPT {
             ring.pop_front();
         }
-        Sending(sent)
+        Sending {
+            sent,
+            sessions: self.sessions.clone(),
+            session_ref: session_ref.to_owned(),
+        }
     }
 
     #[cfg(test)]

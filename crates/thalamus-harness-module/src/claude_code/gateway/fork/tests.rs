@@ -205,7 +205,7 @@ fn saved_fork_keeps_only_replay_headers_and_preserves_beta_order() {
     assert!(saved
         .iter()
         .any(|(name, value)| name == "content-type" && value == b"application/json"));
-    assert_eq!(&body[1..], base.body());
+    assert_eq!(body[1..], base.body());
 }
 
 #[test]

@@ -118,6 +118,42 @@ fn a_session_keeps_its_last_eight_requests_and_a_base_is_the_newest_by_then() {
     assert_eq!(kept.newest_model("s").as_deref(), Some("claude-haiku-5-5"));
 }
 
+/// A chat with photos sends all of them again with each request. They are kept once, each
+/// request still reads as it was sent, and together a chat's requests stay within 64 MiB: the
+/// oldest go first, and one that is too large by itself isn't kept.
+#[test]
+fn a_photo_is_kept_once_and_a_chats_requests_stay_within_their_memory() {
+    const MIB: usize = 1024 * 1024;
+    let kept = Kept::default();
+    let sessions = hosting(&["s"]);
+    let photo = |letter: &str, mib: usize| letter.repeat(mib * MIB);
+    let send = |at: u64, photos: &[&String]| {
+        let body = json!({"n": at, "photos": photos}).to_string();
+        let mut request = request(at);
+        request.body = Bytes::from(body.clone()).into();
+        kept.keep(|kept| sessions.hosts(kept), "s", request);
+        body
+    };
+    let (a, b) = (photo("A", 20), photo("B", 20));
+    let bodies: Vec<_> = (1..=8)
+        .map(|at| send(at, &[&a, &b][..if at < 3 { 1 } else { 2 }]))
+        .collect();
+    // Copies of their own would be 280 MiB.
+    assert_eq!(kept.sent_at("s"), (1..=8).collect::<Vec<_>>());
+    for (at, body) in (1..).zip(&bodies) {
+        assert!(kept.base("s", at).unwrap().body.whole() == body, "{at}");
+    }
+    let c = photo("C", 30);
+    send(9, &[&b, &c]);
+    assert_eq!(
+        kept.sent_at("s"),
+        [9],
+        "the others need the first photo too"
+    );
+    send(10, &[&photo("D", 65)]);
+    assert!(kept.base("s", 10).is_none());
+}
+
 /// A kept request holds no credential Claude Code sent, and the rest of its headers.
 #[test]
 fn a_kept_request_holds_no_credential() {

@@ -79,11 +79,32 @@ class StandIn(BaseHTTPRequestHandler):
               and not (self.out / 'refused').exists()):
             # The agent asks again a few seconds later, with the same request.
             refusal = (503, 'UNAVAILABLE', {'reason': 'TEMPORARILY_UNAVAILABLE'})
+        # `ANTIGRAVITY_REFUSES:<status>[:<times>]` refuses the prompt's requests, so many times
+        # or always. Status 0 closes the connection without an answer.
+        refuses = re.search(r'ANTIGRAVITY_REFUSES:(\d+)(?::(\d+))?', prompt)
+        dropped = False
+        if refuses and not is_title:
+            with self.lock:
+                count = self.out / 'refusals'
+                seen = int(count.read_text()) if count.exists() else 0
+                count.write_text(str(seen + 1))
+            if refuses[2] is None or seen < int(refuses[2]):
+                code = int(refuses[1])
+                dropped = code == 0
+                refusal = (code, 'STAND_IN', {'reason': 'STAND_IN'})
+        # `ANTIGRAVITY_SLOW:<seconds>` keeps Google silent that long before its first byte.
+        slow = re.search(r'ANTIGRAVITY_SLOW:(\d+)', prompt)
+        # Each request in short, for chats whose requests are many megabytes.
+        summary = {'title': is_title, 'bytes': len(data), 'items': len(content),
+                   'first': content[0].get('parts', [{}])[0].get('text', '')[:4000], 'last': last[:200]}
+        long_answer = 'ANTIGRAVITY_LONG_ANSWER' in prompt
         with self.lock:
+            with (self.out / 'summaries.jsonl').open('a') as log:
+                log.write(json.dumps(summary) + '\n')
             requests = self.out / 'requests.jsonl'
             # The gateway emits compact JSON. Keep the exact tool-declaration bytes.
             with requests.open('ab') as log:
-                log.write(data + b'\n')
+                log.write((b'{}' if long_answer else data) + b'\n')
             marker = self.out / 'refused'
             if refusal and not marker.exists():
                 # Publish the log boundary together with the refusal marker.
@@ -91,11 +112,17 @@ class StandIn(BaseHTTPRequestHandler):
                 temp = self.out / 'refused.tmp'
                 temp.write_text(str(count))
                 temp.rename(marker)
+        if dropped:
+            self.close_connection = True
+            return
+        if slow and not is_title:
+            time.sleep(int(slow[1]))
         if refusal:
             code, status, info = refusal
             body = json.dumps({'error': {
                 'code': code,
                 'status': status,
+                'message': 'The stand-in says no.',
                 'details': [{'@type': 'type.googleapis.com/google.rpc.ErrorInfo',
                              **info}],
             }}).encode()
@@ -114,6 +141,8 @@ class StandIn(BaseHTTPRequestHandler):
         self.response_id = f'stand-in-{uuid.uuid4().hex}'
         self.prompt_tokens = (300_000 if 'ANTIGRAVITY_REPORTS_300K' in prompt else
                               200_000 if 'ANTIGRAVITY_REPORTS_200K' in prompt else 23)
+        if reports := re.search(r'ANTIGRAVITY_REPORTS:(\d+)', prompt):
+            self.prompt_tokens = int(reports[1])
         submit = 'mcp_thalamus_submit_result'
         # `ANTIGRAVITY_ENDS:<Google's reason>:<what the reply holds>` ends the turn's first
         # reply that way, and with `:always` every one: `thought`, `text`, `call` in any mix.
@@ -130,6 +159,10 @@ class StandIn(BaseHTTPRequestHandler):
                 self.hold()
             if is_title:
                 self.send_part({'text': 'Synthetic title'}, True)
+            elif last.startswith('You have been working on the task described above'):
+                self.send_part({'text': 'STAND_IN_SUMMARY of what came before.'}, True)
+            elif long_answer:
+                self.send_part({'text': f'{prompt.split("LONG_ANSWER", 1)[1][:6]} ' + 'many words ' * 95_000}, True)
             elif is_side:
                 self.send_part({'text': 'A side '}, False)
                 self.send_part({'text': 'answer.', 'thoughtSignature': 'YWd5U2lnU2lkZQ=='}, True)

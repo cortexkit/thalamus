@@ -115,8 +115,8 @@ impl ForkBase {
 
     /// The kept request's body, for a test.
     #[cfg(test)]
-    pub(super) fn body(&self) -> &[u8] {
-        &self.request.body
+    pub(super) fn body(&self) -> Bytes {
+        self.request.body.whole()
     }
 }
 
@@ -285,7 +285,7 @@ impl ForkLane {
     pub(crate) async fn ask(&self, base: &ForkBase, ask: ForkAsk<'_>) -> Result<ForkSent, NotSent> {
         let effort = ask.effort.and_then(|hint| lowered(&base.request, hint));
         let body = fork_body(
-            &base.request.body,
+            &base.request.body.whole(),
             base.answer.as_deref(),
             ask.branch,
             ask.question,
@@ -309,7 +309,7 @@ impl ForkLane {
             .as_ref()
             .map(|framing| format!("{framing}\n\n{}", ask.question));
         let ask_body = match fork_body(
-            &base.request.body,
+            &base.request.body.whole(),
             base.answer.as_deref(),
             ask.branch,
             question.as_deref().unwrap_or(ask.question),
@@ -716,11 +716,12 @@ fn lowered(base: &KeptRequest, hint: Hint) -> Option<ForkEffort> {
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
         .any(|beta| PER_MESSAGE_EFFORT_BETAS.contains(&beta.trim()));
+    let body = base.body.whole();
     let member = |name: &str| -> Option<Value> {
-        let root = scan::root(&base.body).ok()?;
-        let members = scan::object(&base.body, &root).ok()?;
+        let root = scan::root(&body).ok()?;
+        let members = scan::object(&body, &root).ok()?;
         let member = scan::member(&members, name)?;
-        serde_json::from_slice(&base.body[member.value.clone()]).ok()
+        serde_json::from_slice(&body[member.value.clone()]).ok()
     };
     if !beta
         || (hint.requires_adaptive
@@ -728,7 +729,7 @@ fn lowered(base: &KeptRequest, hint: Hint) -> Option<ForkEffort> {
     {
         return None;
     }
-    let head = super::render::control_efforts(&base.body)
+    let head = super::render::control_efforts(&body)
         .pop()
         .map(Value::String)
         .or_else(|| member("output_config").map(|config| config["effort"].clone()))?;

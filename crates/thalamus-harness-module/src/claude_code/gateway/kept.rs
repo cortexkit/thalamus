@@ -15,7 +15,7 @@
 //! survive a module restart; a prepared fork saves its own base separately.
 use super::credential::Account;
 use crate::catalog_trust::Held;
-use crate::kept_requests::{Keepable, Ring};
+use crate::kept_requests::{Keepable, KeptBody, Ring};
 use bytes::Bytes;
 use hyper::HeaderMap;
 use serde_json::Value;
@@ -28,7 +28,7 @@ const CREDENTIAL_HEADERS: &[&str] = &["authorization", "x-api-key"];
 /// One main-thread request as the gateway forwarded it.
 pub(crate) struct KeptRequest {
     /// The body exactly as it went to the provider.
-    pub(super) body: Bytes,
+    pub(super) body: KeptBody,
     /// Claude Code's request headers, without its credential.
     pub(super) headers: HeaderMap,
     /// Only persisted on disk; the original headers still drive in-process asks.
@@ -77,7 +77,7 @@ impl KeptRequest {
             headers.remove(*name);
         }
         Self {
-            body,
+            body: body.into(),
             replay_headers: super::forward::fork_replay_headers(
                 incoming,
                 &super::forward::Upstream::Subscription,
@@ -148,6 +148,14 @@ impl Keepable for KeptRequest {
 
     fn model(&self) -> &str {
         &self.model
+    }
+
+    fn body(&self) -> &KeptBody {
+        &self.body
+    }
+
+    fn body_mut(&mut self) -> &mut KeptBody {
+        &mut self.body
     }
 }
 

@@ -64,6 +64,12 @@ LOCAL_HOST_BINARY = {
     # Downloads both programs from their publishers. Run it on each system before a release.
     "thalamus-harness-module harness_ops::public_list_tests::a_new_computer_installs_from_the_public_list",
     "thalamus-harness-module harness_ops::tests::opencode_real::real_opencode2_loads_the_four_installed_sign_in_plugins",
+    "thalamus-harness-module antigravity::host::tests_real::long_history::real_antigravity_a_long_chat_goes_on_under_a_view",
+    "thalamus-harness-module antigravity::host::tests_real::long_history::real_antigravity_a_long_chat_goes_on_by_the_agents_own_checkpoint",
+    "thalamus-harness-module antigravity::host::tests_real::outages::real_antigravity_says_that_it_waits_for_google_and_goes_on",
+    "thalamus-harness-module antigravity::host::tests_real::outages::real_antigravity_ends_a_refused_run_with_google_s_reason_and_goes_on",
+    "thalamus-harness-module antigravity::host::tests_real::outages::real_antigravity_gives_up_on_google_with_a_reason",
+    "thalamus-harness-module antigravity::host::tests_real::outages::real_antigravity_waits_for_a_late_first_word",
     "thalamus-harness-module antigravity::host::tests_real::account_wait::real_antigravity_waits_for_an_account_before_and_in_the_middle_of_a_turn",
     "thalamus-harness-module antigravity::host::tests_real::account_wait::real_antigravity_a_stop_ends_the_wait_for_an_account_at_once",
     "thalamus-harness-module antigravity::host::tests_real::plain_feed::real_antigravity_records_plain_feed",

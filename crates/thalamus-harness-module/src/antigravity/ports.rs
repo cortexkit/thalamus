@@ -301,6 +301,16 @@ impl Routing for Accounts {
         Some(self.keep(session, choice))
     }
 
+    fn waiting(&self, session: &Session, retry: Option<crate::runner::host_retry::RetryScheduled>) {
+        let Some(runner) = self.runner.upgrade() else {
+            return;
+        };
+        match retry {
+            Some(retry) => runner.host_retry_scheduled(&session.session_ref, retry),
+            None => runner.host_retry_cleared(&session.session_ref),
+        }
+    }
+
     async fn report(
         &self,
         session: &Session,

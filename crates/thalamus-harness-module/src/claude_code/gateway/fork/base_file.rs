@@ -54,7 +54,7 @@ impl ForkBase {
             answer: self.answer.clone(),
             body_len: request.body.len(),
         };
-        fork_base_file::publish(path, &metadata, &request.body, before_publish)
+        fork_base_file::publish(path, &metadata, &request.body.whole(), before_publish)
     }
 
     pub(crate) fn load(path: &Path, head: &str, fork_id: &str) -> io::Result<Self> {

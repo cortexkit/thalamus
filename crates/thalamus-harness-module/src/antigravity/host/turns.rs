@@ -120,6 +120,8 @@ pub(super) struct Turn {
     /// Why the turn's prompt was never written to the agent: the tools the run is offered, or
     /// the plan change due at its start, couldn't be put on it ([`AntigravityHost::install_due_change`]).
     unsent: Mutex<Option<RunError>>,
+    /// Why the agent ended the turn without an answer, as the gateway knows it.
+    unanswered: Mutex<Option<RunError>>,
     outcome: Mutex<Option<TurnOutcome>>,
     /// The messages that go in while the turn runs, each a native prompt of its own.
     pub steers: steers::Steers,
@@ -483,6 +485,7 @@ impl AntigravityHost {
             hold_final_row: AtomicBool::new(true),
             tool_mids: Mutex::default(),
             unsent: Mutex::default(),
+            unanswered: Mutex::default(),
             outcome: Mutex::new(None),
             steers: Default::default(),
             landed_rows: Mutex::default(),
@@ -552,7 +555,10 @@ impl AntigravityHost {
         // A disconnected agent may never send the prompt reply. Do not wait for it before
         // reconciling the journal on the existing end path.
         turn.hold_final_row.store(false, Ordering::Release);
-        let error = refusal.as_ref().and_then(|signal| signal.borrow().clone());
+        let error = refusal
+            .as_ref()
+            .and_then(|signal| signal.borrow().clone())
+            .or_else(|| turn.unanswered.lock().unwrap().take());
         let answered = matches!(&result, Ok(reply) if matches!(reply["stopReason"].as_str(), Some("end_turn" | "cancelled")));
         let mut ending = match result {
             Ok(reply) if reply["stopReason"] == "cancelled" => TurnEnding::Interrupted,
@@ -707,6 +713,12 @@ impl AntigravityHost {
             Some("end_turn") => (),
             _ => return Err("Antigravity did not finish its turn".into()),
         }
+        // The agent also ends its turn once it gave up on a model request. It stores no answer
+        // then, so there is none to wait for.
+        if let Some(error) = turn.live.unanswered() {
+            *turn.unanswered.lock().unwrap() = Some(error);
+            return Ok(reply);
+        }
         let deadline = tokio::time::Instant::now() + JOURNAL_WAIT;
         loop {
             let rows = session.journal.newest(1)?;
@@ -722,7 +734,7 @@ impl AntigravityHost {
                 }
             }
             if tokio::time::Instant::now() >= deadline {
-                return Err("Antigravity did not persist a completed step for this turn".into());
+                return Err("Antigravity ended its turn without storing an answer.".into());
             }
             tokio::select! {
                 _ = wait_for_refusal(refusal) => return Ok(reply),

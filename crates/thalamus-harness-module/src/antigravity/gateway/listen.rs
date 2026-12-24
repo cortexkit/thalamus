@@ -10,7 +10,7 @@ use std::io::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use http_body_util::{BodyExt, Limited};
+use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::header::CONNECTION;
 use hyper::{Request, Response, StatusCode};
@@ -128,9 +128,11 @@ async fn serve(stream: TcpStream, state: Arc<State>, place: Place) {
     let _ = connection.await;
 }
 
-async fn answer(state: &State, place: &Place, request: Request<Incoming>) -> Response<Body> {
+async fn answer(state: &Arc<State>, place: &Place, request: Request<Incoming>) -> Response<Body> {
     match authenticate(&state.sessions, &request) {
-        Ok(registration) if place.prove() => super::handle(state, &registration, request).await,
+        Ok(registration) if place.prove() => {
+            super::handle(state.clone(), registration, request).await
+        }
         Ok(registration) => {
             tracing::warn!(target: "antigravity", session = %registration.session.session_ref,
                 limit = MAX_CONNECTIONS, "the gateway refused a chat's request: every connection is taken");
@@ -153,8 +155,9 @@ async fn refuse(stream: TcpStream, _held: OwnedSemaphorePermit) {
 /// The answer that every place is taken. The request is read first: a socket closed with
 /// unread data loses the answer on macOS.
 async fn busy(request: Request<Incoming>) -> Response<Body> {
-    let body = Limited::new(request.into_body(), super::MAX_REQUEST_BYTES);
-    let _ = tokio::time::timeout(FIRST_REQUEST_WITHIN / 2, body.collect()).await;
+    let mut body = request.into_body();
+    let read = async { while let Some(Ok(_)) = body.frame().await {} };
+    let _ = tokio::time::timeout(FIRST_REQUEST_WITHIN / 2, read).await;
     let refusal = Refusal::new(StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE", BUSY);
     let mut response = json_response(refusal.status, refusal.body());
     response
