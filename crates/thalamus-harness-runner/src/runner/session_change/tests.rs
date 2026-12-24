@@ -289,7 +289,8 @@ async fn the_last_request_counts_only_under_the_view_that_applies() {
     // As a freeze applies it, without a request.
     let store = crate::neutral::store::CompactionStore::open(f.store.clone()).unwrap();
     let mut stored = store.load(&reference).unwrap();
-    stored.views.applied = stored.views.pending.take();
+    let views = std::sync::Arc::make_mut(&mut stored.views);
+    views.applied = views.pending.take();
     store.put(&reference, &stored).unwrap();
     assert!(!counts(), "the last request had the first view");
     assert_eq!(step().await.unwrap().unwrap().view_version, Some(2));
