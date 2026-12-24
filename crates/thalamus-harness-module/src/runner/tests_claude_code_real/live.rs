@@ -384,7 +384,7 @@ async fn real_claude_code_a_failed_step_publishes_a_failed_hint() {
 const PACE: std::time::Duration = std::time::Duration::from_millis(40);
 
 /// An event-stream reply of `events`, as Anthropic streams a response.
-fn streamed(events: &[Value]) -> crate::claude_code::gateway::tests::Reply {
+pub(super) fn streamed(events: &[Value]) -> crate::claude_code::gateway::tests::Reply {
     let mut reply = text_reply("");
     reply.body = events
         .iter()
@@ -426,7 +426,7 @@ fn answer_opening(message: &str, text: &str) -> Vec<Value> {
 
 /// Answer `message`: reasoning, then `text`, then, with `call`, a call of `echo` under that
 /// `tool_use` id, which it stops for; without, it ends the turn.
-fn answer(
+pub(super) fn answer(
     message: &str,
     text: &str,
     call: Option<&str>,
@@ -434,7 +434,7 @@ fn answer(
     streamed(&answer_events(message, text, call))
 }
 
-fn answer_events(message: &str, text: &str, call: Option<&str>) -> Vec<Value> {
+pub(super) fn answer_events(message: &str, text: &str, call: Option<&str>) -> Vec<Value> {
     let mut events = answer_opening(message, text);
     if let Some(id) = call {
         events.extend([

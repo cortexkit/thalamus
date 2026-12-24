@@ -68,6 +68,7 @@ mod resume_merges;
 mod run_start;
 use resume_merges::ResumeMerges;
 mod start_error;
+mod stops;
 use start_error::{LaunchPrerequisite, StartError};
 mod structured;
 mod tail_agree;
@@ -321,6 +322,9 @@ struct State {
     /// A turn's ending is told only from then on ([`ClaudeCodeHost::turn_ending`]), so a
     /// run never ends ahead of its last messages.
     stored_through: u64,
+    /// The newest pass took in everything before a stop that the runner has yet to decide
+    /// about.
+    stop_is_next: bool,
     /// The newest whole pass, while nothing changed since: the turn count it began at, and
     /// what it said of the newest answer ([`Pass`]). A later pass that finds nothing new
     /// stands on it.
@@ -339,6 +343,8 @@ struct State {
 struct Pass {
     /// A turn ran as the pass began.
     busy: bool,
+    /// The file holds what Claude Code writes about the newest turn's stop.
+    stop_written: bool,
     /// The runner now holds the newest answer the file holds, once all its blocks seen by
     /// the gateway are written. An answer the gateway never saw waits for the next request
     /// to carry it, or for the session to become idle.
@@ -356,6 +362,8 @@ struct TurnEnd {
     /// The turn completed: its answer is the last row it writes, and Claude Code can write
     /// it a moment after reporting the turn's `result`.
     completed: bool,
+    /// Someone stopped the turn.
+    interrupted: bool,
     /// The process exited: its rows are taken once its settle window has passed.
     exited: bool,
 }
@@ -1836,6 +1844,16 @@ impl ClaudeCodeHost {
     /// session's running turn as unreadable (the journal is never guessed around); a later
     /// pass that reads it again lifts that.
     async fn sync(&self, session: &Arc<Session>) {
+        self.sync_pass(session).await;
+        while self.settle_stop(session).await {
+            self.sync_pass(session).await;
+        }
+    }
+
+    /// One pass over the file for [`Self::sync`]. With a stop at its end that the runner
+    /// decided nothing about yet, it takes in what came before the unfinished answer, and
+    /// tells no turn's end.
+    async fn sync_pass(&self, session: &Arc<Session>) {
         let Some(runner) = self.runner() else {
             return;
         };
@@ -1930,6 +1948,11 @@ impl ClaudeCodeHost {
                     .whole(mid, rows)
             })
             .unwrap_or(!busy);
+        let stop = match journal.undecided_stop() {
+            Ok(stop) => stop,
+            Err(error) => return self.hold_up(&runner, session, &error.to_string()),
+        };
+        let with_reply = with_reply && stop.as_ref().is_none_or(|stop| stop.reply.is_none());
         // The pass reads only the entries the runner doesn't hold yet, through a view of the
         // history that makes an entry only when it is read.
         let history = match journal.history(with_reply) {
@@ -2102,6 +2125,7 @@ impl ClaudeCodeHost {
         // expected while a running turn's next request already carries all earlier ones.
         let pass = Pass {
             busy,
+            stop_written: journal.stop_is_written(),
             taken: journal.latest_answered() == with_reply,
         };
         let restart_exclusions = journal.restart_exclusions();
@@ -2167,6 +2191,14 @@ impl ClaudeCodeHost {
         if let Some(handing) = handing {
             *session.handed.lock().unwrap_or_else(|p| p.into_inner()) = Some(handing);
         }
+        if stop.is_some() {
+            session
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .stop_is_next = true;
+            return;
+        }
         // The pass took in every row the file held: the ended turns' endings may now be
         // told, once their last rows are in ([`State::stored`]).
         {
@@ -2181,52 +2213,6 @@ impl ClaudeCodeHost {
         // other hosts, and a marker due at its view's cut is asked for. A pass that read
         // Claude Code's marker rows has the runner count that marker written.
         runner.compaction_wrote(&session.reference);
-    }
-
-    /// The runner now holds the messages carrying the results of `session`'s calls among
-    /// `results` (`tool_use` ids), so their records need keep only that the calls ran
-    /// ([`Runner::tombstone_tool_calls`]). A call whose record's outcome differs from what
-    /// its stored result tells keeps its outcome: say Claude Code stopped waiting for the
-    /// call and stored an error, and the call then succeeded. The record says what the
-    /// call did, and the stored result only what the model was told, so the record stays.
-    /// So does the record of a call stopped while its provider held it: it keeps the
-    /// provider's answer to the withdrawal, which may be the call's late result, while
-    /// Claude Code's stored result only says it stopped waiting. And so does that of a call
-    /// a stop cut off before its provider answered, which reads take the stop from.
-    async fn results_stored(
-        &self,
-        runner: &Runner,
-        session: &Session,
-        results: &std::collections::BTreeSet<String>,
-    ) {
-        if results.is_empty() {
-            return;
-        }
-        let stored: Vec<(String, super::journal::StoredResult)> = {
-            let journal = session.journal.lock().await;
-            journal
-                .results_among(results)
-                .into_iter()
-                .filter_map(|(mid, id)| {
-                    let stored = journal.stored_result(&mid, &id).ok().flatten()?;
-                    Some((format!("{mid}/{id}"), stored))
-                })
-                .collect()
-        };
-        let keys: Vec<String> = stored
-            .into_iter()
-            .filter(|(key, stored)| {
-                matches!(runner.tool_call_record(&session.reference, key),
-                    Ok(Some(record)) if record.withdrawal.is_none()
-                        && !record.stopped_unanswered()
-                        && recorded_result(&record) == Some(*stored))
-            })
-            .map(|(key, _)| key)
-            .collect();
-        if let Err(error) = runner.tombstone_tool_calls(&session.reference, &keys) {
-            tracing::warn!(target: "claude_code", session = %session.reference, %error,
-                "stored calls' records were kept whole");
-        }
     }
 
     /// A main-thread response of `session` began streaming: bring the runner up to date
@@ -2785,6 +2771,14 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
 
     async fn resume_merge(&self, session_ref: &str, hash: &str, last: bool) -> bool {
         self.proves_resume_merge(session_ref, hash, last).await
+    }
+
+    async fn stop_cuts(
+        &self,
+        session_ref: &str,
+        sent: &Value,
+    ) -> Result<Vec<(usize, super::journal::stopped::Cut)>, String> {
+        self.cuts_of_stops(session_ref, sent).await
     }
 
     fn admitted_run(&self, session_ref: &str) -> Result<Option<AdmittedRun>, &'static str> {
@@ -4491,25 +4485,23 @@ impl Host for ClaudeCodeHost {
         // The host-text rules the runner recorded the session with when it was created,
         // so a deploy never changes what an existing session's requests and reads hold.
         let rules = launch.host_text_rules.unwrap_or(0);
-        let resume_continuations = self
+        // The messages of the file that a restart or a stop left behind.
+        let left_out = self
             .runner()
-            .map_or(Ok(0), |runner| {
-                runner
-                    .excluded_host_messages(&launch.session_ref)
-                    .map(|ids| {
-                        if ids.is_empty() {
-                            0
-                        } else {
-                            RESUME_CONTINUATION_HISTORY
-                        }
-                    })
+            .map_or(Ok(Default::default()), |runner| {
+                runner.excluded_host_messages(&launch.session_ref)
             })
             .map_err(|_| {
                 refusal(
                     "restart_history_unavailable",
-                    "the session's restart exclusions could not be read",
+                    "the session's left-out messages could not be read",
                 )
             })?;
+        let resume_continuations = if left_out.is_empty() {
+            0
+        } else {
+            RESUME_CONTINUATION_HISTORY
+        };
         let session = Arc::new(Session {
             reference: launch.session_ref.clone(),
             id,
@@ -4529,6 +4521,7 @@ impl Host for ClaudeCodeHost {
                         self.runner()
                             .is_some_and(|runner| runner.resume_after_restart()),
                     )
+                    .leaving_out(left_out)
                     .noting_reads(self.read_marks()),
             )),
             handed: Mutex::new(None),

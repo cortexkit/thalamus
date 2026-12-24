@@ -1,7 +1,7 @@
 use crate::runner::store::harness_content::HarnessContent;
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     sync::{Arc, Mutex},
 };
 
@@ -10,6 +10,8 @@ use std::{
 /// reader follows the file as it grows: each read first takes in the lines appended since
 /// the last one.
 struct ClaudeCodeJournal {
+    file: std::path::PathBuf,
+    rules: u32,
     journal: Mutex<crate::claude_code::journal::Journal>,
 }
 
@@ -19,6 +21,8 @@ struct ClaudeCodeJournal {
 /// ([`crate::claude_code::journal::image_note`]).
 pub(crate) fn claude_code_journal(file: &std::path::Path, rules: u32) -> Arc<dyn HarnessContent> {
     Arc::new(ClaudeCodeJournal {
+        file: file.to_owned(),
+        rules,
         journal: Mutex::new(crate::claude_code::journal::Journal::for_session(
             file, rules,
         )),
@@ -26,6 +30,18 @@ pub(crate) fn claude_code_journal(file: &std::path::Path, rules: u32) -> Arc<dyn
 }
 
 impl HarnessContent for ClaudeCodeJournal {
+    fn leaves_out(&self) -> bool {
+        true
+    }
+    fn leave_out(&self, excluded: BTreeSet<String>) {
+        use crate::claude_code::journal::Journal;
+        let Ok(mut journal) = self.journal.lock() else {
+            return;
+        };
+        if !journal.leave_out(excluded.iter().cloned()) {
+            *journal = Journal::for_session(&self.file, self.rules).leaving_out(excluded);
+        }
+    }
     #[cfg(test)]
     fn journal_read_bytes(&self) -> (u64, u64) {
         self.journal.lock().unwrap().read_bytes()

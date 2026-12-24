@@ -230,12 +230,12 @@ fn member_count(block: &[u8]) -> usize {
         .map_or(0, |members| members.len())
 }
 
-fn walk(Malformed(at): Malformed) -> String {
+pub(super) fn walk(Malformed(at): Malformed) -> String {
     format!("the request body could not be walked at byte {at}")
 }
 
 /// Where the body's `messages` array is, and its items' bytes.
-fn split(body: &[u8]) -> Result<(Span, Vec<Vec<u8>>), String> {
+pub(super) fn split(body: &[u8]) -> Result<(Span, Vec<Vec<u8>>), String> {
     let top = scan::object(body, &scan::root(body).map_err(walk)?).map_err(walk)?;
     let messages = scan::member(&top, "messages")
         .filter(|messages| scan::is_array(body, &messages.value))
@@ -248,7 +248,7 @@ fn split(body: &[u8]) -> Result<(Span, Vec<Vec<u8>>), String> {
 }
 
 /// The body with `messages` as its `messages` array, at `span`.
-fn spliced(body: &[u8], span: &Span, messages: &[Vec<u8>]) -> Result<Vec<u8>, String> {
+pub(super) fn spliced(body: &[u8], span: &Span, messages: &[Vec<u8>]) -> Result<Vec<u8>, String> {
     let mut array = b"[".to_vec();
     array.extend(messages.join(&b","[..]));
     array.push(b']');

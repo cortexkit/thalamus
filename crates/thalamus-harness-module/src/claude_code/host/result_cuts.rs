@@ -3,7 +3,7 @@
 //! Claude Code stores a call's result in a user entry apart from the answer that made the
 //! call; only the session file proves which answer's call a result row answers.
 use super::super::journal::{EntryRef, Journal, JournalError, StoredResult};
-use super::recorded_result;
+use super::{recorded_result, ClaudeCodeHost, Session};
 use crate::runner::{ResultJoin, Runner};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -102,4 +102,52 @@ pub(super) fn bind(
     runner
         .bind_result_parts(reference, &joins)
         .map_err(|error| error.to_string())
+}
+
+impl ClaudeCodeHost {
+    /// The runner now holds the messages carrying the results of `session`'s calls among
+    /// `results` (`tool_use` ids), so their records need keep only that the calls ran
+    /// ([`Runner::tombstone_tool_calls`]). A call whose record's outcome differs from what
+    /// its stored result tells keeps its outcome: say Claude Code stopped waiting for the
+    /// call and stored an error, and the call then succeeded. The record says what the
+    /// call did, and the stored result only what the model was told, so the record stays.
+    /// So does the record of a call stopped while its provider held it: it keeps the
+    /// provider's answer to the withdrawal, which may be the call's late result, while
+    /// Claude Code's stored result only says it stopped waiting. And so does that of a call
+    /// a stop cut off before its provider answered, which reads take the stop from.
+    pub(super) async fn results_stored(
+        &self,
+        runner: &Runner,
+        session: &Session,
+        results: &std::collections::BTreeSet<String>,
+    ) {
+        if results.is_empty() {
+            return;
+        }
+        let stored: Vec<(String, StoredResult)> = {
+            let journal = session.journal.lock().await;
+            journal
+                .results_among(results)
+                .into_iter()
+                .filter_map(|(mid, id)| {
+                    let stored = journal.stored_result(&mid, &id).ok().flatten()?;
+                    Some((format!("{mid}/{id}"), stored))
+                })
+                .collect()
+        };
+        let keys: Vec<String> = stored
+            .into_iter()
+            .filter(|(key, stored)| {
+                matches!(runner.tool_call_record(&session.reference, key),
+                    Ok(Some(record)) if record.withdrawal.is_none()
+                        && !record.stopped_unanswered()
+                        && recorded_result(&record) == Some(*stored))
+            })
+            .map(|(key, _)| key)
+            .collect();
+        if let Err(error) = runner.tombstone_tool_calls(&session.reference, &keys) {
+            tracing::warn!(target: "claude_code", session = %session.reference, %error,
+                "stored calls' records were kept whole");
+        }
+    }
 }

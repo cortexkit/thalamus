@@ -140,6 +140,7 @@ impl State {
             turn,
             at: Instant::now(),
             completed: false,
+            interrupted: false,
             exited: true,
         });
         self.settle_until = Some(Instant::now() + SETTLE);
@@ -160,7 +161,10 @@ impl State {
         if let Some(end) = self.last_end.filter(|end| end.turn == turns) {
             let settled = now.saturating_duration_since(end.at) >= SETTLE;
             let answer_due = (end.completed || pass.busy) && !pass.taken;
-            if !settled && (answer_due || end.exited) {
+            // Claude Code says a turn was stopped before it writes that to the file, with
+            // what it had of the answer.
+            let stop_due = end.interrupted && !pass.stop_written;
+            if !settled && (answer_due || stop_due || end.exited) {
                 return false;
             }
         }
@@ -223,6 +227,7 @@ pub(super) fn apply(state: &mut State, generation: u64, event: Event) {
                 turn,
                 at: Instant::now(),
                 completed: matches!(ending, TurnEnding::Completed),
+                interrupted: matches!(ending, TurnEnding::Interrupted),
                 exited: false,
             });
             // Every prompt the turn took (folded in as a steer or not) ended with it.

@@ -521,7 +521,7 @@ async fn a_run_ends_once_every_delivery_it_handed_over_has_ended() {
     // Each ending below is told once the runner holds the turn's rows.
     let rows_stored = |state: &mut State| {
         let turns = state.turns;
-        assert!(state.stored(turns, idle(true), Instant::now()));
+        assert!(state.stored(turns, stop_noted(), Instant::now()));
     };
     {
         let mut state = session.state.lock().unwrap();
@@ -642,17 +642,23 @@ async fn a_turns_ending_is_told_once_its_rows_are_stored() {
         .unwrap()
         .stored(1, idle(true), Instant::now() + SETTLE));
     assert_eq!(told(host, session, id).await, Some(TurnEnding::HostExited));
-    // A turn stopped by an interrupt needs no answer.
+    // A turn stopped by an interrupt needs no answer, but the row that notes the stop:
+    // until it is there, words of the unfinished answer could still come after the ending.
     let (_dir, host, session, id) = ended(|state| {
         apply(state, 1, Event::TurnEnded(TurnEnding::Interrupted));
     })
     .await;
+    assert!(!session
+        .state
+        .lock()
+        .unwrap()
+        .stored(1, idle(true), Instant::now()));
     assert_eq!(told(host.clone(), session.clone(), id.clone()).await, None);
     assert!(session
         .state
         .lock()
         .unwrap()
-        .stored(1, idle(false), Instant::now()));
+        .stored(1, stop_noted(), Instant::now()));
     assert_eq!(told(host, session, id).await, Some(TurnEnding::Interrupted));
     // A turn that ran at once after it, from a prompt Claude Code queued, leaves its
     // answer out of a pass until that turn's own request, which carries it, is the newest.
@@ -676,12 +682,28 @@ async fn a_turns_ending_is_told_once_its_rows_are_stored() {
 
 /// A pass begun with the session idle that took in the newest answer when `taken`.
 fn idle(taken: bool) -> Pass {
-    Pass { busy: false, taken }
+    Pass {
+        busy: false,
+        stop_written: false,
+        taken,
+    }
+}
+
+/// A pass that also took in the row in which Claude Code notes a stop.
+fn stop_noted() -> Pass {
+    Pass {
+        stop_written: true,
+        ..idle(true)
+    }
 }
 
 /// A pass begun while a turn ran that took in every answer when `taken`.
 fn running(taken: bool) -> Pass {
-    Pass { busy: true, taken }
+    Pass {
+        busy: true,
+        stop_written: false,
+        taken,
+    }
 }
 
 /// A prompt whose turn ended with no model request carrying it is answered for with that
@@ -3267,7 +3289,7 @@ async fn a_stop_releases_only_the_steers_claude_code_had_not_taken() {
         progress(state, &taken, Progress::Started);
         apply(state, 1, Event::TurnEnded(TurnEnding::Interrupted));
         let turns = state.turns;
-        assert!(state.stored(turns, idle(true), Instant::now()));
+        assert!(state.stored(turns, stop_noted(), Instant::now()));
     });
     let all = vec![prompt_id.clone(), taken.clone(), untaken.clone()];
     assert_eq!(

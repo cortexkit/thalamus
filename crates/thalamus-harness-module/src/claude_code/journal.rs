@@ -39,6 +39,7 @@ mod index;
 pub mod marker;
 mod move_verify;
 pub mod restart_continuation;
+pub(crate) mod stopped;
 pub(crate) use move_verify::verify as verify_move;
 
 use self::index::{Index, Kept, MessageKey, Mid, Places, RequestRef, Source};
@@ -430,6 +431,8 @@ pub struct Journal {
     /// reasoning alone doesn't count): the user messages Claude Code merges into one when
     /// it sends them, whatever request lines it wrote between them.
     user_stretch: Vec<Span>,
+    /// What stops left in the file, and which of it the chat leaves out ([`stopped`]).
+    stops: stopped::Stops,
     /// Where [`Self::user_stretch`] is kept in [`Self::marker_stretches`], once one of its
     /// rows holds a marker's text.
     stretch_at: Option<usize>,
@@ -850,6 +853,7 @@ impl Journal {
             note_marks,
             host_rows: HashMap::new(),
             user_stretch: Vec::new(),
+            stops: Default::default(),
             stretch_at: None,
             marker_stretches: Vec::new(),
             ambiguous: Default::default(),
@@ -1194,6 +1198,7 @@ impl Journal {
         };
         self.index_no_visible_output();
         self.finish_restart_continuation(previous);
+        self.take_stop();
         #[cfg(test)]
         if self.whole_path {
             let previous = std::mem::take(&mut self.latest_mids);
@@ -1234,35 +1239,14 @@ impl Journal {
             self.latest_mids.truncate(visible_keep);
         }
         let Ok(path) = &self.latest else { return };
-        let first = path.first().map(|hash| self.shown_first(*hash));
-        let resume = &self.restart_continuations;
-        let moved = &self.moved_pieces;
-        let pieces = |hash: Hash| {
-            let pieces = moved.get(&hash);
-            let alone = pieces.is_none().then_some(hash);
-            alone
-                .into_iter()
-                .chain(pieces.into_iter().flatten().map(|piece| piece.hash))
-        };
-        let suffix = || {
-            path.iter()
-                .enumerate()
-                .skip(keep)
-                .filter(|(at, _)| !hidden.get(*at).is_some_and(|hidden| *hidden))
-                .flat_map(|(at, hash)| {
-                    pieces(if at == 0 {
-                        first.unwrap()
-                    } else {
-                        resume
-                            .as_ref()
-                            .map_or(*hash, |aliases| aliases.original(*hash))
-                    })
-                })
-        };
         // New names need the total multiplicity of their body in the new request, not
         // just the count up to their own position. Count only the portion being replaced.
         let mut remaining = HashMap::<MessageKey, usize>::new();
-        let suffix: Vec<MessageKey> = suffix().map(|hash| self.index.key(&hash)).collect();
+        let segment = self.boundaries.len();
+        let suffix: Vec<Hash> = (keep..path.len())
+            .flat_map(|at| self.shown_at(path, segment, hidden, at))
+            .collect();
+        let suffix: Vec<MessageKey> = suffix.iter().map(|hash| self.index.key(hash)).collect();
         for key in &suffix {
             *remaining.entry(*key).or_default() += 1;
         }
@@ -1517,6 +1501,8 @@ impl Journal {
             });
             if let Some(code) = host {
                 self.host_rows.insert(span.offset, code);
+                let requests = self.index.request_count();
+                self.stops.note_row(entry, code, span, requests);
             }
             if (host.is_some() || host_parts::holds_marker(&message["content"]))
                 && self.stretch_at.is_none()
@@ -1885,30 +1871,46 @@ impl Journal {
     fn shown(&self, path: &[Hash], segment: usize) -> Vec<Hash> {
         #[cfg(test)]
         self.work.copy_hashes(path.len());
-        let mut shown = path.to_vec();
-        if let Some(resume) = &self.restart_continuations {
-            for hash in &mut shown {
-                *hash = resume.original(*hash);
-            }
-        }
         let hidden = self.hidden(path, segment);
-        if segment > 0 && !hidden[0] {
-            if let Some(first) = shown.first_mut() {
-                if let Some(unmerged) = self.unmerged.get(first) {
-                    *first = *unmerged;
-                }
-            }
-        }
-        for at in (0..hidden.len()).rev().filter(|at| hidden[*at]) {
-            shown.remove(at);
-        }
-        if !self.moved_pieces.is_empty() {
-            shown = shown
-                .into_iter()
-                .flat_map(|hash| self.pieces(hash))
-                .collect();
+        let mut shown = Vec::with_capacity(path.len());
+        for at in 0..path.len() {
+            shown.extend(self.shown_at(path, segment, hidden, at));
         }
         shown
+    }
+
+    /// The messages of the history that message `at` of `path` stands for, with `hidden` from
+    /// [`Self::hidden`]: itself, for almost all.
+    fn shown_at<'a>(
+        &'a self,
+        path: &[Hash],
+        segment: usize,
+        hidden: [bool; 2],
+        at: usize,
+    ) -> impl Iterator<Item = Hash> + 'a {
+        let own = |hash: Hash| {
+            self.restart_continuations
+                .as_ref()
+                .map_or(hash, |aliases| aliases.original(hash))
+        };
+        let hash = own(path[at]);
+        let shows = !hidden.get(at).is_some_and(|hidden| *hidden);
+        let parts = shows
+            .then(|| {
+                self.stops
+                    .stands_for(hash, path.get(at + 1).copied().map(own))
+            })
+            .flatten();
+        let alone = (shows && parts.is_none()).then_some(hash);
+        let first = at == 0 && segment > 0;
+        alone
+            .into_iter()
+            .chain(parts.into_iter().flatten())
+            .map(move |hash| match self.unmerged.get(&hash) {
+                Some(unmerged) if first => *unmerged,
+                _ => hash,
+            })
+            .flat_map(|hash| self.pieces(hash))
     }
 
     /// Which of the first two messages of `path`, a request of the history after `segment`
@@ -1932,23 +1934,13 @@ impl Journal {
     /// How many messages of the history ([`Self::shown`]) the first `count` messages of
     /// `path` are.
     fn shown_before(&self, path: &[Hash], segment: usize, count: usize) -> usize {
-        if !self.moved_pieces.is_empty() {
-            return self.shown(&path[..count], segment).len();
-        }
         let hidden = self.hidden(path, segment);
-        count - hidden.iter().take(count).filter(|hidden| **hidden).count()
-    }
-
-    fn shown_first(&self, hash: Hash) -> Hash {
-        let hash = self
-            .restart_continuations
-            .as_ref()
-            .map_or(hash, |aliases| aliases.original(hash));
-        if self.boundaries.is_empty() {
-            hash
-        } else {
-            self.unmerged.get(&hash).copied().unwrap_or(hash)
+        if !self.moved_pieces.is_empty() || self.stops.any() {
+            return (0..count)
+                .map(|at| self.shown_at(path, segment, hidden, at).count())
+                .sum();
         }
+        count - hidden.iter().take(count).filter(|hidden| **hidden).count()
     }
 
     /// The ids of `shown`, the newest request's messages as the history holds them
@@ -2014,6 +2006,7 @@ impl Journal {
         if !self.segment_open {
             return Ok((std::borrow::Cow::Borrowed(&[]), None));
         }
+        let with_reply = with_reply && !self.reply_left_out();
         #[cfg(test)]
         if self.whole_path || !self.open_index_valid {
             return self

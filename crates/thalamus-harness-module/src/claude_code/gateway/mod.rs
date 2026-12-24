@@ -51,6 +51,7 @@ mod refused;
 mod render;
 mod request;
 mod scan;
+mod stopped;
 // Test builds only: a gateway sending to a loopback stand-in model with a fixed test
 // account (`stand_in.rs`). A shipped build has none of it.
 #[cfg(feature = "test-support")]
@@ -394,6 +395,17 @@ pub trait GatewaySessions: Send + Sync {
     /// goes on.
     async fn resume_merge(&self, _session_ref: &str, _hash: &str, _last: bool) -> bool {
         false
+    }
+
+    /// What a person's stops left in `sent`, a request of `session_ref`, that the chat doesn't
+    /// have: by the position of each message holding Claude Code's sentence about such a stop
+    /// ([`crate::claude_code::journal::stopped`]). An error when that can't be told.
+    async fn stop_cuts(
+        &self,
+        _session_ref: &str,
+        _sent: &Value,
+    ) -> Result<Vec<(usize, crate::claude_code::journal::stopped::Cut)>, String> {
+        Ok(Vec::new())
     }
 
     /// Whether the module still hosts the session it names `session_ref`. What the
@@ -1271,6 +1283,20 @@ async fn serve(
         )
         .await);
     }
+    // From here on the request holds only what the chat does.
+    let cuts = state
+        .sessions
+        .stop_cuts(&hosted.session_ref, &value)
+        .await
+        .map_err(|why| Refusal::plan_unavailable(&why))?;
+    let (body, value) = if cuts.is_empty() {
+        (body, value)
+    } else {
+        let cut = stopped::without_stops(&body, &cuts).map_err(|error| Refusal::invalid(&error))?;
+        let value =
+            serde_json::from_slice(&cut).map_err(|error| Refusal::invalid(&error.to_string()))?;
+        (Bytes::from(cut), value)
+    };
     let model = value
         .get("model")
         .and_then(Value::as_str)

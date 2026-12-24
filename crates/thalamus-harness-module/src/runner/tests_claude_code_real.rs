@@ -69,6 +69,7 @@ mod senders_refresh;
 mod spend_limit;
 mod steer_samples;
 mod stop_all;
+mod stopped_reply;
 mod structured_output;
 mod structured_output_probe;
 mod tool_input_delta;

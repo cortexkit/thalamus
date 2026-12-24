@@ -1692,9 +1692,23 @@ notes), Claude Code merges that continuation, `Output token limit hit. Resume di
 …`, and the `[Request interrupted by user]` marker the held request left in front of the
 person's next prompt; that exact adjacent pair, each with the line feed the merge adds
 and a text block after it, goes, so neither the model nor a reader sees an instruction
-the run never gave or a stop the person never made. A real stop's marker on its own, and
-a continuation Claude Code sends on its own when no cap held the run, stay. A session an
-earlier build created keeps its version, and with it these texts.
+the run never gave or a stop the person never made. A continuation Claude Code sends on
+its own when no cap held the run stays, and so does the marker of a turn the module ended
+for another reason than a stop. A session an earlier build created keeps its version, and
+with it these texts.
+
+A person's stop (`stopped_reply`) leaves two things in Claude Code's session file: the
+blocks of the answer that were finished, as an answer without a stop reason, and a row
+`[Request interrupted by user]`. When the run ends, the runner decides about both. It leaves
+the unfinished answer out of the chat, unless one of its calls ran, and always leaves out
+the row, and it keeps their ids with the session. Claude Code itself goes on sending both:
+the answer as a message, and the row's words merged into one user message with the prompts
+or tool results next to them. The gateway takes the answer out of each request and sends
+the merged message as the messages it was made of, without the row's words. The
+session-file reader names the history the same way, so a prompt that was stopped before its
+answer began keeps its number and its bytes. A stop that an earlier build stored stays as it
+was, so no request that already went out changes. If Claude Code's process ends before it
+writes the row, the chat keeps what the file holds.
 
 A message a module's send wrote names that module as `sender`, and, beside it, the
 `send_id` that send carried (`send_ids`, all three hosts): on `session.read` with
@@ -1725,7 +1739,7 @@ in its place. Sealed files and move packages carry it, so a reply keeps it when 
 changes harness.
 
 The runner marks supported parts of a user message that the host wrote rather than the
-person. A Claude Code session marks its interrupt markers (`host_code`
+person. A Claude Code session marks the interrupt markers it keeps (`host_code`
 `interrupted` or `interrupted_for_tool_use`; Claude Code 2.1.318 writes them as
 `[Request interrupted by user]` and `[Request interrupted by user for tool use]`, with a
 line feed only where it merged a later message after one) and the note Claude Code adds

@@ -17,11 +17,10 @@ use crate::bridge::shim_v4::{Message, StepFacts};
 /// name for it before 0.10.70.
 pub(crate) const GROUP: &str = "stopped_reply";
 
-/// Whether `harness` keeps the rule. Claude Code isn't one of them yet: its host still
-/// stores what it had of a stopped reply.
+/// Whether `harness` leaves a stopped reply's unfinished part out of the chat.
 pub(crate) fn declared(harness: &str) -> bool {
-    use super::host::{ANTIGRAVITY, OPENCODE2, PI};
-    [OPENCODE2, PI, ANTIGRAVITY].contains(&harness)
+    use super::host::{ANTIGRAVITY, CLAUDE_CODE, OPENCODE2, PI};
+    [OPENCODE2, PI, CLAUDE_CODE, ANTIGRAVITY].contains(&harness)
 }
 
 /// A model reply that its host wrote as ended by a stop, or never finished before the
@@ -167,6 +166,44 @@ impl Runner {
 }
 
 impl Runner {
+    /// Leave message `id` of the harness's store, its own sentence about a stop, out of the
+    /// session for good: the model isn't told about a stop. Answers `false`, with nothing
+    /// changed, when no caller stopped the turn it was written in. The host asks before
+    /// anything after the sentence is stored.
+    pub async fn leave_out_stop_note(
+        &self,
+        session_ref: &str,
+        id: &str,
+    ) -> Result<bool, &'static str> {
+        let _guard = self.bridge_lock(session_ref).await?;
+        let now = self.now();
+        self.store
+            .write(session_ref, |tx| {
+                let Some(mut session) = tx.session::<SessionRecord>()? else {
+                    return Ok(false);
+                };
+                // A stop can come before the run's prompt is stored, or be read only after
+                // the run has ended.
+                let mut stopped = tx
+                    .live_runs::<RunRecord>()?
+                    .iter()
+                    .any(|run| run.cancel_requested);
+                if !stopped {
+                    stopped = match tx.newest_entry_run(&session.lineage)?.flatten() {
+                        Some(run) => tx
+                            .run_state::<RunRecord>(&run)?
+                            .is_some_and(|run| was_stopped(&run)),
+                        None => false,
+                    };
+                }
+                if stopped && session.excluded_message_ids.insert(id.to_owned()) {
+                    tx.put_session(&session, now)?;
+                }
+                Ok(stopped)
+            })
+            .map_err(super::window::unreadable!())
+    }
+
     /// Whether a run of the session was stopped and hasn't ended yet.
     pub fn stop_under_way(&self, session_ref: &str) -> Result<bool, super::Error> {
         self.store.snapshot(session_ref, |tx| {

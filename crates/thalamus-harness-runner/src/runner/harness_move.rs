@@ -2721,7 +2721,7 @@ impl ParkedJournal {
                 "the parked source's Claude Code journal is not recorded",
             ));
         };
-        sources
+        let reader = sources
             .reader(
                 reference,
                 locator,
@@ -2729,8 +2729,11 @@ impl ParkedJournal {
                 // Only the names of Antigravity's steps depend on it.
                 false,
             )
-            .map(Self)
-            .map_err(unavailable)
+            .map_err(unavailable)?;
+        if reader.leaves_out() {
+            reader.leave_out(session.excluded_message_ids.clone());
+        }
+        Ok(Self(reader))
     }
 
     pub async fn rows(&self, mids: Vec<String>) -> Result<HashMap<String, Value>, Refusal> {
