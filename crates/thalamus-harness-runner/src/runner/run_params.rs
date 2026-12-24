@@ -50,11 +50,13 @@ fn only_members(object: &Map<String, Value>, group: &str, names: &[&str]) -> Res
 /// (`SendRequest::no_tools`, `max_output_tokens`, `max_steps`), which read the members
 /// at their wire positions and name the offending field of a malformed one. A
 /// non-empty `tools` is still refused: this runner offers no per-send tool list, only
-/// "no tools at all". A null member is taken as absent, as for the send's other members.
+/// "no tools at all". A null `tools` or `stop_when` is taken as absent, as for the send's other
+/// members. A null `generation` is refused: llm-runner §9.3.1 accepts only an object there.
 pub(super) fn parse(object: &Map<String, Value>) -> Result<RunParams, Refusal> {
     let mut request = cortexkit_role_llm_runner::send::SendRequest::new("", "");
     for member in ["tools", "generation", "stop_when"] {
-        if let Some(value) = object.get(member).filter(|v| !v.is_null()) {
+        let kept = |value: &&Value| member == "generation" || !value.is_null();
+        if let Some(value) = object.get(member).filter(kept) {
             request
                 .runner_params
                 .insert(member.to_owned(), value.clone());
@@ -662,6 +664,7 @@ mod tests {
                 "generation.max_output_tokens",
             ),
             (json!({"generation": 5}), "generation"),
+            (json!({"generation": null}), "generation"),
             (
                 json!({"stop_when": {"max_steps": -1}}),
                 "stop_when.max_steps",
