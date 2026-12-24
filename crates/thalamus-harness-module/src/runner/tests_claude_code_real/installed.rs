@@ -66,10 +66,10 @@ async fn a_process_keeps_its_copy_pinned_and_the_next_process_takes_the_newer_on
     assert!(!removable(&harnesses), "a running process lost its pin");
 
     // The person installs their own copy meanwhile.
-    harnesses.script("bin/claude.exe", &sleeper(&log, "2.1.11"));
+    harnesses.script("bin/claude.exe", &sleeper(&log, "2.1.400"));
     let second = rig.binding("second");
     rig.call(&second, "session.send", send("two")).await;
-    until(|| starts() == "2.1.10\n2.1.11\n").await;
+    until(|| starts() == "2.1.10\n2.1.400\n").await;
     let reference = first.session_ref().unwrap();
     assert_eq!(rig.host.process_starts(&reference), 1);
     assert!(!removable(&harnesses), "the first process still runs");
