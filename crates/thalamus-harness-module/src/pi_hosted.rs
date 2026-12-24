@@ -36,6 +36,7 @@ use serde_json::Value;
 
 #[cfg(any(unix, windows))]
 mod billing;
+pub(crate) mod place;
 pub(crate) mod released;
 pub mod rpc;
 #[cfg(any(unix, windows))]

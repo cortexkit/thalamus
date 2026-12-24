@@ -1394,6 +1394,35 @@ async fn pi_model_inventory_route_does_not_restore_removed_models_after_a_failed
     assert_eq!(f.host.model_route(&old, "/project").await, Ok(None));
 }
 
+/// A chat keeps its folder as it was first named, and its Pi may name the same folder
+/// otherwise.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_model_route_is_found_for_another_spelling_of_the_sessions_folder() {
+    let f = fixture().await;
+    let root = tempfile::tempdir().unwrap();
+    let (folder, alias) = (root.path().join("work"), root.path().join("alias"));
+    std::fs::create_dir(&folder).unwrap();
+    std::os::unix::fs::symlink(&folder, &alias).unwrap();
+    f.host
+        .bind_launch(LAUNCH, KEY, &f.session, folder.to_str().unwrap())
+        .unwrap();
+    let model = OpenModel {
+        provider: "test".into(),
+        id: "other-model".into(),
+    };
+    let route = |folder: &std::path::Path| {
+        let folder = folder.to_str().unwrap().to_owned();
+        let (host, model) = (f.host.clone(), model.clone());
+        async move { host.model_route(&model, &folder).await }
+    };
+    assert_eq!(route(&alias).await, Ok(Some("openai-completions".into())));
+    assert_eq!(
+        route(root.path()).await,
+        Err(crate::runner::host::ModelsUnknown::Unavailable)
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn pi_model_inventory_route_does_not_use_a_detached_roster_for_a_different_pi() {
     let f = fixture().await;

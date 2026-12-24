@@ -167,14 +167,18 @@ impl Generation {
             .await;
     }
 
+    /// Whether a Pi that reports `cwd` and `file` runs in this launch's folder, on its file.
+    fn runs_in(&self, cwd: &Path, file: &Path) -> bool {
+        use crate::pi_hosted::place::same;
+        same(&self.working_dir, cwd) && same(&self.request.paths.session_file, file)
+    }
+
     pub(crate) fn check_open(&self, value: &Value) -> Result<(), &'static str> {
         if self.state.borrow().phase == Phase::Retired {
             return Err("pi_head_not_hosted");
         }
-        if value["cwd"].as_str().map(std::ffi::OsStr::new) != Some(self.working_dir.as_os_str())
-            || value["session_file"].as_str().map(std::ffi::OsStr::new)
-                != Some(self.request.paths.session_file.as_os_str())
-        {
+        let path = |name: &str| Path::new(value[name].as_str().unwrap_or_default());
+        if !self.runs_in(path("cwd"), path("session_file")) {
             return Err("pi_session_mismatch");
         }
         if self.rpc.get().is_none() {
@@ -227,7 +231,7 @@ impl Generation {
     }
 
     /// On first open, identify this generation by its launch token, validate
-    /// the reported working directory and exact journal path, and validate any
+    /// the reported working directory and journal path, and validate any
     /// durable native-id binding before calling this. Pass the credential and
     /// surface actually being answered; a retry before commit must pass the
     /// same values. This records no runner session. The first open answers
@@ -244,7 +248,7 @@ impl Generation {
         if self.rpc.get().is_none() {
             return Err(crate::pi_head::RECOVERING);
         }
-        if cwd != self.working_dir || file != self.request.paths.session_file || id.is_empty() {
+        if id.is_empty() || !self.runs_in(cwd, file) {
             return Err("pi_session_mismatch");
         }
         let names = surface

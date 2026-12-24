@@ -681,7 +681,10 @@ async fn pi_session_abandon_and_late_open_only_affect_their_generation() {
     let (_, missing) = rig.exchange(&new, None, &new.working_dir).await;
     assert_eq!(missing["error"], "pi_head_not_hosted");
     until(|| new.rpc()).await;
-    let (status, opened) = rig.exchange(&new, Some(&new_token), &new.working_dir).await;
+    // Pi can name its folder in another spelling than the module's canonical one.
+    let alias = rig.layout.root.join("the-same-folder");
+    std::os::unix::fs::symlink(&new.working_dir, &alias).unwrap();
+    let (status, opened) = rig.exchange(&new, Some(&new_token), &alias).await;
     assert_eq!(status, 200, "{opened}");
     let credential = opened["session_token"].as_str().unwrap();
     assert!(!old.report_order("old-credential", &order()));

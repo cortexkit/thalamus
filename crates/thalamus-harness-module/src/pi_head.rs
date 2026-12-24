@@ -365,6 +365,8 @@ struct Attached {
     model: Model,
     /// The session's folder, which a model choice is checked in ([`Host::model_route`]).
     cwd: String,
+    /// That folder's canonical path, because a choice can name it in another spelling.
+    folder: Option<PathBuf>,
     /// The RPC pipe of the Pi this session runs in, and its launch token, once bound.
     rpc: Option<(String, Arc<PiRpc>)>,
     /// Each delivery handed to the bound Pi and not yet landed.
@@ -845,6 +847,7 @@ impl PiHeadHost {
                 session,
                 model,
                 cwd: String::new(),
+                folder: None,
                 rpc: None,
                 handed,
                 adopting_intake: false,
@@ -1258,6 +1261,7 @@ impl PiHeadHost {
             )
         };
         let held = identity.is_some();
+        let folder = crate::pi_hosted::place::real(Path::new(cwd));
         let reference = {
             let mut attached = self.attached.lock().unwrap();
             let current = attached
@@ -1273,6 +1277,7 @@ impl PiHeadHost {
             }
             current.rpc = Some((token.to_owned(), rpc.clone()));
             current.cwd = cwd.to_owned();
+            current.folder = folder;
             current.reference.clone()
         };
         if let Some(identity) = identity {
@@ -3353,12 +3358,16 @@ impl Host for PiHeadHost {
         model: &OpenModel,
         directory: &str,
     ) -> Result<Option<String>, ModelsUnknown> {
+        let folder = crate::pi_hosted::place::real(Path::new(directory));
+        let runs_there = |current: &&Attached| {
+            current.cwd == directory || (folder.is_some() && current.folder == folder)
+        };
         let pis: Vec<Arc<PiRpc>> = self
             .attached
             .lock()
             .unwrap()
             .values()
-            .filter(|current| current.cwd == directory)
+            .filter(runs_there)
             .filter_map(Attached::rpc)
             .collect();
         let named = |models: &[Value]| pi_model_route(models, model);
@@ -3389,7 +3398,7 @@ impl Host for PiHeadHost {
         let attached = self.attached.lock().unwrap();
         let mut sources = attached
             .values()
-            .filter(|current| current.cwd == directory)
+            .filter(runs_there)
             .filter_map(Attached::rpc)
             .peekable();
         self.models
