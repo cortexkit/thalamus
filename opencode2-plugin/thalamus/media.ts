@@ -4,8 +4,9 @@
 // (`MediaLimits`). A request under every limit goes out as it is and asks nothing. A
 // request over a limit lists its media for the module (`MediaAsk`). The module either
 // applies a new compaction view, and the request is rendered again under it, or names the
-// items that go out as a short note instead, oldest first. It never names media in a
-// person's message the model hasn't answered yet, unless that item can't be sent at all.
+// items that go out as a short note instead: a few wide images when they alone break a
+// limit, otherwise the oldest items. It never names media in a person's message the model
+// hasn't answered yet, unless that item can't be sent at all.
 //
 // What a request holds is measured once per message. A request joined from the session's
 // kept one adds the measure of the messages it appends to the kept request's

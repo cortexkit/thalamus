@@ -5,8 +5,9 @@
 //! limit goes out as it is and asks nothing. A request over a limit lists its media for
 //! the runner (`GatewaySessions::media_step_ask`), which either applies a new compaction
 //! view, and the request is rendered again under it, or names the items that go out as a
-//! short note instead, oldest first. It never names media in a person's message the model
-//! hasn't answered yet, unless that item can't be sent at all.
+//! short note instead: a few wide images when they alone break a limit, otherwise the
+//! oldest items. It never names media in a person's message the model hasn't answered yet,
+//! unless that item can't be sent at all.
 //!
 //! The gateway measures the request exactly as it goes out: its size is the body's, and
 //! its media are the image and document blocks of its messages and of their tool results.

@@ -316,57 +316,58 @@ fn replacements(facts: &MediaFacts, ask: &Ask, mut candidates: Vec<Candidate<'_>
             .and_then(|count| count.kinds.as_ref())
             .is_none_or(|kinds| kinds.contains(&candidate.kind()))
     };
-    let holds = |removed: &HashSet<usize>, request_bytes| {
+    let within = |over: &MediaOver, removed: &HashSet<usize>, request_bytes| {
         let rules = facts.request.as_ref();
-        ask.media_over.iter().all(|over| {
-            let value = over.value.unwrap_or(0);
-            let actual = over.actual.unwrap_or(0);
-            match over.limit {
-                MediaLimit::Count => {
-                    actual.saturating_sub(
-                        removed
-                            .iter()
-                            .filter(|&&index| counted(&candidates[index]))
-                            .count() as u64,
-                    ) <= value
-                }
-                MediaLimit::RequestBytes => request_bytes <= value,
-                MediaLimit::LongEdgeAbove => {
-                    let remaining = ask.inventory.len().saturating_sub(removed.len()) as u64;
-                    // Catalog thresholds count both images and documents, regardless
-                    // of which kinds the independent image-count rule counts.
-                    let Some(edges) = rules.and_then(|rules| rules.long_edge_above.as_deref())
-                    else {
-                        // The measured edge alone does not say at what item count
-                        // its rule stops applying.
-                        return false;
-                    };
-                    edges
+        let value = over.value.unwrap_or(0);
+        let actual = over.actual.unwrap_or(0);
+        match over.limit {
+            MediaLimit::Count => {
+                actual.saturating_sub(
+                    removed
                         .iter()
-                        .filter(|edge| remaining > edge.above)
-                        .all(|rule| {
-                            if rule.px < actual && candidates.len() < ask.inventory.len() {
-                                // The host reported media we could not locate in history.
-                                return false;
-                            }
-                            candidates
-                                .iter()
-                                .enumerate()
-                                .filter(|(index, candidate)| {
-                                    !removed.contains(index) && candidate.kind() == MediaKind::Image
-                                })
-                                .all(|(_, candidate)| {
-                                    candidate
-                                        .content
-                                        .as_ref()
-                                        .and_then(|content| content.edge)
-                                        .map_or(actual <= rule.px, |edge| edge <= rule.px)
-                                })
-                        })
-                }
-                _ => false,
+                        .filter(|&&index| counted(&candidates[index]))
+                        .count() as u64,
+                ) <= value
             }
-        })
+            MediaLimit::RequestBytes => request_bytes <= value,
+            MediaLimit::LongEdgeAbove => {
+                let remaining = ask.inventory.len().saturating_sub(removed.len()) as u64;
+                // Catalog thresholds count both images and documents, regardless
+                // of which kinds the independent image-count rule counts.
+                let Some(edges) = rules.and_then(|rules| rules.long_edge_above.as_deref()) else {
+                    // The measured edge alone does not say at what item count
+                    // its rule stops applying.
+                    return false;
+                };
+                edges
+                    .iter()
+                    .filter(|edge| remaining > edge.above)
+                    .all(|rule| {
+                        if rule.px < actual && candidates.len() < ask.inventory.len() {
+                            // The host reported media we could not locate in history.
+                            return false;
+                        }
+                        candidates
+                            .iter()
+                            .enumerate()
+                            .filter(|(index, candidate)| {
+                                !removed.contains(index) && candidate.kind() == MediaKind::Image
+                            })
+                            .all(|(_, candidate)| {
+                                candidate
+                                    .content
+                                    .as_ref()
+                                    .and_then(|content| content.edge)
+                                    .map_or(actual <= rule.px, |edge| edge <= rule.px)
+                            })
+                    })
+            }
+            _ => false,
+        }
+    };
+    let holds = |removed: &HashSet<usize>, request_bytes| {
+        let mut limits = ask.media_over.iter();
+        limits.all(|over| within(over, removed, request_bytes))
     };
     if holds(&removed, request_bytes) {
         if rows.is_empty() {
@@ -375,6 +376,27 @@ fn replacements(facts: &MediaFacts, ask: &Ask, mut candidates: Vec<Candidate<'_>
         return Answer::Replace {
             media_replacements: rows,
         };
+    }
+    // A few wide images can be all that keeps a chat with many items from fitting. Without them
+    // it fits for good; oldest first, one more item would go with every new one, and the
+    // provider's cache of all that follows it each time.
+    let only_wide = ask.media_over.iter().all(|over| {
+        over.limit == MediaLimit::LongEdgeAbove || within(over, &removed, request_bytes)
+    });
+    let left = ask.inventory.len().saturating_sub(removed.len()) as u64;
+    let wide = only_wide.then(|| wide_images(facts, left, &candidates, &removed));
+    if let Some(wide) = wide.flatten() {
+        let without: HashSet<usize> = removed.iter().chain(&wide).copied().collect();
+        let notes: Option<Vec<_>> = wide
+            .iter()
+            .map(|&index| candidates[index].replacement(MediaNoteReason::RequestCap))
+            .collect();
+        if let Some(notes) = notes.filter(|_| holds(&without, request_bytes)) {
+            rows.extend(notes);
+            return Answer::Replace {
+                media_replacements: rows,
+            };
+        }
     }
     for (index, candidate) in candidates.iter().enumerate() {
         if !candidate.answered || removed.contains(&index) {
@@ -392,6 +414,34 @@ fn replacements(facts: &MediaFacts, ask: &Ask, mut candidates: Vec<Candidate<'_>
         }
     }
     refusal()
+}
+
+/// The images that break the request's `long_edge_above` limits while `items` are left in it,
+/// when the model answered them all and they are at most a quarter of the items the limit
+/// allows. Taking out more would leave a chat full of large screenshots without any picture.
+fn wide_images(
+    facts: &MediaFacts,
+    items: u64,
+    candidates: &[Candidate<'_>],
+    removed: &HashSet<usize>,
+) -> Option<Vec<usize>> {
+    let rules = facts.request.as_ref()?.long_edge_above.as_ref()?;
+    let mut wide = std::collections::BTreeSet::new();
+    for rule in rules.iter().filter(|rule| items > rule.above) {
+        let over = |candidate: &Candidate<'_>| {
+            let edge = candidate.content.as_ref().and_then(|content| content.edge);
+            candidate.kind() == MediaKind::Image && edge.is_some_and(|edge| edge > rule.px)
+        };
+        let of_rule: Vec<usize> = (0..candidates.len())
+            .filter(|index| !removed.contains(index) && over(&candidates[*index]))
+            .collect();
+        if of_rule.len() as u64 > rule.above / 4 {
+            return None;
+        }
+        wide.extend(of_rule);
+    }
+    let answered = wide.iter().all(|&index| candidates[index].answered);
+    (answered && !wide.is_empty()).then(|| wide.into_iter().collect())
 }
 
 #[cfg(any(test, feature = "test-seams"))]
@@ -972,5 +1022,80 @@ mod tests {
             ));
             assert_eq!(result["media_replacements"][0]["reason"], reason);
         }
+    }
+
+    /// Claude's rule: above 20 items no side of an image is longer than 3,000 pixels.
+    fn claude_facts() -> MediaFacts {
+        let rules = json!({"long_edge_above": [{"above": 20, "px": 3000}]});
+        MediaFacts {
+            request: Some(serde_json::from_value(rules).unwrap()),
+            ..Default::default()
+        }
+    }
+
+    /// The items left out of a chat of images with these longest sides, whose last
+    /// `unanswered` the model hasn't seen.
+    fn left_out(edges: &[u64], unanswered: usize, more: Value) -> Vec<usize> {
+        let over = json!({"limit": "long_edge_above", "value": 3000,
+            "actual": edges.iter().max()});
+        let mut media_over = vec![over];
+        media_over.extend(more.as_array().unwrap().clone());
+        let inventory: Vec<Value> = (0..edges.len())
+            .map(|at| json!({"mid": at.to_string(), "part": "media:0", "wire_bytes": 100}))
+            .collect();
+        let ask = Ask::parse(&json!({"ask": REASON, "phase": "fallback",
+            "request_bytes": 9000, "media_over": media_over, "inventory": inventory}))
+        .unwrap();
+        let candidates = ask.inventory.iter().zip(edges).enumerate();
+        let candidates = candidates.map(|(at, (item, edge))| Candidate {
+            item,
+            ordinal: at as u64,
+            answered: at < edges.len() - unanswered,
+            mime: "image/png".into(),
+            content: Some(Content {
+                size: 75,
+                edge: Some(*edge),
+                sha: [at as u8; 32],
+            }),
+            view_part: String::new(),
+        });
+        match replacements(&claude_facts(), &ask, candidates.collect()) {
+            Answer::Replace { media_replacements } => media_replacements
+                .iter()
+                .map(|row| row.mid.parse().unwrap())
+                .collect(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_few_wide_images_go_before_the_oldest_ones() {
+        let none = json!([]);
+        let mut edges = vec![1000; 22];
+        edges[7] = 4096;
+        assert_eq!(left_out(&edges, 1, none.clone()), [7]);
+        // Five are a quarter of 20, six are more.
+        for at in [9, 11, 12, 15] {
+            edges[at] = 3001;
+        }
+        assert_eq!(left_out(&edges, 1, none.clone()), [7, 9, 11, 12, 15]);
+        edges[16] = 3001;
+        assert_eq!(left_out(&edges, 1, none.clone()), [0, 1]);
+        // Another broken limit counts the images whatever their size.
+        let mut edges = vec![1000; 22];
+        edges[7] = 4096;
+        let count = json!([{"limit": "count", "value": 19, "actual": 22}]);
+        assert_eq!(left_out(&edges, 1, count), [0, 1, 2]);
+    }
+
+    /// The order that costs the least: the model sees the new wide image once, and from then
+    /// on it's the one that stays out.
+    #[test]
+    fn a_new_wide_image_is_seen_once_and_then_goes() {
+        let mut edges = vec![1000; 21];
+        edges.push(4096);
+        assert_eq!(left_out(&edges, 1, json!([])), [0, 1]);
+        edges.push(1000);
+        assert_eq!(left_out(&edges, 1, json!([])), [21]);
     }
 }

@@ -5,8 +5,9 @@
 // is and asks nothing. A request over a limit lists its images for the module (the step
 // answer's `media_*` members). The module either applies a new compaction view, and the
 // request is rendered again under it, or names the images that go out as a short note
-// instead, oldest first. It never names an image in a person's message the model hasn't
-// answered yet, unless that image can't be sent at all.
+// instead: a few wide ones when they alone break a limit, otherwise the oldest. It never
+// names an image in a person's message the model hasn't answered yet, unless that image
+// can't be sent at all.
 //
 // The OpenCode 2 plugin does the same with OpenCode's message shapes
 // (`opencode2-plugin/thalamus/media.ts`); the two keep the same rules.
