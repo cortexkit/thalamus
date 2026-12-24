@@ -236,9 +236,11 @@ impl Rig {
                     message: text.to_owned(),
                     detail: json!({"stderr": text}),
                 };
-                let mut refusals = provider.tool_refusals.lock().unwrap();
-                refusals.insert(bash, [refusal].into());
-                drop(refusals);
+                provider
+                    .tool_refusals
+                    .lock()
+                    .unwrap()
+                    .insert(bash, [refusal].into());
                 result(&self.settled().await)
             }
             Way::Held => {
@@ -259,12 +261,16 @@ impl Rig {
                         subc_client_rs::RouteCloseReason::Restart,
                     )),
                 );
-                let mut errors = provider.tool_errors.lock().unwrap();
-                errors.insert(bash.clone(), [lost].into());
-                drop(errors);
-                let mut kept = provider.custody_results.lock().unwrap();
-                kept.insert(bash, text_result(text));
-                drop(kept);
+                provider
+                    .tool_errors
+                    .lock()
+                    .unwrap()
+                    .insert(bash.clone(), [lost].into());
+                provider
+                    .custody_results
+                    .lock()
+                    .unwrap()
+                    .insert(bash, text_result(text));
                 let later = async {
                     until("the call never kept running", || {
                         (!provider.custody_running.lock().unwrap().is_empty()).then_some(())
@@ -279,9 +285,11 @@ impl Rig {
                 self.script(held);
                 let reply = json!({"answer": "completed", "result_retained": true,
                     "result": text_result(text)});
-                let mut replies = provider.withdraw_replies.lock().unwrap();
-                replies.insert("aft".into(), [Ok(reply)].into());
-                drop(replies);
+                provider
+                    .withdraw_replies
+                    .lock()
+                    .unwrap()
+                    .insert("aft".into(), [Ok(reply)].into());
                 let stop = async {
                     self.until_state(CallState::Held).await;
                     let stopped = self.ask(ToolOp::Cancel, written()).await;
@@ -293,11 +301,9 @@ impl Rig {
             Way::HandedBack | Way::Interim => {
                 let interim = if way == Way::Interim { text } else { "so far" };
                 self.script(text_result("never"));
-                let mut replies = provider.yield_replies.lock().unwrap();
                 let mut yielded = text_result(interim);
                 yielded["held"] = json!({"reason": "running", "yielded": true});
-                replies.insert(bash, yielded);
-                drop(replies);
+                provider.yield_replies.lock().unwrap().insert(bash, yielded);
                 let gate = Arc::new(tokio::sync::Semaphore::new(0));
                 *provider.tool_gate.lock().unwrap() = Some(gate);
                 let yields = async {
@@ -745,9 +751,11 @@ async fn results_the_runner_makes_itself_are_not_given_to_a_hook() {
         .push(json!({"hook": "pre_tool",
         "phase": "validate", "ops": [], "on_unavailable": "refuse", "budget_ms": 1_000}));
     let rig = Rig::results(vec![item], Way::Direct).await;
-    let mut answers = rig.mc.phase_answers.lock().unwrap();
-    answers.insert("validate".into(), json!({"answer": "deny", "text": "no"}));
-    drop(answers);
+    rig.mc
+        .phase_answers
+        .lock()
+        .unwrap()
+        .insert("validate".into(), json!({"answer": "deny", "text": "no"}));
     let denied = rig.settled().await;
     assert_eq!(denied["result"]["result"]["content"][0]["text"], "no");
     let mut unknown = written();

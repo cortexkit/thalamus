@@ -213,7 +213,7 @@ impl HookedText {
             json_bytes(&block.before) + json_bytes(&block.body) + json_bytes(&block.after)
         };
         let whole = |block: &Block| AROUND + size(block);
-        if 1 + self.text_blocks().map(whole).sum::<usize>() <= max {
+        if self.text_blocks().map(whole).sum::<usize>() < max {
             return true;
         }
         let added: usize = self

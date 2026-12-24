@@ -58,7 +58,7 @@ impl Feed {
     fn asked(&self) -> (usize, Option<u64>) {
         let asked = self.asked.lock().unwrap();
         let named = |name: &'static str| asked.iter().filter(move |body| body["name"] == name);
-        let through = named("late_results.ack").last();
+        let through = named("late_results.ack").next_back();
         (
             named("late_results").count(),
             through.and_then(|ack| ack["arguments"]["through"]["seq"].as_u64()),

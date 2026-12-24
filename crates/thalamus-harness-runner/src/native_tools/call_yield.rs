@@ -576,6 +576,7 @@ pub(crate) async fn deliver_late_notice(
 
 /// An unknown answer settles the call, but a later provider result is still useful to
 /// the session. Do not keep a feed route or a session alive indefinitely to get it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn deliver_uncertain_notice(
     ledger: SharedLedger,
     call: HandedBack,

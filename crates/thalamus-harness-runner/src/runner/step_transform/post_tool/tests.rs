@@ -242,7 +242,7 @@ async fn an_unavailable_hook_passes_or_withholds_as_planned() {
     assert!(
         matches!(verdict, Verdict::Withheld(text) if text.starts_with("post_tool_unavailable: gone;"))
     );
-    assert_eq!(done.unavailable[0].withheld, true);
+    assert!(done.unavailable[0].withheld);
     assert_eq!(providers.asked().len(), before + 1, "nobody else is asked");
 }
 
