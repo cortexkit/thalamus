@@ -62,6 +62,13 @@ async fn real_opencode2_a_persistent_run_reasons_against_a_deadline() {
     let cut = json!({"prompt": "DEADLINE_CUT", "send_id": "third",
         "reasoning_mode": "persistent"});
     let status = rig.turn(&binding, cut).await;
+    let asked = json!({"persistent": {"deadline": "24h"}});
+    let modes: Vec<bool> = rig
+        .captures()
+        .iter()
+        .map(|request| request["body"]["reasoning"]["experimental"] == asked)
+        .collect();
+    assert_eq!(modes, [true, true, false, true]);
     assert_eq!(status["state"], "error", "{status}");
     assert_eq!(
         status["error"]["provider_code"], "reasoning_deadline",
@@ -71,8 +78,6 @@ async fn real_opencode2_a_persistent_run_reasons_against_a_deadline() {
 
     let requests = rig.captures();
     let bodies: Vec<&Value> = requests.iter().map(|request| &request["body"]).collect();
-    assert_eq!(bodies.len(), 4, "{bodies:#?}");
-    let asked = json!({"persistent": {"deadline": "24h"}});
     let clock = json!({"type": "clock"});
     let first_reply = [
         "reasoning_deadline",
@@ -83,7 +88,6 @@ async fn real_opencode2_a_persistent_run_reasons_against_a_deadline() {
     for (index, persistent) in [true, true, false, true].into_iter().enumerate() {
         let body = bodies[index];
         let reasoning = &body["reasoning"];
-        assert_eq!(reasoning["experimental"] == asked, persistent, "{body}");
         let tools = body["tools"].as_array().unwrap();
         assert_eq!(tools.contains(&clock), persistent, "{body}");
         if persistent {

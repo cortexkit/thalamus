@@ -9,7 +9,11 @@
 //! catalog all allow it, and refused before anything is stored otherwise.
 use super::{host, session_lock::SessionGuard, Refusal, Runner, SessionRecord};
 use crate::management::OpenModel;
-use cortexkit_role_llm_runner::send::{ReasoningModeProblem, SendRequest};
+use cortexkit_role_llm_runner::{
+    errors::provider_codes,
+    run::RunError,
+    send::{ReasoningModeProblem, SendRequest},
+};
 use serde_json::{Map, Value};
 use thalamus_harness::ledger::RunModel;
 
@@ -21,6 +25,12 @@ pub(super) const SUPPORTED: &str = "capability.persistent_reasoning";
 const ROUTE: &str = "openai.responses";
 /// What OpenAI calls the end of a reply that it cut at the deadline.
 pub(super) const DEADLINE_EXCEEDED: &str = "reasoning_deadline_exceeded";
+
+/// Whether a run's error says that OpenAI cut the reply at the deadline. The reply itself was
+/// received whole, so its harness reports a turn that went well and asks for no other reply.
+pub(super) fn cut_the_reply(error: &RunError) -> bool {
+    error.provider_code == provider_codes::REASONING_DEADLINE
+}
 
 pub(super) fn requested(object: &Map<String, Value>) -> bool {
     object.get(FIELD).and_then(Value::as_str) == Some(PERSISTENT)

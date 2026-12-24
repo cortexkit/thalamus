@@ -140,13 +140,15 @@ async fn a_session_without_tools_takes_no_persistent_run_later() {
 }
 
 /// OpenAI cuts a reply at the deadline. OpenCode stores it as a reply that stopped by itself,
-/// with OpenAI's word beside it.
+/// with OpenAI's reason for the end beside it, and reports that the turn completed.
 #[tokio::test]
 async fn a_reply_cut_at_the_deadline_ends_its_run_with_an_error() {
     let f = serving(true);
+    f.host.retries_failed.store(true, SeqCst);
     let session = owner().session_ref().unwrap();
     let run = started(&f, persistent("first")).await;
     f.host.answer(&f.host.only(), "As far as I got");
+    f.host.completes_turns.store(true, SeqCst);
     {
         let mut sessions = f.host.sessions.lock().unwrap();
         let rows = &mut sessions.values_mut().next().unwrap().rows;

@@ -3251,12 +3251,20 @@ impl Runner {
                             host_endings.get(&run.run_id),
                             Some(host::TurnEnding::Interrupted)
                         );
-                    let failed_reply_waits =
-                        ((retries_failed_replies && successor.is_none() && !host_ended)
-                            || pi_aborted)
-                            && reply_outcome
-                                .as_ref()
-                                .is_some_and(|(state, _)| state == "error");
+                    // The host never retries a reply that was cut at the reasoning deadline,
+                    // and it reports that turn as completed.
+                    let deadline_cut = reply_outcome
+                        .as_ref()
+                        .and_then(|(_, error)| error.clone())
+                        .filter(super::persistent::cut_the_reply);
+                    let failed_reply_waits = ((retries_failed_replies
+                        && successor.is_none()
+                        && !host_ended
+                        && deadline_cut.is_none())
+                        || pi_aborted)
+                        && reply_outcome
+                            .as_ref()
+                            .is_some_and(|(state, _)| state == "error");
                     match reply_outcome.filter(|(outcome, _)| {
                         !failed_reply_waits
                             && !(outcome == "interrupted"
@@ -3338,6 +3346,9 @@ impl Runner {
                                 && host_endings.contains_key(&run.run_id) =>
                         {
                             Some(match &host_endings[&run.run_id] {
+                                host::TurnEnding::Completed if deadline_cut.is_some() => {
+                                    ("error".to_owned(), deadline_cut.clone())
+                                }
                                 host::TurnEnding::Completed => ("completed".to_owned(), None),
                                 host::TurnEnding::Interrupted | host::TurnEnding::HostExited => {
                                     ("interrupted".to_owned(), None)

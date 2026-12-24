@@ -2103,6 +2103,9 @@ impl Endpoint {
         if limits["temperature"].is_number() {
             surface["limits"]["temperature"] = limits["temperature"].clone();
         }
+        if limits["reasoning_mode"].is_string() {
+            surface["limits"]["reasoning_mode"] = limits["reasoning_mode"].clone();
+        }
         Ok(None)
     }
 }
@@ -3911,6 +3914,28 @@ mod tests {
         );
         assert_eq!(answer["asks"]["every_step"], true, "{answer}");
         assert_eq!(f.runner.step_asks(&reference), None);
+    }
+
+    #[tokio::test]
+    async fn a_step_is_told_its_runs_temperature_and_reasoning_mode() {
+        use crate::runner::RunRecord;
+        let f = request_fixture(json!({"generation": {"temperature": 0.2}})).await;
+        let reference = owner().session_ref().unwrap();
+        let endpoint = endpoint_for(&f);
+        let limits = step(&endpoint, &f).await["limits"].clone();
+        assert_eq!(limits["temperature"], 0.2, "{limits}");
+        assert!(limits.get("reasoning_mode").is_none(), "{limits}");
+        let run_id = f.runner.active_run_id(&reference).unwrap();
+        f.runner
+            .store
+            .write(&reference, |tx| {
+                let mut run = tx.run_state::<RunRecord>(&run_id)?.unwrap();
+                run.persistent = true;
+                tx.put_run_state(&run_id, &run)
+            })
+            .unwrap();
+        let limits = step(&endpoint, &f).await["limits"].clone();
+        assert_eq!(limits["reasoning_mode"], "persistent", "{limits}");
     }
 
     #[tokio::test]

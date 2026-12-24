@@ -142,6 +142,9 @@ pub struct StandInHost {
     /// (`Host::retries_failed_replies`). Off, a failed reply ends its run as a host that
     /// gives up at once would.
     pub retries_failed: std::sync::atomic::AtomicBool,
+    /// Whether the host reports that every turn completed, as OpenCode 2 does for a turn
+    /// whose last reply it stored without an error.
+    pub completes_turns: std::sync::atomic::AtomicBool,
     /// Pause the next question about a prompt the host refused (`refused_prompt`), which
     /// the runner asks with the session's lock released: the host says it was asked,
     /// then waits, so a test can act on the session meanwhile.
@@ -313,6 +316,7 @@ impl StandInHost {
             settle_before_start: AtomicBool::new(false),
             failed_turn_prompt: Mutex::new(None),
             retries_failed: std::sync::atomic::AtomicBool::new(false),
+            completes_turns: std::sync::atomic::AtomicBool::new(false),
             point_reads: std::sync::atomic::AtomicUsize::new(0),
             delivered_steers: std::sync::atomic::AtomicBool::new(false),
             observations: std::sync::atomic::AtomicUsize::new(0),
@@ -1364,6 +1368,9 @@ impl host::Host for StandInHost {
     }
     fn reports_turn_endings(&self) -> bool {
         self.failed_turn.lock().unwrap().is_some()
+            || self
+                .completes_turns
+                .load(std::sync::atomic::Ordering::SeqCst)
     }
     fn retries_failed_replies(&self) -> bool {
         self.retries_failed
@@ -1379,6 +1386,12 @@ impl host::Host for StandInHost {
         _deliveries: &[DeliveryId],
         latest_user: Option<&str>,
     ) -> Option<host::TurnEnding> {
+        if self
+            .completes_turns
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Some(host::TurnEnding::Completed);
+        }
         let error = self.failed_turn.lock().unwrap().clone()?;
         if let Some(prompt) = self.failed_turn_prompt.lock().unwrap().as_deref() {
             if latest_user != Some(prompt) {

@@ -1039,6 +1039,8 @@ impl Runner {
         let finished =
             match super::read::outcome(&[&*row], cancel_requested, latest_user.as_deref()) {
                 Some((state, _)) if state == "completed" => Ok(()),
+                // A reply cut at the reasoning deadline is never retried.
+                Some((_, Some(error))) if super::persistent::cut_the_reply(&error) => Ok(()),
                 // A host that retries a failed reply within its turn may still have been
                 // retrying when the restart cut it: only its own report that the turn failed
                 // proves the turn over.
