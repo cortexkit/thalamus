@@ -13,6 +13,7 @@ mod program;
 #[cfg(test)]
 mod result_limits_tests;
 mod resume;
+mod run_start;
 mod steers;
 #[cfg(all(test, target_os = "linux"))]
 mod tests_real;
@@ -632,8 +633,10 @@ impl AntigravityHost {
     }
 
     /// Put the plan change due at this run's start on the running agent, before its
-    /// prompt: the runner offers it at the run's start (`run_start_surface`) and it goes
-    /// in effect once confirmed (`confirm_surface`). Neither the process nor the
+    /// prompt: the runner offers it when the run's first request reaches the change's point
+    /// ([`run_start::surface`]), and it goes in effect once confirmed (`confirm_surface`). A
+    /// compatible new tool version comes the same way. Without a point nothing changes on
+    /// the agent, and the change goes on waiting. Neither the process nor the
     /// conversation is started again. Runs once the run's prompt is handed over, before
     /// it is written to the agent (`turns::watch_turn`).
     ///
@@ -654,8 +657,7 @@ impl AntigravityHost {
         reference: &str,
         live: &Live,
     ) -> Result<(), String> {
-        let offer = runner
-            .run_start_surface(reference)
+        let offer = run_start::surface(runner, reference, &live.model)
             .await
             .map_err(|refusal| refusal.message)?;
         if offer["install"] != true {
@@ -1080,6 +1082,18 @@ impl Host for AntigravityHost {
     /// ([`AntigravityHost::install_due_change`]): its tools through the plan-tool server,
     /// its system text through the gateway. The agent's process isn't started again.
     fn reinstalls_in_place(&self) -> bool {
+        true
+    }
+
+    /// Each call of a plan tool is sent under the pin of the definition in effect when it is
+    /// made, by the module's own tool lane.
+    fn declares_tool_versions(&self) -> bool {
+        true
+    }
+
+    /// A discovered version goes on the running agent before a run's prompt as any change of
+    /// tools does ([`AntigravityHost::install_due_change`]).
+    fn installs_discovered_tools(&self) -> bool {
         true
     }
 

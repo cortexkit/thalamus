@@ -40,10 +40,8 @@ const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
     ("media_refs", "A", TO_BUILD),
     ("no_tools", "PA", TO_BUILD),
     ("output_refs", "PCA", TO_BUILD),
-    ("plan_notes", "A", TO_BUILD),
     ("session_retention", "P", TO_BUILD),
     ("tool_media_refs", "A", TO_BUILD),
-    ("tool_versions", "A", TO_BUILD),
     ("turn_directives", "A", TO_BUILD),
     ("user_commands", "A", TO_BUILD),
     // Served in part. A declaration promises every rule of the group.

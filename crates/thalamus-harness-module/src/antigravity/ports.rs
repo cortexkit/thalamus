@@ -10,7 +10,7 @@ use super::gateway::{
     CatalogCheck, Compaction, Forward, GatewayDeps, HistoryRender, HistoryStep, PayerSink, Refusal,
     Routing, Session, SpendGate, StepPlan, Vault,
 };
-use crate::runner::Runner;
+use crate::runner::{plan_notes::First, Runner};
 use crate::Error;
 use cortexkit_claustrum_client::CredentialResolver;
 use hyper::StatusCode;
@@ -62,6 +62,7 @@ pub(crate) fn deps(
     let history = Arc::new(HistoryPort {
         runner: Arc::downgrade(runner),
         host: Arc::downgrade(host),
+        rendered: Mutex::default(),
     });
     let runner = Arc::downgrade(runner);
     let host = Arc::downgrade(host);
@@ -466,6 +467,33 @@ impl Vault for SyntheticProjects {
 struct HistoryPort {
     runner: Weak<Runner>,
     host: Weak<super::host::AntigravityHost>,
+    /// What each session's newest planned request renders first, and the version of its
+    /// compaction view, until the request went out ([`HistoryPort::record_render`]).
+    rendered: Mutex<HashMap<String, (First, Option<u64>)>>,
+}
+
+impl HistoryPort {
+    /// Keep what the request that just went out rendered first and its view, which the next
+    /// run's first request is compared with (`host::run_start`).
+    async fn record_render(&self, runner: &Runner, reference: &str) {
+        let planned = self.rendered.lock().unwrap().remove(reference);
+        let kept = match planned {
+            Some((first, version)) => {
+                runner
+                    .record_request_render(reference, Some(first), version)
+                    .await
+            }
+            // Without a compaction view the agent's own history goes out from its start.
+            None => match runner.transcript_first(reference) {
+                Ok(first) => runner.record_request_first(reference, first).await,
+                Err(refusal) => Err(refusal),
+            },
+        };
+        if let Err(refusal) = kept {
+            tracing::warn!(target: "antigravity", session = %reference, code = %refusal.code,
+                "what a request rendered first could not be kept");
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -556,12 +584,22 @@ impl Compaction for HistoryPort {
             )
             .await
         {
-            Ok(step) => Ok(step.map(|step| StepPlan {
-                plan: step.plan,
-                cut: step.cut,
-                view_version: step.view_version,
-                render_epoch: step.render_epoch,
-            })),
+            Ok(step) => {
+                let mut rendered = self.rendered.lock().unwrap();
+                match &step {
+                    Some(step) => rendered.insert(
+                        reference.to_owned(),
+                        (First::of_plan(&step.plan), step.view_version),
+                    ),
+                    None => rendered.remove(reference),
+                };
+                Ok(step.map(|step| StepPlan {
+                    plan: step.plan,
+                    cut: step.cut,
+                    view_version: step.view_version,
+                    render_epoch: step.render_epoch,
+                }))
+            }
             Err(refusal) => {
                 tracing::warn!(target: "antigravity", session = %reference, code = %refusal.code,
                     refusal_message = %refusal.message, "a model step was refused");
@@ -750,6 +788,9 @@ impl Compaction for HistoryPort {
     async fn forwarded(&self, session: &Session, generation: u64, body: &serde_json::Value) {
         if let Some(host) = self.host.upgrade() {
             host.record_tool_order(&session.session_ref, generation, body);
+        }
+        if let Some(runner) = self.runner.upgrade() {
+            self.record_render(&runner, &session.session_ref).await;
         }
     }
 }

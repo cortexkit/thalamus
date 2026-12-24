@@ -205,6 +205,12 @@ class StandIn(BaseHTTPRequestHandler):
                 self.send_part({'text': 'The paused run is complete.', 'thoughtSignature': 'YWd5U2lnRmluYWw='}, True)
             elif 'ANTIGRAVITY_WAITING_TOOL' in prompt and 'mcp_thalamus_bash' not in answers:
                 self.send_part({'functionCall': {'name': 'mcp_thalamus_bash', 'args': {'command': 'true', 'toolSummary': 'Run a command'}}, 'thoughtSignature': 'YWd5U2lnQmFzaA=='}, True)
+            elif (named := re.search(r'ANTIGRAVITY_CALL_TOOL:(\w+)', prompt)) and f'mcp_thalamus_{named[1]}' not in answers:
+                # The agent refuses an argument that the tool doesn't declare.
+                tool = next(tool for group in request['tools'] for tool in group.get('functionDeclarations', [])
+                            if tool['name'] == f'mcp_thalamus_{named[1]}')
+                args = {'text': 'named tool'} if 'text' in tool.get('parameters', {}).get('properties', {}) else {}
+                self.send_part({'functionCall': {'name': tool['name'], 'args': {**args, 'toolSummary': 'Call the named tool'}}, 'thoughtSignature': 'YWd5U2lnTmFtZWQ='}, True)
             elif 'ANTIGRAVITY_CALL_EXTRA' in prompt and 'mcp_thalamus_extra' not in answers:
                 self.send_part({'functionCall': {'name': 'mcp_thalamus_extra', 'args': {'text': 'added tool', 'toolSummary': 'Call the added tool'}}, 'thoughtSignature': 'YWd5U2lnRXh0cmE='}, True)
             elif 'ANTIGRAVITY_CALL_EXTRA' in prompt:

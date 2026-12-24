@@ -1171,17 +1171,30 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     // pages, a run's status and the live subscription. Any other module is refused, and a
     // reader is never a sender.
     groups::APP_READERS,
-    // The owner's plan changes, under the `immediately` rung only: the session's baseline
-    // lists no other, and a refresh under another is refused `rung_unsupported`, since the
-    // gateway finds no reconcile point and delivers no plan notes. A change accepted while
-    // a run is going waits for it to end (no `mid_run_apply`). It goes on the running agent
-    // at the next run's start, before the prompt (`antigravity::host`): its tools through
-    // the plan-tool server, which tells the agent on each MCP connection and waits until
-    // every connection has listed them again, and its system text through the gateway,
+    // The owner's plan changes. A change goes on the running agent at the start of the run
+    // that reaches its reconcile point, before the prompt (`antigravity::host`): its tools
+    // through the plan-tool server, which tells the agent on each MCP connection and waits
+    // until every connection has listed them again, and its system text through the gateway,
     // which renders it over the text the session started with in every request, byte for
     // byte (`antigravity::gateway::system`). Neither the agent's process nor its
-    // conversation starts again.
+    // conversation starts again. Whether the run's first request reaches the point is
+    // foretold before the prompt, since the agent reads its tool list then
+    // (`antigravity::host::run_start`); a change never applies inside a run (no
+    // `mid_run_apply`), and until its point every request keeps the bytes it had.
     groups::SESSION_CHANGE,
+    // `notes_until_rebuild` is taken, but no note is ever written: a request to Google has no
+    // place inside the chat for a text with the plan owner's authority, as for Gemini on
+    // OpenCode 2 and Pi (`runner::plan_notes::note_form`). The change waits for its point, a
+    // tool it removes is refused at the module's per-call gate from acceptance on, and one it
+    // adds arrives with the change.
+    groups::PLAN_NOTES,
+    // A provider's compatible new tool version, found by background catalog discovery, goes
+    // on the agent at a reconcile point as a change of tools does: its definition through the
+    // plan-tool server and its descriptions through the gateway
+    // (`antigravity::gateway::tools`). Each call names the version and schema it was offered
+    // under (its `tp2` pin), and a provider that has moved to a new major version refuses it,
+    // raising `tool_changed`.
+    groups::TOOL_VERSIONS,
     // The applied plan's system text and tools (`runner::plan_view`): the agent declares
     // the plan's tools in the plan's order, under the plan's names, and the gateway
     // reports each planner request it forwards as the plan's newest step.

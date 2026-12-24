@@ -70,7 +70,9 @@ pub enum RunStart {
     /// message joining a running one. The runner may still hold Pi's previous run active
     /// then: it ends that run only once the extension's report of the run's final reply
     /// lands, which Pi doesn't wait for before starting the next run. So the runner's run
-    /// state can't tell this start from a later request of that previous run.
+    /// state can't tell this start from a later request of that previous run. Antigravity's
+    /// host asks once it was handed the run's prompt and before it gives it to the agent,
+    /// so no request of the run exists yet either.
     Host,
 }
 
@@ -1200,10 +1202,39 @@ impl Runner {
     /// What the session's next model request renders first, without riding: for a host
     /// that settles a run's surface before its first request is planned.
     pub async fn predicted_first(&self, session_ref: &str) -> Result<First, Refusal> {
-        match self.next_first_item(session_ref).await? {
-            Some(first) => Ok(first),
+        match self.next_render(session_ref).await? {
+            Some(next) => Ok(First::of_plan(&next.plan)),
             None => self.transcript_first(session_ref),
         }
+    }
+
+    /// [`Self::reconcile_on_first_render`] for a host that must know its run's surface before
+    /// the run's first request exists, so the request is foretold from the view it will
+    /// render. A view that only a ride before the request brings isn't foreseen: a change
+    /// waiting for it then goes on waiting. `markers` says who places the route's prompt
+    /// cache markers.
+    pub async fn reconcile_on_predicted_render(
+        &self,
+        session_ref: &str,
+        start: RunStart,
+        markers: Markers,
+    ) -> Result<bool, Refusal> {
+        let Some(next) = self.next_render(session_ref).await? else {
+            let first = self.transcript_first(session_ref)?;
+            return self
+                .reconcile_on_first_change(session_ref, &first, start, false)
+                .await;
+        };
+        self.reconcile_on_first_render(
+            session_ref,
+            &First::of_plan(&next.plan),
+            start,
+            next.history
+                .as_ref()
+                .is_some_and(|history| rides(history, markers)),
+            next.view_version,
+        )
+        .await
     }
 
     /// At a run's first model request that doesn't apply the pending change: under

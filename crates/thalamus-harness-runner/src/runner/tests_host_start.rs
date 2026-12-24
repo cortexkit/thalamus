@@ -104,15 +104,12 @@ fn antigravity_describe_declares_its_reader_groups() {
         groups::NOTICES,
         groups::CALL_YIELD,
         groups::NOTICE_YIELD,
+        groups::PLAN_NOTES,
     ] {
         assert!(describe.declares(group), "{group}");
     }
     // Nothing on this host serves these yet.
-    for group in [
-        groups::ATTACHMENTS,
-        groups::PLAN_NOTES,
-        groups::TURN_DIRECTIVES,
-    ] {
+    for group in [groups::ATTACHMENTS, groups::TURN_DIRECTIVES] {
         assert!(!describe.declares(group), "{group}");
     }
     // A head moved here is started with `harness.host_start` and adopted under its plan.
@@ -167,6 +164,11 @@ fn tool_versions_is_declared_with_session_change_and_live_events_on_supported_ho
         (
             crate::runner::host::CLAUDE_CODE,
             describe_claude_code(),
+            true,
+        ),
+        (
+            crate::runner::host::ANTIGRAVITY,
+            serde_json::to_value(describe_antigravity_contract(true)).unwrap(),
             true,
         ),
         ("fallback", describe(), false),

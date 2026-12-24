@@ -58,6 +58,7 @@ async fn next_view_describe_and_baseline_samples_on_supported_hosts() {
         ("opencode2", host::OPENCODE2, true),
         ("pi", host::PI, false),
         ("claude-code", host::CLAUDE_CODE, true),
+        ("antigravity", host::ANTIGRAVITY, false),
     ] {
         let f = crate::runner::stand_in::fixture_for(harness);
         let binding = owner_on(harness);
@@ -87,56 +88,167 @@ async fn next_view_describe_and_baseline_samples_on_supported_hosts() {
     }
 }
 
+/// An Antigravity session lists every rung and takes a change under a deferred one, which
+/// then waits. A session that an older build admitted has only `immediately` on record: it
+/// lists the standard rungs too, and `on_next_view` once a rendered view is recorded.
 #[tokio::test]
-async fn antigravity_lists_and_takes_only_the_immediate_rung() {
+async fn antigravity_takes_a_change_that_waits_also_on_an_older_session() {
     let f = crate::runner::stand_in::fixture_for(host::ANTIGRAVITY);
     let binding = owner_on(host::ANTIGRAVITY);
-    admit_on(&f, &binding, worker_plan()).await;
-    let baseline = f
-        .call(&binding, "session.baseline", json!({}))
-        .await
-        .unwrap();
-    assert_eq!(
-        baseline["baseline"]["rungs"]["tools"],
-        json!(["immediately"])
-    );
-    assert_eq!(
-        baseline["baseline"]["rungs"]["system_text"],
-        json!(["immediately"])
-    );
-    // A change that would wait for a reconcile point is refused, not left waiting.
-    let refusal = f
+    let reference = admit_on(&f, &binding, worker_plan()).await;
+    let accepted = f
         .call(
             &binding,
             "session.refresh",
             json!({"plan": without_bash(), "policy": "on_prefix_rebuild", "generation": 1}),
         )
         .await
-        .unwrap_err();
-    assert_eq!(refusal.code, "rung_unsupported");
+        .unwrap();
+    assert_eq!(accepted["applies_from_next_run"], false, "{accepted}");
+    let listed = async || {
+        let reply = f
+            .call(&binding, "session.baseline", json!({}))
+            .await
+            .unwrap();
+        let rungs = reply["baseline"]["rungs"].clone();
+        assert_eq!(rungs["tools"], rungs["system_text"], "{rungs}");
+        rungs["tools"].clone()
+    };
     assert_eq!(
-        refusal.detail,
-        Some(json!({"surface": "tools", "rung": "on_prefix_rebuild"}))
+        listed().await,
+        json!(supported_rungs(host::ANTIGRAVITY).tools)
     );
-    let accepted = f
-        .call(
-            &binding,
+
+    let mut session = f.runner.session(&reference).unwrap().unwrap();
+    session.baseline.rungs = Some(Rungs {
+        tools: vec![rungs::IMMEDIATELY.into()],
+        system_text: vec![rungs::IMMEDIATELY.into()],
+    });
+    f.runner
+        .store
+        .write(&reference, |tx| tx.put_session(&session, f.runner.now()))
+        .unwrap();
+    assert_eq!(listed().await, json!(standard_rungs()));
+    f.runner
+        .record_request_render(&reference, None, Some(1))
+        .await
+        .unwrap();
+    assert_eq!(listed().await[3], ON_NEXT_VIEW);
+}
+
+/// A host that asks before its run's first request exists gets the answer that request would
+/// give: the view waiting for it decides, by what it changes in the history. Asking applies
+/// no view.
+#[tokio::test]
+async fn a_foretold_request_reaches_the_points_its_waiting_view_gives() {
+    use super::super::plan_notes::{reasons, First, Markers, RunStart};
+    use cortexkit_role_compaction::view::{Edit, EditOp, View};
+    enum Waiting {
+        None,
+        /// Leaves out a reply, with this many entries from it to the chat's end.
+        Drops(usize),
+        /// Cuts through the first reply.
+        Cuts,
+    }
+    const FAR: usize = 24;
+    const NEAR: usize = 4;
+    let notes = cortexkit_role_llm_runner::plan_notes::NOTES_UNTIL_REBUILD;
+    for (policy, waiting, reached) in [
+        (rungs::ON_PREFIX_REBUILD, Waiting::None, None),
+        (ON_NEXT_VIEW, Waiting::None, None),
+        (notes, Waiting::Drops(FAR), Some(reasons::HISTORY_RIDES)),
+        (
+            rungs::ON_HISTORY_REBUILD,
+            Waiting::Drops(FAR),
+            Some(reasons::HISTORY_RIDES),
+        ),
+        (rungs::ON_PREFIX_REBUILD, Waiting::Drops(FAR), None),
+        (notes, Waiting::Drops(NEAR), None),
+        (ON_NEXT_VIEW, Waiting::Drops(NEAR), Some(reasons::NEXT_VIEW)),
+        (
+            rungs::ON_PREFIX_REBUILD,
+            Waiting::Cuts,
+            Some(reasons::HISTORY_REWRITTEN),
+        ),
+    ] {
+        let (f, _) = compacting();
+        f.host.in_place.store(true, Ordering::SeqCst);
+        let reference = idle(&f, compacted_plan()).await;
+        for n in 0..FAR / 2 {
+            let id = format!("more-{n}");
+            f.call(&owner(), "session.send", send(&id, &id))
+                .await
+                .unwrap();
+            f.handover_finished(&reference).await;
+            f.observe(&reference).await;
+            f.host.answer(&f.host.only(), "answer");
+            f.observe(&reference).await;
+        }
+        let step = || {
+            f.runner
+                .compaction_step(&reference, "unchanged", None, None, None)
+        };
+        let set_view = async |view: View| {
+            let answer = f
+                .call(&provider(), "session.apply_view", json!({"view": view}))
+                .await
+                .unwrap();
+            assert_eq!(answer["answer"], "accepted", "{answer}");
+        };
+        step().await.unwrap().unwrap();
+        set_view(View::seal(1, Vec::new())).await;
+        let sent = step().await.unwrap().unwrap();
+        f.runner
+            .record_request_render(
+                &reference,
+                Some(First::of_plan(&sent.plan)),
+                sent.view_version,
+            )
+            .await
+            .unwrap();
+        let mut plan = without_bash();
+        plan["compaction_item"] = compacted_plan()["compaction_item"].clone();
+        f.call(
+            &owner(),
             "session.refresh",
-            json!({"plan": without_bash(), "policy": "immediately", "generation": 1}),
+            json!({"plan": plan, "policy": policy, "generation": 1}),
         )
         .await
         .unwrap();
-    assert_eq!(accepted["accepted_generation"], 1);
-    // Moving the waiting change to a deferred rung is refused the same way.
-    let refusal = f
-        .call(
-            &binding,
-            "session.refresh_policy",
-            json!({"send_id": "deferred", "generation": 1, "policy": "on_prefix_rebuild"}),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(refusal.code, "rung_unsupported");
+
+        let entries = f.runner.stored_entry_index(&reference).unwrap();
+        let replies: Vec<&str> = entries
+            .iter()
+            .filter(|entry| entry.role == "assistant")
+            .map(|entry| entry.mid.as_str())
+            .collect();
+        let edit = match waiting {
+            Waiting::None => None,
+            Waiting::Drops(back) => Some(EditOp::Drop {
+                mid: replies[replies.len() - back / 2].into(),
+                part: None,
+            }),
+            Waiting::Cuts => Some(EditOp::Cut {
+                through: replies[0].into(),
+            }),
+        };
+        let version = if edit.is_some() { 2 } else { 1 };
+        if let Some(edit) = edit {
+            set_view(View::seal(2, vec![Edit::new(2, edit)])).await;
+        }
+        f.runner
+            .reconcile_on_predicted_render(&reference, RunStart::Host, Markers::Lookback)
+            .await
+            .unwrap();
+        let session = f.runner.session(&reference).unwrap().unwrap();
+        assert_eq!(
+            session.change.reconcile.as_ref().map(|r| r.reason.as_str()),
+            reached,
+            "{policy} with view {version}"
+        );
+        assert_eq!(session.change.rendered_view_version(), Some(1));
+        assert_eq!(step().await.unwrap().unwrap().view_version, Some(version));
+    }
 }
 
 #[tokio::test]

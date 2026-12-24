@@ -1952,15 +1952,15 @@ impl Runner {
         Ok(Some(Arc::new(ShownParts(shown))))
     }
 
-    /// The first history item the session's next model request renders, unless a ride
-    /// before it answers a new view: for a host that settles a run's surface before its
-    /// first request is planned (Pi), which so compares the request it will send with the
-    /// one it sent last ([`super::plan_notes::First`]). `None` for a session whose plan
-    /// names no compaction provider.
-    pub(super) async fn next_first_item(
+    /// What the session's next model request renders, unless a ride before it answers a new
+    /// view: for a host that settles a run's surface before its first request is planned
+    /// (Pi, Antigravity), which so compares the request it will send with the one it sent
+    /// last ([`super::plan_notes::First`]). `None` for a session whose plan names no
+    /// compaction provider.
+    pub(super) async fn next_render(
         &self,
         session_ref: &str,
-    ) -> Result<Option<super::plan_notes::First>, Refusal> {
+    ) -> Result<Option<crate::neutral::session::NextRender>, Refusal> {
         let Some(session) = self.session(session_ref)? else {
             return Ok(None);
         };
@@ -1971,12 +1971,12 @@ impl Runner {
             return Ok(None);
         };
         let (entries, window) = self.compaction_entries(session_ref, &session).await?;
-        let plan = compaction
+        compaction
             .sessions
-            .next_plan(session_ref, &facts, &entries, window.as_ref())
+            .next_render(session_ref, &facts, &entries, window.as_ref())
             .await
-            .map_err(unavailable)?;
-        Ok(Some(super::plan_notes::First::of_plan(&plan)))
+            .map(Some)
+            .map_err(unavailable)
     }
 
     /// The plan the session's last model request was rendered from, with its view's

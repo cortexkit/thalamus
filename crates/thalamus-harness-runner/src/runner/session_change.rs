@@ -118,22 +118,10 @@ pub(super) fn supported_rungs(harness: &str) -> Rungs {
     if serves_next_view(harness) {
         add_next_view(&mut all);
     }
-    if !serves_deferred_rungs(harness) {
-        all.retain(|rung| rung == rungs::IMMEDIATELY);
-    }
     Rungs {
         tools: all.clone(),
         system_text: all,
     }
-}
-
-/// Whether a session on `harness` can take a change that waits for a reconcile point.
-/// Such a point is found at a run's first model request, and the change is told to the
-/// model in plan notes meanwhile; Antigravity's gateway does neither yet, so its sessions
-/// list only `immediately`, which applies at the next run's start, and a change under
-/// any other rung is refused there rather than left waiting for good.
-fn serves_deferred_rungs(harness: &str) -> bool {
-    harness != host::ANTIGRAVITY
 }
 
 /// The rungs a session lists before its first recorded render: the role's list without
@@ -148,7 +136,10 @@ fn standard_rungs() -> Vec<String> {
 }
 
 fn serves_next_view(harness: &str) -> bool {
-    matches!(harness, host::OPENCODE2 | host::PI | host::CLAUDE_CODE)
+    matches!(
+        harness,
+        host::OPENCODE2 | host::PI | host::CLAUDE_CODE | host::ANTIGRAVITY
+    )
 }
 
 fn add_next_view(rungs: &mut Vec<String>) {
@@ -165,20 +156,21 @@ pub(super) fn session_rungs(session: &SessionRecord) -> Rungs {
     // Older builds did not record the rendered view. Wait for a known baseline
     // before inviting a change to compare against it on an existing session.
     for surface in [&mut rungs.tools, &mut rungs.system_text] {
+        // Older builds recorded only this rung for an Antigravity session.
+        if session.harness == host::ANTIGRAVITY && *surface == [rungs::IMMEDIATELY] {
+            surface.clone_from(&standard);
+        }
         if !serves_next_view(&session.harness) {
             surface.retain(|rung| rung != ON_NEXT_VIEW);
         } else if session.change.rendered_view_version().is_some() && *surface == standard {
             add_next_view(surface);
-        }
-        if !serves_deferred_rungs(&session.harness) {
-            surface.retain(|rung| rung == rungs::IMMEDIATELY);
         }
     }
     rungs
 }
 
 fn check_rung(session: &SessionRecord, policy: &str, surfaces: &[&str]) -> Result<(), Refusal> {
-    if policy == ON_NEXT_VIEW || !serves_deferred_rungs(&session.harness) {
+    if policy == ON_NEXT_VIEW {
         let rungs = session_rungs(session);
         for &surface in surfaces {
             let listed = if surface == cortexkit_role_llm_runner::session_change::surfaces::TOOLS {
@@ -186,8 +178,7 @@ fn check_rung(session: &SessionRecord, policy: &str, surfaces: &[&str]) -> Resul
             } else {
                 &rungs.system_text
             };
-            let next_view_unserved = policy == ON_NEXT_VIEW && !serves_next_view(&session.harness);
-            if next_view_unserved || !listed.iter().any(|rung| rung == policy) {
+            if !serves_next_view(&session.harness) || !listed.iter().any(|rung| rung == policy) {
                 return Err(Refusal::new(
                     "rung_unsupported",
                     "the session does not support this plan change rung on the surface",

@@ -6,6 +6,8 @@
 use super::*;
 use serde_json::value::RawValue;
 
+mod waiting;
+
 /// The system text the changed plans' provider answers.
 const CHANGED_TEXT: &str = "Changed Antigravity plan text, applied from the next run.";
 
@@ -682,9 +684,9 @@ fn viewed(view: &Value) -> Vec<String> {
 /// Reverse the stored order before resuming so it differs from name order; compare
 /// the view with the new request rather than assuming how the agent orders its tools.
 /// With each forwarded request reported, the view names the newest step. The session's
-/// baseline lists only the `immediately` rung, a deferred rung is refused, and a change under
-/// `immediately` is viewed pending until the next run applies it. Recorded for the
-/// readers with `THALAMUS_RECORD_ANTIGRAVITY_PLAN_CHANGES`.
+/// baseline lists the rungs of every host, and a change is viewed pending under a deferred
+/// rung until the run that applies it. Recorded for the readers with
+/// `THALAMUS_RECORD_ANTIGRAVITY_PLAN_CHANGES`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_plan_view_follows_the_agents_tool_order() {
@@ -758,14 +760,15 @@ async fn real_antigravity_plan_view_follows_the_agents_tool_order() {
     let baseline = answer(&module, &binding, "session.baseline", json!({}))
         .await
         .unwrap();
-    assert_eq!(
-        baseline["baseline"]["rungs"]["tools"],
-        json!(["immediately"])
-    );
-    assert_eq!(
-        baseline["baseline"]["rungs"]["system_text"],
-        json!(["immediately"])
-    );
+    let every = json!([
+        "on_prefix_rebuild",
+        "on_system_rebuild",
+        "on_history_rebuild",
+        "on_next_view",
+        "immediately"
+    ]);
+    assert_eq!(baseline["baseline"]["rungs"]["tools"], every);
+    assert_eq!(baseline["baseline"]["rungs"]["system_text"], every);
     sample("session-baseline.json", &baseline);
 
     rig.provider
@@ -774,33 +777,31 @@ async fn real_antigravity_plan_view_follows_the_agents_tool_order() {
         .unwrap()
         .insert("prefrontal-core".into(), CHANGED_TEXT.into());
     let changed = plan_with(&["echo", "gone"], "viewed");
-    let refused = answer(
+    let accepted = answer(
         &module,
         &binding,
         "session.refresh",
         json!({"plan": changed, "policy": "on_prefix_rebuild", "generation": 1}),
     )
     .await
-    .unwrap_err();
-    assert_eq!(refused["code"], "rung_unsupported", "{refused}");
-    sample("session-refresh-deferred-refused.json", &refused);
-    refresh(&module, &binding, changed, 1).await;
-    let refused = answer(
-        &module,
-        &binding,
-        "session.refresh_policy",
-        json!({"send_id": "deferred-policy", "generation": 1, "policy": "on_prefix_rebuild"}),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(refused["code"], "rung_unsupported", "{refused}");
-    sample("session-refresh-policy-deferred-refused.json", &refused);
+    .unwrap();
+    assert_eq!(accepted["applies_from_next_run"], false, "{accepted}");
+    sample("session-refresh-deferred.json", &accepted);
     let pending = answer(&module, &binding, "session.plan_view", json!({}))
         .await
         .unwrap();
     assert_eq!(pending["generation"], 0, "{pending}");
     assert!(pending["pending"].is_object(), "{pending}");
     sample("session-plan-view-pending.json", &pending);
+    let moved = answer(
+        &module,
+        &binding,
+        "session.refresh_policy",
+        json!({"send_id": "at-once", "generation": 1, "policy": "immediately"}),
+    )
+    .await
+    .unwrap();
+    sample("session-refresh-policy.json", &moved);
     run(&module, &binding, "third", "ANTIGRAVITY_PLAN_THIRD").await;
     let applied = answer(&module, &binding, "session.plan_view", json!({}))
         .await

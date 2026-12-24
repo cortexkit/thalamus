@@ -465,6 +465,16 @@ pub struct StepPlan {
     pub history: Option<HistoryChange>,
 }
 
+/// What the session's next model request renders, foretold before it is planned
+/// ([`Compaction::next_render`]).
+pub struct NextRender {
+    pub plan: HostPlan,
+    /// The version of the view it renders; `None` before the provider's first.
+    pub view_version: Option<u64>,
+    /// As [`StepPlan::history`] will say it.
+    pub history: Option<HistoryChange>,
+}
+
 /// Where a request's history first differs from the one the session's previous request
 /// sent, found where a new view applies. A prompt cache keeps the request's prefix up to
 /// that difference at most, so a pending plan change can ride a request that keeps none
@@ -2808,10 +2818,24 @@ impl Compaction {
         entries: &[Entry],
         window: Option<&WindowBase>,
     ) -> Result<super::plan::HostPlan, String> {
+        self.next_render(session_ref, facts, entries, window)
+            .await
+            .map(|next| next.plan)
+    }
+
+    /// [`Self::next_plan`], with the version of the view it renders and, when that is a view
+    /// no request rendered yet, where the history changes.
+    pub async fn next_render(
+        &self,
+        session_ref: &str,
+        facts: &Facts,
+        entries: &[Entry],
+        window: Option<&WindowBase>,
+    ) -> Result<NextRender, String> {
         let _guard = self.lock(session_ref).lock_owned().await;
         let mut views = self.read(session_ref)?.views;
         let rules = facts.rules();
-        let previous = views.applied_name();
+        let before = views.clone();
         Views::refuse_pending_before_numbers(
             &mut views,
             entries,
@@ -2825,18 +2849,20 @@ impl Compaction {
             &rules,
             facts.check_floor_for_view(&rules),
         );
+        let new_view = views.applied_name() != before.applied_name();
         let promoted_floor = views
             .applied_name()
-            .filter(|view| Some(view) != previous.as_ref())
+            .filter(|_| new_view)
             .and_then(|_| facts.promoted_floor(&rules));
         let floor = facts.floor_after_promotion(promoted_floor.as_ref());
         let version = views.applied_plan_version();
+        let rendering_rules = views.rendering_rules(&facts.model.model, &rules);
         let mut plan = super::plan::host_plan(
             entries,
             views.served().as_deref(),
             version,
             window,
-            &views.rendering_rules(&facts.model.model, &rules),
+            &rendering_rules,
             floor,
         )
         .or_else(|_| super::plan::host_plan(entries, None, PLAN_VERSION, window, &rules, floor))
@@ -2846,7 +2872,23 @@ impl Compaction {
         } else if let Some(floor) = views.import_tag_floor {
             plan.last_tag = plan.last_tag.max(floor);
         }
-        Ok(plan)
+        let history = new_view.then(|| {
+            history_change(
+                entries,
+                before.served().as_deref(),
+                views.served().as_deref(),
+                &plan,
+                version,
+                window,
+                &rendering_rules,
+                floor,
+            )
+        });
+        Ok(NextRender {
+            plan,
+            view_version: views.applied.as_ref().map(|view| view.version),
+            history,
+        })
     }
 
     /// The plan the session's last model request was rendered from: the applied view over

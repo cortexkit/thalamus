@@ -94,8 +94,9 @@ capabilities are `tool_routes`, `plans`, `adopt`, `structured_output`,
 `submit_streamed_siblings`, `queue`, `steer`, `send_status`, `run_status`,
 `run_ops`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`,
 `transcript_reads`, `host_history`, `history_display`, `read_display_facts`,
-`call_identity`, `app_readers`, `session_change`, `plan_view`, `turn_end_word`,
-`head_selection`, `step_events`, `run_usage`, `session_usage`, `message_marks`,
+`call_identity`, `app_readers`, `session_change`, `plan_notes`, `tool_versions`,
+`plan_view`, `turn_end_word`, `head_selection`, `step_events`, `run_usage`,
+`session_usage`, `message_marks`,
 `notice_with_speaks_for`, `notice_keep`, `notices`, `call_yield`, `notice_yield`,
 `client_message_id`, `retract`, `retract_own_send`, `send_promote`, `interrupt`, `interrupt_reason`, `stop_all`,
 `send_ids`, `head_sender`, `sender_succession`, `template_datetime`,
@@ -206,14 +207,28 @@ hosts use, and nothing adds it again.
 Samples: [`antigravity-notices-v1`](../crates/thalamus-harness-module/test-vectors/antigravity-notices-v1/),
 with a call handed back.
 
-An Antigravity session takes a plan change (`session_change`) under the `immediately`
-rung only. Its `session.baseline` lists just that rung for tools and system text, and a
-`session.refresh` under any other rung is refused `rung_unsupported`, as is a
-`session.refresh_policy` that moves a waiting change to one: the module's
-gateway finds no reconcile point and delivers no plan notes yet. There is no
-`mid_run_apply`, so a change accepted while a run is going waits for that run to end. It
-goes on the running agent at the next run's start, before the prompt; the agent's process
-and conversation id stay the same:
+An Antigravity session takes a plan change (`session_change`) under every rung, and under
+`notes_until_rebuild` (`plan_notes`). A change waits for a run whose first request rebuilds
+the prompt anyway, by the rules under [Plan changes](#plan-changes-session_change): another
+model, a new view that changes the head of the chat, a flush, and, in a chat with a
+compaction provider, an effort change that loses the model's cache. Until then every
+request keeps the bytes of its tools and system text, after a module restart too. Three
+things differ from the other hosts:
+
+- The agent reads its tool list before it builds a run's first request, so the module
+  decides from the request it foretells. A view that the compaction provider hands over
+  before the run counts. One that only comes while that request is made doesn't: the change
+  goes on waiting, and under `on_next_view` it applies at the next run.
+- There is no `mid_run_apply`. A point reached inside a run changes nothing in that run.
+- No plan note is ever written: a request to Google has no place inside the chat for the plan
+  owner's words. A tool that a `notes_until_rebuild` change removes is refused at the call
+  from acceptance on, with the removal sentence, and an added one comes with the change.
+
+`cache_lapsed` never happens here, since Google states no lifetime for its cache. A
+compatible new version of a tool (`tool_versions`) comes at the same points.
+
+A change goes on the running agent at that run's start, before the prompt; the agent's
+process and conversation id stay the same:
 
 - Tools: when the change's tools differ from those the agent listed, the module's
   plan-tool server lists the new ones and the agent's MCP config names them, and the
@@ -238,7 +253,9 @@ a model its Antigravity release doesn't serve, and an effort the model doesn't h
 
 `session.plan_view` lists the plan's tools in the frozen plan's order, which is the order
 the agent declares them in, and names the newest planner request the gateway forwarded.
-Samples: [`thalamus-antigravity-plan-changes-v1`](../crates/thalamus-harness-module/test-vectors/thalamus-antigravity-plan-changes-v1/).
+Samples: [`thalamus-antigravity-plan-changes-v1`](../crates/thalamus-harness-module/test-vectors/thalamus-antigravity-plan-changes-v1/),
+recorded while these sessions took changes only under `immediately`: the two refusals in it
+no longer happen.
 
 OpenCode 2 and Pi declare Fast and Ultrafast for models that use
 `openai.chatgpt_responses`. Standard is the default and does not need a declaration.
@@ -312,8 +329,7 @@ Claude Code session never declares it.
 Each host also adds `fork_tools` to the capabilities when its `fork_tools` setting is
 enabled. The `fork_tools` member lists providers with their framing placement.
 
-OpenCode 2, Pi and Claude Code always declare `tool_versions` alongside `session_change`
-and `live_events`. They install compatible newer tool definitions at run-start reconcile
+Every host declares `tool_versions` alongside `session_change` and `live_events`. They install compatible newer tool definitions at run-start reconcile
 points, report default-provider major-version and schema refusals (`tool_major_changed`,
 `tool_schema_changed`) as `tool_changed` on `session.subscribe`, one per refused call, and
 accept `session.refresh` with `refetch` to reload named providers. On Claude Code a
@@ -522,7 +538,7 @@ reconcile point by itself: it keeps the first message. `session.refresh_policy` 
 change to another policy, and `session.flush_prefix` applies it at the next run boundary,
 not between requests in an active run. On OpenCode 2 and Pi the plugin or extension
 installs the new tools and system text in place at the first model request of the next run.
-Pi uses only this run-boundary path. The `on_next_view` rung, between
+Pi and Antigravity use only this run-boundary path. The `on_next_view` rung, between
 `on_history_rebuild` and `immediately`, also reconciles when a request renders a view
 whose version is newer than the one the last request rendered at acceptance. A view
 that only drops parts of earlier messages counts; a refused or deferred view doesn't
@@ -559,8 +575,7 @@ change to whether the session is interactive is refused on its own, as
 compaction provider is admitted on OpenCode 2, Pi and Claude Code alike: each host
 renders its steps from a compaction view.
 
-On OpenCode 2, Pi and Claude Code the owner may also choose `notes_until_rebuild`
-(`plan_notes`).
+The owner may also choose `notes_until_rebuild` (`plan_notes`).
 A refresh must include a short `system_note` if its system text differs from the last
 accepted plan, even if that plan is still pending. To decide whether to show a note to
 the model, the runner instead compares with the applied plan plus delivered notes.
