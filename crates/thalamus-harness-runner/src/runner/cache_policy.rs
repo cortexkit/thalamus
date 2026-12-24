@@ -408,6 +408,7 @@ impl Runner {
     /// a model request to it get the request, and only then can the runner's clock prove
     /// its cache expired. On Claude Code the gateway does both itself.
     pub(crate) fn lists_cache_provider(&self, harness: &str, provider: &str) -> bool {
+        let provider = self.served_provider(provider);
         self.store
             .cache_policy
             .providers

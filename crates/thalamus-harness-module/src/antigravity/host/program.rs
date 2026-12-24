@@ -236,9 +236,7 @@ impl AntigravityHost {
         let list = |version: &str| {
             crate::antigravity::served(version)
                 .into_iter()
-                .map(|(provider, models)| {
-                    crate::runner::serves::explicit_models(provider, models, None)
-                })
+                .map(|(provider, models)| crate::runner::serves::explicit_models(provider, models))
                 .collect()
         };
         match &self.source {

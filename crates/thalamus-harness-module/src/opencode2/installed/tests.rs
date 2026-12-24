@@ -247,9 +247,8 @@ fn by_deployment_file(root: &Path, installed: &Installed) -> LaunchConfig {
 }
 
 /// Each name and value of the installed way, against a deployment file written out here.
-/// Three things differ on purpose: a deployment file pins a model list, which the module's
-/// model facts replace; it doesn't name the person's settings of the Claude plugin; and it
-/// offers only providers with a login, not OpenCode's own, whose free models need none.
+/// Two things differ on purpose: a deployment file pins a model list, which the module's
+/// model facts replace, and it doesn't name the person's settings of the Claude plugin.
 #[test]
 fn an_installed_opencode_is_started_as_a_deployment_file_would_start_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -269,8 +268,6 @@ fn an_installed_opencode_is_started_as_a_deployment_file_would_start_it() {
         Some(root.join("config/anthropic-auth.jsonc"))
     );
     assert!(env(&mut here, "OPENCODE_MODELS_PATH").is_none());
-    let offered = here.providers["enabled_providers"].as_array_mut().unwrap();
-    assert_eq!(offered.pop(), Some(json!("opencode")));
     let facts = |config: &Config| launch_facts(config, true).unwrap();
     assert_eq!(facts(&here), facts(&file));
     // The rest of the configuration, which the launch facts don't cover.
@@ -413,13 +410,13 @@ async fn a_removal_waits_for_reads_and_side_questions() {
 #[test]
 fn a_list_of_providers_in_the_settings_replaces_the_whole_offer() {
     let settings =
-        crate::settings::parse(r#"{"opencode2":{"enabled_providers":["openai","opencode"]}}"#)
+        crate::settings::parse(r#"{"opencode2":{"enabled_providers":["openai","deepseek"]}}"#)
             .unwrap();
     let config = LaunchConfig::resolve(Deployment::default(), settings);
     assert!(config.warnings.is_empty(), "{:?}", config.warnings);
     let found = config.found_opencode2(Path::new("/data")).unwrap();
     assert_eq!(
         found.providers["enabled_providers"],
-        json!(["openai", "opencode"])
+        json!(["openai", "deepseek"])
     );
 }

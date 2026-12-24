@@ -16,6 +16,14 @@ malformed or refused gateway metadata fails closed; no subscription is substitut
 The gateway sends model requests only for an admitted live run. If no router is
 configured, the gateway uses a subscription for that run, never a company credential.
 
+A plan names a company gateway's model by the gateway's own provider id, for example
+`{"provider": "acme-gateway", "model": "claude-opus-5-6"}`. The session keeps that name, and
+routing is asked for an account with it. What the catalog says about the model, its limits and
+its cache rules are looked up under `anthropic`, the provider the gateway serves. The billing
+records and the provider that shortens the session's history get that name, too. The module
+knows the gateways from the vault's listing. Until the vault has answered for the first time
+after the module started, a plan naming any provider but `anthropic` gets a refusal that can be retried.
+
 The manifest statically declares `anthropic.messages/gateway` runner-wide and for
 Claude Code only. Every harness has its own narrowing entry: OpenCode 2 retains its
 four `(wire_api, auth_method)` pairs and providers, Pi remains Anthropic OAuth only, and Claude Code has OAuth

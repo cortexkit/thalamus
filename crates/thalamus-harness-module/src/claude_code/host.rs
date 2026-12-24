@@ -692,12 +692,15 @@ pub const MODEL_LIMITS: &[(&str, u64, u64)] = &[
 
 /// `model`'s window and output limit ([`MODEL_LIMITS`]), when the table lists it.
 pub(crate) fn model_limits(model: &crate::management::OpenModel) -> Option<(u64, u64)> {
-    if model.provider != PROVIDER {
-        return None;
-    }
+    (model.provider == PROVIDER)
+        .then(|| limits_of(&model.id))
+        .flatten()
+}
+
+fn limits_of(id: &str) -> Option<(u64, u64)> {
     MODEL_LIMITS
         .iter()
-        .find(|(id, _, _)| *id == model.id)
+        .find(|(listed, _, _)| *listed == id)
         .map(|(_, window, output)| (*window, *output))
 }
 
@@ -1230,6 +1233,22 @@ impl ClaudeCodeHost {
             Self::stop_process(session).await;
         }))
         .await;
+    }
+
+    /// Whether Claude Code runs the models of `provider`: Anthropic's own, and those that a
+    /// company gateway serves over Anthropic's API. `None` while the vault hasn't said yet
+    /// which gateways there are.
+    fn takes_provider(&self, provider: &str) -> Option<bool> {
+        if provider == PROVIDER {
+            return Some(true);
+        }
+        let Some(runner) = self.runner() else {
+            return Some(false);
+        };
+        let gateways = &runner.serves.1;
+        gateways
+            .known()
+            .then(|| gateways.served(provider) == PROVIDER)
     }
 
     fn runner(&self) -> Option<Arc<Runner>> {
@@ -4250,15 +4269,17 @@ impl Host for ClaudeCodeHost {
         _session: &SessionId,
         model: &crate::management::OpenModel,
     ) -> Result<Option<(u64, Option<u64>)>, crate::Error> {
-        if !self.supports_id(&model.id).await {
+        if self.takes_provider(&model.provider) == Some(false) || !self.supports_id(&model.id).await
+        {
             return Ok(None);
         }
-        Ok(model_limits(model).map(|(window, output)| (window, Some(output))))
+        Ok(limits_of(&model.id).map(|(window, output)| (window, Some(output))))
     }
 
-    /// Model requests go to Anthropic, through the module's gateway.
+    /// Model requests go to Anthropic or to a company gateway serving its models, through the
+    /// module's gateway. Before the gateways are known, [`Self::model_route`] decides.
     fn serves_provider(&self, provider: &str) -> bool {
-        provider == PROVIDER
+        self.takes_provider(provider).unwrap_or(true)
     }
 
     /// Each limit is held at the module's gateway and gate, never left to Claude Code:
@@ -4283,10 +4304,13 @@ impl Host for ClaudeCodeHost {
         model: &crate::management::OpenModel,
         _directory: &str,
     ) -> Result<Option<String>, crate::runner::host::ModelsUnknown> {
-        Ok((model.provider == PROVIDER
-            && full_model_id(&model.id)
-            && self.supports_id(&model.id).await)
-            .then(|| ROUTE.to_owned()))
+        let takes = self
+            .takes_provider(&model.provider)
+            .ok_or(crate::runner::host::ModelsUnknown::Unavailable)?;
+        Ok(
+            (takes && full_model_id(&model.id) && self.supports_id(&model.id).await)
+                .then(|| ROUTE.to_owned()),
+        )
     }
 
     /// A selection's variant is the run's effort level, which must be one Claude Code
@@ -4306,7 +4330,7 @@ impl Host for ClaudeCodeHost {
         _session: &SessionId,
         model: &crate::management::OpenModel,
     ) -> Result<cortexkit_role_llm_runner::read::HeadInput, crate::Error> {
-        if model.provider != PROVIDER {
+        if self.takes_provider(&model.provider) != Some(true) {
             return Ok(cortexkit_role_llm_runner::read::HeadInput::new("unknown"));
         }
         let mime_types: Vec<&str> = stream::IMAGE_TYPES

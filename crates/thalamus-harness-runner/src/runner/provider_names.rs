@@ -7,6 +7,34 @@
 //! and the harness selects the name registered by the sign-in that serves the model.
 
 use crate::management::OpenModel;
+use std::collections::BTreeMap;
+use std::sync::RwLock;
+
+/// The company gateways the vault knows. A gateway has a provider name of its own, which a
+/// person picks a model under and routing chooses its account by, but it serves another
+/// provider's models over that provider's API. What the catalog says about a model, its limits
+/// and its cache rules are found under the provider it serves.
+#[derive(Default)]
+pub struct Gateways(RwLock<Option<BTreeMap<String, String>>>);
+
+impl Gateways {
+    /// Take the vault's present gateways, each with the provider whose models it serves.
+    pub fn replace(&self, gateways: BTreeMap<String, String>) {
+        *self.0.write().unwrap_or_else(|p| p.into_inner()) = Some(gateways);
+    }
+
+    /// Whether the vault has said yet which gateways there are.
+    pub fn known(&self) -> bool {
+        self.0.read().unwrap_or_else(|p| p.into_inner()).is_some()
+    }
+
+    /// The provider whose models `provider` serves: `provider` itself unless it is a gateway.
+    pub fn served(&self, provider: &str) -> String {
+        let gateways = self.0.read().unwrap_or_else(|p| p.into_inner());
+        let served = gateways.as_ref().and_then(|known| known.get(provider));
+        served.map_or(provider, String::as_str).to_owned()
+    }
+}
 
 /// A harness-local provider name for models the fleet knows under another provider.
 pub struct Alias {

@@ -466,7 +466,7 @@ fn entries(rows: &[Value]) -> Result<Vec<ServesEntry>, String> {
     bounded_list(
         providers
             .into_iter()
-            .map(|(provider, models)| explicit_models(provider, models, None))
+            .map(|(provider, models)| explicit_models(provider, models))
             .collect(),
     )
     .ok_or_else(|| "Pi's model catalog exceeds the serves limit".into())

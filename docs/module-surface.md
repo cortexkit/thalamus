@@ -261,9 +261,12 @@ matching login stays in the list and is reported as a warning.
 Without an `opencode2` section in the deployment file, the module runs the OpenCode that
 `ck harness install opencode` installed, with its four sign-in plugins, and looks it up for
 each server it starts. The providers are then those of the module's twelve built-in logins,
-whichever sign-ins the vault holds, and last `opencode`, OpenCode's own provider, which has
-no login. Only its free models (`*-free`) are declared in the served list, and they run
-without any sign-in. A list in the settings replaces this one as a whole.
+whichever sign-ins the vault holds. A list in the settings replaces this one as a whole.
+
+OpenCode's own provider, `opencode`, is never declared in the served list, also when a list
+in the settings names it: without a key, its free models answer only requests with OpenCode's
+built-in tools, which the module removes. The free models of `opencode-go` go out with that
+plan's key and are declared.
 
 A newer installed version, also one that changes only the sign-in plugins, replaces a
 running server once its turns are over; the running one keeps its files until then. A

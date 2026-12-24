@@ -171,6 +171,50 @@ async fn uncovered_plane_counts_as_a_catalog_answer_not_an_outage() {
     .await;
 }
 
+/// The catalog knows a company gateway's models only by the provider that the gateway serves.
+#[tokio::test]
+async fn a_gateways_model_has_the_facts_of_the_provider_it_serves() {
+    let harness = stand_in::fixture();
+    start(&harness).await;
+    let reference = stand_in::owner().session_ref().unwrap();
+    let fusiform = Arc::new(Fusiform::default());
+    *fusiform.preserved_reasoning.lock().unwrap() = Some(true);
+    harness
+        .runner
+        .set_effort_catalog(Catalog::new(fusiform.clone()));
+    harness
+        .runner
+        .serves
+        .1
+        .replace(std::collections::BTreeMap::from([(
+            "acme-gateway".into(),
+            "anthropic".into(),
+        )]));
+    for route in ["acme-gateway/opus", "anthropic/opus"] {
+        harness
+            .runner
+            .run_start_reconcile(&reference, Some(route), None, RunStart::Host)
+            .await
+            .unwrap();
+        let session = harness.runner.session(&reference).unwrap().unwrap();
+        let facts = session.serving_facts.as_ref().unwrap();
+        assert_eq!(
+            (&*facts.provider, facts.preserved_reasoning),
+            ("anthropic", Some(true)),
+            "{route}"
+        );
+    }
+    assert_eq!(
+        harness
+            .runner
+            .cached_preserved_reasoning("acme-gateway", "opus"),
+        Some(true)
+    );
+    let calls = fusiform.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["arguments"]["provider_id"], "anthropic");
+}
+
 #[tokio::test]
 async fn media_catalog_facts_freeze_for_the_route_and_absence_is_unknown() {
     let harness = stand_in::fixture();

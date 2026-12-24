@@ -20,7 +20,6 @@ use std::time::Duration;
 
 const CLAUDE: (&str, &str) = ("anthropic", "claude-sonnet-5-5");
 const GPT: (&str, &str) = ("openai", "gpt-example");
-const FREE: (&str, &str) = ("opencode", "fixture-free");
 const CLAUDE_TOKEN: &str = "anthropic-vault-fixture-token";
 
 const SEND: &str = r#"
@@ -78,28 +77,20 @@ pub(crate) fn install(programs: &Programs, revision: u32) -> PathBuf {
     installed.executable
 }
 
-fn listed_models(upstream: u16) -> Value {
-    let row = |model: &str, cost: u32| {
+fn listed_models() -> Value {
+    let row = |model: &str| {
         json!({
             "id": model, "name": model, "release_date": "2026-07-09",
             "attachment": false, "reasoning": false, "tool_call": true, "temperature": false,
-            "cost": {"input": cost, "output": cost},
+            "cost": {"input": 3, "output": 3},
             "limit": {"context": 200_000, "output": 32_000},
             "modalities": {"input": ["text"], "output": ["text"]}
         })
     };
     let provider = |id: &str, npm: &str, models: Value| json!({"id": id, "name": id, "env": [], "npm": npm, "models": models});
-    let mut free = provider(
-        FREE.0,
-        "@ai-sdk/openai-compatible",
-        json!({FREE.1: row(FREE.1, 0), "fixture-paid": row("fixture-paid", 3)}),
-    );
-    free["api"] = json!(format!("http://127.0.0.1:{upstream}/v1"));
-    free["env"] = json!(["OPENCODE_API_KEY"]);
     json!({
-        CLAUDE.0: provider(CLAUDE.0, "@ai-sdk/anthropic", json!({CLAUDE.1: row(CLAUDE.1, 3)})),
-        GPT.0: provider(GPT.0, "@ai-sdk/openai", json!({GPT.1: row(GPT.1, 3)})),
-        FREE.0: free,
+        CLAUDE.0: provider(CLAUDE.0, "@ai-sdk/anthropic", json!({CLAUDE.1: row(CLAUDE.1)})),
+        GPT.0: provider(GPT.0, "@ai-sdk/openai", json!({GPT.1: row(GPT.1)})),
     })
 }
 
@@ -190,12 +181,7 @@ impl Computer {
             .beside(&root.join("config/thalamus-harness.jsonc"));
         assert!(config.warnings.is_empty());
         let trust = "2a".repeat(16);
-        crate::model_facts::publish_trusted_models(
-            &root,
-            42,
-            Some(&listed_models(upstream.1)),
-            Some(&trust),
-        );
+        crate::model_facts::publish_trusted_models(&root, 42, Some(&listed_models()), Some(&trust));
         write_trust(&root, &verified(&trust));
         let vault = StandIn::new();
         holds(&vault, credentials);
@@ -441,21 +427,14 @@ fn not_installed(refusal: Refusal) {
     );
 }
 
-/// No request may carry a login. OpenCode names itself with a fixed word where a key would go.
-fn no_login(requests: &[Value]) {
-    for request in requests {
-        let sent = &request["authorization"];
-        assert!(sent.is_null() || sent == "Bearer public", "{request}");
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.6.7 in THALAMUS_OPENCODE2_BIN, THALAMUS_TEST_HOLDER_IMAGE, python3 and the four sign-in packages in THALAMUS_TEST_OPENCODE_AUTH_PACKAGES"]
 async fn real_opencode2_chat_goes_on_once_it_is_installed_updated_and_removed() {
-    let mut computer = Computer::new("ocinst", &[]).await;
-    let binding = computer.head("ses_free");
+    let mut computer = Computer::new("ocinst", &["oauth:anthropic"]).await;
+    computer.routes_to("oauth:anthropic");
+    let binding = computer.head("ses_claude");
     let reference = binding.session_ref().unwrap();
-    let first = send("first", "Say hello.", FREE);
+    let first = send("first", "Say hello.", CLAUDE);
     not_installed(
         computer
             .call(&binding, "session.send", first.clone())
@@ -474,27 +453,25 @@ async fn real_opencode2_chat_goes_on_once_it_is_installed_updated_and_removed() 
     let installed = install(&computer.live.programs, 1);
     let from = std::time::Instant::now();
     computer
-        .until(
-            "the free models are listed without any sign-in",
-            async || {
-                let served = computer.serves().await;
-                served
-                    .as_array()
-                    .is_some_and(|rows| rows.iter().any(|row| row["provider"] == FREE.0))
-            },
-        )
+        .until("the models of the one sign-in are listed", async || {
+            let served = computer.serves().await;
+            served
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row["provider"] == CLAUDE.0))
+        })
         .await;
-    eprintln!("ready on an empty vault after {:?}", from.elapsed());
-    // The list would wait a minute for the providers that never answer without a sign-in.
+    eprintln!("ready with one sign-in after {:?}", from.elapsed());
+    // The list would wait a minute for the other providers, which never answer without theirs.
     assert!(from.elapsed() < Duration::from_secs(60));
     let served = computer.serves().await;
     let own: Vec<&Value> = served
         .as_array()
         .unwrap()
         .iter()
-        .filter(|row| row["provider"] == FREE.0)
+        .filter(|row| row["provider"] == CLAUDE.0)
         .collect();
-    assert_eq!(own[0]["models"], json!([FREE.1]), "{served}");
+    let models = own[0]["models"].as_array().unwrap();
+    assert!(models.contains(&json!(CLAUDE.1)), "{served}");
     let pid = computer.pid().await.unwrap();
     let program = |pid: u32| std::fs::read_link(format!("/proc/{pid}/exe")).unwrap();
     assert_eq!(program(pid), installed);
@@ -502,12 +479,12 @@ async fn real_opencode2_chat_goes_on_once_it_is_installed_updated_and_removed() 
     computer.completes(&binding, first).await;
     let worker = computer.worker("ses_worker");
     computer
-        .completes(&worker, send("worker-1", "Say hello.", FREE))
+        .completes(&worker, send("worker-1", "Say hello.", CLAUDE))
         .await;
     assert!(computer.root.join("opencode2-worker-server").exists());
-    no_login(&computer.upstream.captures());
 
     computer.restart().await;
+    computer.routes_to("oauth:anthropic");
     computer
         .until("the restarted module has its server", async || {
             computer.pid().await.is_some()
@@ -515,14 +492,14 @@ async fn real_opencode2_chat_goes_on_once_it_is_installed_updated_and_removed() 
         .await;
     assert_eq!(computer.pid().await, Some(pid), "another server started");
     computer
-        .completes(&binding, send("second", "Say hello again.", FREE))
+        .completes(&binding, send("second", "Say hello again.", CLAUDE))
         .await;
     assert_eq!(computer.pid().await, Some(pid));
 
     // A newer set arrives while a turn runs.
     let before = computer.upstream.captures().len();
     let run = computer
-        .started(&binding, &send("held", "HOLD this reply.", FREE))
+        .started(&binding, &send("held", "HOLD this reply.", CLAUDE))
         .await;
     computer
         .until("the held request arrived", async || {
@@ -544,11 +521,11 @@ async fn real_opencode2_chat_goes_on_once_it_is_installed_updated_and_removed() 
         .await;
     assert_eq!(program(computer.pid().await.unwrap()), updated);
     computer
-        .completes(&binding, send("third", "And now?", FREE))
+        .completes(&binding, send("third", "And now?", CLAUDE))
         .await;
 
     computer
-        .completes(&worker, send("worker-2", "And now?", FREE))
+        .completes(&worker, send("worker-2", "And now?", CLAUDE))
         .await;
 
     // It goes, and the chat stays.
@@ -568,7 +545,7 @@ async fn real_opencode2_chat_goes_on_once_it_is_installed_updated_and_removed() 
         .await;
     assert!(!computer.root.join("harnesses/opencode/2.6.7+2").exists());
     assert_eq!(computer.pid().await, None);
-    let fourth = send("fourth", "Still there?", FREE);
+    let fourth = send("fourth", "Still there?", CLAUDE);
     not_installed(
         computer
             .call(&binding, "session.send", fourth.clone())
@@ -593,7 +570,6 @@ async fn real_opencode2_chat_goes_on_once_it_is_installed_updated_and_removed() 
     for prompt in ["Say hello.", "Say hello again.", "And now?", "Still there?"] {
         assert!(history.contains(prompt), "{prompt}: {history}");
     }
-    no_login(&computer.upstream.captures());
     computer.live.running.shutdown().await;
 }
 

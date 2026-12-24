@@ -2487,6 +2487,61 @@ fn a_request_must_carry_its_runs_model_and_named_effort() {
     }
 }
 
+/// A company gateway serves Anthropic's models under a provider name of its own.
+#[tokio::test]
+async fn a_company_gateways_models_run_like_anthropics() {
+    let (_dir, host) = host();
+    let f = crate::runner::stand_in::fixture();
+    let runner = crate::runner::Runner::with_hosts(
+        f.store.clone(),
+        crate::high_water::test_handle(&f.store),
+        f.ledger.clone(),
+        std::collections::BTreeMap::from([(
+            crate::claude_code::HARNESS.to_owned(),
+            host.clone() as Arc<dyn Host>,
+        )]),
+        None,
+    )
+    .unwrap();
+    host.attach_runner(&runner);
+    let model = |provider: &str| crate::management::OpenModel {
+        provider: provider.into(),
+        id: "claude-opus-5-6".into(),
+    };
+    let (acme, session) = (model("acme-gateway"), SessionId("s".into()));
+
+    // The vault hasn't answered yet: ask again, rather than call the model unsupported.
+    assert_eq!(
+        host.model_route(&acme, "/work").await,
+        Err(crate::runner::host::ModelsUnknown::Unavailable)
+    );
+    assert!(host.serves_provider("acme-gateway"));
+    assert!(host
+        .model_route(&model("anthropic"), "/work")
+        .await
+        .unwrap()
+        .is_some());
+
+    runner.serves.1.replace(std::collections::BTreeMap::from([(
+        "acme-gateway".into(),
+        "anthropic".into(),
+    )]));
+    for (provider, taken) in [
+        ("acme-gateway", true),
+        ("anthropic", true),
+        ("openai", false),
+    ] {
+        let model = model(provider);
+        assert_eq!(host.serves_provider(provider), taken, "{provider}");
+        let route = host.model_route(&model, "/work").await.unwrap();
+        assert_eq!(route.is_some(), taken, "{provider}");
+        let limits = host.model_limits("key", &session, &model).await.unwrap();
+        assert_eq!(limits.is_some(), taken, "{provider}");
+        let input = host.model_input("key", &session, &model).await.unwrap();
+        assert_eq!(input.attachments == "yes", taken, "{provider}");
+    }
+}
+
 /// A model is selectable by its full Anthropic id alone, never by one of Claude Code's
 /// aliases, and an effort only at a level Claude Code names.
 #[tokio::test]

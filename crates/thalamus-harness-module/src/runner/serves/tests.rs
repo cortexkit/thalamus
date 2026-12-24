@@ -34,8 +34,8 @@ fn serves_generation_hashes_canonical_harnesses_only() {
                 vec![explicit_models(
                     "opencode".into(),
                     models.iter().map(|model| (*model).into()).collect(),
-                    Some(ServesLogin::None),
-                )],
+                )
+                .with_login(ServesLogin::None)],
             ),
         ]);
         Serves::new(generation(&harnesses)).with_harnesses(harnesses)
@@ -79,7 +79,7 @@ fn published_contracts_accept_the_serves_capture_without_changing_its_bytes() {
         serves.generation,
         generation(serves.harnesses.as_ref().unwrap())
     );
-    State(Mutex::new(serves)).describe(&json!({"serves": true}), &mut reply);
+    State(Mutex::new(serves), Default::default()).describe(&json!({"serves": true}), &mut reply);
     assert_eq!(reply.to_string(), DESCRIBE);
 }
 
@@ -97,7 +97,6 @@ fn serves_does_not_publish_a_partial_list_at_the_contract_bounds() {
         vec![explicit_models(
             "anthropic".into(),
             (0..count).map(|index| format!("model-{index}")).collect(),
-            None,
         )]
     };
     assert!(bounded_list(model_list(0)).is_none());
@@ -164,6 +163,7 @@ async fn serves_catalog_waits_for_filtered_models_and_finishes_early_when_all_ar
                 row("opencode-go", "rejected-google", google),
                 row("opencode-go", "rejected-vertex", "@ai-sdk/google-vertex"),
                 row("opencode-go", "allowed", compatible),
+                row("opencode-go", "good-free", compatible),
                 row("amazon-bedrock", "not-enabled", "@ai-sdk/amazon-bedrock"),
             ];
             let mut disabled = row("opencode", "disabled-free", compatible);
@@ -191,8 +191,7 @@ async fn serves_catalog_waits_for_filtered_models_and_finishes_early_when_all_ar
             {"provider":"google", "models":["antigravity-a"]},
             {"provider":"ollama-cloud", "models":["ollama"]},
             {"provider":"openai", "models":["gpt"]},
-            {"provider":"opencode", "models":["good-free"], "login":"none"},
-            {"provider":"opencode-go", "models":["allowed"]},
+            {"provider":"opencode-go", "models":["allowed", "good-free"]},
             {"provider":"openrouter", "models":["open-router"]},
         ])
     );
@@ -512,7 +511,6 @@ async fn serves_describe_is_opt_in_and_identical_on_all_harness_bindings() {
         Some(vec![explicit_models(
             "openai".into(),
             BTreeSet::from(["model".into()]),
-            None,
         )]),
     );
     let mut previous = None;
@@ -746,12 +744,12 @@ async fn without_a_program_the_listing_is_reported_and_nothing_is_served() {
     assert_eq!(served(), json!([]));
     assert!(reports.lock().unwrap().is_empty(), "a refused listing");
 
-    let row = ListedCredential {
+    let one = ListedCredential {
         id: "one".into(),
         ..ListedCredential::default()
     };
     *vault.0.lock().unwrap() = Some(ScopedCredentialListing {
-        credentials: vec![row],
+        credentials: vec![one.clone()],
         ..ScopedCredentialListing::default()
     });
     tokio::time::advance(Duration::from_secs(300)).await;
@@ -764,6 +762,39 @@ async fn without_a_program_the_listing_is_reported_and_nothing_is_served() {
     tokio::task::yield_now().await;
     assert_eq!(*reports.lock().unwrap(), [["one"], ["one"]]);
     assert_eq!(served(), json!([{"provider":"anthropic","models":"all"}]));
+
+    // A company gateway is served under its own name. Its models are Anthropic's.
+    let gateway = |id: &str, serves: &str| ListedCredential {
+        id: id.into(),
+        provider_ids: vec![id.into()],
+        auth_method: Some(crate::routing::GATEWAY_METHOD.into()),
+        categories: vec!["llm-gateway".into()],
+        state: "active".into(),
+        operations: vec!["read".into()],
+        serves: vec![serves.into()],
+        ..ListedCredential::default()
+    };
+    *vault.0.lock().unwrap() = Some(ScopedCredentialListing {
+        credentials: vec![
+            one,
+            gateway("acme-gateway", "anthropic"),
+            gateway("acme-other", "openai"),
+        ],
+        ..ScopedCredentialListing::default()
+    });
+    tokio::time::advance(Duration::from_secs(300)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        served(),
+        json!([{"provider":"acme-gateway","models":"all"}, {"provider":"anthropic","models":"all"}])
+    );
+    for (provider, serves) in [
+        ("acme-gateway", "anthropic"),
+        ("acme-other", "acme-other"),
+        ("anthropic", "anthropic"),
+    ] {
+        assert_eq!(state.1.served(provider), serves);
+    }
 }
 
 /// Routing keeps an earlier list for a harness that is left out, so one without a program has
@@ -813,7 +844,6 @@ async fn serves_catalog_refreshes_after_attach_after_fifteen_minutes_and_on_repl
                 Ok(vec![explicit_models(
                     "openai".into(),
                     BTreeSet::from([format!("{server}-{read}")]),
-                    None,
                 )])
             }
         }
@@ -865,7 +895,6 @@ async fn serves_catalog_failed_refresh_keeps_the_last_good_list_and_generation()
                 Ok(vec![explicit_models(
                     "openai".into(),
                     BTreeSet::from(["probe".into()]),
-                    None,
                 )])
             } else {
                 Err("server is busy".into())
@@ -903,7 +932,6 @@ async fn serves_catalog_failed_first_read_retries_after_thirty_seconds() {
                 Ok(vec![explicit_models(
                     "openai".into(),
                     BTreeSet::from(["probe".into()]),
-                    None,
                 )])
             })
         }
@@ -936,10 +964,10 @@ async fn serves_catalog_failed_first_read_retries_after_thirty_seconds() {
 /// about late: a list without a provider that has one would end that provider's chats.
 #[tokio::test(start_paused = true)]
 async fn serves_does_not_wait_for_a_provider_known_to_have_no_login() {
-    let enabled = BTreeSet::from(["cerebras", "openai", "opencode"]);
+    let enabled = BTreeSet::from(["cerebras", "openai", "opencode-go"]);
     let started = tokio::time::Instant::now();
     let after = |seconds| started.elapsed() >= Duration::from_secs(seconds);
-    let free = row("opencode", "one-free", "@ai-sdk/openai-compatible");
+    let free = row("opencode-go", "one-free", "@ai-sdk/openai-compatible");
     let openai = row("openai", "gpt", "@ai-sdk/openai");
     let list = wait_for_providers(
         &enabled,
@@ -957,6 +985,6 @@ async fn serves_does_not_wait_for_a_provider_known_to_have_no_login() {
         .iter()
         .map(|entry| to_value(entry).unwrap()["provider"].clone())
         .collect();
-    assert_eq!(listed, ["openai", "opencode"]);
+    assert_eq!(listed, ["openai", "opencode-go"]);
     assert!(!after(6), "{:?}", started.elapsed());
 }

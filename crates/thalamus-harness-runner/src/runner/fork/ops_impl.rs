@@ -73,14 +73,16 @@ impl Runner {
         // The head's account is the one routing admitted last for the head. Admitted for
         // another route than the head's model, it isn't the account the base was sent on.
         let account = match relay.and_then(|relay| relay.latest_admission(&session_ref)) {
+            // The host names a company gateway's model by the provider it serves. Routing is
+            // asked with the gateway's own name, as for the head.
             Some((choice, admitted_provider, admitted_model))
-                if routing_provider(&admitted_provider) == provider
+                if self.served_provider(routing_provider(&admitted_provider)) == provider
                     && admitted_model == model_id =>
             {
                 Some(FrozenAccount {
                     account_id: choice.account_id,
                     credential_id: choice.credential_id,
-                    provider: provider.to_owned(),
+                    provider: routing_provider(&admitted_provider).to_owned(),
                     model: model_id.to_owned(),
                     head_key: session_ref.clone(),
                 })

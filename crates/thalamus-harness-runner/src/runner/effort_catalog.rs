@@ -681,14 +681,22 @@ impl Runner {
         let _ = self.effort_catalog.set(catalog);
     }
 
+    /// The provider that the catalog and the compaction provider know a model of `provider`
+    /// by: the one it serves when it is a company gateway, and otherwise `provider` itself.
+    pub fn served_provider(&self, provider: &str) -> String {
+        self.serves.1.served(provider)
+    }
+
     pub(super) fn cached_preserved_reasoning(&self, provider: &str, model: &str) -> Option<bool> {
-        self.effort_catalog.get()?.preserved(provider, model)
+        let provider = self.served_provider(provider);
+        self.effort_catalog.get()?.preserved(&provider, model)
     }
 
     pub(super) async fn preserved_reasoning(&self, provider: &str, model: &str) -> Option<bool> {
+        let provider = self.served_provider(provider);
         self.effort_catalog
             .get()?
-            .model_facts(provider, model, false)
+            .model_facts(&provider, model, false)
             .await
             .reasoning()
     }
@@ -698,8 +706,9 @@ impl Runner {
         provider: &str,
         model: &str,
     ) -> Option<Box<ServingFacts>> {
-        ModelRead::Answered(self.effort_catalog.get()?.cached_facts(provider, model)?)
-            .serving(provider, model)
+        let provider = self.served_provider(provider);
+        ModelRead::Answered(self.effort_catalog.get()?.cached_facts(&provider, model)?)
+            .serving(&provider, model)
     }
 
     /// Share a run starter's catalog attempt with retries and first-request
@@ -785,6 +794,7 @@ impl Runner {
         let Some((provider, model)) = route.or_else(|| serving_route(session, run.as_ref())) else {
             return Ok(());
         };
+        let provider = &*self.served_provider(provider);
         let run_id = run.as_ref().map(|run| run.run_id.as_str());
         if !catalog.froze(session, provider, model) {
             let read = self
@@ -848,7 +858,7 @@ impl Runner {
                 .and_then(|mark| mark.route.as_deref())
                 .and_then(|route| route.split_once('/'))
             {
-                return session.serving_facts_for(provider, model);
+                return session.serving_facts_for(&self.served_provider(provider), model);
             }
         } else if let Some(run_id) = run_id {
             if let Some((_, provider, model)) = self
@@ -864,7 +874,9 @@ impl Runner {
                 return session.serving_facts_for(provider, model);
             }
         }
-        fallback.and_then(|(provider, model)| session.serving_facts_for(provider, model))
+        fallback.and_then(|(provider, model)| {
+            session.serving_facts_for(&self.served_provider(provider), model)
+        })
     }
 
     /// Whether the run `session_ref`'s next request belongs to froze
@@ -891,7 +903,7 @@ impl Runner {
             .host_model
             .as_ref()
             .or(session.launch.model.as_ref())?;
-        catalog.cached(&route.provider, &route.id)
+        catalog.cached(&self.served_provider(&route.provider), &route.id)
     }
 
     /// Freeze just before the starter's delivery can reach the host. A queued send
@@ -920,7 +932,11 @@ impl Runner {
         else {
             return Ok(true);
         };
-        let model = serving_route(session, Some(&run));
+        let route = serving_route(session, Some(&run))
+            .map(|(provider, model)| (self.served_provider(provider), model));
+        let model = route
+            .as_ref()
+            .map(|(provider, model)| (&**provider, *model));
         let read = match model {
             Some(route) => Some(
                 self.read_at_run_start(

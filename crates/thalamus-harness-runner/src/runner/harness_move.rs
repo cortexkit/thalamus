@@ -1144,10 +1144,13 @@ impl Runner {
             ));
         }
         if direction == Direction::ToClaude
-            && (request.model.provider != "anthropic"
+            && (self.served_provider(&request.model.provider) != "anthropic"
                 || self
                     .move_hosts
-                    .claude_limits(&request.model.open())
+                    .claude_limits(&crate::management::OpenModel {
+                        provider: self.served_provider(&request.model.provider),
+                        ..request.model.open()
+                    })
                     .is_none())
         {
             return Err(Refusal::new(

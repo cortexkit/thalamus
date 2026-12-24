@@ -63,10 +63,6 @@ const PLUGINS: [Plugin; 4] = [
 /// The providers whose sign-in plugin reads a session's cache policy.
 const CACHE_POLICY: [&str; 2] = ["openai", "anthropic"];
 
-/// OpenCode's own provider, whose free models need no login. A computer without any sign-in
-/// has no other models here. It comes after the providers with a login.
-const WITHOUT_LOGIN: [&str; 1] = ["opencode"];
-
 /// Where the sign-in plugins keep their own state, in the module's data folder.
 const PROVIDER_AUTH: &str = "provider-auth";
 const ANTIGRAVITY_STATE: &str = "antigravity-auth";
@@ -132,7 +128,6 @@ pub(crate) fn section(root: &Path, user_folder: &Path) -> OpenCodeDeployment {
                 .collect(),
             cache_policy: CACHE_POLICY.map(String::from).to_vec(),
         },
-        without_login: WITHOUT_LOGIN.map(String::from).to_vec(),
     }
 }
 

@@ -1011,8 +1011,10 @@ impl Runner {
         };
         let model = match run.as_ref().and_then(|run| run.model.as_ref()) {
             Some(model) => {
-                let mut reference =
-                    cortexkit_role_compaction::setup::ModelRef::new(&model.provider, &model.model);
+                let mut reference = cortexkit_role_compaction::setup::ModelRef::new(
+                    self.served_provider(&model.provider),
+                    &model.model,
+                );
                 reference.variant.clone_from(&model.variant);
                 Some(reference)
             }

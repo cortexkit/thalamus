@@ -168,9 +168,6 @@ pub(crate) struct OpenCodeDeployment {
     pub providers: serde_json::Map<String, serde_json::Value>,
     #[serde(default)]
     pub hosts: OpenCodeHosts,
-    /// Providers to offer that need no login. `config.json` can't name any.
-    #[serde(skip)]
-    pub without_login: Vec<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -645,7 +642,6 @@ fn resolve_opencode2(
         .logins
         .iter()
         .map(|login| login.provider.as_str())
-        .chain(config.without_login.iter().map(String::as_str))
         .filter(|provider| seen.insert(*provider))
         .collect();
     let mut providers = config.providers;

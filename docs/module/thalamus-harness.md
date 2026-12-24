@@ -43,6 +43,8 @@ ck harness install opencode
 
 CortexKit asks you to confirm that it's you, then downloads the program and shows how far it is. Claude Code comes from npm and is about 160 MB; Antigravity comes from Google's release on GitHub and is about 100 to 130 MB; OpenCode comes from npm with the parts that use your sign-ins, about 130 to 150 MB together. CortexKit installs only a version on a list it has signed, and throws a download away if it isn't exactly the listed file. A Claude Code or Antigravity of your own that works is left as it is, and nothing is downloaded.
 
+OpenCode here runs with your sign-ins and keys, so it needs at least one of them. OpenCode's own free models, the ones that need no key, aren't offered: OpenCode's service answers them only in its own app. The free models of an OpenCode Go plan are offered as long as OpenCode has them.
+
 If you press Ctrl-C, only the command ends. The install goes on, and `ck harness status` shows how far it is.
 
 **Remove the copy that CortexKit installed:**

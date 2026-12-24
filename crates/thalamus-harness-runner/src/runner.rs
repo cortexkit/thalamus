@@ -4186,7 +4186,8 @@ impl Runner {
 
     /// The model the oldest live run uses. With no live run, or one that records no model,
     /// the session's head selection (the model its next run starts under), then the host
-    /// and launch models. Reads and request sizing share this choice.
+    /// and launch models. Reads and request sizing share this choice. A company gateway's
+    /// model is named by the provider that the gateway serves ([`Self::served_provider`]).
     pub fn request_model(
         &self,
         session_ref: &str,
@@ -4242,7 +4243,7 @@ impl Runner {
                             .as_ref()
                             .and_then(|request| request.selection.as_ref())
                             .filter(|selection| {
-                                selection.model.provider == model.provider
+                                selection.model.provider == self.served_provider(&model.provider)
                                     && selection.model.model == model.id
                             })
                             .map_or_else(
@@ -4260,6 +4261,7 @@ impl Runner {
                     })
             })
             .map(|mut model| {
+                model.provider = self.served_provider(&model.provider);
                 model.service_tier = applied_tier
                     .and_then(service_tier::provider_value)
                     .map(str::to_owned);

@@ -1,10 +1,10 @@
-use super::provider_names::{ANTHROPIC_PLATFORM, OPENAI_PLATFORM};
+use super::provider_names::{Gateways, ANTHROPIC_PLATFORM, OPENAI_PLATFORM};
 use cortexkit_claustrum_client::{
     CredentialResolver, CredentialResolverError, ListedCredential, ScopedCredentialListing,
 };
 use cortexkit_role_llm_runner::{
     capabilities::SERVES,
-    serves::{Serves, ServesEntry, ServesLogin, ServesModels},
+    serves::{Serves, ServesEntry, ServesModels},
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -31,16 +31,8 @@ pub fn all_models(provider: impl Into<String>) -> ServesEntry {
     ServesEntry::new(provider, ServesModels::All)
 }
 
-pub fn explicit_models(
-    provider: String,
-    models: BTreeSet<String>,
-    login: Option<ServesLogin>,
-) -> ServesEntry {
-    let entry = ServesEntry::new(provider, ServesModels::List(models.into_iter().collect()));
-    match login {
-        Some(login) => entry.with_login(login),
-        None => entry,
-    }
+pub fn explicit_models(provider: String, models: BTreeSet<String>) -> ServesEntry {
+    ServesEntry::new(provider, ServesModels::List(models.into_iter().collect()))
 }
 
 pub fn generation(harnesses: &Harnesses) -> String {
@@ -50,8 +42,9 @@ pub fn generation(harnesses: &Harnesses) -> String {
     format!("{:x}", Sha256::digest(canonical.to_string()))
 }
 
-/// Published harness lists. The host readers never hold the lock while doing I/O.
-pub struct State(pub Mutex<Serves>);
+/// Published harness lists, and the company gateways, which come from the same listing of the
+/// vault as Claude Code's list. The host readers never hold the lock while doing I/O.
+pub struct State(pub Mutex<Serves>, pub Gateways);
 
 impl State {
     pub fn new(configured: impl Fn(&str) -> bool) -> Self {
@@ -67,9 +60,8 @@ impl State {
         }
         // An omitted harness lets routing keep a previous process's list until this one
         // knows its own.
-        Self(Mutex::new(
-            Serves::new(generation(&harnesses)).with_harnesses(harnesses),
-        ))
+        let serves = Serves::new(generation(&harnesses)).with_harnesses(harnesses);
+        Self(Mutex::new(serves), Gateways::default())
     }
 
     pub fn describe(&self, params: &Value, description: &mut Value) {
@@ -236,6 +228,7 @@ impl State {
     fn publish_vault(&self, answer: Listing, excluded: &[String]) {
         match answer {
             Ok(Ok(listing)) => {
+                self.1.replace(gateways(&listing.credentials));
                 if let Some(list) = claude_code_list(listing.credentials) {
                     self.replace(
                         crate::runner::host::CLAUDE_CODE,
@@ -290,6 +283,8 @@ fn interval(period: Duration) -> tokio::time::Interval {
     refresh
 }
 
+const ANTHROPIC: &str = "anthropic";
+
 /// Providers whose every catalog model OpenCode 2 can drive here.
 const WHOLE_PROVIDERS: [&str; 8] = [
     OPENAI_PLATFORM,
@@ -308,7 +303,7 @@ fn may_serve(provider: &str) -> bool {
     WHOLE_PROVIDERS.contains(&provider)
         || matches!(
             provider,
-            "google" | super::provider_names::GOOGLE_PLATFORM | "opencode" | "opencode-go"
+            "google" | super::provider_names::GOOGLE_PLATFORM | "opencode-go"
         )
 }
 
@@ -319,13 +314,10 @@ fn served(provider: &str, id: &str, driver: Option<&str>) -> bool {
         "google" | super::provider_names::GOOGLE_PLATFORM => {
             super::provider_names::serves_native_model(provider, id)
         }
-        "opencode" => {
-            id.ends_with("-free")
-                && matches!(
-                    driver,
-                    Some("@opencode/ai/providers/openai-compatible" | "@ai-sdk/openai-compatible")
-                )
-        }
+        // OpenCode's own provider, `opencode`, is left out on purpose: without a key its service
+        // answers only requests that carry OpenCode's built-in tools, which no session here
+        // has, and refuses every other one with `FreeUsageLimitError`. `opencode-go` goes out
+        // with a key and isn't held to that.
         "opencode-go" => driver.is_some_and(|driver| {
             !matches!(
                 driver,
@@ -391,10 +383,7 @@ pub async fn wait_for_providers<E: std::fmt::Display, F: Future<Output = Result<
     let list = bounded_list(
         fleet_models(models)
             .into_iter()
-            .map(|(provider, models)| {
-                let login = (provider == "opencode").then_some(ServesLogin::None);
-                explicit_models(provider, models, login)
-            })
+            .map(|(provider, models)| explicit_models(provider, models))
             .collect(),
     );
     list.ok_or_else(|| "OpenCode 2's model catalog exceeds the serves limit".into())
@@ -435,18 +424,25 @@ fn opencode_models(
     models
 }
 
-pub fn claude_code_list(credentials: Vec<ListedCredential>) -> Option<Vec<ServesEntry>> {
-    let mut providers = BTreeSet::from(["anthropic".to_owned()]);
-    for row in credentials {
-        if row.auth_method.as_deref() == Some(crate::routing::GATEWAY_METHOD)
+/// The active company gateways that serve Anthropic's models, by their own provider names.
+fn gateways(credentials: &[ListedCredential]) -> BTreeMap<String, String> {
+    let serving = credentials.iter().filter(|row| {
+        row.auth_method.as_deref() == Some(crate::routing::GATEWAY_METHOD)
             && row.categories.iter().any(|c| c == "llm-gateway")
             && row.state == "active"
             && row.operations.iter().any(|op| op == "read")
-            && row.serves.iter().any(|id| id == "anthropic")
-        {
-            providers.extend(row.provider_ids.into_iter().filter(|id| !id.is_empty()));
-        }
-    }
+            && row.serves.iter().any(|id| id == ANTHROPIC)
+    });
+    serving
+        .flat_map(|row| &row.provider_ids)
+        .filter(|id| !id.is_empty())
+        .map(|id| (id.clone(), ANTHROPIC.to_owned()))
+        .collect()
+}
+
+pub fn claude_code_list(credentials: Vec<ListedCredential>) -> Option<Vec<ServesEntry>> {
+    let mut providers = BTreeSet::from([ANTHROPIC.to_owned()]);
+    providers.extend(gateways(&credentials).into_keys());
     bounded_list(providers.into_iter().map(all_models).collect())
 }
 
