@@ -640,6 +640,10 @@ test("an Anthropic request carries only reasoning Anthropic signed", () => {
   // OpenCode's native driver uses the same signature metadata on the API-key provider.
   assert.deepEqual(withoutUnsignedReasoning(messages, "anthropic-platform"), clean);
   assert.equal(withoutUnsignedReasoning(clean, "anthropic-platform"), clean);
+  // OpenCode Go hands its Claude models' requests on to Anthropic; its other models keep
+  // reasoning that has no signature of its own.
+  assert.deepEqual(withoutUnsignedReasoning(messages, "opencode-go", "claude-haiku-5-5"), clean);
+  assert.deepEqual(withoutUnsignedReasoning(messages, "opencode-go", "glm-5.3"), withoutUnsignedReasoning(messages, "openai"));
 });
 
 // OpenCode 2.4.5 sends a thinking block that ended unsigned back with an empty signature

@@ -886,6 +886,8 @@ function emptySignature(part: Part): boolean {
  * it anyway. An assistant message left with nothing is left out with it. Reasoning takes
  * no part number, so numbering is unchanged.
  *
+ * OpenCode Go passes its Claude models' requests on to Anthropic, so the same holds there.
+ *
  * A request to any other provider leaves out only reasoning recorded with an explicitly
  * empty signature: a provider id served through OpenCode's Anthropic adapter (a company
  * gateway, say) would otherwise get it back as unsigned thinking from OpenCode 2.4.5 on,
@@ -896,9 +898,11 @@ function emptySignature(part: Part): boolean {
  * full, and only the appended tail when it is joined to a kept one, whose own messages
  * passed through here when they were first sent. So both give the same bytes.
  */
-export function withoutUnsignedReasoning(messages: readonly Message[], provider: string | undefined): readonly Message[] {
+export function withoutUnsignedReasoning(messages: readonly Message[], provider: string | undefined, model?: string): readonly Message[] {
   if (provider === undefined) return messages;
-  const keep = provider === "anthropic" || provider === "anthropic-platform"
+  const anthropic = provider === "anthropic" || provider === "anthropic-platform"
+    || (provider === "opencode-go" && model?.startsWith("claude-") === true);
+  const keep = anthropic
     ? (part: Part) => part.type !== "reasoning" || signedReasoning(part)
     : (part: Part) => part.type !== "reasoning" || !emptySignature(part);
   let changed = false;

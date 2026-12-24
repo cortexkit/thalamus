@@ -1449,7 +1449,7 @@ export function createThalamus({
     // Plan notes go in last, after the user messages they follow, so nothing above sees
     // them as stored messages.
     const placed = placePlanNotes(event.messages, surface.plan_notes);
-    event.messages = asRequestMessages(withoutUnsignedReasoning(placed.messages, event.model?.providerID));
+    event.messages = asRequestMessages(withoutUnsignedReasoning(placed.messages, event.model?.providerID, event.model?.id));
     timing.missing = placed.missing;
     lap("notes");
     // Every request's output cap (runner contract §9.3.1): the run's, never above the
@@ -1508,7 +1508,7 @@ export function createThalamus({
       throw failure("thalamus_plan_tools_unregistered");
     }
     let missing: string[] = [];
-    const messages = prepared.render(await clean(), appendedFrom(answer.tail, surface.plan_notes, under, event.model?.providerID, (anchors) => { missing = anchors; }, answered));
+    const messages = prepared.render(await clean(), appendedFrom(answer.tail, surface.plan_notes, under, event.model, (anchors) => { missing = anchors; }, answered));
     event.system = head!.system as SessionContext["system"];
     event.tools = kept;
     event.messages = asRequestMessages(messages);
@@ -1535,14 +1535,14 @@ export function createThalamus({
   // the plan notes that follow a prompt among them. `missing` is told the notes whose
   // message isn't among the appended ones. `under` is what the kept request was rendered
   // under, which the appended messages follow too.
-  function appendedFrom(tail: readonly PlanItem[], notes: Surface["plan_notes"], under: RenderedUnder, provider: string | undefined,
+  function appendedFrom(tail: readonly PlanItem[], notes: Surface["plan_notes"], under: RenderedUnder, model: SessionContext["model"],
     missing?: (anchors: string[]) => void, answered?: ReadonlyMap<string, readonly Ride[]>): Appended {
     const epoch = under.epoch;
     return {
       finish(appended, calls) {
         // The kept request's own messages passed through here when they were first sent.
         const shown = leavesOutHostNotes(under.numbered, epoch) ? withoutHostNotes(appended) : appended;
-        const messages = withoutUnsignedReasoning(shown, provider);
+        const messages = withoutUnsignedReasoning(shown, model?.providerID, model?.id);
         const byNumber = new Map<number, Ride[]>();
         for (const item of tail) {
           if (item.item !== "entry") continue;
@@ -1722,7 +1722,7 @@ export function createThalamus({
     const prepared = stitcher.after(request, finished ? restoreRow(answer!, event.model, "handed", "2.3.0") : []);
     if ("not" in prepared) throw gone(`the head's answer can't be joined to its request (${prepared.not})`);
     if (!prepared.head) throw gone("the head's request went out without a kept system text and tools");
-    const messages = prepared.render(await clean(), appendedFrom([], undefined, request.under, event.model?.providerID));
+    const messages = prepared.render(await clean(), appendedFrom([], undefined, request.under, event.model));
     const generation = run_id === undefined ? undefined : request.under.generation ?? undefined;
     return { head: prepared.head, messages, notes: request.beside as readonly unknown[] | undefined, generation };
   }
@@ -1778,7 +1778,7 @@ export function createThalamus({
     else messages = withoutParts(messages, rows, base.ride_plan?.drop);
     const items = base.plan?.items ?? base.ride_plan?.items;
     if (carriesRides(items)) messages = withRides(messages, rows, items, epoch);
-    messages = withoutUnsignedReasoning(placePlanNotes(messages, base.plan_notes).messages, event.model?.providerID);
+    messages = withoutUnsignedReasoning(placePlanNotes(messages, base.plan_notes).messages, event.model?.providerID, event.model?.id);
     const tools = Array.isArray(base.tools) ? base.tools.filter((tool) => typeof tool?.name === "string") : [];
     const head: Head = {
       system: typeof base.system_text === "string" ? [{ type: "text", text: base.system_text }] : [],
