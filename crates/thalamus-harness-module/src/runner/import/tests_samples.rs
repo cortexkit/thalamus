@@ -2,7 +2,7 @@
 //! Set `THALAMUS_IMPORT_OPS_SAMPLES` to an output directory to write the current
 //! recording of the v1 examples instead of checking its pinned bytes.
 //! Set `THALAMUS_TEST_IMPORT_SAMPLES_V2_3_DIR` to write the listing examples.
-//! Set `THALAMUS_TEST_IMPORT_CONVERTED_V3_DIR` to write the converted-chat examples.
+//! Set `THALAMUS_TEST_IMPORT_CONVERTED_V4_DIR` to write the converted-chat examples.
 
 use crate::runner::import::{app, list::pi::TruncateAfterHeader};
 use crate::runner::{
@@ -879,7 +879,7 @@ async fn import_record_listing_samples_v2_3() {
 }
 
 #[tokio::test]
-async fn import_record_converted_samples_v3() {
+async fn import_record_converted_samples_v4() {
     use crate::runner_tests::runner_import_install_tests::Hosts;
     use thalamus_harness_runner::test_assembly::{
         use_module_assembly, ModuleAssembly, TEST_MOVE_FALLBACKS,
@@ -890,7 +890,7 @@ async fn import_record_converted_samples_v3() {
         let isolated = tempfile::tempdir().unwrap();
         let root = isolated.path();
         let (_, module) = module_path!().split_once("::").unwrap();
-        let test = format!("{module}::import_record_converted_samples_v3");
+        let test = format!("{module}::import_record_converted_samples_v4");
         let status = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &test, "--nocapture"])
             .env(CHILD, root)
@@ -916,7 +916,7 @@ async fn import_record_converted_samples_v3() {
             ('ses_00000000000000000000000000000001', NULL, 'Review the example',
             '/home/example/work/sample', 1796723000000, 1796724000000, '1.19.6'),
             ('ses_00000000000000000000000000000002', NULL, 'Read the example',
-            '/home/example/work/sample', 1796723000000, 1796723000000, '1.2.21');
+            '/home/example/work/sample', 1796723000000, 1796723000000, '1.19.6-beta');
         INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,data) VALUES
             ('msg_demo_new','ses_00000000000000000000000000000001','assistant',0,
             1796723000000,1796724000000,'{"content":[{"type":"text","text":"Example","native":{}}]}'),
@@ -936,12 +936,12 @@ async fn import_record_converted_samples_v3() {
     let mut reply = management(&f, &list_request).await.unwrap();
     assert_eq!(reply["source"]["location"], json!(path));
     assert_eq!(reply["sessions"][0]["supported"], true);
-    assert_eq!(reply["sessions"][1]["supported"], true);
+    assert_eq!(reply["sessions"][1]["supported"], false);
 
     let source = json!({"harness":"opencode2","session":reply["sessions"][1]["session"]});
     let prepare_request = request(
         app::PREPARE,
-        json!({"request_key":"sample-old-converter-prepare", "import_id":"sample-old-converter",
+        json!({"request_key":"sample-unproven-prepare", "import_id":"sample-unproven",
                "tag_floor":100, "source":source}),
     );
     let refused = management(&f, &prepare_request).await.unwrap_err();
@@ -950,11 +950,11 @@ async fn import_record_converted_samples_v3() {
         refused.detail,
         Some(json!({"code":"unproven_version","entry":null}))
     );
-    // An OpenCode 2 install must name a preparation, so the install that v2 recorded
-    // is now refused before the chat is read.
+    // An OpenCode 2 install must name a preparation, so this
+    // request is refused before the chat is read.
     let install_request = request(
         app::INSTALL,
-        json!({"request_key":"sample-old-converter", "import_id":"sample-old-converter",
+        json!({"request_key":"sample-unproven", "import_id":"sample-unproven",
                "tag_floor":100, "source":source}),
     );
     let direct = management(&f, &install_request).await.unwrap_err();
@@ -992,7 +992,7 @@ async fn import_record_converted_samples_v3() {
         &json!({"error":direct}),
     );
     let vectors =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/thalamus-import-converted-v3");
-    publish_or_check(&vectors, recording, "THALAMUS_TEST_IMPORT_CONVERTED_V3_DIR");
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/thalamus-import-converted-v4");
+    publish_or_check(&vectors, recording, "THALAMUS_TEST_IMPORT_CONVERTED_V4_DIR");
     fs::write(root.join("checked"), []).unwrap();
 }

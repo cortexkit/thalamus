@@ -214,10 +214,10 @@ fn import_install_decodes_prepare_id_strictly_and_keeps_the_legacy_digest() {
 }
 
 #[tokio::test]
-async fn import_prepare_refuses_an_old_converter_before_anything_exists() {
+async fn import_prepare_refuses_an_unproven_version_before_anything_exists() {
     let mut rig = Rig::new();
     let conn = opencode_source(&rig.location);
-    conn.execute("UPDATE session_v2 SET version = '1.19.6'", [])
+    conn.execute("UPDATE session_v2 SET version = '1.19.6-beta'", [])
         .unwrap();
     add_oc_row(
         &conn,
@@ -225,14 +225,6 @@ async fn import_prepare_refuses_an_old_converter_before_anything_exists() {
         "msg_user",
         "user",
         json!({"time":{"created":100},"text":"prompt"}),
-        false,
-    );
-    add_oc_row(
-        &conn,
-        2,
-        "msg_old",
-        "assistant",
-        json!({"content":[{"type":"text","state":{}}]}),
         false,
     );
     let call = || prepare_request("opencode2", OC_ID, "prepare-old");
@@ -244,7 +236,7 @@ async fn import_prepare_refuses_an_old_converter_before_anything_exists() {
     );
     rig.assert_nothing_created();
     // The refusal stays this key's reply, also after the source changes and a restart.
-    conn.execute("DELETE FROM session_message WHERE id = 'msg_old'", [])
+    conn.execute("UPDATE session_v2 SET version = '1.19.6'", [])
         .unwrap();
     rig.restart();
     assert_eq!(

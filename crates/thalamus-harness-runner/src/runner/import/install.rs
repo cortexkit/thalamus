@@ -30,6 +30,8 @@ use std::{
 
 #[path = "install_cleanup.rs"]
 mod cleanup;
+#[path = "older_opencode2.rs"]
+mod older_opencode2;
 #[path = "install_opencode2.rs"]
 mod opencode2;
 #[path = "install_pi.rs"]

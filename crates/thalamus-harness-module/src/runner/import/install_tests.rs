@@ -1179,61 +1179,86 @@ pub(crate) fn add_oc_row(
     .unwrap();
 }
 
+/// OpenCode 2 builds before 2.1 stored some members under another name, and OpenCode reads them
+/// in today's form ever since. A chat that such a build converted from OpenCode 1 comes along.
 #[tokio::test]
-async fn import_opencode_lists_old_converter_shapes_but_refuses_install() {
-    let rig = Rig::new();
-    let conn = opencode_source(&rig.location);
-    let code = json!({"code":"unproven_version","entry":null});
-    for (case, (version, kind, data, split)) in [
-        ("1.2.21", "compaction", json!({"recent":null}), false),
+async fn import_opencode_reads_older_stored_shapes_as_opencode_does() {
+    for (version, kind, older, now) in [
+        (
+            "1.2.21",
+            "compaction",
+            json!({"status":"completed","summary":"Watered.","recent":""}),
+            json!({"status":"completed","summary":"Watered."}),
+        ),
+        (
+            "1.19.6",
+            "compaction",
+            json!({"status":"completed","summary":"Watered.","recent":"Last words"}),
+            json!({"status":"completed","summary":"Watered.","metadata":{"recent":"Last words"}}),
+        ),
         (
             "1.18.35",
             "assistant",
-            json!({"content":[{"type":"text","state":{}}]}),
-            false,
+            json!({"content":[{"type":"text","text":"Done.","state":{"a":1}}]}),
+            json!({"content":[{"type":"text","text":"Done.","native":{"a":1}}]}),
         ),
         (
             "1.19.6",
             "assistant",
-            json!({"content":[{"type":"reasoning","state":{}}]}),
-            false,
+            json!({"content":[{"type":"reasoning","text":"Hm.","state":{"a":1}}]}),
+            json!({"content":[{"type":"reasoning","text":"Hm.","native":{"a":1}}]}),
         ),
         (
             "1.19.6",
             "assistant",
-            json!({"content":[{"type":"tool","providerState":{}}]}),
-            false,
+            json!({"content":[{"type":"tool","id":"c","name":"read","providerState":{"a":1},
+                "state":{"status":"completed","input":{},"content":[]}}]}),
+            json!({"content":[{"type":"tool","id":"c","name":"read","native":{"a":1},
+                "state":{"status":"completed","input":{},"content":[]}}]}),
         ),
-        (
-            "1.19.6",
-            "assistant",
-            json!({"content":[{"type":"text","state":{}}]}),
-            true,
-        ),
-        (
-            "1.19.6",
-            "assistant",
-            json!({"content":[{"type":"reasoning","state":{}}]}),
-            true,
-        ),
-        (
-            "1.19.6",
-            "assistant",
-            json!({"content":[{"type":"tool","providerState":{}}]}),
-            true,
-        ),
-        (
-            "2.3.2",
-            "user",
-            json!({"text":"Native but unproven"}),
-            false,
-        ),
-        ("1.19.6-beta", "user", json!({"text":"Prerelease"}), false),
-        ("1.19.", "user", json!({"text":"Empty patch"}), false),
-        ("1.19.6.1", "user", json!({"text":"Extra component"}), false),
-    ]
-    .into_iter()
-    .enumerate()
+    ] {
+        for split in [false, true] {
+            if split && kind != "assistant" {
+                continue;
+            }
+            let rig = Rig::new();
+            let conn = opencode_source(&rig.location);
+            conn.execute("UPDATE session_v2 SET version = ?1", [version])
+                .unwrap();
+            add_oc_row(
+                &conn,
+                1,
+                "msg_ask",
+                "user",
+                json!({"text":"Water them"}),
+                false,
+            );
+            let mut older = older.clone();
+            older["time"] = json!({"created":100,"completed":100});
+            add_oc_row(&conn, 2, "msg_older", kind, older, split);
+            let context = format!("{version} {kind} {now} split={split}");
+            let page = serde_json::to_value(list(&rig.location, None, None, 1)).unwrap();
+            assert_eq!(page["sessions"][0]["supported"], true, "{context}");
+            rig.serve_prepared(OC_ID, "older").await.unwrap();
+            let posted = rig.hosts.posted.lock().unwrap();
+            let posted: Value = serde_json::from_str(&posted[0]).unwrap();
+            let message = &posted["messages"][1];
+            for (member, value) in now.as_object().unwrap() {
+                assert_eq!(&message[member], value, "{context}");
+            }
+            assert!(message.get("recent").is_none(), "{context}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn import_opencode_refuses_versions_that_nobody_checked() {
+    let rig = Rig::new();
+    let conn = opencode_source(&rig.location);
+    let code = json!({"code":"unproven_version","entry":null});
+    for (case, version) in ["2.3.2", "1.19.6-beta", "1.19.", "1.19.6.1"]
+        .into_iter()
+        .enumerate()
     {
         conn.execute_batch("DELETE FROM session_part; DELETE FROM session_message;")
             .unwrap();
@@ -1242,30 +1267,23 @@ async fn import_opencode_lists_old_converter_shapes_but_refuses_install() {
         add_oc_row(
             &conn,
             1,
-            "msg_compatible",
+            "msg_user",
             "user",
             json!({"text":"Ordinary prompt"}),
             false,
         );
-        add_oc_row(&conn, 2, "msg_checked", kind, data.clone(), split);
-        let context = format!("{version} {kind} {data} split={split}");
         let page = serde_json::to_value(list(&rig.location, None, None, 1)).unwrap();
-        let stable_v1 = matches!(version, "1.2.21" | "1.18.35" | "1.19.6");
-        assert_eq!(page["sessions"][0]["supported"], stable_v1, "{context}");
-        let listed_reason = if stable_v1 { &Value::Null } else { &code };
-        assert_eq!(
-            &page["sessions"][0]["unsupported"], listed_reason,
-            "{context}"
-        );
+        assert_eq!(page["sessions"][0]["supported"], false, "{version}");
+        assert_eq!(page["sessions"][0]["unsupported"], code, "{version}");
         let key = format!("refused-{case}");
         let dest = rig.dest(&oc_install(OC_ID, &key));
         let refused = rig.serve_prepared(OC_ID, &key).await.unwrap_err();
-        assert_eq!(refused.code, "unsupported", "{context}");
-        assert_eq!(refused.detail.as_ref(), Some(&code), "{context}");
-        assert!(!dest.staging.exists(), "{context}");
-        assert!(!dest.list().exists(), "{context}");
-        assert!(!dest.entries().exists(), "{context}");
-        assert_eq!(rig.receipts(), case as i64 + 1, "{context}");
+        assert_eq!(refused.code, "unsupported", "{version}");
+        assert_eq!(refused.detail.as_ref(), Some(&code), "{version}");
+        assert!(!dest.staging.exists(), "{version}");
+        assert!(!dest.list().exists(), "{version}");
+        assert!(!dest.entries().exists(), "{version}");
+        assert_eq!(rig.receipts(), case as i64 + 1, "{version}");
     }
     let has_import = rig
         .f
@@ -1283,51 +1301,6 @@ async fn import_opencode_lists_old_converter_shapes_but_refuses_install() {
         })
         .unwrap();
     assert!(!has_import);
-    assert!(rig.hosts.posted.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn import_opencode_rechecks_converted_shape_after_listing() {
-    let rig = Rig::new();
-    let conn = opencode_source(&rig.location);
-    conn.execute("UPDATE session_v2 SET version = '1.19.6'", [])
-        .unwrap();
-    add_oc_row(
-        &conn,
-        1,
-        "msg_compaction",
-        "compaction",
-        json!({"metadata":{"recent":["tail"]}}),
-        false,
-    );
-    add_oc_row(
-        &conn,
-        2,
-        "msg_part",
-        "assistant",
-        json!({"content":[
-            {"type":"text","text":"providerState and state are just prompt text","native":{}},
-            {"type":"reasoning","text":"think","native":{}},
-            {"type":"tool","state":{"status":"completed","input":{},"content":[]},"native":{}}
-        ]}),
-        false,
-    );
-    let page = serde_json::to_value(list(&rig.location, None, None, 1)).unwrap();
-    assert_eq!(page["sessions"][0]["writer_version"], "1.19.6");
-    assert_eq!(page["sessions"][0]["supported"], true);
-
-    // Keep the session header unchanged: install must check the rows it captures.
-    conn.execute(
-        "UPDATE session_message SET data = '{\"recent\":[]}' WHERE id = 'msg_compaction'",
-        [],
-    )
-    .unwrap();
-    let refused = rig.serve_prepared(OC_ID, "changed").await.unwrap_err();
-    assert_eq!(refused.code, "unsupported");
-    assert_eq!(
-        refused.detail,
-        Some(json!({"code":"unproven_version","entry":null}))
-    );
     assert!(rig.hosts.posted.lock().unwrap().is_empty());
 }
 

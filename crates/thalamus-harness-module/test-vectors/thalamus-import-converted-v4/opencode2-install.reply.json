@@ -1,0 +1,9 @@
+{
+  "error": {
+    "code": "invalid_params",
+    "detail": {
+      "field": "prepare_id"
+    },
+    "message": "invalid or unsupported parameter prepare_id"
+  }
+}

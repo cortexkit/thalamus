@@ -830,12 +830,11 @@ import with `unsupported`, detail code `opencode_media_blob` and the message ID 
 Import also supports main chats with a stable OpenCode `1.x` writer version after
 OpenCode has converted them into its 2.x tables. Listing marks these chats
 `supported: true` based on the writer version, without checking transcript shapes.
-Install checks the whole chat before copying it. It refuses shapes written by
-converters before 2.1.0: top-level compaction `recent`, `state` on text or reasoning
-parts, or `providerState` on tool parts. In that case, install returns `unsupported`
-with detail code `unproven_version`, and no chat is installed. `writer_version`
-reports the original writer, not the converter. The check does not convert an
-OpenCode 1 database or identify which converter wrote the chat. Older history in
+OpenCode 2 builds before 2.1.0 stored some members under other names (`recent` on a
+compaction, `state` on text and reasoning parts, `providerState` on tool parts).
+OpenCode reads them in today's form without rewriting its store, and an import
+copies them in that form. `writer_version` reports the original writer, not the
+converter. An import does not convert an OpenCode 1 database. Older history in
 the hosted session follows Magic Context's import view; OpenCode's legacy built-in-tool
 notice is retained in storage but does not apply to the hosted model request.
 
