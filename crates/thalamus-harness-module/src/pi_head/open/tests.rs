@@ -2479,6 +2479,18 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
     let stored = facts["messages"].as_array().unwrap();
     let stored = stored.iter().find(|message| message["mid"] == *reply);
     assert_eq!(stored.unwrap()["live_id"], *live_id, "{facts}");
+    let history = call("session.history", json!({"limit": 200, "form": "display"})).await;
+    let shown = history["messages"].as_array().unwrap();
+    let shown = shown.iter().find(|entry| entry["mid"] == *reply).unwrap();
+    assert_eq!(shown["row"]["live_id"], *live_id, "{history}");
+    if let Some(folder) = std::env::var_os("THALAMUS_RECORD_READ_NAMES") {
+        let folder = std::path::Path::new(&folder);
+        std::fs::create_dir_all(folder).unwrap();
+        let sample = json!({"message_started": opted_frames[started], "session_read_message": stored,
+            "session_history_message": shown});
+        let text = serde_json::to_string_pretty(&sample).unwrap() + "\n";
+        std::fs::write(folder.join("pi-live-name.json"), text).unwrap();
+    }
     let first_words = position(&opted_frames, &|e| {
         e["type"] == "text_delta" && e["live_id"] == live_id.as_str()
     })

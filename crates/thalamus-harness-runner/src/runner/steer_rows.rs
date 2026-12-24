@@ -4,13 +4,13 @@
 //! this entry as a step can change how readers attribute the message. The body and
 //! its stored part identities remain unchanged.
 
-use super::joined_sends::JoinedSend;
+use super::joined_sends;
 use super::store::{entry_codec, records::SendFacts, Tx};
 use super::{Refusal, Runner, SessionRecord};
 use crate::neutral::FrameFacts;
 use cortexkit_role_llm_runner::attribution::HostFrame;
 use cortexkit_role_llm_runner::display::{self, DisplayRow, ProjectionFacts};
-use cortexkit_role_llm_runner::read::HostPart;
+use cortexkit_role_llm_runner::read::{HostPart, JoinedSend};
 use serde_json::Value;
 use thalamus_harness::ledger::delivery_text_sha256;
 
@@ -109,7 +109,7 @@ impl SteerRow {
             {
                 let matched = deliveries.remove(at);
                 let start = frame.head_bytes as usize;
-                joined.push(JoinedSend::new(
+                joined.push(joined_sends::item(
                     frame.part,
                     start..start + words.len(),
                     &matched,

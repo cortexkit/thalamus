@@ -1552,6 +1552,16 @@ anything is stored, as `invalid_params` naming `send_id` from the session's owne
 `scope_owner_mismatch` from anyone else (llm-runner §9 lets a runner refuse unkeyed
 non-owner sends). So no `submission_id` ever stands in for a send's `send_id`.
 
+Claude Code can write several sent messages into one stored message: each in a text part
+of its own during a turn, or joined by line feeds when they waited for the turn to end.
+Then `joined_sends` on that entry and on its display row names every send with the exact
+place of its words, and the entry's own members name the first one. The runner finds the
+places from the digests that it kept of the sends. If they don't account for the whole
+text, the list is left out and the message reads as its first sender's. A Pi reply streams
+before Pi gives it an id; its entry and its display row name the provisional id as
+`live_id`, also after a restart. Sealed files and move packages carry neither
+`joined_sends` nor `live_id`.
+
 The runner marks supported parts of a user message that the host wrote rather than the
 person. A Claude Code session marks its interrupt markers (`host_code`
 `interrupted` or `interrupted_for_tool_use`; Claude Code 2.1.318 writes them as

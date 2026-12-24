@@ -995,7 +995,7 @@ pub(super) struct Beside {
     model_fallback: Option<cortexkit_role_llm_runner::display::ModelFallback>,
     host_frame: Option<cortexkit_role_llm_runner::attribution::HostFrame>,
     host_frames: Vec<cortexkit_role_llm_runner::attribution::HostFrame>,
-    joined_sends: Vec<super::joined_sends::JoinedSend>,
+    joined_sends: Vec<cortexkit_role_llm_runner::read::JoinedSend>,
     live_id: Option<String>,
 }
 
@@ -1064,7 +1064,7 @@ pub(super) struct Entry<'a> {
     /// Each send of a message that holds several, served only when the read asks for display
     /// facts. The members above name the first one.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(super) joined_sends: Vec<super::joined_sends::JoinedSend>,
+    pub(super) joined_sends: Vec<cortexkit_role_llm_runner::read::JoinedSend>,
     /// The id under which the message's words streamed before its host named it, served only
     /// when the read asks for display facts.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2696,12 +2696,10 @@ impl Runner {
         {
             let facts = match steer {
                 Some(steer) => steer.facts,
-                None if options.display_facts && session.harness == super::host::CLAUDE_CODE => {
-                    let sends = self
-                        .store
-                        .snapshot(session_ref, |tx| tx.message_send_deliveries(mid))?;
-                    beside.joined_sends = super::joined_sends::of_joined_text(message, &sends);
-                    sends.into_iter().next().unwrap_or_default()
+                None if options.display_facts => {
+                    let (facts, joined) = self.sent_beside(session_ref, session, mid, message)?;
+                    beside.joined_sends = joined;
+                    facts
                 }
                 None => self
                     .store

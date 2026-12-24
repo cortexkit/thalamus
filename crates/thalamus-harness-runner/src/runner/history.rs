@@ -666,13 +666,11 @@ impl Runner {
             row = steer.project(profile, &entry.message, limits)?;
         }
         if role == "user" || steer.is_some() {
-            let facts = match steer {
-                Some(steer) => steer.facts,
-                None => self
-                    .store
-                    .snapshot(reference, |tx| tx.message_send_facts(&entry.mid))?
-                    .or_own_prompt(&session.harness, &entry.message),
+            let (facts, joined) = match steer {
+                Some(steer) => (steer.facts, steer.joined),
+                None => self.sent_beside(reference, session, &entry.mid, &entry.message)?,
             };
+            row.joined_sends = joined;
             let sent = facts.wrote_message;
             row.sender = facts.sender;
             row.client_message_id = facts.client_message_id;
@@ -684,6 +682,11 @@ impl Runner {
             let host =
                 self.host_parts_of(reference, session, &entry.mid, role, &entry.message, sent)?;
             super::host_parts::mark_row(&mut row, &host);
+        }
+        if super::declares_group(&session.harness, groups::LIVE_IDS) {
+            row.live_id = self
+                .store
+                .snapshot(reference, |tx| tx.live_id_of(&entry.mid))?;
         }
         let reasoning = self.reasoning_beside(reference, &entry.message, None)?;
         super::thinking::show(&mut row, profile, &entry.message, &reasoning)?;

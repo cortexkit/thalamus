@@ -7,8 +7,8 @@
 //! `joined_sends`), and can show each message as its sender's own.
 
 use super::store::records::SendFacts;
-use cortexkit_role_llm_runner::message_marks::SpeaksFor;
-use serde::Serialize;
+use super::{host, Refusal, Runner, SessionRecord};
+use cortexkit_role_llm_runner::read::JoinedSend;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::ops::Range;
@@ -20,38 +20,16 @@ const SEPARATOR: &str = "\n";
 /// few messages; more than this are left unnamed rather than searched for at length.
 const MOST: usize = 16;
 
-/// One send: where its exact words stand in the message, and whose it is.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub(super) struct JoinedSend {
-    /// The zero-based stored part, and the bytes of the words in its text.
-    pub part: u32,
-    pub start: u64,
-    pub end: u64,
-    pub sender: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub send_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub client_message_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub speaks_for: Option<SpeaksFor>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub notice: bool,
-}
-
-impl JoinedSend {
-    /// `None` for a send whose sender isn't known: such a record is older than the names.
-    pub fn new(part: u32, words: Range<usize>, facts: &SendFacts) -> Option<Self> {
-        Some(Self {
-            part,
-            start: words.start as u64,
-            end: words.end as u64,
-            sender: facts.sender.clone()?,
-            send_id: facts.send_id.clone(),
-            client_message_id: facts.client_message_id.clone(),
-            speaks_for: facts.marks.speaks_for.clone(),
-            notice: facts.marks.notice,
-        })
-    }
+/// The item for one send whose exact words are bytes `words` of the text of stored part `part`.
+/// `None` for a send whose sender isn't known: such a record is older than the names.
+pub(super) fn item(part: u32, words: Range<usize>, facts: &SendFacts) -> Option<JoinedSend> {
+    let (start, end) = (words.start as u64, words.end as u64);
+    let mut item = JoinedSend::new(part, start, end, facts.sender.clone()?);
+    item.send_id.clone_from(&facts.send_id);
+    item.client_message_id.clone_from(&facts.client_message_id);
+    item.speaks_for.clone_from(&facts.marks.speaks_for);
+    item.notice = facts.marks.notice;
+    Some(item)
 }
 
 /// The sends whose texts Claude Code joined into `message`: every one of `deliveries`, in the
@@ -79,7 +57,7 @@ pub(super) fn of_joined_text(message: &Value, deliveries: &[SendFacts]) -> Vec<J
     }
     let sends = search.found.into_iter().map(|(text, words, send)| {
         let (part, _) = texts[text];
-        JoinedSend::new(part, words, deliveries[send])
+        item(part, words, deliveries[send])
     });
     sends.collect::<Option<_>>().unwrap_or_default()
 }
@@ -101,6 +79,31 @@ fn texts(message: &Value) -> Vec<(u32, &str)> {
         .filter_map(|(at, block)| Some((u32::try_from(at).ok()?, block["text"].as_str()?)))
         .filter(|(_, text)| !text.is_empty())
         .collect()
+}
+
+impl Runner {
+    /// The facts of the send that wrote user message `mid`, and each send when Claude Code joined
+    /// several into it. For a message whose words stand between words of the host's own, as a
+    /// steer's do, `steer_rows` finds the sends instead.
+    pub(super) fn sent_beside(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        mid: &str,
+        message: &Value,
+    ) -> Result<(SendFacts, Vec<JoinedSend>), Refusal> {
+        if session.harness == host::CLAUDE_CODE {
+            let sends = self
+                .store
+                .snapshot(reference, |tx| tx.message_send_deliveries(mid))?;
+            let joined = of_joined_text(message, &sends);
+            return Ok((sends.into_iter().next().unwrap_or_default(), joined));
+        }
+        let facts = self
+            .store
+            .snapshot(reference, |tx| tx.message_send_facts(mid))?;
+        Ok((facts.or_own_prompt(&session.harness, message), Vec::new()))
+    }
 }
 
 /// Finds each send's words by their digest alone: the runner keeps no text that the harness

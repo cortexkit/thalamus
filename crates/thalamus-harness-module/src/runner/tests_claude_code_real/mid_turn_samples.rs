@@ -4,6 +4,7 @@ use crate::runner::test_providers::{attach_to_runner, Mc};
 use cortexkit_role_compaction::read::{ReadPage, Role};
 use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
 use cortexkit_role_compaction::COMPACTION_HOST_FRAMES_PROVIDES;
+use cortexkit_role_llm_runner::display::DisplayRow;
 use cortexkit_role_llm_runner::read::{ReadPage as RunnerReadPage, TagReadAnswer};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -178,6 +179,13 @@ async fn record_case(label: &str, tool_count: usize, words: &[&str]) {
     let joined = carrier["joined_sends"]
         .as_array()
         .map_or(&[][..], |sends| sends);
+    assert_eq!(row["joined_sends"], carrier["joined_sends"], "{row}");
+    let shown: DisplayRow = serde_json::from_value(row.clone()).unwrap();
+    let keys: Option<Vec<String>> =
+        serde_json::from_value(displayed[0]["part_keys"].clone()).unwrap();
+    let shown = shown.joined_send_words(keys.as_deref());
+    let sent = (words.len() > 1).then(|| words.to_vec());
+    assert_eq!(shown, sent, "{row}");
     let sends = if words.len() > 1 { words.len() } else { 0 };
     assert_eq!(joined.len(), sends, "{carrier}");
     for (sent, word) in joined.iter().zip(words) {

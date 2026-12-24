@@ -1121,11 +1121,7 @@ fn the_read_entry_shape_has_an_explicit_facts_policy() {
     // Keep this initializer exhaustive. A new read member must be considered here,
     // even if no synthetic chat has a reason to populate its optional value yet.
     let raw = serde_json::value::RawValue::from_string("{}".into()).unwrap();
-    let sent = super::super::store::records::SendFacts {
-        sender: Some("fixture-module".into()),
-        ..Default::default()
-    };
-    let joined = super::super::joined_sends::JoinedSend::new(0, 0..1, &sent);
+    let joined = cortexkit_role_llm_runner::read::JoinedSend::new(0, 0, 1, "fixture-module");
     let wire = serde_json::to_value(ReadEntry {
         ordinal: 1,
         mid: "fixture",
@@ -1150,7 +1146,7 @@ fn the_read_entry_shape_has_an_explicit_facts_policy() {
         part_orders: Vec::new(),
         host_frame: None,
         host_frames: Vec::new(),
-        joined_sends: joined.into_iter().collect(),
+        joined_sends: vec![joined],
         live_id: Some("fixture-live".into()),
         runner_entry: None,
         completed_at: Some(2),

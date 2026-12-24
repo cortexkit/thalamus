@@ -367,6 +367,28 @@ async fn two_steers_waiting_at_a_turns_end_land_on_their_one_row() {
     }
     let plain = rig.call("session.read", json!({})).await;
     assert!(!plain.to_string().contains("joined_sends"), "{plain}");
+    // So does a history row, from which a reader takes each send's words.
+    let history = rig
+        .call("session.history", json!({"limit": 200, "form": "display"}))
+        .await;
+    let shown = history["messages"].as_array().unwrap();
+    let shown = shown.iter().find(|entry| entry["mid"] == refs[0]).unwrap();
+    assert_eq!(shown["row"]["joined_sends"], row["joined_sends"], "{shown}");
+    let shown: cortexkit_role_llm_runner::display::DisplayRow =
+        serde_json::from_value(shown["row"].clone()).unwrap();
+    let words = shown.joined_send_words(None);
+    if let Some(folder) = std::env::var_os("THALAMUS_RECORD_READ_NAMES") {
+        let folder = std::path::Path::new(&folder);
+        std::fs::create_dir_all(folder).unwrap();
+        for (name, page) in [
+            ("session-read", &page),
+            ("session-history-display", &history),
+        ] {
+            let text = serde_json::to_string_pretty(page).unwrap() + "\n";
+            std::fs::write(folder.join(format!("claude-code-joined-{name}.json")), text).unwrap();
+        }
+    }
+    assert_eq!(words, Some(vec!["steer one", "steer two"]), "{shown:?}");
     let ended = rig.ended_run(&run).await;
     assert_eq!(ended["state"], "completed", "{ended}");
     assert_eq!(ended["undelivered_steers"], json!([]), "{ended}");
