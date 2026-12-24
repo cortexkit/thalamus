@@ -201,7 +201,7 @@ fn bare(mut row: Value) -> Value {
     let expected = match row["harness"].as_str().unwrap() {
         "claude-code" => json!(["oauth:anthropic"]),
         "antigravity" => json!(["antigravity:google"]),
-        "opencode" => json!(["apikey:opencode-zen"]),
+        "opencode" => json!([]),
         "pi" => json!([]),
         other => panic!("unknown harness {other}"),
     };

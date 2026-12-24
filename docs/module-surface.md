@@ -101,7 +101,7 @@ paths if you invoke the module's `doctor check` command directly.
 | `host.not_installed` | Claude Code or Antigravity is switched on, isn't on this computer, and no sign-in is known to need it. The text names the command that installs it. |
 | `harness.claude_code_needed` | The vault holds a Claude plan's login, and Claude Code isn't on this computer. Known from `harness-sign-ins.json` (§2.2); replaces `host.not_installed` for Claude Code. |
 | `harness.antigravity_needed` | The same for an Antigravity login. |
-| `harness.opencode_needed` | OpenCode isn't installed, or only one that is too old, and there are OpenCode chats on this computer or the vault holds an OpenCode Zen key. Without either, a missing OpenCode isn't reported. The text names the version that is too old, as the module last found it. |
+| `harness.opencode_needed` | OpenCode isn't installed, or only one that is too old, and there are OpenCode chats on this computer. Without one, a missing OpenCode isn't reported. The text names the version that is too old, as the module last found it. |
 | `deployment.missing` | The install file is absent although agents ran here before. |
 | `deployment.invalid` | The install file could not be read or did not pass deployment validation. |
 | `host.executable_missing` | An enabled, installed host's program is missing or is not executable. |
@@ -268,18 +268,20 @@ the person's that can run, the module takes the one that `ck harness install ope
 installed.
 
 A person's own OpenCode is found and reported (`not_installed` with `source: "person"`), but
-nothing is started or downloaded until somebody needs it: a send or an import in it, an
-OpenCode Zen key in the vault, or `harness.install`. The module then downloads the sign-in
-plugins that its signed version list names, without a question, and copies the program to
-`hosts/opencode/` in its data folder. The servers run that copy, with private folders for
-their home, settings, data and cache, so nothing of the person's is read or written. Its
-models are in the served list from then on, also after a restart. A first chat waits up to a
-minute for the plugins. If they can't be downloaded, it is refused as `transient`, and the
-download is tried again. `harness.remove` deletes the plugins and the copy and ends the need;
-the person's own program stays.
+nothing is started or downloaded until somebody needs it: a send or an import in it, or
+`harness.install`. The module then downloads the sign-in plugins that its signed version
+list names, without a question, and copies the program to `hosts/opencode/` in its data
+folder. The servers run that copy, with private folders for their home, settings, data and
+cache, so nothing of the person's is read or written. Its models are in the served list from
+then on, also after a restart. A first chat waits up to a minute for the plugins. If they
+can't be downloaded, it is refused as `transient`, and the download is tried again.
+`harness.remove` deletes the plugins and the copy and ends the need; the person's own
+program stays.
 
-The providers are those of the module's built-in logins: Claude, ChatGPT and Google, and every
-API-key provider that claustrum-auth supports on OpenCode 2, whichever sign-ins the vault holds. A list in the settings replaces this one as a whole.
+The providers are Claude, ChatGPT and Google, and every API-key provider that the installed
+claustrum-auth names for OpenCode 2 in its `dist/providers.json`, whichever sign-ins the
+vault holds. For a claustrum-auth older than 0.7.0, which has no such file, the module has a
+list of its own. A list in the settings replaces this one as a whole.
 
 OpenCode's own provider, `opencode`, is never declared in the served list, also when a list
 in the settings names it: without a key, its free models answer only requests with OpenCode's

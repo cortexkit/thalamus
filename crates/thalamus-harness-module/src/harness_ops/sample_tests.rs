@@ -160,12 +160,7 @@ async fn record_explicit_paths(capture: &mut Capture, daemon: &Daemon) {
     let sign_ins: Vec<_> = rows.iter().map(|row| row["sign_ins"].clone()).collect();
     assert_eq!(
         json!(sign_ins),
-        json!([
-            ["oauth:anthropic"],
-            ["antigravity:google"],
-            ["apikey:opencode-zen"],
-            []
-        ])
+        json!([["oauth:anthropic"], ["antigravity:google"], [], []])
     );
 
     let bad_probe = rig.script("explicit/bad-probe", "exit 4");

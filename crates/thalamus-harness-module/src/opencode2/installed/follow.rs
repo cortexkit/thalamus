@@ -6,7 +6,6 @@ use super::{own::SIGN_INS, recorded, OPENCODE};
 use crate::{
     harness_discovery::DiscoverableHarness,
     harness_programs::{Following, Programs, LOOK_AGAIN},
-    harness_sign_ins,
     opencode2::{refusal, Opencode2Host, ServerRole},
     runner::program_refusal::NoProgram,
 };
@@ -19,13 +18,6 @@ use std::sync::{
 /// What a removal of OpenCode deletes: Thalamus's own copy, and the sign-in plugins for the
 /// person's.
 pub(crate) const STORES: [DiscoverableHarness; 2] = [OPENCODE, SIGN_INS];
-
-fn key_needs_opencode(root: &std::path::Path) -> bool {
-    std::fs::read(root.join(harness_sign_ins::FILE))
-        .ok()
-        .and_then(|bytes| harness_sign_ins::read(&bytes, crate::now().0))
-        .is_some_and(|sign_ins| sign_ins.need(OPENCODE))
-}
 
 /// The part both servers share.
 #[derive(Default)]
@@ -121,11 +113,6 @@ impl Opencode2Host {
         };
         let found = source.available().await;
         let own = source.programs.own_opencode();
-        // A key in the vault that only runs in OpenCode needs it too, unless the person has
-        // removed OpenCode here.
-        if own.waits() && own.decided().is_none() && key_needs_opencode(source.programs.root()) {
-            own.need();
-        }
         let can_run = found.is_ok() && !own.waits();
         let (compat, root) = (self.compat(), source.programs.root().to_owned());
         let selected = tokio::task::spawn_blocking(move || {

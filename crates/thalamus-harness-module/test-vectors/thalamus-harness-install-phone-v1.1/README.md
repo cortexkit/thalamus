@@ -1,4 +1,7 @@
-# thalamus-harness-install-phone-v1
+# thalamus-harness-install-phone-v1.1
+
+What changed since v1: `sign_ins` of the `opencode` row is an empty list. An OpenCode Zen key
+no longer needs OpenCode, because CortexKit offers no model that runs on it there.
 
 What a paired phone gets when it asks a computer for its agent programs. Recorded on Linux
 x86-64 from Thalamus's real `harness.status`, `harness.install` and `harness.remove` wire

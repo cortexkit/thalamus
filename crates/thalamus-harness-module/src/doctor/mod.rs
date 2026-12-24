@@ -30,7 +30,7 @@ const FINDINGS: &[(&str, Severity, &str)] = &[
     ("host.not_installed", Severity::Info, deployment::NEITHER_INSTALLED),
     ("harness.claude_code_needed", Severity::Warning, "You're signed in with a Claude plan, but Claude Code isn't installed, so chats on that plan can't start. Run `ck harness install claude-code`, or install it in Alfonso's settings."),
     ("harness.antigravity_needed", Severity::Warning, "You're signed in with an Antigravity plan, but Antigravity isn't installed, so chats on that plan can't start. Run `ck harness install antigravity`, or install it in Alfonso's settings."),
-    ("harness.opencode_needed", Severity::Warning, "You have OpenCode chats or an OpenCode Zen key, but OpenCode isn't installed, so those chats can't start. Run `ck harness install opencode`, or install it in Alfonso's settings."),
+    ("harness.opencode_needed", Severity::Warning, "You have OpenCode chats, but OpenCode isn't installed, so they can't start. Run `ck harness install opencode`, or install it in Alfonso's settings."),
     ("deployment.missing", Severity::Error, "Third-Party Harnesses' install file is missing, so none of its agents can start. Send a doctor report so it can be repaired."),
     ("deployment.invalid", Severity::Error, "Third-Party Harnesses can't read its install file, so none of its agents can start. Send a doctor report so it can be repaired."),
     ("host.executable_missing", Severity::Error, "An agent program that Third-Party Harnesses runs is missing, so agents on it can't start. Send a doctor report so it can be repaired."),

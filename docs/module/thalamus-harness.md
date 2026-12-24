@@ -62,8 +62,7 @@ A copy you installed yourself stays. If chats are still using CortexKit's copy, 
 If OpenCode 2 is on your computer, CortexKit finds it, but starts nothing until you need it. You need it when you:
 
 - send a message in a chat that runs in OpenCode,
-- import a chat from OpenCode,
-- add an OpenCode Zen key, or
+- import a chat from OpenCode, or
 - run `ck harness install opencode`.
 
 CortexKit then downloads four small sign-in plugins of its own, and no second OpenCode. From then on you can choose the models that OpenCode runs on your sign-ins and keys.

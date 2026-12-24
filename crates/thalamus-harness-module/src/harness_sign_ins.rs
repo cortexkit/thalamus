@@ -1,4 +1,4 @@
-//! Whether the vault holds a login that Claude Code, Antigravity or OpenCode would run on,
+//! Whether the vault holds a login that Claude Code or Antigravity would run on,
 //! kept in a small file for the doctor.
 //!
 //! The doctor reads files only: it asks neither the vault nor the running module. This file
@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     harness_discovery::DiscoverableHarness,
-    harness_versions::Harness,
     vault_relay::share::{Plugin, Row},
 };
 
@@ -27,18 +26,6 @@ pub(crate) struct SignIns {
     #[serde(rename = "claude-code")]
     claude_code: bool,
     antigravity: bool,
-    /// Left out by earlier builds.
-    #[serde(default)]
-    opencode: bool,
-}
-
-/// Which programs the settings have on, of those this file would name for nothing
-/// otherwise: nobody needs a program that is switched off.
-#[derive(Clone, Copy)]
-pub(crate) struct Hosted {
-    pub antigravity: bool,
-    /// OpenCode is on, and `config.json` doesn't name its program.
-    pub opencode: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -49,13 +36,13 @@ struct Seen {
 }
 
 impl SignIns {
-    fn of(rows: &[ListedCredential], hosted: Hosted) -> Self {
+    /// `antigravity_on`: nobody needs a program that the settings have switched off.
+    fn of(rows: &[ListedCredential], antigravity_on: bool) -> Self {
         Self {
             claude_code: rows
                 .iter()
                 .any(crate::claude_code::gateway::is_subscription),
-            antigravity: hosted.antigravity && rows.iter().any(is_antigravity_login),
-            opencode: hosted.opencode && rows.iter().any(needs_opencode),
+            antigravity: antigravity_on && rows.iter().any(is_antigravity_login),
         }
     }
 
@@ -63,20 +50,10 @@ impl SignIns {
         match harness {
             DiscoverableHarness::ClaudeCode => self.claude_code,
             DiscoverableHarness::Antigravity => self.antigravity,
-            DiscoverableHarness::OpenCode | DiscoverableHarness::OpenCodeSignIns => self.opencode,
+            // Every key that runs in OpenCode runs in Model Runner too.
+            DiscoverableHarness::OpenCode | DiscoverableHarness::OpenCodeSignIns => false,
         }
     }
-}
-
-/// An API key that only OpenCode runs on. Its id alone tells it from other keys.
-fn needs_opencode(row: &ListedCredential) -> bool {
-    row.state == "active"
-        && row.operations.iter().any(|op| op == "read")
-        && Harness::OpenCode.sign_ins().iter().any(|prefix| {
-            row.id
-                .strip_prefix(prefix)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
-        })
 }
 
 /// Antigravity's gateway takes the login that routing chose and has no rule of its own for
@@ -95,8 +72,8 @@ fn is_antigravity_login(row: &ListedCredential) -> bool {
 }
 
 /// Record what a vault listing says.
-pub(crate) fn listed(root: &Path, rows: &[ListedCredential], hosted: Hosted) {
-    let sign_ins = SignIns::of(rows, hosted);
+pub(crate) fn listed(root: &Path, rows: &[ListedCredential], antigravity_on: bool) {
+    let sign_ins = SignIns::of(rows, antigravity_on);
     if let Err(error) = record(root, sign_ins, crate::now().0) {
         tracing::warn!(target: "lifecycle", %error,
             "could not save which agent programs the sign-ins need");

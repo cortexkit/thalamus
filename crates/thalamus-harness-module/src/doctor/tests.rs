@@ -560,8 +560,18 @@ fn an_agent_that_is_not_installed_is_only_a_note() {
     assert!(deployment_findings(&paths, Mode::Quick).is_empty());
 }
 
-/// OpenCode is only named when something here needs it: a chat, or a key that runs on nothing
-/// else. Its folder alone is no such thing, since its server starts without a chat.
+fn store_a_chat(database: &Path) {
+    let connection = rusqlite::Connection::open(database).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS session_v2 (id TEXT PRIMARY KEY);
+             INSERT INTO session_v2 VALUES ('ses_one')",
+        )
+        .unwrap();
+}
+
+/// OpenCode is only named when a chat here needs it. Its folder alone is no such thing, since
+/// its server starts without a chat.
 #[test]
 fn a_missing_opencode_is_a_finding_only_when_something_needs_it() {
     let (_temp, paths) = rig();
@@ -579,10 +589,8 @@ fn a_missing_opencode_is_a_finding_only_when_something_needs_it() {
         .execute_batch("CREATE TABLE session_v2 (id TEXT PRIMARY KEY)")
         .unwrap();
     assert_eq!(found(), "");
-    connection
-        .execute_batch("INSERT INTO session_v2 VALUES ('ses_one')")
-        .unwrap();
     drop(connection);
+    store_a_chat(&database);
     assert_eq!(found(), "harness.opencode_needed");
     // Also without the install file, which such a computer never had.
     fs::remove_file(paths.root().join("config.json")).unwrap();
@@ -598,12 +606,7 @@ fn a_missing_opencode_is_a_finding_only_when_something_needs_it() {
     assert_eq!(found(), "harness.opencode_needed", "there may be chats");
     fs::remove_file(&database).unwrap();
     assert_eq!(found(), "deployment.none");
-    let note = json!({"at_ms": crate::now().0, "claude-code": false, "antigravity": false,
-        "opencode": true});
-    write(
-        &paths.root().join(crate::harness_sign_ins::FILE),
-        note.to_string(),
-    );
+    store_a_chat(&database);
     assert_eq!(found(), "harness.opencode_needed");
 
     // The module has found an OpenCode 1. The doctor starts no program to ask its version.

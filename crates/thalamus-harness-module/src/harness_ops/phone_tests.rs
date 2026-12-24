@@ -2,7 +2,7 @@
 
 use super::{samples::Capture, *};
 
-const VECTORS: &str = "test-vectors/thalamus-harness-install-phone-v1";
+const VECTORS: &str = "test-vectors/thalamus-harness-install-phone-v1.1";
 const OUTPUT: &str = "THALAMUS_HARNESS_INSTALL_PHONE_VECTOR_OUTPUT";
 const FINGERPRINT: &str = "5eb94746bbabfdb0835f9ea91fe36f6c";
 

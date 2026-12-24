@@ -1,5 +1,4 @@
 use super::*;
-use crate::harness_sign_ins;
 use crate::{
     config::{Deployment, LaunchConfig},
     harness_discovery::SearchPlatform,
@@ -522,29 +521,6 @@ async fn a_persons_own_opencode_starts_nothing_until_somebody_needs_it() {
     // The need outlives the module.
     let next = StatusReader::stored(rig.root.clone());
     assert!(next.own_opencode().needed());
-}
-
-/// A key that only OpenCode runs on needs it, until the person removes OpenCode here.
-#[tokio::test]
-async fn a_key_that_only_runs_there_needs_a_persons_own_opencode() {
-    let rig = Rig::with_path();
-    own(&rig, "2.6.7", "first");
-    let note = |needs: bool| {
-        let seen = json!({"at_ms": crate::now().0, "claude-code": false, "antigravity": false,
-            "opencode": needs});
-        fs::write(rig.root.join(harness_sign_ins::FILE), seen.to_string()).unwrap();
-    };
-    note(false);
-    rig.host.installed_changed().await;
-    assert!(rig.host.program_waits());
-    note(true);
-    rig.host.installed_changed().await;
-    assert!(!rig.host.program_waits());
-
-    rig.programs.own_opencode().remove().unwrap();
-    rig.host.installed_changed().await;
-    assert!(rig.host.program_waits());
-    assert!(copies(&rig).is_empty());
 }
 
 #[tokio::test]

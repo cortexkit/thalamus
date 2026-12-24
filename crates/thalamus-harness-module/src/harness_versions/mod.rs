@@ -47,8 +47,7 @@ impl Harness {
         match self {
             Self::ClaudeCode => &["oauth:anthropic"],
             Self::Antigravity => &["antigravity:google"],
-            Self::OpenCode => &["apikey:opencode-zen"],
-            Self::Pi => &[],
+            Self::OpenCode | Self::Pi => &[],
         }
     }
 

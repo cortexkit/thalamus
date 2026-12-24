@@ -88,7 +88,7 @@ async fn opencode_is_installed_with_its_four_sign_in_plugins() {
     let before = row(&rig).await;
     assert_eq!(
         before,
-        json!({"harness": "opencode", "sign_ins": ["apikey:opencode-zen"], "can_install": true,
+        json!({"harness": "opencode", "sign_ins": [], "can_install": true,
             "state": "not_installed", "download_bytes": total})
     );
 
@@ -130,7 +130,7 @@ async fn opencode_is_installed_with_its_four_sign_in_plugins() {
     let folder = rig.path("harnesses/opencode").join(FIRST);
     assert_eq!(
         ready,
-        json!({"harness": "opencode", "sign_ins": ["apikey:opencode-zen"], "can_install": true,
+        json!({"harness": "opencode", "sign_ins": [], "can_install": true,
             "state": "ready", "source": "thalamus", "path": folder.join("package/bin/opencode"),
             "version": "2.6.7", "label": "verified", "update_available": false})
     );
@@ -428,7 +428,7 @@ async fn a_persons_own_opencode_only_needs_the_sign_in_plugins() {
     let plugins = nothing["download_bytes"].as_u64().unwrap() - program;
     assert_eq!(
         before,
-        json!({"harness": "opencode", "sign_ins": ["apikey:opencode-zen"], "can_install": true,
+        json!({"harness": "opencode", "sign_ins": [], "can_install": true,
             "state": "not_installed", "source": "person", "path": path, "version": "2.99.0",
             "label": "not_verified_yet", "update_available": false, "download_bytes": plugins})
     );
@@ -444,7 +444,7 @@ async fn a_persons_own_opencode_only_needs_the_sign_in_plugins() {
     let ready = ended(&rig).await;
     assert_eq!(
         ready,
-        json!({"harness": "opencode", "sign_ins": ["apikey:opencode-zen"], "can_install": true,
+        json!({"harness": "opencode", "sign_ins": [], "can_install": true,
             "state": "ready", "source": "person", "path": path, "version": "2.99.0",
             "label": "not_verified_yet", "update_available": false})
     );

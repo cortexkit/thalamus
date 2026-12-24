@@ -1,46 +1,15 @@
 use super::*;
-use DiscoverableHarness::{Antigravity, ClaudeCode, OpenCode};
+use DiscoverableHarness::{Antigravity, ClaudeCode};
 
-const ON: Hosted = Hosted {
-    antigravity: true,
-    opencode: true,
-};
-const OFF: Hosted = Hosted {
-    antigravity: false,
-    opencode: false,
-};
-
-fn zen() -> ListedCredential {
-    ListedCredential {
-        id: "apikey:opencode-zen".into(),
-        credential_type: "apikey".into(),
-        categories: vec!["llm-provider".into()],
-        auth_method: Some("apikey".into()),
-        provider_ids: vec!["opencode".into()],
-        state: "active".into(),
-        operations: vec!["read".into()],
-        ..ListedCredential::default()
-    }
-}
+const ON: bool = true;
+const OFF: bool = false;
 
 #[test]
-fn only_an_opencode_zen_key_needs_opencode() {
-    let needs = |row: ListedCredential, hosted| SignIns::of(&[row], hosted).need(OpenCode);
-    assert!(needs(zen(), ON));
-    let mut second = zen();
-    second.id = "apikey:opencode-zen:work".into();
-    assert!(needs(second, ON));
-    assert!(!needs(zen(), OFF), "config.json names it, or it is off");
-    let mut other = zen();
-    other.id = "apikey:opencode-zenith".into();
-    let mut gone = zen();
-    gone.state = "needs_login".into();
-    for row in [other, gone, claude(), antigravity()] {
-        assert!(!needs(row, ON));
-    }
-    // A file of an earlier build says nothing of OpenCode.
-    let old = format!(r#"{{"at_ms":{NOW},"claude-code":true,"antigravity":true}}"#);
-    assert!(!read(old.as_bytes(), NOW).unwrap().need(OpenCode));
+fn what_an_earlier_build_noted_of_opencode_is_passed_over() {
+    let old =
+        format!(r#"{{"at_ms":{NOW},"claude-code":true,"antigravity":false,"opencode":true}}"#);
+    let read = read(old.as_bytes(), NOW).unwrap();
+    assert!(read.need(ClaudeCode) && !read.need(DiscoverableHarness::OpenCode));
 }
 
 const NOW: u64 = 1_800_000_000_000;

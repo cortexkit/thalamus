@@ -323,7 +323,7 @@ impl Own {
     }
 
     /// Whether a person's request or removal has decided [`Self::needed`].
-    pub(crate) fn decided(&self) -> Option<bool> {
+    fn decided(&self) -> Option<bool> {
         state(&self.root).needed
     }
 

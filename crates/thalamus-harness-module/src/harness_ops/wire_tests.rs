@@ -186,7 +186,7 @@ async fn harness_management_decodes_mutations_before_confirmation_and_never_prom
             "can_install":true},
             {"harness":"antigravity", "state":"not_installed", "sign_ins":["antigravity:google"],
             "can_install":true},
-            {"harness":"opencode", "state":"not_installed", "sign_ins":["apikey:opencode-zen"],
+            {"harness":"opencode", "state":"not_installed", "sign_ins":[],
             "can_install":false},
             {"harness":"pi", "state":"not_installed", "sign_ins":[], "can_install":false},
         ]}})

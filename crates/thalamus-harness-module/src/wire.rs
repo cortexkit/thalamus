@@ -1783,12 +1783,16 @@ async fn run_inner(
         let phase_started = tokio::time::Instant::now();
         let claude_code = match (&runner, &ledger, claude_code) {
             (Some(runner), Some(ledger), Some(host)) if start_error.is_none() => {
-                let hosted = crate::harness_sign_ins::Hosted {
-                    antigravity: config.hosts_antigravity(),
-                    opencode: config.finds_opencode2,
-                };
-                match start_claude_code(runner, ledger, host, resolver.clone(), &programs, hosted)
-                    .await
+                let antigravity_on = config.hosts_antigravity();
+                match start_claude_code(
+                    runner,
+                    ledger,
+                    host,
+                    resolver.clone(),
+                    &programs,
+                    antigravity_on,
+                )
+                .await
                 {
                     Ok(started) => Some(started),
                     Err(error) => {
@@ -2240,7 +2244,7 @@ async fn start_claude_code(
     host: Arc<crate::claude_code::host::ClaudeCodeHost>,
     resolver: Arc<dyn cortexkit_claustrum_client::CredentialResolver>,
     programs: &Arc<crate::harness_programs::Programs>,
-    hosted: crate::harness_sign_ins::Hosted,
+    antigravity_on: bool,
 ) -> Result<ClaudeCode, Error> {
     use crate::claude_code::{gateway, mcp};
     let server = mcp::Server::new();
@@ -2277,7 +2281,7 @@ async fn start_claude_code(
                 let host = catalog_host.clone();
                 async move { host.unserved_models().await }
             },
-            move |rows| crate::harness_sign_ins::listed(&root, rows, hosted),
+            move |rows| crate::harness_sign_ins::listed(&root, rows, antigravity_on),
         ),
         _program: programs.follow(harness),
     })
