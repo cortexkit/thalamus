@@ -242,8 +242,17 @@ struct Harness {
     stopped: Mutex<Vec<String>>,
     /// Whether a turn runs there.
     busy: AtomicBool,
-    /// What happens the next time messages are read by their ids.
+    /// What happens the next time a message is read by its id.
     on_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Harness {
+    fn before_read(&self) {
+        let happens = self.on_read.lock().unwrap().take();
+        if let Some(happens) = happens {
+            happens();
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -337,6 +346,7 @@ impl Host for Harness {
         session: &SessionId,
         mid: &str,
     ) -> Result<Option<Box<serde_json::value::RawValue>>, ReadError> {
+        self.before_read();
         self.rows.message(key, session, mid).await
     }
     async fn transcript_rows(
@@ -345,9 +355,7 @@ impl Host for Harness {
         session: &SessionId,
         mids: &[&str],
     ) -> Result<std::collections::HashMap<String, Value>, ReadError> {
-        if let Some(happens) = self.on_read.lock().unwrap().take() {
-            happens();
-        }
+        self.before_read();
         let rows = self.rows.transcript_rows(key, session, mids).await?;
         let saved = rows
             .iter()
@@ -815,7 +823,11 @@ fn started(
     // The host asks how the chat names its steps before this write, when it launches the agent,
     // and again at every later start.
     let names = || rig.runner.step_names(&intent.destination, intent.id);
-    let expected = StepNames::after_border(intent.id);
+    // Only behind closed messages can another conversation of the chat have the same steps.
+    let expected = match &intent.border {
+        Some(border) if border.ordinal > 0 => StepNames::after_border(intent.id),
+        _ => StepNames::plain(),
+    };
     assert_eq!(names().unwrap(), expected, "before the start is recorded");
     rig.runner
         .store

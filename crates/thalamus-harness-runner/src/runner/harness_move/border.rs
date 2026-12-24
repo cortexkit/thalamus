@@ -25,6 +25,17 @@ pub(super) fn is_start(border: &Border) -> bool {
     border.ordinal == 0
 }
 
+/// How the steps of the new Antigravity conversation `id` are named when the chat's messages in
+/// use begin after message `closed`. Only a chat with closed messages can have others with the
+/// same step numbers.
+pub(super) fn step_names_after(closed: u64, id: uuid::Uuid) -> StepNames {
+    if closed == 0 {
+        StepNames::plain()
+    } else {
+        StepNames::after_border(id)
+    }
+}
+
 /// Where the messages in use begin after `parts`, which can be none.
 pub(super) fn after_parts(parts: &[SealedPart]) -> Border {
     parts.last().map_or_else(start, |last| last.through.clone())
@@ -141,20 +152,17 @@ impl Runner {
         session_ref: &str,
         conversation: uuid::Uuid,
     ) -> Result<StepNames, crate::runner::Error> {
-        let after_border = self.store.read(session_ref, |tx| {
+        let border = self.store.read(session_ref, |tx| {
             if tx.session::<SessionRecord>()?.is_some() {
-                return Ok(tx.border()?.is_some());
+                return tx.border();
             }
             // The first start of a moved chat launches the agent before the chat has a record
             // of its own. Until then the move that staged the chat knows its border.
-            Ok(super::state::at_destination(tx.tx, session_ref)?
-                .is_some_and(|staged| staged.intent.border.is_some()))
+            let staged = super::state::at_destination(tx.tx, session_ref)?;
+            Ok(staged.and_then(|staged| staged.intent.border))
         })?;
-        Ok(if after_border {
-            StepNames::after_border(conversation)
-        } else {
-            StepNames::plain()
-        })
+        let closed = border.map_or(0, |border| border.ordinal);
+        Ok(step_names_after(closed, conversation))
     }
 
     /// The number just before the session's first own message: 0, or its border's. A host

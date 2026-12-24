@@ -312,11 +312,7 @@ impl<'a, W: Write> Destination<'a, W> {
                 .map_err(unavailable)?,
             )),
             Direction::ToAntigravity => {
-                let names = if list.detailed() {
-                    StepNames::after_border(target.id)
-                } else {
-                    StepNames::plain()
-                };
+                let names = border::step_names_after(list.first - 1, target.id);
                 let steps = agy::Steps::new(out, list, source.harness == OPENCODE2);
                 Ok(Self::Antigravity(steps.named(names)))
             }
@@ -1263,7 +1259,7 @@ impl Runner {
                 };
                 let file = tempfile::NamedTempFile::new().map_err(unavailable)?;
                 std::fs::write(file.path(), &bytes).map_err(unavailable)?;
-                let staged = self.staged_rows(direction, target.id, file.path())?;
+                let staged = self.staged_rows(border, direction, target.id, file.path())?;
                 let (mut list, rows) = self
                     .sealed_list(
                         &Chat::here(reference, &head),
@@ -1778,7 +1774,8 @@ impl Runner {
         };
         files::persist(file, &files.staged_file)?;
         let messages = if let Some(border) = border {
-            let staged = self.staged_rows(intent.direction(), intent.id, &files.staged_file)?;
+            let staged =
+                self.staged_rows(border, intent.direction(), intent.id, &files.staged_file)?;
             let (sealed, rows) = self
                 .sealed_list(
                     chat,
@@ -2301,10 +2298,11 @@ impl Runner {
         Ok((sealed, rows))
     }
 
-    /// The staged messages of a move after a border as the destination's harness will serve
+    /// The staged messages of a move after `border` as the destination's harness will serve
     /// them, in its order. `id` names the new conversation.
     fn staged_rows(
         &self,
+        border: &Border,
         direction: Direction,
         id: Uuid,
         path: &std::path::Path,
@@ -2330,7 +2328,7 @@ impl Runner {
                 }
             }
             Direction::ToAntigravity => {
-                let names = StepNames::after_border(id);
+                let names = border::step_names_after(border.ordinal, id);
                 serde_json::Deserializer::from_reader(open()?)
                     .into_iter()
                     .zip(0..)
