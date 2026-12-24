@@ -2,7 +2,7 @@
 
 Thalamus (Third-Party Harnesses) runs `ck-thalamus-harness` as the daemon module
 `thalamus-harness`, which hosts
-OpenCode 2 sessions, Pi heads and Claude Code sessions. The subconscious daemon starts
+OpenCode 2 sessions, Pi heads, Claude Code and Antigravity sessions. The subconscious daemon starts
 the module with `--subc <connection-file>`. Operators run the other commands below
 directly. Some work offline; `harness`, `restore-agents`, `retention-apply`, `harness-move`,
 and `repair-hidden-pi-replies --connection` contact the running module.
@@ -80,8 +80,8 @@ passes. Only the offline command runs `quick_check`. Take a backup before applyi
 kept under its holder may keep running: if Pi changes a reply in the window meanwhile, the
 window check fails and nothing is written.
 
-The module has one mode. It runs a host only if it is both enabled in the user
-settings and installed by the deployment file (§2.1).
+The module has one mode. It runs a host only if it is enabled in the user settings and
+there is a program for it (§2.1).
 
 ### Offline diagnostics
 
@@ -95,6 +95,7 @@ paths if you invoke the module's `doctor check` command directly.
 | `store.in_use` | A database has a SQLite write-ahead log or shared-memory file, so doctor skipped it. |
 | `store.missing` | The main database is absent, as it is before the first start. |
 | `store.schema_ahead` | The main or payer database was upgraded by a newer release; this build cannot use that schema. |
+| `store.unreadable` | The main or payer database is damaged, or could not be read. `reason` is `damaged` or `not_readable`. The other checks still run. |
 | `settings.invalid` | User settings break a rule the module checks in addition to the declared settings schema. |
 | `deployment.none` | No agent program was set up on this computer yet: the install file is absent, no agent ever ran, and no sign-in is known to need one. |
 | `host.not_installed` | Claude Code or Antigravity is switched on, isn't on this computer, and no sign-in is known to need it. The text names the command that installs it. |
@@ -145,10 +146,13 @@ containers. See the [rollback note](deploy-and-rollback.md#agent-moves-and-backu
 ### 2.1 Configuration
 
 The module reads two files at start: user settings choose how it runs, and the
-deployment file describes what is installed. A host runs only when its `enabled`
-setting is `true` and the deployment file has its section. HELLO still advertises
-all supported harnesses, but a send naming a disabled or uninstalled harness is
-refused as `invalid_params {field: "harness"}`.
+deployment file describes what is installed. OpenCode 2 and Pi run only when their
+`enabled` setting is `true` and the deployment file has their section. Claude Code and
+Antigravity need only the setting: without a section, the module runs the copy it finds on
+this computer, the person's own or one it installed. HELLO still advertises all supported
+harnesses, but a send naming a harness that is disabled, or that has neither a section nor
+this search, is refused as `invalid_params {field: "harness"}`. When the search finds no
+usable copy, the send is refused as `harness_not_installed` or `harness_broken`.
 
 #### User settings
 
@@ -173,10 +177,10 @@ settings are approved.
 | Setting | Meaning | Default |
 |---|---|---|
 | `carry_containment` | Keep eligible held hosts across a module restart. | `true` |
-| `payer.declare` | Session declarations, from `claude_code`, `opencode`, `pi`, without repeats. | `["claude_code", "opencode", "pi"]` |
-| `opencode2.enabled`, `pi.enabled`, `claude_code.enabled` | Allow the module to run the host when it is installed. | `true` |
+| `payer.declare` | Session declarations, from `antigravity`, `claude_code`, `opencode`, `pi`, without repeats. | `["antigravity", "claude_code", "opencode", "pi"]` |
+| `opencode2.enabled`, `pi.enabled`, `claude_code.enabled`, `antigravity.enabled` | Allow the module to run the host when it is installed. | `true` |
 | `opencode2.fork_tools`, `pi.fork_tools`, `claude_code.fork_tools`, `antigravity.fork_tools` | Expose the host's fork tools. | `true` |
-| `opencode2.worker_server` | Place eligible new worker sessions on a separate OpenCode 2 server. | `false` |
+| `opencode2.worker_server` | Place eligible new worker sessions on a separate OpenCode 2 server. | `true` |
 | `opencode2.drain_max_minutes`, `pi.drain_max_minutes` | Minutes to drain a host before replacing it (integer from 0 through 60). | `10` |
 | `pi.sessions_max` | Maximum number of on-demand Pi processes (positive integer). Listed heads do not count. At the limit the supervisor parks the longest-idle eligible process, or refuses the new start as retryable when none can be parked. | `6` |
 | `pi.idle_stop_minutes` | Idle minutes before parking and stopping an on-demand Pi (positive integer). An active run, held message or reservation prevents idling out. The next send starts Pi on the same journal. | `2` |
@@ -239,7 +243,7 @@ including an empty list. Otherwise the module uses the providers named by
 login, OpenCode gets no provider override. An explicitly listed provider without a
 matching login stays in the list and is reported as a warning.
 
-`opencode2.worker_server` defaults to `false`. When enabled, a first send with a
+`opencode2.worker_server` defaults to `true`. While it is enabled, a first send with a
 non-head scope stamp can start a new session on the workers server. Explicit
 `harness.host_start` operations still use the heads server. Existing sessions keep
 their recorded server even if the setting is turned off. See the [rollback
@@ -254,7 +258,7 @@ expansion tokens.
 
 The module reads `config.json` in its data folder, or the file named by
 `THALAMUS_HARNESS_CONFIG`. The deployment writes this file; it is not a user settings
-layer. A missing file means no host is installed. The format-2 file has only these keys:
+layer. A missing file means that OpenCode 2 and Pi aren't installed. The format-2 file has only these keys:
 
 | Key | Meaning |
 |---|---|
@@ -272,8 +276,9 @@ layer. A missing file means no host is installed. The format-2 file has only the
 | `pi.plugins` | Ordered list of absolute sign-in package folders for hosted heads and on-demand Pi. An empty list loads none; an omitted list uses the legacy Anthropic fallback (§3.2). |
 | `pi.hosted_heads.loader`, `pi.hosted_heads.node`, `pi.hosted_heads.pi` | The loader folder, Node binary's folder, and Pi entry point (executable on Unix, npm `cli.js` on Windows) for hosted heads (§3.2). |
 | `pi.hosted_heads.cache_policy`, `pi.hosted_heads.env` | Cache policy providers and deployment variables for hosted heads. |
-| `claude_code.executable`, `claude_code.version` | The Claude Code executable and version. Required in the `claude_code` section. |
+| `claude_code.executable`, `claude_code.version` | The Claude Code executable and version. Required in the `claude_code` section, which is optional. |
 | `claude_code.plugin` | Absolute path to the Claude Code plugin folder containing `hooks/hooks.json`. A missing or invalid plugin path leaves the module's other hosts available, but Claude Code sessions are refused. |
+| `antigravity.executable`, `antigravity.version`, `antigravity.enabled` | The Antigravity executable and version, required in the `antigravity` section, which is optional. `enabled` is off by default here: a section without `"enabled": true` keeps Antigravity off, also when a copy is on this computer. |
 
 Unknown deployment keys are refused. The OpenCode 2 server runs with a private home,
 configuration and temporary folder, with project configuration and external skills

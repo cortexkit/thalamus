@@ -1,368 +1,301 @@
 # Third-Party Harnesses
 
-Third-Party Harnesses lets CortexKit run agent sessions inside coding harnesses that CortexKit does not own: OpenCode 2, Pi, Claude Code and Antigravity. CortexKit decides what each session sees (its system text, tools, model and context management), and the harness runs the model loop. The module itself is a program called Thalamus, which runs under the CortexKit service as the module `thalamus-harness`.
+Third-Party Harnesses lets the chats of your Fonsos and Projects run in Claude Code, Google's Antigravity, OpenCode or Pi. You write in the Alfonso app as always. CortexKit starts the program a chat needs, gives it the chat's instructions and tools, and shows its answers in the app.
 
-## What it does
+## What you need
 
-For you, the module turns an installed harness into a place where CortexKit's agents can work. It starts the harness when a session needs it, hands it each message you or another agent send, and serves the conversation back to the apps. Every model request the harness makes follows the session's plan: the harness's own system text, built-in tools and automatic compaction are switched off, and if the module can't plan a request, the request is refused rather than sent with the harness's own material in its place.
+- **A Claude plan runs in Claude Code.** The program has to be on the computer where CortexKit runs.
+- **An Antigravity plan runs in Antigravity.** The same goes for this program.
+- **OpenCode and Pi** run only if CortexKit was set up with them on your computer. CortexKit doesn't pick up a copy you installed yourself, and `ck harness install` doesn't install them.
 
-It also:
+If you use none of these, you need nothing from this page. Chats that run in Model Runner work without these programs.
 
-- keeps each session's context in shape with Context and Memory Manager (Magic Context), which decides what to summarize or drop as a conversation grows;
-- takes the account for each run from AI Model Routing and the Credential Vault, so a harness never needs its own copy of a provider key;
-- answers quick questions about an agent's conversation without adding them to it;
-- declares sessions for billing, so their usage is counted;
-- backs up each agent head's history, so it can be rebuilt or moved to another computer;
-- keeps OpenCode 2 and hosted Pi running across a module restart, when that is allowed, so work in flight isn't cut.
+If you already have Claude Code or Antigravity, CortexKit finds your copy and uses it. If you don't, CortexKit can install one for you.
 
-Several CortexKit modules work with it. Agent Coordination sends each session its plan and turns, and supplies the plan for a Pi head when it attaches. Context and Memory Manager manages each session's context. AI Model Routing chooses the account for each run, and the Credential Vault holds the credentials. Tool providers serve the tools a plan names, and Model Catalog tells the module each model's limits and how it treats its prompt cache. Spending Tracker reads the sessions to count usage. Backup and Restore keeps the backups of agent heads' history, and Agents and Projects moves heads between computers.
+In Antigravity chats you can send photos, ask side questions and use the `/` commands. They also take a limit on the length of a reply and tasks without tools. A side question is a quick question about a chat that isn't added to it. A Pi chat is gone as soon as you delete it.
 
-## How to use it
+## See, install and remove the programs
 
-### Turn a harness on or off
+Run these commands in a terminal on the computer where CortexKit runs.
 
-A harness runs only when it is both installed and enabled in the module's settings, and all four are enabled by default. Claude Code needs no deployment: the module runs the copy it finds on this computer, or one it installed itself. The other three run only when your CortexKit deployment names them. To stop CortexKit from starting one of them, set its `enabled` setting to `false` in `<config home>/cortexkit/thalamus-harness.jsonc`, where `<config home>` is `$XDG_CONFIG_HOME`, or `~/.config` when that is unset:
+**See what is there:**
 
-```json
-{
-  "claude_code": { "enabled": false }
-}
+```sh
+ck harness status
 ```
 
-Changes take effect when the module restarts. A missing file, or `{}`, uses every default, and any setting you leave out keeps its default. Unknown fields and explicit `null` values are refused.
+It prints one line for each program, for example:
 
-When your computer requires settings approval (it carries an approval stamp), a changed settings file applies only after you approve it on your approving device. Until then the last approved settings stay in force.
+```text
+Claude Code 2.1.357: found on this computer
+Antigravity: not installed. To install it, run `ck harness install antigravity`.
+```
 
-Enabling a harness doesn't install it. A session that names a harness that is disabled or not installed is refused.
+**Install Claude Code or Antigravity:**
 
-### Give a harness extra environment variables
+```sh
+ck harness install claude-code
+ck harness install antigravity
+```
 
-OpenCode 2 and Pi can each get extra, non-secret environment variables:
+CortexKit asks you to confirm that it's you, then downloads the program and shows how far it is. Claude Code comes from npm and is about 160 MB; Antigravity comes from Google's release on GitHub and is about 100 to 130 MB. CortexKit installs only a version on a list it has signed, and throws a download away if it isn't exactly the listed file. A copy of your own that works is left as it is, and nothing is downloaded.
+
+If you press Ctrl-C, only the command ends. The install goes on, and `ck harness status` shows how far it is.
+
+**Remove the copy that CortexKit installed:**
+
+```sh
+ck harness remove claude-code
+ck harness remove antigravity
+```
+
+A copy you installed yourself stays. If chats are still using CortexKit's copy, end them first. You can still read old chats after the program is gone.
+
+## After you sign in to Claude or Antigravity
+
+Signing in to CortexKit gives it your plan. It doesn't install the program that the plan runs in. So after your first sign-in:
+
+1. Run `ck harness status`.
+2. If the program is missing, install it with the command that the line names.
+3. Send your message. You don't need to restart anything.
+
+You don't need to sign in again inside Claude Code or Antigravity. If you forget the program, `ck doctor` tells you a few minutes after the sign-in that your plan needs it.
+
+## If a chat says that its program is missing or broken
+
+Your message wasn't sent, and your chat is still there. Run `ck harness status` and do what its line says:
+
+- **"not installed"**: install the program with the command in the line.
+- **"it can't be started"** or **"this version doesn't work with CortexKit"**: run the command in the line. CortexKit then installs a copy of its own and uses it while yours doesn't work. If the line has no command, install or update that program yourself.
+- **"the last install didn't work"**: the line says why, for example that the disk is full, and what to do.
+
+Then send the message again. The chat goes on where it was.
+
+## Settings
+
+In the Alfonso app: Settings, then Third-Party Harnesses. Every setting has a default that works, so you don't have to change anything. A change applies when Third-Party Harnesses restarts, which the CortexKit service does after you save it. If your computer asks you to approve changes to settings, the change waits for your approval.
+
+The name in each heading is the setting's name in the settings file. [For developers](#for-developers) says where that file is.
+
+### `/claude_code`
+
+Settings for chats in Claude Code. While Claude Code is switched off, the app hides the other one and keeps its value.
+
+### `/claude_code/enabled`
+
+Whether CortexKit may run Claude Code. Switched off, chats that need it are refused. Default: on.
+
+### `/claude_code/fork_tools`
+
+Whether a side question about a Claude Code chat may look things up with tools that only read. Default: on.
+
+### `/antigravity`
+
+Settings for chats in Antigravity. While Antigravity is switched off, the app hides the other one and keeps its value.
+
+### `/antigravity/enabled`
+
+Whether CortexKit may run Antigravity. Switched off, chats that need it are refused. Default: on.
+
+### `/antigravity/fork_tools`
+
+Whether a side question about an Antigravity chat may look things up with tools that only read. Default: on.
+
+### `/opencode2`
+
+Settings for chats in OpenCode. They matter only if CortexKit was set up with OpenCode. While OpenCode is switched off, the app hides the others and keeps their values.
+
+### `/opencode2/enabled`
+
+Whether CortexKit may run OpenCode. Switched off, its running chats are stopped and new ones refused. Default: on.
+
+### `/opencode2/fork_tools`
+
+Whether a side question about an OpenCode chat may look things up with tools that only read. Default: on.
+
+### `/opencode2/worker_server`
+
+Whether the helpers that work for a Fonso run apart from your main chats, in an OpenCode of their own. Chats that exist already stay where they are. Default: on.
+
+### `/opencode2/drain_max_minutes`
+
+How many minutes OpenCode may finish its current work before CortexKit replaces it, for example after an update. With 0, it is replaced at once. Default: 10. Allowed: 0 to 60.
+
+### `/opencode2/enabled_providers`
+
+Which model providers OpenCode offers, in your order, for example `["anthropic"]`. Without this setting, it offers those you have signed in to. Default: not set. Allowed: provider names in lowercase letters, digits and hyphens, each only once.
+
+### `/opencode2/env`
+
+Extra environment variables for OpenCode, for example `{"TZ": "UTC"}`. Never put a password or key here; names that look like one are refused. Default: none.
+
+### `/pi`
+
+Settings for chats in Pi. They matter only if CortexKit was set up with Pi. While Pi is switched off, the app hides the others and keeps their values.
+
+### `/pi/enabled`
+
+Whether CortexKit may run Pi. Switched off, its running chats are stopped and new ones refused. Default: on.
+
+### `/pi/fork_tools`
+
+Whether a side question about a Pi chat may look things up with tools that only read. Default: on.
+
+### `/pi/sessions_max`
+
+How many Pi programs CortexKit starts for chats at the same time. When all are taken, it stops the one that has been idle longest; its chat goes on with your next message. A lower number needs less memory. Default: 6. Allowed: 1 or more.
+
+### `/pi/idle_stop_minutes`
+
+After how many minutes without work CortexKit stops a chat's Pi to free memory. Your next message starts it again. Default: 2. Allowed: 1 or more.
+
+### `/pi/drain_max_minutes`
+
+How many minutes Pi may finish its current work before CortexKit replaces it, for example after an update. With 0, it is replaced at once. Default: 10. Allowed: 0 to 60.
+
+### `/pi/env`
+
+Extra environment variables for Pi, for example `{"TZ": "UTC"}`. Never put a password or key here; names that look like one are refused. Default: none.
+
+### `/carry_containment`
+
+Whether OpenCode and Pi keep working while Third-Party Harnesses restarts, for example during an update. Switched off, they stop, and a cut answer goes on after the restart where that is possible. Claude Code and Antigravity always stop for a restart. Default: on.
+
+### `/payer`
+
+Settings for how the use of these programs is counted.
+
+### `/payer/declare`
+
+The programs whose chats are announced to the usage count. It doesn't switch a program on or off. Default: all four, `["antigravity", "claude_code", "opencode", "pi"]`.
+
+## Privacy
+
+**On your computer.** Chats are kept on the computer where CortexKit runs, in files that only your user account can open. What you write goes to the provider of the model that answers, as in every chat. CortexKit gives these programs folders and settings of their own, so your own Claude Code or Antigravity chats and settings stay as they are.
+
+**Your sign-in.** It is kept in Credential Vault. Claude Code and Antigravity never get it: CortexKit adds it to each request on its way to the provider. OpenCode and Pi have a part of CortexKit inside them that asks Credential Vault for access while they work. CortexKit writes no password or key into their settings.
+
+**Backup.** If CortexKit's backup is on, it covers your Fonsos' chats in Claude Code, OpenCode and Pi, so they can be restored or moved to another computer. It doesn't cover the messages of Antigravity chats, the chats of a Fonso's helpers, or the programs themselves, which you install again.
+
+**What the programs may do.** The tools of a chat run with the rights of your user account. CortexKit gives a chat only the tools meant for it, but it doesn't lock the programs away from the rest of your computer.
+
+## Troubleshooting
+
+Start with this command, on the computer where CortexKit runs:
+
+```sh
+ck doctor
+```
+
+It checks CortexKit and says what is wrong and what to do. It also works while CortexKit doesn't run. If it asks you to send a report, look through the report first.
+
+**All chats in these programs are refused, and each one says the same sentence.** Something keeps Third-Party Harnesses from starting, and the sentence says what. It starts by itself soon after the cause is gone, so you don't need to restart anything:
+
+- **A setting has a value that CortexKit doesn't accept:** put it right in Settings.
+- **It waits for the Credential Vault:** unlock it.
+- **The disk is full, or your account can't open its data:** free some space, or give your account the rights to the folder.
+- **A newer version last used this computer's chats:** update CortexKit again.
+
+**A chat asks you to sign in.** The account's sign-in has ended. Sign in again in the Alfonso app, then send the message again.
+
+**An answer stopped when CortexKit restarted.** The chat waits, then goes on by itself. If it was just using a tool, or if the wait lasts longer than an hour, the answer ends instead. Send your message again.
+
+**Installing a program doesn't work.** The command says why. For a failed download, check the internet connection and run it again. For a full disk, free some space first.
+
+**Claude Code or OpenCode is refused on a computer that a company manages.** The company's own rules for these programs can prevent what CortexKit needs. `ck doctor` says so, and whoever manages the computer can change it.
+
+**A Pi chat is refused because too many are running.** Wait until one has finished, or raise "Concurrent Pi sessions" in Settings.
+
+## For developers
+
+The module behind this page is a program called Thalamus. It runs under the CortexKit service as the module `thalamus-harness`; its program is `ck-thalamus-harness`. The [module surface](https://github.com/cortexkit/thalamus/blob/main/docs/module-surface.md) describes it in full.
+
+### How a session runs
+
+CortexKit decides what each session sees (its system text, tools, model and context), and the harness runs the model loop. The harness's own system text, built-in tools and automatic compaction are switched off. A model request the module can't plan is refused, never sent with the harness's own material in its place.
+
+- Agent Coordination sends each session its plan and turns. Context and Memory Manager decides what to summarize or drop as a conversation grows. AI Model Routing chooses the account for each run; when it doesn't answer, the module never picks an account itself.
+- The plan's tools run through the providers that serve them, and write tools are never available to a side question.
+- A side question is answered against the request the agent had sent when the question was prepared, so that the provider can serve it from its prompt cache. That request is saved on disk, in the OpenCode 2 server's state folder or beside a Pi or Claude Code session's files. Treat those files like the conversation itself.
+- A run whose model step is cut by a restart keeps its identity, waits with reason `restart`, and continues from the stored history without the half-written reply. If the host had already finished the turn, the run ends from that history. It ends `interrupted` when a tool call was in flight, when the same step was cut three times (`restart_loop`), or after an hour (`restart_expired`).
+
+### Where the programs come from
+
+A harness runs only if its `enabled` setting is `true` and there is a program for it. For OpenCode 2 and Pi, that is the program named in the deployment file, `config.json` in the module's data folder. For Claude Code and Antigravity, a section in that file is optional. A section that is there wins, and has to name a supported version.
+
+Without a section, each start of a process takes the first usable copy: the person's own, on `PATH`, then in `~/.local/bin`, then in `/opt/homebrew/bin` and `/usr/local/bin` (on Windows `%LOCALAPPDATA%\Programs\claude-code` or `\antigravity`), then the one that `ck harness install` put into the module's data folder. A copy that the signed version list calls broken is skipped. With no usable copy, a message is refused with `harness_not_installed` or `harness_broken`, before anything is recorded.
+
+### Supported versions
+
+- **OpenCode 2:** 2.5.1 for new Linux deployments and rollback. 2.6.0 to 2.6.7 can be staged explicitly.
+- **Pi:** 1.11.0, with 1.10.0 for rollback. 1.9.1, 1.9.0, 1.8.0, 1.7.0, 1.6.1 and 1.6.0 are still accepted. Pi 1.11.0 needs Node 22.19 or newer.
+- **Claude Code:** the pin is 2.1.357, with 2.1.356 for rollback. A deployment can also name one of the older releases that this build lists, back to 2.1.330.
+- **Antigravity:** a deployment names 1.6.1, or 1.5.32 or 1.5.29 for rollback.
+
+### OpenCode 2
+
+Sessions share one server, except that new worker sessions get a server of their own (`opencode2.worker_server`), which starts when needed and stops after two idle minutes. A session stays on the server it started on. Each server runs with a private home, configuration, data and temporary folder, with project configuration and external skills switched off. A model chosen in OpenCode's own interface is honoured.
+
+Both servers keep attachments inline and disable OpenCode 2.6's built-in Claude context cap, so the model catalog decides. Thalamus does not select OpenCode's `persistent` model variant. OpenAI Responses images add `detail: "auto"` on the supported 2.6 releases; that does not apply to Chat Completions. In 2.6.4, Chat Completions can place a filename before media from a tool result.
+
+A listed provider with no matching sign-in stays in `opencode2.enabled_providers`, and the module logs a warning. An empty list is allowed. When a configured sign-in fails at the server's start, health names it, its provider and method, until a later start without failures. A server that hasn't answered for 120 seconds is kept running and named degraded on health, because stopping it would end every session's turn. Disable the module and enable it again to recover.
+
+### Pi
+
+Pi runs headless, one process per session. When the deployment configures hosted heads, the module starts Pi on demand for a session, and its next message starts it again on the same session journal. A session that needs a new process is refused with `pi_sessions_not_configured` without that configuration. An invalid shared agent folder degrades health with `pi_sessions_agent_invalid`, and new starts are refused until it is repaired.
+
+Heads listed by an operator start with the module and don't count for `pi.sessions_max`. One that exits is started again after one second, waiting longer each time while starts keep failing, up to a minute. The session file must be a Pi session file whose header names a working directory. The head's agent folder, `pi-heads/<name>/agent/` in the module's data folder, must already exist, with:
+
+- a `settings.json` that switches Pi's compaction and cache warming off (`"compaction": {"enabled": false}` and `"cacheWarming": "off"`);
+- an `auth.json` with anthropic-auth's vault placeholder as its `anthropic` entry and no credentials. The only other entries allowed are the exact non-secret placeholders that Antigravity writes for `google` and Claustrum Auth writes for its supported Pi providers.
+
+When a head's chat is released, the module stops its Pi, keeps the session file as it is, and doesn't start the head again until the chat is adopted again. `pi-head list` names such a head; use `pi-head remove` to unlist it.
+
+A name is up to 40 lowercase letters, digits, `-` and `_`, starting with a letter or digit. `pi-head add` refuses a head that isn't like this, naming the file and setting. The sign-in packages come from `pi.plugins` in the deployment file. Only if that list is missing does the module look for exactly one `@cortexkit/pi-anthropic-auth` in `~/.pi/agent/settings.json`; without it, Pi doesn't start.
+
+### Claude Code
+
+Each session runs as its own headless `claude -p` process, with a private configuration folder and no user or project settings. Every model request goes through a gateway in the module, which fetches the run's credential from Credential Vault just before forwarding it, keeps it in memory for at most 60 seconds, and sends it in place of Claude Code's own key. Sessions can use Anthropic models, through a subscription or through a company gateway account that serves them. Processes stop on every module restart and start again on their session file.
+
+### Antigravity
+
+Antigravity runs as a session-scoped agent over the Agent Client Protocol (ACP). The module's gateway builds each model request from the session's compacted context and forwards it to Google's Cloud Code backend. Tools are served over the Model Context Protocol (MCP); `session.plan_view` lists those of the plan in effect in the order of the latest forwarded planner request, when one is available. Signing in inside Antigravity is not available.
+
+After a change of release, in either direction, an existing chat goes on under the new one. Before the module starts the agent, it reads the chat's newest stored steps with the new release and compares them with its own record. If they differ, it refuses the start and logs which step differs.
+
+### Settings file
+
+The settings are in `<config home>/cortexkit/thalamus-harness.jsonc`, where `<config home>` is `$XDG_CONFIG_HOME`, or `~/.config` when that is unset:
 
 ```json
 {
+  "claude_code": { "enabled": false },
   "pi": { "env": { "TZ": "UTC" } }
 }
 ```
 
-Don't use this for credentials: names that look like credentials are refused, and so are variables that select executable code, belong to the launcher or name vault connections.
+- A missing file, or `{}`, uses every default, and a setting left out keeps its default. Unknown fields and explicit `null` values are refused.
+- An invalid settings or deployment file leaves the module degraded: it starts no host and refuses runner requests until the file is corrected, and then starts by itself within a few seconds. Health names the file and the setting, never the value. Warnings, such as a variable the deployment overrides, are logged and don't degrade health.
+- On a computer whose settings need approval, a changed file applies once it is approved on the approving device; until then the last approved settings stay in force. Before the first approval the module runs on the defaults and reports `NoApprovedConfig`.
+- Variable names in `opencode2.env` and `pi.env` use uppercase letters, digits and underscores and start with a letter. Names that select executable code, belong to the launcher, look like credentials, or name vault connections or enrollment files are refused, as are values with a NUL character or a `{env:` or `{file:` token. For Pi, `PATH`, `HOME`, `PI_CODING_AGENT_DIR`, `PI_ANTHROPIC_AUTH_FILE` and names starting with `THALAMUS_` belong to the launcher, and on Windows also `USERPROFILE`, `SystemRoot`, `TEMP` and `TMP`, in any letter case. If the deployment sets the same variable, its value wins.
+- `carry_containment` keeps hosts only when the CortexKit service's own setting for the module in `subc.jsonc` allows it too, and the next build can take over every running host.
+- A host in `payer.declare` makes the usage reader wait up to ten minutes for each request's payer record. The gateways of Claude Code and Antigravity write those records; OpenCode 2 and Pi need auth plugins that send billing reports. The setting doesn't change how long the records are kept.
 
-### Choose which OpenCode 2 providers are offered
+### Commands
 
-By default OpenCode 2 offers the providers your installed sign-ins name. To offer exactly a list of providers, in that order, set `opencode2.enabled_providers`:
+`ck harness` asks the running module. With `--json`, each command prints the module's own replies, one per line. The exit code is 0 on success, 1 when it didn't work, and 2 for wrong arguments.
 
-```json
-{
-  "opencode2": { "enabled_providers": ["anthropic"] }
-}
-```
-
-Remove the setting to go back to automatic selection.
-
-### Keep hosts running across restarts
-
-With `carry_containment` on (the default), a module restart can leave the OpenCode 2 servers and hosted Pi processes running, with their turns in flight, for the next instance to take over. The CortexKit service must also be configured to keep them, in its own settings for the module in `subc.jsonc`, and the next build must be able to take over every running host. Claude Code sessions always stop on a restart; a run cut that way resumes its cut step when the module is back.
-
-### List a Pi head
-
-A Pi head is a long-lived Pi session the module runs headless and keeps running. List one with:
-
-```sh
-ck-thalamus-harness pi-head add --data <module data folder> --name <head> --session-file <file>
-```
-
-The session file must be a Pi session file whose header names a working directory. The head's agent folder, `pi-heads/<name>/agent/` in the module's data folder, must already exist, with a `settings.json` that switches Pi's compaction and cache warming off (`"compaction": {"enabled": false}` and `"cacheWarming": "off"`) and an `auth.json` with anthropic-auth's vault placeholder as its `anthropic` entry, and no credentials. The only other entries allowed are the exact non-secret placeholders that Antigravity writes for `google` and Claustrum Auth writes for its supported Pi providers. A name is up to 40 lowercase letters, digits, `-` and `_`, starting with a letter or digit.
-
-The command works whether the module is running or not; a running module picks up the change within about two seconds. Use `pi-head list` to see listed heads and `pi-head remove` to unlist one, which stops it.
-
-When a head's chat is released, the module stops its Pi, keeps your session file as it is, and doesn't start the head again until the chat is adopted again. `pi-head list` names such a head; use `pi-head remove` if you no longer want it listed.
-
-### Check which version is installed
-
-```sh
-ck-thalamus-harness --version
-```
-
-It prints the version and the commit it was built from.
-
-## Features
-
-### On every harness
-
-- Sessions run on the plan CortexKit gives them: its system text, its tools and its model. The harness's built-in tools are removed, and the plan's tools run inside the module through the providers that serve them.
-- Context and Memory Manager manages each session's context. The harness's own automatic compaction is switched off, and where it cuts the history, the harness writes its own compaction marker.
-- A quick question is answered against the request the agent had sent when the question was prepared, and nothing is added to the agent's history. Reusing that request lets the provider serve it from its prompt cache, though a cache hit isn't guaranteed; ask a newly prepared question to include what the agent did since. The module saves that request on disk, in the OpenCode 2 server's state folder or beside a Pi or Claude Code session's own files, so the question survives a restart. Treat those files like the conversation itself. When enabled, a quick question that asks for it may use read-only tools; write tools are never available to it.
-- Each run's account comes from AI Model Routing and the Credential Vault. When routing doesn't answer, the module never picks an account for the run itself.
-- A run whose model step is cut by a restart keeps its identity, waits, and continues from the stored history without the half-written reply. It ends instead when a tool call was in flight, when the same step is cut a third time, or after an hour without continuing.
-- An agent head's history is backed up, and heads can be moved between computers.
-
-### OpenCode 2
-
-Use the checksummed OpenCode 2.5.1 executable for new Linux deployments or rollback. OpenCode 2.6.7, 2.6.6, 2.6.5, 2.6.4, 2.6.3, 2.6.2, 2.6.1 and 2.6.0 can be staged explicitly. OpenCode 2 sessions share one server, except that new worker sessions get a server of their own (`opencode2.worker_server`), which starts when needed and stops after two idle minutes. A session stays on the server it started on.
-
-Both servers keep attachments inline and disable OpenCode 2.6's built-in Claude context cap so the model catalog remains authoritative. Thalamus does not select OpenCode's `persistent` model variant. OpenAI Responses images add `detail: "auto"` on the supported 2.6 releases; that change does not apply to Chat Completions. In 2.6.4, Chat Completions can place a filename before media from a tool result.
-
-Each server runs with a private home, configuration, data and temporary folder, with project configuration and external skills switched off. Auth plugins listed by your deployment make the model requests, reading their accounts from the vault through the module. A model chosen in OpenCode's own interface is honoured.
-
-### Pi
-
-Pi runs headless, one process per session. Listed heads start with the module and are kept running; a head that exits is started again after one second, waiting longer each time while starts keep failing, up to a minute. When your deployment configures hosted heads, the module also starts Pi on demand for new sessions, up to `pi.sessions_max` at once, and stops an on-demand Pi after `pi.idle_stop_minutes` without work. The next message starts it again on the same session journal.
-
-Hosted heads use Pi 1.11.0, with 1.10.0 for rollback, and still accept 1.9.1, 1.9.0, 1.8.0, 1.7.0, 1.6.1 and 1.6.0.
-
-### Claude Code
-
-Each Claude Code session runs as its own headless `claude -p` process, with a private configuration folder and no user or project settings. Every model request goes through a gateway in the module, which fetches the run's credential from the vault just before forwarding the request, so Claude Code never holds a provider credential. Sessions can use Anthropic models, through a subscription or through a company gateway account that serves Anthropic models. The deployment pin is Claude Code 2.1.357, with 2.1.356 accepted for rollback.
-
-A deployment that names a Claude Code executable and its version runs exactly that one. Without one, each process starts the first copy found: your own, on `PATH` or in the usual install folders, then the copy the module installed with `ck harness install claude-code`, or with the button in Alfonso Desktop. A copy the module's version list calls broken is skipped. A new or updated copy is used from the next process on, without a restart. With no usable copy, a message is refused with `harness_not_installed` or `harness_broken`, and existing chats can still be read.
-
-Claude Code sessions stop on every module restart and start again on their session file.
-
-### Antigravity
-
-Antigravity runs as a session-scoped agent over the Agent Client Protocol (ACP). The deployment pin is the publisher's Antigravity CLI 1.6.1. The module also accepts the ACP registry's 1.5.32 and the previous pin, 1.5.29, for rollback. The module's gateway builds model requests from the session's compacted context and forwards them to Google's Cloud Code backend. The module serves the tools approved for the session over the Model Context Protocol (MCP). For the plan in effect, `session.plan_view` lists those tools in the order they appeared in the latest forwarded planner request, when one is available. Antigravity is enabled by default. Without an `antigravity` section in the deployment file, the module runs the copy it finds on this computer: the person's own, else the one `harness.install` put in the module's data folder. A found copy may be a release this list doesn't name; one that the signed version list calls broken is refused. A section in the deployment file wins, and has to enable Antigravity and name one of the releases above. Native sign-in is not available.
-
-After a change of release, in either direction, an existing chat goes on under the new one. Before the module starts the agent, it reads the chat's newest stored steps with the new release and compares them with its own record. If they differ, it refuses the start and logs which step differs.
-
-When running the offline agent tests with a build other than 1.6.1, set `THALAMUS_ANTIGRAVITY_VERSION` alongside `THALAMUS_ANTIGRAVITY_BIN` to select the matching pin. The test of a release change also needs the other release in `THALAMUS_ANTIGRAVITY_OTHER_BIN` and `THALAMUS_ANTIGRAVITY_OTHER_VERSION`.
-
-### Linux, macOS and Windows
-
-All four harnesses run on Linux, macOS and Windows. On Linux and macOS the module can also reconnect to an upgraded CortexKit service in place, keeping its hosts and sessions, unless its settings changed.
-
-On Windows, the module keeps each harness process and everything it starts in a Windows Job Object, so closing the job ends them even if the module exits. Claude Code runs as its native Windows executable, and OpenCode 2 as its Windows build. Pi runs through `node.exe` and Pi's npm package (`dist\bundle\cli.js`), and needs Node 22.19 or newer for Pi 1.11.0. The vault connection the harnesses use is a named pipe on Windows instead of a socket.
-
-## Security
-
-The module runs on one computer, as the user who runs the CortexKit service, and handles that user's conversations. It is not a sandbox against a compromised account: protect the CortexKit service, the module, its data folders and your user account as one trust boundary.
-
-**What it can reach.** The module reads provider credentials from the Credential Vault under its own identity. OpenCode 2 and Pi auth plugins get their accounts through a relay in the module, over a socket only your user can open, and each server or Pi process gets its own token limited to the plugins configured for it. The Claude Code gateway leases a credential just before each request, keeps it in memory for at most 60 seconds, and sends it upstream in place of Claude Code's own key. Every endpoint the module and its hosts open listens only on `127.0.0.1` and needs a token of its own, because any local process can connect to a loopback address. The module calls tool providers, routing and the compaction provider under the identity the CortexKit service vouches for, so another program can't call them in its name.
-
-**What it stores, and where.** Settings are in `<config home>/cortexkit/thalamus-harness.jsonc`. Everything else is in the module's data folder, by default `<data home>/cortexkit/thalamus-harness/`, where `<data home>` is `$XDG_DATA_HOME`, or `~/.local/share` when that is unset. The stores are owner-only. Conversation content lives in the harnesses' own stores: the OpenCode 2 databases under `opencode2-server/` and `opencode2-worker-server/`, each Pi head's session journal, each Claude Code session's journal under `claude-code/sessions/`, and each Antigravity chat's folder under `antigravity/`, which holds the agent's database and the module's copy of the steps the agent later empties. `antigravity/step-layouts/` holds one file for each Antigravity executable that wrote a chat: the field names and numbers the executable describes its stored steps with, so a chat can still be read after that executable is updated or removed. The module's own store keeps message indexes and digests, uploads, compaction views (which include summaries of the conversation), published event bodies, and message bodies Pi reported before its journal held them. A separate payer store records who paid for each model request. Keep all of these out of diagnostic bundles, along with OpenCode's private data folder, where its own sign-in methods can save login state.
-
-Host logs in `holders/` have the module's launch secrets masked, but other credentials and conversation content a harness prints can remain in them; review a log before sharing it.
-
-**What it asks approval for.** On a computer with an approval stamp, a settings change applies only once approved on your approving device. Nothing in a running session waits for you to approve it: the model is offered only the plan's tools, Claude Code refuses disallowed calls without a permission prompt, and a question a Pi extension asks is answered as cancelled, since no person is there to answer it.
-
-**Known limits.**
-
-- Any process running as your user can read the module's owner-only files and, where the system allows, the memory of the module, its harnesses and Claude Code, including tokens and any credential held at that moment. It cannot act as the module towards the CortexKit service just by claiming its name.
-- An auth plugin can act for every session on its own OpenCode 2 server, and can read the credentials the vault allows any other plugin on the same launch's list to read.
-- On Windows, a plugin can't check who owns the vault relay's pipe before sending its token, so a local user who learns the pipe name may be able to impersonate the relay while it is down.
-- A company gateway reached over plain HTTP gets its credential in clear text. The module allows plain HTTP only to a loopback address; run such a proxy as the same user.
-- On macOS, and on Linux without process handles, stopping a host checks its identity and signals it in separate steps, so a process id reused in between could be signalled.
-- On macOS, a same-user debugger can attach to a binary without hardened runtime, so placed binaries should be signed with hardened runtime.
-- These measures keep the module's secrets away from the tools the model runs; they don't limit what those tools can do as your user.
-
-To report a vulnerability, use GitHub's private vulnerability reporting for the `cortexkit/thalamus` repository, never a public issue.
-
-## Settings
-
-You can change these settings in the desktop app's Settings screen, or in `<config home>/cortexkit/thalamus-harness.jsonc`. Every setting takes effect when the module restarts. On a computer with an approval stamp, a change applies at the first restart after it is approved.
-
-### `/carry_containment`
-
-Keep hosts across restarts. Lets OpenCode 2 servers and hosted Pi processes keep running through a module restart, with their turns in flight, so the next instance can take them over.
-
-Default: `true`. Valid values: `true` or `false`.
-
-Hosts are kept only when the CortexKit service's own setting for the module in `subc.jsonc` also allows it and the next build can take over every running host. Claude Code sessions always stop on a restart. Set it to `false` when a restart should stop every host; a run cut that way can still resume its cut step on the next start. The module's health report shows the value it read at start. Takes effect at module restart.
-
-### `/payer`
-
-Session billing declarations. Groups the setting that controls which hosts' sessions are declared to the billing feed.
-
-Default: sessions from all four are declared. Takes effect at module restart.
-
-### `/payer/declare`
-
-Declared billing hosts. Chooses the hosts whose sessions CortexKit declares to the billing feed. It doesn't switch a host on or off.
-
-Default: `["antigravity", "claude_code", "opencode", "pi"]`. Valid values: a list without repeats of `antigravity`, `claude_code`, `opencode` (OpenCode 2) and `pi`.
-
-A declared session makes the billing reader wait up to ten minutes for each request's payer record. Claude Code's gateway writes those records itself, while OpenCode 2 and Pi need auth plugins that send billing reports. Remove a host if its sessions should not be declared. A host added to the list has its live sessions declared at the next start, before their next request. This setting doesn't change how long billing records are kept. Takes effect at module restart.
-
-### `/opencode2`
-
-OpenCode 2. Groups the settings for how CortexKit runs OpenCode 2 sessions.
-
-The Settings screen shows the other OpenCode 2 settings only while `/opencode2/enabled` is true. Hiding them does not remove their saved values.
-
-Default: OpenCode 2 is enabled, quick-question tools are on, a kept server may drain for up to 10 minutes, worker sessions share the usual server, providers are chosen automatically, and no extra environment variables are set. Takes effect at module restart.
-
-### `/opencode2/enabled`
-
-Run OpenCode 2. Allows CortexKit to run OpenCode 2 when it is installed. It doesn't install OpenCode 2.
-
-Default: `true`. Valid values: `true` or `false`.
-
-Set it to `false` if you don't want CortexKit to start OpenCode 2 sessions. A server kept across the restart is then stopped at the next start, ending its runs. Takes effect at module restart.
-
-### `/opencode2/worker_server`
-
-Separate server for workers. Uses a separate OpenCode 2 server for new worker sessions instead of sharing the usual one.
-
-Default: `true`. Valid values: `true` or `false`.
-
-The workers server starts when a worker session needs it and stops after two idle minutes, keeping its sessions. Existing sessions stay on the server they started on, even after you turn the setting off. Takes effect at module restart, for sessions started after it.
-
-### `/opencode2/fork_tools`
-
-Quick-question tools. Lets a quick question that explicitly asks for it make read-only tool calls in an isolated branch of its OpenCode 2 session. It never allows write tools.
-
-Default: `true`. Valid values: `true` or `false`.
-
-Set it to `false` to stop OpenCode 2 quick questions from using tools. Takes effect at module restart.
-
-### `/opencode2/drain_max_minutes`
-
-Host drain time. How long an OpenCode 2 server kept across module restarts may finish its current work before a planned replacement, for example after its launch settings change. `0` replaces it immediately.
-
-Default: `10` minutes. Valid values: a whole number from `0` to `60`.
-
-Raise it to give running turns more time to finish, or lower it to make replacements happen sooner. Takes effect at module restart.
-
-### `/opencode2/enabled_providers`
-
-Enabled providers. Limits OpenCode 2 to an explicit list of provider IDs, offered in that order. When the setting is left out, the providers your installed sign-ins name are offered.
-
-Default: not set. Valid values: a list without repeats; each ID uses lowercase letters, digits and hyphens, and starts with a letter or digit. An empty list is allowed.
-
-A listed provider with no matching sign-in stays in the list, and the module logs a warning. Remove the setting to go back to automatic selection. Takes effect at module restart.
-
-### `/opencode2/env`
-
-Environment variables. Adds environment variables to OpenCode 2 processes.
-
-Default: `{}`, no extra variables. Valid values: names of uppercase letters, digits and underscores that start with a letter, with string values.
-
-Names that select executable code, belong to the host launcher, look like credentials, or name vault connections or enrollment files are refused. Values can't contain a NUL character or `{env:` or `{file:` expansion tokens. When your deployment sets the same variable, the deployment's value wins and the module logs a warning naming your entry. Use it only for non-secret configuration. Takes effect at module restart; a running server kept across the restart is generally drained and replaced when its launch settings change.
-
-### `/pi`
-
-Pi. Groups the settings for how CortexKit runs Pi sessions.
-
-The Settings screen shows the other Pi settings only while `/pi/enabled` is true. Hiding them does not remove their saved values.
-
-Default: Pi is enabled, quick-question tools are on, a kept Pi process may drain for up to 10 minutes, at most six on-demand Pi processes run at once, an idle one stops after two minutes, and no extra environment variables are set. Takes effect at module restart.
-
-### `/pi/enabled`
-
-Run Pi. Allows CortexKit to run Pi when it is installed. It doesn't install Pi.
-
-Default: `true`. Valid values: `true` or `false`.
-
-Set it to `false` if you don't want CortexKit to start Pi sessions. A Pi kept across the restart is then stopped at the next start, ending its runs. Takes effect at module restart.
-
-### `/pi/fork_tools`
-
-Quick-question tools. Lets a quick question that explicitly asks for it make read-only tool calls in an isolated branch of its Pi session. It never allows write tools.
-
-Default: `true`. Valid values: `true` or `false`.
-
-Set it to `false` to stop Pi quick questions from using tools. Takes effect at module restart.
-
-### `/pi/drain_max_minutes`
-
-Host drain time. How long a Pi process kept across module restarts may finish its current work before a planned replacement. `0` replaces it immediately.
-
-Default: `10` minutes. Valid values: a whole number from `0` to `60`.
-
-Raise it to give running turns more time to finish, or lower it to make replacements happen sooner. Takes effect at module restart.
-
-### `/pi/sessions_max`
-
-Concurrent Pi sessions. The most on-demand Pi processes that run at once. Listed Pi heads don't count.
-
-Default: `6`. Valid values: a whole number from `1` to `4,294,967,295`.
-
-At the limit, the module stops the Pi process of the session that has been idle longest, keeping the session itself, to make room. When no process can be stopped, the new start is refused and can be retried. Lower it to use fewer resources, or raise it to allow more Pi sessions at once. Takes effect at module restart.
-
-### `/pi/idle_stop_minutes`
-
-Pi idle timeout. Stops an on-demand Pi process after this many minutes with no active run or waiting message.
-
-Default: `2` minutes. Valid values: a whole number from `1` to `4,294,967,295`.
-
-The session stays available: its next message starts Pi again on the same session journal. Raise it to keep idle processes ready for longer, or lower it to free resources sooner. Takes effect at module restart.
-
-### `/pi/env`
-
-Environment variables. Adds environment variables to Pi processes.
-
-Default: `{}`, no extra variables. Valid values: names of uppercase letters, digits and underscores that start with a letter, with string values.
-
-The same names and values are refused as for OpenCode 2. In addition, `PATH`, `HOME`, `PI_CODING_AGENT_DIR`, `PI_ANTHROPIC_AUTH_FILE` and any name starting with `THALAMUS_` belong to the launcher, and on Windows so do `USERPROFILE`, `SystemRoot`, `TEMP` and `TMP`, in any letter case. When your deployment sets the same variable, the deployment's value wins and the module logs a warning. Use it only for non-secret configuration. Takes effect at module restart.
-
-### `/claude_code`
-
-Claude Code. Groups the settings for how CortexKit runs Claude Code sessions.
-
-The Settings screen shows the quick-question tools setting only while `/claude_code/enabled` is true. Hiding it does not remove its saved value.
-
-Default: Claude Code is enabled and quick-question tools are on. Takes effect at module restart.
-
-### `/claude_code/enabled`
-
-Run Claude Code. Allows CortexKit to run Claude Code when it is installed. It doesn't install Claude Code.
-
-Default: `true`. Valid values: `true` or `false`.
-
-Set it to `false` if you don't want CortexKit to start Claude Code sessions. Takes effect at module restart.
-
-### `/claude_code/fork_tools`
-
-Quick-question tools. Lets a quick question that explicitly asks for it make read-only tool calls in an isolated branch of its Claude Code session. It never allows write tools.
-
-Default: `true`. Valid values: `true` or `false`.
-
-Set it to `false` to stop Claude Code quick questions from using tools. Takes effect at module restart.
-
-### `/antigravity`
-
-Antigravity. Groups the settings for how CortexKit runs Antigravity sessions.
-
-The Settings screen shows the quick-question tools setting only while `/antigravity/enabled` is true. Hiding it does not remove its saved value.
-
-Default: Antigravity is enabled and quick-question tools are on. Takes effect at module restart.
-
-### `/antigravity/enabled`
-
-Run Antigravity. Allows CortexKit to run Antigravity when it is installed on this computer. It doesn't install Antigravity.
-
-Default: `true`. Valid values: `true` or `false`.
-
-Set it to `false` if you don't want CortexKit to start Antigravity sessions. Takes effect at module restart.
-
-### `/antigravity/fork_tools`
-
-Quick-question tools. Lets a quick question that explicitly asks for it make read-only tool calls in an isolated branch of its Antigravity session. It never allows write tools.
-
-Default: `true`. Valid values: `true` or `false`.
-
-Set it to `false` to stop Antigravity quick questions from using tools. Takes effect at module restart.
-
-## Commands
-
-`ck harness` shows, installs and removes the agent programs that chats run on. It asks the running module:
-
-- `ck harness status` prints one line per program: its version, where it comes from, and for a missing one the command that installs it.
-- `ck harness install claude-code` (or `antigravity`) installs a program after you confirmed that it's you, and shows the progress. Ctrl-C ends only the command; the install goes on.
-- `ck harness remove claude-code` (or `antigravity`) removes the copies CortexKit installed. Your own copy stays.
-
-With `--json`, each prints the module's own replies, one per line. The exit code is 0 on success, 1 when it didn't work, and 2 for wrong arguments.
-
-The module's other commands run through its program, `ck-thalamus-harness`. Most work offline; `restore-agents` asks the running module.
+The other commands run through `ck-thalamus-harness`. In them, `<module data folder>` is `<data home>/cortexkit/thalamus-harness`, where `<data home>` is `$XDG_DATA_HOME`, or `~/.local/share` when that is unset. A `<connection file>` is the one the CortexKit service writes for its clients. Session names and references come from the module's own replies and logs.
 
 - `ck-thalamus-harness --version` prints the version and the commit it was built from. `--help` prints usage.
-- `ck-thalamus-harness pi-head add --data <module data folder> --name <head> --session-file <file>` lists a Pi head for the module to run (see How to use it).
+- `ck-thalamus-harness pi-head add --data <module data folder> --name <head> --session-file <file>` lists a Pi head for the module to run. A running module picks it up within about two seconds.
 - `ck-thalamus-harness pi-head remove --data <module data folder> --name <head>` unlists a head; a running module stops it.
 - `ck-thalamus-harness pi-head list --data <module data folder>` prints each listed head.
 - `ck-thalamus-harness restore-agents --connection <connection file> [--session <session-ref>]... [--dry-run]` asks the running module to rebuild missing harness data from the agents' backups.
 - `ck-thalamus-harness restore-install <restored-db> [--into <dir>] [--from-backup or --rollback-snapshot]` places a restored copy over the stopped module's store.
 - `ck-thalamus-harness reclaim-lines --data <module data folder> [--dry-run]` deletes the history that live sessions no longer use from the stopped module's store and compacts the file. Try it with `--dry-run` on a copy first.
 - `ck-thalamus-harness launch-digests --data <module data folder>` prints the configured kept hosts' launch digests without launching or writing anything.
-- `ck-thalamus-harness stage-compatibility --holders <holder folder> --data <candidate configuration folder>` reports whether a build can keep the running hosts when it is placed, without contacting them.
+- `ck-thalamus-harness stage-compatibility --holders <holder folder> --data <candidate configuration folder>` reports whether a build can keep the running hosts when it is placed, without contacting them. The holder folder is `holders/` in the module's data folder.
 - `ck-thalamus-harness move-sessions --from <store> --to <store> --runner-from <module> --session <id>... [--harness <name>] [--dry-run]` copies sessions another runner hosted into this module's store, with both modules stopped.
 - `ck-thalamus-harness install-moved-rows` and `install-moved-view` place a moved OpenCode 2 session's messages and first context view for the module to take in.
 - `ck-thalamus-harness session-rows --harness pi --file <journal> --session <id> [--head]` reads a Pi session journal without changing it and prints its active branch.
@@ -370,55 +303,42 @@ The module's other commands run through its program, `ck-thalamus-harness`. Most
 
 Only one command is accepted at a time, and an unknown argument is refused before anything is touched.
 
-## Troubleshooting
+### What is stored where
 
-The module has no `ck doctor` checks of its own. `ck doctor` still checks that its program is installed and that the module is running and healthy. For the detail of each part, run `ck health thalamus-harness --verbose`, described below.
+Everything except the settings is in the module's data folder. The stores are owner-only.
 
-### What the health report checks
+- Conversation content lives in the harnesses' own stores: the OpenCode 2 databases under `opencode2-server/` and `opencode2-worker-server/`, each Pi session's journal under `pi-sessions/`, each Claude Code session's journal under `claude-code/sessions/`, and each Antigravity chat's folder under `antigravity/`, with the agent's database and the module's copy of the steps the agent later empties.
+- `antigravity/step-layouts/` holds one file for each Antigravity executable that wrote a chat, so that the chat can still be read after that executable is updated or removed.
+- The module's own store keeps message indexes and digests, uploads, compaction views (which include summaries of the conversation), published event bodies, and message bodies Pi reported before its journal held them. A separate payer store records who paid for each model request.
+- `harnesses/` holds the copies of Claude Code and Antigravity that CortexKit installed.
+- Host logs in `holders/` have the module's launch secrets masked, but other credentials and conversation content that a harness prints can remain in them.
 
-The module reports its health as `Ok` or `Degraded`, and keeps answering either way. The report has a component for each part it checks: among them its store and the store's writer lease, its settings, migrations, the CortexKit service features it needs, the message bus, host readiness, the vault relay, OpenCode 2 sign-ins, sessions that keep failing to take a model step, and moved sessions. A degraded report names the reason; for a settings problem it names the file, the setting's JSON pointer and the problem, never the value.
+Keep all of these out of diagnostic bundles, along with OpenCode's private data folder, where its own sign-in methods can save login state.
 
-### The module starts no harness
+### Security limits
 
-An invalid settings file or deployment file leaves the module degraded: it starts no host and refuses messages until the file is fixed, then starts by itself within a few seconds. You don't need to restart it. The health reason names the file and the setting, for example `/pi/env/SHARED_DIR`. Warnings, such as a provider with no matching sign-in or a variable your deployment overrides, are logged at start and don't degrade health.
+The module runs as the user who runs the CortexKit service. It is not a sandbox against a compromised account: protect the service, the module, its data folders and your user account as one trust boundary. Every endpoint the module and its hosts open listens only on `127.0.0.1` and needs a token of its own. OpenCode 2 and Pi auth plugins get their accounts through a relay in the module, over a socket only your user can open (a named pipe on Windows), with a token limited to the plugins configured for that process.
 
-On a computer with an approval stamp that has no approved settings for the module yet, the module starts on the defaults, ignoring the file, and reports `NoApprovedConfig` until you approve the settings.
+- Any process running as your user can read the module's owner-only files and, where the system allows, the memory of the module and its harnesses, including tokens and any credential held at that moment. It cannot act as the module towards the CortexKit service just by claiming its name.
+- An auth plugin can act for every session on its own OpenCode 2 server, and can read the credentials the vault allows any other plugin on the same launch's list to read.
+- On Windows, a plugin can't check who owns the vault relay's pipe before sending its token, so a local user who learns the pipe name may be able to impersonate the relay while it is down.
+- A company gateway reached over plain HTTP gets its credential in clear text. The module allows plain HTTP only to a loopback address; run such a proxy as the same user.
+- On macOS, and on Linux without process handles, stopping a host checks its identity and signals it in separate steps, so a process id reused in between could be signalled.
+- On macOS, a same-user debugger can attach to a binary without hardened runtime, so placed binaries should be signed with it.
+- The model is offered only the plan's tools. Claude Code refuses disallowed calls without a permission prompt, and a question a Pi extension asks is answered as cancelled, since no person is there to answer it. These measures don't limit what the allowed tools can do as your user.
 
-### The module waits before it starts
+To report a vulnerability, use GitHub's private vulnerability reporting for the `cortexkit/thalamus` repository, never a public issue.
 
-When something keeps the module from starting, it stays up, says why in its health report, and answers each message with the same sentence. It tries again by itself about every 30 seconds:
+### Platforms
 
-- **Waiting for the Credential Vault:** unlock it.
-- **The disk is full, or your account can't open the module's data:** free some space, or give your account the rights to the folder.
-- **Another copy is still using the data:** wait until it has ended.
-- **A newer version last used this computer's chats:** update the module again.
+On Linux and macOS the module can reconnect to an upgraded CortexKit service in place, keeping its hosts and sessions, unless its settings changed. On Windows, it keeps each harness process and everything it starts in a Windows Job Object, so closing the job ends them even if the module exits. There Claude Code runs as its native Windows executable, OpenCode 2 as its Windows build, and Pi through `node.exe` and Pi's npm package (`dist\bundle\cli.js`).
 
-### A session is refused for its harness
+### Health
 
-A session naming a harness that is disabled in settings or not installed by the deployment is refused, naming `harness`. Check the harness's `enabled` setting and that your deployment installs it.
+`ck health thalamus-harness --verbose` shows the module's own report. The module reports `Ok` or `Degraded` and keeps answering either way. The report has a component for each part it checks: among them its store and the store's writer lease, its settings, migrations, the CortexKit service features it needs, the message bus, host readiness, the vault relay, OpenCode 2 sign-ins and moved sessions.
 
-A Pi session that needs a new Pi process is refused with `pi_sessions_not_configured` when the deployment doesn't configure hosted heads. A refusal with `host_unavailable` means the host can't start sessions until it is fixed: its configuration is invalid, its version or platform is unsupported, or its executable is missing. The refusal names which.
+- When a live session's three newest runs all ended because a model step couldn't be sent, for the same reason, health is degraded with the number of such sessions and the most common reason.
+- If the vault relay can't open, OpenCode 2 and Pi still start, but their auth plugins can't reach Credential Vault. Health shows the relay as not ready, without degrading the module on its own.
+- A refusal with `host_unavailable` means the host can't start sessions until it is fixed: its configuration is invalid, its version or platform is unsupported, or its executable is missing. The refusal names which.
 
-### OpenCode 2 sign-in failed
-
-When a configured sign-in fails at the OpenCode 2 server's start, health names each failed sign-in, its provider and method. A later start with no failed sign-ins clears it. When an account needs a new sign-in, the run ends asking you to sign in; send again once you have.
-
-### An OpenCode 2 server stops responding
-
-A server that hasn't answered for 120 seconds is kept running and named degraded on health, because stopping it would end every session's turn in flight. To recover, disable the module and enable it again.
-
-### Sessions can't take a model step
-
-When a live session's three newest runs all ended because a model step couldn't be sent, for the same reason, health is degraded with the number of such sessions and the most common reason. Any other ending clears the count.
-
-### The vault relay is unavailable
-
-If the relay can't open, OpenCode 2 and Pi still start but their auth plugins can't reach the Credential Vault through it. Health shows the relay as not ready, without degrading the module on its own.
-
-### Pi heads don't start
-
-`pi-head add` refuses a head, naming the file and setting, when the session file, the agent folder, its `settings.json` or its `auth.json` isn't as described above, or when the name or session file is already listed. The module loads the sign-in packages listed in the deployment file's `pi.plugins`. Only if that list is missing does it look for exactly one `@cortexkit/pi-anthropic-auth` in your `~/.pi/agent/settings.json`; without that entry in an older deployment, Pi doesn't start. An invalid shared agent folder for on-demand Pi processes degrades health with `pi_sessions_agent_invalid`, and new on-demand starts are refused until it is repaired.
-
-### A run shows as waiting after a restart
-
-A run cut by a restart waits with reason `restart` until the module and its host are back, then continues its cut step. If the host had already finished the turn before the cut (the run's newest reply in the host's stored history is the turn's final answer or its error, with nothing after it), the run ends from that history instead, and the host is sent nothing. It ends `interrupted` when a tool call was in flight, when the same step was cut three times (`restart_loop`), or after an hour (`restart_expired`).
+The findings of `ck doctor` for this module are listed in the [module surface](https://github.com/cortexkit/thalamus/blob/main/docs/module-surface.md#offline-diagnostics).
