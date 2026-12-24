@@ -2,6 +2,7 @@
 //! senders and readers, the session's compaction provider, and this module's own app
 //! reader.
 use super::*;
+use cortexkit_role_llm_runner::app_readers::ReadAdmission;
 
 /// The `role_versions` entry every provider's read route must declare for this role.
 pub const RUNNER_ROLE: &str = "llm-runner";
@@ -29,6 +30,16 @@ const APP_READ_OPS: &[&str] = &[
     ops::RUN_STATUS,
     ops::SESSION_SUBSCRIBE,
 ];
+
+/// The answers about one run. A run id is no secret, since every run event carries it, and
+/// these hold the chat's text and the arguments of its tool calls: with a `readers` list in
+/// the plan they are for the callers of `session.read`, and for a plan-named sender whose own
+/// send opened the run (llm-runner `app_readers.run_reads`).
+const RUN_READ_OPS: &[&str] = &[ops::RUN_RESULT, ops::RUN_TOOL_CALLS];
+
+/// The ops whose admission depends on the send or run that their request names.
+pub(super) const NAMES_ITS_SUBJECT: &[&str] =
+    &[ops::SESSION_RETRACT, ops::RUN_RESULT, ops::RUN_TOOL_CALLS];
 
 /// The ops that read a session's state rather than act on it. A non-owner refused one
 /// of these learns only that it was refused, never who owns the session.
@@ -135,9 +146,11 @@ impl Runner {
             return Ok(());
         }
         // A local operator tool presents no consumer identity, so it never counts as an
-        // attested module below; it is admitted to the operator reads alone.
+        // attested module below; it is admitted to the operator reads alone. The answers
+        // about a run are among them once the plan names readers, as `session.read` is.
         if matches!(binding.principal, Some(Principal::Direct))
-            && OPERATOR_READ_OPS.contains(&method)
+            && (OPERATOR_READ_OPS.contains(&method)
+                || (RUN_READ_OPS.contains(&method) && self.names_readers(binding)?))
         {
             return self.admit_operator_read(binding, method);
         }
@@ -192,35 +205,47 @@ impl Runner {
                 Err(Refusal::not_owner(Some(&session.owner)))
             };
         }
-        // A plan naming readers decides its six session reads (llm-runner `app_readers`):
-        // only the listed modules besides the owner, admitted above, and the compaction
-        // provider, whose own check below still applies. Thalamus's own app reader is one
-        // more module here, read only when listed. Other ops keep their own rules.
+        // A plan naming readers decides its six session reads and the answers about a run
+        // (llm-runner `app_readers`): only the listed modules besides the owner, admitted
+        // above, and the compaction provider, whose own check below still applies.
+        // Thalamus's own app reader is one more module here, read only when listed. Other
+        // ops keep their own rules.
+        let mut method = method;
         if let Some(readers) = &session.readers {
             // A media read is admitted exactly as a read of the session is
             // (llm-runner `attachments`).
-            let method = if method == ops::SESSION_MEDIA_READ {
+            let read = if method == ops::SESSION_MEDIA_READ {
                 ops::SESSION_READ
             } else {
                 method
             };
-            if APP_READ_OPS.contains(&method) {
-                let plan = json!({"readers": readers,
-                    "compaction_item": session.provider.as_ref().map(|provider| json!({"provider": provider}))});
+            let of_run = RUN_READ_OPS.contains(&method);
+            if APP_READ_OPS.contains(&read) || of_run {
+                let provider = session.provider.as_deref();
+                let mut plan = json!({"readers": readers,
+                    "compaction_item": provider.map(|provider| json!({"provider": provider}))});
+                // The plan may name the caller by either of its two module ids.
+                let mut caller = crate::module_identity::matching_module(
+                    module,
+                    readers.iter().map(String::as_str).chain(provider),
+                );
+                let mut facts = ReadAdmission::new(false);
+                let sender = delivery::sender_grant(&session.senders, module);
+                if let Some(sender) = sender.filter(|_| of_run) {
+                    if self.opened_run(&reference, module, params)? {
+                        facts = facts.with_opened_run(true);
+                        plan["senders"] = json!([{"module": sender.module}]);
+                        caller = &sender.module;
+                    }
+                }
                 // The owner was admitted above, so no caller is the owner here.
                 let admitted = cortexkit_role_llm_runner::app_readers::admit(
                     plan.as_object().expect("plan is an object"),
                     None,
-                    crate::module_identity::matching_module(
-                        module,
-                        readers
-                            .iter()
-                            .map(String::as_str)
-                            .chain(session.provider.as_deref()),
-                    ),
+                    caller,
                     "",
-                    method,
-                    cortexkit_role_llm_runner::app_readers::ReadAdmission::new(false),
+                    read,
+                    facts,
                 )
                 .map_err(Refusal::invalid)?;
                 if !admitted {
@@ -228,12 +253,16 @@ impl Runner {
                         "session read refused: caller is not among the plan's readers");
                     return Err(Refusal::not_owner(None));
                 }
-                if !session
-                    .provider
-                    .as_deref()
-                    .is_some_and(|provider| crate::module_identity::same_module(provider, module))
+                if facts.opened_run
+                    || !provider.is_some_and(|provider| {
+                        crate::module_identity::same_module(provider, module)
+                    })
                 {
                     return window();
+                }
+                if of_run {
+                    // The provider's own check is the one for a read of the session.
+                    method = ops::SESSION_READ;
                 }
             }
         }
@@ -329,6 +358,37 @@ impl Runner {
             return Err(Refusal::not_owner(owner));
         }
         window()
+    }
+
+    /// Whether the session's plan has a `readers` list, even an empty one.
+    fn names_readers(&self, binding: &Binding) -> Result<bool, Refusal> {
+        let reference = binding.session_ref()?;
+        let session = self.store.snapshot(&reference, |tx| tx.admission())?;
+        Ok(session.is_some_and(|session| session.readers.is_some()))
+    }
+
+    /// Whether `module` sent the message that opened the run `params` names, by the sender
+    /// stored with that send. A run that it only steered was opened by another send.
+    fn opened_run(
+        &self,
+        reference: &str,
+        module: &str,
+        params: Option<&Value>,
+    ) -> Result<bool, Refusal> {
+        let run_id = params
+            .and_then(|params| params.get("run_id"))
+            .and_then(Value::as_str);
+        let Some(run_id) = run_id else {
+            return Ok(false);
+        };
+        Ok(self.store.snapshot(reference, |tx| {
+            let Some(run) = tx.run_summary::<read::RunMeta>(run_id)? else {
+                return Ok(false);
+            };
+            let send: Option<SendRecord> = tx.send(&run.send_id)?;
+            let sender = send.and_then(|send| send.sender);
+            Ok(sender.is_some_and(|sender| crate::module_identity::same_module(&sender, module)))
+        })?)
     }
 
     /// Whether `binding` reads this session as its attested compaction provider. Such a

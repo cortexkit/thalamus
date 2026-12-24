@@ -48,7 +48,10 @@ impl Runner {
     ) -> Result<String, Refusal> {
         LOCAL_BODIES
             .scope((), async {
-                let text = |value: Value| Ok(value.to_string());
+                let text = |mut value: Value| {
+                    self.hide_awaited_account(binding, [&mut value])?;
+                    Ok(value.to_string())
+                };
                 let result = match method {
                     // Every arm is boxed so no op's future, the send's above all, is
                     // inlined into this one and into every dispatch that awaits it.

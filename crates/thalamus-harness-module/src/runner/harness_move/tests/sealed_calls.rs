@@ -1080,6 +1080,10 @@ async fn assert_left(rig: &Rig) {
 /// The chat has left the session, whoever holds its messages now.
 async fn assert_only_answers_what_was(rig: &Rig) {
     let owner = owner_of(rig);
+    let mut stranger = owner.clone();
+    stranger.principal = Some(Principal::Reserved {
+        module_id: "stranger".into(),
+    });
     let provider = &rig.provider;
     for (binding, method, params) in [
         (
@@ -1127,6 +1131,11 @@ async fn assert_only_answers_what_was(rig: &Rig) {
         ("run.status", json!({"run_id": "run-never-made"})),
         ("run.result", json!({"run_id": "run-never-made"})),
     ] {
+        // What is still answered is answered to the same callers as before the move.
+        let refused = dispatch(&rig.runner, &stranger, method, params.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "scope_owner_mismatch", "{method}");
         let answer = dispatch(&rig.runner, &owner, method, params).await;
         assert!(
             !matches!(&answer, Err(refused) if refused.code == "session_left"),

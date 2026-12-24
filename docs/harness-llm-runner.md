@@ -113,9 +113,9 @@ capabilities are `tool_routes`, `plans`, `adopt`, `structured_output`,
 `media_refs`, `tool_media_refs`, `reply_method`,
 `serves`, `agent-data/v1` and `harness_move`. With `app_readers`, the modules a plan
 names in `readers` (Chat Views, say) may read the session's head, its raw and display pages, a
-run's status and its subscription; any other module is refused `scope_owner_mismatch`,
-and a reader may not send. The delivery modes are `tool_result`, `steer` and
-`idle_start`. `max_bytes`,
+run's status, result and tool calls, and its subscription; any other module is refused
+`scope_owner_mismatch`, and a reader may not send. The delivery modes are `tool_result`,
+`steer` and `idle_start`. `max_bytes`,
 `session_capabilities_from`, `retention` and `session_retention` are as above. Its
 `extensions` are `["harness.host_start"]`, which with `session.adopt` starts a head moved
 here. Its `step_events` and `fork_idle_s` are as above. Its `step_hooks` are
@@ -492,7 +492,12 @@ Reader samples: [`thalamus-tag-read-history-v1`](../crates/thalamus-harness-modu
   Core adopts it with `session.adopt` and the plan it answered.
 - **Callers.** Session ops are the owner's, except where a frozen plan grants more: the
   plan's named senders may send and read send status, its named readers may read, and
-  the session's compaction provider may read through its own route.
+  the session's compaction provider may read through its own route. With a `readers` list
+  in the plan, even an empty one, `run.result` and `run.tool_calls` admit the callers of
+  `session.read`, and a named sender for the runs that its own sends opened, not for a run
+  it only steered. Without the list they stay the owner's.
+  An account named in `awaits.person.on` goes only to the owner, the listed readers and the
+  person's local tools; everybody else gets the wait without it.
 - **Model.** A send's model is `{provider, model, variant?}`; a provider the host does not
   load is refused naming `model`. A plan's model can select the model of later runs,
   and a send may name its own run's model (`head_selection`). OpenCode 2 also honors a

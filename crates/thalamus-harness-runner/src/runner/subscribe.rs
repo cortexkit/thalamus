@@ -1061,6 +1061,8 @@ impl Runner {
                 code = %refusal.code, "a session.subscribe stream ended: its caller may no longer read the session");
             return Err(Box::new(ReadRevoked(refusal)));
         }
+        self.hide_awaited_account(&subscription.binding, &mut result)
+            .map_err(|refusal| refusal.message)?;
         for event in &mut result {
             subscription.seq += 1;
             event["seq"] = json!(subscription.seq);

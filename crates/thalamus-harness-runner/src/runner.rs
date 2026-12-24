@@ -26,6 +26,7 @@ mod steady_clock;
 // Test-only crash points for the conformance kit; see the module's doc.
 mod admission;
 pub mod agent_data;
+mod awaited_account;
 pub mod call_identity;
 mod call_records;
 pub use call_records::ResultJoin;
@@ -3639,10 +3640,19 @@ impl Runner {
         // Boxed, so the clock's wrapper holds a pointer and not the request's whole
         // future: a send's future is tens of kilobytes, and a debug build sets stack
         // aside for it again at every wrapper that holds it by value.
-        send_clock::timed(Box::pin(
+        let answered = send_clock::timed(Box::pin(
             self.dispatch_with_notice(binding, body, deadline, false),
         ))
-        .await
+        .await;
+        answered.map_err(|mut refusal| {
+            // The detail can hold the session's head.
+            if let Some(detail) = &mut refusal.detail {
+                if self.hide_awaited_account(binding, [detail]).is_err() {
+                    refusal.detail = None;
+                }
+            }
+            refusal
+        })
     }
 
     async fn dispatch_with_notice(
@@ -3730,7 +3740,9 @@ impl Runner {
         self.admit_session_call(
             binding,
             method,
-            (method == ops::SESSION_RETRACT).then_some(&params),
+            admission::NAMES_ITS_SUBJECT
+                .contains(&method)
+                .then_some(&params),
         )?;
         // No harness serves a reasoning mode. Refuse before recovery or send replay
         // can touch the store, even when the caller supplied no send_id.
@@ -3929,7 +3941,10 @@ impl Runner {
         provider_notice: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, Refusal>> + Send + 'a>>
     {
-        let text = |value: Value| Ok(value.to_string());
+        let text = |mut value: Value| {
+            self.hide_awaited_account(binding, [&mut value])?;
+            Ok(value.to_string())
+        };
         if binding.serves_compaction_provider() {
             return Box::pin(
                 async move { text(self.compaction_serve(binding, method, params).await?) },

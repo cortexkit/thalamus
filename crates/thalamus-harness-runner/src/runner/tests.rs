@@ -49,6 +49,9 @@ mod read_wake;
 #[cfg(test)]
 #[path = "tests_repeated_sends.rs"]
 mod repeated_sends;
+#[cfg(test)]
+#[path = "tests_run_reads.rs"]
+mod run_reads;
 
 #[path = "tests_retract.rs"]
 mod retract_tests;
