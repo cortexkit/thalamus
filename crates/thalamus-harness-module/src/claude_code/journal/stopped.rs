@@ -154,6 +154,11 @@ impl Journal {
         !past
     }
 
+    /// Whether the chat leaves out answer or row `id`.
+    pub(crate) fn leaves_out(&self, id: &str) -> bool {
+        self.stops.left_out.contains(id)
+    }
+
     /// The runner said that the marker row `uuid` stays in the chat.
     pub(crate) fn keep_stop(&mut self, uuid: String) {
         self.stops.stay.insert(uuid);

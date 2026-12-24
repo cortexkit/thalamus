@@ -74,13 +74,9 @@ async fn real_claude_code_leaves_a_stopped_answer_out_of_the_chat() {
         assert_eq!(cancelled, "ack");
         let status = settle(&rig.runner, &binding, &run, 60).await;
         hold.notify_one();
-        // Claude Code writes an answer part by part, as each one is complete, and the runner
-        // learns of a step from what is written.
-        let written = !matches!(point, "started" | "thinking");
-        let steps = &status["usage"]["steps"];
+        let usage = &status["usage"];
         if status["state"] != "cancelled"
-            || steps != &json!(u64::from(written))
-            || written && status["usage"]["stopped_steps"] != json!(1)
+            || (&usage["steps"], &usage["stopped_steps"]) != (&json!(1), &json!(1))
         {
             failures.push(format!("{point}: the stopped run says {status}"));
         }

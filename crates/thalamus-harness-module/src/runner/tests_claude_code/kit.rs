@@ -7,13 +7,14 @@ use super::*;
 use serde_json::json;
 
 /// The members a read serves beside an entry only when display facts are asked for.
-const FACTS: [&str; 6] = [
+const FACTS: [&str; 7] = [
     "client_message_id",
     "sender",
     "tool_times",
     "completed_at",
     "created_at",
     "reasoning_summaries",
+    "reply_model",
 ];
 
 /// A turn whose one step calls three tools (one answered, one refused by its permission,

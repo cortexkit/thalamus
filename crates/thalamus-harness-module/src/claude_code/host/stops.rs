@@ -48,7 +48,7 @@ impl ClaudeCodeHost {
             };
             let reply = match &stop.reply {
                 Some(mid) => Some(unfinished_answer(runner, session, &journal, mid)?),
-                None => None,
+                None => unwritten_answer(runner, session, &journal)?,
             };
             (stop, reply)
         };
@@ -141,22 +141,71 @@ impl ClaudeCodeHost {
     }
 }
 
-/// Answer `mid` of `journal` as the runner would have stored it, what it cost, and where the
-/// hand-outs of its calls stood when it was read.
-#[allow(clippy::type_complexity)]
+/// An answer as the runner would have stored it, what it cost, and where the hand-outs of
+/// its calls stood when it was read.
+type Answer = (
+    crate::bridge::shim_v4::Message,
+    Option<crate::bridge::shim_v4::StepFacts>,
+    crate::runner::DispatchMark,
+);
+
+/// The newest request's answer, for a stop that came before its first part was complete.
+/// Claude Code writes nothing of such an answer, but the provider bills it: what it reported
+/// is known from the gateway alone.
+fn unwritten_answer(
+    runner: &Runner,
+    session: &Session,
+    journal: &Journal,
+) -> Result<Option<Answer>, crate::Error> {
+    let newest = {
+        let steps = session.observed_steps.lock();
+        let steps = steps.unwrap_or_else(|p| p.into_inner());
+        steps.back().cloned()
+    };
+    let Some(step) = newest.filter(|step| step.stopped_usage.is_some()) else {
+        return Ok(None);
+    };
+    let Some(mid) = step.message else {
+        return Ok(None);
+    };
+    if journal.leaves_out(&mid) || journal.response(&mid)?.is_some() {
+        return Ok(None);
+    }
+    let facts = crate::bridge::shim_v4::StepFacts {
+        mid: mid.clone(),
+        provider: PROVIDER.into(),
+        model: step.model,
+        host_message_id: Some(mid.clone()),
+        reply_marker: true,
+        row_kind: Some(crate::bridge::shim_v4::RowKind::Normal),
+        step_timing: Some(step.timing),
+        stopped_gateway_usage: step.stopped_usage,
+        ..Default::default()
+    };
+    let message = as_message(&mid, json!({"role": "assistant", "content": []}));
+    Ok(Some((message, Some(facts), runner.dispatch_mark())))
+}
+
+fn as_message(mid: &str, body: Value) -> crate::bridge::shim_v4::Message {
+    crate::bridge::shim_v4::Message {
+        mid: mid.to_owned(),
+        live: false,
+        point_read: false,
+        tag_rendered: None,
+        digest: crate::runner::store::transcript::digest(&body),
+        edit: None,
+        tags: Vec::new(),
+        message: body,
+    }
+}
+
+/// Answer `mid` of `journal`.
 fn unfinished_answer(
     runner: &Runner,
     session: &Session,
     journal: &Journal,
     mid: &str,
-) -> Result<
-    (
-        crate::bridge::shim_v4::Message,
-        Option<crate::bridge::shim_v4::StepFacts>,
-        crate::runner::DispatchMark,
-    ),
-    crate::Error,
-> {
+) -> Result<Answer, crate::Error> {
     let read_at = journal
         .unhanded_since()
         .unwrap_or_else(|| runner.dispatch_mark());
@@ -167,15 +216,5 @@ fn unfinished_answer(
     let facts = journal
         .response(mid)?
         .map(|response| step_facts(mid, &response, &session.reasoning, &session.observed_steps));
-    let message = crate::bridge::shim_v4::Message {
-        mid: mid.to_owned(),
-        live: false,
-        point_read: false,
-        tag_rendered: None,
-        digest: crate::runner::store::transcript::digest(&body),
-        edit: None,
-        tags: Vec::new(),
-        message: body,
-    };
-    Ok((message, facts, read_at))
+    Ok((as_message(mid, body), facts, read_at))
 }

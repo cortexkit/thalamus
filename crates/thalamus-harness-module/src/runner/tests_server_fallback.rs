@@ -96,7 +96,7 @@ async fn check_pages(runner: &Runner, binding: &Binding, profile: &str, provider
 
     for (mode, (on, off)) in reads().await.iter().zip(&read_off).enumerate() {
         let mut on: Value = serde_json::from_str(on).unwrap();
-        let off: Value = serde_json::from_str(off).unwrap();
+        let mut off: Value = serde_json::from_str(off).unwrap();
         let index = find(&on, MID);
         let entry = &mut on["messages"][index];
         assert_eq!(entry["host_parts"], host_facts, "{entry}");
@@ -112,6 +112,13 @@ async fn check_pages(runner: &Runner, binding: &Binding, profile: &str, provider
         let entry = entry.as_object_mut().unwrap();
         entry.remove("host_parts");
         entry.remove("model_fallback");
+        // The model that answered wrote the reply. Without the markers, the one asked for is
+        // all that is known.
+        let wrote = entry.remove("reply_model").unwrap();
+        let answered = expected["answered"].as_str().unwrap();
+        assert_eq!(wrote["model"], answered.rsplit('/').next().unwrap());
+        let asked = off["messages"][index].as_object_mut().unwrap();
+        assert_ne!(asked.remove("reply_model").unwrap(), wrote);
         assert_eq!(
             on, off,
             "all other fields, including body and digests, are unchanged"
