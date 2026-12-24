@@ -1858,7 +1858,9 @@ fn server_settings(
     version: &str,
 ) -> Result<serde_json::Value, HostError> {
     let mut settings = launch_settings(bridge, version)?;
-    if let Some(list) = settings["plugin"].as_array_mut() {
+    // Without a bridge there is no list, and naming the setting would add an empty one.
+    let list = settings.get_mut("plugin");
+    if let Some(list) = list.and_then(serde_json::Value::as_array_mut) {
         // OpenCode runs each hook in plugin order. The bridge freezes the system text
         // a model step sends, so it must run after every plugin that adds to it (an
         // auth plugin's system prompt, say), or the step it composed is not the one sent.

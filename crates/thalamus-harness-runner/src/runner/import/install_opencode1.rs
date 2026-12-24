@@ -392,7 +392,7 @@ impl Copy<'_> {
             "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA foreign_keys=OFF;
              PRAGMA cache_size=-8192; BEGIN",
         )?;
-        self.schema("type='table'")?;
+        self.create("table")?;
         for table in ["migration", "__drizzle_migrations"] {
             if opencode1::has(self.from, "table", table)? {
                 self.rows(table, "*", "", [], |_, _| Ok(()))?;
@@ -447,9 +447,7 @@ impl Copy<'_> {
                 )?;
             }
         }
-        // Views and triggers last: a trigger must not run for a copied row.
-        self.schema("type='index'")?;
-        self.schema("type NOT IN ('table', 'index')")?;
+        self.create("index")?;
         let version: i64 = self
             .from
             .query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -458,15 +456,24 @@ impl Copy<'_> {
         Ok(())
     }
 
-    fn schema(&self, kind: &str) -> Result<(), Stopped> {
-        let mut statements = self.from.prepare(&format!(
-            "SELECT sql FROM main.sqlite_schema
-             WHERE {kind} AND sql IS NOT NULL AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'
-             ORDER BY rowid"
-        ))?;
-        let mut statements = statements.query([])?;
+    /// Create the store's ordinary tables or its indexes. A plugin of the person's can have
+    /// added to the store. Its virtual tables (which have no root page), views and triggers
+    /// stay out, and what SQLite can't create here is left out: OpenCode's own tables need
+    /// none of that, and copying a row into a missing one of those fails.
+    fn create(&self, kind: &str) -> Result<(), Stopped> {
+        let mut statements = self.from.prepare(
+            "SELECT name, sql FROM main.sqlite_schema
+             WHERE type=?1 AND rootpage>0 AND sql IS NOT NULL
+                AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'
+             ORDER BY rowid",
+        )?;
+        let mut statements = statements.query([kind])?;
         while let Some(row) = statements.next()? {
-            self.to.execute_batch(&row.get::<_, String>(0)?)?;
+            let (name, sql): (String, String) = (row.get(0)?, row.get(1)?);
+            if let Err(error) = self.to.execute_batch(&sql) {
+                tracing::warn!(target: "import", kind, %name, %error,
+                    "a part of a store of OpenCode 1 is not copied");
+            }
         }
         Ok(())
     }

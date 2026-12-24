@@ -25,12 +25,13 @@ fn copy_store(from: &Path, to: &Path) {
     }
 }
 
-/// What a chat consists of. The shared-memory file holds no chat, only readers' marks.
+/// The database and its log. The shared-memory file holds only readers' marks, and an
+/// OpenCode that is asked for its version puts folders of its own beside them.
 fn digests(store: &Path) -> Vec<(String, String)> {
     let mut files: Vec<_> = fs::read_dir(store)
         .unwrap()
         .map(|entry| entry.unwrap().path())
-        .filter(|path| !path.to_str().unwrap().ends_with("-shm"))
+        .filter(|path| path.is_file() && !path.to_str().unwrap().ends_with("-shm"))
         .map(|path| {
             let digest = format!("{:x}", Sha256::digest(fs::read(&path).unwrap()));
             (

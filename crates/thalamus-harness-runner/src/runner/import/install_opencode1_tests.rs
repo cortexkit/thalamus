@@ -132,6 +132,41 @@ fn the_copy_has_the_chosen_chat_and_nothing_else() {
     }
 }
 
+/// A plugin of the person's can need parts of SQLite that this module doesn't have.
+#[test]
+fn what_a_plugin_added_to_the_store_does_not_stop_the_copy() {
+    let rig = Rig::new(store::SCHEMA_1_19);
+    store::chat(&rig.conn, "ses_a", "Title", "1.19.6", 1);
+    store::turns(&rig.conn, "ses_a", 2);
+    let own = schema(&rig.store());
+    rig.conn
+        .execute_batch(
+            "CREATE TABLE plugin_notes (text TEXT);
+             CREATE INDEX plugin_order ON plugin_notes (text);
+             CREATE VIEW plugin_view AS SELECT * FROM plugin_notes;
+             CREATE TRIGGER plugin_trigger AFTER INSERT ON message
+                BEGIN INSERT INTO plugin_notes VALUES (new.id); END;
+             PRAGMA writable_schema=ON;
+             UPDATE sqlite_schema SET sql='CREATE INDEX plugin_order ON plugin_notes (text COLLATE plugin)'
+                WHERE name='plugin_order';
+             INSERT INTO sqlite_schema VALUES ('table', 'plugin_search', 'plugin_search', 0,
+                'CREATE VIRTUAL TABLE plugin_search USING plugin_module(text)');
+             PRAGMA writable_schema=RESET;",
+        )
+        .unwrap();
+    rig.copy("ses_a").unwrap();
+    let mut expected = own;
+    expected.push((
+        "plugin_notes".into(),
+        "CREATE TABLE plugin_notes (text TEXT)".into(),
+    ));
+    expected.sort();
+    assert_eq!(schema(&rig.copy_path()), expected);
+    let copied = contents(&rig.copy_path());
+    assert_eq!((copied["message"].len(), copied["part"].len()), (4, 4));
+    assert!(!copied.contains_key("plugin_notes"));
+}
+
 /// The copy is one state of the chat, however much OpenCode 1 writes meanwhile.
 #[test]
 fn the_copy_is_one_state_of_a_store_that_is_being_written() {
