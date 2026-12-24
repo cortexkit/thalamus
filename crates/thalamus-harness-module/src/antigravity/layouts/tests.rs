@@ -1,6 +1,7 @@
 use super::*;
 use crate::antigravity::descriptor::Releases;
 use crate::antigravity::history;
+use crate::neutral::antigravity::StepNames;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::Value;
 use std::fs;
@@ -46,7 +47,7 @@ pub(crate) fn chat(data: &Path) -> PathBuf {
 fn read_again(file: &Path, program: &Path, version: &str, sha256: &str) -> Result<Value, String> {
     descriptor::forget(sha256);
     let step = history::mid(recorded_step()["index"].as_i64().unwrap());
-    let reader = history::reader(file, program, version, sha256)?;
+    let reader = history::reader(file, program, version, sha256, StepNames::plain())?;
     Ok(reader.messages(&[&step])?.remove(&step).unwrap())
 }
 
@@ -192,4 +193,70 @@ fn antigravity_a_named_program_must_be_a_known_release_and_a_found_one_need_not(
     // A program whose steps can't be read is refused before it writes any.
     fs::write(&program, "no descriptors").unwrap();
     assert!(load("1.7.1", Releases::Any).is_err());
+}
+
+/// A conversation of the agent on disk, in the folder a move gives it. Its steps are encoded as
+/// a move encodes them, and the module reads them by the layout beside them, without a program.
+pub(crate) struct Conversation {
+    id: uuid::Uuid,
+    file: PathBuf,
+    sha256: String,
+    decoder: Decoder,
+}
+
+impl Conversation {
+    pub(crate) fn new(data: &Path, id: uuid::Uuid) -> Self {
+        let folder = data.join(crate::antigravity::HARNESS).join(id.to_string());
+        let file = history::path(&crate::antigravity::process::home(&folder), id);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        rusqlite::Connection::open(&file)
+            .unwrap()
+            .execute_batch("CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_payload BLOB)")
+            .unwrap();
+        let recorded: Value =
+            serde_json::from_str(include_str!("../history/agent-1.5.29-steps.json")).unwrap();
+        let descriptors = recorded["descriptors"].as_array().unwrap().iter();
+        let decoder =
+            Decoder::from_binary(&descriptors.map(decoded).collect::<Vec<_>>().join(&0)).unwrap();
+        // The recorded fragment leaves out the times that a move writes with each step.
+        let mut described = serde_json::to_value(&decoder).unwrap();
+        for (name, number) in [("created_at", 1001), ("completed_at", 1002)] {
+            described[".exa.cortex_pb.CortexStepMetadata"][name] =
+                serde_json::json!({"number": number, "message": ".google.protobuf.Timestamp"});
+        }
+        let decoder: Decoder = serde_json::from_value(described).unwrap();
+        // What is loaded is remembered by the program's hash, so each conversation has its own.
+        let sha256 = format!("{:x}", Sha256::digest(id.as_bytes()));
+        let layouts = Layouts::beside(&file).unwrap();
+        layouts.save(&sha256, "1.5.29", &decoder).unwrap();
+        Self {
+            id,
+            file,
+            sha256,
+            decoder,
+        }
+    }
+
+    pub(crate) fn locator(&self) -> crate::runner::store::harness_content::ContentLocator {
+        crate::runner::store::harness_content::ContentLocator::Antigravity {
+            file: self.file.clone(),
+            session: self.id.to_string(),
+            executable: "/removed/agy".into(),
+            version: "1.5.29".into(),
+            sha256: self.sha256.clone(),
+        }
+    }
+
+    /// Store `steps` after the first `kept` ones, which stay.
+    pub(crate) fn store(&self, kept: usize, steps: &[crate::runner::move_hosts::AntigravityStep]) {
+        let db = rusqlite::Connection::open(&self.file).unwrap();
+        let kept = i64::try_from(kept).unwrap();
+        db.execute("DELETE FROM steps WHERE idx >= ?1", [kept])
+            .unwrap();
+        for (idx, step) in (kept..).zip(steps) {
+            let row = crate::antigravity::steps::encode(&self.decoder, step).unwrap();
+            db.execute("INSERT INTO steps VALUES (?1, ?2)", (idx, row.payload))
+                .unwrap();
+        }
+    }
 }

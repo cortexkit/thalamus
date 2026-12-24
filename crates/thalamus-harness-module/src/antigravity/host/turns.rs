@@ -38,8 +38,8 @@ enum Words {
 
 /// What readers were shown live of the replies whose steps aren't indexed yet. Once a step is
 /// indexed its words count as late and reach no reader live.
-#[derive(Default)]
 struct Shown {
+    names: StepNames,
     /// The text and the thinking of each step.
     steps: HashMap<i64, (String, String)>,
     /// The stored step whose words are still missing, and since when.
@@ -47,8 +47,16 @@ struct Shown {
 }
 
 impl Shown {
+    fn new(names: StepNames) -> Self {
+        Self {
+            names,
+            steps: HashMap::new(),
+            waiting: None,
+        }
+    }
+
     fn add(&mut self, event: &Value) {
-        let step = event["mid"].as_str().and_then(history::index);
+        let step = event["mid"].as_str().and_then(|mid| self.names.index(mid));
         if let (Some(step), Some(delta)) = (step, event["delta"].as_str()) {
             let (text, thinking) = self.steps.entry(step).or_default();
             if event["part"] == thinking::PART {
@@ -485,7 +493,7 @@ impl AntigravityHost {
             } else {
                 Words::Flow
             }),
-            shown: Mutex::default(),
+            shown: Mutex::new(Shown::new(session.journal.names().clone())),
             reporting: AtomicBool::new(false),
             reported: Notify::new(),
         });
@@ -832,7 +840,12 @@ impl AntigravityHost {
         let mark = runner.dispatch_mark();
         let tip = runner.newest_stored_entry(&session.reference)?;
         let mut after = match tip.as_ref() {
-            Some(tip) => history::index(&tip.mid).ok_or("Antigravity index has a non-step id")?,
+            Some(tip) => session.journal.names().index(&tip.mid).ok_or_else(|| {
+                format!(
+                    "the index has message {}, which is no step of this Antigravity conversation",
+                    tip.mid
+                )
+            })?,
             None => -1,
         };
         if let Some(turn) = turn.as_ref() {
@@ -971,7 +984,7 @@ impl AntigravityHost {
                         tools::stored_submit(&session.journal, session.native, idx, &body)?
                     {
                         step_facts.push(StepFacts {
-                            mid: history::mid(idx),
+                            mid: session.journal.names().mid(idx),
                             submit_step: Some(submit_step),
                             ..Default::default()
                         });
@@ -1061,7 +1074,7 @@ impl AntigravityHost {
         {
             return Ok(());
         }
-        self.land_start(turn, *idx)
+        self.land_start(journal, turn, *idx)
     }
 
     /// Land the turn's own prompt once its step is stored, as the agent asks for a model
@@ -1078,7 +1091,7 @@ impl AntigravityHost {
         }
         match journal.page(turn.floor)?.first() {
             Some((idx, row)) if !turn.landed() && matches_prompt(row, &turn.text) => {
-                self.land_start(turn, *idx)
+                self.land_start(journal, turn, *idx)
             }
             _ => Ok(()),
         }
@@ -1096,7 +1109,7 @@ impl AntigravityHost {
         loop {
             let page = journal.page(after)?;
             if let Some((idx, _)) = page.iter().find(|(_, row)| matches_prompt(row, &turn.text)) {
-                self.land_start(turn, *idx)?;
+                self.land_start(journal, turn, *idx)?;
                 return Ok(true);
             }
             if page.len() < history::PAGE {
@@ -1107,8 +1120,13 @@ impl AntigravityHost {
     }
 
     /// Land the prompt that started the turn on the stored step `idx`.
-    fn land_start(&self, turn: &Turn, idx: i64) -> Result<(), crate::Error> {
-        self.land(&turn.id, idx)?;
+    fn land_start(
+        &self,
+        journal: &history::Journal,
+        turn: &Turn,
+        idx: i64,
+    ) -> Result<(), crate::Error> {
+        self.land(&turn.id, journal.names().mid(idx))?;
         turn.landed_on(idx);
         turn.landed.store(true, Ordering::Release);
         Ok(())
@@ -1117,7 +1135,7 @@ impl AntigravityHost {
     /// Publish an update of the turn, or hold it until the run has started.
     async fn take_update(&self, session: &Arc<Session>, turn: &Arc<Turn>, update: Value) {
         let thinking = self.runner().is_some_and(|runner| runner.serves_thinking());
-        let Some(event) = live_event(&update, thinking) else {
+        let Some(event) = live_event(session.journal.names(), &update, thinking) else {
             return;
         };
         let first = match &mut *turn.words.lock().unwrap() {
@@ -1277,7 +1295,7 @@ impl AntigravityHost {
         for step in events.chunk_by(|a, b| a["mid"] == b["mid"]) {
             let idx = step[0]["mid"]
                 .as_str()
-                .and_then(history::index)
+                .and_then(|mid| session.journal.names().index(mid))
                 .unwrap_or(-1);
             // The agent may start over after a reply it threw away. That reply's words are
             // taken back before the first words of the next one.
@@ -1337,7 +1355,7 @@ impl Session {
             .position(|(id, _)| *id == response)
             .and_then(|at| answers.remove(at))
             .map(|(_, facts)| StepFacts {
-                mid: history::mid(idx),
+                mid: self.journal.names().mid(idx),
                 ..facts
             }))
     }
@@ -1391,13 +1409,14 @@ fn failed(reason: &str) -> TurnEnding {
 /// The live event of an update of the agent. Its thinking has a part of its own, as on the
 /// stored step: under the answer's part a reader that joins late would get it as the start of
 /// the answer. It is left out unless readers get it there too (`thinking`).
-fn live_event(update: &Value, thinking: bool) -> Option<Value> {
+fn live_event(names: &StepNames, update: &Value, thinking: bool) -> Option<Value> {
     // ACP tool updates have no assistant message ID. Leave tool controls to the
     // journal poll so a tool update does not index past text ACP already queued.
     match update["sessionUpdate"].as_str()? {
         kind @ ("agent_message_chunk" | "agent_thought_chunk") => {
-            let mid = update["messageId"].as_str()?;
-            history::index(mid)?;
+            // The agent's own name for a step has only the step's number.
+            let step = StepNames::plain().index(update["messageId"].as_str()?)?;
+            let mid = names.mid(step);
             let (event_type, part) = if kind == "agent_thought_chunk" {
                 if !thinking {
                     return None;
@@ -1507,7 +1526,7 @@ mod tests {
     /// one that never comes, and blank space at its ends doesn't count.
     #[test]
     fn antigravity_a_stored_reply_waits_for_its_last_live_words() {
-        let mut shown = Shown::default();
+        let mut shown = Shown::new(StepNames::plain());
         let piece = |part: &str, delta: &str| json!({"mid":"step-3","part":part,"delta":delta});
         let start = Instant::now();
         shown.add(&piece(thinking::PART, "First "));
@@ -1523,6 +1542,26 @@ mod tests {
         assert!(shown.steps.is_empty());
         assert!(shown.missing(7, "Never sent.", "", start));
         assert!(!shown.missing(7, "Never sent.", "", start + LAST_WORDS_WAIT));
+    }
+
+    /// The agent names a step by its number alone in every conversation. Readers get the words
+    /// under the id that the stored step will have in the chat.
+    #[test]
+    fn antigravity_live_words_have_the_id_of_the_stored_step() {
+        let update = json!({"sessionUpdate":"agent_message_chunk","messageId":"step-3",
+            "content":{"text":"Hello"}});
+        let returned =
+            StepNames::after_border("a0d2ad85-1f3b-4c5d-8e9f-001122334455".parse().unwrap());
+        for (names, mid) in [
+            (StepNames::plain(), "step-3"),
+            (returned, "step-a0d2ad85-3"),
+        ] {
+            let event = live_event(&names, &update, false).unwrap();
+            assert_eq!(event["mid"], mid);
+            let mut shown = Shown::new(names);
+            shown.add(&event);
+            assert!(!shown.missing(3, "Hello", "", Instant::now()));
+        }
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use super::*;
+use crate::neutral::antigravity::StepNames;
 
 fn synthetic(step_type: u8, text: &str) -> Vec<u8> {
     // The synthetic descriptor puts the same text field in a prompt and a checkpoint.
@@ -44,6 +45,7 @@ fn cold_checkpoint_uses_the_current_cut_and_never_treats_a_pasted_wrapper_as_a_c
         Journal::new(
             path.clone(),
             std::sync::Arc::new(crate::antigravity::descriptor::synthetic_decoder()),
+            StepNames::plain(),
         )
     };
     put(29, 14, "hidden");
@@ -159,6 +161,7 @@ fn a_checkpoint_before_any_cut_restores_the_chat_from_its_first_step() {
     let journal = Journal::new(
         path.clone(),
         std::sync::Arc::new(crate::antigravity::descriptor::synthetic_decoder()),
+        StepNames::plain(),
     );
     put(0, 14, "first");
     put(1, 14, "second");
@@ -213,6 +216,7 @@ fn what_a_restart_left_behind_is_not_restored() {
         Journal::new(
             path.clone(),
             std::sync::Arc::new(crate::antigravity::descriptor::synthetic_decoder()),
+            StepNames::plain(),
         )
         .leaving_out(std::sync::Arc::new(move || Ok(ids.clone())))
     };

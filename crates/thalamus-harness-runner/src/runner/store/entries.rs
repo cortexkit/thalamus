@@ -1150,7 +1150,12 @@ impl Tx<'_> {
                     return Ok(None);
                 };
                 sources
-                    .reader(self.session_ref, &locator, self.host_text_rules()?)
+                    .reader(
+                        self.session_ref,
+                        &locator,
+                        self.host_text_rules()?,
+                        self.border()?.is_some(),
+                    )
                     .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?
             }
         };

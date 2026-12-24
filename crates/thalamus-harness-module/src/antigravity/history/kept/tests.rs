@@ -1,5 +1,6 @@
 use super::*;
 use crate::antigravity::{descriptor, history};
+use crate::neutral::antigravity::StepNames;
 use crate::runner::store::harness_content::HarnessContent;
 use std::sync::Arc;
 
@@ -78,6 +79,7 @@ impl Chat {
         Journal::new(
             history::path(&self.dir.path().join("home"), uuid::Uuid::nil()),
             Arc::new(descriptor::synthetic_decoder()),
+            StepNames::plain(),
         )
     }
 

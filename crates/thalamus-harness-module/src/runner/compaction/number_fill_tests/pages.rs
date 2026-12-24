@@ -84,6 +84,7 @@ impl Server {
                     server: key.clone(),
                 },
                 0,
+                false,
             )
             .unwrap();
         rig.runner.store.install_test_reader(&rig.key, reader);

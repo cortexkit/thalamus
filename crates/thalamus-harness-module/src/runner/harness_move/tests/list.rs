@@ -551,7 +551,7 @@ async fn harness_move_split_rows_keep_their_senders() {
     }
 }
 
-/// The published samples (`test-vectors/thalamus-move-list-v2.2`) are the lists of the chats
+/// The published samples (`test-vectors/thalamus-move-list-v2.4`) are the lists of the chats
 /// above, as staging writes them. With `THALAMUS_PRINT_MOVE_LISTS` set the test prints them
 /// instead, one line each, for a new version of the set.
 #[tokio::test]
@@ -560,25 +560,25 @@ async fn harness_move_lists_match_the_published_samples() {
         (
             "opencode2-to-claude-code.json",
             include_str!(
-                "../../../../test-vectors/thalamus-move-list-v2.2/opencode2-to-claude-code.json"
+                "../../../../test-vectors/thalamus-move-list-v2.4/opencode2-to-claude-code.json"
             ),
         ),
         (
             "claude-code-to-opencode2.json",
             include_str!(
-                "../../../../test-vectors/thalamus-move-list-v2.2/claude-code-to-opencode2.json"
+                "../../../../test-vectors/thalamus-move-list-v2.4/claude-code-to-opencode2.json"
             ),
         ),
         (
             "opencode2-to-antigravity.json",
             include_str!(
-                "../../../../test-vectors/thalamus-move-list-v2.2/opencode2-to-antigravity.json"
+                "../../../../test-vectors/thalamus-move-list-v2.4/opencode2-to-antigravity.json"
             ),
         ),
         (
             "claude-code-to-antigravity.json",
             include_str!(
-                "../../../../test-vectors/thalamus-move-list-v2.2/claude-code-to-antigravity.json"
+                "../../../../test-vectors/thalamus-move-list-v2.4/claude-code-to-antigravity.json"
             ),
         ),
     ];

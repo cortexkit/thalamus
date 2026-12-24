@@ -188,7 +188,7 @@ impl AntigravityHost {
             .record(original)?
             .filter(|receipt| matches!(receipt.state, ReceiptState::Landed { .. }))
             .and_then(|receipt| receipt.host_metadata)
-            .and_then(|metadata| history::index(&metadata.message_id.0));
+            .and_then(|metadata| journal.names().index(&metadata.message_id.0));
         // The stored steps decide whether the agent has the prompt.
         let start = match landed {
             Some(idx) if journal.point(idx)?.is_some() => idx,
@@ -218,7 +218,7 @@ impl AntigravityHost {
         let mut keys = Vec::new();
         for (idx, key) in session.journal.cut_attempt()? {
             if runner
-                .stored_entry_by_mid(&session.reference, &history::mid(idx))?
+                .stored_entry_by_mid(&session.reference, &session.journal.names().mid(idx))?
                 .is_some()
             {
                 break;

@@ -20,6 +20,12 @@ Antigravity's conversation database.
 Reads fetch them from there and check the digest taken when the message first
 arrived. A body that no longer matches is refused, never served under the same id.
 
+A message's id is the host's own. Antigravity has only step numbers, which start at 0 in
+every conversation: its message ids are `step-<N>`, or
+`step-<first 8 hex digits of the conversation id>-<N>` in a chat that moved there without its
+closed messages. Which form a session has follows from its conversation id and from whether
+its compaction record names a border, the last closed message, so it isn't stored again.
+
 There are two exceptions:
 
 - A message Pi reports before its journal holds it: the runner keeps that body until Pi

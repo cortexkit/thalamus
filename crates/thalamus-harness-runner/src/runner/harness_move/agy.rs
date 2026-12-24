@@ -14,6 +14,7 @@ use super::{
     spool::Spool,
     transcript::{Finished, MoveList, Position, Settled},
 };
+use crate::neutral::antigravity::StepNames;
 use crate::runner::move_hosts::{AntigravityCall, AntigravityMedia, AntigravityStep};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -41,6 +42,8 @@ pub struct Steps<W> {
     /// rest are `added` and belong to it. A source row merged into that entry points
     /// here, since Magic Context takes a merge only into a numbered step.
     carrier: Option<u64>,
+    /// The names that the new conversation's reader will give the steps.
+    names: StepNames,
 }
 
 struct Tail {
@@ -73,7 +76,14 @@ impl<W: Write> Steps<W> {
             open: Vec::new(),
             mapping,
             carrier: None,
+            names: StepNames::plain(),
         }
+    }
+
+    /// Name the steps by `names` instead of by their number alone.
+    pub(super) fn named(mut self, names: StepNames) -> Self {
+        self.names = names;
+        self
     }
 
     pub fn push(
@@ -348,7 +358,8 @@ impl<W: Write> Steps<W> {
         let ordinal = self.list.next();
         // The agent numbers its steps from 0, and its new conversation holds only what
         // moves. The runner's numbers are the chat's, which go on after a border.
-        let mid = format!("step-{}", ordinal - self.list.first);
+        let idx = i64::try_from(ordinal - self.list.first).map_err(|error| error.to_string())?;
+        let mid = self.names.mid(idx);
         let body = body(&mid, &step);
         let (role, has_tools) = match &step {
             AntigravityStep::Model { calls, .. } => (Role::Assistant, !calls.is_empty()),

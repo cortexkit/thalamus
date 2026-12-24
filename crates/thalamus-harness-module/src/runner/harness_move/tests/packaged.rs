@@ -192,7 +192,8 @@ pub(super) fn journal() -> Vec<Value> {
     rows
 }
 
-/// Take the host's rows into the index of the rig's session, whichever harness it is on.
+/// Take the host's rows into the index of the rig's session, whichever harness it is on. Rows
+/// that are there already stay as they are.
 pub(super) fn index(rig: &Rig, harness: &str, reader: Option<&Steps>) {
     let profile = crate::compaction::serializer_profile(harness).unwrap();
     let session = rig.runner.session(&rig.key).unwrap().unwrap();
@@ -228,9 +229,14 @@ pub(super) fn index(rig: &Rig, harness: &str, reader: Option<&Steps>) {
         .store
         .write(&rig.key, |tx| {
             tx.create_lineage(&session.lineage)?;
-            let inputs: Vec<_> = bodies
-                .iter()
-                .zip(1_000..)
+            let mut new = Vec::new();
+            for (row, at) in bodies.iter().zip(1_000..) {
+                if tx.entry_ordinal(&session.lineage, row.0)?.is_none() {
+                    new.push((row, at));
+                }
+            }
+            let inputs: Vec<_> = new
+                .into_iter()
                 .map(|((mid, raw, digest, role), at)| EntryInput {
                     mid,
                     raw,
@@ -843,3 +849,6 @@ fn talk_of_pi(turns: usize) -> Vec<Value> {
         })
         .collect()
 }
+
+#[path = "sealed_returned.rs"]
+mod returned;

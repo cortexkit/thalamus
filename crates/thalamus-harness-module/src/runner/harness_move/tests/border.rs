@@ -1,6 +1,7 @@
 //! A move that leaves the chat's closed messages behind: it translates only the messages
 //! after a border, and the destination counts on from there.
 use super::*;
+use crate::neutral::antigravity::StepNames;
 use crate::runner::compaction::rig::{surface, NoJournalHostFacts, Rig, Shape};
 use crate::runner::harness_move::{AfterBorder, Border};
 use crate::runner::store::tool_call_records::{CallState, ToolCallRecord};
@@ -299,7 +300,8 @@ pub(super) fn mapped(
 }
 
 /// `list`'s rows with every destination number lowered by `by`, and Antigravity's step ids,
-/// which count from the conversation's own start, lowered by `steps`.
+/// which count from the conversation's own start, lowered by `steps` and named as in a chat that
+/// moved without its closed messages.
 fn shifted(rows: &[Value], by: i64, steps: i64) -> Vec<Value> {
     rows.iter()
         .cloned()
@@ -313,7 +315,8 @@ fn shifted(rows: &[Value], by: i64, steps: i64) -> Vec<Value> {
                 .as_str()
                 .and_then(|mid| mid.strip_prefix("step-"))
             {
-                row["mid"] = json!(format!("step-{}", step.parse::<i64>().unwrap() - steps));
+                let names = StepNames::after_border(Uuid::from_u128(7));
+                row["mid"] = json!(names.mid(step.parse::<i64>().unwrap() - steps));
             }
             row
         })

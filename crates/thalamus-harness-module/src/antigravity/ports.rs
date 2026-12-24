@@ -614,17 +614,22 @@ impl Compaction for HistoryPort {
             )
             .await
         {
-            Ok(step) => {
-                let mut rendered = self.rendered.lock().unwrap();
-                match &step {
-                    Some(step) => rendered.insert(
-                        reference.to_owned(),
-                        (First::of_plan(&step.plan), step.view_version),
-                    ),
-                    None => rendered.remove(reference),
-                };
-                Ok(step.map(|step| StepPlan {
+            Ok(None) => {
+                self.rendered.lock().unwrap().remove(reference);
+                Ok(None)
+            }
+            Ok(Some(step)) => {
+                let host = self.host.upgrade().ok_or("the Antigravity host stopped")?;
+                let journal = host
+                    .journal(reference)
+                    .ok_or("the session isn't open on the Antigravity host")?;
+                self.rendered.lock().unwrap().insert(
+                    reference.to_owned(),
+                    (First::of_plan(&step.plan), step.view_version),
+                );
+                Ok(Some(StepPlan {
                     plan: step.plan,
+                    names: journal.names().clone(),
                     cut: step.cut,
                     view_version: step.view_version,
                     render_epoch: step.render_epoch,
@@ -705,14 +710,16 @@ impl Compaction for HistoryPort {
                         .newest_stored_entry(&reference)
                         .map_err(|e| e.to_string())?
                         .ok_or("checkpoint has no indexed history")?;
-                    let newest =
-                        super::history::index(&tip.mid).ok_or("the index has a non-step id")?;
+                    let newest = journal
+                        .names()
+                        .index(&tip.mid)
+                        .ok_or("the index has a non-step id")?;
                     // The index numbers the steps readers see one after another. What a
                     // restart left behind takes no number, so a step's number can be lower
                     // than its place in the journal.
                     let mut before = None;
                     for (idx, body) in rows.iter().filter(|(idx, _)| *idx <= newest) {
-                        let mid = super::history::mid(*idx);
+                        let mid = journal.names().mid(*idx);
                         let known = runner
                             .stored_entry_by_mid(&reference, &mid)
                             .map_err(|e| e.to_string())?

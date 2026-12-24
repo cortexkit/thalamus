@@ -8,6 +8,7 @@
 use super::descriptor::{self, Decoder, Message};
 use super::layouts::Layouts;
 use super::resume;
+use crate::neutral::antigravity::StepNames;
 use crate::runner::store::harness_content::HarnessContent;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -41,14 +42,10 @@ pub(super) fn chat_folder(journal: &Path) -> Option<&Path> {
         .nth(4)
 }
 
+/// The id of step `idx` in a chat that didn't leave closed messages behind on its way here.
+#[cfg(test)]
 pub(super) fn mid(idx: i64) -> String {
-    format!("step-{idx}")
-}
-
-pub(super) fn index(mid: &str) -> Option<i64> {
-    let tail = mid.strip_prefix("step-")?;
-    let index = tail.parse::<i64>().ok()?;
-    (index >= 0 && index.to_string() == tail).then_some(index)
+    StepNames::plain().mid(idx)
 }
 
 /// Reads what a restart left behind in a session: the ids of its triggers and the
@@ -80,14 +77,17 @@ pub(super) struct Journal {
     kept: PathBuf,
     decoder: Arc<Decoder>,
     left_out: LeftOut,
+    names: StepNames,
 }
 
 impl Journal {
-    pub fn new(file: PathBuf, decoder: Arc<Decoder>) -> Self {
+    /// The steps in `file`, whose ids in the chat are `names`.
+    pub fn new(file: PathBuf, decoder: Arc<Decoder>, names: StepNames) -> Self {
         Self {
             kept: kept::file(&file),
             file,
             decoder,
+            names,
             left_out: Arc::new(|| Ok(BTreeSet::new())),
         }
     }
@@ -97,6 +97,11 @@ impl Journal {
     pub fn leaving_out(mut self, left_out: LeftOut) -> Self {
         self.left_out = left_out;
         self
+    }
+
+    /// How the chat names this conversation's steps.
+    pub fn names(&self) -> &StepNames {
+        &self.names
     }
 
     fn open(&self) -> Result<Option<Connection>, String> {
@@ -112,7 +117,7 @@ impl Journal {
             Ok(Stored {
                 idx,
                 kind: kind.unwrap_or_default(),
-                body: body(idx, payload, &self.decoder)?,
+                body: body(self.names.mid(idx), payload, &self.decoder)?,
             })
         };
         let stored = read(payload)?;
@@ -525,12 +530,14 @@ pub(crate) fn reader(
     executable: &Path,
     version: &str,
     sha256: &str,
+    names: StepNames,
 ) -> Result<Arc<dyn HarnessContent>, String> {
     let layouts = Layouts::beside(file);
     let decoder = descriptor::recorded(executable, version, sha256, layouts.as_ref())?;
     Ok(Arc::new(Reader::new(Journal::new(
         file.to_path_buf(),
         decoder,
+        names,
     ))))
 }
 
@@ -594,13 +601,13 @@ impl HarnessContent for Journal {
             .map_err(|error| error.to_string())?;
         let saved = kept::Saved::new(&self.kept);
         let mut steps = Vec::with_capacity(mids.len());
-        for idx in mids.iter().filter_map(|id| index(id)) {
+        for idx in mids.iter().filter_map(|id| self.names.index(id)) {
             steps.extend(self.at(&tx, &saved, idx)?);
         }
         found.extend(
             self.shown(&tx, &saved, steps)?
                 .into_iter()
-                .map(|step| (mid(step.idx), step.body)),
+                .map(|step| (self.names.mid(step.idx), step.body)),
         );
         Ok(found)
     }
@@ -610,7 +617,7 @@ impl HarnessContent for Journal {
     }
 
     fn thinking(&self, message: &Value) -> Result<Option<String>, String> {
-        let step = message["id"].as_str().and_then(index);
+        let step = message["id"].as_str().and_then(|id| self.names.index(id));
         match (step, message["stepDigest"].as_str()) {
             (Some(idx), Some(digest)) => self.thinking_of(idx, digest),
             _ => Ok(None),
@@ -626,7 +633,7 @@ impl HarnessContent for Journal {
     ) -> Result<Option<Vec<crate::runner::store::harness_content::Row>>, String> {
         let mut from = match after {
             None => -1,
-            Some(mid) => match index(mid) {
+            Some(mid) => match self.names.index(mid) {
                 Some(idx) if self.point(idx)?.is_some() => idx,
                 _ => return Ok(None),
             },
@@ -692,7 +699,7 @@ fn tool_response(step: &Message<'_>) -> Option<Value> {
     Some(json!({"output":output}))
 }
 
-fn body(idx: i64, payload: &[u8], decoder: &Decoder) -> Result<Value, String> {
+fn body(mid: String, payload: &[u8], decoder: &Decoder) -> Result<Value, String> {
     let step = decoder.step(payload)?;
     let metadata = step.named("metadata");
     let created = timestamp(metadata.as_ref().and_then(|m| m.named("created_at")));
@@ -775,7 +782,7 @@ fn body(idx: i64, payload: &[u8], decoder: &Decoder) -> Result<Value, String> {
     // Include a seal over the exact stored bytes, even where an edit changes an
     // agent field this reader does not display. The runner compares the body seal.
     Ok(json!({
-        "id":mid(idx), "role":role, "parts":parts, "kind":kind,
+        "id":mid, "role":role, "parts":parts, "kind":kind,
         "stepDigest":format!("{:x}", Sha256::digest(payload)),
         "status":status, "createdAt":created, "finishedAt":finished,
         "stopReason":stop, "toolCallId":instance, "toolName":tool_name, "trajectoryId":trajectory,
@@ -863,7 +870,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join(&0);
         body(
-            index,
+            mid(index),
             &decode(&fixture[name]),
             &Decoder::from_binary(&descriptors).unwrap(),
         )
@@ -912,7 +919,7 @@ mod tests {
             .unwrap();
         };
         let decoder = Decoder::from_binary(&descriptors.join(&0)).unwrap();
-        let journal = Journal::new(path, Arc::new(decoder));
+        let journal = Journal::new(path, Arc::new(decoder), StepNames::plain());
         put(0, "prompt");
         assert!(journal.unanswered_calls(0).unwrap().is_empty());
         put(1, "call");
@@ -1022,7 +1029,11 @@ mod tests {
             )
             .unwrap();
         }
-        let journal = Journal::new(path, Arc::new(descriptor::synthetic_decoder()));
+        let journal = Journal::new(
+            path,
+            Arc::new(descriptor::synthetic_decoder()),
+            StepNames::plain(),
+        );
         let first = journal.page(-1).unwrap();
         assert_eq!(first.len(), PAGE);
         assert_eq!(journal.page(first.last().unwrap().0).unwrap().len(), 1);
@@ -1051,5 +1062,42 @@ mod tests {
         )
         .unwrap()
         .is_none());
+    }
+
+    /// The chat's closed messages are the steps of its first stay, and this conversation has
+    /// steps with the same numbers.
+    #[test]
+    fn antigravity_journal_after_a_border_answers_only_for_its_own_steps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("synthetic.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_payload BLOB NOT NULL)")
+            .unwrap();
+        for idx in 0..3 {
+            db.execute("INSERT INTO steps VALUES (?1, ?2)", (idx, prompt(b"again")))
+                .unwrap();
+        }
+        let journal = Journal::new(
+            path,
+            Arc::new(descriptor::synthetic_decoder()),
+            StepNames::after_border("a0d2ad85-1f3b-4c5d-8e9f-001122334455".parse().unwrap()),
+        );
+        let named = |rows: Vec<Arc<Value>>| -> Vec<String> {
+            let ids = rows
+                .iter()
+                .map(|row| row["id"].as_str().unwrap().to_owned());
+            ids.collect()
+        };
+        let all = journal.transcript_after(None).unwrap().unwrap();
+        assert_eq!(
+            named(all),
+            ["step-a0d2ad85-0", "step-a0d2ad85-1", "step-a0d2ad85-2"]
+        );
+        let held = journal.messages(&["step-1", "step-a0d2ad85-2"]).unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held["step-a0d2ad85-2"]["id"], "step-a0d2ad85-2");
+        let rest = journal.transcript_after(Some("step-a0d2ad85-1")).unwrap();
+        assert_eq!(named(rest.unwrap()), ["step-a0d2ad85-2"]);
+        assert!(journal.transcript_after(Some("step-1")).unwrap().is_none());
     }
 }

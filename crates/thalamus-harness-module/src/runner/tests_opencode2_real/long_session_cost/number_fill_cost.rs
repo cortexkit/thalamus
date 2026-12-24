@@ -346,7 +346,7 @@ async fn opencode2_number_fill_host_cost() {
             .runner
             .store
             .content
-            .reader(&reference, &locator, 0)
+            .reader(&reference, &locator, 0, false)
             .unwrap();
         rig.runner.store.install_test_reader(
             &reference,

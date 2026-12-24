@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use thalamus_harness_runner::payer::report::Row;
 
 use super::{Refusal, Session};
+use crate::neutral::antigravity::StepNames;
 
 /// A selection made by routing, not by the agent or the upstream.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -146,6 +147,9 @@ pub trait PayerSink: Send + Sync {
 pub struct StepPlan {
     /// The render plan the request renders from.
     pub plan: crate::neutral::plan::HostPlan,
+    /// How the chat names the steps of the conversation that asks. The plan and the cut can
+    /// also name closed messages, which this conversation never had.
+    pub names: StepNames,
     /// The cut of the same view that produced this plan.
     pub cut: Option<String>,
     /// The applied view's version, `None` before the provider's first view.

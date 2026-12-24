@@ -7,8 +7,8 @@
 //! one must never answer as if the chat didn't have it.
 
 use super::{Head, Refusal, Runner, CLAUDE_CODE};
-use crate::neutral::views::cut_through;
-use crate::runner::compaction::before::Line;
+use crate::neutral::{antigravity::StepNames, views::cut_through};
+use crate::runner::{compaction::before::Line, SessionRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thalamus_harness_archive::SealedPart;
@@ -132,6 +132,29 @@ impl Runner {
             return Ok(None);
         }
         self.store.read(session_ref, |tx| tx.border())
+    }
+
+    /// How the steps of Antigravity conversation `conversation`, which `session_ref` runs in,
+    /// are named in the chat. A host asks once, as it opens the conversation.
+    pub fn step_names(
+        &self,
+        session_ref: &str,
+        conversation: uuid::Uuid,
+    ) -> Result<StepNames, crate::runner::Error> {
+        let after_border = self.store.read(session_ref, |tx| {
+            if tx.session::<SessionRecord>()?.is_some() {
+                return Ok(tx.border()?.is_some());
+            }
+            // The first start of a moved chat launches the agent before the chat has a record
+            // of its own. Until then the move that staged the chat knows its border.
+            Ok(super::state::at_destination(tx.tx, session_ref)?
+                .is_some_and(|staged| staged.intent.border.is_some()))
+        })?;
+        Ok(if after_border {
+            StepNames::after_border(conversation)
+        } else {
+            StepNames::plain()
+        })
     }
 
     /// The number just before the session's first own message: 0, or its border's. A host

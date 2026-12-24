@@ -9,6 +9,7 @@
 //! message after the fact that the model never sees, left out of the served form so
 //! the harness's own bookkeeping can't change a message's served bytes.
 use super::super::promote::{PromotionEvidence, SteerReply};
+use crate::neutral::antigravity::StepNames;
 use serde::{Deserialize, Serialize};
 #[cfg(any(test, feature = "test-seams"))]
 use serde_json::json;
@@ -275,6 +276,7 @@ pub trait ContentAdapters: Send + Sync {
         _executable: &std::path::Path,
         _version: &str,
         _sha256: &str,
+        _names: StepNames,
     ) -> Result<Arc<dyn HarnessContent>, String> {
         Err("Gemini step journal is not installed".into())
     }
@@ -718,12 +720,14 @@ impl ContentSources {
 
     /// The reader for `session_ref`, opened from `locator` the first time, for a session
     /// recorded with host-text rules `host_text_rules` (0 when it was recorded with none;
-    /// `runner::host::Launch::host_text_rules`).
+    /// `runner::host::Launch::host_text_rules`). `after_border` says whether the chat moved
+    /// here without its closed messages, which decides how Antigravity's steps are named.
     pub fn reader(
         &self,
         session_ref: &str,
         locator: &ContentLocator,
         host_text_rules: u32,
+        after_border: bool,
     ) -> Result<Arc<dyn HarnessContent>, String> {
         let mut open = self.open.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(reader) = open.get(session_ref) {
@@ -745,13 +749,22 @@ impl ContentSources {
             }
             ContentLocator::Antigravity {
                 file,
+                session,
                 executable,
                 version,
                 sha256,
-                ..
-            } => self
-                .adapters
-                .gemini_step_journal(file, executable, version, sha256)?,
+            } => {
+                let names = if after_border {
+                    let conversation = session.parse().map_err(|error| {
+                        format!("the Antigravity conversation {session} has no usable id: {error}")
+                    })?;
+                    StepNames::after_border(conversation)
+                } else {
+                    StepNames::plain()
+                };
+                self.adapters
+                    .gemini_step_journal(file, executable, version, sha256, names)?
+            }
         };
         open.insert(session_ref.to_owned(), reader.clone());
         Ok(reader)

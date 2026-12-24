@@ -5,6 +5,7 @@ use super::border::{
     source_of, undo, COUNTING, STEPS,
 };
 use super::*;
+use crate::neutral::antigravity::StepNames;
 use crate::runner::closed::files::{ClosedFiles, ClosedKeys};
 use crate::runner::compaction::rig::{surface, Rig, Shape, WindowHost};
 use crate::runner::harness_move::calls;
@@ -805,6 +806,11 @@ fn started(
     if session.harness == Shape::ClaudeCode.harness() {
         world.claude.push(intent.destination.clone());
     }
+    // The host asks how the chat names its steps before this write, when it launches the agent,
+    // and again at every later start.
+    let names = || rig.runner.step_names(&intent.destination, intent.id);
+    let expected = StepNames::after_border(intent.id);
+    assert_eq!(names().unwrap(), expected, "before the start is recorded");
     rig.runner
         .store
         .write(&intent.destination, |tx| {
@@ -813,6 +819,7 @@ fn started(
             state::commit(tx.tx, &intent)
         })
         .unwrap();
+    assert_eq!(names().unwrap(), expected, "after the start");
     (intent, view)
 }
 
@@ -868,6 +875,26 @@ fn chat_on(
     intent: &Intent,
     view: &View,
 ) -> Rig {
+    let rig = taken_over(world, source, shape, name, rows, intent, view);
+    if name == ANTIGRAVITY {
+        packaged::index(&rig, name, Some(&packaged::Steps::new(rig.host.clone())));
+    } else {
+        rig.index();
+    }
+    rig
+}
+
+/// The chat that `intent` moved to `harness`, which lists `rows`. Its messages aren't taken in
+/// yet.
+fn taken_over(
+    world: &World,
+    source: &Rig,
+    shape: Shape,
+    harness: &str,
+    rows: Vec<Value>,
+    intent: &Intent,
+    view: &View,
+) -> Rig {
     let mut rig = source.sibling("placeholder");
     source
         .runner
@@ -886,22 +913,17 @@ fn chat_on(
             )
         })
         .unwrap();
-    let harness = &world.harnesses[name];
-    *harness.rows.rows.lock().unwrap() = rows;
-    rig.host = harness.rows.clone();
+    let host = &world.harnesses[harness].rows;
+    *host.rows.lock().unwrap() = rows;
+    rig.host = host.clone();
     rig.shape = shape;
     rig.key.clone_from(&intent.destination);
-    rig.provider.identity = subc_protocol::BindIdentity::new(name, intent.route_name());
+    rig.provider.identity = subc_protocol::BindIdentity::new(harness, intent.route_name());
     rig.version = view.version;
     rig.runner = world.runner();
     // The generation the rig's intake expects of a line it may append to.
     rig.rewrite(|session| session.lineage_generation = LINEAGE);
     rig.runner = world.runner();
-    if name == ANTIGRAVITY {
-        packaged::index(&rig, name, Some(&packaged::Steps::new(rig.host.clone())));
-    } else {
-        rig.index();
-    }
     rig
 }
 

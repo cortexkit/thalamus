@@ -22,6 +22,8 @@ use std::path::{Path, PathBuf};
 mod beside;
 #[cfg(unix)]
 mod packaged;
+#[cfg(unix)]
+mod returned;
 
 const ID: &str = "ses_harness_move_border";
 const SUMMARY: &str = "SYNTHETIC-CARRIED-SUMMARY";

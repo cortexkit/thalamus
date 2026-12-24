@@ -1,4 +1,4 @@
-use super::history::{self, Journal};
+use super::history::Journal;
 use crate::claude_code::mcp::{self, CallKey, CallKeys, CallStep, PlanTools, Unkeyed};
 use crate::runner::request_rides::RequestCarrier;
 use crate::runner::structured::SubmitOrder;
@@ -48,6 +48,8 @@ struct Call {
     /// The stored step of the reply that made the call.
     reply: i64,
     result: i64,
+    /// The message that step `result` is in the chat.
+    result_mid: String,
     order: SubmitOrder,
 }
 
@@ -175,11 +177,12 @@ impl Gate {
                     self.calls.lock().unwrap().insert(
                         call_segment(id).into_owned(),
                         Call {
-                            key: call_key(&ready.native, &history::mid(at), id),
+                            key: call_key(&ready.native, &ready.journal.names().mid(at), id),
                             id: id.to_owned(),
                             part: structured::place(&row, id)?,
                             reply: at,
                             result: idx,
+                            result_mid: ready.journal.names().mid(idx),
                             order: structured::order(&row, id)?,
                         },
                     );
@@ -233,7 +236,7 @@ impl CallKeys for Keys {
         // result to an earlier step, even within the same turn.
         gate.with_call(key, |call| crate::runner::ResultJoin {
             call_key: key.to_owned(),
-            mid: history::mid(call.result),
+            mid: call.result_mid.clone(),
             part: "0".into(),
         })
     }
@@ -313,12 +316,12 @@ impl PlanTools for Gate {
         };
         let carrier = call["call_key"].as_str().and_then(|key| {
             self.with_call(key, |call| {
-                let reply = history::mid(call.reply);
+                let reply = ready.journal.names().mid(call.reply);
                 RequestCarrier {
                     call_key: format!("{reply}/{}", call.id),
                     mid: reply,
                     part: call.part,
-                    result: (history::mid(call.result), 0),
+                    result: (call.result_mid.clone(), 0),
                 }
             })
         });
@@ -372,6 +375,7 @@ fn a_reserved_result_matches_both_parts_of_the_dispatch_key() {
             part: 0,
             reply: 4,
             result: 7,
+            result_mid: "step-7".into(),
             order: SubmitOrder::Before,
         },
     );

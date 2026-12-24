@@ -16,7 +16,7 @@ use cortexkit_compaction_view::tags::tag_prefix;
 use cortexkit_role_compaction::read::Role;
 use serde_json::{json, Map, Value};
 
-use crate::neutral::plan::HostPlan;
+use crate::neutral::{antigravity::StepNames, plan::HostPlan};
 
 pub(crate) mod checkpoint;
 pub(crate) mod tail;
@@ -26,12 +26,18 @@ pub(crate) mod tail;
 /// (Google signs only a step's first call).
 const SKIP_SIGNATURE: &str = "skip_thought_signature_validator";
 
-/// A stored step as the history reader serves it: id `step-<idx>`, `kind`, and its parts
-/// in the Gemini form the agent sends.
+/// A stored step as the history reader serves it: its message id, `kind`, and its parts in
+/// the Gemini form the agent sends.
 #[derive(Clone, Debug)]
 pub struct Step {
     pub idx: i64,
     pub body: Value,
+}
+
+impl Step {
+    fn mid(&self) -> String {
+        self.body["id"].as_str().unwrap_or_default().to_owned()
+    }
 }
 
 /// What one request item is in the session's history.
@@ -45,8 +51,11 @@ pub enum Known {
         parts: Vec<Option<String>>,
     },
     /// The tool steps answering the model item just before it: for each `functionResponse`,
-    /// the step's id and the call it answers.
-    Results { results: Vec<(String, String)> },
+    /// the step's id and the call it answers. `last` is the newest of the steps.
+    Results {
+        last: i64,
+        results: Vec<(String, String)>,
+    },
     /// The notice a resumed agent adds to its next request ([`NOTICE_PREFIX`]), or its word
     /// that it threw a reply away ([`ERROR_PREFIX`]). The reader serves the step the agent
     /// stores for it as a step it doesn't model, with no text, so the item takes no step: it
@@ -96,9 +105,7 @@ impl Known {
     fn last_idx(&self) -> Option<i64> {
         match self {
             Known::Entry { idx, .. } => Some(*idx),
-            Known::Results { results } => results
-                .last()
-                .and_then(|(mid, _)| super::super::history::index(mid)),
+            Known::Results { last, .. } => Some(*last),
             Known::Notice | Known::Padding => None,
         }
     }
@@ -201,6 +208,7 @@ pub fn pair(items: &[Value], all: &[Step]) -> Result<Option<Pairing>, String> {
         }
         if is_results(item) {
             let mut results = Vec::new();
+            let mut last = -1;
             for response in parts(item) {
                 let Some(step) = steps.next() else {
                     return Ok(None);
@@ -221,9 +229,10 @@ pub fn pair(items: &[Value], all: &[Step]) -> Result<Option<Pairing>, String> {
                 let call = call
                     .as_str()
                     .ok_or_else(|| format!("tool step {} names no call", step.idx))?;
-                results.push((super::super::history::mid(step.idx), call.to_owned()));
+                results.push((step.mid(), call.to_owned()));
+                last = step.idx;
             }
-            known.push(Known::Results { results });
+            known.push(Known::Results { last, results });
             continue;
         }
         let kind = match item["role"].as_str() {
@@ -258,7 +267,7 @@ pub fn pair(items: &[Value], all: &[Step]) -> Result<Option<Pairing>, String> {
         }
         known.push(Known::Entry {
             idx: step.idx,
-            mid: super::super::history::mid(step.idx),
+            mid: step.mid(),
             parts: paired_parts(item, kind, &step.body)
                 .map_err(|why| format!("item {at} and step {}: {why}", step.idx))?,
         });
@@ -268,7 +277,7 @@ pub fn pair(items: &[Value], all: &[Step]) -> Result<Option<Pairing>, String> {
         .iter()
         .filter(|step| !sent(step) || thrown_away.contains(&step.idx))
         .filter(|step| through.is_some_and(|through| step.idx < through))
-        .map(|step| super::super::history::mid(step.idx))
+        .map(Step::mid)
         .collect();
     Ok(Some(Pairing { known, unsent }))
 }
@@ -366,7 +375,8 @@ enum Slot {
 /// (`known`, by position) and the steps the agent never sends (`unsent`), which the plan
 /// may name and the render leaves out. Items newer than the plan covers go as they are,
 /// after the plan's own; the results of a kept reply's calls go right after it, and so
-/// does the agent's notice ([`Known::Notice`]) after the item it follows.
+/// does the agent's notice ([`Known::Notice`]) after the item it follows. `names` are the
+/// names that the chat gives the steps.
 pub fn render(
     items: &[Value],
     known: &[Known],
@@ -374,6 +384,7 @@ pub fn render(
     plan: &HostPlan,
     epoch: u32,
     notes: &Notes,
+    names: &StepNames,
 ) -> Result<Vec<Value>, Failed> {
     if items.len() != known.len() {
         return Err("the request's items and their steps don't pair"
@@ -387,7 +398,7 @@ pub fn render(
             Known::Entry { mid, .. } => {
                 by_mid.insert(mid.as_str(), at);
             }
-            Known::Results { results } => {
+            Known::Results { results, .. } => {
                 result_steps.extend(results.iter().map(|(mid, _)| mid.as_str()));
             }
             Known::Notice | Known::Padding => {}
@@ -397,7 +408,9 @@ pub fn render(
     // agent may store a step as it sends the request): the request carries none of them.
     let last = known.iter().rev().find_map(Known::last_idx);
     let after_request = |mid: &str| {
-        super::super::history::index(mid).is_some_and(|idx| last.is_none_or(|last| idx > last))
+        names
+            .index(mid)
+            .is_some_and(|idx| last.is_none_or(|last| idx > last))
     };
     let mut slots = Vec::new();
     let mut modes: HashMap<usize, Mode<'_>> = HashMap::new();
@@ -446,7 +459,8 @@ pub fn render(
     }
     let through = match &plan.through {
         Some(mid) => Some(
-            super::super::history::index(mid)
+            names
+                .index(mid)
                 .ok_or_else(|| format!("the plan covers {mid}, which is no step"))?,
         ),
         None => None,
@@ -501,7 +515,7 @@ pub fn render(
                 Known::Entry { mid, parts, .. } => {
                     rendered_entry(&items[at], mid, parts, &modes[&at], epoch)?
                 }
-                Known::Results { results } => {
+                Known::Results { results, .. } => {
                     let (owner_mid, owner_mode) = match &known[at - 1] {
                         Known::Entry { mid, .. } => (mid.as_str(), &modes[&(at - 1)]),
                         Known::Results { .. } | Known::Notice | Known::Padding => {
@@ -1114,7 +1128,9 @@ impl super::Render for HistoryRender {
                 ))
             }
         };
-        let cut = step.cut.as_deref().and_then(super::super::history::index);
+        // A view that cuts at the border names the last closed message. This conversation never
+        // had it, so nothing of what the agent sends is cut.
+        let cut = step.cut.as_deref().and_then(|cut| step.names.index(cut));
         let mut contents = request.body["contents"].take();
         let Some(items) = contents.as_array_mut() else {
             return Err(self
@@ -1139,14 +1155,16 @@ impl super::Render for HistoryRender {
         // the view without that part's edits, and after a second failure without the view.
         let mut round = 0;
         let rendered = loop {
-            let failed = match render(
+            let rendered = render(
                 items,
                 &known,
                 &unsent,
                 &step.plan,
                 step.render_epoch,
                 &notes,
-            ) {
+                &step.names,
+            );
+            let failed = match rendered {
                 Ok(rendered) => break rendered,
                 Err(failed) => failed,
             };

@@ -20,6 +20,26 @@ fn private_thought_is_not_the_answer_or_a_new_numbered_part() {
     assert!(pair(&request, &steps()).is_err());
 }
 
+/// The render of a chat that didn't leave closed messages behind on its way here.
+fn render(
+    items: &[Value],
+    known: &[Known],
+    unsent: &HashSet<String>,
+    plan: &HostPlan,
+    epoch: u32,
+    notes: &Notes,
+) -> Result<Vec<Value>, Failed> {
+    super::render(
+        items,
+        known,
+        unsent,
+        plan,
+        epoch,
+        notes,
+        &StepNames::plain(),
+    )
+}
+
 fn step(idx: i64, kind: &str, role: &str, parts: Value) -> Step {
     Step {
         idx,
@@ -111,6 +131,7 @@ fn entry(idx: i64, parts: &[Option<&str>]) -> Known {
 
 fn results(pairs: &[(i64, &str)]) -> Known {
     Known::Results {
+        last: pairs.last().unwrap().0,
         results: pairs
             .iter()
             .map(|(idx, call)| (format!("step-{idx}"), (*call).to_owned()))
@@ -588,6 +609,7 @@ fn a_stopped_calls_answer_pairs_with_its_step_without_a_result() {
     assert_eq!(
         paired.known[2],
         Known::Results {
+            last: 2,
             results: vec![("step-2".into(), "c1".into())]
         }
     );
@@ -798,4 +820,62 @@ fn a_note_the_agent_repeats_goes_out_once_or_as_the_view_says() {
         "echo"
     );
     assert_eq!(rendered(Value::Null, &notes), sent);
+}
+
+/// The chat was on Antigravity before, so its closed messages have the plain names of steps
+/// with the same numbers. The plan names this conversation's own steps by its names.
+#[test]
+fn a_returned_chat_s_plan_names_the_steps_of_its_new_conversation() {
+    let names = StepNames::after_border("a0d2ad85-1f3b-4c5d-8e9f-001122334455".parse().unwrap());
+    let mut steps = steps();
+    for step in &mut steps {
+        step.body["id"] = json!(names.mid(step.idx));
+    }
+    let items = items();
+    let known = pair(&items, &steps).unwrap().unwrap().known;
+    let kept = |mid: &str, through: &str| {
+        plan(
+            json!([
+                {"item": "insert", "id": "summary", "role": "user", "texts": ["SUMMARY"]},
+                {"item": "entry", "ordinal": 27, "mid": mid, "parts": [{"id": "0", "tag": 10, "prefix": true}]}
+            ]),
+            json!({}),
+            Some(through),
+        )
+    };
+    let own = kept("step-a0d2ad85-6", "step-a0d2ad85-6");
+    let out = super::render(
+        &items,
+        &known,
+        &HashSet::new(),
+        &own,
+        EPOCH,
+        &Notes::new(),
+        &names,
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        vec![
+            json!({"role": "user", "parts": [{"text": "SUMMARY"}]}),
+            json!({"role": "model", "parts": [{"text": "§10§ done", "thoughtSignature": "sig6"}]}),
+            items[6].clone(),
+        ]
+    );
+    // The closed `step-6` is another message, and this request doesn't carry it.
+    for closed in [
+        kept("step-6", "step-a0d2ad85-6"),
+        kept("step-a0d2ad85-6", "step-6"),
+    ] {
+        assert!(super::render(
+            &items,
+            &known,
+            &HashSet::new(),
+            &closed,
+            EPOCH,
+            &Notes::new(),
+            &names
+        )
+        .is_err());
+    }
 }

@@ -1648,11 +1648,19 @@ state, usage and the caller's own sender grant. A latest run that ended `error` 
 reader can tell an account wait (`account_limit_exhausted`, `account_selection_refused`)
 from a failure on the head alone.
 
+A message has its host's own id. Antigravity only numbers the steps of a conversation, from
+0, so its messages are `step-<N>`. A chat that changed its harness and left its closed messages
+in sealed history starts a new conversation there, and the chat may have been on Antigravity
+before. Message ids are unique in a chat, so the messages of such a conversation also name it:
+`step-<first 8 hex digits of the conversation id>-<N>`, for example `step-a0d2ad85-12`. A read
+of `step-12` in that chat is answered from sealed history. A chat that began on Antigravity,
+or moved there whole, keeps `step-<N>`, and no message's name ever changes.
+
 A tool call is named by its `call_key` wherever it is served: display rows, display
 facts, notices, send receipts and live events. On OpenCode 2 it is
 `<message id>/<tool item id>`; on Pi it is `<Pi session id>/<assistant entry id>/<call
 id>`, which the Pi extension sends too when it runs the call in the module; on
-Antigravity it is `g:<conversation id>/<step id>/<call id>`. A session
+Antigravity it is `g:<conversation id>/<message id>/<call id>`. A session
 moved here from another runner with `move-sessions` keeps that runner's keys for the
 calls it held, and each such call is served with `call_carrier` naming that runner (`call_identity`, `imported_call_carrier`). A call made after the move has this
 module's key and no carrier.

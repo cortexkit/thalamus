@@ -67,7 +67,11 @@ async fn real_antigravity_keeps_the_steps_it_empties_readable() {
         let rows = journal.transcript_after(None).unwrap().unwrap();
         rows.iter().map(|row| (**row).clone()).collect::<Vec<_>>()
     };
-    let before = stored(&history::Journal::new(file.clone(), decoder.clone()));
+    let before = stored(&history::Journal::new(
+        file.clone(),
+        decoder.clone(),
+        StepNames::plain(),
+    ));
 
     // No recovery runs first: the send itself starts the agent again. When the runner's own
     // pass starts it at the same moment, the send is refused as transient, and its sender
@@ -141,7 +145,7 @@ async fn real_antigravity_keeps_the_steps_it_empties_readable() {
         .await;
     assert_eq!(again["messages"].as_array().unwrap(), read);
     assert_eq!(
-        stored(&history::Journal::new(file, decoder))[..before.len()],
+        stored(&history::Journal::new(file, decoder, StepNames::plain()))[..before.len()],
         before
     );
     module.stop().await;

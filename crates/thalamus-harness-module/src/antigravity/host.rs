@@ -27,6 +27,7 @@ use crate::claude_code::mcp;
 use crate::harness_programs::Hold;
 use crate::management::{OpenModel, SharedLedger};
 use crate::native_tools::HostFailedResults;
+use crate::neutral::antigravity::StepNames;
 use crate::runner::{
     host::{
         Host, HostState, Launch, LaunchCommit, LaunchLease, Launched, SteerHandoff, TurnEnding,
@@ -299,6 +300,16 @@ impl AntigravityHost {
         self.runner.get()?.upgrade()
     }
 
+    /// How the chat `reference` names the steps of its conversation `native`.
+    fn step_names(&self, reference: &str, native: Uuid) -> Result<StepNames, String> {
+        match self.runner() {
+            Some(runner) => runner
+                .step_names(reference, native)
+                .map_err(|error| error.to_string()),
+            None => Ok(StepNames::plain()),
+        }
+    }
+
     /// The stored-step journal of the open session the runner names `reference`.
     pub(super) fn journal(&self, reference: &str) -> Option<Arc<history::Journal>> {
         self.open_session(reference)
@@ -505,6 +516,7 @@ impl AntigravityHost {
             let journal = history::Journal::new(
                 history::path(&process::home(&folder), native),
                 decoder.clone(),
+                self.step_names(reference, native)?,
             );
             tokio::task::spawn_blocking(move || journal.keep())
                 .await
@@ -533,9 +545,17 @@ impl AntigravityHost {
                 return Err(error);
             }
         };
+        let file = history::path(&process::home(&folder), native);
+        let names = match self.step_names(reference, native) {
+            Ok(names) => names,
+            Err(error) => {
+                acp.close().await;
+                process.stop().await;
+                return Err(error);
+            }
+        };
         let journal = Arc::new(
-            history::Journal::new(history::path(&process::home(&folder), native), decoder)
-                .leaving_out(self.left_out(reference)),
+            history::Journal::new(file, decoder, names).leaving_out(self.left_out(reference)),
         );
         let plan = crate::runner::store::transcript::digest(&json!(surface.tools));
         let lane = services.tools.lane.session(
@@ -758,6 +778,7 @@ impl AntigravityHost {
         };
         let Some(ContentLocator::Antigravity {
             file,
+            session,
             sha256: recorded,
             version,
             ..
@@ -770,7 +791,10 @@ impl AntigravityHost {
         if recorded == program.sha256 && version == program.version {
             return Ok(());
         }
-        let journal = history::Journal::new(file, program.decoder.clone());
+        let names = self
+            .step_names(reference, session.parse().map_err(refused)?)
+            .map_err(refused)?;
+        let journal = history::Journal::new(file, program.decoder.clone(), names);
         let reference = reference.to_owned();
         tokio::task::spawn_blocking(move || reads_alike(&runner, &reference, &journal))
             .await
@@ -972,7 +996,12 @@ fn reads_alike(runner: &Runner, reference: &str, journal: &history::Journal) -> 
         return Ok(());
     };
     for entry in known.entries.iter().filter(|entry| entry.ordinal < newest) {
-        let step = history::index(&entry.mid).ok_or("its index has a message without a step")?;
+        let step = journal.names().index(&entry.mid).ok_or_else(|| {
+            format!(
+                "its index has message {}, which is no step of this conversation",
+                entry.mid
+            )
+        })?;
         let stored = journal
             .point(step)?
             .ok_or_else(|| format!("its step {step} is missing"))?;
@@ -1133,7 +1162,13 @@ impl Host for AntigravityHost {
         else {
             return Ok(Vec::new());
         };
-        let Some(start) = history::index(start) else {
+        let reference = self.reference_of(session);
+        let names = match &reference {
+            Some(reference) => self.step_names(reference, session.parse()?)?,
+            None => StepNames::plain(),
+        };
+        // A run of another conversation of the chat has no submits in this one.
+        let Some(start) = names.index(start) else {
             return Ok(Vec::new());
         };
         // The chat may not have been opened since the agent was updated or removed.
@@ -1146,8 +1181,8 @@ impl Host for AntigravityHost {
             })
             .await??
         };
-        let mut journal = history::Journal::new(file.clone(), decoder);
-        if let Some(reference) = self.reference_of(session) {
+        let mut journal = history::Journal::new(file.clone(), decoder, names);
+        if let Some(reference) = reference {
             journal = journal.leaving_out(self.left_out(&reference));
         }
         Ok(tokio::task::spawn_blocking(move || tools::refused_submits(&journal, start)).await??)
@@ -1532,7 +1567,7 @@ impl Host for AntigravityHost {
         mid: &str,
     ) -> Result<Option<Box<RawValue>>, ReadError> {
         let session = self.session(key, session).ok_or(ReadError::SessionGone)?;
-        let Some(idx) = history::index(mid) else {
+        let Some(idx) = session.journal.names().index(mid) else {
             return Ok(None);
         };
         let runner = self.runner().ok_or(ReadError::TransportUnavailable)?;

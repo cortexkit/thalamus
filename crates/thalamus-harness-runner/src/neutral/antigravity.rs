@@ -43,6 +43,49 @@ pub fn call_key(native: &str, mid: &str, id: &str) -> String {
     format!("g:{native}/{mid}/{}", call_segment(id))
 }
 
+/// How the steps of one conversation of the agent are named as messages of the chat.
+///
+/// The agent numbers its steps from 0 in every conversation. A chat that leaves Antigravity
+/// and comes back goes on in a new conversation, while the messages of the first one stay in
+/// the chat's sealed history. Message ids are unique in a chat, so the steps of a conversation
+/// that holds only the messages after a border name their conversation too.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StepNames {
+    /// Everything before the step's number.
+    prefix: String,
+}
+
+impl StepNames {
+    /// `step-<N>`: the names in a chat that began on Antigravity, or moved here whole.
+    pub fn plain() -> Self {
+        Self {
+            prefix: "step-".into(),
+        }
+    }
+
+    /// `step-<first 8 hex digits of the conversation's id>-<N>`: the names in a chat that moved
+    /// here without its closed messages.
+    pub fn after_border(conversation: uuid::Uuid) -> Self {
+        let id = conversation.simple().to_string();
+        Self {
+            prefix: format!("step-{}-", &id[..8]),
+        }
+    }
+
+    /// The message id of step `idx`.
+    pub fn mid(&self, idx: i64) -> String {
+        format!("{}{idx}", self.prefix)
+    }
+
+    /// The step that message `mid` is. `None` when this conversation has no step of that name,
+    /// also when `mid` is a step of another conversation of the chat.
+    pub fn index(&self, mid: &str) -> Option<i64> {
+        let number = mid.strip_prefix(&self.prefix)?;
+        let index = number.parse::<i64>().ok()?;
+        (index >= 0 && index.to_string() == number).then_some(index)
+    }
+}
+
 /// The plan's own name for the agent's tool `name` (`echo` for `mcp_thalamus_echo`), or
 /// `None` for one of the agent's own tools, which the module's MCP server never serves.
 pub fn plan_tool_name(name: &str) -> Option<&str> {
@@ -290,6 +333,60 @@ pub(crate) fn entry(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn antigravity_steps_are_named_after_their_conversation_only_after_a_border() {
+        let plain = StepNames::plain();
+        assert_eq!(plain.mid(0), "step-0");
+        assert_eq!(plain.mid(12), "step-12");
+        assert_eq!(plain.index("step-12"), Some(12));
+
+        let id = "a0d2ad85-1f3b-4c5d-8e9f-001122334455";
+        let returned = StepNames::after_border(id.parse().unwrap());
+        assert_eq!(returned.mid(0), "step-a0d2ad85-0");
+        assert_eq!(returned.mid(12), "step-a0d2ad85-12");
+        assert_eq!(returned.index("step-a0d2ad85-12"), Some(12));
+    }
+
+    /// A name of another stay must not find the step with the same number here. The first 8
+    /// digits of an id can all be decimal ones, which must not read as a step's number.
+    #[test]
+    fn antigravity_step_of_another_conversation_is_not_in_this_one() {
+        let names = |id: &str| StepNames::after_border(id.parse().unwrap());
+        let returned = names("a0d2ad85-1f3b-4c5d-8e9f-001122334455");
+        let other = names("12345678-1f3b-4c5d-8e9f-001122334455");
+        for foreign in [StepNames::plain(), other.clone()] {
+            assert_eq!(returned.index(&foreign.mid(12)), None);
+            assert_eq!(foreign.index(&returned.mid(12)), None);
+        }
+        assert_eq!(StepNames::plain().index(&other.mid(12)), None);
+    }
+
+    #[test]
+    fn antigravity_malformed_step_names_name_no_step() {
+        let returned = StepNames::after_border(uuid::Uuid::nil());
+        for (names, prefix) in [(StepNames::plain(), "step-"), (returned, "step-00000000-")] {
+            for number in [
+                "",
+                "-1",
+                "+1",
+                "01",
+                "1 ",
+                "1x",
+                "1-2",
+                "99999999999999999999",
+            ] {
+                assert_eq!(
+                    names.index(&format!("{prefix}{number}")),
+                    None,
+                    "{number:?}"
+                );
+            }
+            for name in ["", "12", "msg_12", "step", "Step-12", " step-12"] {
+                assert_eq!(names.index(name), None, "{name:?}");
+            }
+        }
+    }
 
     #[test]
     fn antigravity_reader_names_strip_only_the_plan_tool_prefix() {

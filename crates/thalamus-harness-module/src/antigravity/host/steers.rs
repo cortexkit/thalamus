@@ -386,7 +386,7 @@ impl AntigravityHost {
                 break;
             };
             self.hand(&steer.id)?;
-            self.land(&steer.id, idx)?;
+            self.land(&steer.id, journal.names().mid(idx))?;
             turn.landed_on(idx);
             turn.steers.mark_landed(&steer.id);
         }
@@ -428,8 +428,8 @@ impl AntigravityHost {
         Ok(())
     }
 
-    /// Land delivery `id` on the stored step `idx`.
-    pub(super) fn land(&self, id: &DeliveryId, idx: i64) -> Result<(), crate::Error> {
+    /// Land delivery `id` on the stored step whose message is `mid`.
+    pub(super) fn land(&self, id: &DeliveryId, mid: String) -> Result<(), crate::Error> {
         self.ledger
             .lock()
             .map_err(|_| "receipt ledger unavailable")?
@@ -437,7 +437,7 @@ impl AntigravityHost {
                 id,
                 HostDeliveryMetadata {
                     encoding: crate::compaction::GEMINI_SERIALIZER_PROFILE.into(),
-                    message_id: MessageId(history::mid(idx)),
+                    message_id: MessageId(mid),
                     part_id: String::new(),
                 },
                 crate::now(),
@@ -650,11 +650,11 @@ impl AntigravityHost {
                 continue;
             }
             let mut prompts = prompts_since(journal, receipt.accepted_at.0)?;
-            if let Some(at) = self.stored_prompt(&session, &prompts, &receipt) {
+            if let Some(at) = self.stored_prompt(&session, journal.names(), &prompts, &receipt) {
                 let (idx, _) = prompts.swap_remove(at);
                 tracing::info!(target: "antigravity", session = %native, step = idx,
                     "the prompt of a cut run was stored before the restart");
-                self.land(id, idx)?;
+                self.land(id, journal.names().mid(idx))?;
             }
         }
         Ok(())
@@ -665,6 +665,7 @@ impl AntigravityHost {
     fn stored_prompt(
         &self,
         session: &SessionId,
+        names: &StepNames,
         prompts: &[(i64, Value)],
         receipt: &Receipt,
     ) -> Option<usize> {
@@ -675,7 +676,7 @@ impl AntigravityHost {
                     .is_some_and(|at| at >= receipt.accepted_at.0)
                 && self.ledger.lock().is_ok_and(|ledger| {
                     ledger
-                        .unique_delivery_for_message(session, &history::mid(*idx))
+                        .unique_delivery_for_message(session, &names.mid(*idx))
                         .is_ok_and(|owner| owner.is_none())
                 })
         })
@@ -706,12 +707,12 @@ impl AntigravityHost {
         };
         let mut prompts = prompts_since(journal, since)?;
         for receipt in kept {
-            if let Some(at) = self.stored_prompt(&session, &prompts, &receipt) {
+            if let Some(at) = self.stored_prompt(&session, journal.names(), &prompts, &receipt) {
                 let (idx, _) = prompts.remove(at);
                 tracing::info!(target: "antigravity", session = %native, step = idx,
                     "a steer the agent stored before the module stopped has landed");
                 self.hand(&receipt.request.delivery_id)?;
-                self.land(&receipt.request.delivery_id, idx)?;
+                self.land(&receipt.request.delivery_id, journal.names().mid(idx))?;
             }
         }
         Ok(())

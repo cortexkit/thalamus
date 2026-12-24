@@ -142,7 +142,8 @@ impl AntigravityHost {
         }
         let mut open = false;
         for (call, result) in runner.answers_with_notes(&session.reference)? {
-            let idx = history::index(&result).ok_or("a tool result is no step")?;
+            let names = session.journal.names();
+            let idx = names.index(&result).ok_or("a tool result is no step")?;
             let row = session.journal.point(idx)?;
             // The agent uses a step's number again when it resumes without that step.
             let own = row.as_ref().is_none_or(|row| is_result_of(row, &call));

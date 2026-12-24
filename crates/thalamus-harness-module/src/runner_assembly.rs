@@ -115,8 +115,9 @@ impl ContentAdapters for Adapters {
         executable: &std::path::Path,
         version: &str,
         sha256: &str,
+        names: crate::neutral::antigravity::StepNames,
     ) -> Result<Arc<dyn HarnessContent>, String> {
-        crate::antigravity::history::reader(file, executable, version, sha256)
+        crate::antigravity::history::reader(file, executable, version, sha256, names)
     }
 
     fn read_endpoint_unpublished(&self, locator: &ContentLocator) -> bool {

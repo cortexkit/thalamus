@@ -1,4 +1,4 @@
-use super::{history, Journal, SubmitOrder, MCP_PREFIX, SUBMIT_RESULT_TOOL};
+use super::{Journal, SubmitOrder, MCP_PREFIX, SUBMIT_RESULT_TOOL};
 use crate::runner::{
     store::entry_codec::{CallState, StoredCall},
     structured::{JournalSubmit, SubmitStep, SKIPPED},
@@ -136,7 +136,7 @@ pub(in crate::antigravity) fn refused_submits(
                             Some((
                                 call["id"].as_str()?.to_owned(),
                                 JournalSubmit {
-                                    mid: history::mid(idx),
+                                    mid: journal.names().mid(idx),
                                     position,
                                     input: input(call)?,
                                     skipped: Vec::new(),

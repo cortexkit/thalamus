@@ -31,7 +31,7 @@ fn pi_entries_are_read_from_the_journal_under_their_last_edit() {
         session: "pi-1".into(),
     };
     let reader = ContentSources::new(crate::runner_assembly::adapters())
-        .reader("ref", &locator, 0)
+        .reader("ref", &locator, 0, false)
         .unwrap();
     assert_eq!(reader.profile(), "pi");
     let found = reader.messages(&["u", "a", "absent"]).unwrap();

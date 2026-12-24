@@ -37,7 +37,7 @@ const EMPTIED: &[u8] = &[8, MODEL_STEP as u8, 32, STEP_CLEARED as u8];
 #[test]
 fn antigravity_thinking_leaves_the_steps_digest_and_parts_alone() {
     let step = recorded();
-    let body = body(step.idx, &step.payload, &step.decoder).unwrap();
+    let body = body(mid(step.idx), &step.payload, &step.decoder).unwrap();
     assert_eq!(
         crate::runner::store::harness_content::entry_digest(&body),
         step.digest
@@ -66,7 +66,7 @@ fn antigravity_thinking_is_read_from_the_step_or_its_saved_copy() {
             )
             .unwrap();
     };
-    let journal = Journal::new(file, step.decoder.clone());
+    let journal = Journal::new(file, step.decoder.clone(), StepNames::plain());
     let read = |idx: i64| journal.point(idx).unwrap().unwrap();
     put(0, &step.payload);
     let body = read(0);

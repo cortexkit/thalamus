@@ -8,7 +8,7 @@ use crate::{config::HostedHeadsConfig, pi_head::open::tests as pi, pi_hosted};
 
 /// Apply a view that covers all but the newest two of the turns after message `after`, take the
 /// turn `last` under it, and return the last message that the view covers.
-async fn cover_older_turns(
+pub(super) async fn cover_older_turns(
     runner: &Runner,
     binding: &Binding,
     version: u64,

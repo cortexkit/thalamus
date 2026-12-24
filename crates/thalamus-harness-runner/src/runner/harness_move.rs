@@ -36,7 +36,11 @@ use super::{
     store::message_numbers::{Numbers, Stored},
     Refusal, Runner, SessionRecord,
 };
-use crate::{agent_data::cuts, neutral::views::Moved, runner_snapshot};
+use crate::{
+    agent_data::cuts,
+    neutral::{antigravity::StepNames, views::Moved},
+    runner_snapshot,
+};
 #[cfg(any(test, feature = "test-seams"))]
 pub use app::test_moved_view_receipt;
 pub use app::{admit, serve_route};
@@ -307,11 +311,15 @@ impl<'a, W: Write> Destination<'a, W> {
                 )
                 .map_err(unavailable)?,
             )),
-            Direction::ToAntigravity => Ok(Self::Antigravity(agy::Steps::new(
-                out,
-                list,
-                source.harness == OPENCODE2,
-            ))),
+            Direction::ToAntigravity => {
+                let names = if list.detailed() {
+                    StepNames::after_border(target.id)
+                } else {
+                    StepNames::plain()
+                };
+                let steps = agy::Steps::new(out, list, source.harness == OPENCODE2);
+                Ok(Self::Antigravity(steps.named(names)))
+            }
             Direction::ToPi => {
                 let folder = super::host::canonicalize_project_root(source.project_root)
                     .ok()
@@ -1255,7 +1263,7 @@ impl Runner {
                 };
                 let file = tempfile::NamedTempFile::new().map_err(unavailable)?;
                 std::fs::write(file.path(), &bytes).map_err(unavailable)?;
-                let staged = self.staged_rows(direction, file.path())?;
+                let staged = self.staged_rows(direction, target.id, file.path())?;
                 let (mut list, rows) = self
                     .sealed_list(
                         &Chat::here(reference, &head),
@@ -1770,7 +1778,7 @@ impl Runner {
         };
         files::persist(file, &files.staged_file)?;
         let messages = if let Some(border) = border {
-            let staged = self.staged_rows(intent.direction(), &files.staged_file)?;
+            let staged = self.staged_rows(intent.direction(), intent.id, &files.staged_file)?;
             let (sealed, rows) = self
                 .sealed_list(
                     chat,
@@ -2293,10 +2301,12 @@ impl Runner {
         Ok((sealed, rows))
     }
 
-    /// The staged messages as the destination's harness will serve them, in its order.
+    /// The staged messages of a move after a border as the destination's harness will serve
+    /// them, in its order. `id` names the new conversation.
     fn staged_rows(
         &self,
         direction: Direction,
+        id: Uuid,
         path: &std::path::Path,
     ) -> Result<Vec<Value>, Refusal> {
         let open = || {
@@ -2319,14 +2329,17 @@ impl Runner {
                     _ => return Err(unavailable("the staged import holds no messages")),
                 }
             }
-            Direction::ToAntigravity => serde_json::Deserializer::from_reader(open()?)
-                .into_iter()
-                .enumerate()
-                .map(|(at, step)| {
-                    step.map(|step| agy::body(&format!("step-{at}"), &step))
-                        .map_err(unavailable)
-                })
-                .collect::<Result<_, _>>()?,
+            Direction::ToAntigravity => {
+                let names = StepNames::after_border(id);
+                serde_json::Deserializer::from_reader(open()?)
+                    .into_iter()
+                    .zip(0..)
+                    .map(|(step, at)| {
+                        step.map(|step| agy::body(&names.mid(at), &step))
+                            .map_err(unavailable)
+                    })
+                    .collect::<Result<_, _>>()?
+            }
             Direction::ToPi => {
                 let native = self.move_hosts.pi_header(path);
                 let native = native.as_ref().and_then(|header| header["id"].as_str());
@@ -2717,6 +2730,8 @@ impl ParkedJournal {
                 reference,
                 locator,
                 session.launch.host_text_rules.unwrap_or_default(),
+                // Only the names of Antigravity's steps depend on it.
+                false,
             )
             .map(Self)
             .map_err(unavailable)
