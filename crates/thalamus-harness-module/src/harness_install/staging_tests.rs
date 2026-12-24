@@ -298,7 +298,7 @@ fn fixture_trust(state: &str) -> Trust {
         },
     )
     .unwrap();
-    Trust::Fleet(keys)
+    Trust::Fleet(Box::new(keys))
 }
 
 fn signed_list(seq: u64, harnesses: Value) -> Vec<u8> {

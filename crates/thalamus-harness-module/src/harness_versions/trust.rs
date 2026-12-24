@@ -18,7 +18,7 @@ const FLEET_KEYS: &str = "trust/fleet-root-1";
 /// What a signer of the version list is checked against.
 pub enum Trust {
     /// The fleet's signed list of keys.
-    Fleet(VerifiedKeyList),
+    Fleet(Box<VerifiedKeyList>),
     /// The one key in this build, for as long as the fleet has no such list.
     BuiltIn,
 }

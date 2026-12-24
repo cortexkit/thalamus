@@ -72,7 +72,7 @@ pub(super) fn trust(purpose: &str, state: &str, cutoff: Option<(u64, &str)>) -> 
         key_id: ROOT_ID.into(),
         public_key: root().verifying_key(),
     };
-    Trust::Fleet(cortexkit_trust::verify(&bytes, &root).unwrap())
+    Trust::Fleet(Box::new(cortexkit_trust::verify(&bytes, &root).unwrap()))
 }
 
 pub(crate) fn active() -> Trust {

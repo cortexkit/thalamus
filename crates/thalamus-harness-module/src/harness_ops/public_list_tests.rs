@@ -7,7 +7,8 @@ use serde_json::json;
 use super::{State, StatusReader};
 
 /// Installs both programs into an empty data folder and asks each for its version. It downloads
-/// some 300 MB.
+/// some 300 MB. A program that the person has counts as installed, so on such a computer run the
+/// test binary with an empty `HOME` and only the system's folders on `PATH`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs the network: models.cortexkit.io, registry.npmjs.org and github.com"]
 async fn a_new_computer_installs_from_the_public_list() {
