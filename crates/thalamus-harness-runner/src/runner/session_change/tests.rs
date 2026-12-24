@@ -251,6 +251,51 @@ async fn a_foretold_request_reaches_the_points_its_waiting_view_gives() {
     }
 }
 
+/// What the provider counted for the last request says something about the chat as it is only
+/// when that request was rendered under the view that applies, and no other one waits.
+#[tokio::test]
+async fn the_last_request_counts_only_under_the_view_that_applies() {
+    use cortexkit_role_compaction::view::View;
+    let (f, _) = compacting();
+    let reference = idle(&f, compacted_plan()).await;
+    let counts = || {
+        let compaction = f.runner.compaction().unwrap();
+        compaction
+            .sessions
+            .last_request_under_applied(&reference)
+            .unwrap()
+    };
+    let step = || {
+        f.runner
+            .compaction_step(&reference, "unchanged", None, None, None)
+    };
+    let set_view = async |version: u64| {
+        let view = View::seal(version, Vec::new());
+        let answer = f
+            .call(&provider(), "session.apply_view", json!({"view": view}))
+            .await
+            .unwrap();
+        assert_eq!(answer["answer"], "accepted", "{answer}");
+    };
+    step().await.unwrap().unwrap();
+    assert!(!counts(), "no view applies");
+    set_view(1).await;
+    assert!(!counts(), "the first view waits");
+    assert_eq!(step().await.unwrap().unwrap().view_version, Some(1));
+    assert!(counts());
+    set_view(2).await;
+    assert!(!counts(), "the second view waits");
+
+    // As a freeze applies it, without a request.
+    let store = crate::neutral::store::CompactionStore::open(f.store.clone()).unwrap();
+    let mut stored = store.load(&reference).unwrap();
+    stored.views.applied = stored.views.pending.take();
+    store.put(&reference, &stored).unwrap();
+    assert!(!counts(), "the last request had the first view");
+    assert_eq!(step().await.unwrap().unwrap().view_version, Some(2));
+    assert!(counts());
+}
+
 #[tokio::test]
 async fn next_view_legacy_requires_a_render_and_uses_the_same_lists_for_acceptance() {
     let f = fixture();
