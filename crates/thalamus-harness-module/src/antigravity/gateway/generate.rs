@@ -322,6 +322,11 @@ async fn answer(
                 }
                 return Err(refusal);
             }
+            Err(refusal) if refusal.code == upload::CERTIFICATE => {
+                // Google got nothing of it, and another try would meet the same certificate.
+                attempt.not_sent();
+                return Err(end_run(registration, &mut run, class, refusal));
+            }
             Err(refusal) => {
                 let Some(failure) = NoAnswer::of(&refusal) else {
                     // Refused on this computer, before any connection.

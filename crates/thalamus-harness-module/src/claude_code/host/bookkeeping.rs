@@ -191,15 +191,23 @@ pub(super) fn apply(state: &mut State, generation: u64, event: Event) {
                     error.retry_after_secs = Some(wait);
                 }
             }
-            if let (TurnEnding::Failed(error), true) =
-                (&mut ending, std::mem::take(&mut state.upstream_unreachable))
+            if let (TurnEnding::Failed(error), Some(unreached)) =
+                (&mut ending, state.unreached.take())
             {
+                use crate::claude_code::gateway::{Unreached, UPSTREAM_UNREACHABLE};
                 if error.status == Some(502)
                     && error.provider_code
                         == cortexkit_role_llm_runner::errors::provider_codes::PROVIDER_ERROR
                 {
-                    error.provider_detail_code =
-                        Some(crate::claude_code::gateway::UPSTREAM_UNREACHABLE.into());
+                    match unreached {
+                        Unreached::NoConnection => {
+                            error.provider_detail_code = Some(UPSTREAM_UNREACHABLE.into());
+                        }
+                        // The 502 was the gateway's own, so the run's error has no status.
+                        Unreached::Certificate(fault) => {
+                            *error = fault.run_error(std::mem::take(&mut error.message)).into();
+                        }
+                    }
                 }
             }
             if let (TurnEnding::Failed(error), Some(message)) = (&mut ending, state.too_long.take())

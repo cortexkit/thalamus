@@ -22,10 +22,12 @@ use super::Refusal;
 /// How much of the request is handed to the connection at a time.
 const PIECE: usize = 64 * 1024;
 
-/// The codes of the three ways a request ends without an answer.
+/// The codes of the four ways a request ends without an answer.
 ///
 /// No connection: Google got nothing of the request.
 pub(super) const UNREACHABLE: &str = "UNREACHABLE";
+/// No connection either, and the next try ends the same way: the certificate didn't pass.
+pub(super) const CERTIFICATE: &str = "CERTIFICATE";
 /// The connection broke or stopped moving after some of the request was sent.
 pub(super) const BROKEN: &str = "CONNECTION_BROKEN";
 /// Google got the whole request and never began to answer.
@@ -138,7 +140,10 @@ pub(super) async fn send<C: Connect + Clone + Send + Sync + 'static>(
             tracing::warn!(target: "antigravity", %error, "a request to Google got no answer");
         }
         return Err(match (progress.at.load(Ordering::Acquire), error) {
-            (CONNECTING, _) => unreachable_host(),
+            (CONNECTING, error) => {
+                let fault = error.and_then(|error| crate::upstream_tls::certificate_fault(&error));
+                fault.map_or_else(unreachable_host, untrusted_host)
+            }
             (UPLOADED, None) => silent(),
             _ => Refusal::new(
                 StatusCode::BAD_GATEWAY,
@@ -163,6 +168,26 @@ pub(super) fn unreachable_host() -> Refusal {
         UNREACHABLE,
         "Google couldn't be reached. Check this computer's internet connection.",
     )
+}
+
+/// Google's certificate, or whatever answered in its place, didn't pass.
+pub(super) fn untrusted_host(fault: crate::runner::certificate::Fault) -> Refusal {
+    use crate::runner::certificate::Fault;
+    let message = match fault {
+        Fault::Untrusted => {
+            "The connection to Google ended because this computer doesn't trust the certificate \
+             it got. Usually an antivirus program or a company network inspects connections."
+        }
+        Fault::Expired => {
+            "The connection to Google ended because the certificate isn't valid at this \
+             computer's date and time. Check the clock."
+        }
+        Fault::WrongHost => {
+            "The connection to Google ended because another server answered. A Wi-Fi that wants \
+             a sign-in first does that."
+        }
+    };
+    Refusal::new(StatusCode::BAD_GATEWAY, CERTIFICATE, message).ending_run(fault.run_error(message))
 }
 
 /// Whether Google can have worked on a request that ended with `refusal`.
@@ -203,6 +228,28 @@ mod tests {
         let (sent, ()) = tokio::join!(sent, accepted);
         sent.map(|response| response.status().as_u16())
             .map_err(|refusal| refusal.code)
+    }
+
+    #[tokio::test]
+    async fn a_certificate_nobody_signed_ends_the_run_at_once_with_the_contracts_code() {
+        let address = crate::upstream_tls::tests::untrusted_server().await;
+        let connector = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_tls_config(crate::upstream_tls::config().unwrap())
+            .https_only()
+            .enable_http1()
+            .build();
+        let client = Client::builder(TokioExecutor::new()).build(connector);
+        let request = Request::post(format!("https://localhost:{}/", address.port()))
+            .body(())
+            .unwrap();
+        let sent = send(&client, request, Bytes::from_static(b"{}"), &PATIENCE).await;
+        let refusal = sent.expect_err("the certificate must not pass");
+        assert_eq!(refusal.code, CERTIFICATE);
+        assert!(!was_sent(&refusal));
+        assert!(super::super::provider_error::NoAnswer::of(&refusal).is_none());
+        let error = refusal.error();
+        assert_eq!(error.class, "permanent");
+        assert_eq!(error.provider_code, "tls_untrusted");
     }
 
     async fn read(socket: &mut TcpStream, mut left: usize, pause: Duration) {

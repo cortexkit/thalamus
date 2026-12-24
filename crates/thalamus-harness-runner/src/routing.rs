@@ -596,6 +596,7 @@ fn unanswered(error: &cortexkit_role_llm_runner::run::RunError) -> bool {
     // OpenCode 2 retains the HTTP status when a transport failure follows a response.
     // Claude Code distinguishes an absent response from an idle response stream.
     error.status.is_none() && matches!(error.provider_code.as_str(), "provider.transport" | "connection_failed" | "no_response")
+        || crate::runner::certificate::is_code(&error.provider_code)
         // Claude Code sees a 502 from our gateway even when no upstream answered.
         || (error.status == Some(502)
             && error.provider_code == cortexkit_role_llm_runner::errors::provider_codes::PROVIDER_ERROR

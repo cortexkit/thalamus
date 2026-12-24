@@ -354,7 +354,7 @@ dependencies = [
  "broca-protocol",
  "broca-session-store",
  "cortexkit-role-compaction",
- "cortexkit-role-llm-runner 0.10.69",
+ "cortexkit-role-llm-runner 0.10.70",
  "imagesize",
  "serde",
  "serde_jcs",
@@ -382,7 +382,7 @@ dependencies = [
  "cortexkit-compaction-view",
  "cortexkit-role-budget",
  "cortexkit-role-compaction",
- "cortexkit-role-llm-runner 0.10.69",
+ "cortexkit-role-llm-runner 0.10.70",
  "cortexkit-role-llm-runner 0.7.48",
  "jiff",
  "jsonschema",
@@ -792,7 +792,7 @@ version = "0.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "026d0296ef8f4c3453521d18ce5de20b446e8956a4a685931a628d5ea163fa9c"
 dependencies = [
- "cortexkit-role-llm-runner 0.10.69",
+ "cortexkit-role-llm-runner 0.10.70",
  "serde",
  "serde_jcs",
  "serde_json",
@@ -824,9 +824,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-llm-runner"
-version = "0.10.69"
+version = "0.10.70"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "319e97a1e709c2c63292114b40c6d6206dae341467e905c906d4df170d2dd4f2"
+checksum = "03586cb9928961482be85d81dd9916e02dbd66461ee5d042af51ca7dc18644db"
 dependencies = [
  "base64",
  "cortexkit-rich-ui-syntax 0.4.0",
@@ -840,15 +840,15 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-llm-runner-conformance"
-version = "0.19.73"
+version = "0.19.74"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9324c8d4a8b8af1404aedaefd70bab6f19579d25d0ae53e7c706be94151ce719"
+checksum = "b2aafbc8e1a4ef00b8d577879df31e325db21063be0167625a0546941722ffe3"
 dependencies = [
  "async-trait",
  "base64",
  "cortexkit-rich-ui-syntax 0.4.0",
  "cortexkit-role-harness",
- "cortexkit-role-llm-runner 0.10.69",
+ "cortexkit-role-llm-runner 0.10.70",
  "cortexkit-role-tool-provider",
  "futures-util",
  "serde",
@@ -890,7 +890,7 @@ version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee471fe89db1dd0344bee925dfc06e0aafe3bfba0187dc24569ca3c65fe7f28d"
 dependencies = [
- "cortexkit-role-llm-runner 0.10.69",
+ "cortexkit-role-llm-runner 0.10.70",
  "serde",
  "serde_json",
 ]
@@ -1541,7 +1541,7 @@ dependencies = [
  "cortexkit-role-budget",
  "cortexkit-role-compaction",
  "cortexkit-role-harness",
- "cortexkit-role-llm-runner 0.10.69",
+ "cortexkit-role-llm-runner 0.10.70",
  "cortexkit-role-llm-runner-conformance",
  "cortexkit-role-tool-provider",
  "cortexkit-test-support",
@@ -3177,7 +3177,7 @@ dependencies = [
 name = "thalamus-harness"
 version = "0.1.0"
 dependencies = [
- "cortexkit-role-llm-runner 0.10.69",
+ "cortexkit-role-llm-runner 0.10.70",
  "cortexkit-store",
  "libc",
  "rusqlite",
@@ -3201,7 +3201,7 @@ dependencies = [
  "cortexkit-compaction-view",
  "cortexkit-lease",
  "cortexkit-role-compaction",
- "cortexkit-role-llm-runner 0.10.69",
+ "cortexkit-role-llm-runner 0.10.70",
  "serde",
  "serde_jcs",
  "serde_json",
@@ -3232,7 +3232,7 @@ dependencies = [
  "cortexkit-role-agent-data",
  "cortexkit-role-budget",
  "cortexkit-role-compaction",
- "cortexkit-role-llm-runner 0.10.69",
+ "cortexkit-role-llm-runner 0.10.70",
  "cortexkit-role-routing",
  "cortexkit-role-step-transform-provider",
  "cortexkit-role-tool-provider",
@@ -3337,7 +3337,7 @@ dependencies = [
  "cortexkit-role-agent-data",
  "cortexkit-role-budget",
  "cortexkit-role-compaction",
- "cortexkit-role-llm-runner 0.10.69",
+ "cortexkit-role-llm-runner 0.10.70",
  "cortexkit-role-routing",
  "cortexkit-role-step-transform-provider",
  "cortexkit-role-tool-provider",

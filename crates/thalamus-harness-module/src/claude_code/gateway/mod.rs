@@ -540,9 +540,10 @@ pub trait GatewaySessions: Send + Sync {
     ) {
     }
 
-    /// The gateway generated a 502. A failed upstream connection is different from a
-    /// provider that actually answered with 502, even though Claude Code sees the same status.
-    fn gateway_bad_gateway(&self, _session_ref: &str, _upstream_unreachable: bool) {}
+    /// The gateway generated a 502. A failed upstream connection, given as `unreached`, is
+    /// different from a provider that actually answered with 502, even though Claude Code sees
+    /// the same status.
+    fn gateway_bad_gateway(&self, _session_ref: &str, _unreached: Option<Unreached>) {}
 
     /// The provider refused one of the session's requests as too long (HTTP 400), saying
     /// so in `message`, its own text, which states the request's size when the provider
@@ -1026,7 +1027,7 @@ async fn handle(
         if refusal.status == StatusCode::BAD_GATEWAY {
             state
                 .sessions
-                .gateway_bad_gateway(&hosted.session_ref, refusal.upstream_unreachable);
+                .gateway_bad_gateway(&hosted.session_ref, refusal.unreached);
         }
         tracing::info!(target: "claude_code", session = %hosted.session_ref,
             status = refusal.status.as_u16(), reason = %refusal.message, "the gateway refused a request");
@@ -2615,7 +2616,14 @@ struct Refusal {
     /// When false, ask Claude Code not to retry with `x-should-retry: false`.
     /// Claude Code 2.1.332 can still resend some requests, including refused HTTP 400s.
     retry: bool,
-    upstream_unreachable: bool,
+    unreached: Option<Unreached>,
+}
+
+/// Why a request found no connection to the provider.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Unreached {
+    NoConnection,
+    Certificate(crate::runner::certificate::Fault),
 }
 
 impl Refusal {
@@ -2625,7 +2633,7 @@ impl Refusal {
             kind,
             message: message.to_owned(),
             retry,
-            upstream_unreachable: false,
+            unreached: None,
         }
     }
 

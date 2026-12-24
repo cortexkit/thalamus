@@ -304,8 +304,8 @@ struct State {
     refusal: Option<(u16, Option<f64>)>,
     /// The replayable provider 400 of the current run's main thread, if any.
     provider_400: RunRefusals,
-    /// Whether the latest 502 came from the gateway after an upstream connect failure.
-    upstream_unreachable: bool,
+    /// Why the latest 502 found no connection to the provider, if that's what it was.
+    unreached: Option<crate::claude_code::gateway::Unreached>,
     /// The provider's own text of its last refusal of one of the session's requests as too
     /// long, as the gateway read it. Claude Code ends such a turn with only "Prompt is too
     /// long", so a turn ending on a provider's context overflow takes the provider's words
@@ -3363,7 +3363,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         if let Some(session) = self.by_reference(session_ref) {
             let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
             state.refusal = (!(200..300).contains(&status)).then_some((status, retry_after_secs));
-            state.upstream_unreachable = false;
+            state.unreached = None;
         }
         if let Some(runner) = self.runner() {
             use crate::routing::GatewayAttempt;
@@ -3374,13 +3374,17 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         }
     }
 
-    fn gateway_bad_gateway(&self, session_ref: &str, upstream_unreachable: bool) {
+    fn gateway_bad_gateway(
+        &self,
+        session_ref: &str,
+        unreached: Option<crate::claude_code::gateway::Unreached>,
+    ) {
         if let Some(session) = self.by_reference(session_ref) {
             session
                 .state
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .upstream_unreachable = upstream_unreachable;
+                .unreached = unreached;
         }
     }
 

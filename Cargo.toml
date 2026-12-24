@@ -83,7 +83,7 @@ cortexkit-role-step-transform-provider = "=0.5.2"
 cortexkit-role-agent-data = "0.4.2"
 # The Claude Code gateway uses this protocol to serve history reads with message tags
 # it assigns.
-cortexkit-role-llm-runner = "=0.10.69"
+cortexkit-role-llm-runner = "=0.10.70"
 cortexkit-role-budget = "=0.1.10"
 fusiform-protocol = "=0.110.0"
 # The daemon's own project-root canonicalization: the spelling every route bind presents.
@@ -159,6 +159,8 @@ bytes = "1"
 # with the computer's own list where the built-in one doesn't know an issuer.
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "tls12"] }
 cortexkit-tls = "=0.1.0"
+# Makes the certificates of the tests that connect to a server nobody should trust.
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum"] }
 
 # The subc daemon the real-daemon integration tests build and run (`ck-subc`). Cargo

@@ -1,7 +1,7 @@
 //! Carrying a request to the provider: reading Claude Code's body within limits, the
 //! headers that go upstream, and the client that sends them.
 
-use super::{credential::Token, Refusal};
+use super::{credential::Token, Refusal, Unreached};
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::{
@@ -311,9 +311,17 @@ impl Sender {
                     })?;
                 client.request(request).await
             }
-            .map_err(|error| Refusal {
-                upstream_unreachable: error.is_connect(),
-                ..Refusal::upstream(&format!("the provider could not be reached: {error}"))
+            .map_err(|error| {
+                let unreached = match crate::upstream_tls::certificate_fault(&error) {
+                    Some(fault) => Some(Unreached::Certificate(fault)),
+                    None => error.is_connect().then_some(Unreached::NoConnection),
+                };
+                Refusal {
+                    // The same certificate is there at the next try, too.
+                    retry: !matches!(unreached, Some(Unreached::Certificate(_))),
+                    unreached,
+                    ..Refusal::upstream(&format!("the provider could not be reached: {error}"))
+                }
             })
         };
         match tokio::time::timeout(RESPONSE_HEADER_TIMEOUT, sent).await {
@@ -559,4 +567,42 @@ pub(super) fn response_headers(upstream: &HeaderMap) -> HeaderMap {
         headers.append(name.clone(), value.clone());
     }
     headers
+}
+
+#[cfg(test)]
+mod certificate_tests {
+    use super::*;
+    use crate::runner::certificate::Fault;
+
+    async fn refused(address: std::net::SocketAddr) -> Refusal {
+        let base = format!("https://localhost:{}", address.port());
+        let upstream = Upstream::SubscriptionStandIn(base.parse().unwrap());
+        let sender = Sender::new(upstream.clone()).unwrap();
+        let sent = sender.send(
+            Cleared(()),
+            &upstream,
+            "/v1/messages",
+            HeaderMap::new(),
+            Bytes::from_static(b"{}"),
+        );
+        sent.await.expect_err("nothing was there to answer")
+    }
+
+    #[tokio::test]
+    async fn a_certificate_nobody_signed_is_told_apart_from_no_connection_and_not_tried_again() {
+        let refusal = refused(crate::upstream_tls::tests::untrusted_server().await).await;
+        assert_eq!(refusal.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            refusal.unreached,
+            Some(Unreached::Certificate(Fault::Untrusted))
+        );
+        assert!(!refusal.retry);
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = closed.local_addr().unwrap();
+        drop(closed);
+        let refusal = refused(address).await;
+        assert_eq!(refusal.unreached, Some(Unreached::NoConnection));
+        assert!(refusal.retry);
+    }
 }

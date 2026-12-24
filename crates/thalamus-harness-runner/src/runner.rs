@@ -16,6 +16,7 @@ pub mod billing;
 pub mod cache_policy;
 pub use cache_policy::claude_code_marker_ttl_ms;
 pub mod catalog_trust;
+pub mod certificate;
 pub mod effort_catalog;
 pub use crate::neutral::rides::ThinkingMode;
 pub mod answer_notes;

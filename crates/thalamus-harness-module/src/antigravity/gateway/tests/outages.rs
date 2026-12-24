@@ -149,9 +149,9 @@ async fn an_answer_that_breaks_off_is_what_the_run_ends_with_until_another_is_wh
     assert_eq!(fixture.gateway.unanswered("session"), None);
 }
 
-/// Every send ends without an answer, as `code` says.
+/// Every send ends without an answer, as `refusal` says.
 struct NeverAnswers {
-    code: &'static str,
+    refusal: Refusal,
     sends: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -159,27 +159,39 @@ struct NeverAnswers {
 impl Forward for NeverAnswers {
     async fn send(&self, _call: ForwardCall<'_>) -> Result<Response<Body>, Refusal> {
         self.sends.fetch_add(1, Ordering::SeqCst);
-        Err(Refusal::new(
-            StatusCode::BAD_GATEWAY,
-            self.code,
-            "no answer",
-        ))
+        Err(self.refusal.clone())
     }
 }
 
 /// Without a connection nothing was sent, so nothing is billed. A connection that broke is
 /// tried again, but each send may have cost something, and nobody knows what. After a silence
-/// the request isn't sent a second time.
+/// the request isn't sent a second time, and neither is one that ended at a certificate.
 #[tokio::test]
 async fn a_request_without_an_answer_is_billed_as_unknown_and_never_repeated_after_a_silence() {
-    for (code, sends, rows, provider_code) in [
-        (upload::UNREACHABLE, 9, 0, "connection_failed"),
-        (upload::BROKEN, 9, 9, "provider_error"),
-        (upload::SILENT, 1, 1, "response_deadline"),
+    let refusal = |code| Refusal::new(StatusCode::BAD_GATEWAY, code, "no answer");
+    let untrusted = upload::untrusted_host(crate::runner::certificate::Fault::Untrusted);
+    for (refusal, sends, rows, class, provider_code) in [
+        (
+            refusal(upload::UNREACHABLE),
+            9,
+            0,
+            "transient",
+            "connection_failed",
+        ),
+        (refusal(upload::BROKEN), 9, 9, "transient", "provider_error"),
+        (
+            refusal(upload::SILENT),
+            1,
+            1,
+            "transient",
+            "response_deadline",
+        ),
+        (untrusted, 1, 0, "permanent", "tls_untrusted"),
     ] {
+        let code = refusal.code;
         let sent = Arc::<std::sync::atomic::AtomicUsize>::default();
         let forward = NeverAnswers {
-            code,
+            refusal,
             sends: sent.clone(),
         };
         let fixture = Fixture::with_deps(vec![], |address, services| GatewayDeps {
@@ -202,7 +214,7 @@ async fn a_request_without_an_answer_is_billed_as_unknown_and_never_repeated_aft
         let error = terminal(&fixture).expect("the run goes on");
         assert_eq!(
             (error.class.as_str(), error.provider_code.as_str()),
-            ("transient", provider_code)
+            (class, provider_code)
         );
     }
 }

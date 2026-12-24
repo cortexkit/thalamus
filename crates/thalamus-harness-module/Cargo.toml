@@ -142,6 +142,7 @@ broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "cb23
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation"] }
 
 [dev-dependencies]
+rcgen = { workspace = true }
 cortexkit-doctor-conformance = "=0.4.2"
 cortexkit-log-manifest = "=0.3.1"
 # The runner's test-only code and test helpers the module's tests use (test-seams). The

@@ -1441,6 +1441,25 @@ Auth plugins must keep emitting these exact messages until the runner recognizes
 replacements. The same text with anything added or removed, or under another error type,
 is read as before.
 
+### A certificate that doesn't pass
+
+A request whose connection ended at the provider's certificate was never sent, and another
+try ends the same way. The run's error then has class `permanent`, no status and one of the
+contract's three codes:
+
+| `provider_code` | The certificate |
+|---|---|
+| `tls_untrusted` | nobody this computer trusts has signed it, as behind an antivirus program or a company network that inspects encrypted connections |
+| `tls_expired` | isn't valid at this computer's date and time |
+| `tls_wrong_host` | belongs to another address, as behind a Wi-Fi that wants a sign-in first |
+
+On Claude Code and Antigravity the gateway reads this from its own connection. On OpenCode 2
+and Pi it's read from the name that OpenSSL or Node gives the fault, for example
+`UNABLE_TO_VERIFY_LEAF_SIGNATURE`, and only in an error about the connection: a
+`provider.transport` without a status, or a Pi message that begins with `Connection error.`.
+A sign-in plugin that sends a request itself keeps that name in the error it throws. Routing
+gets no backoff for it, because nothing is wrong with the account.
+
 ### Spending limits
 
 A run on a pay-per-use account can carry a spending hold, when the person set a limit

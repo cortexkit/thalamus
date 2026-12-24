@@ -219,6 +219,8 @@ It checks CortexKit and says what is wrong and what to do. It also works while C
 - **The disk is full, or your account can't open its data:** free some space, or give your account the rights to the folder.
 - **A newer version last used this computer's chats:** update CortexKit again.
 
+**A chat says that a certificate isn't trusted, has expired or belongs to another address.** Your message wasn't sent. Usually an antivirus program or a company network looks into encrypted connections with a certificate of its own. CortexKit accepts it once it is on this computer's own list of trusted certificates, where whoever manages the network can put it. If the certificate has expired, check this computer's clock. If it belongs to another address, you may be on a Wi-Fi that wants a sign-in in the browser first.
+
 **A chat asks you to sign in.** The account's sign-in has ended. Sign in again in the Alfonso app, then send the message again.
 
 **An answer stopped when CortexKit restarted.** The chat waits, then goes on by itself. If it was just using a tool, or if the wait lasts longer than an hour, the answer ends instead. Send your message again.

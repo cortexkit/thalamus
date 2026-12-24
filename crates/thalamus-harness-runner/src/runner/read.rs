@@ -531,6 +531,11 @@ pub fn host_error(error: &Value) -> RunError {
         media.classify(&mut run);
         return run;
     }
+    if let Some(fault) = certificate_fault(name, &message).filter(|_| status.is_none()) {
+        let mut run = fault.run_error(message);
+        run.provider_detail_code = Some(name.to_owned());
+        return run;
+    }
     let length_refused = crate::neutral::length_refusal::parse(&message).is_some()
         || error["data"]["response_body"]
             .as_str()
@@ -591,6 +596,16 @@ pub fn host_error(error: &Value) -> RunError {
         .as_u64()
         .map(|wait| wait as f64 / 1000.0);
     run
+}
+
+/// What was wrong with the provider's certificate, when that ended the connection. Read only
+/// from a harness's own connection error: OpenCode 2 has a type for it, and Pi keeps the words
+/// "Connection error." of the provider's client in front.
+fn certificate_fault(name: &str, message: &str) -> Option<super::certificate::Fault> {
+    let connection = name == "provider.transport" || message.starts_with("Connection error.");
+    connection
+        .then(|| super::certificate::Fault::named(message))
+        .flatten()
 }
 
 const CHATGPT_USAGE_LIMIT_REACHED: &str = "usage_limit_reached";
