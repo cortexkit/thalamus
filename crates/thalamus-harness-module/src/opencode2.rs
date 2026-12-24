@@ -3901,6 +3901,14 @@ impl Host for Opencode2Host {
         }
     }
 
+    fn setup_trouble(&self) -> Option<String> {
+        self.installed
+            .as_ref()?
+            .programs
+            .own_opencode()
+            .setup_trouble()
+    }
+
     fn program_waits(&self) -> bool {
         self.installed
             .as_ref()

@@ -142,8 +142,16 @@ impl Runner {
             .session_ref()
             .ok()
             .and_then(|reference| Some((self.session(&reference).ok()??, reference)));
+        let named = |host: &dyn host::Host, refusal: Refusal| match host.setup_trouble() {
+            Some(trouble) => Refusal::new(refusal.code, &trouble, refusal.detail),
+            None => refusal,
+        };
         let Some((session, reference)) = session else {
-            return refusal;
+            // A chat that couldn't be started has no record.
+            return match self.host_for_harness(binding.harness()) {
+                Ok(host) => named(host.as_ref(), refusal),
+                Err(_) => refusal,
+            };
         };
         let Ok(host) = self.host_for(&session) else {
             return refusal;
@@ -159,7 +167,7 @@ impl Runner {
         };
         match check.await {
             Some(missing) => refused(&reference, &session.harness, &missing),
-            None => refusal,
+            None => named(host.as_ref(), refusal),
         }
     }
 

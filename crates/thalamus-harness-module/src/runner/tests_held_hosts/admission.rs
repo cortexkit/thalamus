@@ -479,3 +479,19 @@ async fn a_send_starts_an_unresolved_host_that_only_waits_to_be_needed() {
     assert!(!reply["run_id"].is_null(), "{reply}");
     assert_eq!(f.host.program_needed.load(SeqCst), 1);
 }
+
+/// A refusal that has the caller ask again says what is being waited for.
+#[tokio::test]
+async fn a_refusal_names_what_keeps_the_program_from_starting() {
+    let f = held_fixture();
+    answered(&f).await;
+    *f.host.held_classification.lock().unwrap() = HeldClassification::NotClassified;
+    *f.host.program.lock().unwrap() = Some(None);
+    *f.host.setup_trouble.lock().unwrap() = Some("The download failed.".into());
+    let params = send("still there?", "no-network");
+    let refusal = f.call(&owner(), "session.send", params).await.unwrap_err();
+    assert_eq!(
+        (refusal.code.as_str(), refusal.message.as_str()),
+        ("transient", "The download failed.")
+    );
+}

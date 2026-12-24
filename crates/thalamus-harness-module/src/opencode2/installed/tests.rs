@@ -508,8 +508,11 @@ async fn a_persons_own_opencode_starts_nothing_until_somebody_needs_it() {
         "{why}"
     );
 
+    assert_eq!(rig.host.setup_trouble().as_deref(), Some(why));
+
     by_hand::sign_ins(rig.programs.store(), "2.6.7+1", "plugin");
     let spec = rig.started().await;
+    assert_eq!(rig.host.setup_trouble(), None);
     let [copy] = &copies(&rig)[..] else {
         panic!("{:?}", copies(&rig))
     };

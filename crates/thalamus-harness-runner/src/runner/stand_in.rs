@@ -74,6 +74,7 @@ pub struct StandInHost {
     /// While set, nothing runs because nobody has asked for the program. The first work that
     /// needs it ends that.
     pub program_waits: AtomicBool,
+    pub setup_trouble: Mutex<Option<String>>,
     /// How often work was admitted that needs the program.
     pub program_needed: std::sync::atomic::AtomicUsize,
     /// While set, a launch reports the session as one it found rather than created, as a
@@ -284,6 +285,7 @@ impl StandInHost {
             not_installed: AtomicBool::new(false),
             program: Mutex::default(),
             program_waits: AtomicBool::new(false),
+            setup_trouble: Mutex::default(),
             program_needed: Default::default(),
             found: std::sync::atomic::AtomicBool::new(false),
             refuse_record: Mutex::default(),
@@ -745,6 +747,9 @@ impl host::Host for StandInHost {
         if self.program_waits.swap(false, Ordering::SeqCst) {
             *self.held_classification.lock().unwrap() = host::HeldClassification::Attached;
         }
+    }
+    fn setup_trouble(&self) -> Option<String> {
+        self.setup_trouble.lock().unwrap().clone()
     }
     fn program_waits(&self) -> bool {
         self.program_waits.load(Ordering::SeqCst)

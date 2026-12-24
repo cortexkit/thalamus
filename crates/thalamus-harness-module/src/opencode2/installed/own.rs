@@ -152,6 +152,8 @@ struct Memory {
     present: bool,
     /// The set of sign-in plugins that was last downloaded by itself, and when.
     tried: Option<(String, Instant)>,
+    /// Why the last start couldn't get the program or its plugins ready.
+    trouble: Option<String>,
     /// Every running server's copy is held, so the others can go.
     all_held: bool,
 }
@@ -343,7 +345,11 @@ impl Own {
             state.needed = Some(false);
             state.taken = None;
         })?;
-        self.memory().found = None;
+        {
+            let mut memory = self.memory();
+            memory.found = None;
+            memory.trouble = None;
+        }
         self.sweep();
         Ok(())
     }
@@ -381,6 +387,14 @@ impl Own {
     #[cfg(test)]
     pub(super) fn forget_found(&self) {
         self.memory().found = None;
+    }
+
+    pub(super) fn note_trouble(&self, trouble: Option<&String>) {
+        self.memory().trouble = trouble.cloned();
+    }
+
+    pub(crate) fn setup_trouble(&self) -> Option<String> {
+        self.memory().trouble.clone()
     }
 
     /// Whether there is a program that nobody needs yet, so that nothing is started from it.

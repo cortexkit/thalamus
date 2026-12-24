@@ -1188,6 +1188,11 @@ pub trait Host: std::any::Any + Send + Sync {
     fn program_waits(&self) -> bool {
         false
     }
+    /// Why this host's program couldn't be got ready the last time, as a sentence for the
+    /// person, while that is so. It is tried again.
+    fn setup_trouble(&self) -> Option<String> {
+        None
+    }
     /// Whether a stored chat can only be read through this host's running program, so that a
     /// read fails while [`Self::program_refusal`] has an answer.
     fn reads_through_program(&self) -> bool {

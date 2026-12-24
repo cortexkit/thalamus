@@ -286,11 +286,11 @@ impl Source {
             if !self.programs.own_opencode().needed() {
                 return Err(NoProgram::NotInstalled.launch_reply(HARNESS));
             }
-            let (installed, kept) = self
-                .programs
-                .set_up_own(&program)
-                .await
-                .map_err(unavailable)?;
+            let set_up = self.programs.set_up_own(&program).await;
+            self.programs
+                .own_opencode()
+                .note_trouble(set_up.as_ref().err());
+            let (installed, kept) = set_up.map_err(unavailable)?;
             (installed, Some(kept))
         } else {
             let installed = Installed {
