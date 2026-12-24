@@ -195,7 +195,8 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           THALAMUS_SUBCONSCIOUS_ROOT: ${{ github.workspace }}/subconscious
-        run: cargo nextest run --workspace -E 'kind(test)' --run-ignored=all --locked
+        # One run names every failure, not only the first.
+        run: cargo nextest run --workspace -E 'kind(test)' --run-ignored=all --locked --no-fail-fast
 
       - name: Real-daemon in-place upgrade (test-support)
         if: ${{ !cancelled() }}
