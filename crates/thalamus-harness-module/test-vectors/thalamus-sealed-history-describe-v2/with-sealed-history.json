@@ -76,6 +76,7 @@
     "serves",
     "agent-data/v1",
     "harness_move",
+    "ordered_hook_phases",
     "service_tier",
     "sealed_history"
   ],
@@ -221,6 +222,7 @@
     "history_key": "harness"
   },
   "step_hooks": [
-    "pre_user"
+    "pre_user",
+    "pre_tool"
   ]
 }

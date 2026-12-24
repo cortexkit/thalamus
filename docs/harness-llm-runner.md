@@ -55,7 +55,7 @@ While the deployment keeps sealed history (`closed_history.enabled`), the descri
 also carries `sealed_history: {store: "thalamus-harness", reads: ["thalamus-harness", "broca"]}`
 with its group: it also opens the sealed files that Model Runner wrote. `exports` and
 `imports` then name OpenCode 2, Claude Code, Pi and Antigravity
-([both answers as recorded](../crates/thalamus-harness-module/test-vectors/thalamus-sealed-history-describe-v1/)).
+([both answers as recorded](../crates/thalamus-harness-module/test-vectors/thalamus-sealed-history-describe-v2/)).
 It lists `harness_move.freeze`, `harness_move.export`,
 `harness_move.import`, `harness_move.abort`, `harness_move.package_page`,
 `harness_move.media_page`, `harness_move.release_package`, `sealed_history.leave`,

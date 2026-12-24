@@ -456,25 +456,25 @@ async fn invalid_settings_refuse_runner_requests_after_hello_without_touching_st
             Frame::build(
                 FrameType::Request,
                 flags(),
-                if corr == 1 { 0 } else { 1 },
+                1,
                 0,
                 corr,
                 serde_json::to_vec(&body).unwrap(),
             )
             .unwrap()
         };
-        write_frame(
-            &mut control,
-            &request(1, serde_json::json!({"op":"health.check"})),
-        )
+        // The health check answers from the first moment on, also before the settings are read.
+        let body = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let body = health(&mut control).await;
+                if body["metrics"]["components"]["settings"]["ready"] == false {
+                    break body;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
         .await
         .unwrap();
-        let response = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut control))
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
         assert_eq!(body["status"], "degraded", "{body}");
         let summary = body["summary"].as_str().unwrap().to_owned();
         assert!(

@@ -127,6 +127,11 @@ jobs:
       - name: Test native workspace packages
         run: cargo test --locked --workspace --lib --bins --tests --features thalamus-harness-module/test-support
 
+      # What a person's new computer does: both programs from the public version list and their
+      # publishers, each started once.
+      - name: Install Claude Code and Antigravity as a new computer does
+        run: cargo test --locked -p thalamus-harness-module --features thalamus-harness-module/test-support --lib a_new_computer_installs_from_the_public_list -- --ignored --nocapture
+
       - name: Install pinned Linux release tools
         if: runner.os == 'Linux'
         run: |
