@@ -59,6 +59,7 @@ use live_forward::forward_live;
 mod session_keys;
 use session_keys::SessionKeys;
 mod mid_run;
+mod models;
 mod prompt;
 use prompt::Prompt;
 mod program;
@@ -84,6 +85,9 @@ use lifecycle::WriteError;
 pub(crate) use lifecycle::RELAUNCH_PAUSES;
 #[cfg(all(unix, test))]
 use lifecycle::{install, register_launch, Registration, HELD_TEARDOWNS};
+pub(crate) use models::model_limits;
+pub use models::MODEL_LIMITS;
+use models::{full_model_id, limits_of};
 
 /// The encoding recorded with a Claude Code landing: the receipt's message id is the id of
 /// the entry (a message of a model request) that carried the delivery, and there is no
@@ -667,55 +671,6 @@ const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 /// The wire API every model of a Claude Code session is driven with.
 const ROUTE: &str = "anthropic.messages";
 
-/// The context window and output limit, in tokens, of each Claude 5 or later model Claude
-/// Code 2.1.318 runs, as that release itself gives them: the window is what its
-/// `get_context_usage` control request reports as `maxTokens` for the model, and the output
-/// limit is the `max_tokens` it puts on the model's requests (its request journal records
-/// it). The models are the Claude 5 and later ids the 2.1.318 binary names. The real test
-/// `real_claude_code_reports_the_model_limits_the_host_lists` holds the table to the
-/// pinned release, so moving the pin fails it until the table is read again. A model the
-/// table doesn't list has no limits ([`Host::model_limits`]): its session's compaction is
-/// refused, never sized by a guess.
-pub const MODEL_LIMITS: &[(&str, u64, u64)] = &[
-    ("claude-fable-5", 1_000_000, 64_000),
-    ("claude-fable-5-1", 1_000_000, 64_000),
-    ("claude-haiku-5-5", 1_000_000, 128_000),
-    ("claude-mythos-5", 1_000_000, 64_000),
-    ("claude-mythos-5-1", 1_000_000, 64_000),
-    ("claude-opus-5", 1_000_000, 64_000),
-    ("claude-opus-5-5", 1_000_000, 128_000),
-    ("claude-opus-5-6", 1_000_000, 128_000),
-    ("claude-sonnet-5", 1_000_000, 64_000),
-    ("claude-sonnet-5-5", 1_000_000, 128_000),
-    ("claude-sonnet-5-6", 1_000_000, 128_000),
-];
-
-/// `model`'s window and output limit ([`MODEL_LIMITS`]), when the table lists it.
-pub(crate) fn model_limits(model: &crate::management::OpenModel) -> Option<(u64, u64)> {
-    (model.provider == PROVIDER)
-        .then(|| limits_of(&model.id))
-        .flatten()
-}
-
-fn limits_of(id: &str) -> Option<(u64, u64)> {
-    MODEL_LIMITS
-        .iter()
-        .find(|(listed, _, _)| *listed == id)
-        .map(|(_, window, output)| (*window, *output))
-}
-
-/// Whether `id` names an Anthropic model by its full id (`claude-opus-4-5`), not by one
-/// of Claude Code's aliases (`sonnet`, `opus[1m]`, `best`): Claude Code resolves an alias
-/// to an id of its own choosing, which the gateway couldn't check a request against.
-fn full_model_id(id: &str) -> bool {
-    id.strip_prefix("claude-").is_some_and(|rest| {
-        !rest.is_empty()
-            && rest
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.')
-    })
-}
-
 /// The model and effort a session's newest run runs under, and the prompts that may start
 /// its turns: the prompt that started the run and the steers that joined it, by the uuid
 /// each went to stdin under. The host writes it to the session's run selection file
@@ -1233,22 +1188,6 @@ impl ClaudeCodeHost {
             Self::stop_process(session).await;
         }))
         .await;
-    }
-
-    /// Whether Claude Code runs the models of `provider`: Anthropic's own, and those that a
-    /// company gateway serves over Anthropic's API. `None` while the vault hasn't said yet
-    /// which gateways there are.
-    fn takes_provider(&self, provider: &str) -> Option<bool> {
-        if provider == PROVIDER {
-            return Some(true);
-        }
-        let Some(runner) = self.runner() else {
-            return Some(false);
-        };
-        let gateways = &runner.serves.1;
-        gateways
-            .known()
-            .then(|| gateways.served(provider) == PROVIDER)
     }
 
     fn runner(&self) -> Option<Arc<Runner>> {
