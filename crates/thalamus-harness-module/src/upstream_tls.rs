@@ -58,7 +58,9 @@ pub(crate) mod tests {
         let config = Arc::new(config);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        tokio::task::spawn_blocking(move || {
+        // A thread of its own: a test's runtime waits for its blocking tasks, and this loop
+        // never ends.
+        std::thread::spawn(move || {
             let listener = listener.into_std().unwrap();
             listener.set_nonblocking(false).unwrap();
             while let Ok((mut socket, _)) = listener.accept() {

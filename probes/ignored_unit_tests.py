@@ -1445,6 +1445,16 @@ LOCAL_HOST_BINARY = {
     # Without either it refuses to run.
     "thalamus-harness-module runner::tests_claude_code_real::compaction_live::real_claude_code_renders_a_view_mid_tool_loop_on_a_live_model",
     "thalamus-harness-module runner::tests_claude_code_real::stopped_reply::real_claude_code_leaves_a_stopped_answer_out_of_the_chat",
+    "thalamus-harness-module antigravity::host::tests_real::stopped_reply::real_antigravity_a_stopped_reply_is_neither_shown_nor_sent",
+    "thalamus-harness-module antigravity::host::tests_real::stopped_reply::real_antigravity_a_stopped_reply_found_after_a_restart_is_left_out",
+    "thalamus-harness-module antigravity::host::tests_real::stopped_reply::real_antigravity_a_stopped_reply_stored_before_the_rule_stays_as_it_was",
+    "thalamus-harness-module pi_hosted::tests::real::stopped_reply::real_pi_a_stopped_reply_is_neither_shown_nor_sent",
+    "thalamus-harness-module pi_hosted::tests::real::stopped_reply::real_pi_a_stopped_reply_stored_before_the_rule_stays_as_it_was",
+    "thalamus-harness-module runner::tests_opencode2_real::stopped_reply::real_opencode2_a_stopped_reply_is_neither_shown_nor_sent",
+    "thalamus-harness-module runner::tests_opencode2_real::stopped_reply::real_opencode2_a_stopped_reply_whose_tool_ran_stays",
+    "thalamus-harness-module runner::tests_opencode2_real::stopped_reply::real_opencode2_an_interrupting_message_goes_out_without_the_stopped_reply",
+    "thalamus-harness-module runner::tests_opencode2_real::stopped_reply::real_opencode2_a_stopped_reply_its_server_never_finished_is_left_out",
+    "thalamus-harness-module runner::tests_opencode2_real::stopped_reply::real_opencode2_a_stopped_reply_stored_before_the_rule_stays_as_it_was",
     # See probes/harness-llm-runner-conformance/README.md for CK_SUBC_BIN and the
     # selected KIT_HOST prerequisites.
     "harness-llm-runner-conformance::live real_runner_conformance",

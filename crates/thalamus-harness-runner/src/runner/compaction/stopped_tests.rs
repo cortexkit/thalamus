@@ -61,6 +61,17 @@ async fn drop_stopped(rig: &Rig, row: &Value) {
         .unwrap());
 }
 
+fn run_of_the_send(rig: &Rig) -> String {
+    let read = rig.runner.store.read(&rig.key, |tx| {
+        tx.tx.query_row(
+            "SELECT run_id FROM harness_runner_run WHERE session_ref=?1",
+            [&rig.key],
+            |row| row.get(0),
+        )
+    });
+    read.expect("the rig's send started a run")
+}
+
 /// A chat with one reply that a restart cut and, after it, one that a stop cut. Answers the
 /// rig, both ids, and the numbers the window had while it still listed the stopped reply.
 async fn chat() -> (Rig, String, String, Vec<(u64, String, Vec<Option<u64>>)>) {
@@ -70,17 +81,16 @@ async fn chat() -> (Rig, String, String, Vec<(u64, String, Vec<Option<u64>>)>) {
     rig.mc
         .unrecorded
         .store(false, std::sync::atomic::Ordering::Relaxed);
-    let runs: Vec<crate::runner::RunRecord> = rig
-        .runner
-        .store
-        .read(&rig.key, |tx| tx.live_runs())
-        .unwrap();
-    let run = runs
-        .last()
-        .expect("the rig's send started a run")
-        .run_id
-        .clone();
+    let run = run_of_the_send(&rig);
     rig.index_in_run(&run);
+    // The rig gave the chat another history line after the send, and a run stands on one.
+    let line = rig.runner.session(&rig.key).unwrap().unwrap().lineage;
+    let moved = rig.runner.store.write(&rig.key, |tx| {
+        let mut record: crate::runner::RunRecord = tx.run_state(&run)?.expect("just read");
+        record.lineage = line;
+        tx.put_run_state(&run, &record)
+    });
+    moved.unwrap();
     rig.set_up(&system, &tools).await;
     rig.step(&system, &tools).await;
     let leftover = cut(&rig, "A restart cut this.");
