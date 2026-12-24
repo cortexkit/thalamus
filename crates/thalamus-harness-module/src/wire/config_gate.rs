@@ -192,7 +192,8 @@ impl Replies {
             // on the built-in defaults and never on the unapproved file, until the
             // person approves a view on the approving device.
             return Ok(Loaded {
-                config: LaunchConfig::resolve(deployment, settings::Settings::default()),
+                config: LaunchConfig::resolve(deployment, settings::Settings::default())
+                    .beside(user_path),
                 report: None,
                 unapproved: Some(match selected.refused {
                     Some(reason) => (
@@ -207,7 +208,7 @@ impl Replies {
             });
         };
         Ok(Loaded {
-            config: LaunchConfig::resolve(deployment, settings),
+            config: LaunchConfig::resolve(deployment, settings).beside(user_path),
             report: selected.report,
             unapproved: None,
         })

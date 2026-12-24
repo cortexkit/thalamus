@@ -153,6 +153,9 @@ fn installed_hosts_use_defaults_without_creating_a_user_file() {
     // Claude Code needs no section: its program is looked for on this computer. A section
     // wins, and the setting switches off both.
     assert!(vacant.finds_claude_code && !config.finds_claude_code);
+    assert!(vacant.finds_opencode2 && !config.finds_opencode2);
+    // The model facts come with an OpenCode that has no model list of its own.
+    assert!(vacant.model_facts_enabled && !config.model_facts_enabled);
     let mut settings = Settings::default();
     settings.opencode2.enabled = false;
     settings.pi.enabled = false;
@@ -163,7 +166,10 @@ fn installed_hosts_use_defaults_without_creating_a_user_file() {
     );
     let mut settings = Settings::default();
     settings.claude_code.enabled = false;
-    assert!(!resolve(&json!({"format":2}), settings).hosts_claude_code());
+    settings.opencode2.enabled = false;
+    let off = resolve(&json!({"format":2}), settings);
+    assert!(!off.hosts_claude_code() && !off.hosts_opencode2());
+    assert!(!off.model_facts_enabled);
 }
 
 #[test]

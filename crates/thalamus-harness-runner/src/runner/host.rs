@@ -1175,6 +1175,11 @@ pub trait Host: std::any::Any + Send + Sync {
     ) -> Option<super::program_refusal::ProgramCheck<'a>> {
         None
     }
+    /// Whether a stored chat can only be read through this host's running program, so that a
+    /// read fails while [`Self::program_refusal`] has an answer.
+    fn reads_through_program(&self) -> bool {
+        false
+    }
     /// Launch (or relaunch, with `launch.native_id`) the private host. A refusal is the
     /// manager's `{"ok":false,...}` reply.
     async fn launch(

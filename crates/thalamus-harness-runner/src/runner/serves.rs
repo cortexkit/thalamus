@@ -107,9 +107,13 @@ impl State {
         snapshot.generation = next;
     }
 
+    /// Keep OpenCode 2's list up to date from the server attached now. While there is none,
+    /// `absent` tells whether none can start because the program isn't installed: the list is
+    /// empty then, and otherwise left out until a server answers.
     pub fn watch_catalog_with<T, F>(
         self: &Arc<Self>,
         mut attachments: watch::Receiver<Option<Arc<T>>>,
+        absent: impl Fn() -> bool + Send + 'static,
         mut catalog: impl FnMut(Arc<T>) -> F + Send + 'static,
     ) -> RefreshTask
     where
@@ -121,7 +125,8 @@ impl State {
             let mut refresh = interval(CATALOG_REFRESH);
             loop {
                 let client = attachments.borrow_and_update().clone();
-                state.replace(crate::runner::host::OPENCODE2, None);
+                let none = (client.is_none() && absent()).then(Vec::new);
+                state.replace(crate::runner::host::OPENCODE2, none);
                 refresh.reset_immediately();
                 if let Some(client) = client {
                     loop {
@@ -336,9 +341,13 @@ fn served(provider: &str, id: &str, driver: Option<&str>) -> bool {
     }
 }
 
+/// The models that the `enabled` providers report, once each of them that may serve any has
+/// answered: routing refuses the chats of a provider that a list lacks. Only a provider that
+/// is known to be `without_login` isn't waited for, since it may never answer.
 pub async fn wait_for_providers<E: std::fmt::Display, F: Future<Output = Result<Vec<Value>, E>>>(
     enabled: &BTreeSet<&str>,
     poll_interval: Duration,
+    without_login: impl Fn(&str) -> bool,
     mut read: impl FnMut() -> F,
 ) -> Result<Vec<ServesEntry>, String> {
     let mut latest = None;
@@ -355,7 +364,7 @@ pub async fn wait_for_providers<E: std::fmt::Display, F: Future<Output = Result<
                     let models = opencode_models(enabled, rows);
                     let ready = awaited
                         .iter()
-                        .all(|provider| models.contains_key(*provider));
+                        .all(|provider| models.contains_key(*provider) || without_login(provider));
                     latest = Some(models);
                     if ready {
                         break;
@@ -372,7 +381,7 @@ pub async fn wait_for_providers<E: std::fmt::Display, F: Future<Output = Result<
     if timed_out {
         let missing: Vec<_> = awaited
             .iter()
-            .filter(|id| !models.contains_key(**id))
+            .filter(|id| !models.contains_key(**id) && !without_login(id))
             .collect();
         tracing::warn!(
             ?missing,

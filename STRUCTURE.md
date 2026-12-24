@@ -131,6 +131,20 @@ stand-in model. Each needs its pinned version:
   Pass another version the script lists to validate or roll back to it.
   The two-version request tests also need
   `THALAMUS_OPENCODE2_COMPARE_BIN` pointing to the other version's executable.
+  The tests of an OpenCode that `ck harness install` placed (`cargo nextest` filter
+  `test(/opencode2.*::installed::real_/)`) need 2.6.7 and the four published sign-in
+  packages, each installed on its own, outside the checkout:
+
+  ```sh
+  auth_dir=$(mktemp -d)
+  for package in anthropic-auth@2.29.0 openai-auth@1.32.0 claustrum-auth@0.6.6 \
+    antigravity-auth@3.2.14; do
+    npm install --ignore-scripts --no-audit --no-fund --legacy-peer-deps \
+      --prefix "$auth_dir/${package%@*}" "@cortexkit/opencode-$package"
+  done
+  export THALAMUS_TEST_OPENCODE_AUTH_PACKAGES="$auth_dir"
+  ```
+
 - **Pi 1.11.0:** `npm ci` in `pi-extension/thalamus`, then
   `PI_BIN=$PWD/pi-extension/thalamus/node_modules/.bin/pi`. For the two-release
   tests, set `PI_ROLLBACK_BIN` to a separate Pi 1.10.0 executable.

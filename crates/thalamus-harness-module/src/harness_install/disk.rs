@@ -14,7 +14,7 @@ use thalamus_harness_support::private_fs;
 
 use crate::harness_versions::{safe_version_component, Harness as ListedHarness};
 
-use super::{Activity, ArtifactId, ErrorCode, Harness, InstallError, Phase, Result};
+use super::{Activity, ArtifactId, ErrorCode, Harness, InstallError, Phase, Result, SignInPlugin};
 
 const STATE_FILE: &str = ".install-state.json";
 
@@ -62,6 +62,17 @@ pub(super) struct Record {
 }
 
 impl Record {
+    /// The sign-in plugins of the version installed in `folder`.
+    pub fn sign_ins_in(&self, folder: &Path) -> Vec<SignInPlugin> {
+        self.sign_ins
+            .iter()
+            .map(|sign_in| SignInPlugin {
+                plugin: sign_in.plugin.clone(),
+                folder: folder.join(&sign_in.folder),
+            })
+            .collect()
+    }
+
     pub fn from_stage(
         path: &Path,
         directory: DirectoryId,

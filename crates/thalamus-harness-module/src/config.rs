@@ -160,27 +160,30 @@ where
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct OpenCodeDeployment {
-    executable: PathBuf,
-    plugin: PathBuf,
-    loader: Option<PathBuf>,
+pub(crate) struct OpenCodeDeployment {
+    pub executable: PathBuf,
+    pub plugin: PathBuf,
+    pub loader: Option<PathBuf>,
     #[serde(default)]
-    providers: serde_json::Map<String, serde_json::Value>,
+    pub providers: serde_json::Map<String, serde_json::Value>,
     #[serde(default)]
-    hosts: OpenCodeHosts,
+    pub hosts: OpenCodeHosts,
+    /// Providers to offer that need no login. `config.json` can't name any.
+    #[serde(skip)]
+    pub without_login: Vec<String>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct OpenCodeHosts {
+pub(crate) struct OpenCodeHosts {
     #[serde(default)]
-    plugins: Vec<PathBuf>,
+    pub plugins: Vec<PathBuf>,
     #[serde(default)]
-    env: Env,
+    pub env: Env,
     #[serde(default)]
-    logins: Vec<thalamus_harness_opencode::host::Login>,
+    pub logins: Vec<thalamus_harness_opencode::host::Login>,
     #[serde(default)]
-    cache_policy: Vec<String>,
+    pub cache_policy: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -454,7 +457,14 @@ pub(crate) struct LaunchConfig {
     pub settings: Settings,
     pub model_facts_enabled: bool,
     pub closed_history: ClosedHistory,
+    /// The OpenCode 2 that `config.json` names, while it is switched on. In the copy that
+    /// [`Self::with_installed`] makes, also the installed one.
     pub opencode2: Option<crate::opencode2::Config>,
+    /// OpenCode is switched on and `config.json` has no section for it: its servers run the
+    /// installed program (`crate::opencode2::installed`).
+    pub finds_opencode2: bool,
+    /// The folder of the person's settings file, for an OpenCode without a section.
+    pub user_folder: PathBuf,
     pub pi: Option<PiConfig>,
     /// The program `config.json` names for Claude Code, while it is switched on.
     pub claude_code: Option<crate::claude_code::Config>,
@@ -469,6 +479,40 @@ pub(crate) struct LaunchConfig {
 }
 
 impl LaunchConfig {
+    /// Whether this start has an OpenCode 2 host, wherever its program comes from.
+    pub(crate) fn hosts_opencode2(&self) -> bool {
+        self.opencode2.is_some() || self.finds_opencode2
+    }
+
+    /// The person's settings file is `user`.
+    pub(crate) fn beside(mut self, user: &Path) -> Self {
+        self.user_folder = user.parent().map(Path::to_owned).unwrap_or_default();
+        self
+    }
+
+    /// What an OpenCode 2 server started without a section in `config.json` gets, but for the
+    /// program and the sign-in plugins, which each start looks up. `None` with a section.
+    pub(crate) fn found_opencode2(&self, root: &Path) -> Option<crate::opencode2::Config> {
+        self.finds_opencode2.then(|| {
+            let section = crate::opencode2::installed::section(root, &self.user_folder);
+            resolve_opencode2(section, &self.settings, &mut Vec::new())
+        })
+    }
+
+    /// This configuration with the OpenCode installed in the module's data folder `root` now
+    /// in place of a missing section, to judge a running server by. Without an installed one,
+    /// it names none.
+    pub(crate) fn with_installed(&self, root: &Path) -> Self {
+        let mut located = self.clone();
+        if self.finds_opencode2 {
+            located.opencode2 = self
+                .found_opencode2(root)
+                .zip(crate::opencode2::installed::recorded(root))
+                .and_then(|(config, program)| config.with_program(program).ok());
+        }
+        located
+    }
+
     /// Whether this start has a Claude Code host, wherever its program comes from.
     pub(crate) fn hosts_claude_code(&self) -> bool {
         self.claude_code.is_some() || self.finds_claude_code
@@ -483,6 +527,7 @@ impl LaunchConfig {
     pub(crate) fn same_settings(&self, other: &Self) -> bool {
         self.settings == other.settings
             && self.opencode2 == other.opencode2
+            && self.finds_opencode2 == other.finds_opencode2
             && self.pi == other.pi
             && self.claude_code == other.claude_code
             && self.finds_claude_code == other.finds_claude_code
@@ -493,71 +538,26 @@ impl LaunchConfig {
     }
 
     pub(crate) fn read(deployment: &Path, user: &Path) -> Result<Self, FileProblem> {
-        Ok(Self::resolve(
-            Deployment::read(deployment)?,
-            settings::read(user)?,
-        ))
+        Ok(Self::resolve(Deployment::read(deployment)?, settings::read(user)?).beside(user))
     }
 
     /// Measure what startup would use without converting either file on disk.
     pub(crate) fn read_for_offline(deployment: &Path, user: &Path) -> Result<Self, FileProblem> {
         let (deployment, settings) = converter::preview(deployment, user)?;
-        Ok(Self::resolve(deployment, settings))
+        Ok(Self::resolve(deployment, settings).beside(user))
     }
 
     pub(crate) fn resolve(deployment: Deployment, settings: Settings) -> Self {
         let mut warnings = Vec::new();
+        let finds_opencode2 = settings.opencode2.enabled && deployment.opencode2.is_none();
+        if finds_opencode2 {
+            // Its paths come with the program; what the settings add is checked here, once.
+            let nowhere = crate::opencode2::installed::section(Path::new(""), Path::new(""));
+            resolve_opencode2(nowhere, &settings, &mut warnings);
+        }
         let opencode2 = deployment
             .opencode2
-            .map(|config| {
-                let mut seen = BTreeSet::new();
-                let logins: Vec<_> = config
-                    .hosts
-                    .logins
-                    .iter()
-                    .map(|login| login.provider.as_str())
-                    .filter(|provider| seen.insert(*provider))
-                    .collect();
-                let mut providers = config.providers;
-                match &settings.opencode2.enabled_providers {
-                    Some(listed) => {
-                        for (index, provider) in listed.iter().enumerate() {
-                            if !seen.contains(provider.as_str()) {
-                                warnings.push(Problem::new(
-                                    format!("/opencode2/enabled_providers/{index}"),
-                                    "no installed login names this provider",
-                                ));
-                            }
-                        }
-                        providers.insert("enabled_providers".into(), json!(listed));
-                    }
-                    None if !logins.is_empty() => {
-                        providers.insert("enabled_providers".into(), json!(logins));
-                    }
-                    None => {}
-                }
-                crate::opencode2::Config {
-                    executable: config.executable,
-                    plugin: config.plugin,
-                    loader: config.loader,
-                    providers: serde_json::Value::Object(providers),
-                    hosts: crate::opencode2::Hosts {
-                        plugins: config.hosts.plugins,
-                        env: join_env(
-                            "/opencode2/env",
-                            &settings.opencode2.env,
-                            config.hosts.env,
-                            &mut warnings,
-                        ),
-                        logins: config.hosts.logins,
-                        cache_policy: config.hosts.cache_policy,
-                        ..Default::default()
-                    },
-                    fork_tools: settings.opencode2.fork_tools,
-                    worker_server: settings.opencode2.worker_server,
-                    drain_max_minutes: settings.opencode2.drain_max_minutes,
-                }
-            })
+            .map(|section| resolve_opencode2(section, &settings, &mut warnings))
             .filter(|_| settings.opencode2.enabled);
         let pi = deployment
             .pi
@@ -595,9 +595,12 @@ impl LaunchConfig {
             });
         Self {
             settings,
-            model_facts_enabled: deployment.model_facts.enabled,
+            // An installed OpenCode has no model list of its own.
+            model_facts_enabled: deployment.model_facts.enabled || finds_opencode2,
             closed_history: deployment.closed_history,
             opencode2,
+            finds_opencode2,
+            user_folder: PathBuf::new(),
             pi,
             claude_code,
             finds_claude_code,
@@ -626,6 +629,63 @@ impl LaunchConfig {
         self.model_facts_enabled
             .then(|| crate::model_facts::cached(root, trust))
             .flatten()
+    }
+}
+
+/// A server's configuration, from what names the program and the plugins (the deployment
+/// file, or [`crate::opencode2::installed::section`]) and the person's settings.
+fn resolve_opencode2(
+    config: OpenCodeDeployment,
+    settings: &Settings,
+    warnings: &mut Vec<Problem>,
+) -> crate::opencode2::Config {
+    let mut seen = BTreeSet::new();
+    let offered: Vec<_> = config
+        .hosts
+        .logins
+        .iter()
+        .map(|login| login.provider.as_str())
+        .chain(config.without_login.iter().map(String::as_str))
+        .filter(|provider| seen.insert(*provider))
+        .collect();
+    let mut providers = config.providers;
+    match &settings.opencode2.enabled_providers {
+        Some(listed) => {
+            for (index, provider) in listed.iter().enumerate() {
+                if !seen.contains(provider.as_str()) {
+                    warnings.push(Problem::new(
+                        format!("/opencode2/enabled_providers/{index}"),
+                        "no installed login names this provider",
+                    ));
+                }
+            }
+            providers.insert("enabled_providers".into(), json!(listed));
+        }
+        None if !offered.is_empty() => {
+            providers.insert("enabled_providers".into(), json!(offered));
+        }
+        None => {}
+    }
+    crate::opencode2::Config {
+        executable: config.executable,
+        plugin: config.plugin,
+        loader: config.loader,
+        providers: serde_json::Value::Object(providers),
+        hosts: crate::opencode2::Hosts {
+            plugins: config.hosts.plugins,
+            env: join_env(
+                "/opencode2/env",
+                &settings.opencode2.env,
+                config.hosts.env,
+                warnings,
+            ),
+            logins: config.hosts.logins,
+            cache_policy: config.hosts.cache_policy,
+            ..Default::default()
+        },
+        fork_tools: settings.opencode2.fork_tools,
+        worker_server: settings.opencode2.worker_server,
+        drain_max_minutes: settings.opencode2.drain_max_minutes,
     }
 }
 

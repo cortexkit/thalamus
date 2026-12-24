@@ -222,12 +222,13 @@ impl HarnessContent for Opencode2 {
         // runner to settle runs interrupted by its loss.
         // Retain the published attachment for the actual read if it is available.
         let activity = worker.as_ref().and_then(|host| host.content_activity());
+        let call = crate::opencode2::call_on(&self.server);
         let client = self.client()?;
         let mids: Vec<String> = mids.iter().map(|mid| (*mid).to_owned()).collect();
         let session = self.session.clone();
         let (sent, received) = std::sync::mpsc::channel();
         reader_runtime()?.spawn(async move {
-            let _activity = activity;
+            let _in_use = (activity, call);
             let _ = sent.send(read_messages(&client, &session, &mids).await);
         });
         received
@@ -288,11 +289,12 @@ impl Opencode2 {
         let direct = (needed && worker.is_none())
             .then(|| self.client())
             .transpose();
+        let call = crate::opencode2::call_on(&self.server);
         async move {
             match worker {
                 Some(worker) => worker.content_client().await.map(Some),
                 None => direct.map(|client| {
-                    client.map(|client| crate::opencode2::CallClient::new(client, None))
+                    client.map(|client| crate::opencode2::CallClient::new(client, None, call))
                 }),
             }
         }

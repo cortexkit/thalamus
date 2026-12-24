@@ -184,6 +184,14 @@ impl Shared {
                 .is_none_or(|view| listing.view.as_ref() == Some(view))
     }
 
+    pub(super) fn has_no_login(&self, plugin: Plugin) -> bool {
+        self.cached().is_some_and(|listing| {
+            listing.rows.is_some()
+                && listing.rows_of(plugin).next().is_none()
+                && self.fresh(&listing)
+        })
+    }
+
     /// Keep the listing in `body` (a `credential.list_scoped` reply) for share decisions.
     fn remember(&self, body: &[u8], generation: u64) -> Option<Arc<Listing>> {
         let value: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
@@ -1015,6 +1023,7 @@ impl Relay {
         let hosted = HostedRelay {
             address: place.socket().to_string_lossy().into_owned(),
             registry: Registry::default(),
+            shared: Arc::downgrade(&shared),
         };
         let accept = tokio::spawn(accept_unix(
             listener,
@@ -1056,6 +1065,7 @@ impl Relay {
         let hosted = HostedRelay {
             address: endpoint.name.clone(),
             registry: Registry::default(),
+            shared: Arc::downgrade(&shared),
         };
         let accept = tokio::spawn(accept_pipe(
             first,

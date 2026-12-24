@@ -545,7 +545,10 @@ async fn claude_code_startup_brings_up_the_tool_server_and_gateway() {
         host.clone(),
         Arc::new(cortexkit_claustrum_client::UnavailableCredentialResolver),
         &crate::harness_programs::Programs::stand_in(root),
-        true,
+        crate::harness_sign_ins::Hosted {
+            antigravity: true,
+            opencode: true,
+        },
     )
     .await
     .expect("a configured Claude Code host can start its loopback servers");

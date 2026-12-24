@@ -272,6 +272,7 @@ async fn each_server_prepares_its_own_holder_and_credentials() {
     let workers = Opencode2Host::new_server(
         rig.ledger.clone(),
         changed,
+        None,
         &rig.root,
         ServerRole::Workers,
         rig.host.module.clone(),
@@ -450,4 +451,31 @@ async fn real_opencode2_enabling_workers_keeps_the_held_heads_server() {
         .is_ok());
     assert_eq!(host.health_reason(), None);
     on.shutdown().await;
+}
+
+/// A quiet chat isn't bound to its server after a module restart. While no server runs, its
+/// next message has to start one. While one may still run, the message has to wait.
+#[tokio::test]
+async fn an_unbound_chat_reaches_a_stopped_workers_server_but_no_unproven_one() {
+    use crate::runner::host::HeldClassification::{Attached, NotClassified, Unknown};
+    let rig = Rig::new(true);
+    let workers = rig.workers();
+    let quiet = |host: &Opencode2Host| host.held_classification("quiet chat");
+    assert_eq!(quiet(workers), NotClassified, "no record was read yet");
+
+    // Reading that there is no record proves that nothing runs.
+    workers.set_secrets(crate::module_secrets::Secrets::stand_in());
+    assert!(workers.reclassify().await.unwrap().is_none());
+    assert_eq!(quiet(workers), Attached);
+
+    workers.stop_server(&mut *workers.server.lock().await);
+    assert_eq!(quiet(workers), NotClassified, "its end isn't proven");
+    record::private_dir(&workers.holders_dir).unwrap();
+    std::fs::write(workers.record_path(), b"unreadable record").unwrap();
+    assert!(workers.reclassify().await.is_err());
+    assert_eq!(quiet(workers), Unknown);
+
+    // The heads server is wanted all the time, so its absence is no rest.
+    rig.host.mark_dormant();
+    assert_eq!(quiet(&rig.host), NotClassified);
 }

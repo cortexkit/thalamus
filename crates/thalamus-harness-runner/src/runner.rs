@@ -3902,6 +3902,12 @@ impl Runner {
         let answered = self
             .dispatch_method_boxed(binding, method, params, deadline, provider_notice)
             .await;
+        let answered = match answered {
+            Err(refusal) if program_refusal::host_may_be_missing(&refusal) => {
+                Err(self.explain_missing_program(binding, refusal).await)
+            }
+            answered => answered,
+        };
         // An accepted plan names the session's fork callers when none are recorded yet. A
         // refresh writes its callers itself, with the acceptance of a new generation, so a
         // repeat of an older one changes nothing (`Runner::fork_callers_accepted`).

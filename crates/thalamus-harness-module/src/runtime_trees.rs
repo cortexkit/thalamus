@@ -45,7 +45,22 @@ impl RuntimeTree {
     /// The holder's plugin digest for the embedded files, without reading disk or a commit stamp.
     pub fn content_digest(self) -> &'static str {
         static DIGESTS: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
-        DIGESTS[self as usize].get_or_init(|| manifest_digest(self.manifest()))
+        DIGESTS[self as usize].get_or_init(|| {
+            manifest_digest(self.manifest().iter().map(|file| (file.path, file.bytes)))
+        })
+    }
+
+    /// The same digest for one folder of the tree.
+    pub fn digest_of(self, folder: &str) -> String {
+        manifest_digest(self.manifest().iter().filter_map(|file| {
+            let path = file.path.strip_prefix(folder)?.strip_prefix('/')?;
+            Some((path, file.bytes))
+        }))
+    }
+
+    /// The folder [`Self::prepare`] writes the tree to.
+    pub fn folder(self, data: &Path) -> PathBuf {
+        data.join(FOLDER).join(self.folder_name())
     }
 
     /// Return the verified tree folder, extracting or repairing the tree if needed.
@@ -161,12 +176,11 @@ pub fn prepare_at_start(data: &Path) {
     }
 }
 
-fn manifest_digest(manifest: &[EmbeddedFile]) -> String {
+fn manifest_digest<'a>(manifest: impl Iterator<Item = (&'a str, &'a [u8])>) -> String {
     // Use the holder's directory digest encoding and traversal order. Work from the
     // embedded inventory so an unrelated file on disk cannot change the holder's identity.
     let ordered: BTreeMap<PathBuf, _> = manifest
-        .iter()
-        .map(|file| (file.path.split('/').collect(), file.bytes))
+        .map(|(path, bytes)| (path.split('/').collect(), bytes))
         .collect();
     let mut hasher = Sha256::new();
     let mut seen = BTreeSet::new();

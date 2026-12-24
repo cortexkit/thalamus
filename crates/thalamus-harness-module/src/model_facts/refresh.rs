@@ -88,6 +88,20 @@ impl Source {
             .unwrap_or(false)
     }
 
+    /// Read the first facts of this computer, after a read that already runs: within `within`.
+    pub(crate) async fn read_first(&self, within: Duration) {
+        let (Some(catalog), Some(compat)) = (self.catalog.upgrade(), self.compat.upgrade()) else {
+            return;
+        };
+        let read = async {
+            drop(self.seen.lock().await);
+            if compat.model_paths().is_none() {
+                self.refresh(&catalog, None).await;
+            }
+        };
+        let _ = tokio::time::timeout(within, read).await;
+    }
+
     /// The saved facts for the current trust period, installed for the next launches.
     pub(crate) async fn install_saved(&self) -> Option<Paths> {
         let (root, trust, config, compat) = (

@@ -560,6 +560,53 @@ fn an_agent_that_is_not_installed_is_only_a_note() {
     assert!(deployment_findings(&paths, Mode::Quick).is_empty());
 }
 
+/// OpenCode is only named when something here needs it: a chat, or a key that runs on nothing
+/// else. Its folder alone is no such thing, since its server starts without a chat.
+#[test]
+fn a_missing_opencode_is_a_finding_only_when_something_needs_it() {
+    let (_temp, paths) = rig();
+    let others_off = r#"{"claude_code":{"enabled":false},"antigravity":{"enabled":false}}"#;
+    write(&paths.settings, others_off);
+    deploy(&paths, json!({"format": 2}));
+    let found = || ids(&deployment_findings(&paths, Mode::Quick)).join(" ");
+    assert_eq!(found(), "");
+    let database = paths
+        .root()
+        .join("opencode2-worker-server/data/opencode/opencode.db");
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    connection
+        .execute_batch("CREATE TABLE session_v2 (id TEXT PRIMARY KEY)")
+        .unwrap();
+    assert_eq!(found(), "");
+    connection
+        .execute_batch("INSERT INTO session_v2 VALUES ('ses_one')")
+        .unwrap();
+    drop(connection);
+    assert_eq!(found(), "harness.opencode_needed");
+    // Also without the install file, which such a computer never had.
+    fs::remove_file(paths.root().join("config.json")).unwrap();
+    assert_eq!(found(), "harness.opencode_needed");
+    write(
+        &paths.settings,
+        r#"{"claude_code":{"enabled":false},"antigravity":{"enabled":false},"opencode2":{"enabled":false}}"#,
+    );
+    assert_eq!(found(), "deployment.none");
+
+    write(&paths.settings, others_off);
+    fs::write(&database, "damaged").unwrap();
+    assert_eq!(found(), "harness.opencode_needed", "there may be chats");
+    fs::remove_file(&database).unwrap();
+    assert_eq!(found(), "deployment.none");
+    let note = json!({"at_ms": crate::now().0, "claude-code": false, "antigravity": false,
+        "opencode": true});
+    write(
+        &paths.root().join(crate::harness_sign_ins::FILE),
+        note.to_string(),
+    );
+    assert_eq!(found(), "harness.opencode_needed");
+}
+
 const BOTH_MISSING: [(crate::harness_discovery::DiscoverableHarness, bool); 2] = [
     (
         crate::harness_discovery::DiscoverableHarness::ClaudeCode,

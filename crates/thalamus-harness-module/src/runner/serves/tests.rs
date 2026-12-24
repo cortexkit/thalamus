@@ -130,49 +130,54 @@ async fn serves_catalog_waits_for_filtered_models_and_finishes_early_when_all_ar
     ]);
     let mut reads = 0;
     let start = tokio::time::Instant::now();
-    let list = wait_for_providers(&enabled, MODEL_POLL, || {
-        reads += 1;
-        let mut rows = vec![
-            row("anthropic", "claude", "@ai-sdk/anthropic"),
-            row("openai", "gpt", "@ai-sdk/openai"),
-            row("google", "gemini", google),
-            row("deepseek", "deep", compatible),
-            row("cerebras", "cbr", compatible),
-            row("openrouter", "open-router", compatible),
-            row("ollama-cloud", "ollama", compatible),
-            row("opencode", "paid", compatible),
-            row("opencode", "fake-free", "@ai-sdk/openai"),
-            package_row(
-                "opencode",
-                "good-free",
-                "@opencode/ai/providers/openai-compatible",
-            ),
-            package_row(
-                "opencode-go",
-                "rejected-anthropic",
-                "@opencode/ai/providers/anthropic",
-            ),
-            package_row(
-                "opencode-go",
-                "rejected-native-google",
-                "@opencode/ai/providers/google",
-            ),
-            row("opencode-go", "rejected-google", google),
-            row("opencode-go", "rejected-vertex", "@ai-sdk/google-vertex"),
-            row("opencode-go", "allowed", compatible),
-            row("amazon-bedrock", "not-enabled", "@ai-sdk/amazon-bedrock"),
-        ];
-        let mut disabled = row("opencode", "disabled-free", compatible);
-        disabled["enabled"] = json!(false);
-        rows.push(disabled);
-        if reads == 2 {
-            rows.push(row("google", "antigravity-a", google));
-            let mut variant = row("google", "antigravity-a", google);
-            variant["variant"] = json!("high");
-            rows.push(variant);
-        }
-        ready(Ok::<_, &str>(rows))
-    })
+    let list = wait_for_providers(
+        &enabled,
+        MODEL_POLL,
+        |_| false,
+        || {
+            reads += 1;
+            let mut rows = vec![
+                row("anthropic", "claude", "@ai-sdk/anthropic"),
+                row("openai", "gpt", "@ai-sdk/openai"),
+                row("google", "gemini", google),
+                row("deepseek", "deep", compatible),
+                row("cerebras", "cbr", compatible),
+                row("openrouter", "open-router", compatible),
+                row("ollama-cloud", "ollama", compatible),
+                row("opencode", "paid", compatible),
+                row("opencode", "fake-free", "@ai-sdk/openai"),
+                package_row(
+                    "opencode",
+                    "good-free",
+                    "@opencode/ai/providers/openai-compatible",
+                ),
+                package_row(
+                    "opencode-go",
+                    "rejected-anthropic",
+                    "@opencode/ai/providers/anthropic",
+                ),
+                package_row(
+                    "opencode-go",
+                    "rejected-native-google",
+                    "@opencode/ai/providers/google",
+                ),
+                row("opencode-go", "rejected-google", google),
+                row("opencode-go", "rejected-vertex", "@ai-sdk/google-vertex"),
+                row("opencode-go", "allowed", compatible),
+                row("amazon-bedrock", "not-enabled", "@ai-sdk/amazon-bedrock"),
+            ];
+            let mut disabled = row("opencode", "disabled-free", compatible);
+            disabled["enabled"] = json!(false);
+            rows.push(disabled);
+            if reads == 2 {
+                rows.push(row("google", "antigravity-a", google));
+                let mut variant = row("google", "antigravity-a", google);
+                variant["variant"] = json!("high");
+                rows.push(variant);
+            }
+            ready(Ok::<_, &str>(rows))
+        },
+    )
     .await
     .unwrap();
     assert_eq!(reads, 2);
@@ -199,12 +204,17 @@ async fn serves_catalog_does_not_wait_for_an_enabled_provider_it_never_serves() 
     // list must not wait out the minute for it on every read.
     let start = tokio::time::Instant::now();
     let enabled = BTreeSet::from(["meta", "openai"]);
-    let list = wait_for_providers(&enabled, MODEL_POLL, || {
-        ready(Ok::<_, &str>(vec![
-            row("meta", "llama", "@ai-sdk/openai-compatible"),
-            row("openai", "gpt", "@ai-sdk/openai"),
-        ]))
-    })
+    let list = wait_for_providers(
+        &enabled,
+        MODEL_POLL,
+        |_| false,
+        || {
+            ready(Ok::<_, &str>(vec![
+                row("meta", "llama", "@ai-sdk/openai-compatible"),
+                row("openai", "gpt", "@ai-sdk/openai"),
+            ]))
+        },
+    )
     .await
     .unwrap();
     assert_eq!(start.elapsed(), Duration::ZERO);
@@ -219,23 +229,28 @@ async fn serves_catalog_lists_google_platform_models_under_google_and_waits_for_
     let google = "@ai-sdk/google";
     let enabled = BTreeSet::from(["google", "google-platform", "anthropic", "openai"]);
     let mut reads = 0;
-    let list = wait_for_providers(&enabled, MODEL_POLL, || {
-        reads += 1;
-        let mut rows = vec![
-            row("anthropic", "claude", "@ai-sdk/anthropic"),
-            row("openai", "gpt", "@ai-sdk/openai"),
-            row("google", "antigravity-a", google),
-            // A model on Google's own provider that antigravity-auth doesn't serve stays
-            // unlisted, as before.
-            row("google", "gemini-unserved", google),
-        ];
-        // claustrum-auth registers its provider after the others; the list waits for it.
-        if reads == 2 {
-            rows.push(row("google-platform", "gemini-api", google));
-            rows.push(row("google-platform", "gemini-api-lite", google));
-        }
-        ready(Ok::<_, &str>(rows))
-    })
+    let list = wait_for_providers(
+        &enabled,
+        MODEL_POLL,
+        |_| false,
+        || {
+            reads += 1;
+            let mut rows = vec![
+                row("anthropic", "claude", "@ai-sdk/anthropic"),
+                row("openai", "gpt", "@ai-sdk/openai"),
+                row("google", "antigravity-a", google),
+                // A model on Google's own provider that antigravity-auth doesn't serve stays
+                // unlisted, as before.
+                row("google", "gemini-unserved", google),
+            ];
+            // claustrum-auth registers its provider after the others; the list waits for it.
+            if reads == 2 {
+                rows.push(row("google-platform", "gemini-api", google));
+                rows.push(row("google-platform", "gemini-api-lite", google));
+            }
+            ready(Ok::<_, &str>(rows))
+        },
+    )
     .await
     .unwrap();
     assert_eq!(reads, 2);
@@ -272,9 +287,14 @@ async fn paid_platform_serves_catalog_keeps_exact_ids_separate_from_subscription
         disabled["enabled"] = json!(false);
         rows.push(disabled);
         rows.push(package_row("anthropic-platform", "", "fixture"));
-        let list = wait_for_providers(&enabled, MODEL_POLL, || ready(Ok::<_, &str>(rows.clone())))
-            .await
-            .unwrap();
+        let list = wait_for_providers(
+            &enabled,
+            MODEL_POLL,
+            |_| false,
+            || ready(Ok::<_, &str>(rows.clone())),
+        )
+        .await
+        .unwrap();
         let expected: Vec<_> = enabled
             .iter()
             .map(|provider| {
@@ -294,13 +314,18 @@ async fn paid_platform_serves_catalog_keeps_exact_ids_separate_from_subscription
 async fn paid_platform_serves_catalog_does_not_replace_an_overflow_with_all_models() {
     let enabled = BTreeSet::from(["openai-platform"]);
     for count in [MAX_MODEL_IDS, MAX_MODEL_IDS + 1] {
-        let list = wait_for_providers(&enabled, MODEL_POLL, || {
-            ready(Ok::<_, &str>(
-                (0..count)
-                    .map(|i| package_row("openai-platform", &format!("model-{i}"), "fixture"))
-                    .collect(),
-            ))
-        })
+        let list = wait_for_providers(
+            &enabled,
+            MODEL_POLL,
+            |_| false,
+            || {
+                ready(Ok::<_, &str>(
+                    (0..count)
+                        .map(|i| package_row("openai-platform", &format!("model-{i}"), "fixture"))
+                        .collect(),
+                ))
+            },
+        )
         .await;
         if count == MAX_MODEL_IDS {
             let list = to_value(list.unwrap()).unwrap();
@@ -318,11 +343,16 @@ async fn paid_platform_serves_catalog_does_not_replace_an_overflow_with_all_mode
 async fn paid_platform_serves_catalog_does_not_infer_an_enabled_provider_without_models() {
     let enabled = BTreeSet::from(["openai", "openai-platform", "anthropic-platform"]);
     let start = tokio::time::Instant::now();
-    let list = wait_for_providers(&enabled, MODEL_POLL, || {
-        ready(Ok::<_, &str>(vec![package_row(
-            "openai", "shared", "fixture",
-        )]))
-    })
+    let list = wait_for_providers(
+        &enabled,
+        MODEL_POLL,
+        |_| false,
+        || {
+            ready(Ok::<_, &str>(vec![package_row(
+                "openai", "shared", "fixture",
+            )]))
+        },
+    )
     .await
     .unwrap();
     assert_eq!(start.elapsed(), Duration::from_secs(60));
@@ -335,15 +365,20 @@ async fn paid_platform_serves_catalog_does_not_infer_an_enabled_provider_without
 #[tokio::test]
 async fn paid_platform_opencode2_dispatch_advertises_synthetic_catalog_rows() {
     let enabled = BTreeSet::from(["openai-platform", "anthropic-platform", "openai"]);
-    let list = wait_for_providers(&enabled, MODEL_POLL, || {
-        ready(Ok::<_, &str>(vec![
-            package_row("openai-platform", "shared-fixture", "fixture"),
-            package_row("openai-platform", "openai-fixture", "fixture"),
-            package_row("anthropic-platform", "shared-fixture", "fixture"),
-            package_row("anthropic-platform", "anthropic-fixture", "fixture"),
-            package_row("openai", "shared-fixture", "fixture"),
-        ]))
-    })
+    let list = wait_for_providers(
+        &enabled,
+        MODEL_POLL,
+        |_| false,
+        || {
+            ready(Ok::<_, &str>(vec![
+                package_row("openai-platform", "shared-fixture", "fixture"),
+                package_row("openai-platform", "openai-fixture", "fixture"),
+                package_row("anthropic-platform", "shared-fixture", "fixture"),
+                package_row("anthropic-platform", "anthropic-fixture", "fixture"),
+                package_row("openai", "shared-fixture", "fixture"),
+            ]))
+        },
+    )
     .await
     .unwrap();
     let fixture = crate::runner::stand_in::fixture();
@@ -377,13 +412,18 @@ async fn paid_platform_opencode2_dispatch_advertises_synthetic_catalog_rows() {
 async fn serves_catalog_omits_an_enabled_provider_with_no_usable_models_after_one_minute() {
     let start = tokio::time::Instant::now();
     let enabled = BTreeSet::from(["google", "openai"]);
-    let list = wait_for_providers(&enabled, MODEL_POLL, || {
-        ready(Ok::<_, &str>(vec![
-            row("google", "gemini", "@ai-sdk/google"),
-            row("openai", "gpt", "@ai-sdk/openai"),
-            row("openrouter", "not-enabled", "@ai-sdk/openai-compatible"),
-        ]))
-    })
+    let list = wait_for_providers(
+        &enabled,
+        MODEL_POLL,
+        |_| false,
+        || {
+            ready(Ok::<_, &str>(vec![
+                row("google", "gemini", "@ai-sdk/google"),
+                row("openai", "gpt", "@ai-sdk/openai"),
+                row("openrouter", "not-enabled", "@ai-sdk/openai-compatible"),
+            ]))
+        },
+    )
     .await
     .unwrap();
     assert_eq!(start.elapsed(), Duration::from_secs(60));
@@ -397,7 +437,13 @@ async fn serves_catalog_omits_an_enabled_provider_with_no_usable_models_after_on
 async fn serves_catalog_is_absent_when_unreadable_but_an_empty_read_is_known() {
     let state = State::new(|harness| harness == crate::runner::host::OPENCODE2);
     let enabled = BTreeSet::new();
-    let result = wait_for_providers(&enabled, MODEL_POLL, || ready(Err("unavailable"))).await;
+    let result = wait_for_providers(
+        &enabled,
+        MODEL_POLL,
+        |_| false,
+        || ready(Err("unavailable")),
+    )
+    .await;
     assert_eq!(result.unwrap_err(), "unavailable");
     assert_eq!(
         state
@@ -412,9 +458,14 @@ async fn serves_catalog_is_absent_when_unreadable_but_an_empty_read_is_known() {
             .collect::<Vec<_>>(),
         ["claude-code", "pi"]
     );
-    let result = wait_for_providers(&enabled, MODEL_POLL, || ready(Ok::<_, &str>(vec![])))
-        .await
-        .unwrap();
+    let result = wait_for_providers(
+        &enabled,
+        MODEL_POLL,
+        |_| false,
+        || ready(Ok::<_, &str>(vec![])),
+    )
+    .await
+    .unwrap();
     state.replace(crate::runner::host::OPENCODE2, Some(result));
     let mut describe = json!({});
     state.describe(&json!({"serves": true}), &mut describe);
@@ -715,12 +766,41 @@ async fn without_a_program_the_listing_is_reported_and_nothing_is_served() {
     assert_eq!(served(), json!([{"provider":"anthropic","models":"all"}]));
 }
 
+/// Routing keeps an earlier list for a harness that is left out, so one without a program has
+/// to be listed as serving nothing.
+#[tokio::test(start_paused = true)]
+async fn serves_catalog_is_empty_while_the_program_is_missing() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let state = Arc::new(State::new(|harness| harness == "opencode2"));
+    let (tx, rx) = watch::channel(None::<Arc<()>>);
+    let absent = Arc::new(AtomicBool::new(false));
+    let _task = {
+        let absent = absent.clone();
+        state.watch_catalog_with(
+            rx,
+            move || absent.load(SeqCst),
+            |_| async { Ok(vec![all_models("openai")]) },
+        )
+    };
+    let listed = || to_value(&*state.0.lock().unwrap()).unwrap()["harnesses"]["opencode2"].clone();
+    tokio::task::yield_now().await;
+    assert_eq!(listed(), json!(null));
+    absent.store(true, SeqCst);
+    tx.send_modify(|_| {});
+    tokio::task::yield_now().await;
+    assert_eq!(listed(), json!([]));
+    absent.store(false, SeqCst);
+    tx.send_replace(Some(Arc::new(())));
+    tokio::task::yield_now().await;
+    assert_eq!(listed(), json!([{"provider": "openai", "models": "all"}]));
+}
+
 #[tokio::test(start_paused = true)]
 async fn serves_catalog_refreshes_after_attach_after_fifteen_minutes_and_on_replacement() {
     let state = Arc::new(State::new(|harness| harness == "opencode2"));
     let (tx, rx) = watch::channel(None);
     let reads = Arc::new(Mutex::new(Vec::new()));
-    let _task = state.watch_catalog_with(rx, {
+    let _task = state.watch_catalog_with(rx, || false, {
         let reads = reads.clone();
         move |server: Arc<&'static str>| {
             let mut reads = reads.lock().unwrap();
@@ -776,7 +856,7 @@ async fn serves_catalog_failed_refresh_keeps_the_last_good_list_and_generation()
     let state = Arc::new(State::new(|harness| harness == "opencode2"));
     let (_attachment, receiver) = watch::channel(Some(Arc::new(())));
     let reads = Arc::new(Mutex::new(0));
-    let _task = state.watch_catalog_with(receiver, {
+    let _task = state.watch_catalog_with(receiver, || false, {
         let reads = reads.clone();
         move |_| {
             let mut reads = reads.lock().unwrap();
@@ -812,7 +892,7 @@ async fn serves_catalog_failed_first_read_retries_after_thirty_seconds() {
     let (_attachment, receiver) = watch::channel(Some(Arc::new(())));
     let reads = Arc::new(Mutex::new(Vec::new()));
     let start = tokio::time::Instant::now();
-    let _task = state.watch_catalog_with(receiver, {
+    let _task = state.watch_catalog_with(receiver, || false, {
         let reads = reads.clone();
         move |_| {
             let mut reads = reads.lock().unwrap();
@@ -850,4 +930,33 @@ async fn serves_catalog_failed_first_read_retries_after_thirty_seconds() {
     tokio::time::advance(Duration::from_secs(1)).await;
     tokio::task::yield_now().await;
     assert_eq!(*reads.lock().unwrap(), [0, 30, 930]);
+}
+
+/// Every provider is waited for until it is known to have no login, also one that is asked
+/// about late: a list without a provider that has one would end that provider's chats.
+#[tokio::test(start_paused = true)]
+async fn serves_does_not_wait_for_a_provider_known_to_have_no_login() {
+    let enabled = BTreeSet::from(["cerebras", "openai", "opencode"]);
+    let started = tokio::time::Instant::now();
+    let after = |seconds| started.elapsed() >= Duration::from_secs(seconds);
+    let free = row("opencode", "one-free", "@ai-sdk/openai-compatible");
+    let openai = row("openai", "gpt", "@ai-sdk/openai");
+    let list = wait_for_providers(
+        &enabled,
+        MODEL_POLL,
+        |provider| provider == "cerebras" && after(3),
+        || {
+            let mut rows = vec![free.clone()];
+            rows.extend(after(5).then(|| openai.clone()));
+            ready(Ok::<_, &str>(rows))
+        },
+    )
+    .await
+    .unwrap();
+    let listed: Vec<_> = list
+        .iter()
+        .map(|entry| to_value(entry).unwrap()["provider"].clone())
+        .collect();
+    assert_eq!(listed, ["openai", "opencode"]);
+    assert!(!after(6), "{:?}", started.elapsed());
 }

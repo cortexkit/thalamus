@@ -365,6 +365,15 @@ impl Forks {
             .contains_key(fork_id)
     }
 
+    /// Whether any fork is asking a question now.
+    pub fn any_busy(&self) -> bool {
+        !self
+            .busy
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
+    }
+
     /// The question fork `fork_id` is asking now.
     pub fn flying(&self, fork_id: &str) -> Option<Arc<Flight>> {
         self.busy

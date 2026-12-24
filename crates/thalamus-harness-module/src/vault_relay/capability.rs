@@ -77,6 +77,7 @@ impl Registry {
 pub struct HostedRelay {
     pub(super) address: String,
     pub(super) registry: Registry,
+    pub(super) shared: Weak<super::server::Shared>,
 }
 
 impl std::fmt::Debug for HostedRelay {
@@ -91,7 +92,16 @@ impl HostedRelay {
         Self {
             address: "test-relay".into(),
             registry: Registry::default(),
+            shared: Weak::new(),
         }
+    }
+
+    /// Whether the vault holds no login for `plugin`, by what it listed for the module within
+    /// the last minute. `false` while that isn't known.
+    pub(crate) fn has_no_login(&self, plugin: Plugin) -> bool {
+        self.shared
+            .upgrade()
+            .is_some_and(|shared| shared.has_no_login(plugin))
     }
 
     pub(crate) fn offer(&self, bearer: Hash, plugins: Vec<Plugin>) -> Arc<Capability> {

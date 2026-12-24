@@ -232,7 +232,11 @@ pub struct Compat {
     pub source: Option<Source>,
     /// The shared OpenCode server's current launch facts and module-owned sidecar folder.
     pub opencode2_launch: Option<(std::path::PathBuf, serde_json::Value)>,
-    model_launch: Arc<std::sync::RwLock<Option<Arc<ModelLaunch>>>>,
+    /// What a launch now gets, once the catalog's files or the installed OpenCode changed
+    /// since the start.
+    latest: Arc<std::sync::RwLock<Option<Arc<Latest>>>>,
+    /// Held while [`Self::latest`] is measured, so an older measurement can't replace a newer.
+    measuring: Arc<Mutex<()>>,
     /// Whether the model catalog is still trusted, for everything this module launches or
     /// sends itself.
     pub(crate) trust: Arc<Checker>,
@@ -284,8 +288,8 @@ impl LaunchCatalog {
 }
 
 #[derive(Clone, Debug)]
-struct ModelLaunch {
-    paths: crate::model_facts::Paths,
+struct Latest {
+    paths: Option<crate::model_facts::Paths>,
     source: Source,
     digests: BTreeMap<String, Expectation>,
     opencode2_launch: Option<(std::path::PathBuf, serde_json::Value)>,
@@ -370,7 +374,8 @@ impl Compat {
             digests: BTreeMap::new(),
             source: None,
             opencode2_launch: None,
-            model_launch: Arc::default(),
+            latest: Arc::default(),
+            measuring: Arc::default(),
             trust: Checker::untracked(),
             facts: Arc::default(),
             held_catalog: Arc::default(),
@@ -381,16 +386,19 @@ impl Compat {
         }
     }
 
-    fn model_launch(&self) -> Option<Arc<ModelLaunch>> {
-        self.model_launch.read().unwrap().clone()
+    fn latest(&self) -> Option<Arc<Latest>> {
+        self.latest.read().unwrap().clone()
+    }
+
+    /// The configuration a launch now gets, when this compatibility was measured from one.
+    fn source_now(&self) -> Option<Source> {
+        self.latest()
+            .map(|latest| latest.source.clone())
+            .or_else(|| self.source.clone())
     }
 
     pub(crate) fn model_paths(&self) -> Option<crate::model_facts::Paths> {
-        self.model_launch
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|launch| launch.paths.clone())
+        self.latest()?.paths.clone()
     }
 
     pub(crate) fn read_facts_from(&self, source: &Arc<crate::model_facts::Source>) {
@@ -440,6 +448,16 @@ impl Compat {
         current()
             .map(|paths| launch(Some(paths)))
             .ok_or(TrustRefusal::RefreshFailed)
+    }
+
+    /// Wait up to `within` for the catalog's first facts on this computer, if none are saved.
+    pub(crate) async fn first_facts(&self, within: std::time::Duration) {
+        if self.model_paths().is_some() {
+            return;
+        }
+        if let Some(source) = self.facts.get().and_then(std::sync::Weak::upgrade) {
+            source.read_first(within).await;
+        }
     }
 
     /// Whether the facts a launch would use now have to be read again first. Reads local
@@ -531,17 +549,34 @@ impl Compat {
         config: Arc<crate::config::LaunchConfig>,
         paths: crate::model_facts::Paths,
     ) {
-        self.install_model_paths(super::digest::source(root, config), paths);
+        let _measuring = self.measuring.lock().unwrap_or_else(|p| p.into_inner());
+        self.measure(super::digest::source(root, config), Some(paths));
     }
 
+    #[cfg(test)]
     pub(crate) fn install_model_paths(&self, source: Source, paths: crate::model_facts::Paths) {
-        let applied = source.with_model_paths(&paths);
-        let opencode2_launch = crate::opencode2::auth_plugins::expectation(
-            &applied.root,
-            applied.config.opencode2.as_ref(),
-        );
+        self.measure(source, Some(paths));
+    }
+
+    /// An OpenCode was installed, updated or removed: judge running servers by the one a
+    /// launch now gets. It hashes files, so call it from a blocking thread.
+    pub(crate) fn installed_changed(&self) {
+        let _measuring = self.measuring.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(source) = self.source_now() {
+            let source = super::digest::source(&source.root, source.config);
+            self.measure(source, self.model_paths());
+        }
+    }
+
+    fn measure(&self, source: Source, paths: Option<crate::model_facts::Paths>) {
+        let applied = match &paths {
+            Some(paths) => source.with_model_paths(paths),
+            None => source.clone(),
+        };
+        let opencode2_launch =
+            crate::opencode2::auth_plugins::expectation(&applied.root, &applied.config);
         let digests = super::digest::expectations(&applied);
-        *self.model_launch.write().unwrap() = Some(Arc::new(ModelLaunch {
+        *self.latest.write().unwrap() = Some(Arc::new(Latest {
             paths,
             source,
             digests,
@@ -564,12 +599,16 @@ impl Compat {
     }
 
     pub(crate) fn expects_relay(&self, record: &HolderRecord) -> bool {
-        let Some(source) = &self.source else {
+        let Some(source) = self.source_now() else {
             return false;
         };
+        let latest = self.latest();
+        let digests = latest
+            .as_ref()
+            .map_or(&self.digests, |latest| &latest.digests);
         if record.pi.is_none() {
             return source.config.opencode2.is_some()
-                && self.digests.contains_key(&record.host_id)
+                && digests.contains_key(&record.host_id)
                 && matches!(record.host_id.as_str(), "opencode2" | "opencode2-workers");
         }
         #[cfg(unix)]
@@ -579,7 +618,7 @@ impl Compat {
             .as_ref()
             .and_then(|pi| pi.hosted_heads.as_ref())
             .is_some()
-            && (self.digests.contains_key(&record.host_id)
+            && (digests.contains_key(&record.host_id)
                 || crate::pi_hosted::sessions::is_session_holder(&record.host_id));
         #[cfg(not(unix))]
         false
@@ -654,11 +693,11 @@ impl Compat {
         holders: Option<&std::path::Path>,
     ) -> Verdict {
         let host = &record.host_id;
-        let model_launch = self.model_launch();
-        let digests = model_launch
+        let latest = self.latest();
+        let digests = latest
             .as_ref()
             .map_or(&self.digests, |launch| &launch.digests);
-        let opencode2_launch = model_launch
+        let opencode2_launch = latest
             .as_ref()
             .map_or(&self.opencode2_launch, |launch| &launch.opencode2_launch)
             .as_ref()
@@ -714,10 +753,10 @@ impl Compat {
             Ok(launch) if launch == held_launch && sidecar.as_ref().is_none_or(|s| s.state == crate::opencode2::auth_plugins::State::Applied) => Verdict::Adopt,
             Ok(_) if sidecar.as_ref().zip(opencode2_launch).is_some_and(|(s, (_, facts))| {
                 // A sign-in update does not change the running server's model paths.
-                match model_launch.as_ref().and_then(|latest| latest.held_source(record, holders)) {
+                match latest.as_ref().and_then(|latest| latest.held_source(record, holders)) {
                     Some(source) => crate::opencode2::auth_plugins::expectation(
                         &source.root,
-                        source.config.opencode2.as_ref(),
+                        &source.config,
                     ).is_some_and(|(_, held_path_facts)| s.needs_update(&held_path_facts)),
                     None => s.needs_update(facts),
                 }
@@ -726,7 +765,7 @@ impl Compat {
                 if launch != held_launch
                     && sidecar.as_ref().is_none_or(|s| s.state == crate::opencode2::auth_plugins::State::Applied)
                 {
-                    if let Some(flagged) = model_launch.as_ref().and_then(|latest| {
+                    if let Some(flagged) = latest.as_ref().and_then(|latest| {
                         latest.flag_if_only_paths_changed(record, holders, held_launch)
                     }) {
                         return flagged;
@@ -772,10 +811,13 @@ impl Compat {
     /// otherwise, so every host judged adopted keeps the expectation its start judged. The
     /// measurement hashes files, so it runs on the blocking pool.
     pub async fn measured_again(&self, record: &HolderRecord) -> Option<Compat> {
-        let model_launch = self.model_launch();
-        let source = model_launch
+        let latest = self.latest();
+        let source = latest
             .as_ref()
-            .map(|launch| launch.source.with_model_paths(&launch.paths))
+            .map(|launch| match &launch.paths {
+                Some(paths) => launch.source.with_model_paths(paths),
+                None => launch.source.clone(),
+            })
             .or_else(|| self.source.clone())?;
         if !matches!(self.verdict(record), Verdict::Leave(_)) {
             return None;
@@ -802,10 +844,10 @@ impl Compat {
                 }
             }
         }
-        if let Some(model_launch) = model_launch {
-            let mut launch = (*model_launch).clone();
+        if let Some(latest) = latest {
+            let mut launch = (*latest).clone();
             replace(&mut launch.digests, host, measured);
-            again.model_launch = Arc::new(std::sync::RwLock::new(Some(Arc::new(launch))));
+            again.latest = Arc::new(std::sync::RwLock::new(Some(Arc::new(launch))));
         } else {
             replace(&mut again.digests, host, measured);
         };
@@ -813,7 +855,7 @@ impl Compat {
     }
 }
 
-impl ModelLaunch {
+impl Latest {
     fn held_source(
         &self,
         record: &HolderRecord,
@@ -828,7 +870,7 @@ impl ModelLaunch {
             }
         };
         let paths = crate::model_facts::held::read(holders, record)?;
-        if paths == self.paths {
+        if Some(&paths) == self.paths.as_ref() {
             return None;
         }
         // Start with the unmodified candidate config, so a held launch without a rendered
@@ -847,8 +889,9 @@ impl ModelLaunch {
         if expected.launch.ok()? != held_digest {
             return None;
         }
-        let facts = self.paths.facts.display();
-        let models = self.paths.models.as_ref().map_or_else(String::new, |path| {
+        let latest = self.paths.as_ref()?;
+        let facts = latest.facts.display();
+        let models = latest.models.as_ref().map_or_else(String::new, |path| {
             format!(" and model list {}", path.display())
         });
         Some(Verdict::AdoptFlagged(format!(

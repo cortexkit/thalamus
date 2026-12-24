@@ -188,10 +188,28 @@ impl StatusReader {
     /// Fast, side-effect-free check before asking the operator to confirm a remove.
     pub fn check_remove(&self, params: &[u8]) -> Result<DiscoverableHarness, Refusal> {
         let harness = decode_mutation(params)?;
-        self.store
-            .check_remove_busy(harness)
-            .map_err(store_refusal)?;
+        self.check_unused(harness)?;
         Ok(harness)
+    }
+
+    fn check_unused(&self, harness: DiscoverableHarness) -> Result<(), Refusal> {
+        match self.servers(harness) {
+            Some(host) if host.in_use() => Err(InstallError::busy()),
+            // Idle servers stop for a removal, so what they hold doesn't count.
+            Some(_) => self.store.check_no_job(harness),
+            None => self.store.check_remove_busy(harness),
+        }
+        .map_err(store_refusal)
+    }
+
+    /// The host whose servers run `harness`'s program on between turns.
+    fn servers(
+        &self,
+        harness: DiscoverableHarness,
+    ) -> Option<std::sync::Arc<crate::opencode2::Opencode2Host>> {
+        (harness == DiscoverableHarness::OpenCode)
+            .then(|| self.opencode.get()?.upgrade())
+            .flatten()
     }
 
     /// Handle `harness.remove` after admission and confirmation. The store checks job
@@ -206,10 +224,26 @@ impl StatusReader {
         params: &[u8],
         paths: &SearchPaths<'_>,
     ) -> Result<Reply<StatusRow>, Refusal> {
-        let harness = decode_mutation(params)?;
+        self.remove_harness(decode_mutation(params)?, paths).await
+    }
+
+    pub(super) async fn remove_harness(
+        &self,
+        harness: DiscoverableHarness,
+        paths: &SearchPaths<'_>,
+    ) -> Result<Reply<StatusRow>, Refusal> {
         let config = self
             .config_paths()
             .map_err(|why| refusal("unavailable", &why))?;
+        // Kept until the files are gone or the removal failed: no server starts before.
+        let _let_go = match self.servers(harness) {
+            Some(host) => Some(
+                host.let_go()
+                    .await
+                    .map_err(|_| store_refusal(InstallError::busy()))?,
+            ),
+            None => None,
+        };
         self.store.remove(harness).map_err(store_refusal)?;
         let result = self
             .baseline(harness, explicit_path(&config, harness), paths)

@@ -192,8 +192,17 @@ fn save(sidecar: &Path, facts: &Facts) -> std::io::Result<()> {
     write_private_atomically(sidecar, &serde_json::to_vec(facts)?)
 }
 
-pub(crate) fn expectation(root: &Path, config: Option<&Config>) -> Option<(PathBuf, Value)> {
-    let config = config?;
+/// The launch a running server is compared with, to give it newer sign-in plugins in place.
+/// An installed OpenCode has none: a newer set is another version, and the server keeps only
+/// the version it was started from from being deleted. It takes the newer set when replaced.
+pub(crate) fn expectation(
+    root: &Path,
+    config: &crate::config::LaunchConfig,
+) -> Option<(PathBuf, Value)> {
+    if config.finds_opencode2 {
+        return None;
+    }
+    let config = config.opencode2.as_ref()?;
     let Ok(facts) = launch_facts(config, true) else {
         return unavailable(root, "launch_facts_unmeasurable");
     };
@@ -231,10 +240,10 @@ fn same_launch_except_auth(old: &Value, new: &Value) -> bool {
             .all(|(key, value)| key == "auth_plugins" || new.get(key) == Some(value))
 }
 
-impl Opencode2Host {
-    pub(super) fn relay_plugins(&self) -> Vec<crate::vault_relay::share::Plugin> {
-        use crate::vault_relay::share::Plugin;
-        self.config.hosts.plugins.iter().collect::<std::collections::BTreeSet<_>>().into_iter()
+/// The vault shares a server started with `config` gets, one per sign-in plugin it loads.
+pub(super) fn relay_plugins(config: &Config) -> Vec<crate::vault_relay::share::Plugin> {
+    use crate::vault_relay::share::Plugin;
+    config.hosts.plugins.iter().collect::<std::collections::BTreeSet<_>>().into_iter()
             .filter_map(|path| {
                 let family = Plugin::from_path(path);
                 if family.is_none() {
@@ -244,8 +253,9 @@ impl Opencode2Host {
             })
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter().collect()
-    }
+}
 
+impl Opencode2Host {
     pub(super) async fn reap_abandoned_auth_checks(&self) {
         let root = self.data_root.clone();
         match tokio::task::spawn_blocking(move || {
@@ -301,6 +311,10 @@ impl Opencode2Host {
     // Called with the server lock held, so only one trial starts for a holder even
     // if its attachment closes and the module adopts it again.
     pub(super) fn update_auth_plugins(&self, record: &HolderRecord) {
+        if self.installed.is_some() {
+            // Its record of facts is only read before a new server opens the database.
+            return;
+        }
         let latest = self.compat().model_paths();
         let old = read(&self.data_root, record);
         // The live server keeps its launch environment. Test and record the plugin
@@ -472,6 +486,7 @@ impl Opencode2Host {
         let test = Arc::new(Self::new_server(
             self.ledger.clone(),
             config,
+            None,
             &root,
             ServerRole::Heads,
             Arc::new(Module::new(&root)),

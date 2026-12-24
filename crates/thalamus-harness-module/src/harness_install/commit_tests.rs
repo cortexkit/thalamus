@@ -683,12 +683,12 @@ async fn install_start_removes_leftovers_but_not_a_running_install() {
     let before = leftovers(&rig.store);
     assert_eq!(before.len(), 3, "{before:?}");
 
-    rig.store.recover_at_start();
+    rig.store.recover_at_start(true);
     assert_eq!(leftovers(&rig.store), before, "the install still runs");
 
     job.simulate_stop();
     let restarted = InstallStore::new(rig.temp.path().canonicalize().unwrap());
-    restarted.recover_at_start();
+    restarted.recover_at_start(true);
     assert_eq!(leftovers(&restarted), [".install-notes"]);
     assert!(foreign.iter().all(|name| harness.join(name).is_dir()));
     assert!(rig.temp.path().exists(), "a link was followed");

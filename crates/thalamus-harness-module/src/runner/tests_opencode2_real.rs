@@ -32,6 +32,8 @@ mod head_effort;
 mod host_unavailable;
 mod host_update_calls;
 mod host_update_drain;
+#[cfg(target_os = "linux")]
+pub(crate) mod installed;
 mod length_refusal;
 pub(crate) mod live_join;
 mod load;

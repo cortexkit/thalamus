@@ -530,6 +530,11 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::sign_in_plugins::real_hosted_pi_sends_nothing_after_its_model_catalog_is_withdrawn",
     "thalamus-harness-module pi_hosted::tests::real::sign_in_plugins::real_hosted_pi_sign_in_plugins_refuse_a_withdrawn_catalog_themselves",
     "thalamus-harness-module runner::tests_opencode2_real::catalog_withdrawn_sends::real_opencode2_sends_nothing_after_its_model_catalog_is_withdrawn",
+    # These also need the four published OpenCode sign-in packages, as STRUCTURE.md says.
+    "thalamus-harness-module runner::import::tests_real::opencode2::installed::real_opencode2_import_goes_on_once_opencode_is_installed",
+    "thalamus-harness-module runner::tests_opencode2_real::installed::real_opencode2_chat_goes_on_once_it_is_installed_updated_and_removed",
+    "thalamus-harness-module runner::tests_opencode2_real::installed::real_opencode2_runs_on_the_sign_ins_the_vault_holds_now",
+    "thalamus-harness-module runner::tests_opencode2_real::installed::real_opencode2_sends_no_claude_turn_without_a_claude_sign_in",
     # The real ChatGPT sign-in plugin meets the account's usage limit in the middle of a
     # turn: the turn waits for a saved reset and goes on, or ends when routing has no
     # account. Pi's WebSocket pair needs pi-openai-auth 1.32.1 or later.

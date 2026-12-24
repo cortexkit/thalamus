@@ -1,5 +1,47 @@
 use super::*;
-use DiscoverableHarness::{Antigravity, ClaudeCode};
+use DiscoverableHarness::{Antigravity, ClaudeCode, OpenCode};
+
+const ON: Hosted = Hosted {
+    antigravity: true,
+    opencode: true,
+};
+const OFF: Hosted = Hosted {
+    antigravity: false,
+    opencode: false,
+};
+
+fn zen() -> ListedCredential {
+    ListedCredential {
+        id: "apikey:opencode-zen".into(),
+        credential_type: "apikey".into(),
+        categories: vec!["llm-provider".into()],
+        auth_method: Some("apikey".into()),
+        provider_ids: vec!["opencode".into()],
+        state: "active".into(),
+        operations: vec!["read".into()],
+        ..ListedCredential::default()
+    }
+}
+
+#[test]
+fn only_an_opencode_zen_key_needs_opencode() {
+    let needs = |row: ListedCredential, hosted| SignIns::of(&[row], hosted).need(OpenCode);
+    assert!(needs(zen(), ON));
+    let mut second = zen();
+    second.id = "apikey:opencode-zen:work".into();
+    assert!(needs(second, ON));
+    assert!(!needs(zen(), OFF), "config.json names it, or it is off");
+    let mut other = zen();
+    other.id = "apikey:opencode-zenith".into();
+    let mut gone = zen();
+    gone.state = "needs_login".into();
+    for row in [other, gone, claude(), antigravity()] {
+        assert!(!needs(row, ON));
+    }
+    // A file of an earlier build says nothing of OpenCode.
+    let old = format!(r#"{{"at_ms":{NOW},"claude-code":true,"antigravity":true}}"#);
+    assert!(!read(old.as_bytes(), NOW).unwrap().need(OpenCode));
+}
 
 const NOW: u64 = 1_800_000_000_000;
 
@@ -35,7 +77,7 @@ fn antigravity() -> ListedCredential {
 }
 
 fn needs(rows: &[ListedCredential]) -> (bool, bool) {
-    let sign_ins = SignIns::of(rows, true);
+    let sign_ins = SignIns::of(rows, ON);
     (sign_ins.need(ClaudeCode), sign_ins.need(Antigravity))
 }
 
@@ -66,13 +108,13 @@ fn only_a_login_that_the_program_can_run_on_needs_it() {
     gemini.credential_type = "apikey".into();
     assert_eq!(needs(&[key, gemini]), (false, false), "API keys");
     // A program that is switched off is needed by nobody.
-    assert!(!SignIns::of(&[antigravity()], false).need(Antigravity));
+    assert!(!SignIns::of(&[antigravity()], OFF).need(Antigravity));
 }
 
 #[test]
-fn the_file_holds_two_answers_and_a_time_and_no_login_detail() {
+fn the_file_holds_three_answers_and_a_time_and_no_login_detail() {
     let root = tempfile::tempdir().unwrap();
-    listed(root.path(), &[claude(), antigravity()], true);
+    listed(root.path(), &[claude(), antigravity()], ON);
     let path = root.path().join(FILE);
     let text = std::fs::read_to_string(&path).unwrap();
     let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -84,7 +126,7 @@ fn the_file_holds_two_answers_and_a_time_and_no_login_detail() {
         .is_u64());
     assert_eq!(
         value,
-        serde_json::json!({"claude-code": true, "antigravity": true})
+        serde_json::json!({"claude-code": true, "antigravity": true, "opencode": false})
     );
     #[cfg(unix)]
     {
@@ -102,8 +144,8 @@ fn an_unchanged_answer_is_written_again_only_after_a_day() {
         let seen: Seen = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         seen.at_ms
     };
-    let yes = SignIns::of(&[claude()], true);
-    let no = SignIns::of(&[], true);
+    let yes = SignIns::of(&[claude()], ON);
+    let no = SignIns::of(&[], ON);
     record(root.path(), yes, NOW).unwrap();
     record(root.path(), yes, NOW + DAY_MS).unwrap();
     assert_eq!(seen_at(), NOW, "a day hasn't passed");

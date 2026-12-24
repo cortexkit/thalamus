@@ -22,7 +22,7 @@ const CASES: [(&str, &str, &str); 4] = [
     ("plain", "plain-fixture", ""),
 ];
 
-struct Upstream(std::process::Child, u16);
+pub(super) struct Upstream(std::process::Child, pub(super) u16);
 
 impl Drop for Upstream {
     fn drop(&mut self) {
@@ -32,7 +32,7 @@ impl Drop for Upstream {
 }
 
 impl Upstream {
-    fn start(folder: &std::path::Path) -> Self {
+    pub(super) fn start(folder: &std::path::Path) -> Self {
         let script = folder.join("upstream.py");
         std::fs::write(
             &script,
@@ -51,11 +51,11 @@ impl Upstream {
         Self(child, port.trim().parse().unwrap())
     }
 
-    fn captures(&self) -> Vec<Value> {
+    pub(super) fn captures(&self) -> Vec<Value> {
         crate::pi_head::open::tests::captures(self.1)
     }
 
-    fn release(&self) {
+    pub(super) fn release(&self) {
         crate::pi_head::open::tests::release_held_reply(self.1);
     }
 }
@@ -129,7 +129,7 @@ async fn run_status(rig: &Rig, binding: &crate::runner::Binding, run: &Value) ->
     json!({"status": status, "replies": replies})
 }
 
-fn server_logs(root: &std::path::Path) -> String {
+pub(super) fn server_logs(root: &std::path::Path) -> String {
     let mut text = String::new();
     let mut folders = vec![root.to_owned()];
     while let Some(folder) = folders.pop() {

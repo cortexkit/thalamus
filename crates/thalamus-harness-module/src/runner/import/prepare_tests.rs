@@ -333,6 +333,50 @@ async fn import_pi_install_publishes_the_prepared_journal_after_the_source_chang
     }
 }
 
+/// Without its program neither step leaves anything behind, so the very same request goes on
+/// once the person installed it.
+#[tokio::test]
+async fn an_import_without_the_program_is_refused_before_anything_is_written() {
+    let rig = Rig::new();
+    let _conn = opencode_db(&rig.location);
+    let install = |missing: bool| rig.f.host.not_installed.store(missing, Ordering::SeqCst);
+    let refused = |reply: Reply| {
+        let refusal = reply.unwrap_err();
+        assert_eq!(refusal.code, "harness_not_installed", "{refusal:?}");
+        assert_eq!(
+            refusal.detail,
+            Some(json!({"subject": {"harness": "opencode2"}}))
+        );
+    };
+    let nothing = || {
+        for table in [
+            "thalamus_import_preparation",
+            "thalamus_import_claim",
+            "thalamus_import_receipt",
+        ] {
+            assert_eq!(rig.rows(table), 0, "{table}");
+        }
+        assert!(!rig.root().join("imports").exists());
+    };
+    install(true);
+    refused(rig.prepare_source("opencode2", OC_ID, "prepare").await);
+    nothing();
+    install(false);
+    let id = rig.prepared_id("opencode2", OC_ID, "prepare").await;
+
+    install(true);
+    // An answer that was given stays the answer.
+    assert_eq!(rig.prepared_id("opencode2", OC_ID, "prepare").await, id);
+    let request = || install_of("opencode2", OC_ID, "install", &id);
+    refused(rig.serve(request()).await);
+    assert_eq!(rig.rows("thalamus_import_claim"), 0);
+    assert_eq!(rig.preparation(&id), state("ready", None, false));
+    install(false);
+    let reply = rig.serve(request()).await.unwrap();
+    install(true);
+    assert_eq!(encoded(&rig.serve(request()).await), encoded(&Ok(reply)));
+}
+
 #[tokio::test]
 async fn import_opencode_install_posts_the_prepared_body_after_the_source_is_removed() {
     let rig = Rig::new();

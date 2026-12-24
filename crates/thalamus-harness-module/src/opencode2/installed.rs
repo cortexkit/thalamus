@@ -1,0 +1,268 @@
+//! OpenCode as Thalamus installs it: what a server gets when `config.json` has no `opencode2`
+//! section. The program and its sign-in plugins are looked up for each server started, so an
+//! install or an update counts from the next one on, without a module restart. Everything
+//! else is named here, in the form of a section, and goes the way a section goes.
+
+use super::{launcher, Config, HARNESS};
+use crate::{
+    config::{OpenCodeDeployment, OpenCodeHosts},
+    harness_discovery::DiscoverableHarness,
+    harness_install::{self, Installed, SignInPlugin, VersionPin},
+    harness_programs::{NotStarted, Programs},
+    private_fs,
+    runner::program_refusal::NoProgram,
+    runtime_trees::RuntimeTree,
+    vault_relay::share::Plugin,
+};
+use serde_json::{json, Value};
+pub(crate) mod follow;
+pub(crate) mod running;
+
+use std::{
+    collections::BTreeMap,
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+pub(crate) const OPENCODE: DiscoverableHarness = DiscoverableHarness::OpenCode;
+
+/// Each provider's login: the method its sign-in plugin offers without a browser.
+///
+/// All are listed whichever sign-ins the vault holds: a login only sets the plugin up, so a
+/// sign-in the person adds later needs no new server. They run one after another before a
+/// first start, the subscriptions first. The order is part of a server's launch identity,
+/// since the enabled providers follow it, so changing it replaces every running server.
+const LOGINS: [(&str, &str, Plugin); 12] = [
+    ("anthropic", "native-claude-vault", Plugin::Anthropic),
+    ("openai", "openai-auth-vault", Plugin::OpenAi),
+    ("google", "antigravity-vault", Plugin::Antigravity),
+    ("deepseek", CLAUSTRUM_METHOD, Plugin::Claustrum),
+    ("cerebras", CLAUSTRUM_METHOD, Plugin::Claustrum),
+    ("openrouter", CLAUSTRUM_METHOD, Plugin::Claustrum),
+    ("meta", CLAUSTRUM_METHOD, Plugin::Claustrum),
+    ("opencode-go", CLAUSTRUM_METHOD, Plugin::Claustrum),
+    ("ollama-cloud", CLAUSTRUM_METHOD, Plugin::Claustrum),
+    ("google-platform", CLAUSTRUM_METHOD, Plugin::Claustrum),
+    ("openai-platform", CLAUSTRUM_METHOD, Plugin::Claustrum),
+    ("anthropic-platform", CLAUSTRUM_METHOD, Plugin::Claustrum),
+];
+
+const CLAUSTRUM_METHOD: &str = "claustrum-auth";
+
+/// The sign-in plugins in the order OpenCode loads them, which is also the order their hooks
+/// run in. It is part of the launch identity too.
+const PLUGINS: [Plugin; 4] = [
+    Plugin::Anthropic,
+    Plugin::OpenAi,
+    Plugin::Claustrum,
+    Plugin::Antigravity,
+];
+
+/// The providers whose sign-in plugin reads a session's cache policy.
+const CACHE_POLICY: [&str; 2] = ["openai", "anthropic"];
+
+/// OpenCode's own provider, whose free models need no login. A computer without any sign-in
+/// has no other models here. It comes after the providers with a login.
+const WITHOUT_LOGIN: [&str; 1] = ["opencode"];
+
+/// Where the sign-in plugins keep their own state, in the module's data folder.
+const PROVIDER_AUTH: &str = "provider-auth";
+const ANTIGRAVITY_STATE: &str = "antigravity-auth";
+const CLAUSTRUM_STATE: &str = "claustrum-auth";
+
+/// The person's own settings of the Claude sign-in plugin, beside this module's.
+const CLAUDE_SETTINGS: &str = "anthropic-auth.jsonc";
+
+/// The module's data folder as the installer names it: the way to it may lead through links,
+/// and the paths below it are part of a server's launch identity.
+fn resolved(root: &Path) -> PathBuf {
+    #[cfg(unix)]
+    return root.canonicalize().unwrap_or_else(|_| root.to_owned());
+    #[cfg(not(unix))]
+    root.to_owned()
+}
+
+/// What an `opencode2` section would name on this computer, without the program and the
+/// sign-in plugins. `user_folder` holds the person's settings files.
+pub(crate) fn section(root: &Path, user_folder: &Path) -> OpenCodeDeployment {
+    let root = resolved(root);
+    let plugin = RuntimeTree::OpenCode2.folder(&root);
+    let state = root.join(PROVIDER_AUTH);
+    let mut env: BTreeMap<String, String> = [
+        ("OPENCODE_ANTIGRAVITY_AUTH_VAULT_DIR", ANTIGRAVITY_STATE),
+        ("OPENCODE_CLAUSTRUM_AUTH_STATE_DIR", CLAUSTRUM_STATE),
+        ("OPENCODE_OPENAI_AUTH_FILE", "openai-auth.json"),
+        ("OPENCODE_OPENAI_AUTH_STATE_FILE", "openai-auth-state.json"),
+    ]
+    .into_iter()
+    .map(|(name, file)| (name.to_owned(), text(&state.join(file))))
+    .collect();
+    if !user_folder.as_os_str().is_empty() {
+        // The plugin runs under a private home folder, where it would find no settings.
+        env.insert(
+            "ANTHROPIC_AUTH_SETTINGS_FILE".into(),
+            text(&user_folder.join(CLAUDE_SETTINGS)),
+        );
+    }
+    OpenCodeDeployment {
+        executable: PathBuf::new(),
+        loader: Some(plugin.join(LOADER)),
+        plugin,
+        // Thinking models can stay silent this long before their first byte (Google) or
+        // between two chunks (OpenAI).
+        providers: json!({"provider": {
+            "google": {"options": {"headerTimeout": 660_000}},
+            "openai": {"options": {"chunkTimeout": 300_000}},
+        }})
+        .as_object()
+        .expect("an object")
+        .clone(),
+        hosts: OpenCodeHosts {
+            plugins: Vec::new(),
+            env,
+            logins: LOGINS
+                .iter()
+                .map(|(provider, method, plugin)| launcher::Login {
+                    provider: (*provider).into(),
+                    method: (*method).into(),
+                    plugin: Some(plugin.id().into()),
+                })
+                .collect(),
+            cache_policy: CACHE_POLICY.map(String::from).to_vec(),
+        },
+        without_login: WITHOUT_LOGIN.map(String::from).to_vec(),
+    }
+}
+
+/// The folder of the plugin tree that OpenCode loads; it loads the rest itself.
+pub(crate) const LOADER: &str = "loader";
+
+fn text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// The installed OpenCode, from its record alone. For comparing a running server with what a
+/// new one would be; a start checks the files as well ([`Source::launch`]).
+pub(crate) fn recorded(root: &Path) -> Option<Installed> {
+    harness_install::recorded(&resolved(root), OPENCODE)
+}
+
+/// The digest of the plugin folder a server started by this build loads. It comes from the
+/// files this build carries, which may not be written to the disk yet.
+pub(crate) fn plugin_digest() -> String {
+    RuntimeTree::OpenCode2.digest_of(LOADER)
+}
+
+impl Config {
+    /// This configuration with an installed program and its sign-in plugins.
+    pub(crate) fn with_program(mut self, installed: Installed) -> Result<Self, String> {
+        self.hosts.plugins = load_order(&installed.sign_ins)?;
+        self.executable = installed.executable;
+        Ok(self)
+    }
+}
+
+fn load_order(sign_ins: &[SignInPlugin]) -> Result<Vec<PathBuf>, String> {
+    PLUGINS
+        .iter()
+        .map(|plugin| {
+            let id = plugin.id();
+            let found = sign_ins
+                .iter()
+                .find(|sign_in| sign_in.plugin == id)
+                .ok_or_else(|| format!("the installed OpenCode has no {id}"))?;
+            // The vault relay reads from the path which logins a plugin may see.
+            if Plugin::from_path(&found.folder) != Some(*plugin) {
+                return Err(format!(
+                    "the folder of {id} doesn't name it: {}",
+                    found.folder.display()
+                ));
+            }
+            Ok(found.folder.clone())
+        })
+        .collect()
+}
+
+/// Where a server without a section gets its program.
+#[derive(Clone)]
+pub(super) struct Source {
+    pub programs: Arc<Programs>,
+}
+
+/// A server's configuration with the program it starts now.
+pub(super) struct Found {
+    pub config: Config,
+    /// Keeps the installed version from being deleted. Hold it until the server is proven gone.
+    pub pin: Option<VersionPin>,
+}
+
+impl Source {
+    /// The version a server started now would run, or why none can.
+    pub async fn available(&self) -> crate::harness_programs::Found {
+        self.programs.available(OPENCODE).await
+    }
+
+    /// The program for a server started now, with `config` for the rest. Its error is the
+    /// reply to a launch.
+    pub async fn launch(&self, config: &Config) -> Result<Found, Value> {
+        let unavailable = |why: String| super::refusal("host_unavailable", why);
+        let program = self
+            .programs
+            .launch(OPENCODE)
+            .await
+            .map_err(|why| match why {
+                NotStarted::Missing(missing) => missing.launch_reply(HARNESS),
+                NotStarted::Unanswered(why) => unavailable(why),
+            })?;
+        let config = config
+            .clone()
+            .with_program(Installed {
+                version: program.version,
+                executable: program.path,
+                sign_ins: program.sign_ins,
+            })
+            .map_err(|why| NoProgram::Broken(why).launch_reply(HARNESS))?;
+        let root = self.programs.root().to_owned();
+        tokio::task::spawn_blocking(move || prepare_folders(&root))
+            .await
+            .map_err(|error| unavailable(error.to_string()))?
+            .map_err(|error| unavailable(format!("OpenCode's folders: {error}")))?;
+        Ok(Found {
+            config,
+            pin: program.pin,
+        })
+    }
+}
+
+/// Write this build's plugin if it isn't there or was changed, and make the sign-in plugins'
+/// folders, which only the owner may read.
+fn prepare_folders(root: &Path) -> io::Result<()> {
+    RuntimeTree::OpenCode2.prepare(root)?;
+    let state = root.join(PROVIDER_AUTH);
+    for folder in [
+        &state,
+        &state.join(ANTIGRAVITY_STATE),
+        &state.join(CLAUSTRUM_STATE),
+    ] {
+        match private_fs::create_dir(folder) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+            _ => {}
+        }
+        if !private_fs::directory(&std::fs::symlink_metadata(folder)?) {
+            return Err(io::Error::other(format!(
+                "{} is not a directory",
+                folder.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests;

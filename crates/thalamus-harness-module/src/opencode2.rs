@@ -12,6 +12,7 @@
 //! render, the plan's tools and the pre-user hook.
 //! The server's own config switches off project config, external skills and every built-in
 //! tool, so a session sees only its plan.
+use crate::runner::program_refusal::NoProgram;
 use crate::runner::store::harness_content::{kept_row_heap, Row, KEPT_WINDOWS_HEAP_BYTES};
 use crate::{
     management::{OpenModel, SharedLedger},
@@ -69,11 +70,12 @@ pub(crate) mod ending;
 mod fork;
 pub(crate) mod held;
 mod idle;
+pub(crate) mod installed;
 pub(crate) mod runner_hosts;
 mod servers;
 mod tool_step;
 pub(crate) use crate::runner::host::ServerRole;
-pub(crate) use idle::{worker_host, CallClient};
+pub(crate) use idle::{call_on, worker_host, CallClient};
 pub(crate) use servers::expects_workers;
 use servers::{Module, WorkerServer};
 #[cfg(test)]
@@ -279,6 +281,7 @@ pub struct Running {
     _heads: servers::RunningServer,
     _workers: Option<servers::RunningServer>,
     _serves: crate::runner::serves::RefreshTask,
+    _installed: Option<[crate::harness_programs::Following; 2]>,
 }
 
 impl Running {
@@ -397,12 +400,15 @@ pub async fn start(
     runner.declare_cache_tool_waits(HARNESS);
     let heads = servers::start(runner, &host).await;
     let catalog_host = host.clone();
-    let serves = runner
-        .serves
-        .watch_catalog_with(host.catalog_client.subscribe(), move |client| {
+    let module = host.module.clone();
+    let serves = runner.serves.watch_catalog_with(
+        host.catalog_client.subscribe(),
+        move || module.installed.program_missing(),
+        move |client| {
             let host = catalog_host.clone();
             async move { read_catalog(&host, &client).await }
-        });
+        },
+    );
     crate::wire::log_startup_phase("opencode_heads", phase_started);
     let phase_started = tokio::time::Instant::now();
     let workers = match &host.workers {
@@ -411,6 +417,7 @@ pub async fn start(
     };
     crate::wire::log_startup_phase("opencode_workers", phase_started);
     Ok(Running {
+        _installed: host.follow_installed(),
         host,
         _heads: heads,
         _workers: workers,
@@ -429,9 +436,12 @@ async fn read_catalog(
         .iter()
         .map(|id| id.as_str().ok_or("invalid launch provider id"))
         .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
-    let mut list = crate::runner::serves::wait_for_providers(&enabled, MODEL_POLL, || {
-        client.models(directory)
-    })
+    let mut list = crate::runner::serves::wait_for_providers(
+        &enabled,
+        MODEL_POLL,
+        |provider| host.without_login(provider),
+        || client.models(directory),
+    )
     .await?;
     catalog_compat::check(&mut list, client, directory, &settings).await;
     Ok(list)
@@ -471,6 +481,9 @@ enum Adoption {
     Attached,
     Unknown(String),
     NotClassified,
+    /// No server runs: there never was one, or its end is proven. A caller that needs one
+    /// starts it.
+    Dormant,
 }
 
 struct Server {
@@ -725,6 +738,7 @@ async fn watch(host: std::sync::Weak<Opencode2Host>) {
         };
         let watch = host.watch();
         let now = tokio::time::Instant::now();
+        host.release_installed();
         host.maybe_replace_drained().await;
         host.maybe_stop_idle().await;
         let client = match host.seen().await {
@@ -897,7 +911,10 @@ pub struct Opencode2Host {
     module: Arc<Module>,
     ledger: SharedLedger,
     loader: Arc<crate::plugin_swap::Reports>,
+    /// What every server is started with. With [`Self::installed`], its executable and
+    /// sign-in plugins are empty: each launch looks them up ([`Self::launch_config`]).
     config: Config,
+    installed: Option<installed::Source>,
     /// The server's private HOME, XDG roots and database live here.
     state_dir: PathBuf,
     inventory_dir: PathBuf,
@@ -1429,11 +1446,36 @@ impl Opencode2Host {
     }
 
     pub fn new(ledger: SharedLedger, config: Config, root: &std::path::Path) -> Self {
+        Self::with_source(ledger, config, None, root)
+    }
+
+    /// A host that runs whichever OpenCode is installed when a server starts. `config` is
+    /// the rest ([`crate::config::LaunchConfig::found_opencode2`]).
+    pub(crate) fn installed(
+        ledger: SharedLedger,
+        config: Config,
+        programs: Arc<crate::harness_programs::Programs>,
+        root: &std::path::Path,
+    ) -> Self {
+        // The versions the plugin's loader is told of are measured from these files once.
+        if let Err(error) = crate::runtime_trees::RuntimeTree::OpenCode2.prepare(programs.root()) {
+            tracing::error!(target: "opencode2", %error, "OpenCode's plugin can't be written");
+        }
+        Self::with_source(ledger, config, Some(installed::Source { programs }), root)
+    }
+
+    fn with_source(
+        ledger: SharedLedger,
+        config: Config,
+        installed: Option<installed::Source>,
+        root: &std::path::Path,
+    ) -> Self {
         let module = Arc::new(Module::new(root));
         let workers = expects_workers(root, &config).then(|| {
             let server = Arc::new(Self::new_server(
                 ledger.clone(),
                 config.clone(),
+                installed.clone(),
                 root,
                 ServerRole::Workers,
                 module.clone(),
@@ -1443,7 +1485,7 @@ impl Opencode2Host {
                 server,
             }
         });
-        let mut host = Self::new_server(ledger, config, root, ServerRole::Heads, module);
+        let mut host = Self::new_server(ledger, config, installed, root, ServerRole::Heads, module);
         if let Some(workers) = &workers {
             // Both servers share the harness's record of in-flight fork questions.
             // The parent's locator decides where the child opens and runs its turns.
@@ -1456,6 +1498,7 @@ impl Opencode2Host {
     fn new_server(
         ledger: SharedLedger,
         config: Config,
+        installed: Option<installed::Source>,
         root: &std::path::Path,
         role: ServerRole,
         module: Arc<Module>,
@@ -1470,6 +1513,7 @@ impl Opencode2Host {
             loader,
             ledger,
             config,
+            installed,
             state_dir: root.join(role.handle_id()),
             inventory_dir: root.join("hosts"),
             data_root: root.to_path_buf(),
@@ -1699,6 +1743,31 @@ impl Opencode2Host {
             .map_err(|_| "the server's plugins didn't settle within the model read budget")?
             .map_err(|error| error.to_string())?;
         Ok((directory, settings))
+    }
+
+    /// Whether the vault is known to hold nothing that `provider` could sign in with.
+    fn without_login(&self, provider: &str) -> bool {
+        use crate::vault_relay::share::Plugin;
+        let Some(relay) = self
+            .module
+            .vault_relay
+            .get()
+            .and_then(crate::vault_relay::HostVault::relay)
+        else {
+            return false;
+        };
+        let hosts = &self.config.hosts;
+        let mut logins = hosts
+            .logins
+            .iter()
+            .filter(|login| login.provider == provider)
+            .peekable();
+        !hosts.auth.contains_key(provider)
+            && logins.peek().is_some()
+            && logins.all(|login| {
+                let plugin = login.plugin.as_deref().and_then(Plugin::from_id);
+                plugin.is_some_and(|plugin| relay.has_no_login(plugin))
+            })
     }
 
     /// The attached session `key`'s folder, when it is attached as `session`.
@@ -2319,14 +2388,26 @@ impl Opencode2Host {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// What the launcher starts a server with: its folders and the host side of the
-    /// configuration.
-    fn host_config(&self) -> launcher::HostConfig {
+    /// The configuration of a server started now, and what keeps its program from being
+    /// deleted. Its error is the reply to a launch.
+    async fn launch_config(&self) -> Result<installed::Found, Value> {
+        let Some(source) = &self.installed else {
+            return Ok(installed::Found {
+                config: self.config.clone(),
+                pin: None,
+            });
+        };
+        source.launch(&self.config).await
+    }
+
+    /// What the launcher starts a server with: its folders and the host side of `config`,
+    /// from [`Self::launch_config`].
+    fn host_config(&self, config: &Config) -> launcher::HostConfig {
         launcher::HostConfig {
-            executable: self.config.executable.clone(),
+            executable: config.executable.clone(),
             state_dir: self.state_dir.clone(),
             inventory_dir: self.inventory_dir.clone(),
-            plugins: self.config.hosts.plugins.clone(),
+            plugins: config.hosts.plugins.clone(),
             vault_accessor: self.vault_accessor(),
             env: self.host_env(),
             auth: self.config.hosts.auth.clone(),
@@ -2336,8 +2417,15 @@ impl Opencode2Host {
 
     /// The version the configured executable reports, probed exactly as a launch probes
     /// it before spawning the server.
-    pub(crate) async fn executable_version(&self) -> Result<String, launcher::HostError> {
-        launcher::executable_version(&self.host_config()).await
+    pub(crate) async fn executable_version(&self) -> Result<String, String> {
+        // Held until the probe ended: the installed version may not be deleted under it.
+        let found = self
+            .launch_config()
+            .await
+            .map_err(|refused| refused.to_string())?;
+        launcher::executable_version(&self.host_config(&found.config))
+            .await
+            .map_err(|error| error.to_string())
     }
 
     /// Whether a model request's step of `native` needs [`Self::bring_in`] before it
@@ -2377,9 +2465,10 @@ impl Opencode2Host {
     /// proven gone.
     pub(crate) async fn client(&self) -> Result<idle::CallClient, Value> {
         let activity = self.activity();
+        let call = idle::call_on(&self.server_key());
         self.client_for(ReachMode::Call)
             .await?
-            .map(|client| idle::CallClient::new(client, activity))
+            .map(|client| idle::CallClient::new(client, activity, call))
             .ok_or_else(|| refusal("host_unavailable", "the OpenCode 2 server is stopped"))
     }
 
@@ -2455,6 +2544,9 @@ impl Opencode2Host {
                 "host_unavailable",
                 "the module has stopped its OpenCode 2 server and starts no other",
             ));
+        }
+        if let Some(refused) = self.module.installed.stopping() {
+            return Err(refused);
         }
         if matches!(mode, ReachMode::Call) {
             self.wanted.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2587,8 +2679,9 @@ impl Opencode2Host {
         }
     }
 
+    /// No server runs. Only for one that never was or whose end is proven.
     fn mark_dormant(&self) {
-        *self.adoption.lock().unwrap() = Adoption::NotClassified;
+        *self.adoption.lock().unwrap() = Adoption::Dormant;
         self.health_for(None);
     }
 
@@ -2871,35 +2964,47 @@ impl Opencode2Host {
             tracing::warn!(target: "opencode2", %error, "the OpenCode 2 server did not start");
             refusal("host_unavailable", error)
         };
+        let installed::Found { config: base, pin } =
+            self.launch_config().await.inspect_err(|refused| {
+                if NoProgram::is_launch_reply(refused) {
+                    // Retrying changes nothing: an install does, and it starts the server.
+                    self.wanted
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+            })?;
         // A failure of the server itself (its version, its configuration, a missing
         // executable) answers its own code, as [`start_failure`] names it.
         let failed = |error: launcher::HostError| {
             tracing::warn!(target: "opencode2", %error, "the OpenCode 2 server did not start");
-            refusal(start_failure(&error, &self.config.executable), error)
+            refusal(start_failure(&error, &base.executable), error)
         };
-        let mut providers = self.config.server_providers();
+        let mut providers = base.server_providers();
         if !providers.is_object() {
             providers = json!({});
         }
         // The launcher creates the server's folder itself on a first start, and resumes
         // the database inside it after that.
         let resume = self.state_dir.exists();
-        let mut host = self.host_config();
+        let mut host = self.host_config(&base);
         let untrusted = |why: crate::catalog_trust::TrustRefusal| {
             tracing::warn!(target: "opencode2", %why, "the OpenCode 2 server was not started");
             refusal(why.reason(), why)
         };
         let compat = self.compat();
+        if self.installed.is_some() {
+            compat.first_facts(FIRST_FACTS_WAIT).await;
+        }
         let catalog = compat.launch_catalog().await.map_err(untrusted)?;
-        let config = self.config_with_model_paths(catalog.paths.as_ref());
+        let mut config = base.clone();
         if let Some(paths) = &catalog.paths {
+            paths.apply(&mut config.hosts.env);
             paths.apply(&mut host.env);
         }
         catalog.apply_trust(&mut host.env);
         let vault = self.module.vault_relay.get();
         let families = vault
             .and_then(crate::vault_relay::HostVault::relay)
-            .map(|relay| (relay, self.relay_plugins()));
+            .map(|relay| (relay, auth_plugins::relay_plugins(&base)));
         // The standalone logins run before the holder exists. Their token stops working
         // when preparation ends, and is never passed on to the held server.
         let login_grant = if !host.logins.is_empty() {
@@ -2913,7 +3018,7 @@ impl Opencode2Host {
         };
         let bridge = launcher::BridgeLaunch {
             system: None,
-            plugin: self.config.loaded_plugin().to_path_buf(),
+            plugin: base.loaded_plugin().to_path_buf(),
             // The holder sets the plugin's link: its own listener and token.
             url: String::new(),
             token: String::new(),
@@ -2930,12 +3035,12 @@ impl Opencode2Host {
                 host,
                 bridge,
                 resume,
-                self.database_backup(),
+                self.database_backup(&base),
                 Some(stop.clone()),
             )
             .await
         } else {
-            launcher::prepare_held(host, bridge, resume, self.database_backup()).await
+            launcher::prepare_held(host, bridge, resume, self.database_backup(&base)).await
         };
         if let Some(grant) = login_grant {
             grant.revoke();
@@ -2955,8 +3060,11 @@ impl Opencode2Host {
             prepared.env.remove(crate::vault_relay::TOKEN_ENV);
         }
         // What a later build compares before it keeps this server across a restart.
-        let digests = launch_digests(&config, self.module.vault_relay.get().is_some())
+        let mut digests = launch_digests(&config, self.module.vault_relay.get().is_some())
             .map_err(|error| unavailable(&format!("the server's digests: {error}")))?;
+        if self.installed.is_some() {
+            digests.plugin = installed::plugin_digest();
+        }
         let spec = thalamus_holder::LaunchSpec {
             host_id: self.role.holder_id().into(),
             kind: HARNESS.into(),
@@ -3001,6 +3109,14 @@ impl Opencode2Host {
             ));
         }
         let image = crate::holder_launch::image().map_err(|error| unavailable(&error))?;
+        let pin = pin.map(Arc::new);
+        if let Some((source, pin)) = self.installed.as_ref().zip(pin.as_ref()) {
+            source
+                .programs
+                .opencode
+                .hold(&self.data_root, self.role.holder_id(), pin.clone())
+                .map_err(|error| unavailable(&format!("the installed version's note: {error}")))?;
+        }
         // Preparation may spend time running sign-ins. Check again before starting the holder.
         self.check_machine_config()?;
         compat
@@ -3042,6 +3158,9 @@ impl Opencode2Host {
             .name("opencode2-holder-reaper".into())
             .spawn(move || {
                 let _status = child.wait();
+                // A holder that never got as far as its record has nothing else to show that
+                // its server may still run the installed version.
+                drop(pin);
                 #[cfg(test)]
                 if let Ok(status) = _status {
                     HOLDER_EXITS.lock().unwrap().push((child.id(), status));
@@ -3428,6 +3547,10 @@ impl Opencode2Host {
     }
 }
 
+/// How long the first launch of an installed OpenCode waits for the model list. The module
+/// normally has it long before anybody installs OpenCode.
+const FIRST_FACTS_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// The server's opportunity to finish its SIGTERM cleanup before the forced ladder.
 const TERM_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -3785,8 +3908,28 @@ impl Host for Opencode2Host {
         match &*self.adoption.lock().unwrap() {
             Adoption::Attached => HeldClassification::Attached,
             Adoption::Unknown(_) => HeldClassification::Unknown,
-            Adoption::NotClassified => HeldClassification::NotClassified,
+            // A quiet chat has no binding here after a module restart. Nothing of it can be
+            // running, and its next message starts the server.
+            Adoption::Dormant if self.idle.is_some() => HeldClassification::Attached,
+            Adoption::Dormant | Adoption::NotClassified => HeldClassification::NotClassified,
         }
+    }
+
+    fn program_refusal<'a>(
+        &'a self,
+        _key: Option<&'a str>,
+    ) -> Option<crate::runner::program_refusal::ProgramCheck<'a>> {
+        let source = self.installed.as_ref()?;
+        // The program of a running server is on this computer, and both servers run the same.
+        let runs = |host: &Self| host.program.lock().unwrap().is_some();
+        if runs(self) || self.workers.as_ref().is_some_and(|w| runs(&w.server)) {
+            return None;
+        }
+        Some(Box::pin(async move { source.available().await.err() }))
+    }
+
+    fn reads_through_program(&self) -> bool {
+        self.installed.is_some()
     }
 
     /// Every session runs on the shared server, which its holder keeps.
@@ -3821,6 +3964,7 @@ impl Host for Opencode2Host {
                     .await
                     .ok_or("the server isn't running")?,
                 None,
+                idle::call_on(&self.server_key()),
             )
         };
         let (rows, cursors) = client

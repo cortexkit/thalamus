@@ -18,7 +18,7 @@ use tokio::{
 
 use crate::{
     harness_discovery::{DiscoverableHarness, FailureKind, Selection, SelectionMode},
-    harness_install::{SignInPlugin, VersionPin},
+    harness_install::{InstallStore, SignInPlugin, VersionPin},
     harness_ops::StatusReader,
     harness_versions::Harness,
     runner::program_refusal::NoProgram,
@@ -34,9 +34,7 @@ const GONE_POLL: Duration = Duration::from_secs(1);
 pub(crate) struct Program {
     pub path: PathBuf,
     pub version: String,
-    /// The sign-in plugins installed with OpenCode; empty for every other harness. No host
-    /// starts an installed OpenCode yet.
-    #[allow(dead_code)]
+    /// The sign-in plugins installed with OpenCode; empty for every other harness.
     pub sign_ins: Vec<SignInPlugin>,
     /// Keeps Thalamus's own copy from being removed. Hold it until the process is proven
     /// gone; the person's copy has none.
@@ -59,6 +57,8 @@ pub(crate) type Found = Result<String, NoProgram>;
 pub(crate) struct Programs {
     reader: Arc<StatusReader>,
     harnesses: [Watched; 3],
+    /// The versions that running OpenCode servers were started from.
+    pub(crate) opencode: crate::opencode2::installed::running::Running,
 }
 
 #[derive(Default)]
@@ -69,6 +69,12 @@ struct Watched {
 
 /// Stops following a harness's program when dropped.
 pub(crate) struct Following(JoinHandle<()>);
+
+impl Following {
+    pub(crate) fn spawn(task: impl std::future::Future<Output = ()> + Send + 'static) -> Self {
+        Self(tokio::spawn(task))
+    }
+}
 
 impl Drop for Following {
     fn drop(&mut self) {
@@ -81,6 +87,7 @@ impl Programs {
         Arc::new(Self {
             reader,
             harnesses: Default::default(),
+            opencode: Default::default(),
         })
     }
 
@@ -93,6 +100,23 @@ impl Programs {
     /// The module's data folder.
     pub(crate) fn root(&self) -> &Path {
         self.reader.root()
+    }
+
+    /// `host` runs servers from the installed OpenCode, and stops them for a removal.
+    pub(crate) fn set_opencode(&self, host: &Arc<crate::opencode2::Opencode2Host>) {
+        self.reader.set_opencode(host);
+    }
+
+    /// Keep the installed versions that servers of an earlier instance still run from.
+    /// `false` when one of them couldn't be told: nothing may then clean up OpenCode's
+    /// versions, which would otherwise be safe from here on.
+    #[must_use]
+    pub(crate) fn hold_carried(&self) -> bool {
+        self.opencode.hold_carried(self.root(), self.store())
+    }
+
+    pub(crate) fn store(&self) -> &InstallStore {
+        self.reader.store()
     }
 
     fn watched(&self, harness: DiscoverableHarness) -> &Watched {

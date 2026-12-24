@@ -166,6 +166,9 @@ pub struct StatusReader {
     list: Arc<ListClient>,
     probes: probes::Probes,
     looked: watch::Sender<()>,
+    /// The host of the OpenCode servers, which run on between turns: a removal asks it to
+    /// stop them.
+    opencode: std::sync::OnceLock<std::sync::Weak<crate::opencode2::Opencode2Host>>,
     #[cfg(test)]
     search: Option<SearchEnvironment>,
 }
@@ -242,6 +245,7 @@ impl StatusReader {
             list,
             probes: Default::default(),
             looked: watch::Sender::new(()),
+            opencode: Default::default(),
             #[cfg(test)]
             search: None,
         }
@@ -252,6 +256,10 @@ impl StatusReader {
         let rows = self.rows(&config, &self.search_environment().paths()).await;
         self.looked.send_replace(());
         rows
+    }
+
+    pub(crate) fn set_opencode(&self, host: &Arc<crate::opencode2::Opencode2Host>) {
+        let _ = self.opencode.set(Arc::downgrade(host));
     }
 
     /// Wakes after each status read, which can be the first to see that a person installed
@@ -435,7 +443,7 @@ impl StatusReader {
                     if !thalamus_harness_opencode::host::accepted(version) =>
                 {
                     Label::KnownBroken {
-                        reason: "This version of CortexKit can't run it.",
+                        reason: "It needs a newer CortexKit. Run `ck upgrade`.",
                     }
                 }
                 _ => list.label(harness, version),

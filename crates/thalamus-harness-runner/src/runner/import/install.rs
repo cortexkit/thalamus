@@ -201,6 +201,14 @@ pub async fn serve_from(
     let digest = request_digest(&request)?;
     let dest = Destination::new(root, &request, &digest);
     let gate = Gate::take(runner, dest.harness, &request.source.session)?;
+    if let Err(missing) = runner.check_import_program(dest.harness).await {
+        // A repeat of a request that was answered before the program went gets its answer.
+        let answered = runner
+            .store
+            .read("", |tx| key_reply(tx.tx, &request.request_key, &digest))
+            .map_err(internal)?;
+        return answered.unwrap_or(Err(missing));
+    }
     let now = runner.now();
     let claim = runner
         .store

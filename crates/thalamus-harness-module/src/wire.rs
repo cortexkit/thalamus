@@ -719,13 +719,19 @@ pub(crate) fn open_runner(
     )));
     // The shared OpenCode 2 server, when the module's configuration names one. It
     // starts when its first session needs it.
-    let opencode2_config = &config.opencode2;
-    let opencode2 = opencode2_config.as_ref().map(|config| {
-        let host = Arc::new(crate::opencode2::Opencode2Host::new(
-            ledger.clone(),
-            config.clone(),
-            root,
-        ));
+    // Without a section it is the installed OpenCode, looked up at each start of a server.
+    let opencode2_config = config
+        .opencode2
+        .clone()
+        .or_else(|| config.found_opencode2(root));
+    let opencode2 = opencode2_config.as_ref().map(|launch| {
+        let (ledger, launch) = (ledger.clone(), launch.clone());
+        let host = Arc::new(match config.finds_opencode2 {
+            true => {
+                crate::opencode2::Opencode2Host::installed(ledger, launch, programs.clone(), root)
+            }
+            false => crate::opencode2::Opencode2Host::new(ledger, launch, root),
+        });
         // The server's holder takes this instance at a generation above every earlier
         // instance's, so a later instance always displaces this one and never the reverse.
         host.set_generation(attach_generation(root, store.epoch()));
@@ -815,7 +821,7 @@ pub(crate) fn open_runner(
             runner.daemon_upgrade.clone(),
         ),
     ));
-    if let Some(config) = opencode2_config {
+    if let Some(config) = &opencode2_config {
         crate::opencode2::configure_fork_tools(&runner, config);
     }
     #[cfg(any(unix, windows))]
@@ -1052,8 +1058,7 @@ pub(crate) fn start_compat(
     if let Some(paths) = config.cached_model_paths(root, &compat.trust) {
         compat.update_model_paths(root, config.clone(), paths);
     }
-    compat.opencode2_launch =
-        crate::opencode2::auth_plugins::expectation(root, config.opencode2.as_ref());
+    compat.opencode2_launch = crate::opencode2::auth_plugins::expectation(root, &config);
     let source = crate::holder_launch::digest::source(root, config);
     compat.digests = crate::holder_launch::digest::expectations(&source);
     compat.source = Some(source);
@@ -1413,6 +1418,8 @@ async fn run_inner(
     // version probes: a pin a host takes is what refuses a removal.
     let management = Arc::new(harness_ops::StatusReader::refreshing(root.clone()));
     let programs = crate::harness_programs::Programs::new(management.clone());
+    // Before the control connection can take an install or a removal.
+    let _ = programs.hold_carried();
     let mut control = upgrade::Control::new(
         #[cfg(not(windows))]
         &connection_file_path,
@@ -1641,7 +1648,9 @@ async fn run_inner(
             // Only the holder of the store lease may clean up: until then an earlier
             // instance can still be installing. Nothing waits for it.
             let installs = management.store().clone();
-            tokio::task::spawn_blocking(move || installs.recover_at_start());
+            // An earlier instance could start servers until its lease ended.
+            let opencode = programs.hold_carried();
+            tokio::task::spawn_blocking(move || installs.recover_at_start(opencode));
             if !config.hosts_claude_code() {
                 crate::harness_sign_ins::forget(&root);
             }
@@ -1655,6 +1664,14 @@ async fn run_inner(
                 &health,
             )
             .await;
+            if !config.hosts_opencode2() {
+                for holder in [
+                    crate::opencode2::held::HOST_ID,
+                    crate::opencode2::held::WORKERS_HOST_ID,
+                ] {
+                    programs.opencode.release_gone(&root, holder);
+                }
+            }
             // The plugins reach the vault only through the relay, even when it is unavailable.
             let vault_relay = crate::vault_relay::open_for_hosts(
                 &root,
@@ -1750,16 +1767,12 @@ async fn run_inner(
         let phase_started = tokio::time::Instant::now();
         let claude_code = match (&runner, &ledger, claude_code) {
             (Some(runner), Some(ledger), Some(host)) if start_error.is_none() => {
-                let hosts_antigravity = config.hosts_antigravity();
-                match start_claude_code(
-                    runner,
-                    ledger,
-                    host,
-                    resolver.clone(),
-                    &programs,
-                    hosts_antigravity,
-                )
-                .await
+                let hosted = crate::harness_sign_ins::Hosted {
+                    antigravity: config.hosts_antigravity(),
+                    opencode: config.finds_opencode2,
+                };
+                match start_claude_code(runner, ledger, host, resolver.clone(), &programs, hosted)
+                    .await
                 {
                     Ok(started) => Some(started),
                     Err(error) => {
@@ -2203,7 +2216,7 @@ async fn start_claude_code(
     host: Arc<crate::claude_code::host::ClaudeCodeHost>,
     resolver: Arc<dyn cortexkit_claustrum_client::CredentialResolver>,
     programs: &Arc<crate::harness_programs::Programs>,
-    hosts_antigravity: bool,
+    hosted: crate::harness_sign_ins::Hosted,
 ) -> Result<ClaudeCode, Error> {
     use crate::claude_code::{gateway, mcp};
     let server = mcp::Server::new();
@@ -2240,7 +2253,7 @@ async fn start_claude_code(
                 let host = catalog_host.clone();
                 async move { host.unserved_models().await }
             },
-            move |rows| crate::harness_sign_ins::listed(&root, rows, hosts_antigravity),
+            move |rows| crate::harness_sign_ins::listed(&root, rows, hosted),
         ),
         _program: programs.follow(harness),
     })

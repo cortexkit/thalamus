@@ -32,11 +32,12 @@ struct Receipt {
 impl Opencode2Host {
     pub(in crate::opencode2) fn database_backup(
         &self,
+        config: &crate::opencode2::Config,
     ) -> impl FnOnce(&str) -> io::Result<()> + Send + 'static {
         let database = self.state_dir.join("data/opencode/opencode.db");
         let root = self.data_root.clone();
         let record_path = self.record_path();
-        let config = self.config.clone();
+        let config = config.clone();
         let relay = self.module.vault_relay.get().is_some();
         move |version| {
             let apply = || {

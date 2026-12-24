@@ -101,6 +101,7 @@ paths if you invoke the module's `doctor check` command directly.
 | `host.not_installed` | Claude Code or Antigravity is switched on, isn't on this computer, and no sign-in is known to need it. The text names the command that installs it. |
 | `harness.claude_code_needed` | The vault holds a Claude plan's login, and Claude Code isn't on this computer. Known from `harness-sign-ins.json` (§2.2); replaces `host.not_installed` for Claude Code. |
 | `harness.antigravity_needed` | The same for an Antigravity login. |
+| `harness.opencode_needed` | OpenCode isn't installed, and there are OpenCode chats on this computer or the vault holds an OpenCode Zen key. Without either, a missing OpenCode isn't reported. |
 | `deployment.missing` | The install file is absent although agents ran here before. |
 | `deployment.invalid` | The install file could not be read or did not pass deployment validation. |
 | `host.executable_missing` | An enabled, installed host's program is missing or is not executable. |
@@ -243,6 +244,13 @@ including an empty list. Otherwise the module uses the providers named by
 login, OpenCode gets no provider override. An explicitly listed provider without a
 matching login stays in the list and is reported as a warning.
 
+Without an `opencode2` section in the deployment file, the module runs the OpenCode that
+`ck harness install opencode` installed, with its four sign-in plugins, and looks it up for
+each server it starts. The providers are then those of the module's twelve built-in logins,
+whichever sign-ins the vault holds, and last `opencode`, OpenCode's own provider, which has
+no login. Only its free models (`*-free`) are declared in the served list, and they run
+without any sign-in. A list in the settings replaces this one as a whole.
+
 `opencode2.worker_server` defaults to `true`. While it is enabled, a first send with a
 non-head scope stamp can start a new session on the workers server. Explicit
 `harness.host_start` operations still use the heads server. Existing sessions keep
@@ -258,19 +266,21 @@ expansion tokens.
 
 The module reads `config.json` in its data folder, or the file named by
 `THALAMUS_HARNESS_CONFIG`. The deployment writes this file; it is not a user settings
-layer. A missing file means that OpenCode 2 and Pi aren't installed. The format-2 file has only these keys:
+layer. Claude Code, Antigravity and OpenCode need no section: each runs the installed
+program then. A missing file means that Pi isn't installed. The format-2 file has only
+these keys:
 
 | Key | Meaning |
 |---|---|
 | `format` | Must be `2`. |
-| `opencode2.executable`, `opencode2.plugin` | The OpenCode 2 executable and Thalamus plugin folder. Required in the `opencode2` section. |
+| `opencode2.executable`, `opencode2.plugin` | The OpenCode 2 executable and Thalamus plugin folder. Required in the `opencode2` section. The section replaces the installed OpenCode as a whole. |
 | `opencode2.loader` | Loader folder for the carried OpenCode 2 server. |
 | `opencode2.providers` | Deployment-written object passed to OpenCode's provider settings as-is (for example, `provider` or `model` for a test rig). `enabled_providers` is refused here; it belongs in the user file. |
 | `opencode2.hosts.plugins` | Further plugins loaded before the Thalamus plugin, such as auth plugins. |
 | `opencode2.hosts.logins` | Unattended logins run before a fresh server first starts. |
 | `opencode2.hosts.cache_policy` | Cache policy providers for the server. |
 | `opencode2.hosts.env` | Variables supplied by the deployment, such as auth plugin state folders. |
-| `model_facts.enabled` | Off by default. When `true`, use [catalog model facts](model-facts.md) for OpenCode 2 servers and hosted Pi processes. `opencode2.hosts.env.OPENCODE_MODELS_PATH` becomes the base file for rendering OpenCode's list. The [catalog's trust state](model-facts.md#trust) is checked with the switch off too. |
+| `model_facts.enabled` | Off by default, but always on for an OpenCode without an `opencode2` section. When `true`, use [catalog model facts](model-facts.md) for OpenCode 2 servers and hosted Pi processes. `opencode2.hosts.env.OPENCODE_MODELS_PATH` becomes the base file for rendering OpenCode's list. The [catalog's trust state](model-facts.md#trust) is checked with the switch off too. |
 | `closed_history.enabled` | Off by default. When `true`, the messages of an agent's chat that its applied compaction view no longer sends are copied into encrypted files under `<data>/closed-history/`, in the background. The chat still reads its harness. Needs read access to the vault's session-storage key; without it nothing is copied. |
 | `closed_history.sessions` | The harness's session names of the chats to copy. Without it, every agent's chat is copied. A chat that has sealed files goes on being copied after it changed its harness. Any other chat changes its harness as if `closed_history` were off. |
 | `pi.plugins` | Ordered list of absolute sign-in package folders for hosted heads and on-demand Pi. An empty list loads none; an omitted list uses the legacy Anthropic fallback (§3.2). |
@@ -319,7 +329,8 @@ The store's folder, which the daemon's storage descriptor names; by default
 | `store.db` | The store, at the path the daemon's descriptor names. |
 | `store.high-water`, `removals/` | Restore detection and the removals journal; see [data model](data-model.md). |
 | `engram-catalog.json` | What Engram backs up. |
-| `harness-sign-ins.json` | For `ck doctor`: whether the vault holds a login that Claude Code or Antigravity would run on; see [data model](data-model.md#7-which-programs-the-sign-ins-need). |
+| `harness-sign-ins.json` | For `ck doctor`: whether the vault holds a login that Claude Code, Antigravity or OpenCode would run on; see [data model](data-model.md#7-which-programs-the-sign-ins-need). |
+| `provider-auth/` | Owner-only state of the sign-in plugins of an OpenCode without an `opencode2` section. |
 | `config.json` | Deployment state (optional); user settings live outside the data folder. |
 | `host-supervisor/` | This build's pinned executable, on platforms that need one. |
 | `logs/` | The module's log files. |

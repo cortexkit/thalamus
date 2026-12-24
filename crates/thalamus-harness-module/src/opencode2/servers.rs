@@ -266,6 +266,7 @@ pub(super) struct Module {
     pub(super) vault_relay: OnceLock<crate::vault_relay::HostVault>,
     pub(super) health: OnceLock<Arc<crate::health::Health>>,
     health_reasons: Mutex<HealthReasons>,
+    pub(super) installed: installed::follow::State,
 }
 
 #[derive(Default)]
@@ -294,6 +295,7 @@ impl Module {
             vault_relay: OnceLock::new(),
             health: OnceLock::new(),
             health_reasons: Mutex::default(),
+            installed: Default::default(),
         }
     }
 
@@ -394,7 +396,7 @@ pub(super) async fn start(
 
 async fn reach_on_start(host: &Opencode2Host) {
     if let Err(error) = host.start_server().await {
-        if !machine_config::is_refusal(&error) {
+        if !machine_config::is_refusal(&error) && !NoProgram::is_launch_reply(&error) {
             tracing::warn!(target: "opencode2", %error, "the OpenCode 2 server isn't reachable; reads of its sessions are refused until it is");
         }
     }

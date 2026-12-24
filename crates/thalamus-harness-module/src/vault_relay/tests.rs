@@ -1370,6 +1370,36 @@ mod relay {
         }
     }
 
+    /// "No login" decides which models the chats of a computer are offered, so it is said only
+    /// from a listing that the vault still stands by.
+    #[tokio::test]
+    async fn a_plugin_has_no_login_only_when_a_current_listing_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let (relay, vault) = start(dir.path());
+        let hosted = relay.hosted();
+        let mut client = Client::connect(&relay.launch(), "openai-auth").await;
+        let none = |plugin| hosted.has_no_login(plugin);
+        assert!(!none(Plugin::Anthropic), "nothing was listed yet");
+        let refused = r#"{"result":{"error":{"class":"transient","code":"locked"}}}"#;
+        let empty = r#"{"result":{"credentials":[],"grants":1,"view":"empty"}}"#;
+        for (listing, expected) in [
+            (stand_in::listing().as_str(), false),
+            (empty, true),
+            (refused, false),
+        ] {
+            *vault.listing.lock().unwrap() = listing.to_owned();
+            let _ = client.call("credential.list_scoped", json!({})).await;
+            assert_eq!(none(Plugin::Anthropic), expected, "{listing}");
+        }
+        let only_claude = json!({"result": {"credentials":
+            [serde_json::from_str::<Value>(stand_in::ROWS[4]).unwrap()], "view": "one"}});
+        *vault.listing.lock().unwrap() = only_claude.to_string();
+        let _ = client.call("credential.list_scoped", json!({})).await;
+        assert!(!none(Plugin::Anthropic) && none(Plugin::OpenAi) && none(Plugin::Claustrum));
+        drop(relay);
+        assert!(!none(Plugin::OpenAi), "the relay is gone");
+    }
+
     #[tokio::test]
     async fn a_credential_added_since_the_last_listing_is_found() {
         let dir = tempfile::tempdir().unwrap();

@@ -121,6 +121,32 @@ fn inspect(
     Ok(Store::Versions(versions?))
 }
 
+/// Whether the OpenCode database at `path` holds a chat. One that can't be read may.
+pub(super) fn opencode_chats(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
+        _ => {}
+    }
+    let read = || -> Result<bool, crate::Error> {
+        if sidecars(path)? {
+            return Ok(true);
+        }
+        let connection = Connection::open_with_flags(
+            immutable_uri(path)?,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        connection.pragma_update(None, "trusted_schema", false)?;
+        Ok(
+            connection.query_row("SELECT EXISTS(SELECT 1 FROM session_v2)", [], |row| {
+                row.get(0)
+            })?,
+        )
+    };
+    read().unwrap_or(true)
+}
+
 fn sidecars(path: &Path) -> io::Result<bool> {
     for suffix in ["-wal", "-shm"] {
         let mut sibling = path.as_os_str().to_os_string();

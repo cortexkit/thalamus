@@ -392,7 +392,7 @@ fn the_vault_accessor_plugin_loads_only_while_the_relay_is_on() {
         )
     };
     let off = host("opencode2-accessor-off", false);
-    let launch = off.host_config();
+    let launch = off.host_config(&off.config);
     assert_eq!(launch.vault_accessor, None);
     assert_eq!(launch.plugins, off.config.hosts.plugins);
     for (vault, loader) in [
@@ -408,7 +408,7 @@ fn the_vault_accessor_plugin_loads_only_while_the_relay_is_on() {
     ] {
         let on = host("opencode2-accessor-on", loader);
         on.set_vault_relay(vault.clone());
-        let launch = on.host_config();
+        let launch = on.host_config(&on.config);
         assert_eq!(
             launch.vault_accessor,
             Some(on.config.plugin.join("vault-accessor")),

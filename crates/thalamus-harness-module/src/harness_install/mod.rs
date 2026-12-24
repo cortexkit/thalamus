@@ -112,7 +112,7 @@ impl InstallError {
         Self::new(kind, format!("{}: {reason}", path.display()))
     }
 
-    fn busy() -> Self {
+    pub(crate) fn busy() -> Self {
         Self::new(ErrorCode::Busy, "private install state is in use")
     }
 }
@@ -141,6 +141,34 @@ impl From<&Artifact> for ArtifactId {
             entry: artifact.entry.clone(),
         }
     }
+}
+
+/// The version of a harness that new processes run, as its install recorded it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Installed {
+    pub version: String,
+    pub executable: PathBuf,
+    pub sign_ins: Vec<SignInPlugin>,
+}
+
+/// Read [`Installed`] from the record in data folder `root`, without checking its files.
+pub(crate) fn recorded(root: &Path, harness: Harness) -> Option<Installed> {
+    let verified = Verified::default();
+    let layout = Layout::new(root, &verified, harness);
+    let state = match layout.read() {
+        Ok(state) => state,
+        Err(error) => {
+            tracing::warn!(%error, "an install record can't be read");
+            return None;
+        }
+    };
+    let (version, record) = state.into_selected()?;
+    let folder = layout.child(&version);
+    Some(Installed {
+        executable: folder.join(&record.artifact.entry),
+        sign_ins: record.sign_ins_in(&folder),
+        version,
+    })
 }
 
 /// A sign-in plugin installed with OpenCode, which OpenCode loads from `folder`.
@@ -282,18 +310,11 @@ impl InstallStore {
             (version, record, None)
         };
         layout.agree(&version, &record)?;
-        let folder = layout.child(&version);
+        let sign_ins = record.sign_ins_in(&layout.child(&version));
         Ok(Some(PrivateCandidate {
             version,
             entry: record.artifact.entry.into(),
-            sign_ins: record
-                .sign_ins
-                .into_iter()
-                .map(|sign_in| SignInPlugin {
-                    plugin: sign_in.plugin,
-                    folder: folder.join(sign_in.folder),
-                })
-                .collect(),
+            sign_ins,
             guard,
         }))
     }
@@ -349,6 +370,11 @@ impl InstallStore {
         not_busy(&*self.try_lock(harness)?)
     }
 
+    /// Refuse a removal while an install runs.
+    pub(crate) fn check_no_job(&self, harness: Harness) -> Result<()> {
+        self.idle(harness).map(drop)
+    }
+
     pub fn remove(&self, harness: Harness) -> Result<()> {
         let mut jobs = self.idle(harness)?;
         let active = self.try_lock(harness)?;
@@ -389,8 +415,14 @@ impl InstallStore {
 
     /// [`Self::recover`] for every harness, once, after this process took over the data
     /// folder from an earlier instance. An install that already runs keeps its files.
-    pub(crate) fn recover_at_start(&self) {
-        for harness in [Harness::ClaudeCode, Harness::Antigravity] {
+    ///
+    /// OpenCode's servers outlive the instance that started them, so its versions are cleaned
+    /// up only when `opencode` says that each running server's version has its pin again.
+    pub(crate) fn recover_at_start(&self, opencode: bool) {
+        for harness in [Harness::ClaudeCode, Harness::Antigravity]
+            .into_iter()
+            .chain(opencode.then_some(Harness::OpenCode))
+        {
             match self.recover(harness) {
                 Err(error) if error.kind != ErrorCode::Busy => {
                     tracing::warn!(?harness, %error,
@@ -521,6 +553,8 @@ impl Drop for VersionPin {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod by_hand;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod download_tests;
 #[cfg(test)]

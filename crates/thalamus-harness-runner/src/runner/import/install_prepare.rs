@@ -236,6 +236,14 @@ pub async fn serve_from(
     let dest = Destination::preparing(root, &request.source, &id);
     let native = &request.source.session;
     let gate = Gate::take(runner, dest.harness, native)?;
+    if let Err(missing) = runner.check_import_program(dest.harness).await {
+        // A repeat of a request that was answered before the program went gets its answer.
+        let answered = runner
+            .store
+            .read("", |tx| replayed(tx.tx, &request.request_key, &digest))
+            .map_err(internal)?;
+        return answered.unwrap_or(Err(missing));
+    }
     let now = runner.now();
     let begun = runner
         .store
@@ -305,6 +313,14 @@ pub async fn serve_from(
     reply
 }
 
+/// The stored reply to this same request, if it was answered already.
+fn replayed(conn: &Connection, key: &str, digest: &str) -> rusqlite::Result<Option<Reply>> {
+    if store::key_conflicts(conn, PREPARE, key, digest)? {
+        return Ok(Some(Err(super::key_conflict())));
+    }
+    stored_reply(conn, PREPARE, key)
+}
+
 fn begin(
     conn: &Connection,
     request: &Prepare,
@@ -314,10 +330,7 @@ fn begin(
     now: u64,
 ) -> rusqlite::Result<Begin> {
     let key = &request.request_key;
-    if store::key_conflicts(conn, PREPARE, key, digest)? {
-        return Ok(Begin::Answer(Err(super::key_conflict())));
-    }
-    if let Some(reply) = stored_reply(conn, PREPARE, key)? {
+    if let Some(reply) = replayed(conn, key, digest)? {
         return Ok(Begin::Answer(reply));
     }
     let native = &request.source.session;

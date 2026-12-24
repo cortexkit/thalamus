@@ -29,7 +29,7 @@ pub(crate) async fn stop(
 ) {
     let dir = thalamus_holder::holders_dir(root);
     let mut disabled = Vec::new();
-    if config.opencode2.is_none() {
+    if !config.hosts_opencode2() {
         let id = crate::opencode2::held::HOST_ID;
         disabled.push((
             id.to_owned(),

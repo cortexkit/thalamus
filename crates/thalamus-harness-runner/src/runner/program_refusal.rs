@@ -50,6 +50,11 @@ impl NoProgram {
         json!({"ok": false, "error": refusal.code, "message": refusal.message, "detail": refusal.detail})
     }
 
+    /// Whether `reply` is a [`Self::launch_reply`].
+    pub fn is_launch_reply(reply: &Value) -> bool {
+        Self::from_launch(reply).is_some()
+    }
+
     pub(super) fn from_launch(reply: &Value) -> Option<Refusal> {
         let code = reply["error"].as_str()?;
         matches!(code, HARNESS_NOT_INSTALLED | HARNESS_BROKEN).then(|| {
@@ -97,6 +102,60 @@ impl Runner {
         }
     }
 
+    /// Refuse an import into `harness` when none of its programs can run. An import records
+    /// nothing before it asks, so the same request goes on once the program is installed.
+    pub(super) async fn check_import_program(&self, harness: &str) -> Result<(), Refusal> {
+        let Some(check) = self
+            .host_for_harness(harness)
+            .ok()
+            .and_then(|host| host.program_refusal(None))
+        else {
+            return Ok(());
+        };
+        match check.await {
+            Some(missing) => Err(refused("", harness, &missing)),
+            None => Ok(()),
+        }
+    }
+
+    /// `refusal` of a request about the session `binding` names, or the reason behind it: a
+    /// host whose chats are read through its program can't answer while none is installed.
+    pub(super) async fn explain_missing_program(
+        &self,
+        binding: &super::Binding,
+        refusal: Refusal,
+    ) -> Refusal {
+        let session = binding
+            .session_ref()
+            .ok()
+            .and_then(|reference| Some((self.session(&reference).ok()??, reference)));
+        let Some((session, reference)) = session else {
+            return refusal;
+        };
+        let Ok(host) = self.host_for(&session) else {
+            return refusal;
+        };
+        if !host.reads_through_program() {
+            return refusal;
+        }
+        let Some(check) = host.program_refusal(Some(&session.key)) else {
+            return refusal;
+        };
+        match check.await {
+            Some(missing) => refused(&reference, &session.harness, &missing),
+            None => refusal,
+        }
+    }
+
+    /// Whether an import of a chat is under way.
+    pub fn imports_under_way(&self) -> bool {
+        !self
+            .import_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
+    }
+
     /// [`Self::check_program`] for a side question on `session`, which holds no lock.
     pub(super) async fn check_fork_program(&self, session: &SessionRecord) -> Result<(), Refusal> {
         let host = self.host_for(session)?;
@@ -112,6 +171,11 @@ impl Runner {
             None => Ok(()),
         }
     }
+}
+
+/// Whether `refusal` can come from a host that didn't answer.
+pub(super) fn host_may_be_missing(refusal: &Refusal) -> bool {
+    refusal.code == cortexkit_role_llm_runner::errors::TRANSIENT
 }
 
 fn refused(session: &str, harness: &str, missing: &NoProgram) -> Refusal {

@@ -284,7 +284,7 @@ fn configured_opencode2(root: &Path) -> String {
 /// `root`, recording launch digest `launch` and plugin digest `plugin`, its holder this
 /// test's own process, so nothing proves it gone. Nothing answers at its control endpoint,
 /// so a start judges it from this record. Answers the holders folder and the record.
-fn live_opencode2_holder(
+pub(crate) fn live_opencode2_holder(
     root: &Path,
     launch: &str,
     plugin: &str,
@@ -345,11 +345,8 @@ fn a_same_build_restart_predicts_a_sign_in_only_update_will_keep_the_server() {
     config["opencode2"]["loader"] = json!(root.join("plugin"));
     config["opencode2"]["hosts"] = json!({"plugins": [a]});
     std::fs::write(&config_path, config.to_string()).unwrap();
-    let (_, facts) = crate::opencode2::auth_plugins::expectation(
-        root,
-        crate::config::tests::at(root).opencode2.as_ref(),
-    )
-    .unwrap();
+    let (_, facts) =
+        crate::opencode2::auth_plugins::expectation(root, &crate::config::tests::at(root)).unwrap();
     let original_digest = launch_digest(&facts);
     let (dir, record) = live_opencode2_holder(root, &original_digest, &plugin);
     // The previous start adopted this server and recorded its launch facts.
@@ -728,4 +725,75 @@ fn a_joined_user_environment_change_drains_the_held_server_without_a_loader() {
         crate::wire::start_compat(root, crate::config::tests::at(root)).verdict(&replaced),
         Verdict::Adopt
     );
+}
+
+/// A module update that changes this digest replaces the server of every computer that has a
+/// deployment file, and with it every OpenCode chat's running turn. Both values were
+/// recorded from the build before OpenCode could run without such a file.
+#[test]
+fn a_deployment_file_gives_the_launch_it_always_gave() {
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().canonicalize().unwrap();
+    let file = |name: &str, text: &str| {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    file("opencode", "program");
+    file("plugin/index.ts", "plugin");
+    file("loader/index.ts", "loader");
+    let plugins = [
+        "anthropic-auth",
+        "openai-auth",
+        "claustrum-auth",
+        "antigravity-auth",
+    ];
+    for plugin in plugins {
+        file(&format!("{plugin}/index.js"), plugin);
+    }
+    let login = |provider: &str, method: &str, plugin: &str| json!({"provider": provider, "method": method, "plugin": plugin});
+    let config = json!({"format": 2, "opencode2": {
+        "executable": root.join("opencode"),
+        "plugin": root.join("plugin"),
+        "loader": root.join("loader"),
+        "providers": {"provider": {
+            "google": {"options": {"headerTimeout": 660000}},
+            "openai": {"options": {"chunkTimeout": 300000}},
+        }},
+        "hosts": {
+            "plugins": plugins.map(|plugin| root.join(plugin)),
+            "cache_policy": ["openai", "anthropic"],
+            "env": {
+                "OPENCODE_ANTIGRAVITY_AUTH_VAULT_DIR": root.join("state/antigravity-auth"),
+                "OPENCODE_MODELS_PATH": root.join("models.json"),
+            },
+            "logins": [
+                login("anthropic", "native-claude-vault", "anthropic-auth"),
+                login("openai", "openai-auth-vault", "openai-auth"),
+                login("google", "antigravity-vault", "antigravity-auth"),
+                login("deepseek", "claustrum-auth", "claustrum-auth"),
+            ],
+        },
+    }});
+    file("config.json", &config.to_string());
+    file(
+        "user.jsonc",
+        r#"{"opencode2":{"worker_server":true,"env":{"A_PERSONS_SETTING":"on"}}}"#,
+    );
+    let config = crate::config::tests::at(&root);
+    let facts = crate::opencode2::launch_facts(config.opencode2.as_ref().unwrap(), true).unwrap();
+    let facts = facts
+        .to_string()
+        .replace(root.to_str().unwrap(), "/computer");
+    assert_eq!(
+        launch_digest(&serde_json::from_str(&facts).unwrap()),
+        "sha256:021d75ce28338345fd51584ab3fc7d34fbba7d9b496a1d49ad2b2b4777c1ff35",
+        "{facts}"
+    );
+    let digests = expected(&root, config);
+    assert_eq!(
+        digests["opencode2"].plugin,
+        "sha256:7e71a24f4961c5496e8c32b5a99cf70a683d402346dbd52b472cd6d860aa15c9"
+    );
+    assert_eq!(digests["opencode2"], digests["opencode2-workers"]);
 }

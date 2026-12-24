@@ -114,6 +114,7 @@ pub(super) fn check(
             [
                 (config.finds_claude_code, DiscoverableHarness::ClaudeCode),
                 (config.finds_antigravity, DiscoverableHarness::Antigravity),
+                (config.finds_opencode2, DiscoverableHarness::OpenCode),
             ]
         })
         .filter(|(finds, _)| *finds)
@@ -143,7 +144,10 @@ pub(super) fn report_missing(
         .iter()
         .filter(|(_, here)| !here)
         .map(|(harness, _)| *harness)
-        .partition(|harness| sign_ins.is_some_and(|sign_ins| sign_ins.need(*harness)));
+        .partition(|harness| {
+            sign_ins.is_some_and(|sign_ins| sign_ins.need(*harness))
+                || *harness == DiscoverableHarness::OpenCode && has_opencode_chats(paths.root())
+        });
     for harness in &needed {
         let id = match harness {
             DiscoverableHarness::ClaudeCode => "harness.claude_code_needed",
@@ -163,6 +167,11 @@ pub(super) fn report_missing(
         deployment_finding(out, &paths.root().join("config.json"), "deployment.none");
     } else {
         let mut missing = Targets::default();
+        // Nobody chooses OpenCode for new work, so it is named only when something needs it.
+        let unneeded: Vec<_> = unneeded
+            .into_iter()
+            .filter(|harness| *harness != DiscoverableHarness::OpenCode)
+            .collect();
         for harness in &unneeded {
             missing.push([("harness", code(Harness::from(*harness).as_str()))]);
         }
@@ -184,14 +193,18 @@ fn sign_ins(paths: &Paths) -> Option<SignIns> {
 
 /// Whether an agent program that only the install file can name ever ran under data folder
 /// `root`. Each one keeps its chats in a folder of its own, made when it first starts.
-/// Without any of them, a missing install file means that none was set up, not that the
-/// file was lost. Claude Code and Antigravity are found without the file, so their folders
-/// say nothing.
+/// Without it, a missing install file means that none was set up, not that the file was
+/// lost. The other programs are found without the file, so their folders say nothing.
 fn ran_agents(root: &Path) -> bool {
-    ["opencode2-server", "opencode2-worker-server", "pi-sessions"]
-        .iter()
-        .any(|folder| {
-            std::fs::read_dir(root.join(folder)).is_ok_and(|mut entries| entries.next().is_some())
+    std::fs::read_dir(root.join("pi-sessions")).is_ok_and(|mut entries| entries.next().is_some())
+}
+
+fn has_opencode_chats(root: &Path) -> bool {
+    use crate::{opencode2::stored_media::database, runner::host::ServerRole};
+    [ServerRole::Heads, ServerRole::Workers]
+        .into_iter()
+        .any(|role| {
+            super::store::opencode_chats(&database(&root.join(role.handle_id()).to_string_lossy()))
         })
 }
 

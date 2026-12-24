@@ -206,7 +206,7 @@ async fn an_executable_change_cannot_launch_when_the_database_copy_fails() {
     assert!(!marker.exists());
     assert!(server.is_none());
     fs::remove_dir(output).unwrap();
-    host.database_backup()(version).unwrap();
+    host.database_backup(&host.config)(version).unwrap();
     assert_eq!(
         fs::read(data.join(format!("{BACKUP_PREFIX}{version}"))).unwrap(),
         b"old database"

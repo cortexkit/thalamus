@@ -66,13 +66,26 @@ impl Drop for Activity {
 pub(crate) struct CallClient {
     client: Arc<Client>,
     _activity: Option<Activity>,
+    _call: Call,
+}
+
+/// A use of a server that a removal of its program must not cut off.
+pub(crate) struct Call(#[allow(dead_code)] Arc<()>);
+
+// By state folder, like the endpoints: content readers know nothing else of a server.
+static CALLS: Mutex<BTreeMap<String, Arc<()>>> = Mutex::new(BTreeMap::new());
+
+pub(crate) fn call_on(server: &str) -> Call {
+    let mut calls = CALLS.lock().unwrap();
+    Call(calls.entry(server.to_owned()).or_default().clone())
 }
 
 impl CallClient {
-    pub(crate) fn new(client: Arc<Client>, activity: Option<Activity>) -> Self {
+    pub(crate) fn new(client: Arc<Client>, activity: Option<Activity>, call: Call) -> Self {
         Self {
             client,
             _activity: activity,
+            _call: call,
         }
     }
 }
@@ -170,6 +183,13 @@ impl Opencode2Host {
         Some(Activity(idle.clock.clone()))
     }
 
+    pub(super) fn calls_under_way(&self) -> bool {
+        let calls = CALLS.lock().unwrap();
+        calls
+            .get(&self.server_key())
+            .is_some_and(|calls| Arc::strong_count(calls) > 1)
+    }
+
     pub(super) fn reset_idle(&self) {
         if let Some(idle) = &self.idle {
             idle.clock.lock().unwrap().since = Some(Instant::now());
@@ -258,9 +278,11 @@ impl Opencode2Host {
             return;
         }
         self.stop_server(&mut server);
-        self.mark_dormant();
         match self.gone_within(self.stop_within()).await {
-            Ok(()) => self.delete_holder_secret().await,
+            Ok(()) => {
+                self.delete_holder_secret().await;
+                self.mark_dormant();
+            }
             Err(why) => {
                 self.mark_unknown(format!("the idle workers holder {why} after its stop"));
             }

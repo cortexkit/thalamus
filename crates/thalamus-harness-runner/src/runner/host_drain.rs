@@ -338,6 +338,12 @@ impl Runner {
         })
     }
 
+    /// Whether `host` has a turn running or a message waiting to be sent, drain or not.
+    pub fn host_has_work(&self, host: &HeldHost) -> Result<bool, Error> {
+        let work = self.drain_work(host)?;
+        Ok(work.running_turns != 0 || work.held_sends != 0)
+    }
+
     pub fn stopping_for_host_update(&self, name: &str, bound: bool) {
         let mut drains = self.host_drains.0.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(drain) = drains
