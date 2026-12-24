@@ -937,7 +937,7 @@ fn a_photo_without_words_pairs_with_its_step_and_takes_no_number() {
         let keep = json!([{"item": "entry", "ordinal": 1, "mid": "step-0",
             "parts": [{"id": "0", "tag": 4, "prefix": true}]}]);
         let kept = plan(keep.clone(), json!({}), Some("step-0"));
-        assert_eq!(sent(&kept), [wrapped.clone()]);
+        assert_eq!(sent(&kept), std::slice::from_ref(&wrapped));
         let dropped = plan(keep, json!({"step-0": ["0"]}), Some("step-0"));
         assert!(sent(&dropped).is_empty(), "an empty message goes out");
     }

@@ -2621,7 +2621,7 @@ struct Refusal {
 
 /// Why a request found no connection to the provider.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Unreached {
+pub enum Unreached {
     NoConnection,
     Certificate(crate::runner::certificate::Fault),
 }
