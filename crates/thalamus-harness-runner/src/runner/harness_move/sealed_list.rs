@@ -14,6 +14,7 @@ use crate::neutral::{self, mapping::map_numbered_rows, Known};
 use crate::runner::closed::Bodies;
 use crate::runner::thinking;
 use crate::runner_snapshot::display::Delivery;
+use cortexkit_compaction_view::clean::clean_reply;
 use cortexkit_role_compaction::move_list::{
     EntryRef, MoveList, MoveRow, SourceAttachment, SourceEntry, SourcePart,
 };
@@ -851,9 +852,10 @@ fn known(rows: &[Value], facts: BTreeMap<String, Vec<Delivery>>, owner: Option<&
     };
     let mut delivered = Vec::new();
     for (mid, sends) in facts {
-        for send in sends {
+        for (at, send) in sends.into_iter().enumerate() {
             known.sent.insert(mid.clone());
-            if let Some(agent) = send.marks.speaks_for {
+            // As everywhere, a message of several sends has the first one's mark or none.
+            if let Some(agent) = send.marks.speaks_for.filter(|_| at == 0) {
                 known.speaks_for.insert(mid.clone(), agent);
             }
             delivered.push(crate::runner::store::DeliveredMessage {
@@ -1031,12 +1033,14 @@ impl OriginPart {
     /// Whether destination part `to` says what this part says. `listed` is the list's row
     /// for this part.
     fn became(&self, to: &Part, listed: &SourcePart) -> bool {
+        // A model puts its `§N§` number in front of a reply. One side can have the reply as it
+        // was written, and the other without the number.
         let holds = |text: &str| {
             self.words.as_deref().is_none_or(|words| {
                 text.contains(words)
-                    || cortexkit_compaction_view::clean::clean_reply(text)
+                    || clean_reply(text)
                         .text
-                        .contains(words)
+                        .contains(clean_reply(words).text.as_str())
             })
         };
         match (&self.body, &to.body) {
@@ -1078,5 +1082,33 @@ impl OriginPart {
             (Kind::Other, PartBody::Text { .. } | PartBody::File(_)) => true,
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Antigravity's own messages have a reply with the number that the model wrote. Claude
+    /// Code's mapping takes the number off.
+    #[test]
+    fn a_reply_became_the_same_reply_with_or_without_its_number() {
+        let became = |from: &str, to: &str| {
+            let part = OriginPart {
+                id: "0".into(),
+                body: Kind::Text,
+                words: words(from),
+                attachments: Vec::new(),
+            };
+            let body = PartBody::Text { text: to.into() };
+            part.became(
+                &Part::new("t0", body),
+                &SourcePart::new("0", vec!["t0".into()]),
+            )
+        };
+        assert!(became("§49562§ sent\n", "sent"));
+        assert!(became("sent", "§49562§ sent\n"));
+        assert!(became("§7§ Two lines\nof text", "§7§ Two lines\nof text"));
+        assert!(!became("§49562§ sent\n", "something else"));
     }
 }
