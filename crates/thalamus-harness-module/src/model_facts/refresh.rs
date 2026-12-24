@@ -241,7 +241,8 @@ fn args() -> Value {
     let prefixes = FACTS
         .iter()
         .map(|fact| fact.catalog)
-        .chain([super::ROUTE_REASONING_DEFAULT]);
+        .chain([super::ROUTE_REASONING_DEFAULT])
+        .chain(super::NEW_MODEL_FACTS.iter().map(|(fact, _)| *fact));
     json!({"fact_prefixes": prefixes.collect::<Vec<_>>()})
 }
 

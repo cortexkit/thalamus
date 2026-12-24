@@ -608,6 +608,12 @@ fn a_model_missing_from_the_base_gets_a_complete_row_and_a_listed_one_keeps_its_
             row.insert(key.clone(), value.clone());
         }
     }
+    // Fusiform answers only the facts it is asked for.
+    let asked = super::refresh::tests_args();
+    for (fact, _) in NEW_MODEL_FACTS {
+        let asked = asked["fact_prefixes"].as_array().unwrap();
+        assert!(asked.contains(&json!(fact)), "{fact}");
+    }
     let base = base();
     let rendered = snapshot.render_models(base.clone()).unwrap();
     let new = &rendered["openai"]["models"]["gpt-example-mini"];

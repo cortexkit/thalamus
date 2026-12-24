@@ -37,7 +37,10 @@ pub(crate) const OPENCODE: DiscoverableHarness = DiscoverableHarness::OpenCode;
 /// first start, the personal plans (Claude, ChatGPT, Antigravity) before the API keys. The
 /// enabled providers follow this order, and a running server with others is replaced, so
 /// changing it replaces every running server.
-const LOGINS: [(&str, &str, Plugin); 12] = [
+///
+/// The API-key providers are those that claustrum-auth supports on OpenCode 2, by the provider
+/// table in its repository. A key of any other provider has no plugin to put it on a request.
+const LOGINS: [(&str, &str, Plugin); 18] = [
     ("anthropic", "native-claude-vault", Plugin::Anthropic),
     ("openai", "openai-auth-vault", Plugin::OpenAi),
     ("google", "antigravity-vault", Plugin::Antigravity),
@@ -50,6 +53,12 @@ const LOGINS: [(&str, &str, Plugin); 12] = [
     ("google-platform", CLAUSTRUM_METHOD, Plugin::Claustrum),
     ("openai-platform", CLAUSTRUM_METHOD, Plugin::Claustrum),
     ("anthropic-platform", CLAUSTRUM_METHOD, Plugin::Claustrum),
+    ("fireworks-ai", CLAUSTRUM_METHOD, Plugin::Claustrum),
+    ("kimi-code-plan-global", CLAUSTRUM_METHOD, Plugin::Claustrum),
+    ("xai", CLAUSTRUM_METHOD, Plugin::Claustrum),
+    ("inception", CLAUSTRUM_METHOD, Plugin::Claustrum),
+    ("minimax-coding-plan", CLAUSTRUM_METHOD, Plugin::Claustrum),
+    ("synthetic", CLAUSTRUM_METHOD, Plugin::Claustrum),
 ];
 
 const CLAUSTRUM_METHOD: &str = "claustrum-auth";

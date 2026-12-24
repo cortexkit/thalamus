@@ -286,7 +286,7 @@ fn interval(period: Duration) -> tokio::time::Interval {
 const ANTHROPIC: &str = "anthropic";
 
 /// Providers whose every catalog model OpenCode 2 can drive here.
-const WHOLE_PROVIDERS: [&str; 8] = [
+const WHOLE_PROVIDERS: [&str; 15] = [
     OPENAI_PLATFORM,
     ANTHROPIC_PLATFORM,
     "anthropic",
@@ -295,10 +295,17 @@ const WHOLE_PROVIDERS: [&str; 8] = [
     "cerebras",
     "openrouter",
     "ollama-cloud",
+    "fireworks-ai",
+    "kimi-code-plan-global",
+    "meta",
+    "xai",
+    "inception",
+    "minimax-coding-plan",
+    "synthetic",
 ];
 
 /// Whether `provider` can have any model served here. The catalog read needn't wait
-/// for an enabled provider whose models are never served, such as `meta`.
+/// for an enabled provider whose models are never served, such as `opencode`.
 fn may_serve(provider: &str) -> bool {
     WHOLE_PROVIDERS.contains(&provider)
         || matches!(

@@ -278,8 +278,8 @@ minute for the plugins. If they can't be downloaded, it is refused as `transient
 download is tried again. `harness.remove` deletes the plugins and the copy and ends the need;
 the person's own program stays.
 
-The providers are those of the module's twelve built-in logins, whichever sign-ins the vault
-holds. A list in the settings replaces this one as a whole.
+The providers are those of the module's built-in logins: Claude, ChatGPT and Google, and every
+API-key provider that claustrum-auth supports on OpenCode 2, whichever sign-ins the vault holds. A list in the settings replaces this one as a whole.
 
 OpenCode's own provider, `opencode`, is never declared in the served list, also when a list
 in the settings names it: without a key, its free models answer only requests with OpenCode's

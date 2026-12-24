@@ -85,6 +85,15 @@ pub const ALIASES: &[Alias] = &[
         fleet: "google",
         local: GOOGLE_PLATFORM,
     },
+    // Pi's own names. OpenCode 2 lists both providers under their fleet names.
+    Alias {
+        fleet: "fireworks-ai",
+        local: "fireworks",
+    },
+    Alias {
+        fleet: "kimi-code-plan-global",
+        local: "kimi-coding",
+    },
 ];
 
 /// The wire API a `google` model run with a Gemini API key uses: Google's own Gemini API
@@ -266,6 +275,18 @@ mod tests {
             ),
             "google"
         );
+        // Pi names two API-key providers otherwise. A harness that lists the fleet name uses it.
+        for (fleet, local) in [
+            ("fireworks-ai", "fireworks"),
+            ("kimi-code-plan-global", "kimi-coding"),
+        ] {
+            assert_eq!(fleet_provider(local), fleet);
+            for listed in [fleet, local] {
+                let rows = [(listed, "a")];
+                let listed_by = listing(&rows, "a");
+                assert_eq!(native_provider(fleet, "a", Some(&listed_by), None), listed);
+            }
+        }
         // A ChatGPT model takes the ChatGPT provider unless seen running under `openai`.
         assert_eq!(native_provider("openai", "a", None, None), "openai-codex");
         assert_eq!(
