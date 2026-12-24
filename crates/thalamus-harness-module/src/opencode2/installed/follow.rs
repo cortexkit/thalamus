@@ -158,6 +158,23 @@ impl Opencode2Host {
         }
     }
 
+    /// Wait until nothing keeps the installed versions any more. A holder's process keeps one
+    /// until it has exited, which is a moment after its server's end is proven, and the
+    /// removal would be refused for that with both servers stopped already.
+    async fn await_released(&self) {
+        let Some(source) = &self.installed else {
+            return;
+        };
+        let store = source.programs.store();
+        let deadline = tokio::time::Instant::now() + self.stop_within();
+        while store.check_no_job(OPENCODE).is_ok()
+            && store.check_remove_busy(OPENCODE).is_err()
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
     /// Whether a removal would cut something off: a turn, a message waiting to be sent, a
     /// side question, an import or a read.
     pub(crate) fn in_use(&self) -> bool {
@@ -238,6 +255,7 @@ impl Opencode2Host {
         }
         drop((heads, workers));
         self.servers().for_each(Self::release_installed);
+        self.await_released().await;
         Ok(let_go)
     }
 }

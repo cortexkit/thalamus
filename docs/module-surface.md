@@ -265,6 +265,12 @@ whichever sign-ins the vault holds, and last `opencode`, OpenCode's own provider
 no login. Only its free models (`*-free`) are declared in the served list, and they run
 without any sign-in. A list in the settings replaces this one as a whole.
 
+A newer installed version, also one that changes only the sign-in plugins, replaces a
+running server once its turns are over; the running one keeps its files until then. A
+removal is refused as `busy` while a turn, a waiting message, a side question, an import or
+a read uses OpenCode. Otherwise it stops both servers first. The chats stay: until OpenCode
+is installed again, sends and reads that need it are refused with `harness_not_installed`.
+
 `opencode2.worker_server` defaults to `true`. While it is enabled, a first send with a
 non-head scope stamp can start a new session on the workers server. Explicit
 `harness.host_start` operations still use the heads server. Existing sessions keep

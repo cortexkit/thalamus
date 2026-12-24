@@ -363,7 +363,7 @@ active vault gateway account that serves Anthropic models. It excludes Opus and 
 5.6 until the executable reports Claude Code 2.1.354 or later. A harness left out of
 the answer is not read yet; an empty list means it serves nothing. For OpenCode 2, after its plugins
 settle, the runner waits up to a minute for all enabled, supported providers to list
-models. It can publish a partial list at that point if a catalog read succeeded, or
+models, except a provider whose sign-in plugin the vault holds no login for. It can publish a partial list at that point if a catalog read succeeded, or
 retry a failed read later. The answer's `generation` changes whenever a list does. A
 describe without the flag is unchanged.
 

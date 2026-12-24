@@ -552,7 +552,20 @@ async fn real_opencode2_chat_goes_on_once_it_is_installed_updated_and_removed() 
         .await;
 
     // It goes, and the chat stays.
-    computer.remove().await.unwrap();
+    computer
+        .until(
+            "the removal waits only for reads of the last turn",
+            async || match computer.remove().await {
+                Ok(()) => true,
+                Err(refusal) => {
+                    assert_eq!(refusal.code, "busy", "{refusal:?}");
+                    let kept = computer.pid().await.is_some();
+                    assert!(kept, "refused after the server was stopped");
+                    false
+                }
+            },
+        )
+        .await;
     assert!(!computer.root.join("harnesses/opencode/2.6.7+2").exists());
     assert_eq!(computer.pid().await, None);
     let fourth = send("fourth", "Still there?", FREE);
@@ -562,12 +575,9 @@ async fn real_opencode2_chat_goes_on_once_it_is_installed_updated_and_removed() 
             .await
             .unwrap_err(),
     );
-    not_installed(
-        computer
-            .call(&binding, "session.history", json!({}))
-            .await
-            .unwrap_err(),
-    );
+    // What was said can still be read.
+    let left = computer.call(&binding, "session.history", json!({}));
+    assert!(left.await.unwrap().to_string().contains("And now?"));
     computer
         .until("nothing is served any more", async || {
             computer.serves().await == json!([])
