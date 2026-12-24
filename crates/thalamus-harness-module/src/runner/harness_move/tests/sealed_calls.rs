@@ -1326,7 +1326,8 @@ async fn a_chat_moves_to_antigravity_and_reads_its_old_messages_there() {
     );
 }
 
-/// Without a restart the freeze knows how large the last request was.
+/// The freeze knows how large the last request was, and that it went out under the view that
+/// applies, also when the module was restarted since the chat's last turn.
 #[tokio::test]
 async fn the_freeze_says_whether_the_messages_in_use_fit() {
     let shape = Shape::Opencode2;
@@ -1338,16 +1339,22 @@ async fn the_freeze_says_whether_the_messages_in_use_fit() {
         (None, true, false),
         (Some(1_000_000), false, false),
     ] {
-        let (_world, mut rig) = usual(shape).await;
-        if stepped {
-            rig.step(&system, &tools).await;
-            rig.reply();
-            rig.index();
+        for restarted in [false, true] {
+            let (world, mut rig) = usual(shape).await;
+            if stepped {
+                rig.step(&system, &tools).await;
+                rig.reply();
+                rig.index();
+            }
+            if restarted {
+                rig.runner = world.runner();
+            }
+            let owner = owner_of(&rig);
+            let request = freeze_request("one", "k", CLAUDE_CODE, limit);
+            let answer = until_idle(&rig.runner, &owner, request).await.unwrap();
+            let case = format!("{limit:?} stepped {stepped} restarted {restarted}");
+            assert_eq!(answer["sealed"]["fits"], fits, "{case}");
         }
-        let owner = owner_of(&rig);
-        let request = freeze_request("one", "k", CLAUDE_CODE, limit);
-        let answer = until_idle(&rig.runner, &owner, request).await.unwrap();
-        assert_eq!(answer["sealed"]["fits"], fits, "{limit:?} {stepped}");
     }
 }
 

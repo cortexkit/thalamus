@@ -700,10 +700,13 @@ impl Runner {
         let (Some(limit), Some(compaction)) = (limit, self.compaction()) else {
             return Ok(false);
         };
-        let views = compaction.sessions.views(reference).map_err(unavailable)?;
-        let Some(view) = views.applied.as_ref().filter(|_| views.pending.is_none()) else {
+        if !compaction
+            .sessions
+            .last_request_under_applied(reference)
+            .map_err(unavailable)?
+        {
             return Ok(false);
-        };
+        }
         let history = self.closed_history(reference).await?;
         let last = history.last();
         for back in 0..REPLIES_BACK.min(last) {
@@ -721,10 +724,7 @@ impl Runner {
                 .usage
                 .as_ref()
                 .and_then(|usage| usage.prompt_tokens);
-            let under = compaction
-                .sessions
-                .request_view(reference, message.entry.ordinal);
-            return Ok(size.is_some_and(|size| size <= limit) && under == Some(view.version));
+            return Ok(size.is_some_and(|size| size <= limit));
         }
         Ok(false)
     }

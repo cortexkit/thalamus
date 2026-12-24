@@ -637,10 +637,17 @@ pub struct Compaction {
 }
 
 impl Compaction {
-    /// The version of the view that the request behind the reply at `ordinal` was rendered
-    /// with, 0 for none. `None` when this process didn't answer that request's step.
-    pub(crate) fn request_view(&self, session_ref: &str, ordinal: u64) -> Option<u64> {
-        self.steps.of(session_ref).view_of(ordinal)
+    /// Whether the session's latest model request was rendered under the view applied now, and
+    /// no newer view waits. Read from the store, so it's known after a restart as well.
+    pub(crate) fn last_request_under_applied(&self, session_ref: &str) -> Result<bool, String> {
+        let stored = self.read(session_ref)?;
+        let applied = stored.views.applied_name();
+        Ok(applied.is_some()
+            && stored.views.pending.is_none()
+            && stored
+                .requests
+                .last()
+                .is_some_and(|last| last.view == applied))
     }
 
     pub fn new(store: CompactionStore) -> Self {
