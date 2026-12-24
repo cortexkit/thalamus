@@ -365,7 +365,9 @@ async fn import_page_reads_install_bytes_with_no_session_route() {
             "transient"
         );
     }
-    let route = admit(LIST_PAGE, Some(&mc), true, Some(&chat.binding)).unwrap();
+    let mut session = chat.binding.clone();
+    session.principal = Some(mc.clone());
+    let route = admit(LIST_PAGE, Some(&mc), true, Some(&session)).unwrap();
     assert_eq!(
         serve_route(&chat.f.runner, route, request("imp_test", 0).as_bytes())
             .await
