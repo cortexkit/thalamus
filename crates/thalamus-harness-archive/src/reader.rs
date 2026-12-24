@@ -8,6 +8,7 @@
 //! The library's file access is synchronous under its async interface, like the writer's.
 
 mod display;
+mod formats;
 mod native;
 mod read;
 
@@ -30,6 +31,7 @@ use serde_json::Value;
 use crate::store::Files;
 use crate::stored::decode;
 pub use display::display_row;
+pub use formats::{part_formats, readable_formats, written_formats};
 pub use read::{part_name, read_row};
 
 use crate::{

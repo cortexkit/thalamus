@@ -3378,12 +3378,12 @@ impl Runner {
         } else {
             cortexkit_role_llm_runner::read::HeadInput::new("unknown")
         };
-        Ok(json!(self.project_head(
-            binding,
-            &session_ref,
-            &current,
-            input
-        )?))
+        let head = self.project_head(binding, &session_ref, &current, input)?;
+        drop(_guard.take());
+        Ok(json!(match self.sealed_formats(&session_ref).await {
+            Some(formats) => head.with_sealed_formats(formats),
+            None => head,
+        }))
     }
 
     /// Project the current runner facts while holding the session lock, without

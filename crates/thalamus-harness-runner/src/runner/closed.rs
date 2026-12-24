@@ -2,6 +2,7 @@
 //! messages in use that a change of harness carries.
 
 pub mod files;
+pub(in crate::runner) mod formats;
 mod native;
 pub(in crate::runner) mod read;
 pub mod seal;

@@ -953,6 +953,28 @@ struct Moved {
     view: View,
 }
 
+/// A coordinator offers a move by the chat's own names, before anything stops, and compares them
+/// again once the chat is frozen.
+async fn says_its_formats(runner: &Runner, owner: &Binding, before: &Value, frozen: &Value) {
+    use cortexkit_role_llm_runner::sealed::{
+        check_formats, missing_format, Formats, SealedHistory,
+    };
+    let describe = call(runner, owner, "role.describe", json!({}))
+        .await
+        .unwrap();
+    let member: SealedHistory = serde_json::from_value(describe["sealed_history"].clone()).unwrap();
+    let needed: Formats = serde_json::from_value(before["sealed_formats"].clone()).unwrap();
+    check_formats(&needed).unwrap();
+    assert_eq!(
+        missing_format(Some(&needed), member.formats.as_ref()),
+        Ok(())
+    );
+    assert_eq!(frozen["sealed"]["formats"], before["sealed_formats"]);
+    for part in frozen["sealed"]["parts"].as_array().unwrap() {
+        assert!(needed.contains_key(part["store"].as_str().unwrap()));
+    }
+}
+
 /// Freeze, export, import and start, each on a runner of its own.
 async fn move_chat(world: &mut World, rig: &mut Rig, move_id: &str, to: &str) -> Moved {
     move_chat_cut(world, rig, move_id, to, FirstCut::Translated).await
@@ -966,7 +988,10 @@ async fn move_chat_cut(
     first_cut: FirstCut,
 ) -> Moved {
     let owner = owner_of(rig);
+    let before = call(&rig.runner, &owner, "session.head", json!({}));
+    let before = before.await.unwrap();
     let frozen = freeze(&rig.runner, &owner, move_id, to).await.unwrap();
+    says_its_formats(&rig.runner, &owner, &before, &frozen).await;
     rig.runner = world.runner();
     let again = freeze(&rig.runner, &owner, move_id, to).await.unwrap();
     assert_eq!(again, frozen, "the kept answer");

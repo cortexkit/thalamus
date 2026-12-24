@@ -499,7 +499,7 @@ impl Runner {
 
     /// Whether this deployment seals the chat. It can name the chats to start with. A chat that
     /// has a part goes on with it, whatever name a change of harness gave its session.
-    fn may_seal(&self, files: &ClosedFiles, reference: &str) -> Result<bool, Refusal> {
+    pub(super) fn may_seal(&self, files: &ClosedFiles, reference: &str) -> Result<bool, Refusal> {
         if self
             .session(reference)?
             .is_some_and(|session| files.starts(&session.session))

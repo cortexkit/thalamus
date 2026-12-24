@@ -537,6 +537,10 @@ impl Runner {
                 )),
             },
         };
+        let sealed = match (sealed, self.sealed_formats(reference).await) {
+            (Some(sealed), Some(formats)) => Some(sealed.with_formats(formats)),
+            (sealed, _) => sealed,
+        };
         let mut answer = FreezeAnswer::new(true, 0);
         answer.through = self.newest(reference).await?;
         answer.sealed.clone_from(&sealed);

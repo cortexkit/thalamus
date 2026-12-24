@@ -23,8 +23,8 @@ pub use broca_records::floor::{SESSIONS_FORMAT, SESSIONS_FORMAT_NAME};
 pub use broca_session_store::keys::DeploymentKey;
 pub use cortexkit_role_llm_runner::sealed::{SealedPart, SealedThrough};
 pub use reader::{
-    display_row, open_part, part_folders, part_name, read_row, ClosedMedium, ClosedRow, Numbered,
-    Reader,
+    display_row, open_part, part_folders, part_formats, part_name, read_row, readable_formats,
+    written_formats, ClosedMedium, ClosedRow, Numbered, Reader,
 };
 pub use store::{add_key, no_keys, PartName, Store, Writer, MAX_STEP_MESSAGES, REPLACED_KEPT_MS};
 pub use stored::normalize;

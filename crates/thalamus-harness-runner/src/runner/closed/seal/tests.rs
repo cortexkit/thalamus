@@ -258,6 +258,38 @@ async fn a_deployment_that_names_its_chats_seals_those_and_the_ones_with_a_part(
     ));
 }
 
+/// The names are said for a chat that can be sealed, whether or not it has a part yet. While they
+/// can't be read, nothing is said: a list that lacks one would let a move start that can't end.
+#[tokio::test]
+async fn a_chat_says_which_formats_it_needs_only_when_it_can_tell() {
+    let written = thalamus_harness_archive::written_formats();
+    let expected = Some([(HARNESSES.to_owned(), written)].into());
+    let mut chat = Sealed::new(6).await;
+    let key = chat.rig.key.clone();
+    assert_eq!(chat.rig.runner.sealed_formats(&key).await, expected);
+    chat.cut(10).await;
+    chat.seal().await;
+    assert_eq!(chat.rig.runner.sealed_formats(&key).await, expected);
+
+    chat.restart_naming(None);
+    chat.vault.0.store(true, Ordering::SeqCst);
+    assert_eq!(chat.rig.runner.sealed_formats(&key).await, None);
+    chat.vault.0.store(false, Ordering::SeqCst);
+    assert_eq!(chat.rig.runner.sealed_formats(&key).await, expected);
+
+    let files = part_folders(chat.folder.path(), HARNESSES).remove(0);
+    std::fs::remove_dir_all(files).unwrap();
+    // The names of a part are read once.
+    assert_eq!(chat.rig.runner.sealed_formats(&key).await, expected);
+    chat.restart_naming(None);
+    assert_eq!(chat.rig.runner.sealed_formats(&key).await, None);
+
+    let another = Some(BTreeSet::from(["another-chat".to_owned()]));
+    let never = Sealed::naming(6, another).await;
+    let runner = &never.rig.runner;
+    assert_eq!(runner.sealed_formats(&never.rig.key).await, None);
+}
+
 #[tokio::test]
 async fn a_new_view_starts_the_job_and_a_locked_vault_stops_no_chat() {
     let mut chat = Sealed::new(6).await;

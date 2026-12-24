@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use thalamus_harness_archive::{
-    no_keys, open_part, part_folders, ArchiveError, DeploymentKey, PartName, Reader, SealedPart,
-    Store, Writer, HARNESSES,
+    no_keys, open_part, part_folders, part_formats, ArchiveError, DeploymentKey, PartName, Reader,
+    SealedPart, Store, Writer, HARNESSES,
 };
 
 /// Reads the keys of sealed history from the vault into `ring`.
@@ -20,6 +20,8 @@ pub trait ClosedKeys: Send + Sync {
 
 /// How many readers are kept.
 const READERS: usize = 32;
+/// Of how many parts the format names are kept.
+const NAMED: usize = 1024;
 
 /// The parts of closed history on this computer: this module's own, which it also writes, and
 /// Model Runner's, which it only reads. Making this reads nothing.
@@ -31,6 +33,9 @@ pub struct ClosedFiles {
     /// The newest reader of each part, by the part's store and locator. A reader keeps the
     /// indexes that it has read.
     readers: Mutex<HashMap<(String, String), Arc<Reader>>>,
+    /// The format names of parts, by store, locator and position. A part at one position never
+    /// changes.
+    formats: Mutex<HashMap<[String; 3], Arc<[String]>>>,
     /// The chats to start sealing, by the harness's session name. `None` for all of them.
     only: Option<BTreeSet<String>>,
 }
@@ -44,6 +49,7 @@ impl ClosedFiles {
             store: Arc::new(Store::open(&own[0], no_keys())),
             keys,
             readers: Mutex::default(),
+            formats: Mutex::default(),
             only: None,
         }
     }
@@ -108,6 +114,39 @@ impl ClosedFiles {
         }
         kept.insert(name, reader.clone());
         Ok(reader)
+    }
+
+    /// The names of the formats that a reader of `part` needs. Reads one small file, the first
+    /// time.
+    pub(super) async fn formats(&self, part: &SealedPart) -> Result<Arc<[String]>, ArchiveError> {
+        let name = [&part.store, &part.locator, &part.position].map(Clone::clone);
+        let named = || self.formats.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(names) = named().get(&name) {
+            return Ok(names.clone());
+        }
+        self.writing_key().await?;
+        let names = match self.read_formats(part).await {
+            Err(ArchiveError::KeyUnavailable) => {
+                self.every_key().await?;
+                self.read_formats(part).await?
+            }
+            read => read?,
+        };
+        let mut named = named();
+        if named.len() >= NAMED {
+            named.clear();
+        }
+        named.insert(name, names.clone());
+        Ok(names)
+    }
+
+    async fn read_formats(&self, part: &SealedPart) -> Result<Arc<[String]>, ArchiveError> {
+        let (data, part, store) = (self.data.clone(), part.clone(), self.store.clone());
+        blocking(move || async move {
+            let names = part_formats(&data, store.keys(), &part).await?;
+            Ok(names.into())
+        })
+        .await
     }
 
     async fn open(&self, part: &SealedPart) -> Result<Arc<Reader>, ArchiveError> {

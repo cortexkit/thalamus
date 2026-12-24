@@ -30,8 +30,9 @@ use cortexkit_role_llm_runner::sealed::{check_parts, PartRef, SealedPart, Sealed
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use thalamus_harness_archive::{
-    display_row, no_keys, normalize, open_part, part_folders, read_row, ClosedMessage,
-    DeploymentKey, Medium, Numbered, Reader, Store, HARNESSES, MODEL_RUNNER,
+    display_row, no_keys, normalize, open_part, part_folders, part_formats, read_row,
+    readable_formats, written_formats, ClosedMessage, DeploymentKey, Medium, Numbered, Reader,
+    Store, HARNESSES, MODEL_RUNNER,
 };
 
 /// One-pixel GIF, made for these tests.
@@ -489,6 +490,44 @@ async fn number_of(reader: &Reader, tag: u64) -> (u64, String) {
     let entry = &row.closed.entry;
     let part = entry.parts.iter().find(|part| part.tag == Some(tag));
     (entry.ordinal, part.unwrap().id.clone())
+}
+
+/// Before a chat moves, both sides say the names of the formats: what its parts need, and what
+/// a runner can read.
+#[tokio::test]
+async fn a_part_names_the_formats_that_its_readers_need() {
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().join(HARNESSES);
+    let readable = readable_formats();
+    let limits: cortexkit_role_llm_runner::sealed::Formats = [HARNESSES, MODEL_RUNNER]
+        .map(|store| (store.to_owned(), readable.clone()))
+        .into();
+    cortexkit_role_llm_runner::sealed::check_formats(&limits).unwrap();
+
+    let own = seal(&data, &long_chat()).await;
+    let names = part_formats(&data, &key(), &own).await.unwrap();
+    assert_eq!(names, ["sealed-import/v1"]);
+    let written = written_formats();
+    assert!(written.iter().all(|name| readable.contains(name)));
+
+    let theirs = native_session(home.path(), 2).await;
+    let names = part_formats(&data, &key(), &theirs).await.unwrap();
+    println!("ZZ {names:?}");
+    assert!(
+        names.iter().all(|name| readable.contains(name)),
+        "{names:?}"
+    );
+
+    let refused = async |keys: &DeploymentKey, part: &SealedPart| {
+        part_formats(&data, keys, part).await.unwrap_err().reason()
+    };
+    assert_eq!(refused(&no_keys(), &own).await, "key_unavailable");
+    let mut another = own.clone();
+    another.incarnation = theirs.incarnation.clone();
+    assert_eq!(refused(&key(), &another).await, "mismatch");
+    let mut absent = own.clone();
+    absent.store = MODEL_RUNNER.to_owned();
+    assert_eq!(refused(&key(), &absent).await, "missing");
 }
 
 /// Model Runner's own session is read where it stands, from a folder that nobody may write to.

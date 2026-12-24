@@ -305,7 +305,10 @@ fn results(
 #[tokio::test]
 async fn a_generated_chat_comes_back_from_real_files() {
     let folder = tempfile::tempdir().unwrap();
-    let store = crate::Store::open(folder.path(), crate::DeploymentKey::new(1, &[5; 32]));
+    let data = folder.path().join(crate::HARNESSES);
+    let files = crate::part_folders(&data, crate::HARNESSES).remove(0);
+    let store = crate::Store::open(files, crate::DeploymentKey::new(1, &[5; 32]));
+    let written = crate::written_formats();
     let mut dice = Dice(0x2212_2026);
     let (mut same, mut cut, mut keyless) = (0, 0, 0);
     for round in 0..150 {
@@ -327,6 +330,10 @@ async fn a_generated_chat_comes_back_from_real_files() {
         }
         let part = writer.seal(1).await.unwrap();
         drop(writer);
+        let names = crate::part_formats(&data, store.keys(), &part);
+        for name in names.await.unwrap() {
+            assert!(written.contains(&name), "round {round}: {name}");
+        }
         let expected: Vec<_> = chat.into_iter().map(|m| normalize(m).unwrap()).collect();
         let last = expected.last().unwrap();
         let tags = expected.iter().flat_map(|m| m.entry.parts.iter());

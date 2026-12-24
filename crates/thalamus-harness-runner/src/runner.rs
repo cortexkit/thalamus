@@ -1474,7 +1474,9 @@ fn describe_sealed_history(description: &mut Value) {
     use cortexkit_role_llm_runner::harness_move::HarnessPair;
     use thalamus_harness_archive::{HARNESSES as STORE, MODEL_RUNNER};
     let reads = vec![STORE.to_owned(), MODEL_RUNNER.to_owned()];
+    let formats = closed::formats::readable(&reads);
     let member = cortexkit_role_llm_runner::sealed::SealedHistory::new(STORE, reads);
+    let member = member.with_formats(formats);
     description["sealed_history"] = json!(member);
     if let Some(moves) = description["harness_move"].as_object_mut() {
         for direction in ["exports", "imports"] {
