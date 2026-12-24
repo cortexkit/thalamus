@@ -41,7 +41,7 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
                                   'thalamus_closed_parts', 'thalamus_client_messages',
                                   'thalamus_pre_tool', 'thalamus_post_tool',
                                   'thalamus_step_pictures', 'thalamus_journal_position',
-                                  'thalamus_bring_back')
+                                  'thalamus_bring_back', 'thalamus_open_turn_notes')
          ORDER BY namespace, version",
     )
     .unwrap()
@@ -127,6 +127,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_step_pictures".into(), 1),
         ("thalamus_journal_position".into(), 1),
         ("thalamus_bring_back".into(), 1),
+        ("thalamus_open_turn_notes".into(), 1),
     ])
 }
 
@@ -173,6 +174,7 @@ fn recovery_index_covers_existing_calls_and_tracks_rollback_writes() {
                     | "thalamus_step_pictures"
                     | "thalamus_journal_position"
                     | "thalamus_bring_back"
+                    | "thalamus_open_turn_notes"
             ) {
                 thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
             }
@@ -647,6 +649,7 @@ fn a_previous_store_upgrades_to_an_indexed_delivery_retirement_lookup() {
     previous.remove("thalamus_step_pictures");
     previous.remove("thalamus_journal_position");
     previous.remove("thalamus_bring_back");
+    previous.remove("thalamus_open_turn_notes");
     for (name, chain) in crate::store_schema::CHAINS {
         if previous.contains_key(name) {
             thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
@@ -745,6 +748,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
                         | "harness_runner_media_boundary"
                         | "harness_runner_move_stream"
                         | "harness_runner_move_stream_id"
+                        | "harness_runner_open_turn_note"
                         | "harness_runner_payer_pending_run"
                         | "harness_runner_pending_import"
                         | "harness_runner_run_by_id"
@@ -778,6 +782,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_legacy_discard_attempted",
             "harness_runner_moved_message_client",
             "harness_runner_moved_message_send",
+            "harness_runner_open_turn_note",
             "harness_runner_post_tool_by_call",
             "harness_runner_routing_admissions_session",
             "harness_runner_run_by_id",

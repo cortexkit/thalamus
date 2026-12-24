@@ -545,36 +545,27 @@ impl Runner {
         reason: &str,
     ) -> Result<(), Error> {
         let _guard = self.lock(session_ref).await;
-        let mut sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.turn_note_sends())?;
+        let mut sends: Vec<SendRecord> = self
+            .store
+            .read(session_ref, |tx| tx.open_turn_notes_at(after_tool_use_id))?;
         let at = self.now();
-        let mut skipped = Vec::new();
-        for (index, send) in sends.iter_mut().enumerate() {
-            let Some(ordered) = send.ordered.as_mut() else {
-                continue;
-            };
-            let anchored = ordered
-                .tool_result
-                .as_ref()
-                .is_some_and(|landing| tool_use_id(landing) == after_tool_use_id);
-            if anchored && ordered.turn_note_skipped.is_none() {
-                ordered.turn_note_skipped = Some(Skip {
-                    reason: reason.to_owned(),
-                    at,
-                });
-                skipped.push(index);
-            }
-        }
-        if skipped.is_empty() {
+        if sends.is_empty() {
             return Ok(());
         }
+        for ordered in sends.iter_mut().filter_map(|send| send.ordered.as_mut()) {
+            ordered.turn_note_skipped = Some(Skip {
+                reason: reason.to_owned(),
+                at,
+            });
+        }
         self.store.write(session_ref, |tx| {
-            for index in &skipped {
-                tx.put_send(&sends[*index].send_id, &sends[*index])?;
+            for send in &sends {
+                tx.put_send(&send.send_id, send)?;
             }
             Ok(())
         })?;
         tracing::info!(target: "runner", session = %session_ref, %after_tool_use_id, %reason,
-            notes = skipped.len(), "the auth plugin skipped turn notes; they are no longer listed");
+            notes = sends.len(), "the auth plugin skipped turn notes; they are no longer listed");
         Ok(())
     }
 }
@@ -702,6 +693,107 @@ mod tests {
             .unwrap()
             .is_empty());
         assert_eq!(crate::runner::store::records::take_cost().decoded[0], 0);
+    }
+
+    /// A skip reads the open notes at its call and nothing else: neither the session's other
+    /// notes nor the sends that rode a tool result, however many there are.
+    #[tokio::test]
+    async fn a_skip_reads_only_the_open_notes_at_its_call() {
+        let mut steps = Vec::new();
+        for others in [5_u64, 500] {
+            let f = crate::runner::tests::fixture();
+            let owner = crate::runner::tests::owner();
+            f.call(
+                &owner,
+                "session.send",
+                json!({"prompt": "hello", "send_id": "first"}),
+            )
+            .await
+            .unwrap();
+            let key = owner.session_ref().unwrap();
+            let session = f.runner.session(&key).unwrap().unwrap();
+            let send = |id: &str, landed_as: &str, call_key: &str, at: u64| -> SendRecord {
+                serde_json::from_value(json!({
+                    "send_id": id, "lineage": session.lineage, "fields": {},
+                    "delivery": landed_as, "run_id": "", "delivery_id": "",
+                    "state": "accepted", "first": false, "accepted_at": at,
+                    "ordered": {"modes": [landed_as], "sender": "notifier",
+                        "dedupe_key": null, "expires_at_ms": null, "landed_as": landed_as,
+                        "template": "reminder", "tool_result": landing("e1", call_key, id, at)},
+                }))
+                .unwrap()
+            };
+            let mut sends = vec![
+                send("with-message", "turn_system", "e1/call/one", 1),
+                send("bare", "turn_system_cleared", "call/one", 2),
+                send("ride", "tool_result", "e1/call/one", 3),
+                send("elsewhere", "turn_system", "e1/one", 4),
+            ];
+            for n in 0..others {
+                sends.push(send(
+                    &format!("ride-{n}"),
+                    "tool_result",
+                    &format!("e1/c{n}"),
+                    n,
+                ));
+                sends.push(send(
+                    &format!("note-{n}"),
+                    "turn_system",
+                    &format!("e1/c{n}"),
+                    n,
+                ));
+            }
+            f.runner
+                .store
+                .write(&key, |tx| {
+                    for send in &sends {
+                        tx.put_send(&send.send_id, send)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            // Counted before the skip, while both notes at the call are open.
+            let read = f
+                .store
+                .with_read(|conn| {
+                    let mut query = conn.prepare(crate::runner::store::Tx::OPEN_TURN_NOTES_AT)?;
+                    let found = query
+                        .query_map([key.as_str(), "call/one"], |_| Ok(()))?
+                        .count();
+                    assert_eq!(found, 2);
+                    Ok(query.get_status(rusqlite::StatementStatus::VmStep))
+                })
+                .unwrap();
+            steps.push(read);
+
+            for (round, notes) in [(1, 2), (2, 0)] {
+                crate::runner::store::records::take_cost();
+                f.runner
+                    .record_turn_note_skip(&key, "call/one", "anchor_missing")
+                    .await
+                    .unwrap();
+                let cost = crate::runner::store::records::take_cost();
+                assert_eq!(
+                    (cost.decoded[0], cost.written[0]),
+                    (notes, notes),
+                    "skip {round}"
+                );
+            }
+            let after: Vec<SendRecord> = f.runner.store.read(&key, |tx| tx.sends()).unwrap();
+            let skipped: Vec<&str> = after
+                .iter()
+                .filter(|send| {
+                    let ordered = send.ordered.as_ref();
+                    ordered.is_some_and(|ordered| ordered.turn_note_skipped.is_some())
+                })
+                .map(|send| send.send_id.as_str())
+                .collect();
+            assert_eq!(skipped, ["with-message", "bare"]);
+        }
+        assert_eq!(
+            steps[0], steps[1],
+            "a longer chat made the lookup read more"
+        );
     }
 
     /// The notes a plan's rides name are each read by the send table's key, not by

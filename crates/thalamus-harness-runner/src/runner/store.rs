@@ -1436,23 +1436,37 @@ impl Tx<'_> {
             )?
             .query_row([self.session_ref], |row| row.get(0))
     }
+    /// [`Tx::open_turn_notes_at`]'s query. It repeats the expression and condition of its
+    /// index (`open_turn_notes.sql`) word for word, which SQLite needs to use the index.
+    pub(crate) const OPEN_TURN_NOTES_AT: &'static str =
+        "SELECT record FROM harness_runner_send INDEXED BY harness_runner_open_turn_note \
+         WHERE session_ref=?1 \
+         AND CASE WHEN instr(json_extract(record,'$.ordered.tool_result.call_key'), json_extract(record,'$.ordered.tool_result.mid')||'/')=1 \
+             THEN substr(json_extract(record,'$.ordered.tool_result.call_key'), length(json_extract(record,'$.ordered.tool_result.mid'))+2) \
+             ELSE json_extract(record,'$.ordered.tool_result.call_key') END = ?2 \
+         AND json_extract(record,'$.ordered.landed_as') IN ('turn_system','turn_system_cleared') \
+         AND json_extract(record,'$.ordered.turn_note_skipped') IS NULL \
+         AND json_extract(record,'$.state')='accepted' \
+         AND json_extract(record,'$.lineage')=(SELECT json_extract(record,'$.lineage') \
+             FROM harness_runner_session WHERE session_ref=?1) \
+         ORDER BY seq";
     /// The sends of the session's current history line that went out as turn notes
     /// (llm-runner's `turn_system` or `turn_system_cleared` delivery,
-    /// `runner::turn_notes`), oldest first. A note
-    /// keeps a landing record as a ride does, so this reads through the index of such
-    /// sends, whose condition it repeats word for word, and decodes only the notes.
-    pub fn turn_note_sends<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
-        self.record_rows(
-            "SELECT record FROM harness_runner_send INDEXED BY harness_runner_landing_mid \
-             WHERE session_ref=?1 \
-             AND json_extract(record,'$.ordered.tool_result') IS NOT NULL \
-             AND json_extract(record,'$.ordered.landed_as') IN ('turn_system','turn_system_cleared') \
-             AND json_extract(record,'$.state')='accepted' \
-             AND json_extract(record,'$.lineage')=(SELECT json_extract(record,'$.lineage') \
-                 FROM harness_runner_session WHERE session_ref=?1) \
-             ORDER BY seq",
-            records::Kind::Send,
-        )
+    /// `runner::turn_notes`) after the call `tool_use_id` and that no skip ended, oldest
+    /// first. Reads only the notes at that call.
+    pub fn open_turn_notes_at<T: DeserializeOwned>(
+        &self,
+        tool_use_id: &str,
+    ) -> rusqlite::Result<Vec<T>> {
+        let mut query = self.tx.prepare_cached(Self::OPEN_TURN_NOTES_AT)?;
+        let raw = query.query_map([self.session_ref, tool_use_id], |row| {
+            row.get::<_, String>(0)
+        })?;
+        raw.map(|raw| {
+            records::decoded(records::Kind::Send);
+            decode(&raw?)
+        })
+        .collect()
     }
     /// [`Tx::turn_note_sends_among`]'s query. The send ids are one JSON array parameter,
     /// so a plan naming many rides stays under SQLite's limit on parameters. The join
@@ -1467,7 +1481,8 @@ impl Tx<'_> {
          AND json_extract(s.record,'$.lineage')=(SELECT json_extract(record,'$.lineage') \
              FROM harness_runner_session WHERE session_ref=?1) \
          ORDER BY s.seq";
-    /// The sends of [`Self::turn_note_sends`] among `ids` (each named once), oldest first:
+    /// The turn notes of the session's current history line among `ids` (each named once),
+    /// skipped ones included, oldest first:
     /// one lookup of the send table's key per id, so a model request reads only the notes
     /// its plan's rides name, not every note or tool-result send the session ever had.
     pub fn turn_note_sends_among<T: DeserializeOwned>(
