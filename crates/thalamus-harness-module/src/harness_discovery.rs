@@ -887,6 +887,7 @@ mod tests {
                     "/opt/homebrew/bin".into(),
                     "/usr/local/bin".into(),
                     "/home/linuxbrew/.linuxbrew/bin".into(),
+                    login_dirs[0].clone(),
                 ],
                 &["opencode", "opencode2"][..],
             ),
@@ -899,6 +900,7 @@ mod tests {
                     home.join(".bun/bin"),
                     app_data.join("npm"),
                     home.join("scoop/shims"),
+                    login_dirs[0].clone(),
                 ],
                 &[
                     "opencode.exe",

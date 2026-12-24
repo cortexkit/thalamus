@@ -325,7 +325,7 @@ mod tests {
         assert_eq!(home.asked(), 1);
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_shell_is_asked_again_only_for_a_person_and_not_all_the_time() {
         let home = Home::new("export PATH=\"$PWD/versions/v24/bin\"");
         let folders = home.shell.ask(&[], Ask::Once).await.unwrap();
@@ -336,7 +336,10 @@ mod tests {
         assert_eq!(home.shell.ask(&[], Ask::Once).await.unwrap(), folders);
         assert_eq!(home.asked(), 1);
 
+        // Only the wait passes at once. A shell is a real program and needs real time.
+        tokio::time::pause();
         tokio::time::advance(ASK_AGAIN).await;
+        tokio::time::resume();
         fs::create_dir_all(home.path("versions/v26/bin")).unwrap();
         home.shell_that("own", "export PATH=\"$PWD/versions/v26/bin\"");
         assert!(home.shell.ask(&folders, Ask::Once).await.is_none());

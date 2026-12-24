@@ -139,6 +139,7 @@ async fn an_idle_pi_chats_rows_are_let_go() {
         file: dir.path().join("session.jsonl"),
         lines: vec![header(3)],
     };
+    journal.write();
     journal.turns(0, 20, "root".into());
     journal.lines[1]["parentId"] = Value::Null;
     journal.write();

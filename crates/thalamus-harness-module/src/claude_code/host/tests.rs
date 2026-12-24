@@ -2528,7 +2528,7 @@ async fn a_company_gateways_models_run_like_anthropics() {
     host.attach_runner(&runner);
     let model = |provider: &str| crate::management::OpenModel {
         provider: provider.into(),
-        id: "claude-opus-5-6".into(),
+        id: "claude-opus-5-5".into(),
     };
     let (acme, session) = (model("acme-gateway"), SessionId("s".into()));
 

@@ -1230,7 +1230,7 @@ async fn import_opencode_reads_older_stored_shapes_as_opencode_does() {
                 1,
                 "msg_ask",
                 "user",
-                json!({"text":"Water them"}),
+                json!({"text":"Water them","time":{"created":100}}),
                 false,
             );
             let mut older = older.clone();
@@ -1324,7 +1324,7 @@ async fn import_opencode_takes_a_chat_from_a_store_of_an_early_build() {
         1,
         "msg_ask",
         "user",
-        json!({"text":"Water the plants"}),
+        json!({"text":"Water the plants","time":{"created":100}}),
         false,
     );
     add_oc_row(
