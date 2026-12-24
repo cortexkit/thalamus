@@ -1242,8 +1242,70 @@ impl Runner {
     ) -> Result<Vec<Entry>, Why> {
         self.entries_at_checked(session_ref, session, at, window, line, messages, false)
             .await
+            .map(|(entries, _)| entries)
     }
 
+    /// Message `mid` as a model request carries it, each of its calls with its result, and
+    /// the rows it was read from, oldest first. Only those rows are asked of the host. `None`
+    /// for a message that the session doesn't hold any more, or that can't be read as an
+    /// entry. A refusal says that the host or the store can't be read just now.
+    pub(in crate::runner) async fn entry_with_results(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        mid: &str,
+    ) -> Result<Option<(Entry, Vec<Value>)>, crate::runner::Refusal> {
+        match self.read_with_results(session_ref, session, mid).await {
+            Ok(found) => Ok(found),
+            Err(why) if passing(why) => Err(crate::runner::Refusal::transient(why)),
+            Err(why) => {
+                tracing::warn!(target: "compaction", session = session_ref, mid, reason = why,
+                    "a message can't be read with its calls' results");
+                Ok(None)
+            }
+        }
+    }
+
+    async fn read_with_results(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        mid: &str,
+    ) -> Result<Option<(Entry, Vec<Value>)>, Why> {
+        let line = self.index_line(session_ref, session, u64::MAX).await?;
+        let lineage = &session.lineage;
+        let place = self
+            .store
+            .read(session_ref, |tx| {
+                let Some(ordinal) = line.ordinal_of(tx, lineage, mid)? else {
+                    return Ok(None);
+                };
+                let last = tx.entry_catalog(lineage)?.end.saturating_sub(1);
+                Ok(Some((ordinal, line.closed_end(last))))
+            })
+            .map_err(|_| INDEX_UNREADABLE)?;
+        let Some((ordinal, newest)) = place else {
+            return Ok(None);
+        };
+        // No window was read, so every later message this one needs is looked up by its id.
+        let base = WindowBase {
+            through: String::new(),
+            ordinal: newest,
+            checkpoint: 0,
+        };
+        let window = Window {
+            rows: &[],
+            entries: &[],
+            base: &base,
+        };
+        let at = [(ordinal, mid.to_owned())];
+        let (mut entries, rows) = self
+            .entries_at_checked(session_ref, session, &at, &window, &line, &mut 0, false)
+            .await?;
+        Ok(entries.pop().map(|entry| (entry, rows)))
+    }
+
+    /// [`Self::entries_at`], with every row that was read for it, oldest first.
     #[allow(clippy::too_many_arguments)]
     async fn entries_at_checked(
         &self,
@@ -1254,7 +1316,7 @@ impl Runner {
         line: &Line,
         messages: &mut usize,
         verify: bool,
-    ) -> Result<Vec<Entry>, Why> {
+    ) -> Result<(Vec<Entry>, Vec<Value>), Why> {
         let mids: Vec<String> = at.iter().map(|(_, mid)| mid.clone()).collect();
         let mut rows = self.host_messages(session_ref, session, &mids).await?;
         *messages += mids.len();
@@ -1337,7 +1399,8 @@ impl Runner {
                 .ok_or("the index holds a message that is no entry")?;
             entries.push(entry);
         }
-        Ok(entries)
+        drop(results);
+        Ok((entries, read))
     }
 
     fn verify_view_rows(
@@ -1441,7 +1504,7 @@ impl Runner {
             entries: &entries,
             base: &base,
         };
-        let read = self
+        let (read, _) = self
             .entries_at_checked(
                 session_ref,
                 session,

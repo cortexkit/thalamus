@@ -1847,9 +1847,7 @@ pub(crate) async fn settle_replies(runner: &Arc<Runner>, reference: &str, replie
     // reply, resolved against the part numbers its own request showed it. Also called
     // with no new reply, so references left unresolved by a failure or a restart are
     // finished on the session's next pass.
-    runner
-        .record_opencode2_output_refs(reference, replies)
-        .await;
+    runner.record_output_refs(reference, replies).await;
     // The stored replies replace the live text readers were shown while they were written.
     runner.finish_live(
         reference,

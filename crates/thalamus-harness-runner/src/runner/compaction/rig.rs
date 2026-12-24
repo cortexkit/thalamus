@@ -210,7 +210,7 @@ pub fn pi_row(n: usize, at: u64, message: Value) -> Value {
 }
 
 /// `bytes` of filler prose, different for each `seed`, so no two rows are alike.
-pub(super) fn prose(seed: usize, bytes: usize) -> String {
+pub fn prose(seed: usize, bytes: usize) -> String {
     let words = [
         "the", "runner", "reads", "window", "after", "cut", "maps", "each", "message", "into",
         "entries", "and", "plans", "request", "from", "view", "provider", "keeps",

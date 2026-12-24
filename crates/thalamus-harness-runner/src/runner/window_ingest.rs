@@ -935,7 +935,7 @@ impl Runner {
                             &message.mid,
                             &message.message,
                         )?;
-                        super::output_refs::record(tx, &session, &message.message)?;
+                        super::output_refs::record(tx, &session, &message.mid, &message.message)?;
                         if session.harness == crate::runner::host::OPENCODE2 {
                             super::subscribe::record_stored_opencode2(
                                 tx,
@@ -1232,6 +1232,7 @@ impl Runner {
         if observes {
             Box::pin(self.observe_locked(session_ref, guard)).await;
         }
+        self.settle_output_refs(&session, session_ref);
         self.store.window_changed(session_ref);
         Ok(BatchAck {
             staged: assigned.len() != batch.messages.len(),

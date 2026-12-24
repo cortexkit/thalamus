@@ -1,0 +1,154 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_3d1df575829b44b9aec1db2da68ddf9c",
+  "messages": [
+    {
+      "mid": "4f34d20d",
+      "ordinal": 1,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "",
+            "type": "text"
+          }
+        ],
+        "role": "system",
+        "text": ""
+      },
+      "written_at": 1798135198210
+    },
+    {
+      "mid": "5476dd1d",
+      "ordinal": 2,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "TOOL_TURN for a sample",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": "TOOL_TURN for a sample"
+      },
+      "written_at": 1798135198211
+    },
+    {
+      "mid": "dfb367ad",
+      "ordinal": 3,
+      "row": {
+        "live_id": "live-3cfe0ef3-cd27-4f34-8f62-b63fc72f48ac",
+        "model": "probe",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "dfb367ad",
+          "set_id": "empty-reply:dfb367ad"
+        },
+        "parts": [
+          {
+            "arguments": "{\"command\":\"printf PROBE_TOOL\"}",
+            "call_key": "01a2a935-a822-7095-b460-ca2cdcdcd602/dfb367ad/call_probe_1",
+            "finished_at": 1798135198438,
+            "name": "bash",
+            "part": "0",
+            "schema_pin": "tp1:bash:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+            "started_at": 1798135198436,
+            "tool_call_id": "call_probe_1",
+            "type": "tool_call"
+          }
+        ],
+        "role": "assistant",
+        "text": ""
+      },
+      "written_at": 1798135198416
+    },
+    {
+      "mid": "9387bec4",
+      "ordinal": 4,
+      "row": {
+        "parts": [
+          {
+            "content": "REFERENCED_OUTPUT",
+            "part": "0",
+            "tool_call_id": "call_probe_1",
+            "type": "tool_result"
+          }
+        ],
+        "role": "toolResult",
+        "text": ""
+      },
+      "written_at": 1798135198446
+    },
+    {
+      "mid": "58fdd599",
+      "ordinal": 5,
+      "row": {
+        "live_id": "live-5587542d-4790-4bdc-a330-822e230ea403",
+        "model": "probe",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "58fdd599",
+          "set_id": "empty-reply:58fdd599"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "PROBE_DONE",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "PROBE_DONE"
+      },
+      "written_at": 1798135198470
+    },
+    {
+      "mid": "b8e8827f",
+      "ordinal": 6,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "SAYS:The tool said this: $$tc(2) $$tc(1) $$tc(9999)",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": "SAYS:The tool said this: $$tc(2) $$tc(1) $$tc(9999)"
+      },
+      "written_at": 1798135198599
+    },
+    {
+      "mid": "2f65b427",
+      "ordinal": 7,
+      "row": {
+        "live_id": "live-b7fc8c2f-219f-4cc6-ba73-cab2b0ba2e26",
+        "model": "probe",
+        "output_refs": {
+          "count": 3,
+          "dialect": "rich-ui/1",
+          "digest": "53bb6544a85943fb47bb977eb0c40f0d8a91e1c9550f635e3609a441167c8aa0",
+          "mid": "2f65b427",
+          "set_id": "7423be8a-f1f1-4b36-a620-0c38a7d1d9de"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "The tool said this: $$tc(2) $$tc(1) $$tc(9999)",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "The tool said this: $$tc(2) $$tc(1) $$tc(9999)"
+      },
+      "written_at": 1798135198612
+    }
+  ]
+}

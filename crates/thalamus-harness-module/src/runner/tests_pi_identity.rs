@@ -19,29 +19,28 @@ async fn an_unserved_op_names_the_harness_and_warns_once_per_session_and_op() {
     binding.identity.harness = "pi".into();
     for _ in 0..2 {
         let refusal = runner
-            .dispatch(&binding, br#"{"method":"session.output_refs","params":{}}"#)
+            .dispatch(&binding, br#"{"method":"harness.host_start","params":{}}"#)
             .await
             .unwrap_err();
         assert_eq!(refusal.code, "invalid_params");
-        assert_eq!(refusal.message, "pi doesn't serve session.output_refs");
+        assert_eq!(refusal.message, "pi doesn't serve harness.host_start");
         assert_eq!(refusal.detail, Some(json!({"field": "method"})));
     }
-    let warning = logs.events("pi doesn't serve session.output_refs");
+    let warning = logs.events("pi doesn't serve harness.host_start");
     assert_eq!(warning.len(), 1, "{warning:?}");
     assert_eq!(warning[0]["level"], "WARN");
-    assert_eq!(warning[0]["method"], "session.output_refs");
+    assert_eq!(warning[0]["method"], "harness.host_start");
     assert_eq!(warning[0]["session"], binding.session_ref().unwrap());
     runner
-        .unserved_method(&binding, "session.output_ref_read")
+        .unserved_method(&binding, "session.install_view")
         .unwrap();
     binding.identity.session = "another-session".into();
     runner
-        .unserved_method(&binding, "session.output_refs")
+        .unserved_method(&binding, "harness.host_start")
         .unwrap();
-    assert_eq!(logs.events("pi doesn't serve session.output_refs").len(), 2);
+    assert_eq!(logs.events("pi doesn't serve harness.host_start").len(), 2);
     assert_eq!(
-        logs.events("pi doesn't serve session.output_ref_read")
-            .len(),
+        logs.events("pi doesn't serve session.install_view").len(),
         1
     );
 }
@@ -126,6 +125,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "plan_view",
         "turn_end_word",
         "tool_media_refs",
+        "output_refs",
     ];
     assert_eq!(GROUPS_PI, declared);
     let mut capabilities: Vec<String> =
@@ -264,15 +264,18 @@ async fn pi_runner_registers_only_the_refusing_head_host() {
     assert!(runner.session(&launch.session_ref).unwrap().is_none());
 }
 
-/// Plan checks use the runner's own groups: Pi serves no output references, so a Pi
-/// plan asking for them is refused, while the same plan passes OpenCode's checks.
+/// Plan checks use the harness's own groups: a plan that asks for output references is refused
+/// by a harness that doesn't declare them, while the same plan passes Pi's own checks.
 #[test]
-fn a_plan_member_for_a_group_pi_does_not_declare_is_refused() {
+fn a_plan_member_for_a_group_the_harness_does_not_declare_is_refused() {
     let mut plan = super::tests::worker_plan();
     plan["tool_items"][0]["output_refs"] = serde_json::json!(true);
     let plan = plan.as_object().unwrap();
-    assert!(plan::PlanSpec::decode(plan, false, GROUPS).is_ok());
-    let refused = plan::PlanSpec::decode(plan, false, GROUPS_PI).unwrap_err();
+    assert!(plan::PlanSpec::decode(plan, false, GROUPS_PI).is_ok());
+    let output_refs = cortexkit_role_llm_runner::capabilities::OUTPUT_REFS;
+    let mut without = GROUPS_PI.to_vec();
+    without.retain(|group| *group != output_refs);
+    let refused = plan::PlanSpec::decode(plan, false, &without).unwrap_err();
     assert!(
         format!("{refused:?}").contains("output_refs"),
         "{refused:?}"

@@ -11,6 +11,7 @@ mod erase;
 mod facts;
 mod limits;
 mod numbers;
+mod output_refs;
 mod quiet_call;
 mod samples;
 mod send_limits;

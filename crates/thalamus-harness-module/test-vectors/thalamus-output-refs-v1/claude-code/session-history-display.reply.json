@@ -1,0 +1,150 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_09b47c695f7048929dba485c9c202810",
+  "messages": [
+    {
+      "mid": "fbf427860aaec541e81b324381ef788430590b87b36cf848f09942f20f69b8d2",
+      "ordinal": 1,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "[[script:make-call]] Please echo a sample.",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": "[[script:make-call]] Please echo a sample."
+      },
+      "written_at": 1798135195652
+    },
+    {
+      "mid": "d43ab0e0b8ec9db790a6459cb2f4bc4ffce02825ca05063162023be60912ced9",
+      "ordinal": 2,
+      "row": {
+        "parts": [],
+        "role": "system",
+        "text": ""
+      },
+      "written_at": 1798135195652
+    },
+    {
+      "mid": "msg_standin_0001",
+      "ordinal": 3,
+      "row": {
+        "model": "claude-haiku-5-5",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "msg_standin_0001",
+          "set_id": "empty-reply:msg_standin_0001"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "I will echo it.",
+            "type": "text"
+          },
+          {
+            "arguments": "{\"text\":\"sample\"}",
+            "call_key": "msg_standin_0001/toolu_standin_0001_0",
+            "finished_at": 1798135195925,
+            "name": "echo",
+            "part": "1",
+            "schema_pin": "tp1:echo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+            "started_at": 1798135195913,
+            "tool_call_id": "toolu_standin_0001_0",
+            "type": "tool_call"
+          }
+        ],
+        "role": "assistant",
+        "text": "I will echo it."
+      },
+      "written_at": 1798135195919
+    },
+    {
+      "mid": "9c095a82fc4bd70c4ff77a910528445180281335acc6bc328e2ee0eaf9e93d95",
+      "ordinal": 4,
+      "row": {
+        "parts": [
+          {
+            "content": "REFERENCED_OUTPUT",
+            "part": "0",
+            "tool_call_id": "toolu_standin_0001_0",
+            "type": "tool_result"
+          }
+        ],
+        "role": "user",
+        "text": ""
+      },
+      "written_at": 1798135196069
+    },
+    {
+      "mid": "msg_standin_0002",
+      "ordinal": 5,
+      "row": {
+        "model": "claude-haiku-5-5",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "msg_standin_0002",
+          "set_id": "empty-reply:msg_standin_0002"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "Echoed.",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "Echoed."
+      },
+      "written_at": 1798135196114
+    },
+    {
+      "mid": "19ce038b6a94eb4e8410aae170f32759f98fae460622e46ef6ca9f7a63a1a2d9",
+      "ordinal": 6,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "[[script:cite-call]] What did it say?",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": "[[script:cite-call]] What did it say?"
+      },
+      "written_at": 1798135196530
+    },
+    {
+      "mid": "msg_standin_0003",
+      "ordinal": 7,
+      "row": {
+        "model": "claude-haiku-5-5",
+        "output_refs": {
+          "count": 13,
+          "dialect": "rich-ui/1",
+          "digest": "bfc320674c4d8dccb859871a83ea659a917ac88ac59b9f74c813ecec9f7ae966",
+          "mid": "msg_standin_0003",
+          "set_id": "043de8ca-1f6f-4671-ad3f-d08bbb8b9422"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "The tool said this: $$tc(1) $$tc(2) $$tc(3) $$tc(4) $$tc(5) $$tc(6) $$tc(7) $$tc(8) $$tc(9) $$tc(10) $$tc(11) $$tc(12) $$tc(9999)",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "The tool said this: $$tc(1) $$tc(2) $$tc(3) $$tc(4) $$tc(5) $$tc(6) $$tc(7) $$tc(8) $$tc(9) $$tc(10) $$tc(11) $$tc(12) $$tc(9999)"
+      },
+      "written_at": 1798135196602
+    }
+  ]
+}

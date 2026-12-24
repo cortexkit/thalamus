@@ -807,9 +807,7 @@ async fn measure(size: usize) {
         emit("owed_after_first_run", owed_state(&rig, &reference));
         if first["state"] == "completed" && std::env::var_os("THALAMUS_LONG_FINAL").is_none() {
             let later = Instant::now();
-            rig.runner
-                .record_opencode2_output_refs(&reference, &[])
-                .await;
+            rig.runner.record_output_refs(&reference, &[]).await;
             emit(
                 "later_reference_pass",
                 json!({"wall_us": later.elapsed().as_micros() as u64,

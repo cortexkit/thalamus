@@ -51,6 +51,7 @@ mod mid_turn_samples;
 mod not_delivered;
 mod notices;
 mod ordered_pace;
+mod output_refs;
 pub(super) mod pages;
 mod parity;
 mod payer_refusal_sample;

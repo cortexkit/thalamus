@@ -129,6 +129,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module antigravity::host::tests_real::parity::limits::real_antigravity_a_run_says_why_its_answer_ended",
     "thalamus-harness-module antigravity::host::tests_real::parity::limits::real_antigravity_the_runner_reports_its_accounts_limits",
     "thalamus-harness-module antigravity::host::tests_real::parity::numbers::real_antigravity_a_calls_numbers_name_their_messages",
+    "thalamus-harness-module antigravity::host::tests_real::parity::output_refs::real_antigravity_shows_the_output_that_a_reply_names",
     "thalamus-harness-module antigravity::host::tests_real::pictures::alone::real_antigravity_takes_a_photo_without_words",
     "thalamus-harness-module antigravity::host::tests_real::ordered_feed::real_antigravity_ordered_feed_drops_a_reply_the_agent_threw_away",
     "thalamus-harness-module antigravity::host::tests_real::ordered_feed::real_antigravity_ordered_feed_takes_a_reader_in_the_middle_of_a_reply",
@@ -264,6 +265,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::senders_refresh::real_claude_code_senders_refresh_pending_catalog_change",
     "thalamus-harness-module pi_head::open::tests::intake::real_pi_an_aborted_tool_batch_keeps_every_error_result",
     "thalamus-harness-module runner::tests_claude_code_real::attest::real_claude_code_attest_resolves_view_tags_and_keeps_send_marks",
+    "thalamus-harness-module runner::tests_claude_code_real::output_refs::real_claude_code_shows_the_output_that_a_reply_names",
     "thalamus-harness-module runner::tests_claude_code_real::pre_tool::real_claude_code_a_denied_and_a_rewritten_tool_call",
     "thalamus-harness-module runner::tests_claude_code_real::post_tool::real_claude_code_a_secret_across_the_cut_is_hidden",
     "thalamus-harness-module runner::tests_opencode2_real::pre_tool::real_opencode2_a_denied_and_a_rewritten_tool_call",
@@ -356,6 +358,7 @@ LOCAL_HOST_BINARY = {
     # The same Pi: a plan tool call's tag read answers the person's message its request
     # showed under that number, with the app's client_message_id.
     "thalamus-harness-module pi_head::open::tests::real_pi_tag_read_answers_a_person_message",
+    "thalamus-harness-module pi_head::open::tests::output_refs::real_pi_shows_the_output_that_a_reply_names",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_applies_a_plan_change_at_the_next_run",
     # PI_BIN, Node and python3: the hosted Pi reader's order against two model requests,
     # before and after a change that adds a tool.

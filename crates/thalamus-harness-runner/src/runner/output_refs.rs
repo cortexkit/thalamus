@@ -1,10 +1,14 @@
 //! Output references are resolved against the writing request after intake, with
 //! retries for unfinished work. Reads use the saved results or derive an empty reply
 //! descriptor without resolving any references.
-use super::{store, Binding, Refusal, Runner, SessionRecord};
+use super::call_identity::{CallKeys, Keyed};
+use super::{groups, host, store, Binding, Refusal, Runner, SessionRecord};
+use crate::neutral::antigravity;
 use base64::{engine::general_purpose::STANDARD, Engine};
+use cortexkit_role_compaction::part::{PartBody, ToolStatus};
 use cortexkit_role_llm_runner::{ops, output_refs as wire};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, Weak};
 use std::time::Duration;
@@ -15,48 +19,253 @@ fn mint() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-/// Note, in the transaction that first stores a finished reply, that its references are
-/// owed: they are resolved once its batch commits ([`Runner::record_opencode2_output_refs`]).
-/// Only OpenCode 2 sessions declare the `output_refs` group. Pi and Claude Code don't, and
-/// llm-runner's contract (§9.13) asks for the scan only from a runner that advertises the
-/// group, so their replies record none.
+/// A reply's own words and tool calls, whichever harness stored it.
+pub(super) struct Reply<'a> {
+    texts: Vec<Cow<'a, str>>,
+    pub(super) calls: Vec<Call<'a>>,
+}
+
+pub(super) struct Call<'a> {
+    id: &'a str,
+    /// The tool's name in the plan, without what a harness puts before it.
+    pub(super) name: &'a str,
+    arguments: &'a Value,
+}
+
+/// What Claude Code puts before the names of the plan's tools.
+const CLAUDE_CODE_PREFIX: &str = "mcp__thalamus__";
+
+impl<'a> Reply<'a> {
+    /// The finished reply that `message`, a body as the runner serves it, is. `None` for any
+    /// other message.
+    pub(super) fn of(message: &'a Value) -> Option<Self> {
+        let blocks = |content: &'a Value| content.as_array().map_or(&[][..], Vec::as_slice);
+        let text = |value: &'a Value| value.as_str().unwrap_or_default();
+        // A model sometimes starts its reply with a number it saw before the messages of its
+        // request. Readers never see that number.
+        let cleaned = |value: &'a Value| {
+            Cow::from(cortexkit_compaction_view::clean::clean_reply(text(value)).text)
+        };
+        if super::call_identity::is_pi_entry(message) {
+            let body = &message["message"];
+            if body["role"] != "assistant" {
+                return None;
+            }
+            let texts = match &body["content"] {
+                whole @ Value::String(_) => vec![cleaned(whole)],
+                content => blocks(content)
+                    .iter()
+                    .filter(|block| block["type"] == "text")
+                    .map(|block| cleaned(&block["text"]))
+                    .collect(),
+            };
+            let calls = super::call_identity::pi_calls(message)
+                .map(|call| Call {
+                    id: text(&call["id"]),
+                    name: text(&call["name"]),
+                    arguments: &call["arguments"],
+                })
+                .collect();
+            return Some(Self { texts, calls });
+        }
+        if super::read::gemini_body(message) {
+            if message["role"] != "model" || !message["finishedAt"].is_u64() {
+                return None;
+            }
+            let parts = blocks(&message["parts"]);
+            let texts = parts
+                .iter()
+                .filter(|part| part["text"].is_string() && part["thought"] != true)
+                .map(|part| antigravity::next_turn::without_next_turn(text(&part["text"])).into())
+                .collect();
+            let calls = parts
+                .iter()
+                .filter_map(|part| part.get("functionCall"))
+                .map(|call| Call {
+                    id: text(&call["id"]),
+                    name: antigravity::reader_tool_name(text(&call["name"])),
+                    arguments: &call["args"],
+                })
+                .collect();
+            return Some(Self { texts, calls });
+        }
+        if message["type"] == "assistant" {
+            if !message["time"]["completed"].is_number() {
+                return None;
+            }
+            let items = blocks(&message["content"]);
+            let texts = items
+                .iter()
+                .filter(|item| item["type"] == "text")
+                .map(|item| text(&item["text"]).into())
+                .collect();
+            let calls = items
+                .iter()
+                .filter(|item| item["type"] == "tool")
+                .map(|item| Call {
+                    id: text(&item["id"]),
+                    name: text(&item["name"]),
+                    arguments: &item["state"]["input"],
+                })
+                .collect();
+            return Some(Self { texts, calls });
+        }
+        if message.get("type").is_some() || message["role"] != "assistant" {
+            return None;
+        }
+        let content = blocks(&message["content"]);
+        let texts = match &message["content"] {
+            whole @ Value::String(_) => vec![cleaned(whole)],
+            _ => content
+                .iter()
+                .filter(|block| block["type"] == "text")
+                .map(|block| cleaned(&block["text"]))
+                .collect(),
+        };
+        let calls = content
+            .iter()
+            .filter(|block| block["type"] == "tool_use")
+            .map(|block| {
+                let name = text(&block["name"]);
+                Call {
+                    id: text(&block["id"]),
+                    name: name.strip_prefix(CLAUDE_CODE_PREFIX).unwrap_or(name),
+                    arguments: &block["input"],
+                }
+            })
+            .collect();
+        Some(Self { texts, calls })
+    }
+
+    /// The references its text names, in the order the text holds them, resolved through
+    /// `targets`.
+    pub(super) fn references(&self, targets: &BTreeMap<u64, wire::Target>) -> wire::Resolution {
+        let mut resolution = wire::Resolution::new();
+        for text in &self.texts {
+            resolution.reply(text, targets, &mut mint);
+        }
+        resolution
+    }
+
+    /// Its reference sets: one for each call in `keys` whose tool declares reference slots,
+    /// scanning those arguments, and one for its text when that names a reference. A reply
+    /// that names none has an empty set, which is never stored: its descriptor is derived from
+    /// the reply when it is read ([`empty_reply_set`]). `targets` holds what each number it
+    /// names resolves to.
+    fn sets(
+        &self,
+        keys: &[Option<String>],
+        catalog: &Catalog,
+        targets: &BTreeMap<u64, wire::Target>,
+    ) -> Sets {
+        let mut sets = Vec::new();
+        for (call, key) in self.calls.iter().zip(keys) {
+            let (Some(key), Some(slots)) = (key, catalog.get(call.name)) else {
+                continue;
+            };
+            let mut resolution = wire::Resolution::new();
+            resolution.call(call.arguments, slots, true, targets, &mut mint);
+            sets.push((Some(key.clone()), resolution));
+        }
+        let reply = self.references(targets);
+        if !reply.records.is_empty() {
+            sets.push((None, reply));
+        }
+        sets
+    }
+}
+
+/// The served key of call `id` of reply `mid`, whose body is `message`, or `None` for a call
+/// that was never handed to its tool.
+fn keyed(
+    tx: &store::Tx<'_>,
+    session: &SessionRecord,
+    keys: &CallKeys,
+    mid: &str,
+    message: &Value,
+    id: &str,
+) -> rusqlite::Result<Option<Keyed>> {
+    if id.is_empty() {
+        return Ok(None);
+    }
+    let index = super::call_identity::index_of(tx);
+    Ok(match session.harness.as_str() {
+        host::OPENCODE2 => message["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|item| item["type"] == "tool" && item["id"] == id)
+            .and_then(|item| super::call_identity::opencode2_key(message, item))
+            .map(Keyed::own),
+        host::PI => keys.pi(&index, message, id)?,
+        host::ANTIGRAVITY => Some(keys.step_call(tx, mid, id)?),
+        _ => Some(keys.claude_code(&index, mid, id)?),
+    })
+}
+
+/// The key of each call of `reply`, in the calls' order.
+fn call_keys(
+    tx: &store::Tx<'_>,
+    session: &SessionRecord,
+    mid: &str,
+    message: &Value,
+    reply: &Reply<'_>,
+) -> rusqlite::Result<Vec<Option<String>>> {
+    let keys = CallKeys::of(session);
+    reply
+        .calls
+        .iter()
+        .map(|call| Ok(keyed(tx, session, &keys, mid, message, call.id)?.map(|keyed| keyed.key)))
+        .collect()
+}
+
+/// Note, in the transaction that first stores the finished reply `mid`, that its references
+/// are owed. They are resolved once its batch commits ([`Runner::record_output_refs`]), so
+/// that no harness is asked under the session's lock, and the note outlives a failure to
+/// resolve them and a restart before they are. A reply of Pi, Claude Code or Antigravity that
+/// names nothing owes nothing.
 pub(super) fn record(
     tx: &store::Tx<'_>,
     session: &SessionRecord,
+    mid: &str,
     message: &Value,
 ) -> rusqlite::Result<()> {
-    if session.harness == crate::runner::host::OPENCODE2 {
-        return owe_opencode2(tx, session, message);
+    if !super::declares_group(&session.harness, groups::OUTPUT_REFS) {
+        return Ok(());
     }
-    Ok(())
+    let Some(reply) = Reply::of(message) else {
+        return Ok(());
+    };
+    let plan_id = session.plan_identity.clone().unwrap_or_default();
+    let created = match session.harness.as_str() {
+        host::OPENCODE2 => message["time"]["created"].as_u64(),
+        host::PI => message["message"]["timestamp"].as_u64(),
+        // A step can be older than the request it was made for, since the agent makes it
+        // before the module's gateway sees that request. Its end lies between that request
+        // and the next one.
+        host::ANTIGRAVITY => message["finishedAt"].as_u64(),
+        // Claude Code's body names no time. Its row does, and is read to resolve the reply.
+        _ => None,
+    };
+    if session.harness != host::OPENCODE2 {
+        let catalog = tx.output_ref_catalog(&plan_id)?;
+        let keys = call_keys(tx, session, mid, message, &reply)?;
+        if reply.sets(&keys, &catalog, &BTreeMap::new()).is_empty() {
+            return Ok(());
+        }
+    }
+    tx.owe_output_refs(
+        mid,
+        &store::output_refs::Owed {
+            created,
+            plan_id,
+            writing: None,
+        },
+    )
 }
 
 pub(super) fn unknown() -> Refusal {
     Refusal::new("unknown_ref", "unknown output reference", None)
-}
-
-/// Note, with the finished OpenCode 2 reply `message` in the transaction that stores it,
-/// that its references are owed, so the work outlives a failure to resolve them and a
-/// restart before they are.
-fn owe_opencode2(
-    tx: &store::Tx<'_>,
-    session: &SessionRecord,
-    message: &Value,
-) -> rusqlite::Result<()> {
-    if message["type"] != "assistant" || !message["time"]["completed"].is_number() {
-        return Ok(());
-    }
-    let Some(mid) = message["id"].as_str() else {
-        return Ok(());
-    };
-    tx.owe_output_refs(
-        mid,
-        &store::output_refs::Owed {
-            created: message["time"]["created"].as_u64(),
-            plan_id: session.plan_identity.clone().unwrap_or_default(),
-            writing: None,
-        },
-    )
 }
 
 /// What part `part` of an OpenCode 2 message offers a reference: a finished tool call's
@@ -100,6 +309,7 @@ fn opencode2_target(
         text
     };
     let mut result = wire::Target::text(part.to_owned(), text.into_bytes());
+    result.held = tx.was_handed_back(&call_key)?;
     result.call_key = Some(call_key.clone());
     result.tool = Some(name.to_owned());
     result.provider = tx
@@ -129,59 +339,66 @@ fn opencode2_target(
     Ok(Some(result))
 }
 
-/// The reference sets of a finished OpenCode 2 assistant message: one per tool call
-/// whose tool declares reference slots, scanning those arguments, and one for its reply
-/// text when that names a reference. A reply that names none has an empty set, which is
-/// never stored: its descriptor is derived from the reply when it is read
-/// ([`empty_reply_set`]). `targets` holds what each number the message references
-/// resolves to.
-fn opencode2_scan(
-    message: &Value,
-    catalog: &Catalog,
-    targets: &BTreeMap<u64, wire::Target>,
-) -> Vec<(Option<String>, wire::Resolution)> {
-    let mut sets = Vec::new();
-    for item in message["content"].as_array().into_iter().flatten() {
-        if item["type"] != "tool" {
-            continue;
-        }
-        let Some(key) = super::call_identity::opencode2_key(message, item) else {
-            continue;
-        };
-        let Some(slots) = item["name"].as_str().and_then(|name| catalog.get(name)) else {
-            continue;
-        };
-        let mut call = wire::Resolution::new();
-        call.call(&item["state"]["input"], slots, true, targets, &mut mint);
-        sets.push((Some(key), call));
-    }
-    let reply = opencode2_reply(message, targets);
-    if !reply.records.is_empty() {
-        sets.push((None, reply));
-    }
-    sets
+/// The position of call `id` among the parts of reply `message`, by which readers name it.
+fn call_position(message: &Value, id: &str) -> Option<usize> {
+    let content = message["message"]["content"]
+        .as_array()
+        .or_else(|| message["content"].as_array())
+        .or_else(|| message["parts"].as_array())?;
+    content
+        .iter()
+        .position(|part| part["id"] == id || part["functionCall"]["id"] == id)
 }
 
-/// The references the reply text of OpenCode 2 message `message` names, in the order
-/// its text items hold them, resolved through `targets`.
-fn opencode2_reply(message: &Value, targets: &BTreeMap<u64, wire::Target>) -> wire::Resolution {
-    let mut reply = wire::Resolution::new();
-    for item in message["content"].as_array().into_iter().flatten() {
-        if item["type"] == "text" {
-            if let Some(text) = item["text"].as_str() {
-                reply.reply(text, targets, &mut mint);
-            }
+/// The type and bytes of the first picture in the result of call `call`, which `rows`, the
+/// message of the call and those after it, hold. `stored` gives a picture that Antigravity's
+/// agent keeps outside its step, by the step's id and the picture's digest.
+pub(super) fn result_picture(
+    rows: &[Value],
+    call: &str,
+    stored: impl Fn(&str, &str) -> Option<Vec<u8>>,
+) -> Option<(String, Vec<u8>)> {
+    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let inline = |mime: &Value, data: &Value| {
+        let mime = mime.as_str().filter(|mime| mime.starts_with("image/"))?;
+        let bytes = super::descriptor::base64_bytes(data.as_str()?)?;
+        Some((mime.to_owned(), bytes))
+    };
+    rows.iter().find_map(|row| {
+        if row["message"]["toolCallId"] == call {
+            return list(&row["message"]["content"])
+                .iter()
+                .find_map(|block| inline(&block["mimeType"], &block["data"]));
         }
-    }
-    reply
+        let claude = list(&row["message"]["content"]);
+        if let Some(result) = claude.iter().find(|block| block["tool_use_id"] == call) {
+            return list(&result["content"]).iter().find_map(|block| {
+                let source = &block["source"];
+                inline(&source["media_type"], &source["data"])
+            });
+        }
+        let parts = list(&row["parts"]);
+        let answer = parts
+            .iter()
+            .map(|part| &part["functionResponse"])
+            .find(|answer| answer["id"] == call)?;
+        // Only the first can be looked up by its place, and readers get no other here.
+        let data = &answer["parts"][0]["inlineData"];
+        if data["type"] != "media_ref" {
+            return inline(&data["mimeType"], &data["data"]);
+        }
+        let mime = data["mime"].as_str()?.to_owned();
+        let bytes = stored(row["id"].as_str()?, data["sha256"].as_str()?)?;
+        Some((mime, bytes))
+    })
 }
 
 /// What the set id of a reply that names no reference starts with, followed by the
 /// reply's id. Stored sets have random ids (UUIDs), which never start with it.
 const EMPTY_REPLY_SET: &str = "empty-reply:";
 
-/// The descriptor of the empty reference set of OpenCode 2 reply `mid`, whose served
-/// body is `message`, when that is the set it has and none is stored: it is a finished
+/// The descriptor of the empty reference set of reply `mid`, whose served body is
+/// `message`, when that is the set it has and none is stored: it is a finished
 /// assistant message, its reference work is done (the empty set is the one that work
 /// found), no set of its reply text is stored (a reply stored before empty sets stopped
 /// being written keeps its own), and its text names no reference. Nothing is stored for
@@ -193,11 +410,8 @@ fn empty_reply_set(
     mid: &str,
     message: &Value,
 ) -> rusqlite::Result<Option<wire::Descriptor>> {
-    if message["type"] != "assistant"
-        || !message["time"]["completed"].is_number()
-        || !opencode2_reply(message, &BTreeMap::new())
-            .records
-            .is_empty()
+    let names_none = |reply: &Reply<'_>| reply.references(&BTreeMap::new()).records.is_empty();
+    if !Reply::of(message).as_ref().is_some_and(names_none)
         || tx.owes_output_refs_for(mid)?
         || tx
             .output_ref_descriptors(mid)?
@@ -222,7 +436,7 @@ fn empty_reply_records(
     let Some(mid) = set_id.strip_prefix(EMPTY_REPLY_SET) else {
         return Ok(None);
     };
-    if session.harness != crate::runner::host::OPENCODE2 {
+    if !super::declares_group(&session.harness, groups::OUTPUT_REFS) {
         return Ok(None);
     }
     let Some(entry) = tx.entry_by_mid(&session.lineage, mid)? else {
@@ -302,7 +516,25 @@ fn store_resolved(
 }
 
 impl Runner {
-    /// Resolve and record the output references the session's finished OpenCode 2
+    /// Resolve the references that the replies just stored owe, beside the intake: it holds
+    /// the session's lock, under which no harness is asked. OpenCode 2's driver settles its
+    /// replies itself, with the rows it holds.
+    pub(super) fn settle_output_refs(&self, session: &SessionRecord, session_ref: &str) {
+        if session.harness == host::OPENCODE2
+            || !super::declares_group(&session.harness, groups::OUTPUT_REFS)
+        {
+            return;
+        }
+        // A session that can't be read now is found by the next intake or the next start.
+        let owes = self.store.snapshot(session_ref, |tx| tx.owes_output_refs());
+        let (Ok(true), Some(runner)) = (owes, self.self_ref.upgrade()) else {
+            return;
+        };
+        let session_ref = session_ref.to_owned();
+        tokio::spawn(async move { runner.record_output_refs(&session_ref, &[]).await });
+    }
+
+    /// Resolve and record the output references the session's finished
     /// replies owe. Each reply is noted as owing them in the transaction that stores it,
     /// and owes them until its sets are written. `rows` are the replies the runner just
     /// took in, as the host gave them; any other reply that owes is read back from the
@@ -313,13 +545,13 @@ impl Runner {
     /// it is done, with no new message needed. The first call in a process also takes up
     /// the work an earlier process left in every other session, including sessions that
     /// take in no new message.
-    pub async fn record_opencode2_output_refs(&self, session_ref: &str, rows: &[Value]) {
+    pub async fn record_output_refs(&self, session_ref: &str, rows: &[Value]) {
         if !retries(&self.self_ref, |retries| retries.resumed)
             && self.resume_output_refs(Some(session_ref))
         {
             retries(&self.self_ref, |retries| retries.resumed = true);
         }
-        match self.opencode2_output_refs(session_ref, rows).await {
+        match self.resolve_output_refs(session_ref, rows).await {
             Ok(true) => {}
             Ok(false) => self.retry_output_refs(session_ref),
             Err(refusal) => {
@@ -389,7 +621,7 @@ impl Runner {
                 let Some(live) = runner.upgrade() else {
                     return;
                 };
-                let done = match live.opencode2_output_refs(&session_ref, &[]).await {
+                let done = match live.resolve_output_refs(&session_ref, &[]).await {
                     Ok(done) => done,
                     Err(refusal) => {
                         tracing::warn!(target: "thalamus-harness.runner", session = %session_ref,
@@ -428,7 +660,7 @@ impl Runner {
     /// is found. What resolved is written [`WRITE_BATCH`] replies at a time: the store
     /// has one writer for every session, and an imported session can owe this work for
     /// all its replies at once. Batching lets other sessions write between batches.
-    async fn opencode2_output_refs(
+    async fn resolve_output_refs(
         &self,
         session_ref: &str,
         rows: &[Value],
@@ -443,7 +675,7 @@ impl Runner {
         let Some(session) = self.session(session_ref)? else {
             return Ok(true);
         };
-        if session.harness != crate::runner::host::OPENCODE2 {
+        if !super::declares_group(&session.harness, groups::OUTPUT_REFS) {
             return Ok(true);
         }
         let owed = self
@@ -472,7 +704,7 @@ impl Runner {
             let given = given_rows.get(mid.as_str()).copied();
             let found = work.writing.is_some();
             match self
-                .opencode2_reply_refs(
+                .reply_refs(
                     session_ref,
                     &session,
                     &catalogs[&work.plan_id],
@@ -513,7 +745,7 @@ impl Runner {
     /// The reference sets of reply `mid`, which owes `work`, or `None` when the host no
     /// longer has the reply. Its body is `given`, the row the caller was handed, or else
     /// the host's copy. `work` gains the request that wrote the reply when this finds it.
-    async fn opencode2_reply_refs(
+    async fn reply_refs(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -525,7 +757,7 @@ impl Runner {
         let fetched;
         let row = match given {
             Some(row) => row,
-            None => match self.host_message(session, mid).await? {
+            None => match self.reply_row(session_ref, session, mid).await? {
                 Some(row) => {
                     fetched = row;
                     &fetched
@@ -533,6 +765,20 @@ impl Runner {
                 None => return Ok(None),
             },
         };
+        let message = match session.harness.as_str() {
+            host::CLAUDE_CODE => &row["message"],
+            _ => row,
+        };
+        let Some(reply) = Reply::of(message) else {
+            return Ok(None);
+        };
+        let keys = self.store.snapshot(session_ref, |tx| {
+            call_keys(tx, session, mid, message, &reply)
+        })?;
+        if work.created.is_none() {
+            let written = super::compaction::RowFacts(&[row]).replies(&session.harness);
+            work.created = written.first().map(|(_, at)| *at);
+        }
         let compaction = self.compaction();
         if work.writing.is_none() {
             if let (Some(compaction), Some(created)) = (&compaction, work.created) {
@@ -545,15 +791,13 @@ impl Runner {
         }
         let mut targets = BTreeMap::new();
         if let (Some((rendered_at, shown)), Some(compaction)) = (&work.writing, &compaction) {
-            let wanted: std::collections::BTreeSet<u64> =
-                opencode2_scan(row, catalog, &BTreeMap::new())
-                    .iter()
-                    .flat_map(|(_, resolution)| {
-                        resolution.records.iter().take(wire::MAX_REFERENCES)
-                    })
-                    .filter_map(|record| record.tag.as_deref()?.parse().ok())
-                    .filter(|number| shown.contains(*number))
-                    .collect();
+            let wanted: std::collections::BTreeSet<u64> = reply
+                .sets(&keys, catalog, &BTreeMap::new())
+                .iter()
+                .flat_map(|(_, resolution)| resolution.records.iter().take(wire::MAX_REFERENCES))
+                .filter_map(|record| record.tag.as_deref()?.parse().ok())
+                .filter(|number| shown.contains(*number))
+                .collect();
             // The session's entries before the reply, numbered as the runner numbers them
             // now: mapped only for a reply that names a number with no record.
             let mut counted: Option<Vec<cortexkit_role_compaction::read::Entry>> = None;
@@ -573,6 +817,16 @@ impl Runner {
                     // counted on, which is how the runner numbers the same messages. So
                     // the number names the part that holds it among the messages stored
                     // before the reply.
+                    //
+                    // The gateways of Claude Code and Antigravity record every number before
+                    // the request goes out, so there one without a record names nothing.
+                    None if matches!(
+                        session.harness.as_str(),
+                        host::CLAUDE_CODE | host::ANTIGRAVITY
+                    ) =>
+                    {
+                        None
+                    }
                     None => {
                         if counted.is_none() {
                             counted = Some(
@@ -589,6 +843,13 @@ impl Runner {
                 let Some((source_mid, part)) = named else {
                     continue;
                 };
+                if session.harness != host::OPENCODE2 {
+                    let target = self.shown_target(session_ref, session, &source_mid, &part);
+                    if let Some(target) = target.await? {
+                        targets.insert(number, target);
+                    }
+                    continue;
+                }
                 let source = if source_mid == mid {
                     Some(row.clone())
                 } else {
@@ -604,7 +865,104 @@ impl Runner {
                 }
             }
         }
-        Ok(Some(opencode2_scan(row, catalog, &targets)))
+        Ok(Some(reply.sets(&keys, catalog, &targets)))
+    }
+
+    /// Reply `mid` as its host's row, or `None` when the host no longer has it.
+    async fn reply_row(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        mid: &str,
+    ) -> Result<Option<Value>, Refusal> {
+        if session.harness == host::OPENCODE2 {
+            return self.host_message(session, mid).await;
+        }
+        let mut rows = self
+            .held_host_messages(session_ref, session, &[mid.to_owned()])
+            .await
+            .map_err(Refusal::transient)?;
+        Ok(rows.remove(mid))
+    }
+
+    /// What part `part` of message `mid` offers a reference on Pi, Claude Code and
+    /// Antigravity, which keep a call's result in a later message: the result as the session
+    /// stores it, without the notes a request adds to it, or its first picture when it has no
+    /// text. A part that isn't a call resolves with no content. `None` for a call without a
+    /// result, and for a message that is gone.
+    async fn shown_target(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        mid: &str,
+        part: &str,
+    ) -> Result<Option<wire::Target>, Refusal> {
+        let read = self.entry_with_results(session_ref, session, mid).await?;
+        let Some((entry, rows)) = read else {
+            return Ok(None);
+        };
+        let Some(held) = entry.parts.iter().find(|held| held.id == part) else {
+            return Ok(None);
+        };
+        let PartBody::Tool(tool) = &held.body else {
+            return Ok(Some(wire::Target::text(part, Vec::new())));
+        };
+        let Some(row) = rows.iter().find(|row| row["id"] == mid) else {
+            return Ok(None);
+        };
+        let message = match session.harness.as_str() {
+            host::CLAUDE_CODE => &row["message"],
+            _ => row,
+        };
+        let (Some(at), Some(reply)) = (call_position(message, part), Reply::of(message)) else {
+            return Ok(None);
+        };
+        if tool.status == ToolStatus::Running {
+            return Ok(None);
+        }
+        let name = reply.calls.iter().find(|call| call.id == part);
+        let name = name.map_or(tool.name.as_str(), |call| call.name);
+        let output = tool.output.as_deref().unwrap_or_default();
+        let mut target = wire::Target::text(at.to_string(), output.as_bytes().to_vec());
+        target.tool = Some(name.to_owned());
+        let (call, reader) = self.store.snapshot(session_ref, |tx| {
+            let keys = CallKeys::of(session);
+            let Some(keyed) = keyed(tx, session, &keys, mid, message, part)? else {
+                return Ok((None, None));
+            };
+            let pi = session.harness == host::PI;
+            let sent = super::call_identity::dispatch_of(tx, &keyed, part, pi)?;
+            let reader = match output.is_empty() && session.harness == host::ANTIGRAVITY {
+                true => tx.recorded_reader()?,
+                false => None,
+            };
+            let interim = keyed.recorded(|key| Ok(tx.was_handed_back(key)?.then_some(())))?;
+            let provider = sent.map(|(provider, _)| provider);
+            Ok((Some((keyed.key, provider, interim.is_some())), reader))
+        })?;
+        let Some((key, provider, interim)) = call else {
+            return Ok(None);
+        };
+        target.call_key = Some(key);
+        // The model saw what the provider said when it handed the call back. The late result
+        // is a message of its own, and never takes that answer's place.
+        target.held = interim;
+        target.provider = provider.or_else(|| {
+            let own = |names: &[String]| names.iter().any(|own| own == name);
+            let mut registrations = session.registrations.iter();
+            let found = registrations.find(|registration| own(&registration.names))?;
+            Some(found.module_id.clone())
+        });
+        if output.is_empty() {
+            let stored = |step: &str, sha256: &str| {
+                super::attachments::step_picture(reader.as_deref()?, step, 0, sha256)
+            };
+            if let Some((mime, bytes)) = result_picture(&rows, part, stored) {
+                target.content = bytes;
+                target = target.with_image(mime);
+            }
+        }
+        Ok(Some(target))
     }
 
     /// Message `mid` of `session` as its host holds it, or `None` when the host no longer
@@ -721,12 +1079,11 @@ impl Runner {
 
 /// Put the reference set descriptors of message `mid` on its display row: each call
 /// set's on its call, and its reply text's on the row. `served` is the message's served
-/// body when it is an OpenCode 2 row, whose reply that names no reference shows its
-/// derived empty set.
+/// body: a reply that names no reference shows its derived empty set.
 pub(super) fn display(
     tx: &store::Tx<'_>,
     mid: &str,
-    served: Option<&Value>,
+    served: &Value,
     row: &mut cortexkit_role_llm_runner::display::DisplayRow,
 ) -> rusqlite::Result<()> {
     for descriptor in tx.output_ref_descriptors(mid)? {
@@ -742,10 +1099,8 @@ pub(super) fn display(
             row.output_refs = Some(descriptor);
         }
     }
-    if let Some(message) = served {
-        if row.output_refs.is_none() {
-            row.output_refs = empty_reply_set(tx, mid, message)?;
-        }
+    if row.output_refs.is_none() {
+        row.output_refs = empty_reply_set(tx, mid, served)?;
     }
     Ok(())
 }

@@ -102,7 +102,7 @@ async fn a_note_in_an_antigravity_result_is_sealed_beside_the_tools_own_words() 
 
     // The note adds no difference to those a sealed chat without one has from its harness.
     let recorded: BTreeMap<String, Vec<String>> = serde_json::from_str(include_str!(
-        "../../../../test-vectors/sealed-pairs-v1.3/differences.json"
+        "../../../../test-vectors/sealed-pairs-v1.4/differences.json"
     ))
     .unwrap();
     for ((name, own), (_, sealed)) in own.iter().zip(&sealed) {

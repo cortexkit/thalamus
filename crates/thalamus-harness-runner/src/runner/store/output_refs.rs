@@ -23,7 +23,7 @@ pub(crate) const RECORD_BY_REF: &str = "SELECT json_extract(s.records, '$[' || i
 /// the snapshot never leaves the store.
 pub(crate) const CONTENT_RANGE: &str = "SELECT substr(content,?3,?4) FROM harness_runner_output_ref_content WHERE session_ref=?1 AND sha256=?2";
 
-/// The reference work an OpenCode 2 reply owes from the transaction that stores it until
+/// The reference work a reply owes from the transaction that stores it until
 /// its sets are written, kept in the request table under the reply's id. Resolving reads
 /// other messages from the host, so it runs after the reply's batch commits and may fail;
 /// this row is what a retry, or the next start, finds the work by.
@@ -70,7 +70,7 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// Note that OpenCode 2 reply `mid` owes `work`; a note already there is kept.
+    /// Note that reply `mid` owes `work`; a note already there is kept.
     pub(crate) fn owe_output_refs(&self, mid: &str, work: &Owed) -> rusqlite::Result<()> {
         self.tx.execute(
             "INSERT OR IGNORE INTO harness_runner_output_ref_request VALUES (?1,?2,?3)",
@@ -91,7 +91,7 @@ impl Tx<'_> {
             params![self.session_ref, mid], |row| row.get(0))
     }
 
-    /// The OpenCode 2 replies that owe reference work, by id, with what each owes.
+    /// The replies that owe reference work, by id, with what each owes.
     pub(crate) fn owed_output_refs(&self) -> rusqlite::Result<Vec<(String, Owed)>> {
         let mut query = self.tx.prepare("SELECT mid, request FROM harness_runner_output_ref_request WHERE session_ref=?1 AND mid<>'' ORDER BY mid")?;
         let owed = query

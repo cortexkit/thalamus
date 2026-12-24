@@ -15,6 +15,7 @@ mod forks;
 mod intake;
 mod length_refusal;
 mod moved;
+mod output_refs;
 mod release_compat;
 mod reopen;
 mod senders_refresh;

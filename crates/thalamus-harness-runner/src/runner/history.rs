@@ -741,13 +741,11 @@ impl Runner {
                 Ok(())
             })?;
         }
-        // Call keys, schema pins (the tool definition each call ran under) and output
-        // references, for OpenCode 2 rows.
+        // Call keys and schema pins (the tool definition each call ran under), for OpenCode 2
+        // rows.
         if profile == crate::compaction::OPENCODE2_SERIALIZER_PROFILE {
             self.store.snapshot(reference, |tx| {
-                super::call_identity::display(tx, &keys, &entry.message, &mut row)?;
-                // An OpenCode 2 reply that names no reference shows its derived empty set.
-                super::output_refs::display(tx, &entry.mid, Some(&entry.message), &mut row)
+                super::call_identity::display(tx, &keys, &entry.message, &mut row)
             })?;
         }
         // The lane records the times of Pi's plan calls apart from the journal rows.
@@ -834,6 +832,10 @@ impl Runner {
             })?;
         }
         self.store.snapshot(reference, |tx| {
+            // The sets of a reply's calls are placed by the calls' keys, which are set by now.
+            if super::declares_group(&session.harness, groups::OUTPUT_REFS) {
+                super::output_refs::display(tx, &entry.mid, &entry.message, &mut row)?;
+            }
             self.show_result_cuts(tx, session, entry, &mut row)
         })?;
         Ok(row)
@@ -937,8 +939,8 @@ impl Runner {
             row.model = Some(model).filter(|m| m != "<synthetic>" && !m.is_empty());
         }
         self.store.snapshot(reference, |tx| {
-            if profile == crate::compaction::OPENCODE2_SERIALIZER_PROFILE {
-                super::output_refs::display(tx, &entry.mid, Some(&entry.message), &mut row)?;
+            if super::declares_group(&session.harness, groups::OUTPUT_REFS) {
+                super::output_refs::display(tx, &entry.mid, &entry.message, &mut row)?;
             }
             self.show_result_cuts(tx, session, entry, &mut row)
         })?;

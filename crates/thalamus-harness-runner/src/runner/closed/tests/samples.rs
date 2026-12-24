@@ -1,6 +1,6 @@
 //! Recorded samples of closed messages, for the modules that read them.
 //!
-//! `sealed-pairs-v1.3` has each harness's full chat read twice: from the harness's own store and
+//! `sealed-pairs-v1.4` has each harness's full chat read twice: from the harness's own store and
 //! from its sealed file, and the sealed file itself. OpenCode 2's first messages are also read once
 //! in each media mode, because pictures and results look different in each. `neutral-samples-v1` and
 //! `neutral-samples-v1.1` have the messages that go into the sealed form; the archive crate's tests
@@ -365,7 +365,7 @@ pub(super) async fn closed(chat: &Chat, count: usize) -> Vec<ClosedMessage> {
 
 #[tokio::test]
 async fn a_chat_reads_the_same_from_its_harness_and_from_its_sealed_file() {
-    let samples = Samples::of("test-vectors", "sealed-pairs-v1.3");
+    let samples = Samples::of("test-vectors", "sealed-pairs-v1.4");
     let mut found = BTreeMap::<String, Vec<&str>>::new();
     for harness in [OPENCODE2, PI, CLAUDE_CODE, ANTIGRAVITY] {
         let chat = chat_with_a_dispatched_call(harness, true).await;

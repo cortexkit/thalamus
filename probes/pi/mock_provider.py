@@ -13,6 +13,7 @@ sent, and answers from markers in the newest user text:
   finish. A release that comes before the reply reaches its hold is kept for it.
 - `TOOL_TURN`: while the newest message is that user text, the answer is a `bash` tool call
   (`printf PROBE_TOOL`); once a tool result follows it the answer is plain text `PROBE_DONE`.
+- `SAYS:<words>`: the answer is the rest of that line.
 - `SAY_LIVE_TURN`: call the plan's `say` tool, then answer `Done.` after its result.
 - `STREAM_TOOL_INPUT`: a `bash` tool call in three chunks, held after the second until
   `POST /release`, then `PROBE_DONE` after the tool result.
@@ -165,6 +166,9 @@ class Mock(BaseHTTPRequestHandler):
         usage = {"prompt_tokens": 11, "completion_tokens": 2, "total_tokens": 13}
         if "WAKE_TURN" in newest_user:
             delta["content"] = 'Check again.\n<wake in="90s">check progress</wake>'
+        says = re.search(r"SAYS:(.*)", newest_user)
+        if says:
+            delta["content"] = says.group(1)
         if "THINK_USAGE" in newest_user and not has_tool_result:
             # A reply that thinks before it answers, its thinking billed only inside the
             # output count, as Anthropic reports it: no separate reasoning figure.

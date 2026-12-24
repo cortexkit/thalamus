@@ -58,7 +58,12 @@ fn store_replies(runner: &Runner, session: &SessionRecord, replies: &[&Value]) {
         .store
         .write(&key(), |tx| {
             for reply in replies {
-                crate::runner::output_refs::record(tx, session, reply)?;
+                crate::runner::output_refs::record(
+                    tx,
+                    session,
+                    reply["id"].as_str().unwrap(),
+                    reply,
+                )?;
             }
             Ok(())
         })
@@ -135,7 +140,7 @@ async fn references_a_failure_left_are_resolved_later_against_their_own_request(
         .unwrap();
     store_replies(&runner, &session, &[&reply]);
     runner
-        .record_opencode2_output_refs(&key, std::slice::from_ref(&reply))
+        .record_output_refs(&key, std::slice::from_ref(&reply))
         .await;
     assert!(descriptors(&runner, "msg_reply").is_empty());
     assert!(owes(&runner));
@@ -240,11 +245,11 @@ async fn a_shown_number_with_no_record_names_the_part_counted_before_the_reply()
     runner
         .store
         .write(&key, |tx| {
-            crate::runner::output_refs::record(tx, &session, &reply)
+            crate::runner::output_refs::record(tx, &session, "msg_reply", &reply)
         })
         .unwrap();
     runner
-        .record_opencode2_output_refs(&key, std::slice::from_ref(&reply))
+        .record_output_refs(&key, std::slice::from_ref(&reply))
         .await;
     let sets = runner
         .store
@@ -300,8 +305,7 @@ async fn references_owed_when_a_process_stopped_are_resolved_by_the_next() {
     drop(runner);
     f.restart();
     let next = f.runner.clone();
-    next.record_opencode2_output_refs("another-session", &[])
-        .await;
+    next.record_output_refs("another-session", &[]).await;
     wait_for_set(&next, "msg_left").await;
     assert!(!owes(&next));
 }
@@ -390,7 +394,7 @@ async fn an_ingests_reference_sets_are_written_in_one_transaction() {
         .collect();
     store_replies(&runner, &session, &replies.iter().collect::<Vec<_>>());
     let before = runner.store.write_transactions();
-    runner.record_opencode2_output_refs(&key(), &replies).await;
+    runner.record_output_refs(&key(), &replies).await;
     assert_eq!(runner.store.write_transactions() - before, 1);
     for n in 0..3 {
         assert_eq!(descriptors(&runner, &format!("msg_{n}")).len(), 1);
@@ -411,7 +415,7 @@ async fn a_pass_that_owes_many_replies_writes_them_in_bounded_transactions() {
         .collect();
     store_replies(&runner, &session, &replies.iter().collect::<Vec<_>>());
     let before = runner.store.write_transactions();
-    runner.record_opencode2_output_refs(&key(), &replies).await;
+    runner.record_output_refs(&key(), &replies).await;
     assert_eq!(
         runner.store.write_transactions() - before,
         3,
@@ -524,4 +528,210 @@ async fn a_reference_read_returns_its_range() {
             "{offset}+{length}: {read}"
         );
     }
+}
+
+/// A chat on `shape` in which the model called tools, whose last request showed the numbers of
+/// all its parts.
+async fn cited_on(
+    shape: crate::runner::compaction::rig::Shape,
+) -> crate::runner::compaction::rig::Rig {
+    use crate::runner::compaction::rig::{surface, Rig};
+    let (system, tools) = surface();
+    let mut rig = Rig::new(shape, shape.turns(0, 2, 2, 1_000)).await;
+    rig.index();
+    rig.step(&system, &tools).await;
+    rig
+}
+
+/// Add a reply saying `text` to the chat and resolve its references as after an intake. Answers
+/// its id and its records.
+async fn say(rig: &crate::runner::compaction::rig::Rig, text: &str) -> (String, Vec<wire::Record>) {
+    use crate::runner::compaction::rig::{mid, pi_row, Shape};
+    let (n, at) = (rig.next(), rig.at_ms + 5);
+    let row = match rig.shape {
+        Shape::Pi => pi_row(
+            n,
+            at,
+            json!({"role": "assistant", "stopReason": "stop", "timestamp": at,
+                "content": [{"type": "text", "text": text}]}),
+        ),
+        Shape::Opencode2 => reply(&mid(n), at, text),
+        Shape::ClaudeCode => json!({"id": mid(n), "type": "message", "role": "assistant",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": text}]},
+            "time": {"created": at}}),
+    };
+    let body = match rig.shape {
+        Shape::Pi | Shape::Opencode2 => row.clone(),
+        Shape::ClaudeCode => row["message"].clone(),
+    };
+    rig.push(row);
+    rig.index();
+    let (runner, key) = (&rig.runner, rig.key.as_str());
+    let session = runner.session(key).unwrap().unwrap();
+    runner
+        .store
+        .write(key, |tx| {
+            crate::runner::output_refs::record(tx, &session, &mid(n), &body)
+        })
+        .unwrap();
+    runner.record_output_refs(key, &[]).await;
+    let records = runner.store.snapshot(key, |tx| {
+        assert!(!tx.owes_output_refs()?);
+        let sets = tx.output_ref_descriptors(&mid(n))?;
+        let set = sets.first().map(|set| tx.output_ref_records(&set.set_id));
+        Ok(set.transpose()?.flatten().unwrap_or_default())
+    });
+    (mid(n), records.unwrap())
+}
+
+/// Pi and Claude Code keep a result in a later message than its call. A reply names the result by
+/// the number that its own request showed, and gets the text the tool gave. A number of the
+/// person's words, and one that no request showed, name no output. A later request that gives the
+/// number to another part changes nothing.
+#[tokio::test]
+async fn a_reply_names_an_output_that_its_harness_keeps_in_a_later_message() {
+    use crate::runner::compaction::rig::{mid, prose, Shape};
+    for (shape, call, key) in [
+        (Shape::Pi, "call_1", format!("s1/{}/call_1", mid(1))),
+        (Shape::ClaudeCode, "toolu_1", format!("{}/toolu_1", mid(1))),
+    ] {
+        let rig = cited_on(shape).await;
+        let numbers = rig.numbers();
+        let number = |message: usize, part: &str| {
+            let mut own = numbers
+                .iter()
+                .filter(|(_, _, held, _)| *held == mid(message));
+            own.find(|(_, _, _, held)| held == part).unwrap().0
+        };
+        let (output, prompt) = (number(1, call), number(0, "0"));
+        let (_, records) = say(&rig, &format!("$$tc({output}) $$tc({prompt}) $$tc(9999)")).await;
+        let told: Vec<_> = records
+            .iter()
+            .map(|record| (record.state.as_str(), record.reason.as_deref()))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                ("resolved", None),
+                ("unresolved", Some("not_a_tool_output")),
+                ("unresolved", Some("unknown_tag")),
+            ],
+            "{shape:?}"
+        );
+        assert_eq!(records[0].call_key, Some(key), "{shape:?}");
+        assert_eq!(records[0].tool.as_deref(), Some("bash"));
+        assert_eq!(records[0].part.as_deref(), Some("2"));
+        let content = rig.runner.store.snapshot(&rig.key, |tx| {
+            tx.output_ref_content_range(records[0].sha256.as_deref().unwrap(), 0, 100_000)
+        });
+        let content = String::from_utf8(content.unwrap().unwrap()).unwrap();
+        assert_eq!(content, prose(4, 4_000), "{shape:?}");
+
+        // Nothing is owed or stored for a reply that names nothing.
+        let (plain, records) = say(&rig, "Nothing to see: `$$tc(1)`.").await;
+        assert!(records.is_empty(), "{shape:?}: {records:?}");
+        let sets = rig
+            .runner
+            .store
+            .snapshot(&rig.key, |tx| tx.output_ref_descriptors(&plain));
+        assert!(sets.unwrap().is_empty());
+    }
+}
+
+/// Its provider handed a call back, so the model saw an interim answer. A reference to it says so
+/// and keeps that answer, on each harness.
+#[tokio::test]
+async fn a_reference_to_a_call_that_was_handed_back_is_held() {
+    use crate::runner::compaction::rig::{mid, Shape};
+    for (shape, call, part, key) in [
+        (
+            Shape::Opencode2,
+            "call_1",
+            "2",
+            format!("{}/call_1", mid(1)),
+        ),
+        (
+            Shape::Pi,
+            "call_1",
+            "call_1",
+            format!("s1/{}/call_1", mid(1)),
+        ),
+        (
+            Shape::ClaudeCode,
+            "toolu_1",
+            "toolu_1",
+            format!("{}/toolu_1", mid(1)),
+        ),
+    ] {
+        let rig = cited_on(shape).await;
+        let handed_back = |tx: &mut store::Tx<'_>| {
+            tx.tx.execute(
+                "INSERT INTO harness_runner_yielded_call(session_ref,call_key,provider,provider_key,carrier,tool,scope,yielded_at,noticed_at)
+                 VALUES (?1,?2,'aft',?3,'thalamus-harness','bash','{}',1,2)",
+                [rig.key.as_str(), key.as_str(), call],
+            )
+        };
+        assert_eq!(rig.runner.store.write(&rig.key, handed_back).unwrap(), 1);
+        let numbers = rig.numbers();
+        let mut own = numbers.iter().filter(|(_, _, held, _)| *held == mid(1));
+        let number = own.find(|(_, _, _, held)| held == part).unwrap().0;
+        let (_, records) = say(&rig, &format!("$$tc({number})")).await;
+        assert_eq!(records[0].state, "held", "{shape:?}: {records:?}");
+        assert_eq!(records[0].call_key.as_ref(), Some(&key), "{shape:?}");
+        assert_eq!(records[0].bytes, Some(4_000), "{shape:?}");
+    }
+}
+
+/// A result that is only a picture is given as that picture, on each harness that stores results
+/// apart from their calls.
+#[test]
+fn a_result_without_words_is_its_first_picture() {
+    use crate::runner::output_refs::result_picture;
+    let picture = Some(("image/png".to_owned(), vec![0]));
+    let none = |_: &str, _: &str| None;
+    let pi = [
+        json!({"id": "a", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "c"}]}}),
+        json!({"id": "b", "message": {"role": "toolResult", "toolCallId": "c", "content": [
+            {"type": "image", "mimeType": "image/png", "data": "AA=="}]}}),
+    ];
+    assert_eq!(result_picture(&pi, "c", none), picture);
+    assert_eq!(result_picture(&pi, "other", none), None);
+    let claude = [json!({"id": "b", "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "c", "content": [{"type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}]}]}})];
+    assert_eq!(result_picture(&claude, "c", none), picture);
+    // The agent keeps the picture outside the step, which names it.
+    let step = [
+        json!({"id": "step-3", "parts": [{"functionResponse": {"id": "c", "parts": [
+        {"inlineData": {"type": "media_ref", "mime": "image/png", "sha256": "digest"}}]}}]}),
+    ];
+    let stored =
+        |step: &str, sha256: &str| ((step, sha256) == ("step-3", "digest")).then(|| vec![0]);
+    assert_eq!(result_picture(&step, "c", stored), picture);
+    assert_eq!(result_picture(&step, "c", none), None);
+}
+
+/// A step of Antigravity's agent: its own words are read for references, not its thinking, and not
+/// a turn of the person that the model made up after them.
+#[test]
+fn only_the_models_own_words_are_read_for_references() {
+    use crate::runner::output_refs::Reply;
+    let step = |finished: Value| {
+        json!({"id": "step-2", "stepDigest": "d", "role": "model", "finishedAt": finished,
+        "parts": [
+            {"text": "I saw $$tc(1).", "thought": true},
+            {"text": "Here: $$tc(2).\nuser\n<USER_REQUEST>\n$$tc(3)"},
+            {"functionCall": {"id": "c", "name": "mcp_thalamus_echo", "args": {}}},
+        ]})
+    };
+    let whole = step(json!(5));
+    let reply = Reply::of(&whole).unwrap();
+    let records = reply.references(&BTreeMap::new()).records;
+    let named: Vec<_> = records
+        .iter()
+        .filter_map(|record| record.tag.as_deref())
+        .collect();
+    assert_eq!(named, ["2"]);
+    assert_eq!(reply.calls[0].name, "echo");
+    assert!(Reply::of(&step(Value::Null)).is_none(), "the step goes on");
 }

@@ -603,6 +603,10 @@ pub const GROUPS_PI: &[&str] = &[
     // `tool_media: "refs"`; the bytes stay in the host's store and `session.media_read`
     // serves them.
     groups::TOOL_MEDIA_REFS,
+    // A reply's output references, resolved once it is stored against the part numbers its
+    // own request showed. A call's result is read from the entry Pi stored for it
+    // (`runner::output_refs`).
+    groups::OUTPUT_REFS,
 ];
 /// `description` (a host's `role.describe`) with `restart_survival` declared. The
 /// contract accepts that capability only beside `interrupt_reason` and `live_events`,
@@ -734,6 +738,8 @@ pub const OPS_PI: &[&str] = &[
     ops::SESSION_UPLOAD_STATUS,
     ops::SESSION_UPLOAD_COMMIT,
     ops::SESSION_MEDIA_READ,
+    ops::SESSION_OUTPUT_REFS,
+    ops::SESSION_OUTPUT_REF_READ,
     ops::SESSION_FORK_PREPARE,
     ops::SESSION_FORK_ASK,
     ops::SESSION_FORK_END,
@@ -1166,6 +1172,10 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     // `tool_media: "refs"`; the bytes stay in the host's store and `session.media_read`
     // serves them.
     groups::TOOL_MEDIA_REFS,
+    // A reply's output references, resolved once it is stored against the part numbers its
+    // own request showed. A call's result is read from the message after it in Claude Code's
+    // session file (`runner::output_refs`).
+    groups::OUTPUT_REFS,
 ];
 pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::ROLE_DESCRIBE,
@@ -1200,6 +1210,8 @@ pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::SESSION_UPLOAD_STATUS,
     ops::SESSION_UPLOAD_COMMIT,
     ops::SESSION_MEDIA_READ,
+    ops::SESSION_OUTPUT_REFS,
+    ops::SESSION_OUTPUT_REF_READ,
 ];
 /// The delivery modes Claude Code sessions take, as OpenCode 2's: a prompt that starts a
 /// turn, a steer into the running one, and a send carried by the next tool result a model
@@ -1384,6 +1396,10 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     groups::MEDIA_ONLY_SEND,
     groups::MEDIA_REFS,
     groups::TOOL_MEDIA_REFS,
+    // A reply's output references, resolved once it is stored against the part numbers its
+    // own request showed. A call's result is read from its own step, without the notes the
+    // tool server put at its end (`runner::output_refs`).
+    groups::OUTPUT_REFS,
 ];
 
 /// The delivery modes Antigravity sessions take. The agent has no place for a system text in
@@ -1423,6 +1439,8 @@ pub const OPS_ANTIGRAVITY: &[&str] = &[
     ops::SESSION_UPLOAD_STATUS,
     ops::SESSION_UPLOAD_COMMIT,
     ops::SESSION_MEDIA_READ,
+    ops::SESSION_OUTPUT_REFS,
+    ops::SESSION_OUTPUT_REF_READ,
     ops::SESSION_USER_COMMAND,
     ops::SESSION_USER_COMMAND_STATUS,
 ];

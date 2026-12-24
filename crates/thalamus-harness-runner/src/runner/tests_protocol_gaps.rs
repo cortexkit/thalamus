@@ -47,7 +47,6 @@ const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
         "Google serves each effort of a model as a model of its own, so a question at another \
          effort would miss the chat's cached prefix, which the group must keep",
     ),
-    ("output_refs", "PCA", TO_BUILD),
     ("call_outcomes", "OPCA", NOBODY_ASKS),
     ("dispatch_attribution", "OPCA", NOBODY_ASKS),
     ("head_fallback", "OPCA", NOBODY_ASKS),

@@ -42,9 +42,7 @@ async fn history(f: &stand_in::Fixture, owner: &Binding, reference: &str) -> (St
     f.host.answer(&f.host.only(), "Done.");
     f.observe(reference).await;
     let rows = f.host.session(|host| host.rows.clone());
-    f.runner
-        .record_opencode2_output_refs(reference, &rows)
-        .await;
+    f.runner.record_output_refs(reference, &rows).await;
     let session = f.runner.session(reference).unwrap().unwrap();
     (session.lineage, rows)
 }
