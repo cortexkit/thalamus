@@ -220,7 +220,7 @@ async fn computer(sign_ins: &Path, prefix: &Path, node: &Path) -> Computer {
         &[bin.to_str().unwrap(), node.to_str().unwrap()],
     );
     Computer {
-        reader: computer.reader.clone(),
+        reader: search.reader.clone(),
         _kept: (npm, search),
     }
 }
