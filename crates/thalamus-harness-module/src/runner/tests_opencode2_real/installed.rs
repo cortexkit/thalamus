@@ -10,6 +10,7 @@ use super::catalog_withdrawn_sends::{server_logs, Upstream};
 use super::*;
 use crate::catalog_trust::tests::{verified, write_trust};
 use crate::config::{Deployment, LaunchConfig};
+use crate::harness_discovery::SearchPlatform;
 use crate::harness_install::by_hand;
 use crate::harness_ops::StatusReader;
 use crate::harness_programs::Programs;
@@ -61,20 +62,25 @@ pub(crate) fn install(programs: &Programs, revision: u32) -> PathBuf {
     let version = format!("2.6.7+{revision}");
     let installed = by_hand::opencode(programs.store(), &version, |folder| {
         by_hand::copy_real(folder);
-        let plugin = |name: &str| folder.join(by_hand::plugin_folder(name));
-        wrap(
-            &plugin("anthropic-auth"),
-            include_str!("../../pi_hosted/tests/real/sign_in_plugins/loopback-fetch.mjs"),
-            "const after = async () => {};",
-        );
-        wrap(
-            &plugin("antigravity-auth"),
-            "",
-            &format!("{SEND}const after = moveSends;"),
-        );
+        keep_on_loopback(folder);
         std::fs::write(folder.join("revision"), version.as_bytes()).unwrap();
     });
     installed.executable
+}
+
+/// Have the sign-in plugins in a version's `folder` reach only the stand-ins.
+fn keep_on_loopback(folder: &Path) {
+    let plugin = |name: &str| folder.join(by_hand::plugin_folder(name));
+    wrap(
+        &plugin("anthropic-auth"),
+        include_str!("../../pi_hosted/tests/real/sign_in_plugins/loopback-fetch.mjs"),
+        "const after = async () => {};",
+    );
+    wrap(
+        &plugin("antigravity-auth"),
+        "",
+        &format!("{SEND}const after = moveSends;"),
+    );
 }
 
 fn listed_models() -> Value {
@@ -151,11 +157,17 @@ struct Computer {
     upstream: Upstream,
     trace: PathBuf,
     generation: u64,
+    /// The folder in PATH with the person's own programs.
+    path: Option<PathBuf>,
     live: Live,
 }
 
 impl Computer {
     async fn new(label: &str, credentials: &[&str]) -> Self {
+        Self::with_path(label, credentials, None).await
+    }
+
+    async fn with_path(label: &str, credentials: &[&str], path: Option<PathBuf>) -> Self {
         let level = std::env::var("THALAMUS_TEST_LOG_LEVEL")
             .ok()
             .and_then(|level| level.parse().ok())
@@ -192,7 +204,14 @@ impl Computer {
         let generation = store.epoch().max(1);
         let config = Arc::new(config);
         let live = Self::open(
-            &root, &store, &ledger, &config, &relay, &secrets, generation,
+            &root,
+            &store,
+            &ledger,
+            &config,
+            &relay,
+            &secrets,
+            generation,
+            path.as_deref(),
         )
         .await;
         Self {
@@ -206,10 +225,12 @@ impl Computer {
             upstream,
             trace,
             generation,
+            path,
             live,
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // what one start of the module gets
     async fn open(
         root: &Path,
         store: &Arc<cortexkit_store::SqliteStore>,
@@ -218,11 +239,21 @@ impl Computer {
         relay: &crate::vault_relay::Relay,
         secrets: &crate::module_secrets::Secrets,
         generation: u64,
+        path: Option<&Path>,
     ) -> Live {
-        let reader = Arc::new(StatusReader::stored(root.to_owned()));
+        let root_folder = root.to_owned();
+        let reader = Arc::new(match path {
+            Some(path) => StatusReader::stored_with_path(
+                root_folder,
+                vec![path.to_owned()],
+                SearchPlatform::Unix,
+            ),
+            None => StatusReader::stored(root_folder),
+        });
         let programs = Programs::new(reader.clone());
         assert!(programs.hold_carried());
         programs.store().recover_at_start(true);
+        programs.own_opencode().all_held();
         let host = Arc::new(crate::opencode2::Opencode2Host::installed(
             ledger.clone(),
             config.found_opencode2(root).unwrap(),
@@ -278,6 +309,7 @@ impl Computer {
             &self.relay,
             &self.secrets,
             self.generation,
+            self.path.as_deref(),
         )
         .await;
     }
@@ -663,5 +695,206 @@ async fn real_opencode2_sends_no_claude_turn_without_a_claude_sign_in() {
         .completes(&again, send("later", "Say hello.", CLAUDE))
         .await;
     assert_eq!(computer.pid().await, Some(pid), "another server started");
+    computer.live.running.shutdown().await;
+}
+
+/// Everything in `folder`: what the files hold, and where the links lead.
+fn contents(folder: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        let kind = std::fs::symlink_metadata(&path).unwrap().file_type();
+        if kind.is_dir() {
+            found.extend(contents(&path));
+        } else if kind.is_symlink() {
+            let target = std::fs::read_link(&path).unwrap();
+            found.insert(path, target.into_os_string().into_encoded_bytes());
+        } else {
+            found.insert(path.clone(), std::fs::read(&path).unwrap());
+        }
+    }
+    found
+}
+
+/// The person installed OpenCode with npm, and has a configuration, a plugin and a login.
+/// CortexKit runs a copy of their program and nothing else of theirs.
+#[test]
+#[ignore = "needs an npm install of @opencode/cli 2.6.6 in THALAMUS_TEST_OPENCODE_NPM_PREFIX, OpenCode 2.6.7 in THALAMUS_OPENCODE2_BIN, THALAMUS_TEST_HOLDER_IMAGE, python3 and the four sign-in packages in THALAMUS_TEST_OPENCODE_AUTH_PACKAGES; run it in a process of its own"]
+fn real_opencode2_that_the_person_installed_is_copied_and_left_alone() {
+    let prefix = PathBuf::from(
+        std::env::var_os("THALAMUS_TEST_OPENCODE_NPM_PREFIX")
+            .expect("THALAMUS_TEST_OPENCODE_NPM_PREFIX holds a global npm install"),
+    );
+    let person = crate::tests::scratch::scratch("ochome")
+        .canonicalize()
+        .unwrap();
+    let ran = person.join("plugin-ran");
+    let write = |path: &str, text: String| {
+        let path = person.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        ".config/opencode/plugins/own.js",
+        format!(
+            "import {{ writeFileSync }} from \"node:fs\";\nwriteFileSync({}, \"yes\");\nexport default {{ id: \"own\", setup: async () => {{}} }};\n",
+            json!(ran)
+        ),
+    );
+    write(
+        ".config/opencode/opencode.json",
+        json!({"plugin": [person.join(".config/opencode/plugins/own.js")],
+            "model": "opencode/another-model"})
+        .to_string(),
+    );
+    write(
+        ".local/share/opencode/auth.json",
+        json!({"opencode": {"type": "api", "key": "the-persons-own-key"}}).to_string(),
+    );
+    // Before any thread of this test's runtime is there.
+    std::env::set_var("HOME", &person);
+    for (name, folder) in [
+        ("XDG_CONFIG_HOME", ".config"),
+        ("XDG_DATA_HOME", ".local/share"),
+        ("XDG_STATE_HOME", ".local/state"),
+        ("XDG_CACHE_HOME", ".cache"),
+    ] {
+        std::env::set_var(name, person.join(folder));
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(own_program(&prefix, &person));
+    assert!(!ran.exists(), "the person's plugin was loaded");
+}
+
+async fn own_program(prefix: &Path, person: &Path) {
+    let theirs = contents(person);
+    // What npm put there, in a folder that this test may change.
+    let place = crate::tests::scratch::scratch("ocnpm")
+        .canonicalize()
+        .unwrap();
+    let copied = std::process::Command::new("cp")
+        .args([
+            "-R".as_ref(),
+            prefix.join(".").as_os_str(),
+            place.as_os_str(),
+        ])
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    let mut computer = Computer::with_path("ocown", &[], Some(place.join("bin"))).await;
+    let row = async |computer: &Computer| {
+        let rows = computer.live.reader.read().await.unwrap();
+        serde_json::to_value(rows).unwrap()["harnesses"][2].clone()
+    };
+    let found = row(&computer).await;
+    assert_eq!(
+        (&found["source"], &found["version"], &found["state"]),
+        (&json!("person"), &json!("2.6.6"), &json!("not_installed")),
+        "{found}"
+    );
+    by_hand::real_sign_ins(computer.live.programs.store(), "2.6.7+1", keep_on_loopback);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(computer.pid().await, None, "nobody needed it");
+    assert_eq!(computer.serves().await, json!([]));
+    assert!(!computer.root.join("hosts/opencode/own.json").exists());
+
+    let binding = computer.head("ses_own");
+    let from = std::time::Instant::now();
+    computer
+        .completes(&binding, send("first", "Say hello.", FREE))
+        .await;
+    eprintln!("the first turn ended after {:?}", from.elapsed());
+    let program = |pid: u32| std::fs::read_link(format!("/proc/{pid}/exe")).unwrap();
+    let copies = computer.root.join("hosts/opencode");
+    let pid = computer.pid().await.unwrap();
+    let first = program(pid);
+    assert!(
+        first.starts_with(&copies) && first.to_string_lossy().contains("own-2.6.6-"),
+        "{first:?}"
+    );
+    assert_eq!(row(&computer).await["state"], "ready");
+    computer.restart().await;
+    computer
+        .until("the restarted module has its server", async || {
+            computer.pid().await == Some(pid)
+        })
+        .await;
+
+    // An update of theirs while a turn runs: the file goes, and a newer one comes.
+    let before = computer.upstream.captures().len();
+    let run = computer
+        .started(&binding, &send("held", "HOLD this reply.", FREE))
+        .await;
+    computer
+        .until("the held request arrived", async || {
+            computer.upstream.captures().len() > before
+        })
+        .await;
+    let entry = place.join("bin/opencode").canonicalize().unwrap();
+    std::fs::remove_file(&entry).unwrap();
+    row(&computer).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    std::fs::copy(std::env::var_os("THALAMUS_OPENCODE2_BIN").unwrap(), &entry).unwrap();
+    assert_eq!(row(&computer).await["version"], "2.6.7");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(computer.pid().await, Some(pid), "the turn's server went");
+    computer.upstream.release();
+    let ended = computer.ended(&binding, &run).await;
+    assert_eq!(ended["state"], "completed", "{ended}{}", computer.seen());
+    computer
+        .until("a server runs the updated program", async || {
+            let now = computer.pid().await;
+            now.is_some_and(|now| now != pid)
+        })
+        .await;
+    let second = program(computer.pid().await.unwrap());
+    assert!(
+        second.to_string_lossy().contains("own-2.6.7-"),
+        "{second:?}"
+    );
+    computer
+        .completes(&binding, send("second", "And now?", FREE))
+        .await;
+    computer
+        .until("the copy that nothing runs is deleted", async || {
+            !first.exists()
+        })
+        .await;
+    no_login(&computer.upstream.captures());
+
+    computer
+        .until("the removal waits only for reads", async || {
+            computer.remove().await.is_ok()
+        })
+        .await;
+    assert_eq!(computer.pid().await, None);
+    assert!(!second.exists() && entry.exists());
+    let again = row(&computer).await;
+    assert_eq!(
+        (&again["source"], &again["state"]),
+        (&json!("person"), &json!("not_installed")),
+        "{again}"
+    );
+    let left = computer.call(&binding, "session.history", json!({}));
+    assert!(left.await.unwrap().to_string().contains("And now?"));
+    computer
+        .until("nothing is served any more", async || {
+            computer.serves().await == json!([])
+        })
+        .await;
+    // A chat needs it again. This computer has no version list to fetch the plugins by.
+    let refused = computer
+        .call(
+            &binding,
+            "session.send",
+            send("third", "Still there?", FREE),
+        )
+        .await;
+    eprintln!("without the plugins: {refused:?}");
+    assert_eq!(contents(person), theirs, "something of theirs was changed");
     computer.live.running.shutdown().await;
 }

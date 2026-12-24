@@ -547,6 +547,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::installed::real_opencode2_chat_goes_on_once_it_is_installed_updated_and_removed",
     "thalamus-harness-module runner::tests_opencode2_real::installed::real_opencode2_runs_on_the_sign_ins_the_vault_holds_now",
     "thalamus-harness-module runner::tests_opencode2_real::installed::real_opencode2_sends_no_claude_turn_without_a_claude_sign_in",
+    "thalamus-harness-module runner::tests_opencode2_real::installed::real_opencode2_that_the_person_installed_is_copied_and_left_alone",
     # The real ChatGPT sign-in plugin meets the account's usage limit in the middle of a
     # turn: the turn waits for a saved reset and goes on, or ends when routing has no
     # account. Pi's WebSocket pair needs pi-openai-auth 1.32.1 or later.

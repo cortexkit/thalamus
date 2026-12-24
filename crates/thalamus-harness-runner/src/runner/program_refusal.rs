@@ -13,6 +13,11 @@ pub enum NoProgram {
     NotInstalled,
     /// Every copy found is known to be broken or can't be started; with the first reason.
     Broken(String),
+    /// Every copy found is too old, and an import has more to say about it than other work.
+    Outdated {
+        reason: String,
+        import: String,
+    },
 }
 
 /// [`host::Host::program_refusal`]'s answer, once its search finished.
@@ -22,7 +27,7 @@ impl NoProgram {
     pub fn code(&self) -> &'static str {
         match self {
             Self::NotInstalled => HARNESS_NOT_INSTALLED,
-            Self::Broken(_) => HARNESS_BROKEN,
+            Self::Broken(_) | Self::Outdated { .. } => HARNESS_BROKEN,
         }
     }
 
@@ -34,7 +39,7 @@ impl NoProgram {
                 missing = format!("{} isn't installed on this computer", display_name(harness));
                 &missing
             }
-            Self::Broken(reason) => reason,
+            Self::Broken(reason) | Self::Outdated { reason, .. } => reason,
         };
         Refusal::new(
             self.code(),
@@ -98,23 +103,31 @@ impl Runner {
         };
         match self.session_io_host(reference, guard, check).await? {
             Some(missing) => Err(refused(reference, harness, &missing)),
-            None => Ok(()),
+            None => {
+                host.program_needed();
+                Ok(())
+            }
         }
     }
 
     /// Refuse an import into `harness` when none of its programs can run. An import records
     /// nothing before it asks, so the same request goes on once the program is installed.
     pub(super) async fn check_import_program(&self, harness: &str) -> Result<(), Refusal> {
-        let Some(check) = self
-            .host_for_harness(harness)
-            .ok()
-            .and_then(|host| host.program_refusal(None))
-        else {
+        let Ok(host) = self.host_for_harness(harness) else {
+            return Ok(());
+        };
+        let Some(check) = host.program_refusal(None) else {
             return Ok(());
         };
         match check.await {
+            Some(NoProgram::Outdated { import, .. }) => {
+                Err(refused("", harness, &NoProgram::Broken(import)))
+            }
             Some(missing) => Err(refused("", harness, &missing)),
-            None => Ok(()),
+            None => {
+                host.program_needed();
+                Ok(())
+            }
         }
     }
 
@@ -137,6 +150,9 @@ impl Runner {
         };
         if !host.reads_through_program() {
             return refusal;
+        }
+        if host.program_waits() {
+            return refused(&reference, &session.harness, &NoProgram::NotInstalled);
         }
         let Some(check) = host.program_refusal(Some(&session.key)) else {
             return refusal;
@@ -168,7 +184,10 @@ impl Runner {
                 &session.harness,
                 &missing,
             )),
-            None => Ok(()),
+            None => {
+                host.program_needed();
+                Ok(())
+            }
         }
     }
 }

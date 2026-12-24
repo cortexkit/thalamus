@@ -131,6 +131,22 @@ impl Document {
         entry.eligible(harness, platform)
     }
 
+    /// The sign-in plugins for a person's own OpenCode `version`: those listed with exactly
+    /// that version, else those of the newest listed one that CortexKit would install itself
+    /// (`thalamus_harness_opencode::host::ACCEPTED`).
+    pub fn sign_ins_for(
+        &self,
+        version: &str,
+        now: Timestamp,
+    ) -> Result<ListedSignIns<'_>, DefaultRefusal> {
+        self.check_current(now)
+            .map_err(|_| DefaultRefusal::NoList)?;
+        self.harnesses
+            .get(Harness::OpenCode)
+            .ok_or(DefaultRefusal::NotListed)?
+            .sign_ins_for(version)
+    }
+
     pub fn update_available(
         &self,
         harness: Harness,
@@ -237,6 +253,33 @@ impl HarnessList {
             }
         }
         newest.ok_or(refusal)
+    }
+
+    fn sign_ins_for(&self, version: &str) -> Result<ListedSignIns<'_>, DefaultRefusal> {
+        let listed = |entry: &'_ Entry| {
+            matches!(entry.label, EntryLabel::Verified) && entry.min_level <= HARNESS_LIST_LEVEL
+        };
+        let mut newest: Option<ListedSignIns<'_>> = None;
+        for entry in self.versions.iter().filter(|entry| listed(entry)) {
+            let Some(sign_ins) = &entry.sign_ins else {
+                continue;
+            };
+            let found = ListedSignIns {
+                version: &entry.version,
+                sign_ins,
+            };
+            if found.version == version {
+                return Ok(found);
+            }
+            if thalamus_harness_opencode::host::accepted(found.version)
+                && !newest.as_ref().is_some_and(|newest| {
+                    compare_versions(found.version, newest.version) != Some(Ordering::Greater)
+                })
+            {
+                newest = Some(found);
+            }
+        }
+        newest.ok_or(DefaultRefusal::NotListed)
     }
 
     fn validate(&mut self, harness: Harness) -> Result<(), String> {
@@ -412,6 +455,20 @@ impl EligibleDefault<'_> {
             && (version == self.version
                 || compare_versions(self.version, version) == Some(Ordering::Equal))
             && folder != self.folder()
+    }
+}
+
+/// A set of sign-in plugins with the OpenCode version it's listed with.
+#[derive(Debug)]
+pub struct ListedSignIns<'a> {
+    pub version: &'a str,
+    pub sign_ins: &'a SignIns,
+}
+
+impl ListedSignIns<'_> {
+    /// The name of the folder an install puts this set in.
+    pub fn folder(&self) -> String {
+        self.sign_ins.folder(self.version)
     }
 }
 

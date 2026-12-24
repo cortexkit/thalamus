@@ -57,6 +57,7 @@ impl ClaudeCodeHost {
                     version: version.to_owned(),
                     sign_ins: Vec::new(),
                     pin: None,
+                    own: None,
                 })
             }
             Source::Installed(programs) => programs.launch(CLAUDE).await.map_err(|why| match why {

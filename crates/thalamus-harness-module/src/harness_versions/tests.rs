@@ -54,10 +54,13 @@ fn version_wrappers_return_unlisted_tokens_without_widening_the_wrapper() {
     );
     assert_eq!(parse_pi_version_output("99.8\n"), Ok("99.8"));
 
-    assert!(matches!(
-        parse_opencode_version_output("2.6.7"),
-        Err(ProbeVersionError::WrongWrapper { .. })
-    ));
+    assert_eq!(parse_opencode_version_output("1.19.5\n"), Ok("1.19.5"));
+    for other in ["2.6.7", "", "Error: 1.19.5"] {
+        assert!(matches!(
+            parse_opencode_version_output(other),
+            Err(ProbeVersionError::WrongWrapper { .. })
+        ));
+    }
     assert!(matches!(
         parse_claude_code_version_output("99.7-test"),
         Err(ProbeVersionError::WrongWrapper { .. })

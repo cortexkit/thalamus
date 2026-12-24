@@ -9,6 +9,7 @@ use crate::harness_discovery::DiscoverableHarness;
 use crate::harness_programs;
 use crate::harness_sign_ins::{self, SignIns};
 use crate::harness_versions::Harness;
+use crate::opencode2::installed::own;
 use crate::settings::{self, Settings};
 use cortexkit_doctor::{EvidenceValue, Finding, Mode, PathCategory};
 use std::io::{self, Read};
@@ -118,12 +119,21 @@ pub(super) fn check(
             ]
         })
         .filter(|(finds, _)| *finds)
-        .map(|(_, harness)| (harness, harness_programs::any_copy(paths.root(), harness)))
+        .map(|(_, harness)| {
+            let copy = harness_programs::any_copy(paths.root(), harness);
+            (harness, copy && may_run(paths.root(), harness))
+        })
         .collect();
     report_missing(paths, nothing_set_up, &found, out);
     if let Some(config) = config {
         check_executables(paths, config, out);
     }
+}
+
+/// Whether a copy of `harness` that is here may run, as far as files tell: the module notes
+/// an OpenCode whose version can't.
+pub(super) fn may_run(root: &Path, harness: DiscoverableHarness) -> bool {
+    harness != DiscoverableHarness::OpenCode || own::unusable(root).is_none()
 }
 
 const CLAUDE_CODE_NOT_INSTALLED: &str = "Claude Code isn't installed on this computer, so agents on it can't start. Run `ck harness install claude-code` if you want to use it.";
@@ -152,11 +162,20 @@ pub(super) fn report_missing(
         let id = match harness {
             DiscoverableHarness::ClaudeCode => "harness.claude_code_needed",
             DiscoverableHarness::Antigravity => "harness.antigravity_needed",
-            DiscoverableHarness::OpenCode => "harness.opencode_needed",
+            DiscoverableHarness::OpenCode | DiscoverableHarness::OpenCodeSignIns => {
+                "harness.opencode_needed"
+            }
         };
-        finding(
+        let too_old = (*harness == DiscoverableHarness::OpenCode)
+            .then(|| own::unusable(paths.root()))
+            .flatten()
+            .map(|why| {
+                format!("{why} Update it, or run `ck harness install opencode`, which leaves yours alone.")
+            });
+        finding_saying(
             out,
             id,
+            too_old.as_deref(),
             evidence([
                 ("count", count(1)),
                 ("harness", code(Harness::from(*harness).as_str())),

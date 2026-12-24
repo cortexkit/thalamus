@@ -209,7 +209,10 @@ pub(super) struct Layout<'a> {
 impl<'a> Layout<'a> {
     pub fn new(data: &'a Path, verified: &'a Verified, harness: Harness) -> Self {
         let harnesses = data.join("harnesses");
-        let harness = harnesses.join(ListedHarness::from(harness).as_str());
+        let harness = harnesses.join(match harness {
+            Harness::OpenCodeSignIns => "opencode-sign-ins",
+            program => ListedHarness::from(program).as_str(),
+        });
         Self {
             data,
             verified,

@@ -1,21 +1,24 @@
-//! OpenCode as Thalamus installs it: what a server gets when `config.json` has no `opencode2`
-//! section. The program and its sign-in plugins are looked up for each server started, so an
-//! install or an update counts from the next one on, without a module restart. Everything
+//! What an OpenCode server gets when `config.json` has no `opencode2` section: the person's own
+//! program ([`own`]) or the one Thalamus installed, each with the sign-in plugins that Thalamus
+//! brings. They are looked up for each server started, so an install or an update counts from
+//! the next one on, without a module restart. Everything
 //! else that a section would say is said here ([`section`]).
 
 use super::{launcher, Config, HARNESS};
 use crate::{
     config::{OpenCodeDeployment, OpenCodeHosts},
     harness_discovery::DiscoverableHarness,
-    harness_install::{self, Installed, SignInPlugin, VersionPin},
+    harness_install::{self, Installed, SignInPlugin},
     harness_programs::{NotStarted, Programs},
     private_fs,
     runner::program_refusal::NoProgram,
     runtime_trees::RuntimeTree,
     vault_relay::share::Plugin,
 };
+use running::Kept;
 use serde_json::{json, Value};
 pub(crate) mod follow;
+pub(crate) mod own;
 pub(crate) mod running;
 
 use std::{
@@ -141,7 +144,16 @@ fn text(path: &Path) -> String {
 /// The installed OpenCode, from its record alone. For comparing a running server with what a
 /// new one would be; a start checks the files as well ([`Source::launch`]).
 pub(crate) fn recorded(root: &Path) -> Option<Installed> {
-    harness_install::recorded(&resolved(root), OPENCODE)
+    let root = resolved(root);
+    let own = own::taken(&root).zip(harness_install::recorded(&root, own::SIGN_INS));
+    if let Some(((copy, executable), plugins)) = own {
+        return Some(Installed {
+            version: running::own_version(&copy.folder(), &plugins.version),
+            executable,
+            sign_ins: plugins.sign_ins,
+        });
+    }
+    harness_install::recorded(&root, OPENCODE)
 }
 
 /// The digest of the plugin folder a server started by this build loads. It comes from the
@@ -191,7 +203,7 @@ pub(super) struct Source {
 pub(super) struct Found {
     pub config: Config,
     /// Keeps the installed version from being deleted. Hold it until the server is proven gone.
-    pub pin: Option<VersionPin>,
+    pub pin: Option<Kept>,
 }
 
 impl Source {
@@ -212,23 +224,34 @@ impl Source {
                 NotStarted::Missing(missing) => missing.launch_reply(HARNESS),
                 NotStarted::Unanswered(why) => unavailable(why),
             })?;
-        let config = config
-            .clone()
-            .with_program(Installed {
+        let (installed, pin) = if program.own.is_some() {
+            if !self.programs.own_opencode().needed() {
+                return Err(NoProgram::NotInstalled.launch_reply(HARNESS));
+            }
+            let (installed, kept) = self
+                .programs
+                .set_up_own(&program)
+                .await
+                .map_err(unavailable)?;
+            (installed, Some(kept))
+        } else {
+            let installed = Installed {
                 version: program.version,
                 executable: program.path,
                 sign_ins: program.sign_ins,
-            })
+            };
+            (installed, program.pin.map(Kept::Installed))
+        };
+        let config = config
+            .clone()
+            .with_program(installed)
             .map_err(|why| NoProgram::Broken(why).launch_reply(HARNESS))?;
         let root = self.programs.root().to_owned();
         tokio::task::spawn_blocking(move || prepare_folders(&root))
             .await
             .map_err(|error| unavailable(error.to_string()))?
             .map_err(|error| unavailable(format!("OpenCode's folders: {error}")))?;
-        Ok(Found {
-            config,
-            pin: program.pin,
-        })
+        Ok(Found { config, pin })
     }
 }
 

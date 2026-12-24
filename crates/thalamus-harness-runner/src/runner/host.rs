@@ -1180,6 +1180,14 @@ pub trait Host: std::any::Any + Send + Sync {
     ) -> Option<super::program_refusal::ProgramCheck<'a>> {
         None
     }
+    /// Work that needs this host's program was admitted. A host that starts nothing until
+    /// somebody asks for it may start from here on.
+    fn program_needed(&self) {}
+    /// Whether this host starts nothing because nobody has asked for it yet, although there
+    /// is a program.
+    fn program_waits(&self) -> bool {
+        false
+    }
     /// Whether a stored chat can only be read through this host's running program, so that a
     /// read fails while [`Self::program_refusal`] has an answer.
     fn reads_through_program(&self) -> bool {

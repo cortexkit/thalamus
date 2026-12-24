@@ -68,6 +68,11 @@ pub struct StandInHost {
     pub refuse: Mutex<Option<Value>>,
     /// While set, the harness isn't installed on this computer: no launch can succeed.
     pub not_installed: AtomicBool,
+    /// What a look for the program answers, for a host that looks for one. `not_installed`
+    /// goes before it.
+    pub program: Mutex<Option<Option<super::program_refusal::NoProgram>>>,
+    /// How often work was admitted that needs the program.
+    pub program_needed: std::sync::atomic::AtomicUsize,
     /// While set, a launch reports the session as one it found rather than created, as a
     /// host does for a head moved in with its history.
     pub found: std::sync::atomic::AtomicBool,
@@ -274,6 +279,8 @@ impl StandInHost {
             fail_retirement_delete: std::sync::atomic::AtomicBool::new(false),
             refuse: Mutex::default(),
             not_installed: AtomicBool::new(false),
+            program: Mutex::default(),
+            program_needed: Default::default(),
             found: std::sync::atomic::AtomicBool::new(false),
             refuse_record: Mutex::default(),
             parked: Mutex::default(),
@@ -723,9 +730,14 @@ impl host::Host for StandInHost {
         &'a self,
         _key: Option<&'a str>,
     ) -> Option<super::program_refusal::ProgramCheck<'a>> {
-        self.not_installed
-            .load(Ordering::SeqCst)
-            .then(|| Box::pin(async { Some(super::program_refusal::NoProgram::NotInstalled) }) as _)
+        let answer = match self.not_installed.load(Ordering::SeqCst) {
+            true => Some(Some(super::program_refusal::NoProgram::NotInstalled)),
+            false => self.program.lock().unwrap().clone(),
+        }?;
+        Some(Box::pin(async { answer }))
+    }
+    fn program_needed(&self) {
+        self.program_needed.fetch_add(1, Ordering::SeqCst);
     }
     fn reads_through_program(&self) -> bool {
         self.not_installed.load(Ordering::SeqCst)

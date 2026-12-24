@@ -660,7 +660,7 @@ fn artifact_staging_never_extracts_into_a_replaced_staging_folder() {
         }),
     };
     fail(
-        job.unpack(source, Vec::new(), platform),
+        job.unpack(Some(source), Vec::new(), platform),
         "different identity",
     );
     drop(job);

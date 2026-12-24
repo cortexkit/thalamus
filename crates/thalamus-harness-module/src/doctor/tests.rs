@@ -605,6 +605,29 @@ fn a_missing_opencode_is_a_finding_only_when_something_needs_it() {
         note.to_string(),
     );
     assert_eq!(found(), "harness.opencode_needed");
+
+    // The module has found an OpenCode 1. The doctor starts no program to ask its version.
+    let program = paths.root().join("person/opencode");
+    write(&program, "OpenCode 1");
+    let own = crate::opencode2::installed::own::Own::new(paths.root().to_owned());
+    own.not_found(Some((&program, "1.19.5")));
+    let findings = deployment_findings(&paths, Mode::Quick);
+    assert_eq!(
+        findings[0].summary(),
+        "OpenCode 1.19.5 is too old for CortexKit. It needs OpenCode 2. Update it, or run `ck harness install opencode`, which leaves yours alone."
+    );
+    let may_run = || {
+        deployment::may_run(
+            paths.root(),
+            crate::harness_discovery::DiscoverableHarness::OpenCode,
+        )
+    };
+    assert!(!may_run(), "it counted as one that is here");
+    // Another file is there since.
+    write(&program, "OpenCode 2, perhaps");
+    assert!(may_run());
+    let findings = deployment_findings(&paths, Mode::Quick);
+    assert!(!findings[0].summary().contains("too old"));
 }
 
 const BOTH_MISSING: [(crate::harness_discovery::DiscoverableHarness, bool); 2] = [

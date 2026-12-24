@@ -32,10 +32,14 @@ use crate::{
     harness_versions::{
         Document, Harness, Label, ListClient, ListEndpoint, ListError, ListState, Trust,
     },
+    opencode2::installed::own::{Own, SIGN_INS},
 };
 
 pub use operations::{decode_mutation, Reply};
 pub(crate) use wire_request::{WireRequest, INSTALL, REMOVE, STATUS};
+
+/// [`StatusRow::source`] of a copy that the person installed.
+const PERSON: &str = "person";
 
 #[derive(Debug, Serialize)]
 pub struct StatusRows {
@@ -108,7 +112,7 @@ impl StatusRow {
     fn candidate(&mut self, source: Source, path: Option<PathBuf>) {
         self.source = Some(match source {
             Source::Config => "config",
-            Source::Person => "person",
+            Source::Person => PERSON,
             Source::Thalamus => "thalamus",
         });
         self.path = path.map(|path| path.to_string_lossy().into_owned());
@@ -130,6 +134,11 @@ impl StatusRow {
         self.state = State::Failed;
         self.reason = Some(why.reason);
         self.reason_code = Some(why.cause);
+    }
+
+    /// Whether this is the person's own OpenCode, which can run but isn't set up yet.
+    fn is_not_set_up(&self) -> bool {
+        self.source == Some(PERSON) && self.state == State::NotInstalled
     }
 
     pub fn apply_job(&mut self, job: JobState) {
@@ -165,6 +174,8 @@ pub struct StatusReader {
     store: InstallStore,
     list: Arc<ListClient>,
     probes: probes::Probes,
+    /// The person's own OpenCode.
+    own_opencode: Arc<Own>,
     looked: watch::Sender<()>,
     /// The host of the OpenCode servers, which run on between turns: a removal asks it to
     /// stop them.
@@ -179,6 +190,7 @@ struct SearchEnvironment {
     path_dirs: Vec<PathBuf>,
     home: Option<PathBuf>,
     local_app_data: Option<PathBuf>,
+    app_data: Option<PathBuf>,
 }
 
 impl SearchEnvironment {
@@ -194,6 +206,7 @@ impl SearchEnvironment {
             home: std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
                 .map(PathBuf::from),
             local_app_data: std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+            app_data: std::env::var_os("APPDATA").map(PathBuf::from),
         }
     }
 
@@ -203,6 +216,7 @@ impl SearchEnvironment {
             path_dirs: &self.path_dirs,
             home: self.home.as_deref(),
             local_app_data: self.local_app_data.as_deref(),
+            app_data: self.app_data.as_deref(),
         }
     }
 }
@@ -211,6 +225,25 @@ impl StatusReader {
     /// A reader for `root` that uses the version list the module stored there, and fetches none.
     pub(crate) fn stored(root: PathBuf) -> Self {
         Self::with_list(root, |_| ())
+    }
+
+    /// [`Self::stored`] on a computer whose PATH is `folders`. With Windows's file names, the
+    /// usual folders of the computer that runs the test aren't searched.
+    #[cfg(test)]
+    pub(crate) fn stored_with_path(
+        root: PathBuf,
+        folders: Vec<PathBuf>,
+        platform: SearchPlatform,
+    ) -> Self {
+        let mut reader = Self::stored(root);
+        reader.search = Some(SearchEnvironment {
+            platform,
+            path_dirs: folders,
+            home: None,
+            local_app_data: None,
+            app_data: None,
+        });
+        reader
     }
 
     /// The module's own reader, which also keeps the list fresh. Needs a Tokio runtime.
@@ -240,6 +273,7 @@ impl StatusReader {
 
     pub fn new(root: PathBuf, store: InstallStore, list: Arc<ListClient>) -> Self {
         Self {
+            own_opencode: Own::new(root.clone()),
             root,
             store,
             list,
@@ -270,10 +304,12 @@ impl StatusReader {
 
     /// Whether a file stands where a copy of `harness` would, without starting it.
     pub(crate) fn any_copy(&self, harness: DiscoverableHarness) -> bool {
-        self.search_environment()
-            .paths()
-            .candidates(harness)
-            .any(|path| path.is_file())
+        // The computer that runs a test may have an OpenCode of its own.
+        #[cfg(test)]
+        let searched = harness != DiscoverableHarness::OpenCode || self.search.is_some();
+        #[cfg(not(test))]
+        let searched = true;
+        searched && self.search_environment().paths().any_copy(harness)
             || matches!(
                 self.store.selected(harness, SelectionMode::Status),
                 Ok(Some(_))
@@ -282,6 +318,10 @@ impl StatusReader {
 
     pub(crate) fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub(crate) fn own_opencode(&self) -> &Arc<Own> {
+        &self.own_opencode
     }
 
     pub(crate) fn store(&self) -> &InstallStore {
@@ -384,7 +424,11 @@ impl StatusReader {
                 (DiscoverableHarness::Antigravity, &mut antigravity),
                 (DiscoverableHarness::OpenCode, &mut opencode),
             ] {
-                if let Some(job) = self.store.job_state(harness).map_err(|why| why.reason)? {
+                let mut job = self.store.job_state(harness).map_err(|why| why.reason)?;
+                if harness == DiscoverableHarness::OpenCode && row.is_not_set_up() {
+                    job = self.store.job_state(SIGN_INS).map_err(|why| why.reason)?;
+                }
+                if let Some(job) = job {
                     // Copy only the progress and outcome; a job never changes selection.
                     row.apply_job(job);
                 }
@@ -423,6 +467,22 @@ impl StatusReader {
             SelectionMode::Status => probes::Reuse::Finished,
             SelectionMode::Launch => probes::Reuse::Running,
         };
+        // The computer that runs a test may have an OpenCode of its own.
+        #[cfg(test)]
+        let nowhere = SearchPaths {
+            platform: SearchPlatform::Windows,
+            path_dirs: &[],
+            home: None,
+            local_app_data: None,
+            app_data: None,
+        };
+        #[cfg(test)]
+        let paths = match harness {
+            DiscoverableHarness::OpenCode if self.search.is_none() && explicit.is_none() => {
+                &nowhere
+            }
+            _ => paths,
+        };
         harness_discovery::select(
             SelectionRequest {
                 harness,
@@ -436,18 +496,7 @@ impl StatusReader {
                 let path = path.to_owned();
                 async move { self.probes.get(harness.into(), &path, None, reuse).await }
             },
-            // OpenCode's launcher refuses what this build doesn't know. A copy that a newer
-            // build installed before this one took its place is such a version.
-            move |harness, version| match (harness, explicit) {
-                (Harness::OpenCode, None)
-                    if !thalamus_harness_opencode::host::accepted(version) =>
-                {
-                    Label::KnownBroken {
-                        reason: "It needs a newer CortexKit. Run `ck upgrade`.",
-                    }
-                }
-                _ => list.label(harness, version),
-            },
+            move |harness, version| list.label(harness, version),
         )
         .await
     }
@@ -483,7 +532,7 @@ impl StatusReader {
                 row.candidate(failure.source, failure.path);
                 match failure.kind {
                     FailureKind::KnownBroken { version, reason } => {
-                        row.probed(version, Label::KnownBroken { reason })
+                        row.probed(version, Label::KnownBroken { reason: &reason })
                     }
                     FailureKind::Failed(why) => row.fail(why),
                 }
@@ -512,7 +561,29 @@ impl StatusReader {
                 }
             }
         }
+        if usable && harness == DiscoverableHarness::OpenCode && row.source == Some(PERSON) {
+            self.own_row(&mut row, list);
+        }
         row
+    }
+
+    /// The row of a person's own OpenCode that can run. It counts as installed once somebody
+    /// needed it and its sign-in plugins are here; an install then has only those to fetch.
+    fn own_row(&self, row: &mut StatusRow, list: &CurrentList<'_>) {
+        let plugins = self.store.selected(SIGN_INS, SelectionMode::Status);
+        let plugins = matches!(plugins, Ok(Some(_)));
+        if plugins && self.own_opencode.needed() {
+            return;
+        }
+        row.state = State::NotInstalled;
+        let version = row.version.as_deref().unwrap_or_default();
+        let listed = list
+            .document
+            .and_then(|document| document.sign_ins_for(version, list.now).ok());
+        row.can_install = plugins || listed.is_some();
+        row.download_bytes = listed
+            .filter(|_| !plugins)
+            .and_then(|listed| InstallTarget::from(&listed).download_bytes());
     }
 
     async fn pi(&self, config: &HarnessPaths, list: &CurrentList<'_>) -> StatusRow {
@@ -575,14 +646,8 @@ struct CurrentList<'a> {
 
 impl<'a> CurrentList<'a> {
     fn label(&self, harness: Harness, version: &str) -> Label<'a> {
-        let label = self.document.map_or(Label::NotVerifiedYet, |doc| {
+        self.document.map_or(Label::NotVerifiedYet, |doc| {
             doc.label(harness, version, self.now)
-        });
-        match label {
-            Label::NotVerifiedYet if harness.too_old(version) => Label::KnownBroken {
-                reason: "It is too old for CortexKit.",
-            },
-            label => label,
-        }
+        })
     }
 }

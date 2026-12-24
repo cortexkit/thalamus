@@ -131,7 +131,7 @@ stand-in model. Each needs its pinned version:
   Pass another version the script lists to validate or roll back to it.
   The two-version request tests also need
   `THALAMUS_OPENCODE2_COMPARE_BIN` pointing to the other version's executable.
-  The tests of an OpenCode that `ck harness install` placed (`cargo nextest` filter
+  The tests of an OpenCode without a deployment file (`cargo nextest` filter
   `test(/opencode2.*::installed::real_/)`) need 2.6.7 and the four published sign-in
   packages, each installed on its own, outside the checkout:
 
@@ -143,6 +143,13 @@ stand-in model. Each needs its pinned version:
       --prefix "$auth_dir/${package%@*}" "@cortexkit/opencode-$package"
   done
   export THALAMUS_TEST_OPENCODE_AUTH_PACKAGES="$auth_dir"
+  ```
+
+  The one with a person's own OpenCode also needs an older version as npm installs it:
+
+  ```sh
+  export THALAMUS_TEST_OPENCODE_NPM_PREFIX="$auth_dir/own"
+  npm install -g --prefix "$THALAMUS_TEST_OPENCODE_NPM_PREFIX" @opencode/cli@2.6.6
   ```
 
 - **Pi 1.11.0:** `npm ci` in `pi-extension/thalamus`, then

@@ -377,6 +377,33 @@ async fn an_import_without_the_program_is_refused_before_anything_is_written() {
     assert_eq!(encoded(&rig.serve(request()).await), encoded(&Ok(reply)));
 }
 
+/// The old chats are only there once OpenCode 2 has converted them, which no install of
+/// CortexKit's own does.
+#[tokio::test]
+async fn an_import_says_what_to_do_with_an_opencode_that_is_too_old() {
+    use crate::runner::program_refusal::NoProgram;
+    let rig = Rig::new();
+    let _conn = opencode_db(&rig.location);
+    let host = &rig.f.host;
+    *host.program.lock().unwrap() = Some(Some(NoProgram::Outdated {
+        reason: "It is too old.".into(),
+        import: "Convert the chats first.".into(),
+    }));
+    let refused = rig
+        .prepare_source("opencode2", OC_ID, "prepare")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (refused.code.as_str(), refused.message.as_str()),
+        ("harness_broken", "Convert the chats first.")
+    );
+    assert_eq!(host.program_needed.load(Ordering::SeqCst), 0);
+    // A program that nothing was started from yet is needed from here on.
+    *host.program.lock().unwrap() = Some(None);
+    rig.prepared_id("opencode2", OC_ID, "prepare").await;
+    assert_eq!(host.program_needed.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn import_opencode_install_posts_the_prepared_body_after_the_source_is_removed() {
     let rig = Rig::new();

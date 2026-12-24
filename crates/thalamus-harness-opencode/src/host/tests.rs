@@ -801,10 +801,10 @@ fn launch_disables_automations_using_the_versions_config_schema() {
 }
 
 #[test]
-fn launch_keeps_assistant_parts_inline_on_pinned_versions() {
+fn launch_keeps_assistant_parts_inline_from_2_3_on() {
     for version in [
         "2.3.2", "2.4.1", "2.4.2", "2.4.3", "2.4.4", "2.4.5", "2.4.6", "2.5.0", "2.5.1", "2.6.0",
-        "2.6.1", "2.6.2", "2.6.3", "2.6.4", "2.6.5", "2.6.6", "2.6.7",
+        "2.6.1", "2.6.2", "2.6.3", "2.6.4", "2.6.5", "2.6.6", "2.6.7", "2.6.8", "2.99.0",
     ] {
         let settings = launch_settings(None, version).unwrap();
         assert_eq!(settings["experimental"]["part_rows"], false, "{version}");
@@ -814,7 +814,7 @@ fn launch_keeps_assistant_parts_inline_on_pinned_versions() {
 }
 
 #[test]
-fn launch_pins_inline_media_and_catalog_window_only_on_2_6() {
+fn launch_pins_inline_media_and_catalog_window_from_2_6_on() {
     let unchanged = launch_settings(None, "2.5.1").unwrap();
     assert_eq!(
         unchanged.to_string(),
@@ -822,7 +822,16 @@ fn launch_pins_inline_media_and_catalog_window_only_on_2_6() {
     );
 
     for version in [
-        "2.6.0", "2.6.1", "2.6.2", "2.6.3", "2.6.4", "2.6.5", "2.6.6", "2.6.7",
+        "2.6.0",
+        "2.6.1",
+        "2.6.2",
+        "2.6.3",
+        "2.6.4",
+        "2.6.5",
+        "2.6.6",
+        "2.6.7",
+        "2.10.0",
+        "2.99.0-preview.1",
     ] {
         let current = launch_settings(None, version).unwrap();
         assert_eq!(current["experimental"]["media_blob"], false, "{version}");
@@ -835,7 +844,7 @@ fn launch_pins_inline_media_and_catalog_window_only_on_2_6() {
 }
 
 #[test]
-fn version_output_is_accepted_only_in_its_measured_form() {
+fn version_output_is_read_only_in_its_measured_form_and_from_the_oldest_known_release_on() {
     let parse = |text: &str| parse_version_output(text).map_err(|e| e.to_string());
     assert_eq!(parse("opencode v2.0.26\n").unwrap(), "2.0.26");
     assert_eq!(parse("opencode v2.3.2\n").unwrap(), "2.3.2");
@@ -855,17 +864,21 @@ fn version_output_is_accepted_only_in_its_measured_form() {
     assert_eq!(parse("opencode v2.6.5\n").unwrap(), "2.6.5");
     assert_eq!(parse("opencode v2.6.6\n").unwrap(), "2.6.6");
     assert_eq!(parse("opencode v2.6.7\n").unwrap(), "2.6.7");
-    // OpenCode 1 printed a bare version; no OpenCode 1 build is accepted in any form.
+    // Newer than any this build was checked with.
+    for newer in ["2.4.7", "2.5.2", "2.6.8", "2.10.0", "2.99.0"] {
+        assert_eq!(parse(&format!("opencode v{newer}\n")).unwrap(), newer);
+        assert!(!accepted(newer) && unsupported(newer).is_none());
+    }
+    // OpenCode 1 printed a bare version; no OpenCode 1 build is started in any form.
     for refused in [
         "2.0.26",
         "1.18.35",
         "opencode v1.18.35",
         "opencode v2.0.27",
         "opencode v2.3.1",
-        "opencode v2.4.0",
-        "opencode v2.4.7",
-        "opencode v2.5.2",
-        "opencode v2.6.8",
+        "opencode v3.0.0",
+        "opencode v2.6",
+        "opencode v2.6.7.1",
         "2.4.1",
         "2.4.2",
         "2.4.3",
@@ -879,11 +892,27 @@ fn version_output_is_accepted_only_in_its_measured_form() {
     ] {
         assert!(
             parse(refused).is_err(),
-            "unaccepted version must be refused, not admitted: {refused:?}"
+            "it must be refused, not started: {refused:?}"
         );
     }
     assert!(accepted("2.0.26"));
     assert!(!accepted("2.0.27"));
+    for (version, sentence) in [
+        (
+            "1.19.5",
+            "OpenCode 1.19.5 is too old for CortexKit. It needs OpenCode 2.",
+        ),
+        (
+            "2.3.1",
+            "OpenCode 2.3.1 is too old for CortexKit. It needs OpenCode 2.3.2 or later.",
+        ),
+        (
+            "3.0.0",
+            "OpenCode 3.0.0 is too new for this CortexKit. Run `ck upgrade`.",
+        ),
+    ] {
+        assert_eq!(unsupported(version).as_deref(), Some(sentence));
+    }
 }
 
 #[tokio::test]

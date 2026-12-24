@@ -117,11 +117,13 @@ The module:
   so that reasoning must be left out once that earlier part changes;
 - serves operator operations that say which harnesses are available (`harness.status`) and
   install or remove private copies of Claude Code, Antigravity and OpenCode. A launch runs
-  what `config.json` names, else the person's own copy, else the private one; of OpenCode a
-  person's own copy is not looked for. OpenCode comes with its four sign-in plugins, as one
-  installed version: each plugin has its own folder under `sign-ins/` with whole npm packages
-  of itself and of what it loads. Another set of them is another installed version, and only
-  an OpenCode version this build knows is installed. Which version is
+  what `config.json` names, else the person's own copy, else the private one. OpenCode comes
+  with its four sign-in plugins, as one installed version: each plugin has its own folder
+  under `sign-ins/` with whole npm packages of itself and of what it loads. Another set of
+  them is another installed version, and only an OpenCode version this build knows is
+  installed. A person's own OpenCode (`src/opencode2/installed/own.rs`) gets the plugins
+  alone, and runs from a copy of its program, so that an update of theirs never touches a
+  running chat. Nothing of it starts until somebody needs OpenCode here. Which version is
   installed, and from where, comes from a signed list that the module fetches about once an
   hour from `models.cortexkit.io` (`src/harness_versions/`). The build carries the one key
   that may sign it. Once the computer has accepted the fleet's own signed list of keys, that

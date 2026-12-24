@@ -5,11 +5,14 @@ use tokio::io::AsyncWriteExt;
 use super::*;
 use crate::{
     harness_install::{download_tests::Registry, DownloadProgress, JobState},
-    harness_ops::tests::until,
+    harness_ops::tests::{opencode as opencode_tests, until},
     harness_versions::HARNESS_LIST_LEVEL,
+    opencode2::installed::own::SIGN_INS,
 };
 
 const VECTORS: &str = "test-vectors/thalamus-harness-install-v1.2";
+const OWN_VECTORS: &str = "test-vectors/thalamus-harness-install-v1.4";
+const OWN_OUTPUT: &str = "THALAMUS_HARNESS_OWN_OPENCODE_VECTOR_OUTPUT";
 const OUTPUT: &str = "THALAMUS_HARNESS_INSTALL_VECTOR_OUTPUT";
 const STATUS: &str = "harness.status";
 const INSTALL: &str = "harness.install";
@@ -635,4 +638,75 @@ async fn harness_management_install_vectors_match_recorded_wire_bodies() {
     record_opencode_failure(&mut capture, &daemon).await;
     record_opencode(&mut capture, &daemon).await;
     capture.finish(VECTORS, OUTPUT);
+}
+
+/// The person has an OpenCode 2, which CortexKit doesn't use until it's asked to, and then an
+/// OpenCode 1 alone.
+#[tokio::test]
+async fn harness_management_install_v1_4_vectors_match_recorded_wire_bodies() {
+    const FIRST: (&str, &str) = ("@cortexkit/opencode-anthropic-auth", "2.29.0");
+    let daemon = Daemon::new();
+    let mut capture = Capture::default();
+    let npm = Registry::start().await;
+    let list = opencode_list(npm.opencode("2.6.7", "20261224-1"));
+    let rig = Rig::for_wire_with_list(list.clone());
+    opencode_tests::own(&rig, "opencode", "2.6.7");
+    let opencode_row = |reply: &Value| reply["result"]["harnesses"][2].clone();
+    {
+        let mut wire = Recorder::new(&daemon, &rig).await;
+        let found = opencode_row(&wire.status(&mut capture, "opencode-own-found").await);
+        assert_eq!(found["state"], "not_installed");
+        assert_eq!(found["source"], "person");
+        assert_eq!(found["can_install"], true);
+        // The eight packages of the plugins, without a program.
+        assert_eq!(found["download_bytes"], 16_000_000);
+
+        npm.hold(FIRST.0, FIRST.1, 100);
+        let started = wire
+            .record(
+                &mut capture,
+                "opencode-own-install",
+                INSTALL,
+                opencode(),
+                Outcome::Confirmed,
+            )
+            .await;
+        assert_eq!(started["result"]["state"], "installing");
+        let received = || match rig.store().job_state(SIGN_INS).unwrap() {
+            Some(JobState::Running(progress)) => progress.received_bytes,
+            other => panic!("not running: {other:?}"),
+        };
+        until(|| received() == 100).await;
+        let running = opencode_row(&wire.status(&mut capture, "opencode-own-installing").await);
+        assert_eq!(running["state"], "installing");
+        assert_eq!(running["received_bytes"], 100);
+        npm.go_on();
+        until(|| {
+            !matches!(
+                rig.store().job_state(SIGN_INS).unwrap(),
+                Some(JobState::Running(_))
+            )
+        })
+        .await;
+        let ready = opencode_row(&wire.status(&mut capture, "opencode-own-ready").await);
+        assert_eq!(ready["state"], "ready", "{ready}");
+        assert_eq!(ready["source"], "person");
+        let removed = wire
+            .record(
+                &mut capture,
+                "opencode-own-remove",
+                REMOVE,
+                opencode(),
+                Outcome::Confirmed,
+            )
+            .await;
+        assert_eq!(removed["result"], found);
+    }
+
+    let rig = Rig::for_wire_with_list(list);
+    opencode_tests::own(&rig, "opencode", "1.19.5");
+    let mut wire = Recorder::new(&daemon, &rig).await;
+    let old = opencode_row(&wire.status(&mut capture, "opencode-1-only").await);
+    assert_eq!(old["state"], "needs_update");
+    capture.finish(OWN_VECTORS, OWN_OUTPUT);
 }

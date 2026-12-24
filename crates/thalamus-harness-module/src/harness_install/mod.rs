@@ -203,6 +203,7 @@ fn slot(harness: Harness) -> usize {
         Harness::ClaudeCode => 0,
         Harness::Antigravity => 1,
         Harness::OpenCode => 2,
+        Harness::OpenCodeSignIns => 3,
     }
 }
 
@@ -228,8 +229,8 @@ pub struct InstallStore(Arc<Inner>);
 
 struct Inner {
     root: PathBuf,
-    activity: [Mutex<Activity>; 3],
-    jobs: [Mutex<Option<JobState>>; 3],
+    activity: [Mutex<Activity>; 4],
+    jobs: [Mutex<Option<JobState>>; 4],
     selection: watch::Sender<()>,
     verified: Verified,
 }
@@ -248,6 +249,11 @@ impl InstallStore {
     /// Wakes when an install selected a version or a removal deleted the versions.
     pub(crate) fn selection_changed(&self) -> watch::Receiver<()> {
         self.0.selection.subscribe()
+    }
+
+    /// Wake those who follow the selection, for a change outside this store.
+    pub(crate) fn announce(&self) {
+        self.0.selection.send_replace(());
     }
 
     fn layout(&self, harness: Harness) -> Layout<'_> {
@@ -421,7 +427,11 @@ impl InstallStore {
     pub(crate) fn recover_at_start(&self, opencode: bool) {
         for harness in [Harness::ClaudeCode, Harness::Antigravity]
             .into_iter()
-            .chain(opencode.then_some(Harness::OpenCode))
+            .chain(
+                [Harness::OpenCode, Harness::OpenCodeSignIns]
+                    .into_iter()
+                    .filter(|_| opencode),
+            )
         {
             match self.recover(harness) {
                 Err(error) if error.kind != ErrorCode::Busy => {

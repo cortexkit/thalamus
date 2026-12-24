@@ -101,7 +101,7 @@ paths if you invoke the module's `doctor check` command directly.
 | `host.not_installed` | Claude Code or Antigravity is switched on, isn't on this computer, and no sign-in is known to need it. The text names the command that installs it. |
 | `harness.claude_code_needed` | The vault holds a Claude plan's login, and Claude Code isn't on this computer. Known from `harness-sign-ins.json` (§2.2); replaces `host.not_installed` for Claude Code. |
 | `harness.antigravity_needed` | The same for an Antigravity login. |
-| `harness.opencode_needed` | OpenCode isn't installed, and there are OpenCode chats on this computer or the vault holds an OpenCode Zen key. Without either, a missing OpenCode isn't reported. |
+| `harness.opencode_needed` | OpenCode isn't installed, or only one that is too old, and there are OpenCode chats on this computer or the vault holds an OpenCode Zen key. Without either, a missing OpenCode isn't reported. The text names the version that is too old, as the module last found it. |
 | `deployment.missing` | The install file is absent although agents ran here before. |
 | `deployment.invalid` | The install file could not be read or did not pass deployment validation. |
 | `host.executable_missing` | An enabled, installed host's program is missing or is not executable. |
@@ -161,10 +161,10 @@ containers. See the [rollback note](deploy-and-rollback.md#agent-moves-and-backu
 ### 2.1 Configuration
 
 The module reads two files at start: user settings choose how it runs, and the
-deployment file describes what is installed. OpenCode 2 and Pi run only when their
-`enabled` setting is `true` and the deployment file has their section. Claude Code and
-Antigravity need only the setting: without a section, the module runs the copy it finds on
-this computer, the person's own or one it installed. HELLO still advertises all supported
+deployment file describes what is installed. Pi runs only when its `enabled` setting is
+`true` and the deployment file has its section. Claude Code, Antigravity and OpenCode 2 need
+only the setting: without a section, the module runs the copy it finds on this computer, the
+person's own or one it installed. HELLO still advertises all supported
 harnesses, but a send naming a harness that is disabled, or that has neither a section nor
 this search, is refused as `invalid_params {field: "harness"}`. When the search finds no
 usable copy, the send is refused as `harness_not_installed` or `harness_broken`.
@@ -258,10 +258,28 @@ including an empty list. Otherwise the module uses the providers named by
 login, OpenCode gets no provider override. An explicitly listed provider without a
 matching login stays in the list and is reported as a warning.
 
-Without an `opencode2` section in the deployment file, the module runs the OpenCode that
-`ck harness install opencode` installed, with its four sign-in plugins, and looks it up for
-each server it starts. The providers are then those of the module's twelve built-in logins,
-whichever sign-ins the vault holds. A list in the settings replaces this one as a whole.
+Without an `opencode2` section in the deployment file, the module looks for OpenCode for each
+server it starts, and runs it with four sign-in plugins that CortexKit brings. It takes the
+person's own first: `opencode` or `opencode2` in the folders of `PATH`, then in those that
+OpenCode's installers use. An entry that is a script or a launcher is followed to its program
+and never run. OpenCode 2.3.2 and every later 2.x runs. One this build wasn't checked with is
+labelled `not_verified_yet`. A version that can't run doesn't end the search. With none of
+the person's that can run, the module takes the one that `ck harness install opencode`
+installed.
+
+A person's own OpenCode is found and reported (`not_installed` with `source: "person"`), but
+nothing is started or downloaded until somebody needs it: a send or an import in it, an
+OpenCode Zen key in the vault, or `harness.install`. The module then downloads the sign-in
+plugins that its signed version list names, without a question, and copies the program to
+`hosts/opencode/` in its data folder. The servers run that copy, with private folders for
+their home, settings, data and cache, so nothing of the person's is read or written. Its
+models are in the served list from then on, also after a restart. A first chat waits up to a
+minute for the plugins. If they can't be downloaded, it is refused as `transient`, and the
+download is tried again. `harness.remove` deletes the plugins and the copy and ends the need;
+the person's own program stays.
+
+The providers are those of the module's twelve built-in logins, whichever sign-ins the vault
+holds. A list in the settings replaces this one as a whole.
 
 OpenCode's own provider, `opencode`, is never declared in the served list, also when a list
 in the settings names it: without a key, its free models answer only requests with OpenCode's
@@ -269,7 +287,9 @@ built-in tools, which the module removes. The free models of `opencode-go` go ou
 plan's key and are declared.
 
 A newer installed version, also one that changes only the sign-in plugins, replaces a
-running server once its turns are over; the running one keeps its files until then. A
+running server once its turns are over; the running one keeps its files until then. So does
+a person's own program whose file, size or time has changed. While that file is missing or
+doesn't start, as in the middle of an update, the last copy is used for up to five minutes. A
 removal is refused as `busy` while a turn, a waiting message, a side question, an import or
 a read uses OpenCode. Otherwise it stops both servers first. The chats stay: until OpenCode
 is installed again, sends and reads that need it are refused with `harness_not_installed`.
@@ -296,7 +316,7 @@ these keys:
 | Key | Meaning |
 |---|---|
 | `format` | Must be `2`. |
-| `opencode2.executable`, `opencode2.plugin` | The OpenCode 2 executable and Thalamus plugin folder. Required in the `opencode2` section. The section replaces the installed OpenCode as a whole. |
+| `opencode2.executable`, `opencode2.plugin` | The OpenCode 2 executable and Thalamus plugin folder. Required in the `opencode2` section. The section replaces the search for OpenCode as a whole. |
 | `opencode2.loader` | Loader folder for the carried OpenCode 2 server. |
 | `opencode2.providers` | Deployment-written object passed to OpenCode's provider settings as-is (for example, `provider` or `model` for a test rig). `enabled_providers` is refused here; it belongs in the user file. |
 | `opencode2.hosts.plugins` | Further plugins loaded before the Thalamus plugin, such as auth plugins. |
@@ -354,6 +374,8 @@ The store's folder, which the daemon's storage descriptor names; by default
 | `closed-history/` | The encrypted old messages of chats that changed their harness, copied after `store.db` into every backup, all but its `leases/`, which belong to this computer. `restore-install --from-backup` places it together with the store. A backup of an older version doesn't have it: the store is placed alone, and a chat whose sealed part is missing refuses those messages with `sealed_part_unreadable`. The key is in the vault and comes back with the vault's own backup. |
 | `engram-catalog.json` | What Engram backs up: `store.db`, `payer/payer.db`, `removals/` and `closed-history/`. |
 | `harness-sign-ins.json` | For `ck doctor`: whether the vault holds a login that Claude Code, Antigravity or OpenCode would run on; see [data model](data-model.md#7-which-programs-the-sign-ins-need). |
+| `hosts/opencode/` | `own.json` says whether a person's own OpenCode is needed, and which program was copied. `own-<version>-<digest>/` is that copy. |
+| `harnesses/` | The programs that `harness.install` installed, and in `opencode-sign-ins/` the sign-in plugins for a person's own OpenCode. |
 | `provider-auth/` | Owner-only state of the sign-in plugins of an OpenCode without an `opencode2` section. |
 | `config.json` | Deployment state (optional); user settings live outside the data folder. |
 | `host-supervisor/` | This build's pinned executable, on platforms that need one. |

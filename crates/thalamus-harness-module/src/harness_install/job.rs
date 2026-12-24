@@ -8,7 +8,7 @@ use std::{
 
 use thalamus_harness_support::private_fs;
 
-use crate::harness_versions::{EligibleDefault, Label, ListClient, SignIns};
+use crate::harness_versions::{EligibleDefault, Label, ListClient, ListedSignIns, SignIns};
 use crate::publish_new::publish_new;
 
 use super::{
@@ -53,7 +53,47 @@ impl From<&EligibleDefault<'_>> for InstallTarget {
             sign_ins: Vec::new(),
             packages: Vec::new(),
         };
-        for plugin in default.sign_ins.into_iter().flat_map(SignIns::plugins) {
+        if let Some(sign_ins) = default.sign_ins {
+            target.add(sign_ins);
+        }
+        target
+    }
+}
+
+impl From<&ListedSignIns<'_>> for InstallTarget {
+    /// The sign-in plugins alone, for [`Harness::OpenCodeSignIns`].
+    fn from(listed: &ListedSignIns<'_>) -> Self {
+        let mut target = Self {
+            version: listed.version.into(),
+            folder: listed.folder(),
+            artifact: ArtifactId {
+                sha256: String::new(),
+                kind: "packages".into(),
+                entry: String::new(),
+            },
+            url: String::new(),
+            bytes: Some(0),
+            sign_ins: Vec::new(),
+            packages: Vec::new(),
+        };
+        target.add(listed.sign_ins);
+        // An install's record names one download and one of its files. Here it's the first
+        // plugin's own package.
+        if let Some(first) = target.sign_ins.first() {
+            target.artifact.entry = format!("{}/package.json", first.folder);
+            target.artifact.sha256 = first
+                .packages
+                .get(&first.folder)
+                .cloned()
+                .unwrap_or_default();
+        }
+        target
+    }
+}
+
+impl InstallTarget {
+    fn add(&mut self, sign_ins: &SignIns) {
+        for plugin in sign_ins.plugins() {
             // One folder per plugin, by the id from which the vault relay tells whose
             // logins the plugin may see.
             let root = format!("sign-ins/{}", plugin.plugin);
@@ -62,12 +102,12 @@ impl From<&EligibleDefault<'_>> for InstallTarget {
                 packages.insert(format!("{root}/{}", package.path), package.sha256.clone());
                 // By the name too: each name has to be one this build knows.
                 let name = package.name().unwrap_or_default();
-                if !target
+                if !self
                     .packages
                     .iter()
                     .any(|known| known.sha256 == package.sha256 && known.name == name)
                 {
-                    target.packages.push(PackageDownload {
+                    self.packages.push(PackageDownload {
                         name: name.into(),
                         url: package.url.clone(),
                         sha256: package.sha256.clone(),
@@ -75,17 +115,18 @@ impl From<&EligibleDefault<'_>> for InstallTarget {
                     });
                 }
             }
-            target.sign_ins.push(SignInFolder {
+            self.sign_ins.push(SignInFolder {
                 plugin: plugin.plugin.clone(),
                 folder: format!("{root}/{}", plugin.folder),
                 packages,
             });
         }
-        target
     }
-}
 
-impl InstallTarget {
+    pub(crate) fn folder(&self) -> &str {
+        &self.folder
+    }
+
     /// How much an install downloads, when the list says it.
     pub fn download_bytes(&self) -> Option<u64> {
         Some(self.bytes? + self.package_bytes())
@@ -305,10 +346,16 @@ impl Authorization<'_> {
                                 job.target.version
                             )));
                         }
-                        let current = state
-                            .eligible_default(harness, platform.as_str(), trust, now)
-                            .map_err(|why| failed(why.to_string()))?;
-                        job.check_target(&InstallTarget::from(&current))?;
+                        let current = if job.has_program() {
+                            state
+                                .eligible_default(harness, platform.as_str(), trust, now)
+                                .map(|listed| InstallTarget::from(&listed))
+                        } else {
+                            state
+                                .sign_ins_for(&job.target.version, trust, now)
+                                .map(|listed| InstallTarget::from(&listed))
+                        };
+                        job.check_target(&current.map_err(|why| failed(why.to_string()))?)?;
                         let previous_allowed = previous.is_some_and(|version| {
                             !matches!(
                                 state.label(harness, version, trust, now),
@@ -352,11 +399,17 @@ impl InstallJob {
         }
     }
 
+    /// Whether the job installs a program, whose version can be asked. Sign-in plugins alone
+    /// are known by their digests only.
+    fn has_program(&self) -> bool {
+        self.harness != Harness::OpenCodeSignIns
+    }
+
     async fn run(mut self, list: &ListClient, #[cfg(test)] hook: Option<Hook>) -> Result<()> {
         self.store.check_paths(self.harness)?;
         self.forget_missing()?;
         let candidate = self.existing_candidate()?;
-        if let Some((entry, identity)) = candidate.as_ref() {
+        if let Some((entry, identity)) = candidate.as_ref().filter(|_| self.has_program()) {
             let version = &self.target.version;
             let layout = self.store.layout(self.harness);
             self.scratch = Some(new_stage(&layout, ".install-work")?);
@@ -378,7 +431,7 @@ impl InstallJob {
                     InstallError::at(ErrorCode::Conflict, entry, error).because(cause)
                 })?;
             self.clear_scratch()?;
-        } else {
+        } else if candidate.is_none() {
             let lease = self.lease.clone();
             self = self
                 .download_and_stage(move |progress| lease.report(progress))
@@ -424,7 +477,7 @@ impl InstallJob {
         let Some((version, record)) = layout.read()?.into_selected() else {
             return Ok(None);
         };
-        if version == self.target.folder {
+        if version == self.target.folder || !self.has_program() {
             return Ok(Some((version, None)));
         }
         match layout.agree(&version, &record) {
@@ -450,9 +503,11 @@ impl InstallJob {
             )
         })?;
         let mut job = self.download_for(platform, report).await?;
-        let entry = job.staged_entry()?;
-        let folder = job.checked_stage(job.scratch.as_ref())?;
-        probe::verify(job.harness, &entry, &folder, &job.target.version).await?;
+        if job.has_program() {
+            let entry = job.staged_entry()?;
+            let folder = job.checked_stage(job.scratch.as_ref())?;
+            probe::verify(job.harness, &entry, &folder, &job.target.version).await?;
+        }
         job.checked_stage(job.scratch.as_ref())?;
         job.clear_scratch()?;
         Ok(job)
@@ -464,8 +519,12 @@ impl InstallJob {
         mut report: impl FnMut(DownloadProgress) + Send,
     ) -> Result<Self> {
         report(self.target.progress());
-        platform.check_artifact(self.harness, &self.target.artifact)?;
-        let source = download::source(self.harness, &self.target.url)?;
+        let source = if self.has_program() {
+            platform.check_artifact(self.harness, &self.target.artifact)?;
+            Some(download::source(self.harness, &self.target.url)?)
+        } else {
+            None
+        };
         let packages = &self.target.packages;
         let sources = packages
             .iter()
@@ -487,19 +546,28 @@ impl InstallJob {
             listed: self.target.progress().total_bytes,
         };
         let artifact = &self.target.artifact;
-        let program = download::verified(
-            source,
-            spool()?,
-            &artifact.sha256,
-            self.target.bytes,
-            |progress| report(sums.with(progress)),
-        )
-        .await?;
+        let program = match source {
+            Some(source) => Some(
+                download::verified(
+                    source,
+                    spool()?,
+                    &artifact.sha256,
+                    self.target.bytes,
+                    |progress| report(sums.with(progress)),
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        let program_size = match &program {
+            Some(program) => file_size(program, &folder)?,
+            None => 0,
+        };
         let mut files = Vec::with_capacity(sources.len());
         for (source, package) in sources.into_iter().zip(&self.target.packages) {
             let done: u64 = files.iter().map(|(_, bytes)| bytes).sum();
             sums = Sums {
-                before: file_size(&program, &folder)? + done,
+                before: program_size + done,
                 after: sums.after - package.bytes,
                 ..sums
             };
@@ -529,16 +597,17 @@ impl InstallJob {
     /// `packages` are the downloads of the target's packages, in its order.
     fn unpack(
         &mut self,
-        artifact: impl io::Read + io::Seek,
+        program: Option<impl io::Read + io::Seek>,
         packages: Vec<File>,
         platform: ArtifactPlatform,
     ) -> Result<()> {
         let stage = self.checked_stage(self.stage.as_ref())?;
-        archive::extract(artifact, &stage, &self.target.artifact, || {
-            self.checked_stage(self.stage.as_ref()).map(|_| ())
-        })?;
-        let entry = self.staged_entry()?;
-        platform.check_entry(&entry)?;
+        if let Some(program) = program {
+            archive::extract(program, &stage, &self.target.artifact, || {
+                self.checked_stage(self.stage.as_ref()).map(|_| ())
+            })?;
+            platform.check_entry(&self.staged_entry()?)?;
+        }
         self.unpack_packages(&stage, packages)?;
         self.prepared = Some(self.inventory_stage()?);
         Ok(())
@@ -595,7 +664,7 @@ impl InstallJob {
         let _active = self.store.lock(self.harness)?;
         let layout = self.store.layout(self.harness);
         let mut state = layout.read()?;
-        let version = &self.target.version;
+        let version = &self.target.folder;
         if self.occupied(&layout)? {
             return Ok(());
         }

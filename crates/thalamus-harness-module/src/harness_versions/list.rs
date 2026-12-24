@@ -9,7 +9,7 @@ use jiff::Timestamp;
 use super::{
     envelope::{VerifiedEnvelope, MAX_ENVELOPE_BYTES},
     high_water::{read_file, replace_file, Watermark, CACHE_FILE},
-    DefaultRefusal, Document, EligibleDefault, Harness, Label, Trust,
+    DefaultRefusal, Document, EligibleDefault, Harness, Label, ListedSignIns, Trust,
 };
 
 #[derive(Debug)]
@@ -148,6 +148,22 @@ impl ListState {
             })?
             .ok_or(DefaultRefusal::NoList)?
             .eligible_default(harness, platform, now)
+    }
+
+    /// [`Document::sign_ins_for`] of the current list.
+    pub fn sign_ins_for(
+        &self,
+        version: &str,
+        trust: Option<&Trust>,
+        now: Timestamp,
+    ) -> Result<ListedSignIns<'_>, DefaultRefusal> {
+        self.current(trust, now)
+            .map_err(|why| match why {
+                ListError::Damaged(_) => DefaultRefusal::ListDamaged,
+                _ => DefaultRefusal::NoList,
+            })?
+            .ok_or(DefaultRefusal::NoList)?
+            .sign_ins_for(version, now)
     }
 
     pub fn update_available(

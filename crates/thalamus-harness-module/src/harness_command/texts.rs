@@ -63,6 +63,13 @@ fn whence(row: &Row) -> &'static str {
     }
 }
 
+/// The person's own OpenCode, which can run. CortexKit adds only its sign-in plugins.
+fn is_own_opencode(row: &Row) -> bool {
+    row.harness == "opencode"
+        && row.source.as_deref() == Some("person")
+        && row.state != "needs_update"
+}
+
 /// One line of `ck harness status`.
 pub(super) fn status(row: &Row) -> String {
     let title = title(row);
@@ -72,16 +79,30 @@ pub(super) fn status(row: &Row) -> String {
         "ready" => format!("{title}: {}", whence(row)),
         "installing" => {
             let far = amount(row).map(|amount| format!(" ({amount})"));
+            let doing = if is_own_opencode(row) {
+                "being set up"
+            } else {
+                "being installed"
+            };
             format!(
-                "{}: being installed now{}",
+                "{}: {doing} now{}",
                 name(&row.harness),
                 far.unwrap_or_default()
             )
         }
+        "not_installed" if is_own_opencode(row) => format!(
+            "{title}: found on this computer, but CortexKit doesn't use it yet. To set it up, run {install}."
+        ),
         "not_installed" if installable(&row.harness) => {
             format!("{title}: not installed. To install it, run {install}.")
         }
         "not_installed" => format!("{title}: not installed"),
+        "needs_update" if row.harness == "opencode" && !named && too_old(row).is_some() => {
+            format!(
+                "{} To install one for CortexKit, run {install}. Yours stays as it is.",
+                too_old(row).unwrap_or_default()
+            )
+        }
         "needs_update" if installable(&row.harness) && !named => format!(
             "{title}: {}, but this version doesn't work with CortexKit. To install one that does, run {install}.",
             whence(row)
@@ -113,6 +134,11 @@ pub(super) fn status(row: &Row) -> String {
     }
 }
 
+/// The sentence about an OpenCode that this build can't run.
+fn too_old(row: &Row) -> Option<String> {
+    thalamus_harness_opencode::host::unsupported(row.version.as_deref()?)
+}
+
 const MB: u64 = 1_000_000;
 
 fn megabytes(bytes: u64) -> u64 {
@@ -134,7 +160,11 @@ fn amount(row: &Row) -> Option<String> {
 }
 
 pub(super) fn progress(row: &Row) -> String {
-    let name = name(&row.harness);
+    let name = if is_own_opencode(row) {
+        "the sign-in plugins for OpenCode"
+    } else {
+        name(&row.harness)
+    };
     let received = row.received_bytes.unwrap_or(0);
     if row.total_bytes.is_some_and(|total| received >= total) {
         return format!("Unpacking and checking {name}");
@@ -146,10 +176,16 @@ pub(super) fn progress(row: &Row) -> String {
 }
 
 pub(super) fn installed(row: &Row) -> String {
+    if is_own_opencode(row) {
+        return format!("CortexKit now uses {} on this computer.", title(row));
+    }
     format!("{} is installed.", title(row))
 }
 
 pub(super) fn already_installed(row: &Row) -> String {
+    if is_own_opencode(row) {
+        return format!("CortexKit already uses {} on this computer.", title(row));
+    }
     format!("{} is already installed.", title(row))
 }
 
@@ -157,6 +193,9 @@ pub(super) fn already_installed(row: &Row) -> String {
 pub(super) fn not_installed(row: &Row) -> String {
     let name = name(&row.harness);
     match row.state.as_str() {
+        "failed" if is_own_opencode(row) => {
+            format!("{name} wasn't set up. {}", why_failed(row))
+        }
         "failed" => format!("{name} wasn't installed. {}", why_failed(row)),
         "needs_update" => format!(
             "{} is there, but this version doesn't work with CortexKit, and no other one was installed. {}",
@@ -198,7 +237,11 @@ fn why_failed(row: &Row) -> String {
 /// the program's rows around it.
 pub(super) fn removed(before: &Row, after: &Row) -> String {
     let name = name(&before.harness);
-    let own = (after.state == "ready" && after.source.as_deref() != Some("thalamus")).then(|| {
+    let stays = match after.source.as_deref() {
+        Some("thalamus") | None => false,
+        Some(_) => after.state == "ready" || is_own_opencode(after),
+    };
+    let own = stays.then(|| {
         format!(
             "{} stays: CortexKit didn't install that copy.",
             title(after)
@@ -273,11 +316,7 @@ fn refused(asked: Asked<'_>, body: &ErrorBody) -> String {
         Asked::Install(harness) | Asked::Remove(harness) => name(harness),
         Asked::Status => "",
     };
-    // CortexKit runs no OpenCode but its own.
-    let found = match asked {
-        Asked::Install("opencode") => "",
-        _ => " If you install it yourself, CortexKit finds it.",
-    };
+    let found = " If you install it yourself, CortexKit finds it.";
     if let Some(sentence) = confirmation::sentence(body.detail.as_ref()) {
         return sentence.into();
     }

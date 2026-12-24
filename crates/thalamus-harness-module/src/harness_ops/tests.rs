@@ -24,7 +24,7 @@ use crate::{
 mod decisions;
 pub(crate) use decisions::{archive, listed, receive as receive_download, respond};
 #[path = "opencode_tests.rs"]
-mod opencode;
+pub(crate) mod opencode;
 #[path = "opencode_real_tests.rs"]
 mod opencode_real;
 
@@ -83,6 +83,7 @@ impl Rig {
             path_dirs: vec![self.path("bin")],
             home: None,
             local_app_data: None,
+            app_data: None,
         });
         self.config(json!({"format": 2}));
         self
@@ -129,6 +130,7 @@ impl Rig {
             path_dirs: &[self.path("bin"), self.path("later")],
             home: None,
             local_app_data: None,
+            app_data: None,
         };
         let status = self.reader.rows(config, &paths).await.unwrap();
         status

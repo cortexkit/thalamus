@@ -17,15 +17,16 @@ use tokio::{
 };
 
 use crate::{
-    harness_discovery::{DiscoverableHarness, FailureKind, Selection, SelectionMode},
+    harness_discovery::{DiscoverableHarness, FailureKind, Selection, SelectionMode, Source},
     harness_install::{InstallStore, SignInPlugin, VersionPin},
     harness_ops::StatusReader,
     harness_versions::Harness,
+    opencode2::installed::own::{Own, Taken},
     runner::program_refusal::NoProgram,
 };
 
 /// Nothing tells the module that a person installed or removed their own copy.
-const LOOK_AGAIN: Duration = Duration::from_secs(60);
+pub(crate) const LOOK_AGAIN: Duration = Duration::from_secs(60);
 
 /// How often a process whose exit couldn't be waited for is looked at again.
 const GONE_POLL: Duration = Duration::from_secs(1);
@@ -39,6 +40,15 @@ pub(crate) struct Program {
     /// Keeps Thalamus's own copy from being removed. Hold it until the process is proven
     /// gone; the person's copy has none.
     pub pin: Option<VersionPin>,
+    /// The person's own OpenCode, which isn't run in place.
+    pub own: Option<OwnProgram>,
+}
+
+pub(crate) enum OwnProgram {
+    /// [`Program::path`] is theirs, and it works.
+    Found,
+    /// Theirs is probably being updated. This copy goes on meanwhile.
+    Meanwhile(Taken),
 }
 
 /// Why a start got no program.
@@ -51,6 +61,14 @@ pub(crate) enum NotStarted {
 
 /// What a harness's last look found: the version that would run, or why none can.
 pub(crate) type Found = Result<String, NoProgram>;
+
+fn found(result: &Result<Program, NotStarted>) -> Found {
+    match result {
+        Ok(program) => Ok(program.version.clone()),
+        Err(NotStarted::Missing(missing)) => Err(missing.clone()),
+        Err(NotStarted::Unanswered(why)) => Err(NoProgram::Broken(why.clone())),
+    }
+}
 
 /// The module's one answer to which program runs. It shares the install store, the version
 /// list and the finished probes with `harness.status` ([`StatusReader`]).
@@ -112,7 +130,16 @@ impl Programs {
     /// versions, which would otherwise be safe from here on.
     #[must_use]
     pub(crate) fn hold_carried(&self) -> bool {
-        self.opencode.hold_carried(self.root(), self.store())
+        self.opencode
+            .hold_carried(self.root(), self.store(), self.own_opencode())
+    }
+
+    pub(crate) fn reader(&self) -> &Arc<StatusReader> {
+        &self.reader
+    }
+
+    pub(crate) fn own_opencode(&self) -> &Arc<Own> {
+        self.reader.own_opencode()
     }
 
     pub(crate) fn store(&self) -> &InstallStore {
@@ -123,7 +150,7 @@ impl Programs {
         &self.harnesses[match harness {
             DiscoverableHarness::ClaudeCode => 0,
             DiscoverableHarness::Antigravity => 1,
-            DiscoverableHarness::OpenCode => 2,
+            DiscoverableHarness::OpenCode | DiscoverableHarness::OpenCodeSignIns => 2,
         }]
     }
 
@@ -131,59 +158,82 @@ impl Programs {
     /// also when nothing seems to have changed, and Thalamus's own copy is pinned from
     /// before its folder is read.
     pub(crate) async fn launch(&self, harness: DiscoverableHarness) -> Result<Program, NotStarted> {
-        let result = self
-            .reader
-            .find(
-                harness,
-                SelectionMode::Launch,
-                |selection| match selection {
-                    Selection::Ready(copy) => Ok(Program {
-                        path: copy.path,
-                        version: copy.version,
-                        sign_ins: copy.sign_ins,
-                        pin: copy.guard,
-                    }),
-                    Selection::NotInstalled => Err(NotStarted::Missing(NoProgram::NotInstalled)),
-                    Selection::Broken(failure) => Err(match failure.kind {
-                        FailureKind::KnownBroken { reason, .. } => {
-                            NotStarted::Missing(NoProgram::Broken(reason.to_owned()))
-                        }
-                        FailureKind::Failed(why) => NotStarted::Unanswered(why.reason),
-                    }),
-                },
-            )
-            .await;
-        let found = match &result {
-            Ok(program) => Ok(program.version.clone()),
-            Err(NotStarted::Missing(missing)) => Err(missing.clone()),
-            Err(NotStarted::Unanswered(why)) => Err(NoProgram::Broken(why.clone())),
-        };
-        self.noticed(harness, &found);
+        let result = self.search(harness, SelectionMode::Launch).await;
+        self.noticed(harness, &found(&result));
         result
     }
 
     /// The version a process started now would run, or why none can start. It starts
     /// nothing but a version probe, whose answer is kept while the file stays the same.
     pub(crate) async fn available(&self, harness: DiscoverableHarness) -> Found {
-        let found = self.look(harness).await;
+        let found = found(&self.search(harness, SelectionMode::Status).await);
         self.noticed(harness, &found);
         found
     }
 
-    async fn look(&self, harness: DiscoverableHarness) -> Found {
-        self.reader
-            .find(
-                harness,
-                SelectionMode::Status,
-                |selection| match selection {
-                    Selection::Ready(copy) => Ok(copy.version),
-                    Selection::NotInstalled => Err(NoProgram::NotInstalled),
-                    Selection::Broken(failure) => {
-                        Err(NoProgram::Broken(failure.reason().to_owned()))
+    async fn search(
+        &self,
+        harness: DiscoverableHarness,
+        mode: SelectionMode,
+    ) -> Result<Program, NotStarted> {
+        let mut outdated = None;
+        let result = self
+            .reader
+            .find(harness, mode, |selection| match selection {
+                Selection::Ready(copy) => Ok(Program {
+                    path: copy.path,
+                    version: copy.version,
+                    sign_ins: copy.sign_ins,
+                    pin: copy.guard,
+                    own: (harness == DiscoverableHarness::OpenCode
+                        && copy.source == Source::Person)
+                        .then_some(OwnProgram::Found),
+                }),
+                Selection::NotInstalled => Err(NotStarted::Missing(NoProgram::NotInstalled)),
+                Selection::Broken(failure) => Err(match failure.kind {
+                    FailureKind::KnownBroken { reason, version } => {
+                        let reason = reason.into_owned();
+                        let import = (harness == DiscoverableHarness::OpenCode)
+                            .then(|| thalamus_harness_opencode::host::convert_first(&version))
+                            .flatten();
+                        if failure.source == Source::Person {
+                            outdated = failure.path.map(|path| (path, version));
+                        }
+                        NotStarted::Missing(match import {
+                            Some(import) => NoProgram::Outdated { reason, import },
+                            None => NoProgram::Broken(reason),
+                        })
                     }
-                },
-            )
-            .await
+                    FailureKind::Failed(why) => NotStarted::Unanswered(why.reason),
+                }),
+            })
+            .await;
+        if harness != DiscoverableHarness::OpenCode {
+            return result;
+        }
+        let own = self.own_opencode();
+        if matches!(&result, Ok(program) if program.own.is_some()) {
+            own.found();
+            return result;
+        }
+        if let Some(taken) = own.meanwhile(outdated.as_ref().map(|(path, _)| path.as_path())) {
+            return Ok(Program {
+                path: PathBuf::new(),
+                version: taken.version().to_owned(),
+                sign_ins: Vec::new(),
+                pin: None,
+                own: Some(OwnProgram::Meanwhile(taken)),
+            });
+        }
+        own.not_found(
+            outdated
+                .as_ref()
+                .map(|(path, version)| (path.as_path(), version.as_str())),
+        );
+        if result.is_ok() && own.leave() {
+            self.store().announce();
+        }
+        result
     }
 
     /// Have the follower look when an answer differs from what it last published. Only the
@@ -234,7 +284,22 @@ impl Programs {
                 selection.borrow_and_update();
                 list.borrow_and_update();
                 status.borrow_and_update();
-                let found = programs.look(harness).await;
+                let result = programs.search(harness, SelectionMode::Status).await;
+                if let Ok(Program {
+                    path,
+                    version,
+                    own: Some(OwnProgram::Found),
+                    ..
+                }) = &result
+                {
+                    programs.renew_own(path, version).await;
+                }
+                if harness == DiscoverableHarness::OpenCode {
+                    // A holder keeps its server's copy for a moment after the server's end, so
+                    // the clean-up at that end can come too early.
+                    programs.own_opencode().sweep();
+                }
+                let found = found(&result);
                 watched.found.send_if_modified(|last| {
                     let changed = last.as_ref() != Some(&found);
                     if changed {

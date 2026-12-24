@@ -1655,7 +1655,13 @@ async fn run_inner(
             let installs = management.store().clone();
             // An earlier instance could start servers until its lease ended.
             let opencode = programs.hold_carried();
-            tokio::task::spawn_blocking(move || installs.recover_at_start(opencode));
+            let own = programs.own_opencode().clone();
+            tokio::task::spawn_blocking(move || {
+                installs.recover_at_start(opencode);
+                if opencode {
+                    own.all_held();
+                }
+            });
             if !config.hosts_claude_code() {
                 crate::harness_sign_ins::forget(&root);
             }

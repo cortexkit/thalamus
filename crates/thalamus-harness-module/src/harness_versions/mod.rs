@@ -11,7 +11,9 @@ mod version;
 
 pub use client::{ListClient, ListEndpoint};
 pub(crate) use document::accepted_artifacts;
-pub use document::{Artifact, DefaultRefusal, Document, EligibleDefault, HARNESS_LIST_LEVEL};
+pub use document::{
+    Artifact, DefaultRefusal, Document, EligibleDefault, ListedSignIns, HARNESS_LIST_LEVEL,
+};
 pub use list::{ListError, ListState};
 pub use sign_ins::{Package, SignIn, SignIns};
 pub use trust::Trust;
@@ -50,17 +52,18 @@ impl Harness {
         }
     }
 
-    /// Whether `version` is older than any this build was made to work with. No list is needed
-    /// to know that, and no list says so of every version ever published.
-    pub fn too_old(self, version: &str) -> bool {
+    /// Why this build can't run `version` whatever a list says, as a text for the person: no
+    /// list says so of every version ever published.
+    pub fn unsupported(self, version: &str) -> Option<String> {
         let oldest = match self {
             Self::ClaudeCode => "2.1.330",
             Self::Antigravity => "1.5.29",
-            // Not looked for among the programs a person installed: the deployment file names
-            // them, or the signed list chose the version.
-            Self::OpenCode | Self::Pi => return false,
+            Self::OpenCode => return thalamus_harness_opencode::host::unsupported(version),
+            // The deployment file names it.
+            Self::Pi => return None,
         };
-        compare_versions(version, oldest) == Some(std::cmp::Ordering::Less)
+        (compare_versions(version, oldest) == Some(std::cmp::Ordering::Less))
+            .then(|| "It is too old for CortexKit.".into())
     }
 
     fn managed(self) -> bool {

@@ -3939,6 +3939,20 @@ impl Host for Opencode2Host {
         Some(Box::pin(async move { source.available().await.err() }))
     }
 
+    fn program_needed(&self) {
+        if let Some(source) = &self.installed {
+            if source.programs.own_opencode().need() {
+                source.programs.store().announce();
+            }
+        }
+    }
+
+    fn program_waits(&self) -> bool {
+        self.installed
+            .as_ref()
+            .is_some_and(|source| source.programs.own_opencode().waits())
+    }
+
     fn reads_through_program(&self) -> bool {
         self.installed.is_some()
     }

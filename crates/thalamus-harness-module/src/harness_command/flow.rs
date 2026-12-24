@@ -185,6 +185,9 @@ async fn follow(
             "installing" => progress.show(&row, screen),
             "failed" => return Ok(row),
             "ready" | "needs_update" if row.version != first.version => return Ok(row),
+            // Setting up a person's own copy doesn't change its version, and it wasn't ready
+            // before.
+            "ready" if row.source.as_deref() == Some("person") => return Ok(row),
             // The row is as it was before the install. The module looks for the copy before
             // it looks at the install, so one that ends in between is seen like this once.
             // Seen twice, the install ended without a result: the module was restarted.

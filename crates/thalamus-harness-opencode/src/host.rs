@@ -46,17 +46,71 @@ pub enum HostLane {
     V2,
 }
 
-/// Exact executable versions this module accepts.
+/// The versions this module was checked with. It installs only these; a person's own OpenCode
+/// may also be another one that [`runs`].
 pub const ACCEPTED: &[&str] = &[
     "2.0.26", "2.3.2", "2.4.1", "2.4.2", "2.4.3", "2.4.4", "2.4.5", "2.4.6", "2.5.0", "2.5.1",
     "2.6.0", "2.6.1", "2.6.2", "2.6.3", "2.6.4", "2.6.5", "2.6.6", "2.6.7",
 ];
 
-/// Whether `version` is exactly an accepted one. Any other version, including a newer patch,
-/// is refused until its routes, plugin loader and process behaviour have been checked against
-/// this module and it is added to `ACCEPTED`.
+/// Whether `version` is exactly one of [`ACCEPTED`].
 pub fn accepted(version: &str) -> bool {
     ACCEPTED.contains(&version)
+}
+
+/// The oldest OpenCode 2 whose routes, plugin loader and settings this module knows.
+const OLDEST: Release = (2, 3, 2);
+
+type Release = (u32, u32, u32);
+
+/// The numbers of `version`, without what a preview adds after a `-`.
+fn release(version: &str) -> Option<Release> {
+    let numbers = version
+        .split_once('-')
+        .map_or(version, |(numbers, _)| numbers);
+    let mut parts = numbers.split('.').map(|part| part.parse().ok());
+    let release = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(release)
+}
+
+/// Whether `version` is `first` or later. What a release brought is taken to be in every
+/// later one, so an OpenCode newer than this build gets the settings of the newest known one.
+fn since(version: &str, first: Release) -> bool {
+    release(version).is_some_and(|release| release >= first)
+}
+
+/// Whether this module starts `version`: any OpenCode 2 from [`OLDEST`] on.
+pub fn runs(version: &str) -> bool {
+    accepted(version) || since(version, OLDEST) && !since(version, (3, 0, 0))
+}
+
+/// What a person with OpenCode 1 does before an import: OpenCode 2 converts the old chats when
+/// it's first opened, and only the converted ones can be read. `None` for later versions.
+pub fn convert_first(version: &str) -> Option<String> {
+    let (major, ..) = release(version)?;
+    (major < 2).then(|| {
+        format!(
+            "OpenCode {version} is too old for CortexKit. Update it to version 2 and open it once, \
+             so that it converts your chats. Then import them, and don't go on in version 1 \
+             afterwards."
+        )
+    })
+}
+
+/// Why this module doesn't start `version`, as one sentence for the person.
+pub fn unsupported(version: &str) -> Option<String> {
+    if runs(version) {
+        return None;
+    }
+    Some(match release(version) {
+        Some((major, ..)) if major > 2 => {
+            format!("OpenCode {version} is too new for this CortexKit. Run `ck upgrade`.")
+        }
+        Some((2, ..)) => format!(
+            "OpenCode {version} is too old for CortexKit. It needs OpenCode 2.3.2 or later."
+        ),
+        _ => format!("OpenCode {version} is too old for CortexKit. It needs OpenCode 2."),
+    })
 }
 
 pub const STARTUP_BUDGET: Duration = Duration::from_secs(30);
@@ -208,7 +262,7 @@ impl fmt::Display for HostError {
             }
             Self::Health(e) => write!(f, "OpenCode health protocol: {e}"),
             Self::VersionRefused(v) => {
-                write!(f, "OpenCode version {v:?} is not in the accepted set")
+                write!(f, "OpenCode reports {v:?}, which this build doesn't start")
             }
             Self::IdentityMismatch(pid) => write!(f, "refusing to signal ambiguous process {pid}"),
             Self::InvalidRecord(e) => write!(f, "invalid OpenCode inventory: {e}"),
@@ -483,13 +537,13 @@ struct Probed {
     version: String,
 }
 
-/// OpenCode 2 prints `opencode v2.0.26`. An accepted version must arrive in that measured
-/// form, so a differently shaped answer, such as a bare `2.2.3`, is refused instead of
-/// being taken by number alone.
+/// OpenCode 2 prints `opencode v2.0.26`. A version must arrive in that measured form, so a
+/// differently shaped answer, such as a bare `2.2.3`, is refused instead of being taken by
+/// number alone.
 pub fn parse_version_output(stdout: &str) -> Result<String, HostError> {
     let line = stdout.trim();
     match line.strip_prefix("opencode v") {
-        Some(version) if accepted(version) => Ok(version.to_owned()),
+        Some(version) if runs(version) => Ok(version.to_owned()),
         _ => Err(HostError::VersionRefused(line.to_owned())),
     }
 }
@@ -1162,14 +1216,11 @@ fn windows_file_uri(path: &Path) -> Result<String, HostError> {
     Ok(uri)
 }
 
-/// The accepted releases that can store attachments as blobs and cap Claude's window in
-/// OpenCode itself.
+/// Whether `version` can store attachments as blobs and caps Claude's window in OpenCode
+/// itself.
 #[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
 fn pins_inline_media(version: &str) -> bool {
-    matches!(
-        version,
-        "2.6.0" | "2.6.1" | "2.6.2" | "2.6.3" | "2.6.4" | "2.6.5" | "2.6.6" | "2.6.7"
-    )
+    since(version, (2, 6, 0))
 }
 
 #[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
@@ -1177,10 +1228,7 @@ fn disable_automations(settings: &mut serde_json::Value, version: &str) {
     settings["experimental"] = serde_json::json!({"automations": false});
     // OpenCode 2.4 and later default automations on and ignore the old switch. Earlier
     // versions do not recognize the top-level key.
-    if version.starts_with("2.4.")
-        || matches!(version, "2.5.0" | "2.5.1")
-        || pins_inline_media(version)
-    {
+    if since(version, (2, 4, 0)) {
         settings["automations"] = serde_json::json!(false);
     }
 }
@@ -1201,11 +1249,7 @@ fn launch_settings(
     // Keep assistant parts in their message row so the stream producer can read it.
     // OpenCode 2.4 defaults to separate rows. A message it already split stays split,
     // and the producer still refuses that message by name rather than stream half of it.
-    if version.starts_with("2.3.")
-        || version.starts_with("2.4.")
-        || matches!(version, "2.5.0" | "2.5.1")
-        || pins_inline_media(version)
-    {
+    if since(version, (2, 3, 0)) {
         settings["experimental"]["part_rows"] = serde_json::json!(false);
     }
     if pins_inline_media(version) {

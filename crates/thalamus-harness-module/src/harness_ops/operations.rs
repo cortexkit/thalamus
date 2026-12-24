@@ -2,7 +2,7 @@ use std::{cmp::Ordering, path::Path, time::Duration};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-use super::{CurrentList, State, StatusReader, StatusRow, StatusRows};
+use super::{CurrentList, State, StatusReader, StatusRow, StatusRows, PERSON};
 use crate::{
     config::HarnessPaths,
     harness_discovery::{DiscoverableHarness, SearchPaths, SelectionMode, Unusable},
@@ -11,11 +11,17 @@ use crate::{
         JobState,
     },
     harness_versions::{compare_versions, DefaultRefusal, Document, ListError},
+    opencode2::installed::{follow::STORES, own::SIGN_INS},
     runner::Refusal,
 };
 
 /// How long an install waits for the version list when none is there.
 const LIST_WAIT: Duration = Duration::from_secs(20);
+
+/// How long after a try the sign-in plugins of a person's own OpenCode are downloaded again by
+/// themselves: missing ones keep every chat waiting, older ones none.
+const FETCH_AGAIN: Duration = Duration::from_secs(60);
+const RENEW_AGAIN: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Debug, Serialize)]
 pub struct Reply<T> {
@@ -69,7 +75,9 @@ impl StatusReader {
         paths: &SearchPaths<'_>,
     ) -> Result<Reply<StatusRow>, Refusal> {
         let harness = decode_mutation(params)?;
-        self.store.clear_failure(harness).map_err(store_refusal)?;
+        for store in stores(harness) {
+            self.store.clear_failure(*store).map_err(store_refusal)?;
+        }
 
         let running = self.running(harness)?;
         let config = self
@@ -133,7 +141,14 @@ impl StatusReader {
                         .expect("broken explicit path has a reason"),
                 ));
             }
-            if explicit.is_some() || row.source == Some("person") && row.state == State::Ready {
+            if explicit.is_none()
+                && harness == DiscoverableHarness::OpenCode
+                && row.source == Some(PERSON)
+                && matches!(row.state, State::Ready | State::NotInstalled)
+            {
+                return self.install_own(row, paths).await;
+            }
+            if explicit.is_some() || row.source == Some(PERSON) && row.state == State::Ready {
                 return Ok(Reply { result: row });
             }
             if let Err(why @ ListError::Damaged(_)) = latest {
@@ -180,8 +195,104 @@ impl StatusReader {
                 .store
                 .start_or_join(harness, target, self.list.clone())
                 .map_err(store_refusal)?;
+            if harness == DiscoverableHarness::OpenCode {
+                self.own_opencode.need();
+            }
             row.apply_job(JobState::Running(progress));
             return Ok(Reply { result: row });
+        }
+    }
+
+    /// Set up the person's own OpenCode, which `row` describes. The program is there, so at
+    /// most its sign-in plugins are downloaded.
+    async fn install_own(
+        &self,
+        mut row: StatusRow,
+        paths: &SearchPaths<'_>,
+    ) -> Result<Reply<StatusRow>, Refusal> {
+        let version = row.version.clone().unwrap_or_default();
+        let plugins = self
+            .store
+            .selected(SIGN_INS, SelectionMode::Status)
+            .map_err(store_refusal)?;
+        let progress = match plugins {
+            Some(_) => {
+                self.renew_sign_ins(&version);
+                None
+            }
+            None => Some(self.fetch_sign_ins(&version).await?),
+        };
+        if self.own_opencode.need() {
+            // The servers may start now.
+            self.store.announce();
+        }
+        match progress {
+            Some(progress) => row.apply_job(JobState::Running(progress)),
+            None => {
+                row = self
+                    .baseline(DiscoverableHarness::OpenCode, None, paths)
+                    .await
+            }
+        }
+        Ok(Reply { result: row })
+    }
+
+    /// Download the listed sign-in plugins for a person's own OpenCode `version`, or join the
+    /// download that runs.
+    pub(crate) async fn fetch_sign_ins(&self, version: &str) -> Result<DownloadProgress, Refusal> {
+        let mut fetched = false;
+        loop {
+            match self.listed_sign_ins(version) {
+                Err(DefaultRefusal::NoList) if !fetched => {
+                    fetched = true;
+                    self.list.fetch_now(LIST_WAIT).await;
+                }
+                Err(why) => return Err(default_refusal(why)),
+                Ok(target) => {
+                    return self
+                        .store
+                        .start_or_join(SIGN_INS, target, self.list.clone())
+                        .map_err(store_refusal)
+                }
+            }
+        }
+    }
+
+    fn listed_sign_ins(&self, version: &str) -> Result<InstallTarget, DefaultRefusal> {
+        self.list.read(|state, trust, now| {
+            state
+                .sign_ins_for(version, trust, now)
+                .map(|listed| InstallTarget::from(&listed))
+        })
+    }
+
+    /// Start a download in the background when the sign-in plugins for a person's own OpenCode
+    /// `version` are missing, or the list names newer ones. They're CortexKit's own parts, so
+    /// nobody is asked.
+    pub(crate) fn renew_sign_ins(&self, version: &str) {
+        let Ok(target) = self.listed_sign_ins(version) else {
+            return;
+        };
+        let present = match self.store.selected(SIGN_INS, SelectionMode::Status) {
+            Ok(present) => present.map(|plugins| plugins.version),
+            Err(_) => return,
+        };
+        if present.as_deref() == Some(target.folder()) {
+            return;
+        }
+        let wait = if present.is_some() {
+            RENEW_AGAIN
+        } else {
+            FETCH_AGAIN
+        };
+        if !self.own_opencode.may_try(target.folder(), wait) {
+            return;
+        }
+        if let Err(error) = self
+            .store
+            .start_or_join(SIGN_INS, target, self.list.clone())
+        {
+            tracing::warn!(target: "opencode2", %error, "the sign-in plugins can't be downloaded");
         }
     }
 
@@ -196,8 +307,12 @@ impl StatusReader {
         match self.servers(harness) {
             Some(host) if host.in_use() => Err(InstallError::busy()),
             // Idle servers stop for a removal, so what they hold doesn't count.
-            Some(_) => self.store.check_no_job(harness),
-            None => self.store.check_remove_busy(harness),
+            Some(_) => stores(harness)
+                .iter()
+                .try_for_each(|store| self.store.check_no_job(*store)),
+            None => stores(harness)
+                .iter()
+                .try_for_each(|store| self.store.check_remove_busy(*store)),
         }
         .map_err(store_refusal)
     }
@@ -244,7 +359,15 @@ impl StatusReader {
             ),
             None => None,
         };
-        self.store.remove(harness).map_err(store_refusal)?;
+        if harness == DiscoverableHarness::OpenCode {
+            // First of all: without its plugins, the person's own would fetch them again.
+            self.own_opencode
+                .remove()
+                .map_err(|why| refusal("install_failed", &why.to_string()))?;
+        }
+        for store in stores(harness) {
+            self.store.remove(*store).map_err(store_refusal)?;
+        }
         let result = self
             .baseline(harness, explicit_path(&config, harness), paths)
             .await;
@@ -292,6 +415,16 @@ fn explicit_path(config: &HarnessPaths, harness: DiscoverableHarness) -> Option<
         DiscoverableHarness::ClaudeCode => config.claude_code.as_deref(),
         DiscoverableHarness::Antigravity => config.antigravity.as_deref(),
         DiscoverableHarness::OpenCode => config.opencode.as_deref(),
+        DiscoverableHarness::OpenCodeSignIns => None,
+    }
+}
+
+/// The parts of the install store that belong to `harness`.
+fn stores(harness: DiscoverableHarness) -> &'static [DiscoverableHarness] {
+    match harness {
+        DiscoverableHarness::ClaudeCode => &[DiscoverableHarness::ClaudeCode],
+        DiscoverableHarness::Antigravity => &[DiscoverableHarness::Antigravity],
+        DiscoverableHarness::OpenCode | DiscoverableHarness::OpenCodeSignIns => &STORES,
     }
 }
 

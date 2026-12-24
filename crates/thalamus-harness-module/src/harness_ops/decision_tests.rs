@@ -35,6 +35,7 @@ fn test_paths(dirs: &[PathBuf]) -> SearchPaths<'_> {
         path_dirs: dirs,
         home: None,
         local_app_data: None,
+        app_data: None,
     }
 }
 

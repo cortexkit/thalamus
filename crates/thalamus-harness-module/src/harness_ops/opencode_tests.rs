@@ -17,7 +17,7 @@ fn only(entries: Vec<Value>) -> Value {
 
 fn rig(harnesses: Value) -> Rig {
     let rig = Rig::with_bundle(&decisions::signed_bundle(harnesses)).isolate_wire();
-    // Never looked at: CortexKit runs no OpenCode but its own.
+    // Scripts of one's own, which are never run to find out what they start.
     for name in ["opencode", "opencode.exe"] {
         let ran = rig.path("ran-personal");
         rig.script(
@@ -41,11 +41,9 @@ async fn installed(rig: &Rig) -> Value {
 }
 
 async fn ended(rig: &Rig) -> Value {
+    let running = |store| matches!(rig.store().job_state(store), Ok(Some(JobState::Running(_))));
     timeout(Duration::from_secs(30), async {
-        while matches!(
-            rig.store().job_state(OC).unwrap(),
-            Some(JobState::Running(_))
-        ) {
+        while running(OC) || running(SIGN_INS) {
             sleep(Duration::from_millis(5)).await;
         }
     })
@@ -384,6 +382,169 @@ async fn a_copy_that_only_a_newer_build_can_run_is_replaced() {
         (&ready["state"], &ready["version"]),
         (&json!("ready"), &json!("2.6.7"))
     );
+}
+
+/// A person's own OpenCode in PATH, under one of the two names.
+pub(crate) fn own(rig: &Rig, name: &str, reports: &str) -> PathBuf {
+    let prefix = if reports.starts_with('1') {
+        ""
+    } else {
+        "opencode v"
+    };
+    let text = format!(
+        "#!/bin/sh\n{}\necho '{prefix}{reports}'\n",
+        crate::harness_discovery::STAND_IN
+    );
+    rig.executable(&format!("bin/{name}.exe"), text.as_bytes())
+}
+
+/// Everything below `folder`, with what the files hold.
+fn contents(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    for entry in fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(contents(&path));
+        } else {
+            found.insert(path.clone(), fs::read(&path).unwrap());
+        }
+    }
+    found
+}
+
+#[tokio::test]
+async fn a_persons_own_opencode_only_needs_the_sign_in_plugins() {
+    let npm = Registry::start().await;
+    let listed = npm.opencode("2.6.7", "20261224-1");
+    let program = listed["artifacts"]["linux-x64"]["bytes"].as_u64().unwrap();
+    let rig = rig(only(vec![listed]));
+    let nothing = row(&rig).await;
+    // An OpenCode 1 under the first name doesn't hide it, and an unknown 2.x runs.
+    own(&rig, "opencode", "1.19.5");
+    let path = own(&rig, "opencode2", "2.99.0");
+    let theirs = contents(&rig.path("bin"));
+
+    let before = row(&rig).await;
+    let plugins = nothing["download_bytes"].as_u64().unwrap() - program;
+    assert_eq!(
+        before,
+        json!({"harness": "opencode", "sign_ins": ["apikey:opencode-zen"], "can_install": true,
+            "state": "not_installed", "source": "person", "path": path, "version": "2.99.0",
+            "label": "not_verified_yet", "update_available": false, "download_bytes": plugins})
+    );
+    assert!(npm.asked().is_empty(), "looking downloads nothing");
+    assert!(!rig.path("harnesses").exists());
+
+    npm.hold("zod", "3.0.0", 10);
+    let started = rig.reader.install(PARAMS).await.unwrap().result;
+    assert_eq!(started.state, State::Installing);
+    assert_eq!(started.source, Some(PERSON));
+    assert_eq!(started.total_bytes, Some(plugins));
+    npm.go_on();
+    let ready = ended(&rig).await;
+    assert_eq!(
+        ready,
+        json!({"harness": "opencode", "sign_ins": ["apikey:opencode-zen"], "can_install": true,
+            "state": "ready", "source": "person", "path": path, "version": "2.99.0",
+            "label": "not_verified_yet", "update_available": false})
+    );
+    assert!(npm.asked().iter().all(|file| !file.contains("cli-linux")));
+    assert!(rig
+        .store()
+        .selected(OC, SelectionMode::Status)
+        .unwrap()
+        .is_none());
+    // Again: nothing to do.
+    let again = rig.reader.install(PARAMS).await.unwrap().result;
+    assert_eq!(again.state, State::Ready);
+    assert!(npm.asked().is_empty());
+
+    let removed = serde_json::to_value(rig.reader.remove(PARAMS).await.unwrap()).unwrap();
+    assert_eq!(removed["result"], before);
+    assert!(!rig.reader.own_opencode().needed());
+    assert_eq!(theirs, contents(&rig.path("bin")), "theirs was changed");
+    // The removal holds although CortexKit would know how to go on.
+    rig.reader.renew_sign_ins("2.99.0");
+    let plugins = rig.store().selected(SIGN_INS, SelectionMode::Status);
+    assert!(plugins.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_failed_download_of_the_plugins_is_told_and_tried_again() {
+    let npm = Registry::start().await;
+    let mut listed = npm.opencode("2.6.7", "20261224-1");
+    let good = listed.clone();
+    listed["sign_ins"]["plugins"][1]["packages"][0]["sha256"] = json!("0".repeat(64));
+    let mut rig = rig(only(vec![listed]));
+    own(&rig, "opencode", "2.6.7");
+    let failed = installed(&rig).await;
+    assert_eq!(
+        (&failed["state"], &failed["reason_code"], &failed["source"]),
+        (
+            &json!("failed"),
+            &json!("checksum_mismatch"),
+            &json!("person")
+        ),
+        "{failed}"
+    );
+    rig.relist(2, only(vec![good]));
+    assert_eq!(installed(&rig).await["state"], "ready");
+}
+
+#[tokio::test]
+async fn only_an_opencode_1_is_named_and_cortexkits_own_can_be_installed() {
+    let npm = Registry::start().await;
+    let rig = rig(only(vec![npm.opencode("2.6.7", "20261224-1")]));
+    let path = own(&rig, "opencode", "1.19.5");
+    let old = row(&rig).await;
+    assert_eq!(old["state"], "needs_update");
+    assert_eq!(
+        (&old["source"], &old["version"], &old["can_install"]),
+        (&json!("person"), &json!("1.19.5"), &json!(true))
+    );
+    assert_eq!(
+        old["reason"],
+        "OpenCode 1.19.5 is too old for CortexKit. It needs OpenCode 2."
+    );
+    let ready = installed(&rig).await;
+    assert_eq!(
+        (&ready["state"], &ready["source"]),
+        (&json!("ready"), &json!("thalamus"))
+    );
+    assert!(path.exists());
+}
+
+/// Newer plugins come by themselves, and the older ones run until then.
+#[tokio::test]
+async fn newer_plugins_for_a_persons_own_opencode_need_no_question() {
+    let npm = Registry::start().await;
+    let mut rig = rig(only(vec![npm.opencode("2.6.7", "20261224-1")]));
+    own(&rig, "opencode", "2.6.6");
+    assert_eq!(installed(&rig).await["state"], "ready");
+    // The set that is listed with exactly the person's version goes before a newer one's.
+    rig.relist(
+        2,
+        only(vec![
+            npm.opencode("2.6.6", "20261220-1"),
+            npm.opencode("2.6.7", "20261225-1"),
+        ]),
+    );
+    rig.reader.renew_sign_ins("2.6.6");
+    assert_eq!(row(&rig).await["state"], "ready", "nobody waits for it");
+    ended(&rig).await;
+    let set = rig.store().selected(SIGN_INS, SelectionMode::Status);
+    assert_eq!(set.unwrap().unwrap().version, "2.6.6+20261220-1");
+}
+
+/// A version whose folder somebody deleted is downloaded again.
+#[tokio::test]
+async fn an_opencode_whose_folder_is_gone_is_installed_again() {
+    let npm = Registry::start().await;
+    let rig = rig(only(vec![npm.opencode("2.6.7", "20261224-1")]));
+    assert_eq!(installed(&rig).await["state"], "ready");
+    fs::remove_dir_all(rig.path("harnesses/opencode").join(FIRST)).unwrap();
+    assert_eq!(row(&rig).await["state"], "failed");
+    assert_eq!(installed(&rig).await["state"], "ready");
 }
 
 /// `can_install` says where the list has a version for this computer.

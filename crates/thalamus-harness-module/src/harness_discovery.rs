@@ -2,6 +2,7 @@
 
 use cortexkit_role_llm_runner::errors;
 use std::{
+    borrow::Cow,
     collections::HashSet,
     fs,
     future::Future,
@@ -15,13 +16,18 @@ use crate::{
     private_fs,
 };
 
+mod opencode_entry;
+#[cfg(test)]
+pub(crate) use opencode_entry::STAND_IN;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiscoverableHarness {
     ClaudeCode,
     Antigravity,
-    /// Only the copy Thalamus installed: a person's own is often an older major version, and
-    /// it brings the person's own setup.
     OpenCode,
+    /// The sign-in plugins for a person's own OpenCode. They're installed like a program but
+    /// aren't one: no search finds them, and nothing starts them.
+    OpenCodeSignIns,
 }
 
 impl From<DiscoverableHarness> for Harness {
@@ -29,7 +35,7 @@ impl From<DiscoverableHarness> for Harness {
         match harness {
             DiscoverableHarness::ClaudeCode => Self::ClaudeCode,
             DiscoverableHarness::Antigravity => Self::Antigravity,
-            DiscoverableHarness::OpenCode => Self::OpenCode,
+            DiscoverableHarness::OpenCode | DiscoverableHarness::OpenCodeSignIns => Self::OpenCode,
         }
     }
 }
@@ -47,6 +53,7 @@ pub struct SearchPaths<'a> {
     /// HOME on Unix, USERPROFILE on Windows.
     pub home: Option<&'a Path>,
     pub local_app_data: Option<&'a Path>,
+    pub app_data: Option<&'a Path>,
 }
 
 impl SearchPaths<'_> {
@@ -58,32 +65,91 @@ impl SearchPaths<'_> {
             (DiscoverableHarness::ClaudeCode, true) => &["claude.exe"],
             (DiscoverableHarness::Antigravity, false) => &["agy", "antigravity"],
             (DiscoverableHarness::Antigravity, true) => &["agy.exe", "antigravity.exe"],
-            (DiscoverableHarness::OpenCode, _) => &[],
+            (DiscoverableHarness::OpenCodeSignIns, _) => &[],
+            // Many people keep OpenCode 1 under the first name and 2 under the second.
+            (DiscoverableHarness::OpenCode, false) => &["opencode", "opencode2"],
+            // npm puts a script there, everything else a program.
+            (DiscoverableHarness::OpenCode, true) => &[
+                "opencode.exe",
+                "opencode.cmd",
+                "opencode2.exe",
+                "opencode2.cmd",
+            ],
         };
-        let home_bin = self
-            .home
-            .filter(|home| home.is_absolute())
-            .map(|home| home.join(".local").join("bin"));
-        let mut fallback = [None, None];
-        if windows {
-            fallback[0] = self
-                .local_app_data
-                .filter(|dir| dir.is_absolute())
-                .map(|dir| dir.join("Programs").join(Harness::from(harness).as_str()));
+        let usual = if harness == DiscoverableHarness::OpenCode {
+            self.opencode_folders()
         } else {
-            fallback = [
-                Some("/opt/homebrew/bin".into()),
-                Some("/usr/local/bin".into()),
-            ];
-        }
+            let home_bin = self
+                .home
+                .filter(|home| home.is_absolute())
+                .map(|home| home.join(".local").join("bin"));
+            let fallback = if windows {
+                self.local_app_data
+                    .filter(|dir| dir.is_absolute())
+                    .map(|dir| dir.join("Programs").join(Harness::from(harness).as_str()))
+                    .into_iter()
+                    .collect()
+            } else {
+                vec![
+                    PathBuf::from("/opt/homebrew/bin"),
+                    PathBuf::from("/usr/local/bin"),
+                ]
+            };
+            home_bin.into_iter().chain(fallback).collect()
+        };
 
         self.path_dirs
             .iter()
             .filter(|dir| dir.is_absolute())
             .cloned()
-            .chain(home_bin)
-            .chain(fallback.into_iter().flatten())
+            .chain(usual)
             .flat_map(move |dir| names.iter().map(move |name| dir.join(name)))
+    }
+
+    /// Where OpenCode's ways to install it put its entry. A background service gets a short
+    /// PATH without most of them.
+    fn opencode_folders(&self) -> Vec<PathBuf> {
+        let windows = self.platform == SearchPlatform::Windows;
+        let mut folders = Vec::new();
+        let home = self.home.filter(|home| home.is_absolute());
+        let mut in_home = |parts: &[&str]| {
+            folders.extend(home.map(|home| parts.iter().fold(home.to_owned(), |p, n| p.join(n))));
+        };
+        // OpenCode's own install script.
+        in_home(&[".opencode", "bin"]);
+        // Programs that a person puts there by hand, and links from other installers.
+        in_home(&[".local", "bin"]);
+        // `bun add --global`.
+        in_home(&[".bun", "bin"]);
+        if windows {
+            // `npm install --global`.
+            let npm = self.app_data.filter(|dir| dir.is_absolute());
+            folders.extend(npm.map(|dir| dir.join("npm")));
+            folders.extend(home.map(|home| home.join("scoop").join("shims")));
+            return folders;
+        }
+        // The usual prefix for a global npm folder that needs no administrator.
+        in_home(&[".npm-global", "bin"]);
+        folders.extend(
+            [
+                // Homebrew on Apple computers with their own processors.
+                "/opt/homebrew/bin",
+                // Homebrew on other Apple computers, and npm with Node's own installer.
+                "/usr/local/bin",
+                // Homebrew on Linux.
+                "/home/linuxbrew/.linuxbrew/bin",
+            ]
+            .map(PathBuf::from),
+        );
+        folders
+    }
+
+    /// Whether a file stands where a copy of `harness` would, without starting it.
+    pub(crate) fn any_copy(&self, harness: DiscoverableHarness) -> bool {
+        self.candidates(harness).any(|path| match harness {
+            DiscoverableHarness::OpenCode => opencode_entry::program(&path).is_some(),
+            _ => path.is_file(),
+        })
     }
 }
 
@@ -159,7 +225,11 @@ impl From<InstallError> for Unusable {
 #[derive(Debug, PartialEq, Eq)]
 pub enum FailureKind<'list> {
     Failed(Unusable),
-    KnownBroken { version: String, reason: &'list str },
+    /// By the list, or because this build can't run that version.
+    KnownBroken {
+        version: String,
+        reason: Cow<'list, str>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -223,8 +293,17 @@ pub async fn select<'list, G, P: Future<Output = Result<String, Unusable>>>(
     }
 
     let mut first_failure = None;
-    for path in request.paths.candidates(request.harness) {
+    let mut looked_at = HashSet::new();
+    for mut path in request.paths.candidates(request.harness) {
         let source = Source::Person;
+        if request.harness == DiscoverableHarness::OpenCode {
+            // Two entries, or a folder that is in PATH and among the usual ones, can lead to
+            // the same program, and each one is asked for its version.
+            match opencode_entry::program(&path) {
+                Some(program) if looked_at.insert(program.canonicalize().ok()) => path = program,
+                _ => continue,
+            }
+        }
         let result = match external_file(&managed, source, &path) {
             Ok(true) => {
                 let probing = probe(&path);
@@ -303,7 +382,16 @@ async fn probe_path<'list, G>(
         kind: FailureKind::Failed(reason),
     })?;
     let label = label(harness, &version);
-    if let Label::KnownBroken { reason } = label {
+    let broken = match label {
+        Label::KnownBroken { reason } => Some(Cow::Borrowed(reason)),
+        Label::NotVerifiedYet => harness.unsupported(&version).map(Cow::Owned),
+        // A later list can verify versions that this build's launcher doesn't start.
+        Label::Verified if harness == Harness::OpenCode => {
+            harness.unsupported(&version).map(Cow::Owned)
+        }
+        Label::Verified => None,
+    };
+    if let Some(reason) = broken {
         return Err(Failure {
             source,
             path: Some(path),
@@ -534,6 +622,7 @@ mod tests {
                 path_dirs,
                 home: None,
                 local_app_data: None,
+                app_data: None,
             },
             data_root: root,
             explicit: None,
@@ -583,6 +672,7 @@ mod tests {
                 path_dirs: &path_dirs,
                 home: Some(&home),
                 local_app_data: Some(&local),
+                app_data: None,
             };
             for (harness, key, unix_names, win_names) in [
                 (
@@ -626,6 +716,158 @@ mod tests {
                     "{target}: {key}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn opencode_is_looked_for_where_its_installers_put_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let path_dirs = [temp.path().join("path"), "relative".into()];
+        let home = temp.path().join("home");
+        let app_data = temp.path().join("roaming");
+        let paths = |platform| SearchPaths {
+            platform,
+            path_dirs: &path_dirs,
+            home: Some(&home),
+            local_app_data: None,
+            app_data: Some(&app_data),
+        };
+        for (platform, folders, names) in [
+            (
+                SearchPlatform::Unix,
+                vec![
+                    path_dirs[0].clone(),
+                    home.join(".opencode/bin"),
+                    home.join(".local/bin"),
+                    home.join(".bun/bin"),
+                    home.join(".npm-global/bin"),
+                    "/opt/homebrew/bin".into(),
+                    "/usr/local/bin".into(),
+                    "/home/linuxbrew/.linuxbrew/bin".into(),
+                ],
+                &["opencode", "opencode2"][..],
+            ),
+            (
+                SearchPlatform::Windows,
+                vec![
+                    path_dirs[0].clone(),
+                    home.join(".opencode/bin"),
+                    home.join(".local/bin"),
+                    home.join(".bun/bin"),
+                    app_data.join("npm"),
+                    home.join("scoop/shims"),
+                ],
+                &[
+                    "opencode.exe",
+                    "opencode.cmd",
+                    "opencode2.exe",
+                    "opencode2.cmd",
+                ][..],
+            ),
+        ] {
+            let expected: Vec<_> = folders
+                .iter()
+                .flat_map(|dir| names.iter().map(|name| dir.join(name)))
+                .collect();
+            let paths = paths(platform);
+            let found = paths.candidates(DiscoverableHarness::OpenCode);
+            assert_eq!(found.collect::<Vec<_>>(), expected);
+        }
+    }
+
+    /// A program of one's own for each of the entries `(path, version)`, found through PATH.
+    async fn opencode(entries: &[(&str, &str)]) -> (Selection<'static, ()>, Vec<PathBuf>) {
+        let temp = tempfile::tempdir().unwrap();
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for (path, version) in entries {
+            let path = temp.path().join(path);
+            let dir = path.parent().unwrap().to_owned();
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(path, format!("#!/bin/sh\n{STAND_IN}\n{version}")).unwrap();
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+        // The same folder again, as the usual ones often are in PATH too.
+        dirs.extend(dirs.clone());
+        let asked = RefCell::new(Vec::new());
+        let found = select(
+            SelectionRequest {
+                harness: DiscoverableHarness::OpenCode,
+                paths: SearchPaths {
+                    platform: SearchPlatform::Unix,
+                    path_dirs: &dirs,
+                    home: None,
+                    local_app_data: None,
+                    app_data: None,
+                },
+                ..request(temp.path(), &dirs)
+            },
+            absent,
+            |path| {
+                let path = path.strip_prefix(temp.path()).unwrap().to_owned();
+                let text = fs::read_to_string(temp.path().join(&path)).unwrap();
+                asked.borrow_mut().push(path);
+                ready(match text.lines().nth(2) {
+                    Some("silent") => Err(unusable("it doesn't answer")),
+                    Some(version) => Ok(version.to_owned()),
+                    None => unreachable!(),
+                })
+            },
+            |_, version| match version {
+                "2.6.6" => Label::KnownBroken {
+                    reason: "2.6.6 loses replies",
+                },
+                "2.6.7" | "3.0.0" => Label::Verified,
+                _ => Label::NotVerifiedYet,
+            },
+        )
+        .await;
+        (found, asked.into_inner())
+    }
+
+    #[tokio::test]
+    async fn an_opencode_that_is_too_old_does_not_end_the_search() {
+        for entries in [
+            [("a/opencode", "1.19.5"), ("a/opencode2", "2.6.7")],
+            [("a/opencode", "1.19.5"), ("b/opencode", "2.3.2")],
+            [("a/opencode", "2.6.6"), ("b/opencode2", "2.99.0")],
+            [("a/opencode", "silent"), ("b/opencode2", "2.99.0")],
+        ] {
+            let (found, _) = opencode(&entries).await;
+            let Selection::Ready(copy) = found else {
+                panic!("{entries:?}: {found:?}")
+            };
+            let (path, version) = entries[1];
+            assert!(copy.path.ends_with(path), "{:?}", copy.path);
+            assert_eq!(
+                (copy.source, copy.version.as_str()),
+                (Source::Person, version)
+            );
+            let verified = version == "2.6.7";
+            assert_eq!(copy.label == Label::Verified, verified, "{version}");
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_usable_opencode_the_first_one_found_says_why() {
+        for (entries, reason) in [
+            (
+                [("a/opencode", "1.19.5"), ("b/opencode", "2.3.1")],
+                "OpenCode 1.19.5 is too old for CortexKit. It needs OpenCode 2.",
+            ),
+            (
+                // Whatever a later list says of it.
+                [("a/opencode", "3.0.0"), ("b/opencode", "1.19.5")],
+                "OpenCode 3.0.0 is too new for this CortexKit. Run `ck upgrade`.",
+            ),
+        ] {
+            let (found, asked) = opencode(&entries).await;
+            let Selection::Broken(failure) = found else {
+                panic!("{entries:?}: {found:?}")
+            };
+            assert_eq!(failure.reason(), reason);
+            assert_eq!(asked, entries.map(|(path, _)| PathBuf::from(path)));
         }
     }
 
@@ -800,7 +1042,7 @@ mod tests {
                 path: Some(first),
                 kind: FailureKind::KnownBroken {
                     version: "1".into(),
-                    reason: "version 1 cannot resume"
+                    reason: "version 1 cannot resume".into(),
                 },
             })
         );

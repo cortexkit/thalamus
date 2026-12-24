@@ -59,15 +59,19 @@ pub fn parse_claude_code_version_output(stdout: &str) -> Result<&str, ProbeVersi
     probe_token(token)
 }
 
-/// Parse stdout from a successful OpenCode 2 version probe.
+/// Parse stdout from a successful OpenCode version probe. OpenCode 1 prints its bare version,
+/// which is read so that the person can be told which one they have.
 pub fn parse_opencode_version_output(stdout: &str) -> Result<&str, ProbeVersionError> {
-    let token =
-        stdout
-            .trim()
-            .strip_prefix("opencode v")
-            .ok_or(ProbeVersionError::WrongWrapper {
+    let line = stdout.trim();
+    let token = match line.strip_prefix("opencode v") {
+        Some(token) => token,
+        None if compare_versions(line, "2") == Some(Ordering::Less) => line,
+        None => {
+            return Err(ProbeVersionError::WrongWrapper {
                 expected: "`opencode v<token>`",
-            })?;
+            })
+        }
+    };
     probe_token(token)
 }
 

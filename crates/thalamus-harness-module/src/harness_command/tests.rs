@@ -29,6 +29,8 @@ impl Write for Written {
 /// What the module answers next; the last answer repeats.
 #[derive(Default)]
 struct Stand {
+    /// The program the command is about.
+    harness: &'static str,
     answers: Mutex<VecDeque<Result<Value, Failed>>>,
     /// Each call's method, with what stood on the screen when it was made.
     calls: Mutex<Vec<(String, String)>>,
@@ -42,7 +44,7 @@ impl Service for Stand {
         let expected = if method == STATUS {
             json!({})
         } else {
-            json!({"harness": "claude-code"})
+            json!({"harness": self.harness})
         };
         assert_eq!(params, expected);
         // A person takes a while to confirm.
@@ -122,6 +124,10 @@ async fn ran(
     interrupted: Option<Duration>,
 ) -> Ran {
     let stand = Stand {
+        harness: match action {
+            Action::Install(harness) | Action::Remove(harness) => harness,
+            Action::Status => "",
+        },
         answers: Mutex::new(answers.into_iter().collect()),
         ..Stand::default()
     };
@@ -252,6 +258,59 @@ async fn status_says_where_each_program_comes_from_and_how_to_get_a_missing_one(
         let shown = ran(Action::Status, How::Plain, [status(row)], None).await;
         assert_eq!(shown.out.lines().next(), Some(expected));
     }
+}
+
+/// The person's own OpenCode, as each step of its set-up shows it.
+#[tokio::test(start_paused = true)]
+async fn a_persons_own_opencode_is_set_up_and_not_installed() {
+    let row = |state: &str, received: Option<u64>| {
+        json!({"harness": "opencode", "state": state, "source": "person", "version": "2.6.7",
+            "received_bytes": received, "total_bytes": received.map(|_| 12_000_000),
+            "sign_ins": []})
+    };
+    let reply = |row: Value| Ok(json!({"result": row}));
+    let status = |row: Value| Ok(json!({"result": {"harnesses": [row]}}));
+    for (found, expected) in [
+        (
+            row("not_installed", None),
+            "OpenCode 2.6.7: found on this computer, but CortexKit doesn't use it yet. To set it up, run `ck harness install opencode`.",
+        ),
+        (row("installing", Some(3_000_000)), "OpenCode: being set up now (3 of 12 MB)"),
+        (row("ready", None), "OpenCode 2.6.7: found on this computer"),
+        (
+            json!({"harness": "opencode", "state": "needs_update", "source": "person",
+                "version": "1.19.5", "sign_ins": []}),
+            "OpenCode 1.19.5 is too old for CortexKit. It needs OpenCode 2. To install one for CortexKit, run `ck harness install opencode`. Yours stays as it is.",
+        ),
+    ] {
+        let shown = ran(Action::Status, How::Plain, [status(found)], None).await;
+        assert_eq!(shown.out.lines().next(), Some(expected));
+    }
+
+    let steps = [
+        reply(row("installing", Some(0))),
+        status(row("installing", Some(12_000_000))),
+        status(row("ready", None)),
+    ];
+    let set_up = ran(Action::Install("opencode"), How::Plain, steps, None).await;
+    assert_eq!(
+        (set_up.code, &*set_up.out),
+        (
+            0,
+            "Downloading the sign-in plugins for OpenCode: 0 of 12 MB\n\
+             Unpacking and checking the sign-in plugins for OpenCode\n\
+             CortexKit now uses OpenCode 2.6.7 on this computer.\n"
+        )
+    );
+    let removed = [
+        status(row("ready", None)),
+        reply(row("not_installed", None)),
+    ];
+    let removed = ran(Action::Remove("opencode"), How::Plain, removed, None).await;
+    assert_eq!(
+        removed.out,
+        "OpenCode 2.6.7 stays: CortexKit didn't install that copy. CortexKit has no copy of its own now.\n"
+    );
 }
 
 #[tokio::test(start_paused = true)]

@@ -61,7 +61,7 @@ impl WireRequest {
         let name = |harness| match harness {
             DiscoverableHarness::ClaudeCode => "Claude Code",
             DiscoverableHarness::Antigravity => "Antigravity",
-            DiscoverableHarness::OpenCode => "OpenCode",
+            DiscoverableHarness::OpenCode | DiscoverableHarness::OpenCodeSignIns => "OpenCode",
         };
         // A person reads this in the question whether it's them.
         Ok(Some(match self.op {

@@ -1,6 +1,8 @@
 use super::*;
+use crate::harness_sign_ins;
 use crate::{
     config::{Deployment, LaunchConfig},
+    harness_discovery::SearchPlatform,
     harness_install::{
         by_hand::{self, stand_in},
         InstallStore,
@@ -34,10 +36,22 @@ impl Rig {
     /// A module's OpenCode host on a computer without a deployment file, which records what
     /// it would start instead of starting it.
     fn new() -> Self {
+        Self::with(|root| StatusReader::stored(root.to_owned()))
+    }
+
+    /// The same with `bin` in the data folder as the computer's PATH.
+    fn with_path() -> Self {
+        Self::with(|root| {
+            let path = vec![root.join("bin")];
+            StatusReader::stored_with_path(root.to_owned(), path, SearchPlatform::Windows)
+        })
+    }
+
+    fn with(reader: impl FnOnce(&Path) -> StatusReader) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let (db, ledger) = crate::tests::open(&root.join("store.db"));
-        let programs = Programs::new(Arc::new(StatusReader::stored(root.clone())));
+        let programs = Programs::new(Arc::new(reader(&root)));
         let config = Arc::new(found(&root));
         let host = Arc::new(Opencode2Host::installed(
             ledger.clone(),
@@ -155,16 +169,16 @@ async fn each_start_takes_the_version_installed_then_and_a_missing_one_is_named(
 }
 
 #[tokio::test]
-async fn a_version_this_build_was_not_checked_with_is_named_broken_and_never_started() {
+async fn a_version_this_build_does_not_start_is_named_broken() {
     let rig = Rig::new();
-    stand_in(rig.programs.store(), "2.99.0+1", "2.99.0", "x");
+    stand_in(rig.programs.store(), "3.0.0+1", "3.0.0", "x");
     let refusal = rig.host.start_server().await.unwrap_err();
     harness_refusal(&refusal, "harness_broken");
     assert!(
         refusal["message"]
             .as_str()
             .unwrap()
-            .contains("newer CortexKit"),
+            .contains("too new for this CortexKit"),
         "{refusal}"
     );
     let source = rig.host.installed.as_ref().unwrap();
@@ -330,7 +344,7 @@ async fn a_running_server_keeps_its_version_through_a_module_restart() {
         let copy = store
             .selected(OPENCODE, crate::harness_discovery::SelectionMode::Launch)
             .unwrap();
-        Arc::new(copy.unwrap().guard.unwrap())
+        Arc::new(Kept::Installed(copy.unwrap().guard.unwrap()))
     };
     let running = &rig.programs.opencode;
     running.hold(&rig.root, "opencode2", pin()).unwrap();
@@ -339,7 +353,7 @@ async fn a_running_server_keeps_its_version_through_a_module_restart() {
     // The file beside the holder's record names one version, so no second server starts before
     // the first one's end.
     assert!(running.hold(&rig.root, "opencode2", pin()).is_err());
-    running.release_gone(&rig.root, "opencode2");
+    assert!(!running.release_gone(&rig.root, "opencode2"));
     assert!(store.remove(OPENCODE).is_err(), "the server still runs");
 
     let restarted = || Programs::new(Arc::new(StatusReader::stored(rig.root.clone())));
@@ -368,10 +382,245 @@ async fn a_running_server_keeps_its_version_through_a_module_restart() {
     held.holder.identity.start = "another boot".into();
     held.stopped = true;
     record::write_record(&path, &held).unwrap();
-    next.opencode.release_gone(&rig.root, "opencode2");
+    assert!(next.opencode.release_gone(&rig.root, "opencode2"));
     next.store().recover(OPENCODE).unwrap();
     assert!(!rig.root.join("harnesses/opencode/2.6.7+1").exists());
     assert!(restarted().hold_carried(), "nothing runs any more");
+}
+
+/// The person's own program, which reports `version`. `text` tells two of the same version
+/// apart.
+fn own(rig: &Rig, version: &str, text: &str) -> PathBuf {
+    let program = rig.root.join("bin/opencode.exe");
+    fs::create_dir_all(program.parent().unwrap()).unwrap();
+    let prefix = if version.starts_with('1') {
+        ""
+    } else {
+        "opencode v"
+    };
+    let script = format!(
+        "#!/bin/sh\n{}\n# {text}\ncase \"$1\" in --version) echo '{prefix}{version}';; auth) ;; *) exit 1;; esac\n",
+        crate::harness_discovery::STAND_IN
+    );
+    let _ = fs::remove_file(&program);
+    thalamus_harness::test_support::write_executable(&program, script.as_bytes()).unwrap();
+    program
+}
+
+fn copies(rig: &Rig) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(rig.root.join("hosts/opencode"))
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name != "own.json")
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn a_persons_own_opencode_starts_nothing_until_somebody_needs_it() {
+    let rig = Rig::with_path();
+    own(&rig, "2.6.7", "first");
+    rig.host.installed_changed().await;
+    harness_refusal(
+        &rig.host.start_server().await.unwrap_err(),
+        "harness_not_installed",
+    );
+    assert!(rig.host.program_waits());
+    assert!(
+        rig.host.module.installed.program_missing(),
+        "it serves nothing"
+    );
+    for untouched in ["hosts/opencode/own.json", "opencode2-server", "harnesses"] {
+        assert!(!rig.root.join(untouched).exists(), "{untouched}");
+    }
+    // A send isn't refused for it, and is what needs it.
+    let check = rig.host.program_refusal(None).unwrap();
+    assert_eq!(check.await, None);
+    rig.host.program_needed();
+    assert!(!rig.host.program_waits());
+
+    // Without a list there is nothing to download the plugins from.
+    let refusal = rig.host.start_server().await.unwrap_err();
+    assert_eq!(refusal["error"], "host_unavailable", "{refusal}");
+    let why = refusal["message"].as_str().unwrap();
+    assert!(
+        why.contains("sign-in plugins couldn't be downloaded") && why.contains("tries again"),
+        "{why}"
+    );
+
+    by_hand::sign_ins(rig.programs.store(), "2.6.7+1", "plugin");
+    let spec = rig.started().await;
+    let [copy] = &copies(&rig)[..] else {
+        panic!("{:?}", copies(&rig))
+    };
+    assert!(copy.starts_with("own-2.6.7-"), "{copy}");
+    let copied = rig.root.join("hosts/opencode").join(copy);
+    assert!(spec.program.starts_with(&copied), "{:?}", spec.program);
+    let plugins = rig.settings()["plugin"].to_string();
+    assert_eq!(plugins.matches("opencode-sign-ins").count(), 4, "{plugins}");
+    // The need outlives the module.
+    let next = StatusReader::stored(rig.root.clone());
+    assert!(next.own_opencode().needed());
+}
+
+/// A key that only OpenCode runs on needs it, until the person removes OpenCode here.
+#[tokio::test]
+async fn a_key_that_only_runs_there_needs_a_persons_own_opencode() {
+    let rig = Rig::with_path();
+    own(&rig, "2.6.7", "first");
+    let note = |needs: bool| {
+        let seen = json!({"at_ms": crate::now().0, "claude-code": false, "antigravity": false,
+            "opencode": needs});
+        fs::write(rig.root.join(harness_sign_ins::FILE), seen.to_string()).unwrap();
+    };
+    note(false);
+    rig.host.installed_changed().await;
+    assert!(rig.host.program_waits());
+    note(true);
+    rig.host.installed_changed().await;
+    assert!(!rig.host.program_waits());
+
+    rig.programs.own_opencode().remove().unwrap();
+    rig.host.installed_changed().await;
+    assert!(rig.host.program_waits());
+    assert!(copies(&rig).is_empty());
+}
+
+#[tokio::test]
+async fn a_replaced_program_is_an_update_and_the_running_copy_stays() {
+    let rig = Rig::with_path();
+    let store = rig.programs.store();
+    let program = own(&rig, "2.6.7", "first");
+    by_hand::sign_ins(store, "2.6.7+1", "plugin");
+    rig.host.program_needed();
+    let config = &rig.host.config;
+    let source = rig.host.installed.as_ref().unwrap();
+    let first = source.launch(config).await.unwrap();
+    let running = &rig.programs.opencode;
+    let first_program = first.config.executable.clone();
+    let holder = Arc::new(first.pin.unwrap());
+    running
+        .hold(&rig.root, "opencode2", holder.clone())
+        .unwrap();
+    let spec = rig.started().await;
+    assert_eq!(spec.program, first_program);
+    let held = rig.running(&spec);
+    let compat = crate::wire::start_compat(&rig.root, rig.config.clone());
+    assert_eq!(compat.verdict(&held), Verdict::Adopt);
+    rig.programs.own_opencode().all_held();
+    rig.host.installed_changed().await;
+    assert_eq!(rig.host.superseded(), None);
+
+    // The same version from another build, noticed by the search that runs all the time.
+    own(&rig, "2.6.7", "second");
+    let looked = |version: &'static str| {
+        let programs = rig.programs.clone();
+        let program = program.clone();
+        async move {
+            assert_eq!(programs.available(OPENCODE).await, Ok(version.to_owned()));
+            programs.renew_own(&program, version).await;
+        }
+    };
+    looked("2.6.7").await;
+    rig.host.installed_changed().await;
+    assert!(rig.host.superseded().is_some());
+    compat.installed_changed();
+    assert!(matches!(compat.verdict(&held), Verdict::Drain(_)));
+    assert_eq!(copies(&rig).len(), 2, "the running copy was deleted");
+    assert!(first_program.exists());
+
+    // Another one, before any server ran the second. One this build wasn't checked with.
+    own(&rig, "2.99.0", "third");
+    looked("2.99.0").await;
+    let left = copies(&rig);
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert!(left[1].starts_with("own-2.99.0-"), "{left:?}");
+
+    // The next module instance keeps the running copy too.
+    let restarted = Programs::new(Arc::new(StatusReader::stored(rig.root.clone())));
+    assert!(restarted.hold_carried());
+    restarted.own_opencode().all_held();
+    assert_eq!(copies(&rig), left);
+
+    let path = record::record_path(&thalamus_holder::holders_dir(&rig.root), "opencode2");
+    let mut held = record::read_record(&path).unwrap().unwrap();
+    held.holder.identity.start = "another boot".into();
+    held.stopped = true;
+    record::write_record(&path, &held).unwrap();
+    rig.host.release_installed();
+    assert_eq!(copies(&rig), left, "its holder hasn't exited yet");
+    drop(holder);
+    let _following = rig.programs.follow(OPENCODE);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while copies(&rig) != left[1..] {
+        assert!(std::time::Instant::now() < deadline, "{:?}", copies(&rig));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let next = source.launch(config).await.unwrap().config.executable;
+    assert!(next.to_string_lossy().contains(&left[1]), "{next:?}");
+}
+
+/// Whatever updates the person's program takes it away for a while, or leaves half of it.
+#[tokio::test]
+async fn a_program_that_is_being_updated_is_not_taken() {
+    let rig = Rig::with_path();
+    let program = own(&rig, "2.6.7", "first");
+    by_hand::sign_ins(rig.programs.store(), "2.6.7+1", "plugin");
+    rig.host.program_needed();
+    let spec = rig.started().await;
+    let source = rig.host.installed.as_ref().unwrap();
+
+    let whole = fs::read(&program).unwrap();
+    let half = String::from_utf8(whole.clone())
+        .unwrap()
+        .replace("echo", "exit 1;");
+    fs::write(&program, half).unwrap();
+    assert_eq!(source.available().await, Ok("2.6.7".into()));
+    assert_eq!(rig.started().await.program, spec.program);
+    fs::remove_file(&program).unwrap();
+    assert_eq!(source.available().await, Ok("2.6.7".into()));
+    assert_eq!(rig.started().await.program, spec.program);
+    assert_eq!(copies(&rig).len(), 1);
+
+    // An OpenCode 1 in its place is no half update.
+    own(&rig, "1.19.5", "old");
+    let Err(NoProgram::Outdated { reason, import }) = source.available().await else {
+        panic!("OpenCode 1 can't run")
+    };
+    assert_eq!(
+        reason,
+        "OpenCode 1.19.5 is too old for CortexKit. It needs OpenCode 2."
+    );
+    assert_eq!(
+        import,
+        "OpenCode 1.19.5 is too old for CortexKit. Update it to version 2 and open it once, so \
+         that it converts your chats. Then import them, and don't go on in version 1 afterwards."
+    );
+    assert_eq!(super::own::unusable(&rig.root), Some(reason));
+    harness_refusal(
+        &rig.host.start_server().await.unwrap_err(),
+        "harness_broken",
+    );
+}
+
+/// CortexKit's own copy, installed by an earlier build, says that OpenCode is needed.
+#[tokio::test]
+async fn a_persons_own_opencode_goes_before_cortexkits_copy() {
+    let rig = Rig::with_path();
+    let store = rig.programs.store();
+    let private = stand_in(store, "2.6.7+1", "2.6.7", "plugin");
+    assert_eq!(rig.started().await.program, private.executable);
+    let program = own(&rig, "2.6.6", "first");
+    by_hand::sign_ins(store, "2.6.7+1", "plugin");
+    assert_ne!(rig.started().await.program, private.executable);
+    assert_eq!(copies(&rig).len(), 1);
+
+    fs::remove_file(program).unwrap();
+    rig.programs.own_opencode().forget_found();
+    assert_eq!(rig.started().await.program, private.executable);
+    assert_eq!(recorded(&rig.root).unwrap(), private);
 }
 
 /// What a removal must not cut off. A turn and a waiting message are proven with a real

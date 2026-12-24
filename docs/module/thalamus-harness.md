@@ -6,12 +6,12 @@ Third-Party Harnesses lets the chats of your Fonsos and Projects run in Claude C
 
 - **A Claude plan runs in Claude Code.** The program has to be on the computer where CortexKit runs.
 - **An Antigravity plan runs in Antigravity.** The same goes for this program.
-- **Chats that you bring over from OpenCode go on in OpenCode.** CortexKit installs a copy of its own for them and doesn't use one that you installed yourself.
+- **OpenCode:** CortexKit uses the OpenCode 2 you already have, or installs one for you. It has to be version 2.3.2 or later. OpenCode 1 is too old.
 - **Pi** runs only if CortexKit was set up with it on your computer. CortexKit doesn't pick up a copy you installed yourself, and `ck harness install` doesn't install it.
 
 If you use none of these, you need nothing from this page. Chats that run in Model Runner work without these programs.
 
-If you already have Claude Code or Antigravity, CortexKit finds your copy and uses it. If you don't, CortexKit can install one for you.
+If you already have Claude Code, Antigravity or OpenCode 2, CortexKit finds your copy and uses it. If you don't, CortexKit can install one for you.
 
 In Antigravity chats you can send photos, ask side questions and use the `/` commands. They also take a limit on the length of a reply and tasks without tools. A side question is a quick question about a chat that isn't added to it. A Pi chat is gone as soon as you delete it.
 
@@ -41,7 +41,7 @@ ck harness install antigravity
 ck harness install opencode
 ```
 
-CortexKit asks you to confirm that it's you, then downloads the program and shows how far it is. Claude Code comes from npm and is about 160 MB; Antigravity comes from Google's release on GitHub and is about 100 to 130 MB; OpenCode comes from npm with the parts that use your sign-ins, about 130 to 150 MB together. CortexKit installs only a version on a list it has signed, and throws a download away if it isn't exactly the listed file. A Claude Code or Antigravity of your own that works is left as it is, and nothing is downloaded.
+CortexKit asks you to confirm that it's you, then downloads the program and shows how far it is. Claude Code comes from npm and is about 160 MB; Antigravity comes from Google's release on GitHub and is about 100 to 130 MB. CortexKit installs only a version on a list it has signed, and throws a download away if it isn't exactly the listed file. A copy of your own that works is left as it is, and nothing is downloaded. For OpenCode, see [below](#use-the-opencode-you-have).
 
 OpenCode here runs with your sign-ins and keys, so it needs at least one of them. OpenCode's own free models, the ones that need no key, aren't offered: OpenCode's service answers them only in its own app. The free models of an OpenCode Go plan are offered as long as OpenCode has them.
 
@@ -56,6 +56,23 @@ ck harness remove opencode
 ```
 
 A copy you installed yourself stays. If chats are still using CortexKit's copy, end them first. You can still read old chats after the program is gone.
+
+## Use the OpenCode you have
+
+If OpenCode 2 is on your computer, CortexKit finds it, but starts nothing until you need it. You need it when you:
+
+- send a message in a chat that runs in OpenCode,
+- import a chat from OpenCode,
+- add an OpenCode Zen key, or
+- run `ck harness install opencode`.
+
+CortexKit then downloads four small sign-in plugins of its own, and no second OpenCode. From then on you can choose the models that OpenCode runs on your sign-ins and keys.
+
+Your OpenCode stays yours. CortexKit runs a copy of the program with its own settings, chats and sign-ins, and changes nothing in your OpenCode. Your plugins, your configuration and your logins aren't used. Update your OpenCode whenever you like: CortexKit takes the new version when the answers that are being written are finished.
+
+`ck harness remove opencode` removes CortexKit's parts. Your own OpenCode stays, and CortexKit stops using it until you need it again.
+
+**If you have OpenCode 1**, `ck harness status` says so, for example "OpenCode 1.19.5 is too old for CortexKit. It needs OpenCode 2." To bring its chats over, update it to version 2 and open it once, so that it converts your chats. Then import them, and don't go on in version 1 afterwards. If you only want to chat in OpenCode, `ck harness install opencode` installs a copy for CortexKit, and yours stays as it is.
 
 ## After you sign in to Claude or Antigravity
 
@@ -227,9 +244,9 @@ CortexKit decides what each session sees (its system text, tools, model and cont
 
 ### Where the programs come from
 
-A harness runs only if its `enabled` setting is `true` and there is a program for it. For Pi, that is the program named in the deployment file, `config.json` in the module's data folder. For the others, a section in that file is optional. A section that is there wins, and has to name a supported version.
+A harness runs only if its `enabled` setting is `true` and there is a program for it. For Pi, that is the program named in the deployment file, `config.json` in the module's data folder. For Claude Code, Antigravity and OpenCode, a section in that file is optional. A section that is there wins, and has to name a supported version.
 
-Without a section, OpenCode 2 is the copy that `ck harness install` put into the module's data folder. For Claude Code and Antigravity, each start of a process takes the first usable copy: the person's own, on `PATH`, then in `~/.local/bin`, then in `/opt/homebrew/bin` and `/usr/local/bin` (on Windows `%LOCALAPPDATA%\Programs\claude-code` or `\antigravity`), then the one that `ck harness install` put into the module's data folder. A copy that the signed version list calls broken is skipped. With no usable copy, a message is refused with `harness_not_installed` or `harness_broken`, before anything is recorded.
+Without a section, each start of a process takes the first usable copy: the person's own, on `PATH`, then in `~/.local/bin`, then in `/opt/homebrew/bin` and `/usr/local/bin` (on Windows `%LOCALAPPDATA%\Programs\claude-code` or `\antigravity`), then the one that `ck harness install` put into the module's data folder. For OpenCode, both `opencode` and `opencode2` are looked for on `PATH`, then in `~/.opencode/bin`, `~/.local/bin`, `~/.bun/bin`, `~/.npm-global/bin` and Homebrew's folders (on Windows also in npm's and Scoop's). A copy that the signed version list calls broken, or that is too old, is skipped. With no usable copy, a message is refused with `harness_not_installed` or `harness_broken`, before anything is recorded.
 
 ### Supported versions
 

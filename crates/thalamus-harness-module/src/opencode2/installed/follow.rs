@@ -2,9 +2,11 @@
 //! once there is a program, replaces it by a newer version when its turns are over, and stops
 //! it for a removal.
 
-use super::{recorded, OPENCODE};
+use super::{own::SIGN_INS, recorded, OPENCODE};
 use crate::{
-    harness_programs::{Following, Programs},
+    harness_discovery::DiscoverableHarness,
+    harness_programs::{Following, Programs, LOOK_AGAIN},
+    harness_sign_ins,
     opencode2::{refusal, Opencode2Host, ServerRole},
     runner::program_refusal::NoProgram,
 };
@@ -14,12 +16,23 @@ use std::sync::{
     Arc, Mutex, Weak,
 };
 
+/// What a removal of OpenCode deletes: Thalamus's own copy, and the sign-in plugins for the
+/// person's.
+pub(crate) const STORES: [DiscoverableHarness; 2] = [OPENCODE, SIGN_INS];
+
+fn key_needs_opencode(root: &std::path::Path) -> bool {
+    std::fs::read(root.join(harness_sign_ins::FILE))
+        .ok()
+        .and_then(|bytes| harness_sign_ins::read(&bytes, crate::now().0))
+        .is_some_and(|sign_ins| sign_ins.need(OPENCODE))
+}
+
 /// The part both servers share.
 #[derive(Default)]
 pub(in crate::opencode2) struct State {
     /// The folder name of the version a server started now runs, while it can run.
     selected: Mutex<Option<String>>,
-    /// Whether the last look found no program that can run.
+    /// Whether no server can start now: the last look found no program, or nobody needs it.
     missing: AtomicBool,
     removal: Mutex<Removal>,
     /// Woken when a removal let the servers start again.
@@ -102,11 +115,18 @@ impl Opencode2Host {
         ])
     }
 
-    async fn installed_changed(&self) {
+    pub(super) async fn installed_changed(&self) {
         let Some(source) = &self.installed else {
             return;
         };
         let found = source.available().await;
+        let own = source.programs.own_opencode();
+        // A key in the vault that only runs in OpenCode needs it too, unless the person has
+        // removed OpenCode here.
+        if own.waits() && own.decided().is_none() && key_needs_opencode(source.programs.root()) {
+            own.need();
+        }
+        let can_run = found.is_ok() && !own.waits();
         let (compat, root) = (self.compat(), source.programs.root().to_owned());
         let selected = tokio::task::spawn_blocking(move || {
             compat.installed_changed();
@@ -116,13 +136,12 @@ impl Opencode2Host {
         .ok()
         .flatten();
         let state = self.installed_state();
-        *state.selected.lock().unwrap_or_else(|p| p.into_inner()) =
-            selected.filter(|_| found.is_ok());
-        state.missing.store(found.is_err(), SeqCst);
+        *state.selected.lock().unwrap_or_else(|p| p.into_inner()) = selected.filter(|_| can_run);
+        state.missing.store(!can_run, SeqCst);
         // Without a server the served models follow from whether one can start.
         self.catalog_client
             .send_if_modified(|client| client.is_none());
-        if found.is_ok() && self.running_client().await.is_none() {
+        if can_run && self.running_client().await.is_none() {
             if let Err(error) = self.start_server().await {
                 if !NoProgram::is_launch_reply(&error) {
                     tracing::warn!(target: "opencode2", %error, "the installed OpenCode 2 didn't start");
@@ -151,10 +170,13 @@ impl Opencode2Host {
         };
         // A lock that is taken means a server is being started or stopped right now.
         if self.server.try_lock().is_ok_and(|server| server.is_none()) {
-            source
-                .programs
+            let programs = &source.programs;
+            let released = programs
                 .opencode
                 .release_gone(&self.data_root, self.role.holder_id());
+            if released {
+                programs.own_opencode().sweep();
+            }
         }
     }
 
@@ -167,8 +189,10 @@ impl Opencode2Host {
         };
         let store = source.programs.store();
         let deadline = tokio::time::Instant::now() + self.stop_within();
-        while store.check_no_job(OPENCODE).is_ok()
-            && store.check_remove_busy(OPENCODE).is_err()
+        while STORES.iter().all(|it| store.check_no_job(*it).is_ok())
+            && STORES
+                .iter()
+                .any(|it| store.check_remove_busy(*it).is_err())
             && tokio::time::Instant::now() < deadline
         {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -302,6 +326,8 @@ async fn follow(host: Weak<Opencode2Host>, programs: Arc<Programs>) {
             _ = found.changed() => {}
             _ = selection.changed() => {}
             () = module.installed.removal_ended.notified() => {}
+            // The vault's keys are noted in a file, and no change of it is told.
+            () = tokio::time::sleep(LOOK_AGAIN), if programs.own_opencode().waits() => {}
         }
     }
 }
