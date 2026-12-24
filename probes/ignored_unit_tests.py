@@ -72,7 +72,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module antigravity::host::tests_real::outages::real_antigravity_waits_for_a_late_first_word",
     "thalamus-harness-module antigravity::host::tests_real::account_wait::real_antigravity_waits_for_an_account_before_and_in_the_middle_of_a_turn",
     "thalamus-harness-module antigravity::host::tests_real::account_wait::real_antigravity_a_stop_ends_the_wait_for_an_account_at_once",
-    "thalamus-harness-module antigravity::host::tests_real::plain_feed::real_antigravity_records_plain_feed",
+    "thalamus-harness-module antigravity::host::tests_real::plain_feed::real_antigravity_keeps_the_plain_feed_for_a_reader_that_asks_for_no_order",
     # The host looks for its program: refused, installed from a loopback archive of the real
     # program, then replaced by the person's own copy and removed.
     "thalamus-harness-module antigravity::host::tests_real::installed::real_antigravity_chat_goes_on_once_it_is_installed_updated_and_removed",
@@ -129,6 +129,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module antigravity::host::tests_real::parity::limits::real_antigravity_a_run_says_why_its_answer_ended",
     "thalamus-harness-module antigravity::host::tests_real::parity::limits::real_antigravity_the_runner_reports_its_accounts_limits",
     "thalamus-harness-module antigravity::host::tests_real::parity::numbers::real_antigravity_a_calls_numbers_name_their_messages",
+    "thalamus-harness-module antigravity::host::tests_real::pictures::alone::real_antigravity_takes_a_photo_without_words",
+    "thalamus-harness-module antigravity::host::tests_real::ordered_feed::real_antigravity_ordered_feed_drops_a_reply_the_agent_threw_away",
+    "thalamus-harness-module antigravity::host::tests_real::ordered_feed::real_antigravity_ordered_feed_takes_a_reader_in_the_middle_of_a_reply",
+    "thalamus-harness-module antigravity::host::tests_real::ordered_feed::real_antigravity_ordered_feed_keeps_the_models_order",
     "thalamus-harness-module antigravity::host::tests_real::parity::samples::real_antigravity_records_the_parity_samples",
     "thalamus-harness-module antigravity::host::tests_real::parity::send_limits::real_antigravity_a_chat_without_tools_offers_and_runs_none",
     "thalamus-harness-module antigravity::host::tests_real::parity::send_limits::real_antigravity_a_chat_without_tools_can_still_hand_in_its_output",

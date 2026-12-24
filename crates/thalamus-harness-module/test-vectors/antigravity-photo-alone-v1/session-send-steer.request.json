@@ -1,0 +1,14 @@
+{
+  "method": "session.send",
+  "params": {
+    "content": [
+      {
+        "type": "upload",
+        "upload_id": "74b04eea-7981-46ce-985e-b28fbc03d11d"
+      }
+    ],
+    "delivery": "steer",
+    "prompt": "",
+    "send_id": "also"
+  }
+}

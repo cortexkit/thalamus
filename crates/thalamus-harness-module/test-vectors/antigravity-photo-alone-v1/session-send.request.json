@@ -1,0 +1,63 @@
+{
+  "method": "session.send",
+  "params": {
+    "content": [
+      {
+        "type": "upload",
+        "upload_id": "750de0d5-f42b-49bf-8c00-ee8eef6b0d29"
+      }
+    ],
+    "model": {
+      "model": "antigravity-gemini-4-neon",
+      "provider": "google"
+    },
+    "plan": {
+      "compaction_item": {
+        "preset": "head",
+        "provider": "magic-context"
+      },
+      "composition": {
+        "providers": [
+          {
+            "provider": "prefrontal-core",
+            "tools": [
+              {
+                "capabilities": [
+                  "prefrontal-core:knowhow.read/v1"
+                ],
+                "name": "echo"
+              }
+            ]
+          }
+        ],
+        "step_transform_items": []
+      },
+      "composition_digest": "8661a38c2121464afa5ec2de3d03784e39f2234dd9948251cbd41fae5dbcf320",
+      "readers": [
+        "occipital"
+      ],
+      "step_transform_items": [],
+      "system_text_items": [
+        {
+          "params": {
+            "role": "mason"
+          },
+          "preset": "worker",
+          "provider": "prefrontal-core"
+        }
+      ],
+      "tool_items": [
+        {
+          "params": {
+            "exclude": [
+              "web_search"
+            ]
+          },
+          "preset": "worker",
+          "provider": "prefrontal-core"
+        }
+      ]
+    },
+    "send_id": "look"
+  }
+}

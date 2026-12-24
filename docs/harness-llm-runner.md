@@ -2226,9 +2226,10 @@ request prefix so a provider can serve that prefix from its prompt cache.
   variant. On Pi the extension asks the sign-in plugin for it. On Claude Code the gateway
   places it, when the head's request went with a per-message effort beta. Antigravity
   doesn't declare `fork_effort`: Google serves each effort of a model as a model of its own,
-  so a question at another effort would miss the head's cached prefix. The answer names `effort_applied` only when the request
-  carried the lowered effort; an answer without it ran at the head's effort. `effort` is part of the ask's identity: the same
-  `ask_id` with another effort is `ask_id_reuse`.
+  so a question at another effort would miss the head's cached prefix. The answer names
+  `effort_applied` only when the request carried the lowered effort; an answer without it ran at
+  the head's effort. `effort` is part of the ask's identity: the same `ask_id` with another effort
+  is `ask_id_reuse`.
 - **On Pi.** Prepare does not create a Pi process or a journal. The head's extension
   keeps its recent requests and sends the fork's request outside Pi's agent loop. The
   first ask saves a private base beside the head's journal before it sends. A later

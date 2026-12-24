@@ -1,0 +1,297 @@
+{
+  "result": {
+    "history_version": 0,
+    "incarnation": "inc_dad22ddad77541cc9f9a44fa923fb3d6",
+    "messages": [
+      {
+        "mid": "step-0",
+        "ordinal": 1,
+        "row": {
+          "parts": [
+            {
+              "part": "0",
+              "text": "ANTIGRAVITY_STREAMED_TOOL: Please echo the streamed text.",
+              "type": "text"
+            }
+          ],
+          "role": "user",
+          "sender": "prefrontal-core",
+          "text": "ANTIGRAVITY_STREAMED_TOOL: Please echo the streamed text."
+        },
+        "written_at": 1798131317645
+      },
+      {
+        "mid": "step-1",
+        "ordinal": 2,
+        "row": {
+          "model": "antigravity-gemini-4-neon",
+          "output_refs": {
+            "count": 0,
+            "dialect": "rich-ui/1",
+            "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            "mid": "step-1",
+            "set_id": "empty-reply:step-1"
+          },
+          "parts": [
+            {
+              "part": "0",
+              "text": "I will echo the streamed text.",
+              "type": "text"
+            },
+            {
+              "arguments": "{\"text\":\"streamed text\",\"toolSummary\":\"Echo text\"}",
+              "call_key": "g:eeec2e1e-ff64-4819-aa4c-f96350009c09/step-1/cb0423a2-6394-439f-a93f-a29fe951d507",
+              "finished_at": 1798131318394,
+              "name": "echo",
+              "part": "1",
+              "schema_pin": "tp1:echo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+              "started_at": 1798131318388,
+              "tool_call_id": "cb0423a2-6394-439f-a93f-a29fe951d507",
+              "type": "tool_call"
+            }
+          ],
+          "role": "assistant",
+          "text": "I will echo the streamed text."
+        },
+        "written_at": 1798131317672
+      },
+      {
+        "mid": "step-2",
+        "ordinal": 3,
+        "row": {
+          "parts": [
+            {
+              "content": "ECHO_RECOVERED",
+              "part": "0",
+              "tool_call_id": "cb0423a2-6394-439f-a93f-a29fe951d507",
+              "type": "tool_result"
+            }
+          ],
+          "role": "tool",
+          "text": ""
+        },
+        "written_at": 1798131318334
+      },
+      {
+        "mid": "step-3",
+        "ordinal": 4,
+        "row": {
+          "model": "antigravity-gemini-4-neon",
+          "output_refs": {
+            "count": 0,
+            "dialect": "rich-ui/1",
+            "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            "mid": "step-3",
+            "set_id": "empty-reply:step-3"
+          },
+          "parts": [
+            {
+              "part": "0",
+              "text": "The streamed echo is complete.",
+              "type": "text"
+            }
+          ],
+          "role": "assistant",
+          "text": "The streamed echo is complete."
+        },
+        "written_at": 1798131318403
+      },
+      {
+        "mid": "step-4",
+        "ordinal": 5,
+        "row": {
+          "parts": [
+            {
+              "part": "0",
+              "text": "ANTIGRAVITY_THINKING_TOOL: Please echo the third text.",
+              "type": "text"
+            }
+          ],
+          "role": "user",
+          "sender": "prefrontal-core",
+          "text": "ANTIGRAVITY_THINKING_TOOL: Please echo the third text."
+        },
+        "written_at": 1798131319147
+      },
+      {
+        "mid": "step-5",
+        "ordinal": 6,
+        "row": {
+          "model": "antigravity-gemini-4-neon",
+          "output_refs": {
+            "count": 0,
+            "dialect": "rich-ui/1",
+            "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            "mid": "step-5",
+            "set_id": "empty-reply:step-5"
+          },
+          "parts": [
+            {
+              "part": "thought",
+              "text": "The person wants an echo. One call is enough.",
+              "type": "reasoning"
+            },
+            {
+              "part": "0",
+              "text": "I will echo the third text.",
+              "type": "text"
+            },
+            {
+              "arguments": "{\"text\":\"third text\",\"toolSummary\":\"Echo text\"}",
+              "call_key": "g:eeec2e1e-ff64-4819-aa4c-f96350009c09/step-5/bab8a3cb-6b34-4152-b761-808e5f5b13f0",
+              "finished_at": 1798131319825,
+              "name": "echo",
+              "part": "1",
+              "schema_pin": "tp1:echo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+              "started_at": 1798131319824,
+              "tool_call_id": "bab8a3cb-6b34-4152-b761-808e5f5b13f0",
+              "type": "tool_call"
+            }
+          ],
+          "role": "assistant",
+          "text": "I will echo the third text."
+        },
+        "written_at": 1798131319164
+      },
+      {
+        "mid": "step-6",
+        "ordinal": 7,
+        "row": {
+          "parts": [
+            {
+              "content": "ECHO_RECOVERED",
+              "part": "0",
+              "tool_call_id": "bab8a3cb-6b34-4152-b761-808e5f5b13f0",
+              "type": "tool_result"
+            }
+          ],
+          "role": "tool",
+          "text": ""
+        },
+        "written_at": 1798131319788
+      },
+      {
+        "mid": "step-7",
+        "ordinal": 8,
+        "row": {
+          "model": "antigravity-gemini-4-neon",
+          "output_refs": {
+            "count": 0,
+            "dialect": "rich-ui/1",
+            "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            "mid": "step-7",
+            "set_id": "empty-reply:step-7"
+          },
+          "parts": [
+            {
+              "part": "0",
+              "text": "The third echo is complete.",
+              "type": "text"
+            }
+          ],
+          "role": "assistant",
+          "text": "The third echo is complete."
+        },
+        "written_at": 1798131319833
+      },
+      {
+        "mid": "step-8",
+        "ordinal": 9,
+        "row": {
+          "parts": [
+            {
+              "part": "0",
+              "text": "ANTIGRAVITY_PIECES_CALL: Please echo the pieces.",
+              "type": "text"
+            }
+          ],
+          "role": "user",
+          "sender": "prefrontal-core",
+          "text": "ANTIGRAVITY_PIECES_CALL: Please echo the pieces."
+        },
+        "written_at": 1798131320585
+      },
+      {
+        "mid": "step-9",
+        "ordinal": 10,
+        "row": {
+          "model": "antigravity-gemini-4-neon",
+          "output_refs": {
+            "count": 0,
+            "dialect": "rich-ui/1",
+            "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            "mid": "step-9",
+            "set_id": "empty-reply:step-9"
+          },
+          "parts": [
+            {
+              "part": "thought",
+              "text": "A call will tell.",
+              "type": "reasoning"
+            },
+            {
+              "part": "0",
+              "text": "Before the call. After the call.",
+              "type": "text"
+            },
+            {
+              "arguments": "{\"text\":\"pieces\",\"toolSummary\":\"Echo text\"}",
+              "call_key": "g:eeec2e1e-ff64-4819-aa4c-f96350009c09/step-9/d9b428da-19e2-4ceb-9623-e28006f1abe4",
+              "finished_at": 1798131320688,
+              "name": "echo",
+              "part": "1",
+              "schema_pin": "tp1:echo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+              "started_at": 1798131320684,
+              "tool_call_id": "d9b428da-19e2-4ceb-9623-e28006f1abe4",
+              "type": "tool_call"
+            }
+          ],
+          "role": "assistant",
+          "text": "Before the call. After the call."
+        },
+        "written_at": 1798131320605
+      },
+      {
+        "mid": "step-10",
+        "ordinal": 11,
+        "row": {
+          "parts": [
+            {
+              "content": "ECHO_RECOVERED",
+              "part": "0",
+              "tool_call_id": "d9b428da-19e2-4ceb-9623-e28006f1abe4",
+              "type": "tool_result"
+            }
+          ],
+          "role": "tool",
+          "text": ""
+        },
+        "written_at": 1798131320646
+      },
+      {
+        "mid": "step-11",
+        "ordinal": 12,
+        "row": {
+          "model": "antigravity-gemini-4-neon",
+          "output_refs": {
+            "count": 0,
+            "dialect": "rich-ui/1",
+            "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            "mid": "step-11",
+            "set_id": "empty-reply:step-11"
+          },
+          "parts": [
+            {
+              "part": "0",
+              "text": "Stand-in final response.",
+              "type": "text"
+            }
+          ],
+          "role": "assistant",
+          "text": "Stand-in final response."
+        },
+        "written_at": 1798131320696
+      }
+    ]
+  }
+}
