@@ -341,7 +341,7 @@ fn write_lock(path: &Path) -> io::Result<File> {
     // Sharing the fixed staging path requires serializing the final directory rename
     // with writes. Otherwise the rename could publish a second writer's temporary file.
     let lock = private_fs::open_regular(path).map_err(|error| at(path, error))?;
-    lock_before(path, lock, Instant::now() + Duration::from_secs(10))
+    lock_before(path, lock, Instant::now() + Duration::from_secs(60))
 }
 
 fn lock_before(path: &Path, lock: File, deadline: Instant) -> io::Result<File> {
