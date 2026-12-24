@@ -31,6 +31,8 @@ fn session_event_manifest_declares_filter_headers() {
             vec!["session_ref".to_owned(), "agent".to_owned()],
             "{name}"
         );
+        let summary = event.summary.as_deref().expect("a card needs its words");
+        assert!(!summary.ends_with('.') && !summary.contains('_'), "{name}");
     }
 }
 

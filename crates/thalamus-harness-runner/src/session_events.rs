@@ -21,6 +21,14 @@ pub use store::Bodies;
 use thalamus_harness::session_events::SessionEvent;
 
 pub const EVENT_NAMES: [&str; 4] = ["turn_started", "turn_ended", "idle", "host_exited"];
+/// What each of [`EVENT_NAMES`] means, for a person who approves an automation that waits for
+/// it. The card puts "When" in front, so each is the end of such a sentence.
+pub const EVENT_SUMMARIES: [&str; 4] = [
+    "A chat on OpenCode, Pi, Claude Code or Antigravity starts to work",
+    "A chat on OpenCode, Pi, Claude Code or Antigravity finishes its turn",
+    "A chat on OpenCode, Pi, Claude Code or Antigravity has nothing left to do",
+    "The program behind a chat, such as OpenCode, ends",
+];
 /// The events also sent as live hints (`ck.{acct}.live.{module}.{event}.v1`).
 pub(crate) const TURN_EVENTS: [&str; 2] = ["turn_started", "turn_ended"];
 pub const DIGEST_HEADER: &str = "Ck-Content-Digest";

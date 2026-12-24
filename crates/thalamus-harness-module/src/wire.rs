@@ -307,7 +307,12 @@ pub(crate) fn manifest_with_harnesses(
         .events(Some(
             crate::session_events::EVENT_NAMES
                 .iter()
-                .map(|name| EventDeclaration::new(*name, 1).with_headers(vec!["session_ref".into(), "agent".into()]))
+                .zip(crate::session_events::EVENT_SUMMARIES)
+                .map(|(name, summary)| {
+                    EventDeclaration::new(*name, 1)
+                        .with_headers(vec!["session_ref".into(), "agent".into()])
+                        .with_summary(Some(summary.into()))
+                })
                 .collect(),
         ))
         .flow_operations(Some(vec![
