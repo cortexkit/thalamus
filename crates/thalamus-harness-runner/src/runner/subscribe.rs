@@ -1131,9 +1131,10 @@ pub struct DisplayState {
     unread: std::collections::BTreeSet<String>,
     /// The replies whose blocks were withdrawn before anything of them was stored, while
     /// readers that didn't ask for the order of blocks showed their words. Their parts are
-    /// already forgotten here. A restart that cut such a reply still has to take the words
-    /// back and leave the message out of the chat. `true` for one shown under the id the
-    /// host stores it with, `false` for one under a `live_id`.
+    /// already forgotten here. When a restart cut such a reply, those readers still have to
+    /// be told to drop the words (`display_reset`), and the message is left out of the chat.
+    /// `true` for one shown under the id the host stores it with, `false` for one under a
+    /// `live_id`.
     withdrawn: BTreeMap<String, bool>,
     /// The last production order given to an ordered live frame or control. It starts
     /// from the clock in microseconds, so orders keep rising across a restart.

@@ -1,0 +1,37 @@
+[
+  {
+    "mid": "msg_2aa0f67f6001MJQmJVkBT2r49t",
+    "type": "message_started"
+  },
+  {
+    "mid": "msg_2aa0f67f6001MJQmJVkBT2r49t",
+    "type": "message_finished"
+  },
+  {
+    "run_id": "run_9b6f2a328a9dc17e69ffc223",
+    "type": "run_started"
+  },
+  {
+    "mid": "msg_2aa0f68380011Bu7Mf87y34ZOv",
+    "type": "message_started"
+  },
+  {
+    "delta": "Half of",
+    "message_id": "",
+    "mid": "msg_2aa0f68380011Bu7Mf87y34ZOv",
+    "part": "0",
+    "type": "text_delta"
+  },
+  {
+    "delta": " an answer",
+    "message_id": "",
+    "mid": "msg_2aa0f68380011Bu7Mf87y34ZOv",
+    "part": "0",
+    "type": "text_delta"
+  },
+  {
+    "reason": "cancelled",
+    "run_id": "run_9b6f2a328a9dc17e69ffc223",
+    "type": "run_finished"
+  }
+]

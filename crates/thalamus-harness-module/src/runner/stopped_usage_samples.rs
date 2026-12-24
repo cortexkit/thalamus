@@ -76,7 +76,8 @@ pub(crate) fn record_stopped_reply(
             .to_string()
             .replace(&*path, "/scratch")
             .replace(&path.replace('/', "-"), "-scratch");
-        // The test's own folder may hold a `home` for the harness; that names nobody.
+        // A path inside the test's own folder names no person, also one through the `home`
+        // that the harness has there. So those paths aren't searched for personal data.
         let outside: String = text
             .split("/scratch")
             .enumerate()
@@ -91,7 +92,11 @@ pub(crate) fn record_stopped_reply(
             .collect();
         let found = crate::runner::tests::private(&outside);
         assert_eq!(found, None, "personal data in {harness}-{name}");
-        let page: Value = serde_json::from_str(&text).unwrap();
+        let mut page: Value = serde_json::from_str(&text).unwrap();
+        // Some frames of a subscription carry no event.
+        if let Some(events) = page.as_array_mut() {
+            events.retain(|event| !event.is_null());
+        }
         write_sample(&dir, &format!("{harness}-{name}.json"), &page);
     }
 }

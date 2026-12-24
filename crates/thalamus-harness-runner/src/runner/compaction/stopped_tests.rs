@@ -177,7 +177,8 @@ async fn a_moved_chat_keeps_its_numbers() {
                 run.state = "cancelled".into();
                 run.ended_at = Some(1);
                 tx.put_run(&run.run_id.clone(), &run)?;
-                // The rig's send never reaches a host, and a chat with an open send stays.
+                // The rig's send never reaches a host and so stays open. A chat with an open
+                // send can't be moved, so it is settled here.
                 tx.tx.execute(
                     "UPDATE harness_runner_send SET record=json_set(record,'$.state','accepted',
                         '$.delivered',json('{\"as\":\"unknown\"}')) WHERE session_ref=?1",

@@ -1153,6 +1153,8 @@ neither. On every harness:
   to a tool. No read, export or fork has it. It takes no ordinal and no `§N§` number, so
   the next message gets the one it would have had. The steps of the run that ended before
   the stop stay, with their calls and results.
+  On Pi, the next prompt's `parentId` still names it: readers get Pi's entries unchanged,
+  and Pi names the entry before each one.
 - **The model isn't told.** The next request holds neither the unfinished part nor a
   sentence about the stop.
 - **The harness still has the reply** in its own store. The runner keeps its id on the
@@ -1165,6 +1167,9 @@ neither. On every harness:
 - **Live readers** hear `run_finished` with `cancelled`, and no `message_finished` for the
   reply. They may keep showing the words they had, and get no more of them. One that
   attaches later gets none.
+
+`crates/thalamus-harness-module/test-vectors/thalamus-stopped-reply-v1/` holds one recorded
+stopped answer each for OpenCode 2, Pi and Antigravity.
 
 A reply stays an ordinary message, stored whole, when it ended by itself in the moment of
 the stop, or when one of its calls was already handed to a tool: the model has to know what

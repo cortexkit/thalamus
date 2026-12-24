@@ -21,8 +21,9 @@ use crate::bridge::shim_v4::{Message, StepFacts};
 /// name for it before 0.10.70.
 pub(crate) const GROUP: &str = "stopped_reply";
 
-/// The sessions, by reference, whose stopped replies, and Claude Code's sentences about the
-/// stops, a test has stored as versions before this rule did.
+/// The sessions, by reference, in which a test wants stopped replies, and Claude Code's
+/// sentences about the stops, stored as ordinary messages. Versions of the module that
+/// didn't leave them out yet did so.
 #[cfg(any(test, feature = "test-seams"))]
 pub static KEEPS_STOPPED_REPLIES: std::sync::Mutex<std::collections::BTreeSet<String>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());

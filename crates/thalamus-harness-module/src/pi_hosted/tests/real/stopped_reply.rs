@@ -216,8 +216,8 @@ async fn real_pi_a_stopped_reply_is_neither_shown_nor_sent() {
                 call(&runner, &provider, "session.entries", entries).await,
             ),
         ];
-        // Readers get Pi's entries as Pi wrote them, and Pi hangs the next prompt on the
-        // stopped reply in its file. That is the only place where the reply's id stands.
+        // Readers get Pi's entries as Pi wrote them, and Pi names in each the entry before it.
+        // So the next prompt's `parentId` is the stopped reply's id. Nothing else may hold it.
         let parent = json!({"parentId": mid}).to_string();
         let parent = parent.trim_matches(['{', '}']);
         for (name, page) in &pages {
