@@ -73,8 +73,8 @@ pub(crate) async fn start_antigravity_with_deps(
 /// dropping the listener or the gateway stops them taking connections.
 pub(super) struct ClaudeCode {
     pub(super) host: Arc<crate::claude_code::host::ClaudeCodeHost>,
-    _tools: crate::claude_code::mcp::Listener,
-    _gateway: crate::claude_code::gateway::Gateway,
+    pub(super) _tools: crate::claude_code::mcp::Listener,
+    pub(super) _gateway: crate::claude_code::gateway::Gateway,
     _serves: crate::runner::serves::RefreshTask,
     _program: crate::harness_programs::Following,
 }

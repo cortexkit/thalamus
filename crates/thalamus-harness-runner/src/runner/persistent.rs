@@ -136,7 +136,7 @@ impl Runner {
             self.host_for_harness(&session.harness)?.as_ref(),
             &session.launch.project_root,
             model,
-            super::run_params::of_session(&session.frozen).no_tools,
+            session.launch.no_tools,
         )
         .await?;
         Ok(run_model)
