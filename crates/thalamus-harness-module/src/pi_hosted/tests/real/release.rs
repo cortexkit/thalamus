@@ -137,7 +137,18 @@ async fn real_pi_released_chat_leaves_nothing_whether_idle_or_running() {
         let runner = open_tests::runner(&rig.f);
         let supervisor = open_tests::host(&rig.f).session_supervisor().unwrap();
         supervisor.await_startup().await.unwrap();
-        let read = call(&runner, &owner, "session.read", json!({})).await;
+        // The recovery at the start can come before the Pi supervisor and fail; the watcher
+        // then tries again, as in a running module. The chat stays until its readers are done.
+        let watcher = async {
+            loop {
+                runner.sweep().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let read = tokio::select! {
+            read = call(&runner, &owner, "session.read", json!({})) => read,
+            () = watcher => unreachable!("the watcher never ends"),
+        };
         assert!(read.to_string().contains("RELEASED_CHAT_PHOTO"), "{read}");
         assert!(file.is_file());
 
