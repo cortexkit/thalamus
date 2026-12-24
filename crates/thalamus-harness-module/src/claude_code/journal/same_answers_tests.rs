@@ -2,6 +2,10 @@
 //! names of a session's messages are stored elsewhere and are part of what the model's provider
 //! caches. The answers are held as digests, taken while the journal's tables still stored each
 //! hash and id wherever they were used.
+//!
+//! A new member of a type that an answer holds (such as the display facts) changes the digests,
+//! too. Then print the answers before and after the change and compare them; only when nothing
+//! else differs, take the new digests over.
 use super::compaction_tests::{self as files, SessionFile};
 use super::lockstep_tests::Gen;
 use super::*;
@@ -319,10 +323,10 @@ fn the_compact_tables_answer_as_the_ones_before_them() {
     assert_eq!(
         now,
         [
-            "8c61ac2d8389215b54db1da3187d1efb7a09394a9656c5e6e4b049e2bcc1b5d1",
-            "2a3cf85681e699c40055a661eebb02f15a5759ffa48736f344edabcb50f9587b",
-            "3bff4d921ed065ff3409f15514a9dee3d930a0767d10820a8f06dcd7339e80ff",
-            "5ddedb5b420ad4ebedba10569e615b148f2d74fcc0276f7e062161f0e2504c14"
+            "e3867af74e024834b10ad322aa9c2ea952d32a14ee078cefc34a1ddb2250f538",
+            "e8db4e612dd57de6c13dfa29a0c2e1d36c63cfd6f2c6f2f8dbf84956ad4243cd",
+            "5c0770e9429f92157adf92943dae678adaadec68ac499852966084b422b0acdf",
+            "4b3edee229b71fb05d0567432d368316f653c2b41a06320a1a6a3763468f0303"
         ]
     );
 }
