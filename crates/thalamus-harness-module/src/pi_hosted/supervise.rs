@@ -1018,7 +1018,8 @@ async fn supervise(
     // their holders, as a removed head is.
     let (mut listed, _) = read_records(&records);
     let reserved = exclude_reserved(&settings, &mut listed);
-    let (listed, _) = one_per_session_file(listed);
+    let (mut listed, _) = one_per_session_file(listed);
+    exclude_released(&settings, &mut listed);
     let mut retiring = Vec::new();
     let (held, unreadable) = held_pi_records(&thalamus_holder::holders_dir(&settings.data));
     // A held head whose record can't be read can be neither adopted nor stopped: it may
@@ -1065,7 +1066,8 @@ async fn supervise(
     loop {
         let (mut listed, mut problems) = read_records(&records);
         exclude_reserved(&settings, &mut listed);
-        let (listed, left_out) = one_per_session_file(listed);
+        let (mut listed, left_out) = one_per_session_file(listed);
+        exclude_released(&settings, &mut listed);
         problems.extend(left_out);
         // A record that can't be read, or a head left out, is named once, not on every
         // pass.
@@ -1083,7 +1085,7 @@ async fn supervise(
             match change {
                 Change::Stop(name) => {
                     if let Some(head) = running.remove(&name) {
-                        tracing::info!(target: "pi_hosted", head = %name, "hosted Pi head is no longer listed as it runs; stopping it");
+                        tracing::info!(target: "pi_hosted", head = %name, "hosted Pi head is no longer listed as it runs, or its chat was released; stopping it");
                         stopping.push(head.stop());
                     }
                 }
@@ -1100,6 +1102,7 @@ async fn supervise(
         futures_util::future::join_all(stopping).await;
         tokio::select! {
             _ = tokio::time::sleep(settings.poll) => {}
+            _ = settings.host.releases.changed() => {}
             _ = stopped.changed() => break,
         }
     }
@@ -1123,6 +1126,49 @@ fn exclude_reserved(
         report_reserved(health, &reserved);
     }
     reserved
+}
+
+/// Take the listed heads whose chat was released out of `listed`: their Pi stops, if it
+/// runs, and isn't started again ([`super::released`]). Health and `pi-head list` name them.
+fn exclude_released(settings: &Settings, listed: &mut BTreeMap<String, HeadRecord>) {
+    let runner = settings.update.runner.upgrade();
+    let released = super::released::exclude(listed, &settings.host.releases, |reference| {
+        runner.as_ref().is_some_and(|runner| {
+            runner
+                .session(reference)
+                .is_ok_and(|session| session.is_some_and(|session| session.expired_at.is_some()))
+        })
+    });
+    let names: Vec<String> = released.keys().cloned().collect();
+    if let Some(health) = &settings.health {
+        if !health.released_pi_heads(names) {
+            return;
+        }
+    }
+    if let Err(error) = super::released::save(&folder(&settings.data), &released) {
+        tracing::warn!(target: "pi_hosted", %error, "the released Pi heads could not be named for `pi-head list`");
+    }
+}
+
+/// Whether a Pi that an earlier or this instance started on the listed session file `file`
+/// may still run.
+pub(crate) fn may_run_on(data: &Path, file: &Path) -> bool {
+    let (held, unreadable) = held_pi_records(&thalamus_holder::holders_dir(data));
+    if held
+        .iter()
+        .any(|found| found.pi.as_ref().is_some_and(|pi| pi.session_file == file))
+    {
+        return true;
+    }
+    // A holder record that can't be read names no file, but its head's listing does.
+    let listed = (!unreadable.is_empty()).then(|| read_records(&folder(data)).0);
+    listed.is_some_and(|listed| {
+        unreadable.iter().any(|(name, _)| {
+            listed
+                .get(name)
+                .is_some_and(|record| record.session_file == file)
+        })
+    })
 }
 
 /// How one run of a held head ended, as its task saw it.

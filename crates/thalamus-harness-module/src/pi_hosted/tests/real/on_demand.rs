@@ -511,7 +511,7 @@ pub(super) fn start_sessions_with_models(
     (hosted, owner)
 }
 
-fn journal(session: &SessionRecord) -> PathBuf {
+pub(super) fn journal(session: &SessionRecord) -> PathBuf {
     session
         .launch
         .private_host_paths
@@ -1401,6 +1401,98 @@ async fn real_pi_session_tool_free_turns_survive_idle_stop() {
             body.get("tools").is_none(),
             "tool-free request sent tools: {body}"
         );
+    }
+    hosted.shutdown().await;
+}
+
+/// A chat started with `tools: []` offers the model no tool on any request: not its plan's,
+/// not Pi's own, not one a later plan adds, and none after its Pi and the module started
+/// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_pi_no_tools_chat_offers_none_after_a_plan_refresh_and_a_restart() {
+    let mut rig = rig_with_commit("012345678".into()).await;
+    let (hosted, owner) = start_sessions(&rig);
+    let runner = open_tests::runner(&rig.f);
+    let describe = open_tests::call_as(&runner, &owner, "role.describe", json!({}))
+        .await
+        .unwrap();
+    assert!(
+        cortexkit_role_llm_runner::describe::check_describe(&describe)
+            .unwrap()
+            .declares("no_tools"),
+        "{describe}"
+    );
+    let plan = open_tests::head_plan(false, false, false);
+    let turn = async |runner: &crate::runner::Runner, params: Value| {
+        let sent = open_tests::went_out(runner, &owner, &params).await;
+        let end = ended(runner, &owner, &sent["run_id"], 60).await;
+        assert_eq!(end["state"], "completed", "{end}");
+    };
+    turn(
+        &runner,
+        json!({"send_id":"first", "prompt":"NO_TOOLS_FIRST", "tools":[], "plan":plan,
+            "model":{"provider":"probe", "model":"probe"}}),
+    )
+    .await;
+
+    let mut wider = plan;
+    open_tests::provider(&rig.f).no_argument_probes(&mut wider, "aft");
+    let accepted = open_tests::call_as(
+        &runner,
+        &owner,
+        "session.refresh",
+        json!({"plan":wider, "policy":"immediately", "generation":1}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(accepted["accepted_generation"], 1, "{accepted}");
+    turn(
+        &runner,
+        json!({"send_id":"second", "prompt":"NO_TOOLS_SECOND"}),
+    )
+    .await;
+    let applied = open_tests::call_as(&runner, &owner, "session.baseline", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(applied["baseline"]["applied_generation"], 1, "{applied}");
+    let widened = open_tests::call_as(
+        &runner,
+        &owner,
+        "session.send",
+        json!({"send_id":"widen", "prompt":"never sent", "tools":[]}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(widened.code, "invalid_params", "{widened:?}");
+    assert_eq!(widened.detail, Some(json!({"field":"tools"})));
+    drop(runner);
+
+    rig.go_away(hosted).await;
+    rig.generation
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let hosted = super::on_demand_restart::boot(&rig);
+    let runner = open_tests::runner(&rig.f);
+    turn(
+        &runner,
+        json!({"send_id":"third", "prompt":"NO_TOOLS_THIRD"}),
+    )
+    .await;
+
+    let bodies: Vec<_> = open_tests::captures(rig.mock.1)
+        .into_iter()
+        .map(|capture| capture["body"].clone())
+        .filter(|body| body["messages"].to_string().contains("NO_TOOLS_FIRST"))
+        .collect();
+    assert_eq!(bodies.len(), 3, "{bodies:?}");
+    for (body, prompt) in bodies
+        .iter()
+        .zip(["NO_TOOLS_FIRST", "NO_TOOLS_SECOND", "NO_TOOLS_THIRD"])
+    {
+        assert!(body["messages"].to_string().contains(prompt), "{body}");
+        for member in ["tools", "functions", "tool_choice"] {
+            assert!(body.get(member).is_none(), "{prompt} sent {member}: {body}");
+        }
     }
     hosted.shutdown().await;
 }

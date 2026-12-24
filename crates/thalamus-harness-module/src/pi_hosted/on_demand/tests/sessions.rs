@@ -4,6 +4,8 @@ use crate::pi_head::open::tests as open_tests;
 use crate::runner::{Binding, Refusal, SEND_RECORDED_BARRIER};
 use crate::StoreAssembly;
 
+#[path = "sessions/release.rs"]
+mod release;
 #[path = "sessions/restart.rs"]
 mod restart;
 #[path = "sessions/turn_receipt.rs"]

@@ -4306,6 +4306,15 @@ impl Runner {
                 return Err(Refusal::not_owner(Some(&record.owner)));
             }
         }
+        // A retired session holds nothing to adopt. A host that starts it anew by itself is
+        // told that its owner wants it, and the owner's next try finds the new session.
+        if let Some(retired) = record.as_ref().filter(|record| record.expired_at.is_some()) {
+            if self.host_for(retired)?.adopts_retired(&session_ref) {
+                return Err(Refusal::transient(
+                    "the session was released; it is starting again to be adopted",
+                ));
+            }
+        }
         if let Some((intent, _)) = self.store.read(&session_ref, |tx| {
             super::harness_move::admission(
                 tx.tx,

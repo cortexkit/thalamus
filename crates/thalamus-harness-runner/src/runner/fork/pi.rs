@@ -69,6 +69,41 @@ pub fn remove_base(runner: &Runner, fork: &ForkRecord) -> bool {
     remove(temp) & remove(base)
 }
 
+impl Runner {
+    /// Remove what forks of the Pi chat `reference` leave behind, before the chat's own
+    /// files go: the request each fork keeps beside the journal, and the questions and
+    /// answers. The chat's Pi has ended, so no question is being answered any more; an
+    /// account still held for one is given back. False when a file couldn't be removed, and
+    /// this is to be tried again.
+    pub(in crate::runner) fn erase_pi_forks(
+        &self,
+        reference: &str,
+        closed: bool,
+    ) -> Result<bool, crate::Error> {
+        let forks: Vec<ForkRecord> = self
+            .store
+            .snapshot(reference, |tx| tx.session_forks::<ForkRecord>())?
+            .into_iter()
+            .filter(|fork| is_fork_session(&fork.child))
+            .collect();
+        for fork in forks {
+            if !remove_base(self, &fork) {
+                return Ok(false);
+            }
+            let asks = self
+                .store
+                .snapshot(reference, |tx| tx.fork_asks::<AskRecord>(&fork.fork_id))?;
+            for flight in asks.into_iter().filter_map(|(_, ask)| ask.flight) {
+                if let Some((admission, module)) = &flight.admission {
+                    self.fork_release(module, admission, &flight.run_id);
+                }
+            }
+            self.write_cleanup(reference, closed, |tx| tx.remove_fork(&fork.fork_id))?;
+        }
+        Ok(true)
+    }
+}
+
 /// Pi's four counts of a request's usage, `(input, cache read, cache write, output)`, as
 /// Pi's journal reader takes them: all four or none, and all zero is Pi's way of saying
 /// the provider reported none.

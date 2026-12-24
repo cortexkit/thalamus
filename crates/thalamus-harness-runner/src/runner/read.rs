@@ -2025,7 +2025,7 @@ impl Runner {
                         self.store
                             .snapshot(session_ref, |tx| tx.message_send_facts(&row.id))
                             .ok()
-                            .and_then(|facts| facts.text)
+                            .and_then(|facts| facts.sent_text())
                     })
                 }
                 _ => None,
@@ -2081,6 +2081,17 @@ impl Runner {
                 }
                 MediaMode::Inline => shown,
                 _ => None,
+            };
+            // Last, since the media above is placed by its block's position.
+            let rendered = if matches!(media, MediaMode::Inline | MediaMode::MediaRefs)
+                && session.harness == crate::runner::host::PI
+                && store::entry_codec::pi_delivery::holds_empty_text(&message)
+            {
+                let mut served = rendered.unwrap_or_else(|| message.clone());
+                store::entry_codec::pi_delivery::drop_empty_text(&message, &mut served);
+                Some(served)
+            } else {
+                rendered
             };
             let exposed = rendered
                 .as_ref()

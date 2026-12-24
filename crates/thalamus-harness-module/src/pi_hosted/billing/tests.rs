@@ -145,20 +145,32 @@ fn pi_billing_requires_a_timely_ack_for_the_owner_not_the_native_id() {
             .unwrap(),
     ] {
         rig.write_ack(&bytes);
-        rig.billing
-            .maintain(Some(&health), AT + OVERDUE_MS + 1, false);
+        rig.billing.maintain(
+            Some(&health),
+            AT + OVERDUE_MS + 1,
+            false,
+            &Default::default(),
+        );
         assert!(dir(&launch).exists());
         assert_eq!(health.report().2["pi_billing_kept_folders"], 1);
         assert!(health.host_error(HEALTH).unwrap().contains(OWNER));
     }
     rig.write_ack(ACK);
-    rig.billing
-        .maintain(Some(&health), AT + DELETE_AFTER_MS - 1, false);
+    rig.billing.maintain(
+        Some(&health),
+        AT + DELETE_AFTER_MS - 1,
+        false,
+        &Default::default(),
+    );
     assert!(dir(&launch).exists());
     assert!(health.host_error(HEALTH).is_none());
     assert_eq!(health.report().2["pi_billing_kept_folders"], 1);
-    rig.billing
-        .maintain(Some(&health), AT + DELETE_AFTER_MS, false);
+    rig.billing.maintain(
+        Some(&health),
+        AT + DELETE_AFTER_MS,
+        false,
+        &Default::default(),
+    );
     assert!(!dir(&launch).exists());
     assert_eq!(health.report().2["pi_billing_kept_folders"], 0);
     assert_eq!(rig.file()["roots"], json!([]));
@@ -240,7 +252,40 @@ fn pi_billing_sweep_removes_only_unused_orphans_and_refuses_redirects() {
     rig.write_ack(
         br#"{"version":1,"read_through":[{"session":"was-handed","at_ms":1791850000000}]}"#,
     );
-    restarted.maintain(None, AT + DELETE_AFTER_MS, false);
+    restarted.maintain(None, AT + DELETE_AFTER_MS, false, &Default::default());
     assert!(outside.join(PROMPT).exists());
     assert_eq!(rig.file()["roots"], Value::Array(roots));
+}
+
+/// A released chat's journal is read by the chat's readers until the runner erases the
+/// chat. So the sweep leaves it alone however long ago Astrocyte let go of it, and the
+/// runner learns that Astrocyte did by asking.
+#[test]
+fn pi_billing_keeps_a_served_journal_and_says_when_its_reader_is_done() {
+    let rig = Rig::new();
+    let launch = rig.launch("released", OWNER);
+    rig.declare(&launch).unwrap();
+    fs::write(dir(&launch).join(JOURNAL), b"journal").unwrap();
+    let ready = |now, absent| rig.billing.reader_ready(&launch, now, absent).unwrap();
+    // Its Pi may still write: no reader is done with it.
+    assert!(!ready(AT + OVERDUE_MS, true));
+    assert!(!rig.billing.finish(&launch, AT).unwrap());
+    let after = AT + DELETE_AFTER_MS;
+    assert!(!ready(after, false), "Astrocyte hasn't read it");
+    rig.write_ack(ACK);
+    assert!(!ready(after - 1, false), "the grace time isn't over");
+    assert!(ready(after, false));
+    assert!(ready(after, true));
+
+    let served = [dir(&launch).to_owned()].into();
+    assert_eq!(
+        rig.billing.done(),
+        [(dir(&launch).to_owned(), launch.session_ref.clone())]
+    );
+    rig.billing.maintain(None, after, false, &served);
+    assert!(dir(&launch).join(JOURNAL).exists());
+    rig.billing
+        .maintain(None, after, false, &Default::default());
+    assert!(!dir(&launch).exists());
+    assert!(ready(after, false), "a deleted journal has no reader left");
 }

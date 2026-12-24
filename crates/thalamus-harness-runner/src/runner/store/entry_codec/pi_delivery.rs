@@ -82,6 +82,47 @@ pub fn without_image_notes(entry: &Value, sent: impl FnOnce() -> Option<String>)
     None
 }
 
+/// Take the empty text blocks of `entry`, a Pi user message holding an image, out of
+/// `served`, the form of it a read serves, whose content still has a block for each of
+/// `entry`'s. Pi starts every prompt's content with a text block, so photos sent without
+/// words carry an empty one, which is nobody's words. The extension keeps it out of the
+/// journal (`head/input.ts`); this covers a message stored by an extension that didn't, and
+/// one whose text was nothing but Pi's own image notes ([`without_image_notes`]). Answers
+/// whether anything was taken out.
+pub fn drop_empty_text(entry: &Value, served: &mut Value) -> bool {
+    if !holds_empty_text(entry) {
+        return false;
+    }
+    let Some(blocks) = entry["message"]["content"].as_array() else {
+        return false;
+    };
+    let Some(shown) = served["message"]["content"].as_array_mut() else {
+        return false;
+    };
+    if shown.len() != blocks.len() {
+        return false;
+    }
+    let mut blocks = blocks.iter();
+    shown.retain(|_| !blocks.next().is_some_and(is_empty_text));
+    true
+}
+
+/// Whether `entry` is a Pi user message with an image and an empty text block.
+pub fn holds_empty_text(entry: &Value) -> bool {
+    entry["type"] == "message"
+        && entry["message"]["role"] == "user"
+        && entry["message"]["content"]
+            .as_array()
+            .is_some_and(|blocks| {
+                blocks.iter().any(|block| block["type"] == "image")
+                    && blocks.iter().any(is_empty_text)
+            })
+}
+
+fn is_empty_text(block: &Value) -> bool {
+    block["type"] == "text" && block["text"] == ""
+}
+
 pub fn tool_position(
     mid: &str,
     call: &str,

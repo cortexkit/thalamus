@@ -401,12 +401,57 @@ impl Billing {
         Ok(())
     }
 
-    /// Sweep past-due folders that no reader still needs, and report the ones kept.
+    /// Whether Astrocyte no longer needs the journal of `launch`, whose Pi has ended for
+    /// good ([`Self::finish`]): it acknowledged a read made since then, or isn't installed,
+    /// and the grace time has passed. True as well once the folder is gone.
+    pub(super) fn reader_ready(
+        &self,
+        launch: &Launch,
+        now: u64,
+        tracker_absent: bool,
+    ) -> Result<bool, String> {
+        let Some(paths) = &launch.private_host_paths else {
+            return Ok(true);
+        };
+        let acks = (!tracker_absent).then(|| self.acknowledged());
+        let mut slot = self.source.lock();
+        let current = self.loaded(&mut slot)?;
+        let root = current
+            .roots
+            .iter()
+            .find(|root| root.path == paths.session_dir);
+        match root {
+            Some(root) => Ok(root.released_by(acks.as_ref(), now)),
+            None => Ok(!self.check_path(&paths.session_dir)?),
+        }
+    }
+
+    /// The folder and session reference of each session whose Pi has ended for good and
+    /// whose folder is still here.
+    pub(super) fn done(&self) -> Vec<(PathBuf, String)> {
+        let mut slot = self.source.lock();
+        self.loaded(&mut slot).map_or_else(
+            |_| Vec::new(),
+            |current| {
+                current
+                    .roots
+                    .iter()
+                    .filter(|root| root.state == State::Done)
+                    .map(|root| (root.path.clone(), root.session_ref.clone()))
+                    .collect()
+            },
+        )
+    }
+
+    /// Sweep past-due folders that no reader still needs, and report the ones kept. The
+    /// folders in `served` stay: the runner still serves their sessions' reads from the
+    /// journals in them, and has each deleted when it erases the session.
     pub(super) fn maintain(
         &self,
         health: Option<&crate::health::Health>,
         now: u64,
         tracker_absent: bool,
+        served: &std::collections::BTreeSet<PathBuf>,
     ) {
         let acks = (!tracker_absent).then(|| self.acknowledged());
         let mut slot = self.source.lock();
@@ -426,11 +471,8 @@ impl Billing {
             let (State::Done, Some(done)) = (root.state, root.done_at_ms) else {
                 continue;
             };
-            if acks.as_ref().is_none_or(|acks| {
-                acks.get(&root.owner_session)
-                    .is_some_and(|at_ms| *at_ms >= done)
-            }) {
-                if now >= done.saturating_add(DELETE_AFTER_MS) {
+            if root.acknowledged_by(acks.as_ref()) {
+                if root.released_by(acks.as_ref(), now) && !served.contains(&root.path) {
                     if let Err(error) = self.remove(current, at) {
                         failures.push(error);
                     }
@@ -527,6 +569,23 @@ impl Billing {
         parse_acks(&bytes)
     }
 
+    /// Move the time each finished session ended back by `ms`, so that a test needn't wait
+    /// out the grace time.
+    #[cfg(all(test, unix))]
+    pub(super) fn backdate_done(&self, ms: u64) {
+        let mut slot = self.source.lock();
+        let current = self.loaded(&mut slot).unwrap();
+        let mut next = current.clone();
+        for done in next
+            .roots
+            .iter_mut()
+            .filter_map(|root| root.done_at_ms.as_mut())
+        {
+            *done -= ms;
+        }
+        self.replace(current, next).unwrap();
+    }
+
     #[cfg(all(test, unix))]
     pub(super) fn move_fixture_binding(&self, from: &Path, to: &Path) {
         let mut slot = self.source.lock();
@@ -591,6 +650,26 @@ fn parse_acks(bytes: &[u8]) -> BTreeMap<String, u64> {
 }
 
 impl Root {
+    /// Whether `acks` say that Astrocyte read the journal after its Pi had ended for good.
+    /// No `acks` at all means that Astrocyte isn't installed, and nothing waits for it.
+    fn acknowledged_by(&self, acks: Option<&BTreeMap<String, u64>>) -> bool {
+        self.done_at_ms.is_some_and(|done| {
+            acks.is_none_or(|acks| {
+                acks.get(&self.owner_session)
+                    .is_some_and(|at_ms| *at_ms >= done)
+            })
+        })
+    }
+
+    /// Whether the folder may go: read by Astrocyte, and past the grace time.
+    fn released_by(&self, acks: Option<&BTreeMap<String, u64>>, now: u64) -> bool {
+        self.state == State::Done
+            && self.acknowledged_by(acks)
+            && self
+                .done_at_ms
+                .is_some_and(|done| now >= done.saturating_add(DELETE_AFTER_MS))
+    }
+
     fn owned_by(&self, launch: &Launch) -> bool {
         self.session_ref == launch.session_ref
             && launch.owner_session.as_ref() == Some(&self.owner_session)

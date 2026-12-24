@@ -146,22 +146,11 @@ async fn routing_hello_runner_entry_bytes() {
         #[cfg(unix)]
         {
             let shipping = if harnesses.is_none() {
-                include_str!(
-                    "../../test-vectors/thalamus-antigravity-surfaces-v3/routing-hello-runner.json"
-                )
+                include_str!("../../test-vectors/routing-runner-serves-v3/all-harnesses.json")
             } else {
                 include_str!("../../test-vectors/routing-runner-serves-v2/opencode2-only.json")
             };
-            if cfg!(feature = "test-support") && harnesses.is_none() {
-                let mut expected: Value = serde_json::from_str(shipping).unwrap();
-                expected["harness_limits"]["pi"]["capabilities"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(json!("one_off"));
-                assert_eq!(runner, expected);
-            } else {
-                assert_eq!(raw, shipping);
-            }
+            assert_eq!(raw, shipping);
         }
     }
 }

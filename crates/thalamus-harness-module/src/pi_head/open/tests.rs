@@ -622,6 +622,50 @@ pub(crate) fn sqlite(f: &Fixture) -> Arc<cortexkit_store::SqliteStore> {
     f.store.clone()
 }
 
+/// The tables of `f`'s store with a row that holds `text`, for a test that a chat left
+/// nothing behind.
+#[cfg(any(unix, windows))]
+pub(crate) fn tables_holding(f: &Fixture, text: &str) -> Vec<String> {
+    use rusqlite::types::ValueRef;
+    let holds = |value: ValueRef<'_>| match value {
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => bytes
+            .windows(text.len())
+            .any(|window| window == text.as_bytes()),
+        _ => false,
+    };
+    f.store
+        .with_read(|db| {
+            let tables = db
+                .prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")?
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut found = Vec::new();
+            for table in tables {
+                let mut rows = db.prepare(&format!("SELECT * FROM \"{table}\""))?;
+                let columns = rows.column_count();
+                let mut rows = rows.query([])?;
+                while let Some(row) = rows.next()? {
+                    if (0..columns).any(|at| row.get_ref(at).is_ok_and(holds)) {
+                        found.push(table);
+                        break;
+                    }
+                }
+            }
+            Ok(found)
+        })
+        .unwrap()
+}
+
+/// The `send_id` of the send that wrote message `mid`, as its delivery receipt names it.
+#[cfg(any(unix, windows))]
+pub(crate) fn message_sent_as(f: &Fixture, reference: &str, mid: &str) -> Option<String> {
+    crate::runner::store::Store::open(f.store.clone())
+        .unwrap()
+        .read(reference, |tx| tx.message_send_facts(mid))
+        .unwrap()
+        .send_id
+}
+
 #[cfg(any(unix, windows))]
 pub(crate) fn listed_plan_calls(f: &Fixture) -> usize {
     f.source.calls.load(Ordering::SeqCst)

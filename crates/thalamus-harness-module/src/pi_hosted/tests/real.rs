@@ -15,11 +15,14 @@ use thalamus_harness::process_identity::read_identity;
 mod delivery_groups;
 mod host_unavailable;
 mod live_join;
+mod media_only;
 mod on_demand;
 mod on_demand_restart;
 mod ordered_pace;
 mod plan_view;
 mod read_tool;
+#[cfg(unix)]
+mod release;
 #[cfg(unix)]
 mod restart_execute;
 mod say_live;

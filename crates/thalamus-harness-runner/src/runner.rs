@@ -398,14 +398,29 @@ pub const GROUPS_PI: &[&str] = &[
     groups::USER_COMMANDS,
     groups::STREAMING,
     groups::RETENTION,
+    // The owner ends a chat with `session.release`, or its policy does. Once the chat is
+    // idle its Pi is stopped through its holder. A chat the module started keeps its folder
+    // under `pi-sessions` until Astrocyte has read the journal in it, and then its records
+    // and the folder go together. A listed head's journal belongs to the person who listed
+    // it and stays; the head isn't started again until its owner adopts the chat anew
+    // (`pi_hosted::released`).
+    groups::SESSION_RETENTION,
     // A run's step limit stops Pi's turn; its output cap reaches anthropic-auth through
     // the routing handle, which lowers the request's `max_tokens` before signing.
     groups::MAX_STEPS,
     groups::MAX_OUTPUT_TOKENS,
+    // A session its first send starts with `tools: []` is offered an empty surface, on
+    // every run and across plan changes: the extension switches every tool off and stops a
+    // request that would declare one (`head/tools.ts`). A listed head is started by its
+    // Pi's attach, never by a send, so there is no first send to carry `tools`.
+    groups::NO_TOOLS,
     groups::PLANS,
     groups::ADOPT,
     groups::QUEUE,
     groups::ATTACHMENTS,
+    // Photos sent without words are stored alone: the extension drops the empty text Pi
+    // would put before them (`head/input.ts`).
+    groups::MEDIA_ONLY_SEND,
     // `media: "media_refs"` reads serve each message as an inline read does, except that
     // an image carrying its bytes becomes, in place, the `media_ref` a descriptors read
     // serves for it, taken from the record made when Pi's journal entry was stored.
@@ -650,6 +665,7 @@ pub const OPS_PI: &[&str] = &[
     ops::SESSION_READ,
     ops::SESSION_PLAN_VIEW,
     ops::SESSION_HEAD,
+    ops::SESSION_RELEASE,
     ops::SESSION_HISTORY,
     ops::SESSION_SUBSCRIBE,
     ops::RUN_CANCEL,
@@ -1484,7 +1500,10 @@ pub fn describe_pi_with(cleared: bool) -> Value {
         .expect("Pi role.describe is JSON")
 }
 
-fn describe_pi_contract(cleared: bool) -> cortexkit_role_llm_runner::describe::RoleDescribe {
+fn describe_pi_contract(
+    cleared: bool,
+    release_expect: bool,
+) -> cortexkit_role_llm_runner::describe::RoleDescribe {
     cortexkit_role_llm_runner::describe::RoleDescribe::new(
         vec![Major::new(
             cortexkit_role_llm_runner::PROVIDES,
@@ -1499,6 +1518,7 @@ fn describe_pi_contract(cleared: bool) -> cortexkit_role_llm_runner::describe::R
     .with_session_capabilities_from(groups::source::ADMISSION)
     .with_delivery_order_modes(note_taking_delivery_modes(cleared))
     .with_retention(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS)
+    .with_session_retention(retention::describe_limits(release_expect))
     .with_fork_idle_s(fork::FORK_IDLE_S)
     .with_step_events(step_events::policy())
     // `pre_user` runs on every prompt the runner writes and every message the person
@@ -1590,7 +1610,7 @@ fn base_delivery_describe(
     release_expect: bool,
 ) -> cortexkit_role_llm_runner::describe::RoleDescribe {
     if harness == crate::runner::host::PI {
-        describe_pi_contract(cleared)
+        describe_pi_contract(cleared, release_expect)
     } else if harness == crate::runner::host::OPENCODE2 {
         describe_opencode2_contract(cleared, release_expect)
     } else if harness == crate::runner::host::CLAUDE_CODE {

@@ -50,3 +50,24 @@ export function registerPreUser(pi: ExtensionAPI, { session, onError = () => {} 
     return { action: "transform" as const, text: blocks[0] };
   });
 }
+
+// A send may be photos alone, with no words. Pi builds every prompt and steer as a text
+// block followed by its images, so such a message would be stored, and sent to the model,
+// with an empty text block nobody wrote. Pi awaits its `message_end` handlers before it
+// stores a message and before the model request that carries it, so the empty block is
+// dropped here and the journal holds the images alone. A text block Pi filled with its own
+// note about a resized image stays: the model needs it to place what it sees, and the
+// module's reads leave it out.
+export function registerWordlessMedia(pi: ExtensionAPI, { session }: {
+  session: (id: string | undefined) => unknown;
+}) {
+  pi.on("message_end", (event, ctx) => {
+    const message = event?.message;
+    if (message?.role !== "user" || !Array.isArray(message.content)) return undefined;
+    if (!message.content.some((block) => block.type === "image")) return undefined;
+    const content = message.content.filter((block) => block.type !== "text" || block.text !== "");
+    if (content.length === message.content.length) return undefined;
+    if (!session(ctx?.sessionManager?.getSessionId?.())) return undefined;
+    return { message: { ...message, content } };
+  });
+}

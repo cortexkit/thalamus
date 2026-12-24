@@ -2,14 +2,14 @@ use super::*;
 use crate::pi_hosted::supervise::{drain, recovering, start_with, Settings};
 use crate::sqlite_integer::read_u64;
 
-struct Restarted {
-    runner: Arc<Runner>,
-    host: Arc<PiHeadHost>,
+pub(super) struct Restarted {
+    pub(super) runner: Arc<Runner>,
+    pub(super) host: Arc<PiHeadHost>,
     endpoint: Arc<Endpoint>,
 }
 
 impl Restarted {
-    async fn new(rig: &SessionRig) -> Self {
+    pub(super) async fn new(rig: &SessionRig) -> Self {
         rig.halt.send_replace(Halt::Release);
         tokio::time::timeout(WAIT, rig.supervisor.settled())
             .await
@@ -26,7 +26,7 @@ impl Restarted {
         }
     }
 
-    fn settings(&self, rig: &SessionRig) -> Settings {
+    pub(super) fn settings(&self, rig: &SessionRig) -> Settings {
         let old = &rig.supervisor.settings;
         let mut next = settings(&rig.layout, &old.home, old.commit.as_deref());
         next.secrets = old.secrets.clone();

@@ -3,7 +3,7 @@ import type { HeadOptions, HeadSession } from "./bootstrap.ts";
 import { createAsks } from "./asks.ts";
 import { MANAGED_HEAD_ENV } from "./connect.ts";
 import { createEvents, registerEvents } from "./events.ts";
-import { registerPreUser } from "./input.ts";
+import { registerPreUser, registerWordlessMedia } from "./input.ts";
 import { createMarker, refuseOwnCompaction } from "./marker.ts";
 import type { BoundaryEvent } from "./marker.ts";
 import { createPlanNotes } from "./plan-notes.ts";
@@ -380,6 +380,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
     onError,
   });
   registerPreUser(pi, { session: (id) => managed.session(id), onError });
+  registerWordlessMedia(pi, { session: (id) => managed.session(id) });
   pi.registerCommand("thalamus-resume", {
     description: "Resume an interrupted turn when instructed by Thalamus",
     async handler(args, ctx) {

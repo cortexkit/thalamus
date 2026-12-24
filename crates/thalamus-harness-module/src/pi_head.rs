@@ -284,6 +284,10 @@ impl crate::runner::pi_attach::PiAttachment for PiHeadHost {
         Self::attach(self, key, reference, session, model)
     }
 
+    fn adopting_again(&self, reference: &str) -> bool {
+        self.releases.adopting(reference)
+    }
+
     async fn recover_handed(
         &self,
         key: &str,
@@ -487,6 +491,8 @@ pub struct PiHeadHost {
     replays_closed: Arc<std::sync::atomic::AtomicBool>,
     /// The questions forks of this host's heads are asking now (`runner::fork::pi`).
     forks: Arc<crate::runner::fork::Forks>,
+    /// Which listed heads' chats are being released or adopted again.
+    pub(crate) releases: crate::pi_hosted::released::Releases,
     /// While set, each delivery's message waits before it goes to Pi until this gate is
     /// closed, its receipt already handed ([`Self::hold_handoffs_for_test`]).
     #[cfg(test)]
@@ -637,6 +643,7 @@ impl PiHeadHost {
             catalog: Default::default(),
             replays_closed: Arc::default(),
             forks: Arc::default(),
+            releases: Default::default(),
             #[cfg(test)]
             handoff_hold: Mutex::new(None),
             #[cfg(test)]
@@ -2647,9 +2654,6 @@ impl Host for PiHeadHost {
     fn installs_discovered_tools(&self) -> bool {
         true
     }
-    fn starts_tool_free_sessions() -> bool {
-        true
-    }
 
     fn waits_for_limit_stop_record(&self) -> bool {
         true
@@ -3560,6 +3564,51 @@ impl Host for PiHeadHost {
             return;
         }
         let _ = self.delete(key, &launched.session.id).await;
+    }
+
+    fn parks_before_retirement(&self, launch: &Launch) -> bool {
+        launch.private_host_paths.is_some()
+    }
+
+    /// A chat the module started waits for Astrocyte to read the journal in its private
+    /// folder. A listed head's journal stays where the person keeps it, so only its Pi has
+    /// to be gone, which would otherwise go on writing to a chat nobody serves any more.
+    #[cfg(any(unix, windows))]
+    async fn retirement_reader_ready(
+        &self,
+        runner: &crate::runner::Runner,
+        reference: &str,
+        key: &str,
+        _session: &SessionId,
+    ) -> Result<bool, crate::Error> {
+        let Some(record) = runner.session(reference).map_err(|why| why.message)? else {
+            return Ok(true);
+        };
+        if record.launch.private_host_paths.is_some() {
+            let supervisor = self
+                .session_supervisor()
+                .ok_or("no Pi supervisor runs to stop the session's Pi")?;
+            return Ok(supervisor
+                .retirement_reader_ready(key, &record.launch, runner.now(), runner.tracker_absent())
+                .await?);
+        }
+        match &record.content {
+            Some(ContentLocator::Pi { file, .. }) => Ok(self.stop_listed(reference, file).await),
+            _ => Ok(true),
+        }
+    }
+
+    fn adopts_retired(&self, reference: &str) -> bool {
+        #[cfg(any(unix, windows))]
+        if self
+            .session_supervisor()
+            .is_some_and(|supervisor| on_demand::listed_reference(supervisor.data(), reference))
+        {
+            self.releases.adopt(reference);
+            return true;
+        }
+        let _ = reference;
+        false
     }
 
     async fn delete_recorded(&self, key: &str, session: &SessionId, launch: &Launch) -> bool {

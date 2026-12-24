@@ -36,6 +36,7 @@ use serde_json::Value;
 
 #[cfg(any(unix, windows))]
 mod billing;
+pub(crate) mod released;
 pub mod rpc;
 #[cfg(any(unix, windows))]
 pub mod sessions;
@@ -51,6 +52,8 @@ pub(crate) use held_rpc::held_rpc;
 pub(crate) use supervise::launch_digests;
 #[cfg(any(unix, windows))]
 pub(crate) use supervise::sweep_session_launches;
+#[cfg(any(unix, windows))]
+pub(crate) use supervise::{may_run_on, STOP_BOUND};
 
 /// The nine-hex commit prefix used in the extension folder name, for a clean build.
 pub(crate) fn build_commit() -> Option<String> {
@@ -468,7 +471,6 @@ fn lock_listing(folder: &Path) -> Result<std::fs::File, String> {
 /// or another head on the same session file, is refused, since two Pis on one session
 /// file would both write it.
 fn put(folder: &Path, record: &HeadRecord) -> Result<PathBuf, String> {
-    use std::io::Write;
     let path = record_path(folder, &record.name)?;
     #[cfg(unix)]
     std::fs::create_dir_all(folder)
@@ -503,6 +505,14 @@ fn put(folder: &Path, record: &HeadRecord) -> Result<PathBuf, String> {
     }
     let bytes = serde_json::to_vec_pretty(record).map_err(|error| error.to_string())?;
     let staged = folder.join(format!(".{}.json.{}", record.name, std::process::id()));
+    write_private(&path, &staged, &bytes)?;
+    Ok(path)
+}
+
+/// Put `bytes` in the owner-only file `path`, replacing it in one step from `staged`, a new
+/// file beside it.
+fn write_private(path: &Path, staged: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
     #[cfg(unix)]
     let mut options = std::fs::OpenOptions::new();
     #[cfg(windows)]
@@ -514,14 +524,14 @@ fn put(folder: &Path, record: &HeadRecord) -> Result<PathBuf, String> {
         options.mode(0o600);
     }
     let written = options
-        .open(&staged)
-        .and_then(|mut out| out.write_all(&bytes).and_then(|()| out.sync_all()))
-        .and_then(|()| std::fs::rename(&staged, &path));
+        .open(staged)
+        .and_then(|mut out| out.write_all(bytes).and_then(|()| out.sync_all()))
+        .and_then(|()| std::fs::rename(staged, path));
     if let Err(error) = written {
-        let _ = std::fs::remove_file(&staged);
+        let _ = std::fs::remove_file(staged);
         return Err(format!("writing {}: {error}", path.display()));
     }
-    Ok(path)
+    Ok(())
 }
 
 fn remove(folder: &Path, name: &str) -> Result<(), String> {
@@ -671,6 +681,9 @@ pub fn run(args: Vec<OsString>) -> i32 {
             let (records, problems) = read_records(&folder(&data));
             for problem in problems {
                 eprintln!("pi-head: {problem}");
+            }
+            for name in released::saved(&folder(&data), &records) {
+                eprintln!("pi-head: {}", released::hint(&name));
             }
             Ok(records
                 .values()

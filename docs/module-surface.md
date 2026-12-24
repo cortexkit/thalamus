@@ -30,7 +30,7 @@ successful reply is `{"result": ...}`; a refusal is an error frame whose body is
 | `ck-thalamus-harness install-moved-view --data <module data folder> --session <id> --from <file>` | Put the first view of a session moved onto this runner into the module's `moved-views` folder; the runner checks and applies it before the session's next step. |
 | `ck-thalamus-harness pi-head add --data <module data folder> --name <head> --session-file <file>` | List a Pi head for the module to run headless (§3). |
 | `ck-thalamus-harness pi-head remove --data <module data folder> --name <head>` | Unlist a head; a running module stops it. |
-| `ck-thalamus-harness pi-head list --data <module data folder>` | Print each listed head as one JSON line. |
+| `ck-thalamus-harness pi-head list --data <module data folder>` | Print each listed head as one JSON line. A head that isn't started because its chat was released is named on stderr, with the command that unlists it. |
 | `ck-thalamus-harness move-sessions --from <store> --to <store> --runner-from <module> --session <id>... [--harness <name>] [--dry-run]` | Copy sessions another runner hosted into this module's store, with both modules stopped (§3.3). Defaults to Pi unless `--harness` is set. |
 | `ck-thalamus-harness launch-digests --data <module data folder>` | Print the configured held hosts' launch and plugin digests as JSON without launching or writing anything. |
 | `ck-thalamus-harness stage-compatibility --holders <holder folder> --data <candidate configuration folder>` | Report whether this build can keep the hosts during placement, without contacting or starting them. See [live host compatibility](deploy-and-rollback.md#22-the-live-hosts-compatibility). |
@@ -407,6 +407,12 @@ not; the hosted-head supervisor reads the list every two seconds, starts added h
 and stops removed ones through their holders. Pi's polite phase closes stdin and allows up to
 5 seconds for Pi to exit. Only if Pi still runs does its keeper send SIGTERM to Pi's
 own process, wait 500 ms, send SIGKILL and reap it.
+
+When a listed head's chat is released, by `session.release` or by its retention policy, the
+module stops its Pi and leaves it stopped. The session file and the listing stay. The head
+starts again when the chat's owner adopts the chat again; see
+[retention](harness-llm-runner.md#retention). `hosted-heads/.released.json` names such
+heads for `pi-head list`, which reads no store.
 
 The shared OpenCode 2 server's holder instead sends SIGTERM to the server's verified
 process and allows up to 5 seconds for its cleanup. The wait ends as soon as the holder
@@ -1146,6 +1152,8 @@ finished folder's acknowledgement is overdue, health is Degraded: the reason is
 recorded as `metrics.host_errors.pi_billing` and makes
 `metrics.components.host_readiness` not ready. `pi_billing_kept_folders` stays a
 separate metric and never degrades health by itself.
+`released_pi_heads` names each listed head that isn't started because its chat was
+released, with the command that unlists it. It never degrades health.
 An invalid shared `pi-sessions-agent` folder also degrades health, under that folder's
 name, with `pi_sessions_agent_invalid`. The module leaves the invalid folder untouched
 and refuses new on-demand launches until the folder is repaired.

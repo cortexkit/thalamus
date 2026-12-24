@@ -27,8 +27,8 @@ from that harness's lists in `runner.rs`, and the `role.describe` tests pin them
 | Member | OpenCode 2 sessions | Pi heads |
 |---|---|---|
 | major | `llm-runner/v1`, stability `alpha` | the same |
-| ops | `role.describe`, `session.baseline`, `session.send`, `session.send_status`, `send.status`, `session.read`, `session.plan_view`, `session.history`, `session.head`, `session.release`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `session.user_command`, `session.user_command_status`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read`, `run.tool_calls`, `session.export`, `session.stop_all`, `session.promote`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` | `session.retract`, `session.user_command`, `session.user_command_status`, `role.describe`, `session.baseline`, `session.adopt`, `session.send`, `session.send_status`, `send.status`, `run.status`, `run.result`, `session.read`, `session.plan_view`, `session.head`, `session.history`, `session.subscribe`, `run.cancel`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `run.tool_calls`, `session.export`, `session.stop_all`, `session.promote`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` |
-| capabilities | `tool_routes`, `session_retention`, `structured_output`, `submit_streamed_siblings`, `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `retract_own_send`, `send_status`, `run_status`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `step_events`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `run_tool_calls`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `max_steps`, `max_output_tokens`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `tool_versions`, `refresh_relaunch`, `plan_notes`, `plan_view`, `turn_end_word`, `head_selection`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `history_intake`, `call_yield`, `notice_yield`, `stop_all`, `send_promote`, `fork_answer`, `admission_reports`, `tool_media_refs`, `fork_effort`, `block_order`, `reply_method`, `serves`, `agent-data/v1`, `harness_move`, `service_tier` | `tool_routes`, `plan_notes`, `head_sender`, `turn_directives`, `rich_ui_stamp`, `system_text_default`, `run_usage`, `session_usage`, `retract`, `retract_own_send`, `interrupt`, `user_commands`, `streaming`, `retention`, `max_steps`, `max_output_tokens`, `plans`, `adopt`, `queue`, `attachments`, `media_refs`, `send_status`, `run_status`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `client_message_id`, `finish_reason`, `step_events`, `structured_output`, `submit_streamed_siblings`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `send_promote`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `session_change`, `tool_versions`, `refresh_relaunch`, `call_identity`, `run_tool_calls`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `head_selection`, `call_yield`, `notice_yield`, `stop_all`, `admission_reports`, `interrupt_reason`, `fork_answer`, `plan_view`, `turn_end_word`, `tool_media_refs`, `fork_effort`, `block_order`, `reply_method`, `serves`, `agent-data/v1`, `harness_move`, `service_tier` |
+| ops | `role.describe`, `session.baseline`, `session.send`, `session.send_status`, `send.status`, `session.read`, `session.plan_view`, `session.history`, `session.head`, `session.release`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `session.user_command`, `session.user_command_status`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read`, `run.tool_calls`, `session.export`, `session.stop_all`, `session.promote`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` | `session.retract`, `session.user_command`, `session.user_command_status`, `role.describe`, `session.baseline`, `session.adopt`, `session.send`, `session.send_status`, `send.status`, `run.status`, `run.result`, `session.read`, `session.plan_view`, `session.head`, `session.release`, `session.history`, `session.subscribe`, `run.cancel`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `run.tool_calls`, `session.export`, `session.stop_all`, `session.promote`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` |
+| capabilities | `tool_routes`, `session_retention`, `structured_output`, `submit_streamed_siblings`, `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `retract_own_send`, `send_status`, `run_status`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `step_events`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `run_tool_calls`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `max_steps`, `max_output_tokens`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `tool_versions`, `refresh_relaunch`, `plan_notes`, `plan_view`, `turn_end_word`, `head_selection`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `history_intake`, `call_yield`, `notice_yield`, `stop_all`, `send_promote`, `fork_answer`, `admission_reports`, `tool_media_refs`, `fork_effort`, `block_order`, `reply_method`, `serves`, `agent-data/v1`, `harness_move`, `service_tier` | `tool_routes`, `plan_notes`, `head_sender`, `turn_directives`, `rich_ui_stamp`, `system_text_default`, `run_usage`, `session_usage`, `retract`, `retract_own_send`, `interrupt`, `user_commands`, `streaming`, `retention`, `session_retention`, `max_steps`, `max_output_tokens`, `no_tools`, `plans`, `adopt`, `queue`, `attachments`, `media_only_send`, `media_refs`, `send_status`, `run_status`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `client_message_id`, `finish_reason`, `step_events`, `structured_output`, `submit_streamed_siblings`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `send_promote`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `session_change`, `tool_versions`, `refresh_relaunch`, `call_identity`, `run_tool_calls`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `head_selection`, `call_yield`, `notice_yield`, `stop_all`, `admission_reports`, `interrupt_reason`, `fork_answer`, `plan_view`, `turn_end_word`, `tool_media_refs`, `fork_effort`, `block_order`, `reply_method`, `serves`, `agent-data/v1`, `harness_move`, `service_tier` |
 | `delivery_order_modes` | `tool_result`, `turn_system_cleared`, `steer`, `idle_start` (`turn_system` in place of `turn_system_cleared` only with `runner::TURN_SYSTEM_CLEARED` off; see Sends and runs) | the same |
 | `service_tiers` | `openai.chatgpt_responses`: `fast`, `ultrafast`; served level `unknown` | the same |
 | `max_bytes` | default 1 MiB, maximum 3 MiB | the same |
@@ -653,7 +653,12 @@ there is one, and otherwise places the note according to the provider's message-
   runner only reports the wait. A routing wait takes precedence: `concurrency_full`
   pauses the run, while `account_selection_unavailable` leaves it active. If the
   routing wait clears first, the outstanding host retry is shown.
-- **Run limits** (OpenCode 2). `tools: []` on the admitting send gives a session no tools.
+- **Run limits** (OpenCode 2, Claude Code and send-started Pi sessions). `tools: []` on
+  the admitting send gives a session no tools: not its plan's, not the host's own, and not
+  one a plan refresh adds, on every run and after a restart. On Pi the extension switches
+  off every tool Pi has, and stops a run whose request would still declare one. A listed Pi
+  head can't have it: its Pi's attach creates the session, not a send, so every send to it
+  is a later one, and `tools` on it is refused `invalid_params {field: "tools"}`.
   `generation.max_output_tokens` and `stop_when.max_steps` are frozen at admission; the
   plugin sets each request's output cap, and the last allowed step's tool calls do not
   run.
@@ -779,9 +784,13 @@ there is one, and otherwise places the note according to the provider's message-
   blocks. Pi adds a note to a message's text for each image it resizes, converts or
   leaves out (`[Image: original WxH, displayed at ...]`), for the model. Inline and
   `media_refs` reads serve the message without those notes, as its sender wrote it;
-  blocks and descriptors reads serve it as stored. Pi doesn't declare
-  `media_only_send`: its image-only RPC prompt still journals an empty text block,
-  whereas `media_only_send` requires media parts alone.
+  blocks and descriptors reads serve it as stored.
+- **Pi photos without words** (`media_only_send`). A send may carry images and no
+  `prompt`, idle or as a steer. Pi builds each prompt as a text block followed by its
+  images, so the extension drops the empty text before Pi stores the message: the journal
+  and the model request hold the images alone. When Pi resizes such an image, the note it
+  adds for the model is the message's only text; blocks and descriptors reads serve that
+  note, and the others leave it out.
 - **Claude Code uploads**. The same upload operations accept PNG, JPEG, WebP and PDF.
   Claude Code accepts an upload-only send. Reads refer to the media Claude Code
   records in its session file, which can differ from the original upload if Claude
@@ -1859,7 +1868,7 @@ at its last activity plus its retention; the removal is journaled outside the st
 the session's records are erased within five minutes. Reads of an expired session are
 refused `expired`.
 
-OpenCode 2, Claude Code and Antigravity also serve `session_retention`. A send can set a
+Every host also serves `session_retention`. A send can set a
 `retention_policy` instead of `retention`, and the session's owner can end it
 with `session.release`. A released session stays readable while it drains or
 waits on Astrocyte. When the daemon catalog confirms Astrocyte is not installed,
@@ -1868,8 +1877,22 @@ that can't be read does not waive the wait. After the runner commits the removal
 answer `absent`. The host's copy is removed by retried cleanup and can briefly
 outlive the release if the host can't be reached.
 
-Only OpenCode 2, Claude Code and Antigravity serve `session.release`. Check `role.describe`
-on the session's harness, not the module's default.
+On Pi, the end of a chat depends on who made its files:
+
+- **A chat a send started.** Once it is idle, its Pi is stopped through its holder. The
+  chat stays readable for an hour after that, and longer while Astrocyte, if installed,
+  hasn't acknowledged reading the journal. Then the runner erases its records and uploads,
+  and Pi's folder for it under `<data>/pi-sessions/`: the journal and the saved fork bases.
+  A module restart in between changes nothing. The next send starts a new incarnation.
+- **A listed head.** Its journal belongs to the person who listed it and stays, byte for
+  byte, as does the listing. Everything the module made for the chat goes: its records,
+  uploads and saved fork bases. Its Pi is stopped, and isn't started again while the chat
+  stays released, also after a module restart. That is no fault: health stays as it was and
+  names the head under `released_pi_heads`, and `pi-head list` names it too, with the
+  `pi-head remove` that ends the listing. When the owner adopts the chat again,
+  `session.adopt` answers `transient` while the head starts, and then the chat goes on as a
+  new incarnation read from its journal. An adoption may carry any `retention_policy`; when
+  a `days` or `none` policy runs out, the head ends as at a release.
 
 When `role.describe` advertises `session_retention.release_expect: true`, copy
 `incarnation`, `history_version` and, when present, `last_ordinal` from

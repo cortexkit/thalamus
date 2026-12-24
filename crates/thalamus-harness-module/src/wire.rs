@@ -321,7 +321,6 @@ pub(crate) const MODULE_NAME: &str = "Thalamus";
 /// What a harness can start when configured.
 struct HarnessLimit {
     starts_sessions: bool,
-    starts_tool_free_sessions: fn() -> bool,
 }
 
 const HARNESS_LIMITS: &[(&str, HarnessLimit)] = &[
@@ -329,28 +328,24 @@ const HARNESS_LIMITS: &[(&str, HarnessLimit)] = &[
         crate::opencode2::HARNESS,
         HarnessLimit {
             starts_sessions: crate::opencode2::Opencode2Host::STARTS_SESSIONS,
-            starts_tool_free_sessions: <crate::opencode2::Opencode2Host as crate::runner::host::Host>::starts_tool_free_sessions,
         },
     ),
     (
         crate::pi_head::HARNESS,
         HarnessLimit {
             starts_sessions: crate::pi_head::PiHeadHost::STARTS_SESSIONS,
-            starts_tool_free_sessions: <crate::pi_head::PiHeadHost as crate::runner::host::Host>::starts_tool_free_sessions,
         },
     ),
     (
         crate::claude_code::HARNESS,
         HarnessLimit {
             starts_sessions: crate::claude_code::host::ClaudeCodeHost::STARTS_SESSIONS,
-            starts_tool_free_sessions: <crate::claude_code::host::ClaudeCodeHost as crate::runner::host::Host>::starts_tool_free_sessions,
         },
     ),
     (
         crate::antigravity::HARNESS,
         HarnessLimit {
             starts_sessions: crate::antigravity::host::AntigravityHost::STARTS_SESSIONS,
-            starts_tool_free_sessions: <crate::antigravity::host::AntigravityHost as crate::runner::host::Host>::starts_tool_free_sessions,
         },
     ),
 ];
@@ -380,12 +375,7 @@ fn routing_declarations(
     let starts_sessions = limits.clone().any(|(_, limit)| limit.starts_sessions);
     let harness_limits: serde_json::Map<String, serde_json::Value> = limits
         .map(|(harness, limit)| {
-            let mut groups = crate::runner::declared_host_groups(harness);
-            // One-off tasks start a new session. A host may support no tools there
-            // even if its build-wide role.describe can't promise that for existing sessions.
-            if cfg!(feature = "test-support") && (limit.starts_tool_free_sessions)() {
-                groups.push(cortexkit_role_llm_runner::capabilities::NO_TOOLS);
-            }
+            let groups = crate::runner::declared_host_groups(harness);
             let entry = serde_json::json!({
                 "starts_sessions": limit.starts_sessions,
                 "capabilities": routing_capabilities(&groups, limit.starts_sessions),

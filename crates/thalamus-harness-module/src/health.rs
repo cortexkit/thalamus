@@ -51,6 +51,7 @@ struct Readiness {
     held_settings: Option<String>,
     host_errors: std::collections::BTreeMap<String, String>,
     pi_billing_kept_folders: Option<usize>,
+    released_pi_heads: Option<Vec<String>>,
     sessions: std::collections::BTreeMap<String, Value>,
     session_events: Option<Weak<crate::session_events::Publisher>>,
     fact_events: Vec<Arc<crate::fact_events::Publisher>>,
@@ -96,6 +97,7 @@ impl Default for Health {
                 held_settings: None,
                 host_errors: Default::default(),
                 pi_billing_kept_folders: None,
+                released_pi_heads: None,
                 sessions: Default::default(),
                 session_events: None,
                 fact_events: Vec::new(),
@@ -255,6 +257,17 @@ impl Health {
             Some(caller) if caller.starts_with("claude-code") => "Claude Code isn't ready",
             _ => HOST_NOT_READY,
         };
+    }
+    /// Name the listed Pi heads that aren't started because their chat was released. That is
+    /// what the chat's owner asked for, so it is stated here and never degrades the module.
+    /// Answers whether the heads changed.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn released_pi_heads(&self, names: Vec<String>) -> bool {
+        let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
+        let names = Some(names);
+        let changed = r.released_pi_heads != names;
+        r.released_pi_heads = names;
+        changed
     }
     #[cfg(any(unix, windows))]
     pub(crate) fn pi_billing(&self, kept: usize, error: Option<String>) {
@@ -531,6 +544,18 @@ impl Health {
         metrics["host_errors"] = json!(r.host_errors);
         if let Some(kept) = r.pi_billing_kept_folders {
             metrics["pi_billing_kept_folders"] = json!(kept);
+        }
+        #[cfg(any(unix, windows))]
+        if let Some(names) = r
+            .released_pi_heads
+            .as_ref()
+            .filter(|names| !names.is_empty())
+        {
+            metrics["released_pi_heads"] = names
+                .iter()
+                .map(|name| (name.clone(), json!(crate::pi_hosted::released::hint(name))))
+                .collect::<serde_json::Map<_, _>>()
+                .into();
         }
         if let Some(runner) = runner {
             metrics["recovery"] = runner.recovery_status();

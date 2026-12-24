@@ -214,7 +214,18 @@ impl Runner {
         // attach that read and wrote it without the lock could lose their write, or have
         // its own lost to theirs.
         let mut guard = Some(self.lock(&reference).await);
-        let record = match self.session(&reference)? {
+        // A released chat its owner adopts again starts as a new one, read from its journal.
+        let existing = match self.session(&reference)? {
+            Some(record)
+                if record.expired_at.is_some()
+                    && host.adopting_again(&reference)
+                    && self.cleanup_complete(&reference, &record.lineage)? =>
+            {
+                None
+            }
+            existing => existing,
+        };
+        let record = match existing {
             Some(record) => {
                 if !record.head
                     || record.project_root != request.cwd

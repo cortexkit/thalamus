@@ -315,6 +315,15 @@ impl SendFacts {
         self
     }
 
+    /// The text handed to the host, as far as it is still known. A scrubbed receipt keeps
+    /// only the text's digest, which still tells a send without words.
+    pub(crate) fn sent_text(&self) -> Option<String> {
+        self.text.clone().or_else(|| {
+            let empty = thalamus_harness::ledger::delivery_text_sha256("");
+            (self.text_sha256.as_ref() == Some(&empty)).then(String::new)
+        })
+    }
+
     pub(crate) fn from_delivery(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         let sender: Option<String> = row.get(0)?;
         let marks: Option<String> = row.get(2)?;

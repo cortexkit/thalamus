@@ -660,6 +660,15 @@ impl Runner {
             projected.map_err(|_| Refusal::transient("host display projection unavailable"))?;
         #[cfg(any(test, feature = "test-seams"))]
         PROBE.with(|probe| probe.borrow_mut().rows += 1);
+        // A photo sent to Pi without words can be stored beside an empty text, which is
+        // nobody's words. The other parts keep the keys the projection gave them.
+        if session.harness == crate::runner::host::PI
+            && store::entry_codec::pi_delivery::holds_empty_text(&entry.message)
+        {
+            row.parts.retain(
+                |part| !matches!(part, display::DisplayPart::Text(text) if text.text.is_empty()),
+            );
+        }
         // A recorded steer reads as its sender's own message with its wrapper marked.
         let steer = self.steer_row(reference, session, &entry.mid, &entry.message)?;
         if let Some(steer) = &steer {

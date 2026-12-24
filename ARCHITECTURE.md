@@ -202,7 +202,8 @@ A Pi head runs the same runner with a different host:
   Pi's stdin and stdout. A later module instance adopts the holder rather than starting
   a second Pi; a holder that doesn't answer leaves the head Unknown (named on health,
   asked again). The module starts Pi again once its holder reports Pi's end and the old
-  holder, keeper and Pi are proven gone. On Windows the keeper starts `node.exe`
+  holder, keeper and Pi are proven gone, unless the head's chat was released: then the head
+  stays stopped until its owner adopts the chat again. On Windows the keeper starts `node.exe`
   with Pi's npm CLI entry and keeps the process tree in a Job Object, using the
   same holder and keeper code as OpenCode 2.
 - **Attach.** The extension opens the session through its holder (`POST /pi/open`)

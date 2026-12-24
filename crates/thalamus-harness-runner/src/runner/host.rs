@@ -642,15 +642,6 @@ pub trait Host: std::any::Any + Send + Sync {
     /// its child sessions, such as summarizers.
     fn starts_sessions(&self) -> bool;
 
-    /// Whether sessions started from a send can run with no tools even if existing
-    /// sessions on this host cannot. Routing asks before a host instance exists.
-    fn starts_tool_free_sessions() -> bool
-    where
-        Self: Sized,
-    {
-        false
-    }
-
     /// Prefer another hosted harness for summarizer children to avoid starting an
     /// extra process on this host for each child.
     fn prefers_off_host_summarizers(&self) -> bool {
@@ -1364,6 +1355,19 @@ pub trait Host: std::any::Any + Send + Sync {
         _session: &SessionId,
     ) -> Result<bool, crate::Error> {
         Ok(true)
+    }
+    /// Whether [`Self::retirement_reader_ready`] stops the process of the session `launch`
+    /// for good while the runner still serves the session. The runner then records the
+    /// session as parked first: it goes on reading as idle, and nothing takes the missing
+    /// process for a lost one.
+    fn parks_before_retirement(&self, _launch: &Launch) -> bool {
+        false
+    }
+    /// The owner of the retired session `reference` adopts it again. True when this host
+    /// starts such a session by itself, as it did the first time, without a start of the
+    /// runner's: it is told to do so by this call, and the owner adopts it once it runs.
+    fn adopts_retired(&self, _reference: &str) -> bool {
+        false
     }
     /// Undo `launched`, a launch whose session the runner refused before recording it, so
     /// the refusal leaves no host session behind (llm-runner §9.5.1). A session the launch

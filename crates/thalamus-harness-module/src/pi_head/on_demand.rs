@@ -362,6 +362,28 @@ impl PiHeadHost {
         )?))
     }
 
+    /// Stop the Pi of the listed head on session file `file`, whose chat `reference` is being
+    /// released, and keep it stopped ([`pi_hosted::released`]). Whether it is proven gone;
+    /// a Pi that takes longer is waited for again at the runner's next try.
+    pub(super) async fn stop_listed(&self, reference: &str, file: &Path) -> bool {
+        const LOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
+        self.releases.stop(reference);
+        // Without a supervisor this module starts no Pi, so none of its own runs.
+        let Some(supervisor) = self.session_supervisor() else {
+            return true;
+        };
+        let deadline = tokio::time::Instant::now() + pi_hosted::STOP_BOUND;
+        loop {
+            if !pi_hosted::may_run_on(supervisor.data(), file) {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(LOOK_EVERY).await;
+        }
+    }
+
     fn attached_model(&self, key: &str) -> Option<OpenModel> {
         self.attached
             .lock()
@@ -406,16 +428,7 @@ pub(super) fn listed_reference(data: &Path, reference: &str) -> bool {
         .0
         .values()
         .any(|record| {
-            thalamus_harness_pi::session_file::read_header(&record.session_file)
-                .and_then(|header| {
-                    Some(cortexkit_role_llm_runner::session_ref(
-                        &cortexkit_role_llm_runner::SessionIdentity {
-                            runner: crate::MODULE_ID,
-                            harness: HARNESS,
-                            session: header["id"].as_str()?,
-                        },
-                    ))
-                })
+            pi_hosted::released::reference(&record.session_file)
                 .is_some_and(|listed| listed == reference)
         })
 }

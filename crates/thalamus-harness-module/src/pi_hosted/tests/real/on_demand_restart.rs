@@ -1,7 +1,7 @@
 use super::*;
 use std::sync::Arc;
 
-fn boot(rig: &Rig) -> Hosted {
+pub(super) fn boot(rig: &Rig) -> Hosted {
     let runner = open_tests::runner(&rig.f);
     let host = open_tests::host(&rig.f);
     runner.set_carry_containment(true);

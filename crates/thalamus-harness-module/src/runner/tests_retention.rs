@@ -825,17 +825,20 @@ async fn session_retention_validates_before_admission_and_rejects_undeclared_rou
         .session(&binding.session_ref().unwrap())
         .unwrap()
         .is_none());
-    let pi = crate::runner::stand_in::fixture_for(crate::runner::host::PI);
+    // Every shipped harness declares `session_retention`. A harness name the runner has no
+    // capability list for gets the general list, which leaves that group out.
+    const UNLISTED: &str = "unlisted";
+    let undeclared = crate::runner::stand_in::fixture_for(UNLISTED);
     let mut binding = binding;
-    binding.identity.harness = crate::runner::host::PI.into();
+    binding.identity.harness = UNLISTED.into();
     let mut request = send("hello", "undeclared");
     request["retention_policy"] = good;
-    let error = pi
+    let error = undeclared
         .call(&binding, ops::SESSION_SEND, request)
         .await
         .unwrap_err();
     assert_eq!(error.detail.unwrap()["field"], "retention_policy");
-    assert!(pi
+    assert!(undeclared
         .call(&binding, ops::SESSION_RELEASE, json!({}))
         .await
         .is_err());

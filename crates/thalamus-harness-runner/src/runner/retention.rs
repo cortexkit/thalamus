@@ -446,6 +446,20 @@ impl Runner {
             .snapshot(session_ref, |tx| tx.cleanup_started(&session.lineage))?;
         if starting {
             if harness_release || session.has_session_retention() {
+                if !harness_release
+                    && !session.parked
+                    && self
+                        .host_for(&session)?
+                        .parks_before_retirement(&session.launch)
+                {
+                    let Some(parked) = self
+                        .store
+                        .write(session_ref, |tx| tx.set_parking_flags(true, false))?
+                    else {
+                        return Ok(());
+                    };
+                    session = parked;
+                }
                 if !self
                     .retirement_reader_ready(session_ref, &session, guard)
                     .await?
@@ -786,7 +800,7 @@ impl Runner {
         self.cleanup_complete(session_ref, &session.lineage)
     }
 
-    fn write_cleanup<T>(
+    pub(super) fn write_cleanup<T>(
         &self,
         key: &str,
         closed: bool,
@@ -890,6 +904,9 @@ impl Runner {
             };
             self.cleanup_current(session_ref, session)?;
             if !permitted {
+                return Ok(());
+            }
+            if !self.erase_pi_forks(session_ref, closed)? {
                 return Ok(());
             }
             let deleted = match recorded_host_id(session).as_ref() {

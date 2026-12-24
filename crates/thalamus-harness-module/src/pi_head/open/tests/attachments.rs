@@ -658,3 +658,22 @@ async fn real_pi_uploads_a_photo_to_the_model_and_reads_it_back() {
         }
     }
 }
+
+/// A listed head's session is created by its Pi's attach, not by a send, so no send to it is
+/// the one that could take its tools away. Each is refused by name, never run with tools the
+/// sender meant to leave out.
+#[tokio::test]
+async fn pi_listed_head_refuses_a_tool_free_send_by_name() {
+    let f = fixture();
+    let core = adopted_head(&f, "pi-tools").await;
+    let refused = call_as(
+        &f.endpoint.runner,
+        &core,
+        "session.send",
+        json!({"send_id":"tool-free", "prompt":"look", "tools":[]}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, "invalid_params", "{refused:?}");
+    assert_eq!(refused.detail, Some(json!({"field":"tools"})));
+}

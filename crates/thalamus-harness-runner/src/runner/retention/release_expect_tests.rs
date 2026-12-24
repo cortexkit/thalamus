@@ -54,8 +54,11 @@ async fn release_expect_switch_advertises_and_admits_together() {
     for (profile, supported) in [
         (host::OPENCODE2, true),
         (host::CLAUDE_CODE, true),
-        (host::PI, false),
+        (host::PI, true),
         (host::ANTIGRAVITY, true),
+        // Every shipped harness serves `session.release`. A harness name the runner has no
+        // operation list for gets the general list, which leaves that operation out.
+        ("unlisted", false),
     ] {
         let f = fixture_for(profile);
         let mut binding = owner();

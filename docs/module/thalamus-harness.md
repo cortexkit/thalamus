@@ -75,6 +75,8 @@ The session file must be a Pi session file whose header names a working director
 
 The command works whether the module is running or not; a running module picks up the change within about two seconds. Use `pi-head list` to see listed heads and `pi-head remove` to unlist one, which stops it.
 
+When a head's chat is released, the module stops its Pi, keeps your session file as it is, and doesn't start the head again until the chat is adopted again. `pi-head list` names such a head; use `pi-head remove` if you no longer want it listed.
+
 ### Check which version is installed
 
 ```sh

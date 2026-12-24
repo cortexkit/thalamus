@@ -960,14 +960,69 @@ impl Supervisor {
         }
     }
 
+    /// Let the reader of every finished session's journal be done with it: Astrocyte
+    /// acknowledges reading it, and the grace time is over. Answers how many there are.
+    #[cfg(all(test, unix))]
+    pub(crate) fn readers_done_for_test(&self) -> usize {
+        self.billing
+            .backdate_done(crate::billing_roots::DELETE_AFTER_MS);
+        let roots: Value =
+            serde_json::from_slice(&std::fs::read(self.data().join("pi/roots.json")).unwrap())
+                .unwrap();
+        let read: Vec<Value> = roots["roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|root| root["state"] == "done")
+            .map(|root| json!({"session": root["owner_session"], "at_ms": root["done_at_ms"]}))
+            .collect();
+        let acks = self.data().parent().unwrap().join("astrocyte/acks");
+        std::fs::create_dir_all(&acks).unwrap();
+        std::fs::write(
+            acks.join("pi.json"),
+            json!({"version": 1, "read_through": read}).to_string(),
+        )
+        .unwrap();
+        read.len()
+    }
+
     fn maintain_billing(&self) {
         let runner = self.runner();
         let now = runner
             .as_ref()
             .map_or_else(|| crate::now().0, |runner| runner.now());
-        let tracker_absent = runner.is_some_and(|runner| runner.tracker_absent());
-        self.billing
-            .maintain(self.settings.health.as_deref(), now, tracker_absent);
+        let tracker_absent = runner
+            .as_ref()
+            .is_some_and(|runner| runner.tracker_absent());
+        // A released session's journal is read until the runner erases the session, which
+        // it does within a minute or so of the reader letting go. Read before the billing
+        // lock is taken, so that no store read runs under it.
+        let served = self
+            .billing
+            .done()
+            .into_iter()
+            .filter(|(folder, reference)| {
+                runner.as_ref().is_some_and(|runner| {
+                    runner.session(reference).is_ok_and(|session| {
+                        session.is_some_and(|session| {
+                            session.expired_at.is_none()
+                                && session
+                                    .launch
+                                    .private_host_paths
+                                    .as_ref()
+                                    .is_some_and(|paths| &paths.session_dir == folder)
+                        })
+                    })
+                })
+            })
+            .map(|(folder, _)| folder)
+            .collect();
+        self.billing.maintain(
+            self.settings.health.as_deref(),
+            now,
+            tracker_absent,
+            &served,
+        );
     }
 
     pub(crate) fn bind_billing(
@@ -998,7 +1053,9 @@ impl Supervisor {
             .undo_prompt_mark(&generation.request.launch, session)
     }
 
-    pub(crate) async fn delete_recorded(&self, key: &str, launch: &Launch) -> bool {
+    /// Stop the Pi of the session `launch` for good, through its holder: whether no Pi can
+    /// write its journal any more.
+    async fn stop_for_good(&self, key: &str, launch: &Launch) -> bool {
         let Some(paths) = &launch.private_host_paths else {
             return true;
         };
@@ -1016,9 +1073,33 @@ impl Supervisor {
                 return false;
             }
         }
-        if !self.holder_gone(&paths.holder_id) {
+        self.holder_gone(&paths.holder_id)
+    }
+
+    /// Stop the Pi of a session that is to be erased, tell Astrocyte that its journal is
+    /// complete, and answer whether Astrocyte no longer needs it. Until it doesn't, the
+    /// journal stays and the runner goes on serving the session's reads from it.
+    pub(crate) async fn retirement_reader_ready(
+        &self,
+        key: &str,
+        launch: &Launch,
+        now: u64,
+        tracker_absent: bool,
+    ) -> Result<bool, String> {
+        if !self.stop_for_good(key, launch).await {
+            return Err("the holder and its Pi are not proven gone".into());
+        }
+        self.billing.finish(launch, now)?;
+        self.billing.reader_ready(launch, now, tracker_absent)
+    }
+
+    pub(crate) async fn delete_recorded(&self, key: &str, launch: &Launch) -> bool {
+        if !self.stop_for_good(key, launch).await {
             return false;
         }
+        let Some(paths) = &launch.private_host_paths else {
+            return true;
+        };
         let Some(launch_dir) =
             crate::pi_hosted::sessions::launch_dir(self.data(), &paths.session_dir)
         else {
@@ -1416,8 +1497,13 @@ impl Supervisor {
         let now = self
             .runner()
             .map_or_else(|| crate::now().0, |runner| runner.now());
-        let result = self.billing.finish(launch, now);
+        let finished = self.billing.finish(launch, now);
         self.maintain_billing();
+        // The pass above deletes the folder at once when no reader needs it any more.
+        let result = match finished {
+            Ok(false) => self.billing.finish(launch, now),
+            finished => finished,
+        };
         match result {
             Ok(removed) => removed,
             Err(error) => {

@@ -591,8 +591,8 @@ fn pi_routing_capabilities() -> Vec<&'static str> {
         "final_text",
         "output_cap",
     ];
-    // Only a test build declares tool-free sessions on Pi (`routing_declarations`).
-    if cfg!(feature = "test-support") && cfg!(any(unix, windows)) {
+    // A one-off task starts a tool-free session, which needs a platform Pi starts on.
+    if cfg!(any(unix, windows)) {
         expected.push("one_off");
     }
     expected

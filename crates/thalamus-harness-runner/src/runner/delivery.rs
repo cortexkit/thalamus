@@ -986,7 +986,7 @@ mod legacy_queue_tests {
                 &binding,
                 None,
                 &request,
-                &super::super::describe_pi_contract(false),
+                &super::super::describe_pi_contract(false, false),
                 || Ok(None),
             )
             .unwrap();

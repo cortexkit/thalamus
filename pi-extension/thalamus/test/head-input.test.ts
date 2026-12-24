@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { registerPreUser } from "../head/input.ts";
+import { registerPreUser, registerWordlessMedia } from "../head/input.ts";
 import type { HeadConnection } from "../head/connect.ts";
 import type { PreUserBody } from "../wire.ts";
 import { fakePi } from "./fake-pi.ts";
@@ -63,4 +63,24 @@ test("a_hook_planned_refuse_refuses_the_message_and_says_so", async () => {
   assert.equal(r.notices.length, 1);
   assert.match(r.notices[0].text, /pre_user_unavailable/);
   assert.doesNotMatch(r.notices[0].text, /held/, "the notice repeats no message text");
+});
+
+test("a_photo_sent_without_words_is_stored_without_an_empty_text", async () => {
+  const pi = fakePi();
+  registerWordlessMedia(pi, { session: (id) => (id === "attached" ? {} : undefined) });
+  const photo = { type: "image", data: "YWJj", mimeType: "image/png" };
+  const ended = async (role: string, content: unknown, id = "attached") => (await pi.emit("message_end",
+    { type: "message_end", message: { role, content, timestamp: 1 } },
+    { sessionManager: { getSessionId: () => id } }))[0];
+  assert.deepEqual(await ended("user", [{ type: "text", text: "" }, photo, photo]),
+    { message: { role: "user", content: [photo, photo], timestamp: 1 } });
+  // Words, and Pi's own note about a resized image, stay as they are.
+  assert.equal(await ended("user", [{ type: "text", text: "look" }, photo]), undefined);
+  assert.equal(await ended("user", [{ type: "text", text: "\n\n[Image: original 9x9, displayed at 3x3.]" }, photo]), undefined);
+  // Nothing else loses a block: a message without a photo, one that isn't the person's, and
+  // one of a session this extension doesn't serve.
+  assert.equal(await ended("user", [{ type: "text", text: "" }]), undefined);
+  assert.equal(await ended("user", ""), undefined);
+  assert.equal(await ended("toolResult", [{ type: "text", text: "" }, photo]), undefined);
+  assert.equal(await ended("user", [{ type: "text", text: "" }, photo], "other"), undefined);
 });

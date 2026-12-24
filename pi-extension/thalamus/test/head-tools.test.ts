@@ -502,3 +502,28 @@ test("tool_wait_names_a_running_plan_tool_call_until_the_module_answers_it", asy
   assert.equal(plan.toolWait("s"), null, "an answered call no longer counts");
   assert.equal(plan.toolWait("other"), null);
 });
+
+test("a_tool_free_chat_switches_every_tool_off_and_stops_a_request_that_declares_one", async () => {
+  const pi = fakePi();
+  // Pi starts with its own tools on.
+  let active = ["read", "bash"];
+  pi.registerTool = () => { throw new Error("a tool-free chat registers no tool"); };
+  pi.setActiveTools = (names) => { active = [...names]; };
+  pi.getActiveTools = () => [...active];
+  const diverged: DivergedBody[] = [];
+  let aborted = 0;
+  const connection = { setToolOrder: () => {}, outageMs: () => 0,
+    surfaceDiverged: async (request: DivergedBody) => { diverged.push(request); return { accepted: true }; } };
+  const plan = registerPlanTools(pi, { confirmRetryMs: 0,
+    session: () => fake<HeadSession>({ connection, initial: { surface_generation: 0, system_text: "S", tools: [] } }) });
+  const ctx = { sessionManager: { getSessionId: () => "s" }, getSystemPrompt: () => "S", abort: () => { aborted += 1; }, ui: { notify() {} } };
+  plan.attached("s");
+  assert.deepEqual(active, []);
+  const request = (toolsAdded: unknown[]) => pi.emit("context_with_system",
+    { type: "context_with_system", messages: [{ role: "system", content: "S", toolsAdded }, { role: "user", content: "hi" }] }, ctx);
+  await request([]);
+  assert.equal(aborted, 0);
+  await request([{ name: "bash", description: "Pi's own", parameters: {} }]);
+  assert.equal(aborted, 1);
+  assert.deepEqual(diverged, [{ generation: 0 }]);
+});

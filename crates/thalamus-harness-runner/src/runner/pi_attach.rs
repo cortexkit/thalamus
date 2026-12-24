@@ -48,6 +48,10 @@ pub trait PiAttachment: Send + Sync {
         model: Model,
     ) -> Result<(), Error>;
 
+    /// Whether the owner of the retired session `reference` has asked for it again, so that
+    /// an attach starts it as a new session.
+    fn adopting_again(&self, reference: &str) -> bool;
+
     fn recover_handed(
         &self,
         key: &str,
