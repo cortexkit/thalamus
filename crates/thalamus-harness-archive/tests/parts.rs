@@ -615,6 +615,11 @@ async fn model_runners_part_is_read_from_a_folder_that_cant_be_written() {
         assert_eq!(last.open_run(), None);
     }
     assert_eq!(calling.facts["completed_at"], 1_006);
+    let wrote = json!({"provider": model().provider_module_id, "model": model().model_id});
+    assert_eq!(calling.facts["reply_model"], wrote);
+    for other in [question, &turn[2].closed] {
+        assert!(!other.facts.contains_key("reply_model"));
+    }
     assert_eq!(calling.facts["tool_calls"][0]["call_carrier"], "broca");
     let tags: Vec<_> = calling.entry.parts.iter().map(|part| part.tag).collect();
     assert_eq!(tags, [Some(6), Some(7)]);

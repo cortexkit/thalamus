@@ -323,6 +323,8 @@ fn display_facts(
             .map(|stamp| json!({"dialect": stamp.dialect, "catalog_digest": stamp.catalog_digest}));
         add(&mut served, "rich_ui", stamp);
         add(&mut served, "reply_method", facts.reply_method.as_deref());
+        let model = broca_neutral::reply_model(&stored.message, facts);
+        add(&mut served, "reply_model", model);
     }
     if !facts.notices.is_empty() {
         let notices = facts.notices.iter().map(|notice| {

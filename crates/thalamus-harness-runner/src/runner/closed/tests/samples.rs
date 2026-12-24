@@ -1,6 +1,6 @@
 //! Recorded samples of closed messages, for the modules that read them.
 //!
-//! `sealed-pairs-v1.2` has each harness's full chat read twice: from the harness's own store and
+//! `sealed-pairs-v1.3` has each harness's full chat read twice: from the harness's own store and
 //! from its sealed file, and the sealed file itself. OpenCode 2's first messages are also read once
 //! in each media mode, because pictures and results look different in each. `neutral-samples-v1` and
 //! `neutral-samples-v1.1` have the messages that go into the sealed form; the archive crate's tests
@@ -365,7 +365,7 @@ pub(super) async fn closed(chat: &Chat, count: usize) -> Vec<ClosedMessage> {
 
 #[tokio::test]
 async fn a_chat_reads_the_same_from_its_harness_and_from_its_sealed_file() {
-    let samples = Samples::of("test-vectors", "sealed-pairs-v1.2");
+    let samples = Samples::of("test-vectors", "sealed-pairs-v1.3");
     let mut found = BTreeMap::<String, Vec<&str>>::new();
     for harness in [OPENCODE2, PI, CLAUDE_CODE, ANTIGRAVITY] {
         let chat = chat_with_a_dispatched_call(harness, true).await;
@@ -484,26 +484,24 @@ fn sample(message: &ClosedMessage) -> Value {
 
 #[tokio::test]
 async fn the_messages_of_each_harness_are_the_ones_the_storage_tests_use() {
-    let samples = Samples::of(
-        "../thalamus-harness-archive/test-vectors",
-        "neutral-samples-v1",
-    );
-    for harness in [OPENCODE2, PI, CLAUDE_CODE, ANTIGRAVITY] {
+    let samples = |set| Samples::of("../thalamus-harness-archive/test-vectors", set);
+    for (harness, set) in [
+        (OPENCODE2, "neutral-samples-v1"),
+        (PI, "neutral-samples-v1"),
+        (CLAUDE_CODE, "neutral-samples-v1.2"),
+        (ANTIGRAVITY, "neutral-samples-v1"),
+    ] {
         let chat = chat_with_one_in_use(harness).await;
         let count = chat.entries().await.len() - 1;
         let messages = closed(&chat, count).await;
         let messages: Vec<_> = messages.iter().map(sample).collect();
-        samples.keep(&format!("{harness}-full/messages.json"), &json!(messages));
+        samples(set).keep(&format!("{harness}-full/messages.json"), &json!(messages));
     }
     let messages = closed(&lost_numbers().await, 8).await;
     let messages: Vec<_> = messages.iter().map(sample).collect();
-    samples.keep("opencode2-lost-numbers/messages.json", &json!(messages));
+    samples("neutral-samples-v1").keep("opencode2-lost-numbers/messages.json", &json!(messages));
 
     // Pi's chat once more, whose first result the runner cut for the model.
-    let samples = Samples::of(
-        "../thalamus-harness-archive/test-vectors",
-        "neutral-samples-v1.1",
-    );
     let chat = chat_with_one_in_use(PI).await;
     chat.runner
         .store
@@ -514,7 +512,7 @@ async fn the_messages_of_each_harness_are_the_ones_the_storage_tests_use() {
     let count = chat.entries().await.len() - 1;
     let messages = closed(&chat, count).await;
     let messages: Vec<_> = messages.iter().map(sample).collect();
-    samples.keep("pi-cut/messages.json", &json!(messages));
+    samples("neutral-samples-v1.1").keep("pi-cut/messages.json", &json!(messages));
 }
 
 /// Eight messages with one number each. Those of the third to the fifth are lost: the stretch

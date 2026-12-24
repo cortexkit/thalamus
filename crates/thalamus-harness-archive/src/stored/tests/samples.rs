@@ -14,7 +14,11 @@ use serde::Deserialize;
 use super::*;
 use crate::Medium;
 
-const SETS: [&str; 2] = ["neutral-samples-v1", "neutral-samples-v1.1"];
+const SETS: [&str; 3] = [
+    "neutral-samples-v1",
+    "neutral-samples-v1.1",
+    "neutral-samples-v1.2",
+];
 
 #[derive(Deserialize)]
 struct Message {
@@ -102,7 +106,7 @@ fn chats() -> Vec<PathBuf> {
     let sets = SETS.map(|set| std::fs::read_dir(folder.join(set)).unwrap());
     let chats = sets.into_iter().flatten().map(|chat| chat.unwrap().path());
     let chats: Vec<_> = chats.filter(|chat| chat.is_dir()).collect();
-    assert_eq!(chats.len(), 6, "every recorded chat is there");
+    assert_eq!(chats.len(), 7, "every recorded chat is there");
     chats
 }
 
