@@ -5,7 +5,7 @@
 //! new messages. A pass derives frames from the harness data with read-only handles,
 //! never takes a session's lock, and runs on this task, not on any step or turn path:
 //! hosts only [`super::note`] a change, which never blocks.
-use super::cursor::{Cursor, Cursors, IdChanges, Position, Unconfirmed};
+use super::cursor::{Cursor, Cursors, IdChanges, Position};
 use super::door::{Digest, Door, DoorError, Offsets, Transport, OFFSETS_WATCH};
 use super::frame::Kind;
 use super::records::Edits;
@@ -193,6 +193,7 @@ pub struct Producer {
     pub stopped: Arc<Mutex<Option<String>>>,
     pub cover: Cover,
     pub discard: Option<super::discard::Service>,
+    pub bring_back: Option<super::bring_back::Service>,
 }
 
 type Waiter = tokio::sync::oneshot::Sender<Result<Digest, DoorError>>;
@@ -448,6 +449,7 @@ pub fn spawn(mut parts: Parts) -> Result<Producer, crate::Error> {
         stopped,
         cover: Cover(tx),
         discard: None,
+        bring_back: None,
     })
 }
 
@@ -1290,26 +1292,8 @@ impl Task {
                     )),
                 );
             };
-            let cursor = Cursor {
-                session_ref: head.session_ref.clone(),
-                container: self.naming.container(&head.session_ref),
-                harness: head.harness.clone(),
-                native_session: head.native.clone(),
-                host_version,
-                end: 0,
-                hash: super::hash::save(&super::hash::State::default()),
-                position: head.source.initial_position(),
-                unconfirmed: vec![Unconfirmed {
-                    end: 0,
-                    hash: super::hash::save(&super::hash::State::default()),
-                    position: head.source.initial_position(),
-                }],
-                cloud: 0,
-                covered: false,
-                first_fill_end: None,
-                partial: None,
-                retention: None,
-            };
+            let container = self.naming.container(&head.session_ref);
+            let cursor = Cursor::first(&head, container, host_version);
             if let Err(error) = self.cursors.create(&cursor) {
                 tracing::warn!(target: "agent_streams", session = %key, %error, "couldn't record a new stream");
                 return false;
@@ -1378,9 +1362,12 @@ impl Task {
             }
         };
         let mut frames = produced.frames;
-        if cursor.end == 0 && cursor.partial.is_none() {
+        let noted = if cursor.end == 0 && cursor.partial.is_none() {
             frames.insert(0, self.header(&cursor));
-        }
+            None
+        } else {
+            self.note_version(&head, &cursor, &mut frames).await
+        };
         let had_frames = !frames.is_empty();
         let started = cursor.end;
         let mut pending = self.streams.get_mut(key).expect("present").pending.take();
@@ -1415,6 +1402,12 @@ impl Task {
             stream.run_ended = false;
         }
         let moved = cursor.end != started;
+        if let Some((end, version)) = noted.filter(|(end, _)| *end <= cursor.end) {
+            if let Err(error) = super::version::remember(&self.export_journal.0, key, end, &version)
+            {
+                tracing::warn!(target: "agent_streams", session = %key, %error, "a noted server version will be noted again");
+            }
+        }
         let caught_up = outcome == Outcome::Done && produced.caught_up;
         let worked = self.settle(key, outcome) || moved;
         // A first fill covers once: when it is fully admitted, or its window is full.
@@ -1430,6 +1423,46 @@ impl Task {
             self.start_cover(key, final_cover, finish_fill);
         }
         worked || (had_frames && moved) || produced.progressed
+    }
+
+    /// Before a server of another version writes on, say so in the stream. Answers where the
+    /// note ends, and the version.
+    async fn note_version(
+        &self,
+        head: &Head,
+        cursor: &Cursor,
+        frames: &mut Vec<Out>,
+    ) -> Option<(u64, String)> {
+        let Position::Records { since_snapshot, .. } = &cursor.position else {
+            return None;
+        };
+        // A half sent frame goes on alone, and a snapshot starts the stream anew.
+        if cursor.partial.is_some() || frames.first().is_none_or(|first| first.snapshot) {
+            return None;
+        }
+        let version = self.hosts.version(head).await?;
+        let store = &self.export_journal.0;
+        if !super::version::needs_note(store, cursor, *since_snapshot, &version).ok()? {
+            return None;
+        }
+        let payload = super::version::note(&version);
+        let bytes = (super::frame::HEADER_LEN + payload.len()) as u64;
+        frames.insert(
+            0,
+            Out {
+                kind: Kind::RecordRemove,
+                payload,
+                after: cursor.position.clone(),
+                ids: IdChanges::default(),
+                snapshot: false,
+            },
+        );
+        for frame in frames {
+            if let Position::Records { since_snapshot, .. } = &mut frame.after {
+                *since_snapshot += bytes;
+            }
+        }
+        Some((cursor.end + bytes, version))
     }
 
     fn header(&self, cursor: &Cursor) -> Out {
@@ -1940,6 +1973,10 @@ impl Heads for RunnerHeads {
             }
             let mut heads = Vec::new();
             for (session_ref, updated) in rows {
+                // An empty chat must never overwrite or shorten its stream.
+                if runner.is_returning(&session_ref) {
+                    continue;
+                }
                 if let Some((at, head)) = cache.seen.get(&session_ref) {
                     if *at == updated {
                         heads.extend(head.clone());

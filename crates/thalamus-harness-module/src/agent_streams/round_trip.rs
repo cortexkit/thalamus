@@ -1280,3 +1280,60 @@ pub(crate) async fn check_move_cut(
         );
     }
 }
+
+/// Agents and Projects, which knows none of the chats.
+struct NoAgents;
+
+#[async_trait::async_trait]
+impl super::bring_back::Residence for NoAgents {
+    async fn residence(&self, _: &str) -> Result<Value, super::door::DoorError> {
+        Ok(json!({"state": "not_registered"}))
+    }
+}
+
+/// The policy of a chat without an agent whose starter asks for a backup.
+pub(crate) fn backed_up() -> Value {
+    json!({"keep":"forever", "archive_after_days":0, "backup":true, "request_dumps":false})
+}
+
+/// The chat's harness data are gone and only the cloud holds its stream, as on a new
+/// computer whose store came back from the backup. The chat refuses its callers, comes back
+/// by itself, and serves them again.
+pub(crate) async fn comes_back_by_itself(
+    runner: &Arc<Runner>,
+    binding: &crate::runner::Binding,
+    door: &Arc<StandInDoor>,
+    opencode2: Option<Arc<dyn ImportHost>>,
+) {
+    let reference = binding.session_ref().unwrap();
+    let store = runner.move_store_for_test();
+    door.keep_only_in_cloud(&reference);
+    assert!(super::bring_back::prepare(&store, true).unwrap());
+    runner.close_returning_for_test();
+    let read = json!({"method":"session.read", "params":{}}).to_string();
+    let refused = Box::pin(runner.dispatch(binding, read.as_bytes())).await;
+    assert_eq!(refused.unwrap_err().code, "session_restoring");
+
+    let restorer = Restorer::new(store.clone(), door.clone(), runner, opencode2)
+        .unwrap()
+        .with_move_cursors(store.clone())
+        .unwrap();
+    let service = super::bring_back::Service::start(
+        store,
+        door.clone(),
+        Arc::new(NoAgents),
+        Arc::new(restorer),
+        runner,
+    );
+    let back = async {
+        while runner.is_returning(&reference) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    if tokio::time::timeout(Duration::from_secs(120), back)
+        .await
+        .is_err()
+    {
+        panic!("not back: {:?}", service.status.lock().unwrap());
+    }
+}

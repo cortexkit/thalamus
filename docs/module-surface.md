@@ -158,6 +158,59 @@ background backup pacing and logs `head backup first-fill progress` per head wit
 `complete=true` once the first fill is covered. It does not copy or rename the old
 containers. See the [rollback note](deploy-and-rollback.md#agent-moves-and-backup-backfill).
 
+Which sessions are streamed, on OpenCode 2, Pi, Claude Code and Antigravity:
+
+- an agent's own chat, whatever its policy says;
+- any other session whose starter's `retention_policy` says `backup: true`. The policy is
+  accepted by the same check; `backup: true` on another harness is refused
+  `backup_unsupported`.
+
+The stream of a session without an agent ends with the session. Once the session was
+released or has expired and is erased here, the module discards its container
+(`session.discard`), at once and without asking Agents and Projects. The discard is owed in
+the store and repeated until Engram takes it. An agent's stream is discarded only after
+Agents and Projects has confirmed twice that the agent is deleted.
+
+An OpenCode 2 stream names the server version that began it. When another version writes
+on, the stream says so in a `record_remove` frame without ids that holds `host_version`.
+
+#### Chats that come back after a restore
+
+A start that finds its store restored lists the streamed sessions whose harness data are
+missing (`harness_runner_bring_back`) and brings them back in the background, one at a time,
+the most recently used first. A session that somebody calls goes ahead. An ordinary start
+lists nothing. A session that was released, has expired, went to another computer or goes on
+in another session is left out.
+
+Until its data are back, a session refuses every operation except `role.describe`,
+`session.send_status` and `session.release`, nothing of it is recovered, and its stream isn't
+written:
+
+| Code | Meaning |
+|---|---|
+| `session_restoring` | It is being brought back, or waits. Repeat the call after `detail.retry_after_ms`. The message is written for the person: "This chat is being brought back from the backup." |
+| `session_held_elsewhere` | It is in use on another computer, which the message names if it is known. It isn't brought back here while that is so. |
+| `session_not_backed_up` | Its data are missing and the backup doesn't hold them. It isn't tried again. |
+
+Before a session is brought back the module asks two questions. `agent.session_residence` of
+Agents and Projects must answer `here`, `not_registered`, or `unclaimed` at epoch 0. While it
+answers `moving`, a move or a restore out of the archive brings the data, and this one waits.
+If it gives no answer, only an agent's own chat waits. Then Engram's `session.status` must
+answer `this_computer`, or `free` without `inUse`. A place that the module doesn't know counts
+as another computer. An Engram without this operation is asked with an empty write at an
+offset that no stream has. That finds a chat that this computer handed over, but on a
+computer that never held the chat it can't tell that the chat is in use elsewhere.
+
+The work for one session is that of `agent_streams.restore` below. An OpenCode 2 stream goes
+only to a server that isn't older than the newest version that wrote it
+(`agent_stream_host_version_differs`). After the import every message must be readable in the
+server's database, otherwise the import is taken back (`agent_stream_import_incomplete`). A
+stream that gives nothing is refused (`agent_stream_empty`), never rebuilt as an empty chat.
+While Engram, the network or a server is away the module waits. After any other failure it
+tries again after a minute, and the pause doubles up to six hours. Health has the component
+`chats_from_backup`: its reason names the sessions that failed, and `chats` counts those that
+wait and names those that are in use elsewhere or not backed up.
+
 ### 2.1 Configuration
 
 The module reads two files at start: user settings choose how it runs, and the

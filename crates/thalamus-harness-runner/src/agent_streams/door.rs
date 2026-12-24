@@ -62,6 +62,16 @@ impl DoorError {
         self.detail.as_ref()?.get(field)?.as_u64()
     }
 
+    /// Whether the service doesn't know the operation, as an older one answers.
+    pub fn is_unknown_operation(&self) -> bool {
+        let names_service = || {
+            let detail = self.detail.as_ref();
+            detail.is_some_and(|detail| detail["service"].is_string())
+        };
+        ["unknown_method", "unknown_operation"].contains(&self.code.as_str())
+            || (self.code == "invalid_request" && names_service())
+    }
+
     /// What Engram's table says to do after `method` was refused this way.
     pub fn next(&self, method: &str) -> Next {
         refusals::next(method, &self.code)
@@ -116,6 +126,49 @@ impl Offsets {
             self.durable_offset
         }
     }
+}
+
+/// Who may write a chat's stream, from `session.status`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// This computer holds the stream.
+    ThisComputer,
+    /// The cloud holds it, and this computer may go on with it.
+    Free,
+    /// A different computer of the person holds it.
+    AnotherComputer,
+    /// It was moved or archived, and nobody has written since.
+    MovedAway,
+    /// Neither this computer nor the cloud has it.
+    None,
+    /// It can't be told now.
+    Unavailable,
+}
+
+impl<'de> Deserialize<'de> for Place {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        Ok(match String::deserialize(from)?.as_str() {
+            "this_computer" => Self::ThisComputer,
+            "free" => Self::Free,
+            "moved_away" => Self::MovedAway,
+            "none" => Self::None,
+            "unavailable" => Self::Unavailable,
+            // What isn't known must not bring a chat back a second time.
+            _ => Self::AnotherComputer,
+        })
+    }
+}
+
+/// `session.status`'s answer.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    pub place: Place,
+    /// The last holder's claim still runs.
+    #[serde(default)]
+    pub in_use: bool,
+    #[serde(default)]
+    pub computer_name: Option<String>,
 }
 
 /// `session.digest`'s answer: SHA-256 over `[0, end)`, and the committed trim floor with
@@ -242,6 +295,13 @@ impl<T: Transport + ?Sized> Door<T> {
             .call("session.offsets", json!({"sessionRef": container}))
             .await?;
         checked("session.offsets", offsets)
+    }
+
+    /// Who may write the stream in `container`. Writes nothing and takes nothing over. For a
+    /// container that this computer never held, it asks the cloud.
+    pub async fn place(&self, container: &str) -> Result<Status, DoorError> {
+        self.call("session.status", json!({"sessionRef": container}))
+            .await
     }
 
     pub async fn discard(&self, container: &str) -> Result<u64, DoorError> {

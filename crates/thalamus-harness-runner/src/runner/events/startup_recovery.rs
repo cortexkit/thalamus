@@ -3,10 +3,11 @@
 //! takes new sends.
 use super::*;
 
-/// The recovery failure reason for a session frozen by a move still in progress.
+/// The recovery failure reason for a session frozen by a move still in progress, or whose
+/// harness data are still being brought back.
 const MOVE_IN_PROGRESS: &str = "session_moving";
 
-/// Whether recovery failed only because the session's move is still in progress.
+/// Whether recovery failed only because it has to wait for that.
 fn moving(error: &Error) -> bool {
     error
         .downcast_ref::<crate::runner::recovery::Failure>()
@@ -116,7 +117,7 @@ impl Runner {
                 self.defer_recovery(&session_ref, &error);
                 if moving(&error) {
                     tracing::debug!(target: "runner", session_ref = %session_ref,
-                        "session recovery waits for the session's move to end");
+                        "session recovery waits for the session's move, or for its harness data");
                 } else {
                     tracing::warn!(target: "runner", reason = "session_recovery_failed", session_ref = %session_ref, error = %error, "session recovery will retry from the watcher");
                 }
@@ -128,6 +129,22 @@ impl Runner {
             self.recovery_changed.notify_waiters();
         }
         Ok(tried)
+    }
+
+    /// Recover a session whose harness data came back, without the pause that its earlier
+    /// tries earned. A scan that is still to come takes the session anyway.
+    pub(in crate::runner) fn recover_again(&self, session_ref: &str) {
+        {
+            let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
+            if state.scan != RecoveryScan::Complete {
+                return;
+            }
+            state.pending.insert(session_ref.to_owned());
+            state.retries.remove(session_ref);
+        }
+        self.recovery_changed.notify_waiters();
+        self.recovery_priority.notify_one();
+        self.wake.notify_one();
     }
 
     /// Intake can add message records while recovery reads the host without the session
@@ -157,7 +174,8 @@ impl Runner {
         }
         // A move still in progress freezes the session, and the freeze refuses every
         // write recovery would make, so nothing is read or tried until the move ends.
-        // The retry stays pending; an aborted move resumes the session at it.
+        // The retry stays pending; an aborted move resumes the session at it. So does a
+        // chat whose harness data are still being brought back.
         if self.has_moving_index(session_ref) {
             return Err(Box::new(crate::runner::recovery::Failure::transient(
                 MOVE_IN_PROGRESS,

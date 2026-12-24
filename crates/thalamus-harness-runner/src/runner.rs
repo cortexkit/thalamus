@@ -104,6 +104,7 @@ pub mod recovery_reads;
 pub mod request_rides;
 pub mod restored;
 pub mod retention;
+mod returning;
 mod rich_ui;
 pub mod routing;
 pub mod run_params;
@@ -2600,6 +2601,8 @@ pub struct Runner {
     pub wake: Arc<tokio::sync::Notify>,
     pub(crate) stream_discard_wake: Arc<tokio::sync::Notify>,
     pub(crate) stream_discard_watch_wake: Arc<tokio::sync::Notify>,
+    /// The chats without harness data that somebody asked for ([`returning`]).
+    returning: returning::Asked,
     clock: Clock,
     /// Set by a module start, and empty for an offline command ([`steady_clock`]).
     steady_clock: std::sync::OnceLock<steady_clock::SteadyClock>,
@@ -3098,6 +3101,7 @@ impl Runner {
             wake,
             stream_discard_wake: Arc::default(),
             stream_discard_watch_wake: Arc::default(),
+            returning: Default::default(),
             clock,
             steady_clock: Default::default(),
             compaction: std::sync::RwLock::new(None),
@@ -3801,6 +3805,7 @@ impl Runner {
         if let Ok(reference) = binding.session_ref() {
             self.check_left(&reference, method)?;
         }
+        self.check_returning(binding, method)?;
         self.check_move_operation(binding, method)?;
         // A compaction provider's own route carries only its three ops, admitted to the
         // session's provider alone (compaction contract W2.5).

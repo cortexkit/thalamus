@@ -168,8 +168,38 @@ impl Resolver for SubcDoor {
         token: Option<String>,
         notices: tokio::sync::mpsc::Sender<Value>,
     ) -> Result<(), DoorError> {
-        let method = "agent.fleet_identity_watch";
         let params = token.map_or_else(|| json!({}), |token| json!({"token":token}));
+        self.watch_entorhinal("agent.fleet_identity_watch", params, notices)
+            .await
+    }
+}
+
+#[async_trait::async_trait]
+impl super::bring_back::Residence for SubcDoor {
+    async fn residence(&self, session: &str) -> Result<Value, DoorError> {
+        let params = json!({"runner": crate::MODULE_ID, "session": session});
+        self.entorhinal("agent.session_residence", params).await
+    }
+
+    async fn watch(&self, changed: &tokio::sync::Notify) -> Result<(), DoorError> {
+        let (notices, mut heard) = tokio::sync::mpsc::channel(1);
+        let watch = self.watch_entorhinal("agent.where_watch", json!({}), notices);
+        let hear = async {
+            while heard.recv().await.is_some() {
+                changed.notify_one();
+            }
+        };
+        tokio::join!(watch, hear).0
+    }
+}
+
+impl SubcDoor {
+    async fn watch_entorhinal(
+        &self,
+        method: &str,
+        params: Value,
+        notices: tokio::sync::mpsc::Sender<Value>,
+    ) -> Result<(), DoorError> {
         let body = json!({"method":method, "params":params})
             .to_string()
             .into_bytes();

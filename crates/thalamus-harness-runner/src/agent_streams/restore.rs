@@ -5,6 +5,7 @@ use super::door::{Digest, Door, DoorError, Transport, PAYLOAD_CAP};
 use super::frame::{self, Decoder, Frame, Kind};
 use super::hash;
 use super::sources::{Source, SourceError};
+use super::version;
 use super::writer::{Outcome, Writer};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -131,6 +132,91 @@ impl FrameRead {
     }
 }
 
+/// Read a whole backed-up stream, also one that this computer never held, and hand each
+/// decoded frame to `sink`.
+///
+/// Only `session.read` reaches the cloud's copy. `session.digest` answers from what this
+/// computer holds: on a new computer that is an empty stream, though the cloud has the chat.
+/// So the page read says where the stream ends, and the digest is compared where this
+/// computer has one for the same end. A stream without a byte is refused: it must never
+/// pass for a chat without messages.
+async fn read_backup<T: Transport + ?Sized>(
+    door: &Door<T>,
+    container: &str,
+    mut sink: impl FnMut(Frame) -> Result<(), String>,
+) -> Result<(), Outcome> {
+    let local = stream_digest(door, container).await?;
+    let mut state = Some(hash::State::default());
+    let mut at = 0;
+    if local.end > 0 {
+        at = local.floor;
+        state = hash::from_midstate(&local.midstate, local.floor).ok();
+    }
+    let mut decoder = Decoder::new(at);
+    let mut end = None;
+    let mut read = false;
+    let end = loop {
+        let page = match door.read(container, at, PAYLOAD_CAP as u64).await {
+            Ok(page) => page,
+            Err(error) if error.code == "below_floor" && !read => {
+                let Some(floor) = error.detail_u64("floor").filter(|floor| *floor > at) else {
+                    return Err(Outcome::refused("session.read", error));
+                };
+                at = floor;
+                state = None;
+                decoder = Decoder::new(at);
+                continue;
+            }
+            Err(error) => return Err(Outcome::refused("session.read", error)),
+        };
+        if *end.get_or_insert(page.stream_end) != page.stream_end {
+            return Err(Outcome::Retry(DoorError::new(
+                "unavailable",
+                "the stream changed while it was read back",
+            )));
+        }
+        read |= !page.bytes.is_empty();
+        let frames = decoder
+            .feed(&page.bytes)
+            .map_err(|error| Outcome::stop(error.code(), error.to_string()))?;
+        for frame in frames {
+            sink(frame).map_err(|why| Outcome::stop("agent_stream_replay_refused", why))?;
+        }
+        if let Some(state) = &mut state {
+            state.update(&page.bytes);
+        }
+        at = page.end_offset;
+        if at >= page.stream_end {
+            break page.stream_end;
+        }
+        tokio::task::yield_now().await;
+    };
+    if !read {
+        return Err(if end > 0 {
+            Outcome::stop(DISCARDED, "the backup of this chat was deleted")
+        } else {
+            Outcome::stop(EMPTY, "the backup gives no byte of this chat")
+        });
+    }
+    decoder
+        .finish()
+        .map_err(|error| Outcome::stop(error.code(), error.to_string()))?;
+    let Some(state) = state else { return Ok(()) };
+    match door.digest(container, Some(at)).await {
+        Ok(digest) if digest.digest != state.hex() => Err(Outcome::stop(
+            "agent_stream_read_digest_mismatch",
+            format!("the bytes read through {at} don't match Engram's digest"),
+        )),
+        // This computer's part of the stream ends elsewhere, so it has nothing to compare.
+        _ => Ok(()),
+    }
+}
+
+/// A stream that gives nothing. It can be one that this computer can't read now.
+const EMPTY: &str = "agent_stream_empty";
+/// A stream that held something and was emptied for good.
+const DISCARDED: &str = "agent_stream_discarded";
+
 /// What a stream's frames rebuild.
 #[derive(Debug, Default)]
 pub struct Replay {
@@ -146,16 +232,20 @@ pub struct Replay {
     pub blobs: BTreeSet<String>,
     /// Where the last snapshot frame started, if the stream holds one.
     pub snapshot_at: Option<u64>,
+    /// OpenCode 2: the newest server version that the stream says wrote it.
+    version: Option<String>,
 }
 
 impl Replay {
     pub fn apply(&mut self, frame: Frame) -> Result<(), String> {
         match frame.kind {
             Kind::Header => {
-                self.header = Some(
-                    serde_json::from_slice(&frame.payload)
-                        .map_err(|error| format!("header frame: {error}"))?,
-                )
+                let header: Value = serde_json::from_slice(&frame.payload)
+                    .map_err(|error| format!("header frame: {error}"))?;
+                if let Some(version) = header["host_version"].as_str() {
+                    self.wrote(version.to_owned());
+                }
+                self.header = Some(header);
             }
             Kind::SessionInfo => self.info = Some(frame.payload),
             Kind::RecordPut => {
@@ -163,6 +253,9 @@ impl Replay {
                 self.put(id, frame.payload);
             }
             Kind::RecordRemove => {
+                if let Some(version) = version::noted(&frame.payload) {
+                    self.wrote(version);
+                }
                 let gone: BTreeSet<String> = removed_ids(&frame)?.into_iter().collect();
                 self.records.retain(|(id, _)| !gone.contains(id));
                 self.reindex();
@@ -194,6 +287,10 @@ impl Replay {
             Kind::RunnerState => {}
         }
         Ok(())
+    }
+
+    fn wrote(&mut self, version: String) {
+        self.version = Some(version::newest(self.version.take(), version));
     }
 
     fn put(&mut self, id: String, payload: Vec<u8>) {
@@ -774,6 +871,40 @@ pub trait ImportHost: Send + Sync {
     /// `POST /api/experimental/session/import` with `body`, the request's JSON text, to
     /// the server whose state folder is `server`; the reply's `data`.
     async fn import(&self, server: &str, body: Vec<u8>) -> Result<Value, String>;
+    /// Start the server whose state folder is `server`, unless it runs.
+    async fn start(&self, server: &str) -> Result<(), String>;
+    /// Delete session `native`.
+    async fn remove(&self, server: &str, native: &str) -> Result<(), String>;
+}
+
+/// Why messages that the stream holds can't be read back from the server's database after an
+/// import, `None` when all of them can.
+fn lacking(
+    database: &std::path::Path,
+    native: &str,
+    records: &[(String, Vec<u8>)],
+) -> Result<Option<String>, crate::Error> {
+    let reader = crate::host_db::open_readonly(database)?;
+    let held: BTreeSet<String> = reader.read(|conn| {
+        let mut statement =
+            conn.prepare("SELECT id, data FROM session_message WHERE session_id=?1")?;
+        let mut rows = statement.query([native])?;
+        let mut held = BTreeSet::new();
+        while let Some(row) = rows.next()? {
+            let data: String = row.get(1)?;
+            if serde_json::from_str::<serde::de::IgnoredAny>(&data).is_ok() {
+                held.insert(row.get(0)?);
+            }
+        }
+        Ok(held)
+    })?;
+    let missing = records.iter().filter(|(id, _)| !held.contains(id)).count();
+    Ok((missing > 0).then(|| {
+        format!(
+            "{missing} of {} messages can't be read back after the import",
+            records.len()
+        )
+    }))
 }
 
 /// `agent_streams.restore`: rebuild the harness data of streamed sessions whose data is
@@ -799,6 +930,21 @@ pub trait RestoreHeads: Send + Sync {
     ) -> Result<Option<crate::agent_data::freeze::Activity>, (String, String)> {
         Ok(None)
     }
+
+    /// Whether an earlier import of the session was started and never found whole.
+    fn importing(&self, _session_ref: &str) -> Result<bool, crate::Error> {
+        Ok(false)
+    }
+
+    /// An import of the session starts now.
+    fn begin_import(&self, _session_ref: &str) -> Result<(), crate::Error> {
+        Ok(())
+    }
+
+    /// The session's harness data are there.
+    fn restored(&self, _session_ref: &str) -> Result<(), crate::Error> {
+        Ok(())
+    }
 }
 
 pub struct RunnerRecords(pub Weak<crate::runner::Runner>);
@@ -815,9 +961,32 @@ impl RestoreHeads for RunnerRecords {
             )
         })?;
         runner
-            .move_activity(session_ref, crate::agent_data::freeze::Work::Write)
+            .enter_return(session_ref)
             .map(Some)
             .map_err(|refusal| (refusal.code, refusal.message))
+    }
+
+    fn importing(&self, session_ref: &str) -> Result<bool, crate::Error> {
+        match self.0.upgrade() {
+            Some(runner) => super::bring_back::importing(runner.db(), session_ref),
+            None => Ok(false),
+        }
+    }
+
+    fn begin_import(&self, session_ref: &str) -> Result<(), crate::Error> {
+        match self.0.upgrade() {
+            Some(runner) => super::bring_back::begin_import(runner.db(), session_ref),
+            None => Ok(()),
+        }
+    }
+
+    fn restored(&self, session_ref: &str) -> Result<(), crate::Error> {
+        match self.0.upgrade() {
+            Some(runner) if runner.is_returning(session_ref) => {
+                super::bring_back::finish(runner.db(), &runner, session_ref)
+            }
+            _ => Ok(()),
+        }
     }
 
     fn head(&self, session_ref: &str) -> Option<super::producer::Head> {
@@ -832,6 +1001,25 @@ impl RestoreHeads for RunnerRecords {
             project_root: record.project_root.clone(),
             last_activity: record.last_activity,
         })
+    }
+}
+
+/// Why a chat couldn't be brought back.
+#[derive(Debug)]
+pub(super) struct Refused {
+    pub code: String,
+    pub message: String,
+    /// The backup gave nothing, and this computer knows of nothing that it should hold.
+    pub nothing_backed_up: bool,
+}
+
+impl Refused {
+    fn new(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            nothing_backed_up: false,
+        }
     }
 }
 
@@ -928,7 +1116,13 @@ impl Restorer {
                 Some(aside) => with(entry, "set_aside", json!(aside)),
                 None => entry,
             };
-            sessions.push(match self.one(&cursor, request.dry_run).await {
+            let mut restored = self.one(&cursor, request.dry_run).await;
+            if restored.is_ok() && !request.dry_run {
+                if let Err(error) = self.heads.restored(&cursor.session_ref) {
+                    restored = Err(("unavailable".into(), error.to_string()));
+                }
+            }
+            sessions.push(match restored {
                 Ok(action) => with(entry, "action", json!(action)),
                 Err((code, message)) => {
                     with(entry, "refused", json!({"code": code, "message": message}))
@@ -936,6 +1130,70 @@ impl Restorer {
             });
         }
         Ok(json!({"dry_run": request.dry_run, "sessions": sessions}))
+    }
+
+    /// The streams that may hold one chat, the best one first, also when this computer has no
+    /// cursor for any. The store can be older than the cloud: a legacy stream that it still
+    /// prefers may have been replaced and discarded since.
+    pub(super) fn streams(&self, session_ref: &str) -> Result<Vec<Cursor>, Refused> {
+        let unavailable = |error: crate::Error| Refused::new("unavailable", error.to_string());
+        let named = match &self.move_cursors {
+            Some(cursors) => cursors.load(session_ref).map_err(unavailable)?,
+            None => None,
+        };
+        let named = match named {
+            Some(cursor) if cursor.first_fill_end.is_some() => return Ok(vec![cursor]),
+            Some(cursor) => cursor,
+            None => {
+                let head = self.stream_head(session_ref)?;
+                let container = super::producer::move_container(session_ref);
+                Cursor::first(&head, container, version::UNKNOWN.into())
+            }
+        };
+        let legacy = self.cursors.load(session_ref).map_err(unavailable)?;
+        Ok(legacy.into_iter().chain([named]).collect())
+    }
+
+    fn stream_head(&self, session_ref: &str) -> Result<super::producer::Head, Refused> {
+        self.heads.head(session_ref).ok_or_else(|| {
+            Refused::new(
+                "agent_stream_no_session_record",
+                "the runner holds no record of where this session's data lives",
+            )
+        })
+    }
+
+    /// Bring one chat back from the first of its `streams` that holds something, as
+    /// [`Self::run`] does it.
+    pub(super) async fn bring_back(&self, streams: &[Cursor]) -> Result<(), Refused> {
+        let mut nothing = Refused::new(EMPTY, "the chat has no stream");
+        nothing.nothing_backed_up = true;
+        for cursor in streams {
+            match self.bring_back_from(cursor).await {
+                Err(refused) if refused.nothing_backed_up => nothing = refused,
+                done => return done,
+            }
+        }
+        Err(nothing)
+    }
+
+    async fn bring_back_from(&self, cursor: &Cursor) -> Result<(), Refused> {
+        let refuse = |(code, message): (String, String)| Refused::new(&code, message);
+        let head = self.stream_head(&cursor.session_ref)?;
+        if let Source::Records { server, .. } = &head.source {
+            let host = self.import_host().map_err(refuse)?;
+            host.start(server)
+                .await
+                .map_err(|why| refuse(("opencode2_unavailable".into(), why)))?;
+        }
+        match self.one(cursor, false).await {
+            Ok(_) => Ok(()),
+            Err((code, message)) => Err(Refused {
+                nothing_backed_up: code == DISCARDED || (code == EMPTY && cursor.end == 0),
+                code,
+                message,
+            }),
+        }
     }
 
     /// Earlier copies of the session's chat that a restore renamed. A restore never deletes
@@ -978,7 +1236,15 @@ impl Restorer {
                 .await?
             }
         };
-        if present {
+        let unavailable = |error: crate::Error| refuse("unavailable", error.to_string());
+        // Only an import can stop half way; a file or a database is put in its place whole.
+        let half = present
+            && matches!(head.source, Source::Records { .. })
+            && self
+                .heads
+                .importing(&cursor.session_ref)
+                .map_err(unavailable)?;
+        if present && !half {
             return Ok("present");
         }
         if dry_run {
@@ -992,17 +1258,25 @@ impl Restorer {
             return Ok("rebuilt");
         }
         let mut replay = Replay::default();
-        read_stream(&self.door, &cursor.container, |frame| replay.apply(frame))
+        read_backup(&self.door, &cursor.container, |frame| replay.apply(frame))
             .await
             .map_err(read_refusal)?;
         match &head.source {
             Source::Journal { .. } => unreachable!("written above"),
             Source::File { path } => {
+                if replay.file.is_empty() {
+                    return Err(refuse(EMPTY, "the backup holds no message of it".into()));
+                }
                 write_journal(path, |file| std::io::Write::write_all(file, &replay.file))
                     .map_err(|error| refuse("agent_stream_write_failed", error.to_string()))?;
             }
-            Source::Records { native, server, .. } => {
+            Source::Records {
+                native,
+                server,
+                database,
+            } => {
                 let host = self.import_host()?;
+                let records = std::mem::take(&mut replay.records);
                 if !replay.blobs.is_empty() {
                     return Err(refuse(
                         "agent_stream_blob_restore_unsupported",
@@ -1011,15 +1285,14 @@ impl Restorer {
                     ));
                 }
                 let streamed_version = replay
-                    .header
-                    .as_ref()
-                    .and_then(|header| header["host_version"].as_str().map(str::to_owned))
+                    .version
+                    .take()
                     .unwrap_or_else(|| cursor.host_version.clone());
                 let version = host
                     .version(server)
                     .await
                     .map_err(|why| refuse("opencode2_unavailable", why))?;
-                if version != streamed_version {
+                if !version::admits(&version, &streamed_version) {
                     return Err(refuse(
                         "agent_stream_host_version_differs",
                         format!("the stream was written by OpenCode {streamed_version}; this server is {version}"),
@@ -1031,8 +1304,33 @@ impl Restorer {
                         "the stream holds no session info".into(),
                     )
                 })?;
-                let body = import_body(info, &replay.records, &head.project_root)
+                let check = |records: Vec<(String, Vec<u8>)>| {
+                    let (database, native) = (database.clone(), native.clone());
+                    blocking(move || {
+                        let lacking = lacking(&database, &native, &records)
+                            .map_err(|error| ("unavailable".to_owned(), error.to_string()))?;
+                        Ok((lacking, records))
+                    })
+                };
+                let take_back = || async {
+                    host.remove(server, native)
+                        .await
+                        .map_err(|why| refuse("opencode2_unavailable", why))
+                };
+                let mut records = records;
+                if half {
+                    let (lacking, checked) = check(records).await?;
+                    if lacking.is_none() {
+                        return Ok("rebuilt");
+                    }
+                    take_back().await?;
+                    records = checked;
+                }
+                let body = import_body(info, &records, &head.project_root)
                     .map_err(|error| refuse("agent_stream_replay_refused", error.to_string()))?;
+                self.heads
+                    .begin_import(&cursor.session_ref)
+                    .map_err(unavailable)?;
                 let imported = host
                     .import(server, body)
                     .await
@@ -1042,6 +1340,11 @@ impl Restorer {
                         "opencode2_import_refused",
                         format!("the import answered {imported}"),
                     ));
+                }
+                if let (Some(why), _) = check(records).await? {
+                    // Nobody may go on in half a chat.
+                    take_back().await?;
+                    return Err(refuse("agent_stream_import_incomplete", why));
                 }
             }
         }
@@ -1074,7 +1377,7 @@ impl Restorer {
         })
         .await?;
         let mut info = None;
-        read_stream(&self.door, &cursor.container, |frame| {
+        read_backup(&self.door, &cursor.container, |frame| {
             write::take(&mut records, &mut info, frame).map_err(|error| error.message)
         })
         .await

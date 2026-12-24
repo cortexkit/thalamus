@@ -68,6 +68,10 @@ mod held_hosts;
 #[path = "restart_survival_real/daemon_shutdown.rs"]
 mod daemon_shutdown;
 
+#[cfg(feature = "real-engram")]
+#[path = "restart_survival_real/real_engram.rs"]
+mod real_engram;
+
 #[cfg(target_os = "macos")]
 #[path = "restart_survival_real/fleet.rs"]
 mod staging_fleet;
@@ -308,9 +312,8 @@ impl Rig {
         env.insert("HOME".into(), json!(root.join("home")));
         env.insert("XDG_CONFIG_HOME".into(), json!(root.join("config")));
         env.insert("PATH".into(), json!(std::env::var("PATH").unwrap()));
-        std::fs::write(
-            root.join("config/cortexkit/subc.jsonc"),
-            serde_json::to_vec_pretty(&json!({
+        #[cfg_attr(not(feature = "real-engram"), allow(unused_mut))]
+        let mut daemon_config = json!({
                 "version": 1,
                 "storage": {"backend": "sqlite", "data_home": root.join("data")},
                 "modules": {MODULE_ID: {
@@ -327,8 +330,14 @@ impl Rig {
                     "program": fixture_exe, "reserved": true,
                     "env": {"FIXTURE_EVIDENCE": root.join("scope-owner.json"), "FIXTURE_WORKDIR": root.join("work-demo"), "FIXTURE_HEAD_PLAN": head_plan},
                 }},
-            }))
-            .unwrap(),
+        });
+        #[cfg(feature = "real-engram")]
+        {
+            daemon_config["modules"]["engram"] = real_engram::module(&root);
+        }
+        std::fs::write(
+            root.join("config/cortexkit/subc.jsonc"),
+            serde_json::to_vec_pretty(&daemon_config).unwrap(),
         )
         .unwrap();
         let rig = Self {

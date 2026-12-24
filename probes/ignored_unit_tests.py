@@ -634,6 +634,7 @@ LOCAL_HOST_BINARY = {
     # deleted and rebuilt from the stream, and its next model request byte for byte the
     # one sent before; and an OpenCode 2 turn that completes while the door answers nothing.
     "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_session_is_rebuilt_exactly_from_its_stream",
+    "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_quick_session_comes_back_by_itself",
     "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_a_turn_never_waits_on_a_stalled_stream",
     "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_agent_data_freeze_blocks_send_until_abort",
     "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_moves_between_servers_and_renders_the_same_next_request",
@@ -674,6 +675,7 @@ LOCAL_HOST_BINARY = {
     # is accepted.
     "thalamus-harness-module pi_head::open::tests::intake::real_pi_a_call_closed_without_a_result_is_served_as_an_error_and_can_be_cut",
     "thalamus-harness-module runner::tests_claude_code_real::agent_streams::real_claude_code_session_file_is_rebuilt_exactly_from_its_stream",
+    "thalamus-harness-module runner::tests_claude_code_real::agent_streams::real_claude_code_quick_session_comes_back_by_itself",
     # A GPT session admits a plan offering apply_patch and write but no edit. Its
     # apply_patch call runs in the module, and the model gets the result without a prompt.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_plan_without_edit_runs_its_apply_patch",

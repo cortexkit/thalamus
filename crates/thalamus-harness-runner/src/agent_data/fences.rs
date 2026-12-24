@@ -67,7 +67,8 @@ pub(crate) fn install(conn: &Connection, cut: &str) -> rusqlite::Result<()> {
          ('runner_move_freeze','runner_move_receive','harness_runner_stream_discard',
            'harness_runner_agent_stream','harness_runner_agent_stream_id',
           'harness_runner_move_stream','harness_runner_move_stream_id',
-          'harness_runner_journal_position')",
+          'harness_runner_journal_position','harness_runner_bring_back',
+          'harness_runner_stream_version')",
         )?
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;

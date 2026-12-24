@@ -521,6 +521,7 @@ impl Worker {
                 "harness_runner_move_stream",
                 "harness_runner_move_stream_id",
                 "harness_runner_journal_position",
+                "harness_runner_stream_version",
             ] {
                 tx.execute(
                     &format!("DELETE FROM {table} WHERE session_ref=?1"),

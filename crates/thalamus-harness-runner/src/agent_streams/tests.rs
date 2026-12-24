@@ -9,7 +9,7 @@ use super::restore::Replay;
 use super::sources::Source;
 use super::stand_in::StandInDoor;
 use super::*;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::time::Duration;
 
 /// The sessions a test streams, changed as it goes.
@@ -2307,4 +2307,198 @@ async fn a_steady_records_pass_only_reads_digests_for_rows_under_review() {
         expected_bytes - removed_bytes
     );
     assert_eq!(index.byte_total_scans.load(Ordering::Relaxed), 0);
+}
+
+/// An OpenCode 2 server that takes imports into the rig's database.
+struct Server {
+    database: std::path::PathBuf,
+    version: Mutex<String>,
+    /// How many of the last messages of an import it loses.
+    loses: std::sync::atomic::AtomicUsize,
+    /// An import was started and never found whole, as the store's list says.
+    importing: std::sync::atomic::AtomicBool,
+    heads: Arc<FixedHeads>,
+}
+
+impl Server {
+    fn open(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(&self.database).unwrap()
+    }
+
+    fn ids(&self) -> Vec<String> {
+        let db = self.open();
+        let mut statement = db
+            .prepare("SELECT id FROM session_message ORDER BY seq")
+            .unwrap();
+        let ids = statement.query_map([], |row| row.get(0)).unwrap();
+        ids.collect::<Result<_, _>>().unwrap()
+    }
+}
+
+#[async_trait::async_trait]
+impl restore::ImportHost for Server {
+    async fn holds(&self, _server: &str, _native: &str) -> Result<bool, String> {
+        Ok(!self.ids().is_empty())
+    }
+    async fn version(&self, _server: &str) -> Result<String, String> {
+        Ok(self.version.lock().unwrap().clone())
+    }
+    async fn import(&self, _server: &str, body: Vec<u8>) -> Result<Value, String> {
+        assert!(
+            self.ids().is_empty(),
+            "what a stop left is taken back first"
+        );
+        assert!(self.importing.load(std::sync::atomic::Ordering::SeqCst));
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        let loses = self.loses.swap(0, std::sync::atomic::Ordering::SeqCst);
+        let db = Database(self.open());
+        for (seq, message) in messages[..messages.len() - loses].iter().enumerate() {
+            let text = |member: &str| message[member].as_str().unwrap().to_owned();
+            let (seq, data) = (seq as i64 + 1, message.to_string());
+            db.put(&text("id"), &text("type"), seq, seq, &data);
+        }
+        Ok(json!({"id": body["info"]["id"]}))
+    }
+    async fn start(&self, _server: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn remove(&self, _server: &str, native: &str) -> Result<(), String> {
+        let gone = "DELETE FROM session_message WHERE session_id=?1";
+        self.open().execute(gone, [native]).unwrap();
+        Ok(())
+    }
+}
+
+impl restore::RestoreHeads for Server {
+    fn head(&self, session_ref: &str) -> Option<Head> {
+        restore::RestoreHeads::head(self.heads.as_ref(), session_ref)
+    }
+    fn importing(&self, _: &str) -> Result<bool, crate::Error> {
+        Ok(self.importing.load(std::sync::atomic::Ordering::SeqCst))
+    }
+    fn begin_import(&self, _: &str) -> Result<(), crate::Error> {
+        self.importing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+fn server(rig: &Rig, version: &str) -> (Arc<Server>, Restorer) {
+    let server = Arc::new(Server {
+        database: rig.dir.path().join("opencode.db"),
+        version: Mutex::new(version.into()),
+        loses: Default::default(),
+        importing: Default::default(),
+        heads: rig.heads.clone(),
+    });
+    let restorer = Restorer {
+        door: Door::new(rig.door.clone() as Arc<dyn Transport>),
+        cursors: Arc::new(cursor::Cursors::open(rig.store.clone()).unwrap()),
+        move_cursors: None,
+        heads: server.clone(),
+        journals: None,
+        opencode2: Some(server.clone()),
+    }
+    .with_move_cursors(rig.store.clone())
+    .unwrap();
+    (server, restorer)
+}
+
+const TEXT: &str = r#"{"time":{"created":1,"completed":1},"text":"hello"}"#;
+
+/// OpenCode's import isn't known to be all or nothing, so nobody goes on in half a chat.
+#[tokio::test]
+async fn half_an_import_is_taken_back_and_made_whole() {
+    let (rig, db) = record_rig_with(StandInDoor::uploading(), MOVE_HEAD);
+    for seq in 1..=3 {
+        db.put(&format!("msg_{seq}"), "user", seq, seq, TEXT);
+    }
+    let naming = ContainerNaming::SessionRef;
+    let mut driver = rig.driver_with_naming(rig.door.clone(), pacing(), false, naming);
+    driver.settle().await;
+    drop(driver);
+    let whole = ["msg_1", "msg_2", "msg_3"];
+    let (server, restorer) = server(&rig, "test-1");
+    let streams = restorer.streams(MOVE_HEAD).unwrap();
+
+    // A stop in the middle of the import left two messages.
+    db.0.execute("DELETE FROM session_message WHERE seq=3", [])
+        .unwrap();
+    server
+        .importing
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    restorer.bring_back(&streams).await.unwrap();
+    assert_eq!(server.ids(), whole);
+    // A stop after a whole import leaves nothing to do.
+    restorer.bring_back(&streams).await.unwrap();
+    assert_eq!(server.ids(), whole);
+
+    db.0.execute("DELETE FROM session_message", []).unwrap();
+    server.loses.store(1, std::sync::atomic::Ordering::SeqCst);
+    let refused = restorer.bring_back(&streams).await.unwrap_err();
+    assert_eq!(refused.code, "agent_stream_import_incomplete");
+    assert!(server.ids().is_empty(), "half a chat was left");
+    restorer.bring_back(&streams).await.unwrap();
+    assert_eq!(server.ids(), whole);
+}
+
+struct Versioned(Arc<FixedHosts>, Mutex<&'static str>);
+
+#[async_trait::async_trait]
+impl Hosts for Versioned {
+    async fn session_info(&self, server: &str, native: &str) -> Result<Option<Vec<u8>>, String> {
+        self.0.session_info(server, native).await
+    }
+    async fn version(&self, _: &Head) -> Option<String> {
+        Some((*self.1.lock().unwrap()).into())
+    }
+}
+
+/// A chat begun under one OpenCode version and written on by newer ones goes only to a
+/// server that is at least as new as the last of them.
+#[tokio::test]
+async fn a_stream_says_which_server_version_wrote_it_last() {
+    let (rig, db) = record_rig_with(StandInDoor::uploading(), MOVE_HEAD);
+    let hosts = Arc::new(Versioned(rig.hosts.clone(), Mutex::new("2.6.1")));
+    let notes = || {
+        let (floor, bytes) = rig.door.stream(MOVE_HEAD);
+        let frames = Decoder::new(floor).feed(&bytes).unwrap();
+        let notes = frames
+            .iter()
+            .filter(|frame| frame.kind == Kind::RecordRemove);
+        notes
+            .filter_map(|frame| version::noted(&frame.payload))
+            .collect::<Vec<_>>()
+    };
+    for (seq, version) in ["2.6.1", "2.6.1", "2.6.7", "2.6.7"].into_iter().enumerate() {
+        *hosts.1.lock().unwrap() = version;
+        let seq = seq as i64 + 1;
+        db.put(&format!("msg_{seq}"), "user", seq, seq, TEXT);
+        // Each time a new start, which knows of the earlier note from the store.
+        let parts = rig.parts(
+            rig.door.clone(),
+            pacing(),
+            false,
+            ContainerNaming::SessionRef,
+        );
+        let mut driver = Driver::new(Parts {
+            hosts: hosts.clone(),
+            ..parts
+        })
+        .unwrap();
+        driver.settle().await;
+        assert_eq!(driver.stopped(MOVE_HEAD), None);
+    }
+    assert_eq!(notes(), ["2.6.7"]);
+
+    db.0.execute("DELETE FROM session_message", []).unwrap();
+    let (server, restorer) = server(&rig, "2.6.4");
+    let streams = restorer.streams(MOVE_HEAD).unwrap();
+    let refused = restorer.bring_back(&streams).await.unwrap_err();
+    assert_eq!(refused.code, "agent_stream_host_version_differs");
+    assert!(server.ids().is_empty());
+    *server.version.lock().unwrap() = "2.7.0".into();
+    restorer.bring_back(&streams).await.unwrap();
+    assert_eq!(server.ids(), ["msg_1", "msg_2", "msg_3", "msg_4"]);
 }

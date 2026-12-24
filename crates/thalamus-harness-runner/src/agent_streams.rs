@@ -12,6 +12,7 @@
 //! turn path, never holds a session's lock across an Engram call, and reads harness data
 //! with its own read-only handles. The module starts it once for all of them; it backs
 //! off when Engram's door is unavailable.
+pub mod bring_back;
 pub mod cursor;
 pub mod discard;
 pub mod door;
@@ -31,6 +32,7 @@ pub(crate) use runner_state::measure_runner_state_append;
 pub mod sources;
 #[cfg(any(test, feature = "test-support", feature = "test-seams"))]
 pub mod stand_in;
+mod version;
 pub(crate) mod writer;
 
 #[cfg(test)]

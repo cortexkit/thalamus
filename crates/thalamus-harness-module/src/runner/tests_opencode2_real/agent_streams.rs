@@ -980,3 +980,63 @@ async fn real_opencode2_a_turn_never_waits_on_a_stalled_stream() {
     );
     rig.running.shutdown().await;
 }
+
+/// A quick session on a real OpenCode 2 server whose starter asked for a backup. The server
+/// loses it, it comes back by itself, and its next request is byte for byte the one it would
+/// have sent without the loss.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_quick_session_comes_back_by_itself() {
+    use crate::agent_streams::round_trip::{backed_up, comes_back_by_itself};
+
+    let rig = rig("comes-back-opencode2").await;
+    let binding = rig.binding("ses_quick");
+    let reference = binding.session_ref().unwrap();
+    for (send, prompt) in [("t1", "Say hello."), ("t2", "TOOL_TURN Run the probe.")] {
+        let mut params = json!({"prompt": prompt, "send_id": send});
+        if send == "t1" {
+            params["model"] = model();
+            params["plan"] = plan(&["aft", "prefrontal-core"]);
+            params["retention_policy"] = backed_up();
+        }
+        let done = rig.turn(&binding, params).await;
+        assert_eq!(done["state"], "completed", "{done}");
+    }
+    let record = rig.runner.session(&reference).unwrap().unwrap();
+    assert!(!crate::agent_streams::is_agent_head(&record));
+    let native = native(&rig, &reference);
+    let host = rig.running.host().clone();
+    let mut streaming = Streaming::start(
+        Listed::new(&rig.runner, &[&reference]),
+        Arc::new(LiveHosts {
+            opencode2: Some(host.clone()),
+            claude_code_version: None,
+            journals: None,
+        }),
+    );
+    streaming.settle().await;
+    let client = host.running_client().await.unwrap();
+    let original = settled_export(&client, &native, &reference, &mut streaming).await;
+    streaming.stop();
+    let third = json!({"prompt": "Third turn.", "send_id": "t3"});
+    let before = rig.turn(&binding, third).await;
+    assert_eq!(before["state"], "completed", "{before}");
+    let sent_before = sent_with(&rig, "Third turn.");
+    let requests = rig.raw_captures().len();
+
+    client.remove(&native).await.unwrap();
+    assert!(client.session(&native).await.unwrap().is_none());
+    let importer = host.clone() as Arc<dyn ImportHost>;
+    comes_back_by_itself(&rig.runner, &binding, &streaming.door, Some(importer)).await;
+    let rebuilt = client.session_export(&native).await.unwrap().unwrap();
+    assert_eq!(comparable(&rebuilt), comparable(&original));
+    let again = json!({"prompt": "Third turn.", "send_id": "t3-again"});
+    let after = rig.turn(&binding, again).await;
+    assert_eq!(after["state"], "completed", "{after}");
+    assert!(
+        rig.raw_captures().len() > requests,
+        "no new request went out"
+    );
+    assert_eq!(sent_with(&rig, "Third turn."), sent_before);
+    rig.running.shutdown().await;
+}

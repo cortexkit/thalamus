@@ -40,8 +40,8 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
                                   'thalamus_call_recovery', 'thalamus_idle_checks',
                                   'thalamus_closed_parts', 'thalamus_client_messages',
                                   'thalamus_pre_tool', 'thalamus_post_tool',
-                                  'thalamus_step_pictures',
-                                  'thalamus_journal_position')
+                                  'thalamus_step_pictures', 'thalamus_journal_position',
+                                  'thalamus_bring_back')
          ORDER BY namespace, version",
     )
     .unwrap()
@@ -126,6 +126,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_post_tool".into(), 1),
         ("thalamus_step_pictures".into(), 1),
         ("thalamus_journal_position".into(), 1),
+        ("thalamus_bring_back".into(), 1),
     ])
 }
 
@@ -171,6 +172,7 @@ fn recovery_index_covers_existing_calls_and_tracks_rollback_writes() {
                     | "thalamus_post_tool"
                     | "thalamus_step_pictures"
                     | "thalamus_journal_position"
+                    | "thalamus_bring_back"
             ) {
                 thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
             }
@@ -644,6 +646,7 @@ fn a_previous_store_upgrades_to_an_indexed_delivery_retirement_lookup() {
     previous.remove("thalamus_post_tool");
     previous.remove("thalamus_step_pictures");
     previous.remove("thalamus_journal_position");
+    previous.remove("thalamus_bring_back");
     for (name, chain) in crate::store_schema::CHAINS {
         if previous.contains_key(name) {
             thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
@@ -729,6 +732,9 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
                 || matches!(
                     name.as_str(),
                     "harness_delivery_in_flight"
+                        | "harness_runner_bring_back"
+                        | "harness_runner_bring_back_owed"
+                        | "harness_runner_stream_version"
                         | "harness_delivery_session"
                         | "harness_runner_budget_release"
                         | "harness_runner_budget_release_due"
@@ -798,6 +804,8 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "thalamus_import_preparation_due",
             "thalamus_import_preparation_install_key",
             "thalamus_import_preparation_live",
+            "harness_runner_bring_back",
+            "harness_runner_bring_back_owed",
             "harness_runner_budget_release",
             "harness_runner_client_message",
             "harness_runner_closed_part",
@@ -824,6 +832,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_step_picture",
             "harness_runner_stopped_step",
             "harness_runner_stream_discard",
+            "harness_runner_stream_version",
             "harness_runner_tool_result",
             "runner_move_cut",
             "runner_move_freeze",

@@ -174,6 +174,24 @@ async fn fleet_removed_wakes_closed_copy_retirement_only_after_two_deleted_answe
     assert_eq!(token, "process:4");
 }
 
+/// Start the binding's session, whose starter's policy says `backup`.
+async fn start(
+    runner: &stand_in::Fixture,
+    binding: &crate::runner::Binding,
+    send: &str,
+    backup: bool,
+) {
+    let plan: Value = serde_json::from_str(include_str!(
+        "../../../../thalamus-harness-module/tests/fixtures/fetch-plan-v1/broca-worker.json"
+    ))
+    .unwrap();
+    let start = json!({
+        "prompt":"hello", "send_id":send, "plan":plan,
+        "retention_policy": {"keep":"forever", "archive_after_days":0, "backup":backup, "request_dumps":false},
+    });
+    runner.call(binding, "session.send", start).await.unwrap();
+}
+
 impl Rig {
     async fn new(
         head: bool,
@@ -198,16 +216,14 @@ impl Rig {
             stamp.owner_authorized = true;
             stamp.attributes.agent_id = Some(AGENT.into());
         }
-        let plan: Value = serde_json::from_str(include_str!(
-            "../../../../thalamus-harness-module/tests/fixtures/fetch-plan-v1/broca-worker.json"
-        ))
-        .unwrap();
-        runner.call(&binding, "session.send", json!({
-            "prompt":"hello", "send_id":"first", "plan":plan,
-            "retention_policy": {"keep":"forever", "archive_after_days":0, "backup":backup, "request_dumps":false},
-        })).await.unwrap();
+        start(&runner, &binding, "first", backup).await;
         let session = binding.session_ref().unwrap();
         runner.handover_finished(&session).await;
+        if backup {
+            // A session is erased only once its run has ended.
+            runner.host.answer(&runner.host.only(), "hello");
+            runner.observe(&session).await;
+        }
         let record = runner.runner.session(&session).unwrap().unwrap();
         assert_eq!(record.launch.agent.as_deref(), head.then_some(AGENT));
         Self {
@@ -306,14 +322,23 @@ impl Rig {
 }
 
 /// Wait until the session's stream ends with `bytes`.
-async fn streamed(rig: &Rig, bytes: &[u8]) {
-    tokio::time::timeout(Duration::from_secs(60), async {
-        while !rig.door.door.stream(&rig.container()).1.ends_with(bytes) {
+async fn streamed(rig: &Rig, producer: &producer::Producer, bytes: &[u8]) {
+    let door = &rig.door.door;
+    let done = tokio::time::timeout(Duration::from_secs(60), async {
+        while !door.stream(&rig.container()).1.ends_with(bytes) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    })
-    .await
-    .expect("the session is streamed");
+    });
+    if done.await.is_err() {
+        let (floor, held) = door.stream(&rig.container());
+        panic!(
+            "the session isn't streamed: {} bytes from {floor}, {} calls, {} admits, stopped: {:?}",
+            held.len(),
+            door.all_calls(),
+            door.calls("session.admit"),
+            producer.stopped.lock().unwrap()
+        );
+    }
 }
 
 /// A session without an agent is streamed because its starter asked. Once it is erased
@@ -323,7 +348,7 @@ async fn a_backup_that_was_asked_for_ends_with_its_session() {
     let mut rig = Rig::asking(false, true, [], false).await;
     let naming = crate::agent_data::STREAM_NAMING;
     let producer = rig.producer(naming, Some(rig.head()));
-    streamed(&rig, FIRST_CHAT).await;
+    streamed(&rig, &producer, FIRST_CHAT).await;
     let worker = rig.worker(&producer);
     rig.runner.host.retirement_reader_ready.store(false, SeqCst);
     rig.release().await;
@@ -366,7 +391,8 @@ async fn a_backup_that_was_asked_for_ends_with_its_session() {
     assert!(rig.calls().is_empty(), "there is no agent to ask about");
 
     // The name can be used again. The new session is streamed whole, behind the empty part.
-    streamed(&rig, FIRST_CHAT).await;
+    start(&rig.runner, &rig.binding, "again", true).await;
+    streamed(&rig, &producer, FIRST_CHAT).await;
     assert_eq!(rig.discards().len(), 3);
     drop((worker, producer));
     rig.runner.restart();

@@ -197,6 +197,8 @@ const STREAM_TABLES: &[&str] = &[
     "harness_runner_move_stream",
     "harness_runner_move_stream_id",
     "harness_runner_journal_position",
+    "harness_runner_bring_back",
+    "harness_runner_stream_version",
 ];
 
 impl Store {
@@ -538,6 +540,9 @@ impl Tx<'_> {
             CONTENT_TABLES
                 .iter()
                 .chain(STREAM_TABLES)
+                // A retired session's row says until its erasure whose the stream is. It
+                // holds no content.
+                .filter(|table| **table != "harness_runner_bring_back")
                 .map(|table| (*table, "session_ref")),
         );
         // The retirement erase worklist is intentionally not fenced: only cleanup

@@ -155,6 +155,30 @@ impl ImportHost for Opencode2Host {
     async fn import(&self, server: &str, body: Vec<u8>) -> Result<Value, String> {
         import(server, body).await
     }
+
+    async fn start(&self, server: &str) -> Result<(), String> {
+        let content = crate::runner::store::harness_content::ContentLocator::Opencode2 {
+            session: String::new(),
+            server: server.to_owned(),
+        };
+        let host = self
+            .server_for_content(Some(&content))
+            .map_err(|error| error.to_string())?;
+        host.client().await.map(drop).map_err(|refusal| {
+            refusal["message"]
+                .as_str()
+                .unwrap_or("it didn't start")
+                .into()
+        })
+    }
+
+    async fn remove(&self, server: &str, native: &str) -> Result<(), String> {
+        client(server)?
+            .remove(native)
+            .await
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
 }
 
 // The shared OpenCode 2 server, reached by its state folder (the key its running endpoint

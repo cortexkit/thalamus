@@ -282,6 +282,14 @@ impl SessionRecord {
     }
 }
 
+/// What [`Runner::still_wanted`] answers.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Wanted {
+    Yes,
+    No,
+    AskAgain(u64),
+}
+
 /// The earliest due time, before the run, queue and reader checks. A fallback hold
 /// uses a terminal run's time, not the time of a later read or maintenance write.
 #[derive(Clone, Copy)]
@@ -405,6 +413,37 @@ impl Runner {
             0 => due,
             wait => due.max(self.now().saturating_add(wait)),
         }
+    }
+
+    /// Whether a chat whose harness data are missing is still to be brought back. One that
+    /// is over isn't. For one whose time limit has passed only by a date that isn't trusted
+    /// yet, the time to look again ([`Self::wait_for_steady_clock`]).
+    pub(crate) fn still_wanted(&self, session_ref: &str, session: &SessionRecord) -> Wanted {
+        if session.expired_at.is_some() || session.released.is_some() {
+            return Wanted::No;
+        }
+        let deadline = self.retention_deadline(
+            session_ref,
+            &session.lineage,
+            session.retention,
+            session.retention_policy.as_ref(),
+            session.released,
+            session.last_activity,
+        );
+        let Some(deadline) = deadline else {
+            return Wanted::Yes;
+        };
+        if self
+            .expiry_for(session_ref, &session.lineage, Some(deadline))
+            .is_some()
+        {
+            return Wanted::No;
+        }
+        let passed = self.now() >= deadline.wall_due(session_ref);
+        if passed && self.unsteady_ms(deadline) > 0 {
+            return Wanted::AskAgain(self.expiry_visit(session_ref, deadline));
+        }
+        Wanted::Yes
     }
 
     pub fn expiry_for(
@@ -588,6 +627,7 @@ impl Runner {
                     ));
                 }
             }
+            self.stop_returning(&session_ref)?;
             let now = self.now();
             session.released = Some(Released::new(now, now.max(session.last_activity)));
             let harness_release = self.is_releasable_harness_source(&session_ref)?;
@@ -1140,6 +1180,9 @@ pub(crate) fn retire_lifetime(
 
 /// Whether the session went on on another computer, which now writes its stream.
 fn lives_elsewhere(conn: &rusqlite::Connection, session_ref: &str) -> rusqlite::Result<bool> {
+    if crate::agent_streams::bring_back::is_elsewhere(conn, session_ref)? {
+        return Ok(true);
+    }
     let moves: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='runner_move_freeze')",
         [],

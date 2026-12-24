@@ -12,18 +12,39 @@ use std::{
 };
 
 pub(crate) const CODE: &str = "session_moving";
+/// The refusal while a chat is brought back from the backup. It may be repeated.
+pub const RESTORING: &str = "session_restoring";
+/// The refusal for a chat whose messages are neither here nor in the backup.
+pub const NOT_BACKED_UP: &str = "session_not_backed_up";
+/// When a caller may repeat what was refused with [`RESTORING`].
+const RESTORING_RETRY_MS: u64 = 5_000;
 
 #[derive(Clone, Debug)]
 pub enum Frozen {
     Moving(String),
     Closed(SessionHeldElsewhereDetail),
+    Returning(Returning),
+}
+
+/// Why a chat whose harness data are missing takes no work
+/// ([`crate::agent_streams::bring_back`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Returning {
+    /// It is being brought back, or waits for its turn.
+    Restoring,
+    /// It is in use on another computer, with that computer's name if it is known.
+    Elsewhere(Option<String>),
+    /// The backup doesn't hold it, so it can't be brought back.
+    NotBackedUp,
 }
 
 impl Frozen {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Moving(_) => CODE,
-            Self::Closed(_) => SESSION_HELD_ELSEWHERE,
+            Self::Closed(_) | Self::Returning(Returning::Elsewhere(_)) => SESSION_HELD_ELSEWHERE,
+            Self::Returning(Returning::Restoring) => RESTORING,
+            Self::Returning(Returning::NotBackedUp) => NOT_BACKED_UP,
         }
     }
 }
@@ -35,7 +56,18 @@ impl std::fmt::Display for Frozen {
             Self::Closed(detail) if detail.archive.is_some() => {
                 write!(f, "session is held in an archive")
             }
-            Self::Closed(_) => write!(f, "session lives on another computer"),
+            Self::Returning(Returning::Elsewhere(Some(name))) => {
+                write!(f, "This chat is in use on {name}.")
+            }
+            Self::Closed(_) | Self::Returning(Returning::Elsewhere(None)) => {
+                write!(f, "session lives on another computer")
+            }
+            Self::Returning(Returning::NotBackedUp) => {
+                write!(f, "This chat's messages are missing on this computer, and the backup doesn't hold them.")
+            }
+            Self::Returning(Returning::Restoring) => {
+                write!(f, "This chat is being brought back from the backup.")
+            }
         }
     }
 }
@@ -54,6 +86,19 @@ impl From<Frozen> for Refusal {
                 frozen.code(),
                 &frozen.to_string(),
                 serde_json::to_value(detail).ok(),
+            ),
+            Frozen::Returning(Returning::Elsewhere(_)) => Self::new(
+                frozen.code(),
+                &frozen.to_string(),
+                serde_json::to_value(SessionHeldElsewhereDetail::new()).ok(),
+            ),
+            Frozen::Returning(Returning::NotBackedUp) => {
+                Self::new(frozen.code(), &frozen.to_string(), None)
+            }
+            Frozen::Returning(Returning::Restoring) => Self::new(
+                frozen.code(),
+                &frozen.to_string(),
+                Some(serde_json::json!({"retry_after_ms": RESTORING_RETRY_MS})),
             ),
         }
     }
@@ -74,6 +119,7 @@ struct State {
     frozen: BTreeMap<String, String>,
     holds: BTreeMap<String, String>,
     closed: BTreeMap<String, SessionHeldElsewhereDetail>,
+    returning: BTreeMap<String, Returning>,
     active: BTreeMap<Arc<str>, [usize; 3]>,
 }
 
@@ -97,6 +143,7 @@ impl State {
 
     fn blocked(&self, session: &str, same_cut: Option<&str>) -> Option<Blocked> {
         if self.closed.contains_key(session)
+            || self.returning.contains_key(session)
             || self
                 .frozen
                 .get(session)
@@ -114,6 +161,8 @@ impl State {
             Err(Frozen::Closed(detail.clone()))
         } else if let Some(cut) = self.frozen.get(session) {
             Err(Frozen::Moving(cut.clone()))
+        } else if let Some(why) = self.returning.get(session) {
+            Err(Frozen::Returning(why.clone()))
         } else {
             Ok(())
         }
@@ -136,6 +185,7 @@ impl Gate {
             frozen,
             holds,
             closed: cuts::closed_targets(store)?,
+            returning: crate::agent_streams::bring_back::waiting(store)?,
             active: Default::default(),
         })))))
     }
@@ -157,6 +207,37 @@ impl Gate {
     pub(crate) fn closed(&self, session: &str) -> bool {
         self.lock()
             .is_some_and(|state| state.closed.contains_key(session))
+    }
+
+    /// Why `session` waits for its harness data, while it does.
+    pub(crate) fn returning(&self, session: &str) -> Option<Returning> {
+        self.lock()?.returning.get(session).cloned()
+    }
+
+    /// Say why a chat waits.
+    pub(crate) fn set_returning(&self, session: &str, why: Returning) {
+        if let Some(mut state) = self.lock() {
+            state.returning.insert(session.to_owned(), why);
+        }
+    }
+
+    /// Stop waiting for a chat that is being deleted. `false` while its data are written.
+    pub(crate) fn stop_returning(&self, session: &str) -> bool {
+        let Some(mut state) = self.lock() else {
+            return true;
+        };
+        let idle = !state.active.contains_key(session);
+        if idle {
+            state.returning.remove(session);
+        }
+        idle
+    }
+
+    /// The chat's harness data are there again, or it isn't waited for any more.
+    pub(crate) fn returned(&self, session: &str) {
+        if let Some(mut state) = self.lock() {
+            state.returning.remove(session);
+        }
     }
 
     pub(super) fn close<'a>(
@@ -213,6 +294,22 @@ impl Gate {
 
     pub(crate) fn enter_intake(&self, session: &str, work: Work) -> Result<Activity, Frozen> {
         self.enter_work(session, work, true)
+    }
+
+    /// The work that brings a waiting chat's harness data back: the one thing its wait
+    /// admits. A move still keeps it out.
+    pub(crate) fn enter_return(&self, session: &str) -> Result<Activity, Frozen> {
+        let Some(state) = self.0.as_ref() else {
+            return Ok(Activity(None));
+        };
+        let key: Arc<str> = session.into();
+        let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
+        match state.check(session) {
+            Ok(()) | Err(Frozen::Returning(_)) => {}
+            Err(frozen) => return Err(frozen),
+        }
+        state.active.entry(key.clone()).or_default()[Work::Write as usize] += 1;
+        Ok(Activity(Some((self.clone(), key, Work::Write))))
     }
 
     fn enter_work(&self, session: &str, work: Work, intake: bool) -> Result<Activity, Frozen> {

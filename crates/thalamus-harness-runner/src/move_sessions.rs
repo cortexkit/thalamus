@@ -250,6 +250,21 @@ pub const TABLES: &[(&str, Treatment, SnapshotTreatment)] =
             NotMoved("the position belongs to the source session-ref container"),
             Local,
         ),
+        (
+            "harness_runner_bring_back",
+            Refused("the session's harness data are still being brought back from the backup"),
+            Busy("session_restoring"),
+        ),
+        (
+            "harness_runner_bring_back_owed",
+            NotMoved("the source's own start after a restore"),
+            Local,
+        ),
+        (
+            "harness_runner_stream_version",
+            NotMoved("the noted version belongs to the source session-ref container"),
+            Local,
+        ),
         // A discard authorizes deletion of streams under this module's binding on
         // this computer. That authorization must not travel with the session.
         (

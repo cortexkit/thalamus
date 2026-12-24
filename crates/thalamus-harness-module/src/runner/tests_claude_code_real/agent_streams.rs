@@ -437,3 +437,60 @@ async fn real_claude_code_session_file_is_rebuilt_exactly_from_its_stream() {
     assert!(sent(&rig).len() > requests, "no new request went out");
     assert_eq!(sent_with(&rig, "Fifth turn."), sent_before);
 }
+
+/// A quick session on real Claude Code whose starter asked for a backup. Its file is lost
+/// and comes back by itself, and its next request is byte for byte the one it would have
+/// sent without the loss.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_quick_session_comes_back_by_itself() {
+    use crate::agent_streams::round_trip::{backed_up, comes_back_by_itself};
+
+    let mut rig = Rig::start_with("cc-comes-back", None, &json!({})).await;
+    let binding = rig.binding("cc-quick");
+    let reference = binding.session_ref().unwrap();
+    for (send, prompt) in [("t1", "First turn."), ("t2", "Second turn.")] {
+        let mut params = json!({"prompt": prompt, "send_id": send});
+        if send == "t1" {
+            params["model"] = model();
+            params["plan"] = plan();
+            params["retention_policy"] = backed_up();
+        }
+        let done = rig.turn(&binding, params).await;
+        assert_eq!(done["state"], "completed", "{done}");
+    }
+    let record = rig.runner.session(&reference).unwrap().unwrap();
+    assert!(!crate::agent_streams::is_agent_head(&record));
+    let Some(ContentLocator::ClaudeCode { file, .. }) = record.content else {
+        panic!("no Claude Code locator")
+    };
+    rig.restart().await;
+    let mut streaming = Streaming::start(
+        Listed::new(&rig.runner, &[&reference]),
+        Arc::new(FileHosts(real_claude_version().into())),
+    );
+    streaming.settle().await;
+    streaming.stop();
+    let original = std::fs::read(&file).unwrap();
+
+    let before = rig
+        .turn(&binding, json!({"prompt": "Third turn.", "send_id": "t3"}))
+        .await;
+    assert_eq!(before["state"], "completed", "{before}");
+    let sent_before = sent_with(&rig, "Third turn.");
+    let requests = sent(&rig).len();
+    rig.restart().await;
+
+    std::fs::remove_file(&file).unwrap();
+    comes_back_by_itself(&rig.runner, &binding, &streaming.door, None).await;
+    assert!(std::fs::read(&file).unwrap() == original);
+    let after = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Third turn.", "send_id": "t3-again"}),
+        )
+        .await;
+    assert_eq!(after["state"], "completed", "{after}");
+    assert!(sent(&rig).len() > requests, "no new request went out");
+    assert_eq!(sent_with(&rig, "Third turn."), sent_before);
+}

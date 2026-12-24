@@ -104,7 +104,7 @@ pub(super) fn live_opencode_servers(data: &Path) -> usize {
 }
 
 /// The run's status once it has ended.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "real-engram"))]
 pub(super) async fn settled(rig: &Rig, harness: &str, session: &str, run: &str) -> Value {
     let deadline = Instant::now() + MODULE_START;
     loop {

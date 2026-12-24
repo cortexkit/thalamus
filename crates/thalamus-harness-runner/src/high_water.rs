@@ -82,6 +82,8 @@ pub(crate) fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()
         crate::agent_data::fences::lift_all(tx)?;
     }
     repair_counters(tx, scrub)?;
+    // In the same transaction, so that a stop right after it can't lose the order.
+    crate::agent_streams::bring_back::owe(tx)?;
     if fenced {
         crate::agent_data::fences::restore(tx)?;
     }

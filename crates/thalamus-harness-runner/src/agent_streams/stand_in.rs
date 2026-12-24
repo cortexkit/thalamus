@@ -54,6 +54,14 @@ struct Inner {
     cut_payload_reads: usize,
     /// Upload every admit to the cloud at once.
     instant_cloud: bool,
+    /// Containers that only the cloud holds: this computer never had them, or lost them.
+    /// Offsets and digests answer from this computer, as for an empty container, until an
+    /// admit at its start takes the container over. Reads reach the cloud's copy.
+    cold: HashSet<String>,
+    /// What `session.status` answers for a container, instead of what the door holds.
+    status: HashMap<String, Value>,
+    /// An Engram from before `session.status`.
+    without_status: bool,
     /// This computer has no cloud backup: nothing uploads, `session.offsets` and
     /// `session.cover` say `cloudBackup: false`, and retention calls are refused
     /// `cloud_backup_off`.
@@ -290,6 +298,21 @@ impl StandInDoor {
         }
     }
 
+    /// This computer lost its copy of the container, or never had one; the cloud holds it.
+    pub fn keep_only_in_cloud(&self, container: &str) {
+        self.lock().cold.insert(container.into());
+    }
+
+    /// Answer `session.status` for the container with these members beside `sessionRef`;
+    /// null for what the door holds.
+    pub fn set_status(&self, container: &str, status: Value) {
+        self.lock().status.insert(container.into(), status);
+    }
+
+    pub fn forget_status_operation(&self) {
+        self.lock().without_status = true;
+    }
+
     /// Answer the next call of `method` with this refusal.
     pub fn refuse_next(&self, method: &str, code: &str, detail: Value) {
         self.lock()
@@ -396,6 +419,44 @@ impl StandInDoor {
         }
         let instant_cloud = inner.instant_cloud;
         let backup_off = inner.backup_off;
+        let cold = inner.cold.contains(&container);
+        if method == "session.status" && !inner.without_status {
+            let held = inner.containers.get(&container).map_or(0, Container::end);
+            let place = match (cold, held) {
+                (true, _) => "free",
+                (false, 0) => "none",
+                (false, _) => "this_computer",
+            };
+            let set = inner.status.get(&container).filter(|set| !set.is_null());
+            let mut answer = set
+                .cloned()
+                .unwrap_or_else(|| json!({"place": place, "inUse": false}));
+            answer["sessionRef"] = json!(container);
+            return Ok(answer);
+        }
+        if cold {
+            let from = params["fromOffset"].as_u64();
+            match method {
+                "session.offsets" => return Ok(json!({"durableOffset": 0, "cloudOffset": 0})),
+                "session.digest" if params["end"].as_u64().is_none_or(|end| end == 0) => {
+                    let start = hash::midstate(&State::default());
+                    return Ok(
+                        json!({"end": 0, "digest": State::default().hex(), "floor": 0,
+                        "midstate": {"chaining": start.chaining, "tail": start.tail}}),
+                    );
+                }
+                "session.digest" => {
+                    return Err(refusal("offset_out_of_range", json!({"streamEnd": 0})))
+                }
+                "session.admit" if from != Some(0) => {
+                    return Err(refusal("offset_mismatch", json!({"expectedOffset": 0})))
+                }
+                "session.admit" => {
+                    inner.cold.remove(&container);
+                }
+                _ => {}
+            }
+        }
         let c = inner.containers.entry(container).or_default();
         let number = |field: &str| {
             params[field]

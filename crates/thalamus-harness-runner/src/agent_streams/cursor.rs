@@ -217,6 +217,36 @@ pub struct Cursor {
 }
 
 impl Cursor {
+    /// The cursor at the start of `head`'s stream in `container`.
+    pub(crate) fn first(
+        head: &super::producer::Head,
+        container: String,
+        host_version: String,
+    ) -> Self {
+        let hash = super::hash::save(&super::hash::State::default());
+        let position = head.source.initial_position();
+        Self {
+            session_ref: head.session_ref.clone(),
+            container,
+            harness: head.harness.clone(),
+            native_session: head.native.clone(),
+            host_version,
+            end: 0,
+            hash: hash.clone(),
+            position: position.clone(),
+            unconfirmed: vec![Unconfirmed {
+                end: 0,
+                hash,
+                position,
+            }],
+            cloud: 0,
+            covered: false,
+            first_fill_end: None,
+            partial: None,
+            retention: None,
+        }
+    }
+
     pub(crate) fn forget_uncovered_fill(&mut self) {
         if self.first_fill_end.is_some_and(|end| end > self.cloud) {
             self.first_fill_end = None;

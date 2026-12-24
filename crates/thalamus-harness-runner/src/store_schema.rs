@@ -103,6 +103,10 @@ const JOURNAL_POSITION_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("agent_streams/journal_position.sql"),
 }];
+const BRING_BACK_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: include_str!("agent_streams/bring_back.sql"),
+}];
 /// Agent moves: cut, reply and freeze state, the receiver's staging journal and pending
 /// runner records, and the session-ref stream cursors.
 /// They first ship in the same build, so they share one chain.
@@ -162,6 +166,7 @@ pub const CHAINS: [(&str, &[Migration]); 28] = [
     ("thalamus_post_tool", POST_TOOL_MIGRATIONS),
     ("thalamus_step_pictures", STEP_PICTURE_MIGRATIONS),
     ("thalamus_journal_position", JOURNAL_POSITION_MIGRATIONS),
+    ("thalamus_bring_back", BRING_BACK_MIGRATIONS),
 ];
 
 pub fn migrate(store: &SqliteStore) -> Result<(), VerifyError> {

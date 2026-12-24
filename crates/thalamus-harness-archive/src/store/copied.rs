@@ -4,11 +4,15 @@
 //! between. The head is one of the files read late, so a copy can hold a head that names files
 //! which the list didn't have yet. The files of the step before are all there: a step replaces
 //! none of them for a day, and each head is also kept under its own number.
+//!
+//! The log that such a head names is written in place, so its copy can hold the start of the
+//! later step too, which also names files that aren't there. All that the head's part holds was
+//! sealed before the log began, so the log is cut back to its beginning.
 
 use std::fs::File;
 use std::path::Path;
 
-use broca_session_store::backend::{BackendError, LocalBackend};
+use broca_session_store::backend::{BackendError, LocalBackend, SessionAddr, SessionBackend};
 use broca_session_store::head;
 use broca_session_store::session::PartSession;
 
@@ -54,16 +58,37 @@ impl Store {
                 &folder.join("v").join(version.to_string()),
                 &folder.join("head"),
             )?;
-            if let Ok(reader) = self.whole(part).await {
-                return Ok(reader);
+            if self.whole(part).await.is_ok() {
+                self.cut_log(&files, addr).await?;
+                return self.open_reader(part).await;
             }
         }
         place(&kept, &folder.join("head"))?;
         self.open_reader(part).await
     }
 
-    /// Open `part` and read every message of it.
-    async fn whole(&self, part: &SealedPart) -> Result<Reader, ArchiveError> {
+    /// Cut the log of the current head back to what it held when it was created.
+    async fn cut_log(&self, files: &LocalBackend, addr: &SessionAddr) -> Result<(), ArchiveError> {
+        let Some((stored, version)) = files.read_head(addr).await.map_err(backend)? else {
+            return Ok(());
+        };
+        let (head, _) =
+            head::open(&stored, &self.key).map_err(|error| storage(SessionError::Head(error)))?;
+        let Some(log) = &head.open_log else {
+            return Ok(());
+        };
+        let end = files.log_end(addr, &log.change).await.map_err(backend)?;
+        if end > log.synced_len {
+            files
+                .truncate_log(addr, &log.change, log.synced_len, end, version)
+                .await
+                .map_err(backend)?;
+        }
+        Ok(())
+    }
+
+    /// Read every message of `part`.
+    async fn whole(&self, part: &SealedPart) -> Result<(), ArchiveError> {
         let reader = self.open_reader(part).await?;
         let mut from = part.first;
         while from <= part.through.ordinal {
@@ -73,7 +98,7 @@ impl Store {
             }
             from += read;
         }
-        Ok(reader)
+        Ok(())
     }
 }
 

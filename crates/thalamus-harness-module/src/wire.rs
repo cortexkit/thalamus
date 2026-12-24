@@ -1613,6 +1613,9 @@ async fn run_inner(
                 .ok_or("high-water check missing")?;
             health.high_water(high_water.report().metrics());
             let restored = crate::agent_streams::restore_reported(high_water.report());
+            // Before the runner opens: a chat without its data serves nothing until it is back.
+            // Every stream is checked again while such a chat is left, also at a later start.
+            let restored = crate::agent_streams::bring_back::prepare(&store, restored)? || restored;
             crate::high_water::start_top_up(&high_water);
             health.storage(None);
             health.watch_lease(&store);
@@ -1988,6 +1991,20 @@ async fn run_inner(
                                 .map(|running| running.host.clone() as Arc<dyn ChatFolders>),
                         ),
                     );
+                    if let Serving::Ready {
+                        restorer: Some(restorer),
+                        ..
+                    } = &ready
+                    {
+                        producer.bring_back =
+                            Some(crate::agent_streams::bring_back::Service::start(
+                                store.clone(),
+                                door.clone(),
+                                door.clone(),
+                                restorer.clone(),
+                                runner,
+                            ));
+                    }
                     producer.discard = Some(crate::agent_streams::discard::Service::start(
                         store,
                         door.clone(),

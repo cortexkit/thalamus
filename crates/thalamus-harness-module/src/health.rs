@@ -21,6 +21,7 @@ struct Readiness {
     high_water: Option<Value>,
     agent_streams: Weak<Mutex<Option<String>>>,
     stream_discard: Weak<Mutex<Option<String>>>,
+    bring_back: Weak<Mutex<crate::agent_streams::bring_back::Status>>,
     store: Option<String>,
     /// Why the startup write of the backup catalog failed. Reported beside the other
     /// components but deliberately kept out of the aggregate verdict: a module that
@@ -82,6 +83,7 @@ impl Default for Health {
                 high_water: None,
                 agent_streams: Weak::new(),
                 stream_discard: Weak::new(),
+                bring_back: Weak::new(),
                 store: Some("store not opened".into()),
                 catalog: None,
                 lease: Some("writer lease not acquired".into()),
@@ -151,6 +153,10 @@ impl Health {
             .discard
             .as_ref()
             .map_or_else(Weak::new, |service| Arc::downgrade(&service.warning));
+        readiness.bring_back = producer
+            .bring_back
+            .as_ref()
+            .map_or_else(Weak::new, |service| Arc::downgrade(&service.status));
     }
     pub fn session_events(&self, publisher: &std::sync::Arc<crate::session_events::Publisher>) {
         self.readiness
@@ -543,6 +549,12 @@ impl Health {
         if let Some(warning) = r.stream_discard.upgrade() {
             let reason = warning.lock().unwrap_or_else(|p| p.into_inner());
             metrics["components"]["agent_stream_discard"] = component(&reason);
+        }
+        if let Some(status) = r.bring_back.upgrade() {
+            let status = status.lock().unwrap_or_else(|p| p.into_inner());
+            let mut chats = component(&status.failed);
+            chats["chats"] = status.chats.clone();
+            metrics["components"]["chats_from_backup"] = chats;
         }
         if !loaders.is_empty() {
             metrics["components"]["plugin_loaders"] = json!({"ready":loader_failure.is_none(),

@@ -919,6 +919,7 @@ async fn every_session_keyed_table_is_classified() {
                     | "harness_runner_move_stream_id"
                     | "harness_runner_journal_position"
                     | "harness_runner_stream_discard"
+                    | "harness_runner_stream_version"
                     | "thalamus_block_order"
             ) {
                 assert!(matches!(treatment(table), Some(Treatment::NotMoved(_))));

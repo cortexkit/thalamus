@@ -608,10 +608,13 @@ impl Runner {
         }
     }
 
+    /// Whether the session's history must stay as it is indexed: it is moving, or its harness
+    /// data are still being brought back.
     fn has_moving_index(&self, session_ref: &str) -> bool {
         matches!(
             self.store.cuts.gate.check(session_ref),
-            Err(crate::agent_data::freeze::Frozen::Moving(_))
+            Err(crate::agent_data::freeze::Frozen::Moving(_)
+                | crate::agent_data::freeze::Frozen::Returning(_))
         )
     }
 

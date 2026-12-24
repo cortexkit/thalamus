@@ -200,7 +200,9 @@ The programs whose chats are announced to the usage count. It doesn't switch a p
 
 **Your sign-in.** It is kept in Credential Vault. Claude Code and Antigravity never get it: CortexKit adds it to each request on its way to the provider. OpenCode and Pi have a part of CortexKit inside them that asks Credential Vault for access while they work. CortexKit writes no password or key into their settings.
 
-**Backup.** If CortexKit's backup is on, it covers your Fonsos' chats in all four programs, so they can be restored or moved to another computer. It doesn't cover quick sessions, the chats of a Fonso's helpers, or the programs themselves, which you install again.
+**Backup.** If CortexKit's backup is on, it covers your Fonsos' chats in all four programs, and every quick session whose starter asked for a backup. It doesn't cover the chats of a Fonso's helpers unless their starter asked for it, or the programs themselves, which you install again. When you delete a quick session, its backup goes too.
+
+After you restore the backup on a new computer, the chats come back by themselves, one after the other, the most recently used first. If you open a chat that isn't back yet, it says "This chat is being brought back from the backup." and goes ahead of the others; try again a little later. A chat that you use on another computer isn't brought back a second time, and a Fonso's chat waits until you have brought the Fonso over. The encrypted old messages of a chat that changed its program are in the backup too. Their key comes back with the backup of your vault.
 
 **What the programs may do.** The tools of a chat run with the rights of your user account. CortexKit gives a chat only the tools meant for it, but it doesn't lock the programs away from the rest of your computer.
 
