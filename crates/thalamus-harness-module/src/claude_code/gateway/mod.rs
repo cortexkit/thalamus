@@ -1432,9 +1432,11 @@ async fn serve(
                             .await;
                     }
                     if !compacted.unplaced.is_empty() {
-                        tracing::warn!(target: "claude_code", session = %hosted.session_ref,
-                        calls = ?compacted.unplaced,
-                        "turn notes were left out of a request: it doesn't carry their calls' results");
+                        // A view drops old calls, and the notes that came with them go too. A
+                        // message that is really missing refuses the step above.
+                        tracing::debug!(target: "claude_code", session = %hosted.session_ref,
+                        calls = compacted.unplaced.len(),
+                        "turn notes went with the calls that the compaction view left out");
                     }
                 }
                 let (input, top) = match &compacted {
