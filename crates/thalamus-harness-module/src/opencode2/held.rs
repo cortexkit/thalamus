@@ -29,6 +29,8 @@ pub(crate) struct Held {
     pub endpoint: HolderEndpoint,
     /// This server can clear the retry member of an already completed assistant row.
     pub retry_free_seals: bool,
+    /// The version the server reported, once it did.
+    pub version: Option<String>,
     attached: Arc<Attached>,
 }
 
@@ -68,12 +70,14 @@ impl Held {
             client,
             endpoint,
             retry_free_seals: false,
+            version: None,
             attached: Arc::new(attached),
         })
     }
 
     pub(super) fn note_version(&mut self, version: &str) {
         self.retry_free_seals = retry_free_seals(version);
+        self.version = Some(version.to_owned());
     }
 
     /// The attachment itself, for work that must not wait on the server's lock (reading

@@ -133,6 +133,7 @@ pub use step_events::causes::Facts as StepCauseFacts;
 mod step_transform;
 pub(crate) use step_transform::post_tool;
 pub use step_transform::pre_tool;
+mod persistent;
 pub mod steps;
 mod stop_all;
 pub(crate) mod stopped_reply;
@@ -190,6 +191,8 @@ mod tests_live_waits;
 mod tests_message_marks;
 #[cfg(test)]
 mod tests_notices;
+#[cfg(test)]
+mod tests_persistent;
 #[cfg(test)]
 mod tests_post_tool;
 #[cfg(test)]
@@ -604,13 +607,25 @@ pub const GROUPS_PI: &[&str] = &[
 /// contract accepts that capability only beside `interrupt_reason` and `live_events`,
 /// so every host whose sessions can be kept across a restart lists both in its groups;
 /// a describe that lacks one is refused whole by the reader, not just the capability.
-pub fn with_restart_survival(mut description: Value) -> Value {
+pub fn with_restart_survival(description: Value) -> Value {
+    with_group(
+        description,
+        cortexkit_role_llm_runner::capabilities::RESTART_SURVIVAL,
+    )
+}
+/// `description` of a harness whose installed program can ask a model for persistent
+/// reasoning ([`persistent`]).
+pub fn with_persistent_reasoning(description: Value) -> Value {
+    with_group(
+        description,
+        cortexkit_role_llm_runner::capabilities::PERSISTENT_REASONING,
+    )
+}
+fn with_group(mut description: Value, group: &str) -> Value {
     description["capabilities"]
         .as_array_mut()
         .expect("describe capabilities")
-        .push(json!(
-            cortexkit_role_llm_runner::capabilities::RESTART_SURVIVAL
-        ));
+        .push(json!(group));
     description
 }
 /// Whether OpenCode 2 and Pi sessions name their turn notes `turn_system_cleared`, the
@@ -2349,6 +2364,9 @@ pub struct SendRecord {
     /// The temperature that the run this send starts gets (`generation.temperature`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
+    /// Whether the run this send starts reasons against a deadline ([`persistent`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub persistent: bool,
     /// The agent the daemon attributed this send to, even if it starts a run later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
@@ -2516,6 +2534,9 @@ pub struct RunRecord {
     /// The temperature that the run's send asked for ([`temperature`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<temperature::Temperature>,
+    /// Whether the run reasons against a deadline ([`persistent`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub persistent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routed_limits: Option<run_params::RoutedLimits>,
     /// The run's model, fixed at admission on a `head_selection` harness or recorded
@@ -3840,21 +3861,11 @@ impl Runner {
                 .contains(&method)
                 .then_some(&params),
         )?;
-        // No harness serves a reasoning mode. Refuse before recovery or send replay
-        // can touch the store, even when the caller supplied no send_id.
+        // Refuse a reasoning mode that the harness doesn't serve before recovery or send
+        // replay can touch the store, even when the caller supplied no send_id.
         if method == ops::SESSION_SEND {
-            if let Some(mode) = params.get("reasoning_mode") {
-                use cortexkit_role_llm_runner::send::ReasoningModeProblem;
-                let mode = mode
-                    .as_str()
-                    .ok_or_else(|| Refusal::invalid("reasoning_mode"))?;
-                let problem = ReasoningModeProblem::Unsupported(mode.to_owned().into());
-                return Err(Refusal::new(
-                    problem.code(),
-                    "this runner does not serve the requested reasoning mode",
-                    Some(problem.detail()),
-                ));
-            }
+            self.check_reasoning_mode(binding.harness(), &params)
+                .await?;
         }
         if matches!(
             method,
@@ -4063,8 +4074,12 @@ impl Runner {
         }
         match method {
             ops::ROLE_DESCRIBE => Box::pin(async move {
+                let persistent = self.serves_persistent_reasoning(binding.harness()).await;
                 let describe = |description| {
                     let mut description = self.describe_restart_survival(binding, description);
+                    if persistent {
+                        description = with_persistent_reasoning(description);
+                    }
                     if self.serves_sealed_history() {
                         describe_sealed_history(&mut description);
                     }

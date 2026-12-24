@@ -982,6 +982,9 @@ pub struct Opencode2Host {
     /// Every model the server listed in a folder, under the provider it listed it by:
     /// which name a fleet model runs under ([`Self::native_model`]).
     listed: Mutex<std::collections::BTreeSet<ModelInFolder>>,
+    /// The configured executable and the version it reported, asked for while no server
+    /// ran to say its own ([`Self::serving_version`]).
+    probed: Mutex<Option<(PathBuf, String)>>,
     /// The runner, for the files a delivery's send attached.
     runner: OnceLock<std::sync::Weak<crate::runner::Runner>>,
     /// Per session, the turns OpenCode failed or interrupted itself, oldest first. OpenCode
@@ -1547,6 +1550,7 @@ impl Opencode2Host {
             limits: Mutex::new(BTreeMap::new()),
             inputs: Mutex::new(BTreeMap::new()),
             listed: Mutex::new(std::collections::BTreeSet::new()),
+            probed: Mutex::new(None),
             runner: OnceLock::new(),
             ended_turns: Mutex::new(HashMap::new()),
             asked_markers: Mutex::new(HashMap::new()),
@@ -2390,6 +2394,24 @@ impl Opencode2Host {
         launcher::executable_version(&self.host_config(&found.config))
             .await
             .map_err(|error| error.to_string())
+    }
+
+    /// The version of the server that runs, or else of the executable the next one starts
+    /// from. `None` when neither says. Doesn't wait for a server that is starting.
+    async fn serving_version(&self) -> Option<String> {
+        if let Ok(server) = self.server.try_lock() {
+            if let Some(version) = server.as_ref().and_then(|s| s.held.version.clone()) {
+                return Some(version);
+            }
+        }
+        let executable = self.launch_config().await.ok()?.config.executable;
+        let probed = self.probed.lock().unwrap().clone();
+        if let Some((_, version)) = probed.filter(|(of, _)| *of == executable) {
+            return Some(version);
+        }
+        let version = self.executable_version().await.ok()?;
+        *self.probed.lock().unwrap() = Some((executable, version.clone()));
+        Some(version)
     }
 
     /// Whether a model request's step of `native` needs [`Self::bring_in`] before it
@@ -3825,6 +3847,11 @@ impl Host for Opencode2Host {
             max_output_tokens: true,
             max_steps: true,
         }
+    }
+    async fn sends_persistent_reasoning(&self) -> bool {
+        self.serving_version().await.is_some_and(|version| {
+            thalamus_harness_opencode::host::sends_persistent_reasoning(&version)
+        })
     }
     fn reinstalls_in_place(&self) -> bool {
         true

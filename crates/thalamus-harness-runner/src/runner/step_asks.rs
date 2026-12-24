@@ -186,9 +186,11 @@ impl Runner {
                     Ok(Some(run)) if run.structured_request.is_some() => {
                         return Some("structured_output")
                     }
-                    // Only this run's requests carry its temperature, and no answer before
-                    // it named one.
-                    Ok(Some(run)) if run.temperature.is_some() => return Some("limit"),
+                    // Only this run's requests carry its temperature or reasoning mode, and
+                    // no answer before it named one.
+                    Ok(Some(run)) if run.temperature.is_some() || run.persistent => {
+                        return Some("limit")
+                    }
                     Ok(_) => {}
                     Err(_) => return Some("unknown"),
                 }

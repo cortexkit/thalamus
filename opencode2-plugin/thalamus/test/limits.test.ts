@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { DEFAULT_MAX_OUTPUT_TOKENS, withOutputCap, withTemperature } from "../limits.ts";
+import { DEFAULT_MAX_OUTPUT_TOKENS, withLimits, withOutputCap, withTemperature } from "../limits.ts";
 
 // Runner contract §9.3.1: every model request carries an output cap.
 test("a request OpenCode sends with no cap gets the runner's default", () => {
@@ -43,4 +43,15 @@ test("the run's temperature replaces OpenCode's own, and a run without one chang
   assert.deepEqual(withTemperature({ maxTokens: 1024 }, 0), { maxTokens: 1024, temperature: 0 });
   assert.equal(options.temperature, 1);
   for (const none of [undefined, null, "0.2", Number.NaN]) assert.equal(withTemperature(options, none), options);
+});
+
+test("a run that reasons against a deadline asks for it beside the options it had", () => {
+  const options = { maxTokens: 1024, reasoningEffort: "high", experimental: { other: true } };
+  const kept = structuredClone(options);
+  assert.deepEqual(withLimits(options, { reasoning_mode: "persistent" }), {
+    ...options, experimental: { other: true, persistentReasoning: { deadline: "24h" } },
+  });
+  assert.deepEqual(options, kept);
+  for (const mode of [undefined, "later"]) assert.equal(withLimits(options, { reasoning_mode: mode }), options);
+  assert.equal(withLimits(options, undefined), options);
 });

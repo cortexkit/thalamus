@@ -113,6 +113,12 @@ pub fn unsupported(version: &str) -> Option<String> {
     })
 }
 
+/// Whether the OpenAI driver of `version` can ask for persistent reasoning
+/// (`experimental.persistentReasoning`), and OpenCode stores why such a reply ended.
+pub fn sends_persistent_reasoning(version: &str) -> bool {
+    runs(version) && since(version, (2, 6, 0))
+}
+
 pub const STARTUP_BUDGET: Duration = Duration::from_secs(30);
 #[cfg(all(test, target_os = "linux"))]
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);

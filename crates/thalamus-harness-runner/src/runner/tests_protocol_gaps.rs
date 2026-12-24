@@ -29,7 +29,18 @@ const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
     ("fork_tools", "OPCA", WITH_THE_HOST),
     ("restart_survival", "OPCA", WITH_THE_HOST),
     ("sealed_history", "OPCA", WITH_THE_HOST),
-    ("persistent_reasoning", "OPCA", TO_BUILD),
+    // OpenCode 2 declares it by itself from 2.6.0 on.
+    ("persistent_reasoning", "O", WITH_THE_HOST),
+    (
+        "persistent_reasoning",
+        "P",
+        "Pi drops the model's timing items from its history, and the next request needs them",
+    ),
+    (
+        "persistent_reasoning",
+        "CA",
+        "only OpenAI's models have the mode, and these agents run none of them",
+    ),
     (
         "fork_effort",
         "A",

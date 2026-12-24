@@ -42,7 +42,7 @@ import { conversionFor, restoreRow } from "./restore.ts";
 import type { Conversion } from "./restore.ts";
 import { installRouting, keptTurnNotes, rememberCache, rememberTurnNotes, toolCallStarted } from "./routing.ts";
 import { installVaultOnce } from "./vault-accessor/index.ts";
-import { withOutputCap, withTemperature } from "./limits.ts";
+import { withLimits, withOutputCap } from "./limits.ts";
 import { clearChosenTier } from "./service-tier.ts";
 import { createTrustCheck } from "./catalog-trust.ts";
 import type { TrustCheck } from "./catalog-trust.ts";
@@ -1455,9 +1455,7 @@ export function createThalamus({
     // Every request's output cap (runner contract §9.3.1): the run's, never above the
     // model's own limit, which OpenCode puts here first; the runner's default where
     // OpenCode puts none.
-    event.options = withTemperature(
-      withOutputCap(event.options, surface.limits?.max_output_tokens, surface.limits?.output_exact === true),
-      surface.limits?.temperature);
+    event.options = withLimits(event.options, surface.limits);
     event.tools = planned;
     lap("tools");
     // Images an earlier last resort replaced go out as their notes again, as they did
@@ -1514,9 +1512,7 @@ export function createThalamus({
     event.messages = asRequestMessages(messages);
     // A note whose message is among those already sent was placed when that one was.
     timing.missing = missing.filter((after) => !prepared.holds(after));
-    event.options = withTemperature(
-      withOutputCap(event.options, surface.limits?.max_output_tokens, surface.limits?.output_exact === true),
-      surface.limits?.temperature);
+    event.options = withLimits(event.options, surface.limits);
     // The media measure is the kept request's plus that of the messages appended to it.
     const limits = mediaLimits.get(event.sessionID);
     const joined = limits !== undefined && prepared.media?.key === limitsKey(limits)

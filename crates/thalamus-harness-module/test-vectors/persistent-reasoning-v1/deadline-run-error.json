@@ -1,0 +1,6 @@
+{
+  "class": "permanent",
+  "message": "the provider ended the reply at the reasoning deadline",
+  "provider_code": "reasoning_deadline",
+  "provider_detail_code": "reasoning_deadline_exceeded"
+}

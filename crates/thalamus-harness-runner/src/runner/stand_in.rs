@@ -254,6 +254,8 @@ pub struct StandInHost {
     /// as on OpenCode 2 and Claude Code. On by default; off for a stand-in serving Pi
     /// heads, whose structured executes follow Pi's journal instead.
     pub structured_on_send: std::sync::atomic::AtomicBool,
+    /// Whether its program can ask for persistent reasoning.
+    pub persistent_reasoning: std::sync::atomic::AtomicBool,
     pub configured_model: AtomicBool,
     pub model_inputs: Mutex<BTreeMap<(String, String), cortexkit_role_llm_runner::read::HeadInput>>,
     /// Why the session's program can't start a turn for the model catalog's trust state
@@ -343,6 +345,7 @@ impl StandInHost {
             steer_joins_only_a_running_turn: std::sync::atomic::AtomicBool::new(false),
             steer_claimed_first: std::sync::atomic::AtomicBool::new(false),
             structured_on_send: std::sync::atomic::AtomicBool::new(true),
+            persistent_reasoning: std::sync::atomic::AtomicBool::new(false),
             // Fixtures unrelated to model selection run with a deployment default.
             configured_model: AtomicBool::new(true),
             model_inputs: Mutex::default(),
@@ -779,6 +782,7 @@ impl host::Host for StandInHost {
             match model.provider.as_str() {
                 "anthropic" => "anthropic.messages",
                 "openai" => "openai.chatgpt_responses",
+                "openai-platform" => "openai.responses",
                 _ => "openai.chat_completions",
             }
             .to_owned(),
@@ -813,6 +817,9 @@ impl host::Host for StandInHost {
             let _ = resume.await;
         }
         self.reported_model.lock().unwrap().clone()
+    }
+    async fn sends_persistent_reasoning(&self) -> bool {
+        self.persistent_reasoning.load(Ordering::SeqCst)
     }
     fn run_limit_support(&self) -> RunLimitSupport {
         RunLimitSupport {

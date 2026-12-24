@@ -1440,6 +1440,7 @@ fn person_run(
         requested_tier: Default::default(),
         applied_tier: Default::default(),
         temperature: None,
+        persistent: false,
         routed_limits: None,
         model: None,
         effort_change_cache,

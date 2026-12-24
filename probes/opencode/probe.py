@@ -95,6 +95,12 @@ class Mock(BaseHTTPRequestHandler):
                 and not any(entry.get("type") == "function_call_output" for entry in input_items)):
             item = {"type": "function_call", "id": "fc_replay", "call_id": "call_replay", "name": "bash",
                     "arguments": '{"command":"printf PROBE_TOOL","description":"Print a probe marker"}'}
+        timed = ("reasoning_deadline", "current_time_reminder", "clock_call", "clock_call_output")
+        kept = [entry for entry in input_items if isinstance(entry, dict) and entry.get("type") in timed]
+        persistent = ((body.get("reasoning") or {}).get("experimental") or {}).get("persistent")
+        if persistent is not None or kept:
+            self.persistent_response(body, persistent, kept, item)
+            return
         events = [
             {"type": "response.created", "response": {"id": response_id}},
             {"type": "response.output_item.added", "output_index": 0,
@@ -113,6 +119,54 @@ class Mock(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         self.wfile.write(payload)
+
+    def persistent_response(self, body, persistent, kept, item):
+        """Answer as OpenAI's persistent reasoning does: refuse a request it would refuse, start
+        with the timing items, and cut the reply at the deadline when the prompt says so."""
+        clock = {"type": "clock"} in (body.get("tools") or [])
+        effort = (body.get("reasoning") or {}).get("effort")
+        # Each clock call needs its output beside it, under the same id.
+        calls = [entry.get("call_id") for entry in kept if entry["type"] == "clock_call"]
+        outputs = [entry.get("call_id") for entry in kept if entry["type"] == "clock_call_output"]
+        whole = all(entry.get("id") for entry in kept) and calls == outputs
+        if persistent != {"deadline": "24h"} or not clock or effort is not None or not whole:
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":{"message":"invalid persistent request","type":"invalid_request_error"}}')
+            return
+        turn = len(kept)
+        newest = [entry for entry in body["input"] if entry.get("role") == "user"][-1]
+        cut = "DEADLINE_CUT" in json.dumps(newest)
+        items = [
+            {"type": "current_time_reminder", "id": f"ctr_{turn}", "current_time": "2026-12-07T14:00:00Z"},
+            {"type": "clock_call", "id": f"cc_{turn}", "call_id": f"clock_{turn}"},
+            {"type": "clock_call_output", "id": f"cco_{turn}", "call_id": f"clock_{turn}",
+             "output": "2026-12-07T14:20:00Z"},
+            {**item, "id": f"{item['id']}_{turn}"},
+        ]
+        if not any(entry["type"] == "reasoning_deadline" for entry in kept):
+            items.insert(0, {"type": "reasoning_deadline", "id": "rd_1",
+                             "deadline": "2026-12-08T14:00:00Z", "reason": "activated"})
+        events = [{"type": "response.created", "response": {"id": f"resp_{turn}"}}]
+        for index, entry in enumerate(items):
+            message = entry["type"] == "message"
+            events.append({"type": "response.output_item.added", "output_index": index,
+                           "item": {**entry, "content": []} if message else entry})
+            if message:
+                events.append({"type": "response.output_text.delta", "item_id": entry["id"], "output_index": index,
+                               "content_index": 0, "delta": "PROBE_DONE"})
+            events.append({"type": "response.output_item.done", "output_index": index, "item": entry})
+        status = "incomplete" if cut else "completed"
+        response = {"id": f"resp_{turn}", "status": status, "output": items,
+                    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}
+        if cut:
+            response["incomplete_details"] = {"reason": "reasoning_deadline_exceeded"}
+        events.append({"type": f"response.{status}", "response": response})
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write("".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events).encode())
 
     def do_POST(self):
         raw_body = self.rfile.read(int(self.headers["Content-Length"]))

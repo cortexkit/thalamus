@@ -434,7 +434,8 @@ impl Runner {
         let mut answer = json!({
             "max_output_tokens": max_output_tokens,
             "max_steps": max,
-            // What only one run has, each of its requests asks for.
+            // A temperature or a reasoning mode holds for one run, so each of the run's
+            // requests has to ask whether it has one.
             "every_step": max.is_some()
                 || limits.max_output_tokens.is_some()
                 || own != Default::default(),
@@ -451,6 +452,9 @@ impl Runner {
         }
         if let Some(temperature) = own.temperature {
             answer["temperature"] = json!(temperature);
+        }
+        if own.persistent {
+            answer["reasoning_mode"] = json!(super::persistent::PERSISTENT);
         }
         Ok(answer)
     }

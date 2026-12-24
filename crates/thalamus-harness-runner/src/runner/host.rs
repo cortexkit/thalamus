@@ -1039,6 +1039,12 @@ pub trait Host: std::any::Any + Send + Sync {
         RunLimitSupport::default()
     }
 
+    /// Whether this host's installed program can ask a model for persistent reasoning
+    /// (llm-runner 9.3.7).
+    async fn sends_persistent_reasoning(&self) -> bool {
+        false
+    }
+
     fn session_run_limit_support(
         &self,
         _reference: &str,

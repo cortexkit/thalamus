@@ -347,7 +347,8 @@ fn opencode2_row(raw: Box<RawValue>, value: &Value) -> Row {
     let error = value
         .get("error")
         .filter(|error| error.is_object())
-        .map(opencode2_error);
+        .map(opencode2_error)
+        .or_else(|| deadline_cut(value));
     let mut text: Vec<String> = content
         .iter()
         .filter(|item| item["type"] == "text")
@@ -380,6 +381,17 @@ fn opencode2_row(raw: Box<RawValue>, value: &Value) -> Row {
             .any(|item| item["type"] == "tool" && item["executed"] != true),
         raw,
     }
+}
+
+/// OpenCode 2 stores a reply that OpenAI cut at the persistent reasoning deadline as one
+/// that stopped by itself, with OpenAI's own word beside it. The run must not pass such a
+/// reply off as complete (llm-runner 6.6). One that ends in calls goes on with their results.
+fn deadline_cut(value: &Value) -> Option<Value> {
+    (value["rawFinish"] == super::persistent::DEADLINE_EXCEEDED && value["finish"] != "tool-calls")
+        .then(|| {
+            json!({"name": super::persistent::DEADLINE_EXCEEDED,
+                "data": {"message": "the provider ended the reply at the reasoning deadline"}})
+        })
 }
 
 /// Refuse `media: "media_refs"` before any read work when the session's runner doesn't
@@ -775,6 +787,7 @@ fn opencode2_error_kind(kind: &str) -> Option<(&'static str, Option<&'static str
         }
         "provider.quota" => ("permanent", Some(codes::BILLING_EXHAUSTED)),
         "provider.content-filter" => ("permanent", Some(codes::CONTENT_FILTER)),
+        super::persistent::DEADLINE_EXCEEDED => ("permanent", Some(codes::REASONING_DEADLINE)),
         "provider.invalid-request"
         | "provider.invalid-output"
         | "provider.unsupported-operation"
@@ -1167,6 +1180,8 @@ pub(super) struct RunMeta {
     pub applied_tier: Option<super::service_tier::ServiceTier>,
     #[serde(default)]
     pub temperature: Option<super::temperature::Temperature>,
+    #[serde(default)]
+    pub persistent: bool,
     #[serde(default)]
     restart: Option<super::restart::Restart>,
     pub run_id: String,

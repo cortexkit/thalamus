@@ -50,6 +50,7 @@ pub(crate) mod ordered_pace;
 mod oversized_event;
 mod parked_at_stop;
 mod payer_refusal_fallback;
+mod persistent;
 mod photo_below_fresh_marker;
 mod plan_mid_run;
 mod plan_note_undo;

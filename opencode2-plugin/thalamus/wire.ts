@@ -165,7 +165,7 @@ export type Surface = {
   ride_plan?: RidePlan;
   // `limits.max_output_tokens` is the run's output cap (`Endpoint::step_limits`), and
   // `output_exact` says routing resolved it, so the request asks for exactly that.
-  limits?: { max_output_tokens?: number | null; output_exact?: boolean; final_step?: boolean; temperature?: number };
+  limits?: { max_output_tokens?: number | null; output_exact?: boolean; final_step?: boolean; temperature?: number; reasoning_mode?: string };
   turn_notes?: TurnNote[];
   plan_notes?: PlanNote[];
   // A fork's model request (`runner::fork`): which request of the head it is based on.

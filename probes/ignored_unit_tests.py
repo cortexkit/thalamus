@@ -779,11 +779,14 @@ LOCAL_HOST_BINARY = {
     # late answer, or a message lets the call go.
     "thalamus-harness-module runner_tests::runner_tests_held_calls::real_opencode2_a_held_call_waits_for_its_late_answer",
     "thalamus-harness-module runner_tests::runner_tests_held_calls::real_opencode2_a_message_lets_a_held_call_go",
+    "thalamus-harness-module runner_tests::runner_tests_held_calls::real_opencode2_an_urgent_message_lets_a_held_call_go",
     "thalamus-harness-module runner_tests::runner_tests_held_calls::real_pi_a_held_call_waits_for_its_late_answer",
     "thalamus-harness-module runner_tests::runner_tests_held_calls::real_pi_a_message_lets_a_held_call_go",
     # The same hosts: a send's temperature is in the model requests of its own run only.
     "thalamus-harness-module runner_tests::runner_tests_temperature::real_opencode2_a_sends_temperature_reaches_its_own_run_only",
     "thalamus-harness-module runner_tests::runner_tests_temperature::real_pi_a_sends_temperature_reaches_its_own_run_only",
+    # OpenCode 2.6.0 or later: a run that reasons against OpenAI's deadline.
+    "thalamus-harness-module runner::tests_opencode2_real::persistent::real_opencode2_a_persistent_run_reasons_against_a_deadline",
     # PI_BIN (the pinned Pi) and python3: a Stop while a plan tool call is out answers within
     # seconds, rather than waiting on Pi's next model step until its deadline.
     "thalamus-harness-module runner_tests::runner_tests_call_yield::real_pi_stop_with_a_tool_call_out_ends_the_turn_promptly",

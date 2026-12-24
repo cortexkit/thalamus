@@ -1,6 +1,7 @@
 // The output cap every model request carries (runner contract §9.3.1, llm-runner 0.10.1:
 // every step's output is bounded, whether or not the run asked for a cap).
 import type { SessionContext } from "./host.ts";
+import type { Surface } from "./wire.ts";
 
 // The runner's documented default, for a request OpenCode sends with no cap of its own.
 // OpenCode fills `maxTokens` from the model's catalog output limit for most drivers; its
@@ -35,4 +36,20 @@ export function withOutputCap(options: Options, runCap: unknown, exact = false):
 // keeps the options it had.
 export function withTemperature(options: Options, temperature: unknown): Options {
   return typeof temperature === "number" && Number.isFinite(temperature) ? { ...options, temperature } : options;
+}
+
+// The request's options for a run that reasons against a deadline (runner contract §9.3.7).
+// OpenCode 2.6.0 and later then asks OpenAI for it, with the clock and without an effort, and
+// sends the timing items of earlier replies back only with such a request.
+export function withReasoningMode(options: Options, mode: unknown): Options {
+  if (mode !== "persistent") return options;
+  const own = options?.experimental;
+  const experimental = own !== null && typeof own === "object" && !Array.isArray(own) ? own : {};
+  return { ...options, experimental: { ...experimental, persistentReasoning: { deadline: "24h" } } };
+}
+
+// Everything the module's answer to a request says of its options.
+export function withLimits(options: Options, limits: Surface["limits"]): Options {
+  const capped = withOutputCap(options, limits?.max_output_tokens, limits?.output_exact === true);
+  return withReasoningMode(withTemperature(capped, limits?.temperature), limits?.reasoning_mode);
 }

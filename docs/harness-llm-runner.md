@@ -685,14 +685,24 @@ there is one, and otherwise places the note according to the provider's message-
   ignored: nothing stores, freezes or compares it, and a retry with another label is the
   same send. A malformed one (`null`, not a string, or outside `[a-z0-9_-]{1,32}`) is
   refused `invalid_params` naming `session_class` before anything is written.
-- **`reasoning_mode` (llm-runner §9.3.7).** OpenCode 2, Pi and Claude Code do not
-  declare `persistent_reasoning`. A top-level mode string on `session.send` is
-  refused as `reasoning_mode_unsupported` with `detail.class: "permanent"` and
-  `detail.reasoning_mode` equal to the string as sent. This applies with or without
-  `send_id`, before any store write. Routing's `<model>:persistent` pin becomes
-  `reasoning_mode: "persistent"` on the send, even if the model comes from a plan
-  or head selection. If that is the only choice, the send fails; Thalamus never
-  falls back to ordinary reasoning. Omitting the mode leaves ordinary sends unchanged.
+- **`reasoning_mode` (llm-runner §9.3.7).** Only OpenCode 2 from version 2.6.0 on declares
+  `persistent_reasoning`, for models used with an OpenAI API key (`openai-platform`) that the
+  model catalog says take it (`capability.persistent_reasoning`). Each model request of the
+  run then asks for OpenAI's 24-hour deadline, offers OpenAI's own clock and names no effort,
+  and the model's timing items go back with the history. The next run is ordinary again unless
+  its send names the mode. A reply that OpenAI cuts at the deadline ends its run `error` with
+  `provider_code: "reasoning_deadline"` and stays in the chat. A tool result that comes after
+  the deadline is refused by OpenAI, and the run ends with that error: nothing renews the
+  deadline within a run. The send is refused before anything is stored:
+  - as `invalid_params` naming `reasoning_mode` when it also names a `model.variant` (the
+    effort), when the session has no tools (`tools: []`), or when it would join an ordinary run;
+  - as `reasoning_mode_unsupported`, with `detail.class: "permanent"` and
+    `detail.reasoning_mode` equal to the string as sent, for any other mode, model, sign-in
+    (a ChatGPT one too), OpenCode version or harness. Thalamus never falls back to ordinary
+    reasoning.
+
+  Pi doesn't keep the timing items, which every later request needs. Claude Code and
+  Antigravity run no OpenAI model.
 - **Delivery modes.** `queue` (the default) waits in the module until the running turn
   ends. `steer` joins the running turn as the host's own steer, or starts a turn when
   none is running. On OpenCode 2, `interrupt` stops the running turn and starts the
@@ -759,13 +769,14 @@ there is one, and otherwise places the note according to the provider's message-
     counting once the provider holds the call. A call that a daemon upgrade cut off is
     listed too, with reason `daemon_upgrade`, until its outcome is known.
   - A model request that waits for its compaction provider's view for more than a second:
-    `reason: "compaction_wait"`, with the latest end as `deadline_ms`.
+    `reason: "compaction_wait"`. `deadline_ms` says when the runner stops waiting for it at
+    the latest.
 
   The stream gets a durable `control` event (`runner_event: "run_status"`) with these
   members when the list of held calls changes, and when a wait for a view begins and ends,
   and a live `run_status` frame beside it. A run that ended with an error carries `awaits`
   on every surface, saying who acts next. `run.result` of a run that hasn't ended has none.
-  A time that has passed is left out.
+  A `deadline_ms` or `retry_at_ms` that has passed is left out.
 - **Run limits** (OpenCode 2, Claude Code and send-started Pi sessions). `tools: []` on
   the admitting send gives a session no tools: not its plan's, not the host's own, and not
   one a plan refresh adds, on every run and after a restart. On Pi the extension switches

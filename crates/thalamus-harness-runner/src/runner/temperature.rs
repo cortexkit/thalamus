@@ -83,12 +83,14 @@ pub(super) fn starting(send: &SendRecord) -> Option<Temperature> {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct OwnTerms {
     pub temperature: Option<f64>,
+    pub persistent: bool,
 }
 
 impl OwnTerms {
     pub(super) fn parse(object: &serde_json::Map<String, Value>) -> Result<Self, Refusal> {
         Ok(Self {
             temperature: super::run_params::parse(object)?.temperature,
+            persistent: super::persistent::requested(object),
         })
     }
 
@@ -97,6 +99,9 @@ impl OwnTerms {
     pub(super) fn join(self, run: &RunRecord) -> Result<(), Refusal> {
         if !agrees(self.temperature, run.temperature.as_ref()) {
             return Err(Refusal::invalid(FIELD));
+        }
+        if self.persistent && !run.persistent {
+            return Err(Refusal::invalid(super::persistent::FIELD));
         }
         Ok(())
     }
@@ -111,6 +116,7 @@ fn agrees(asked: Option<f64>, running: Option<&Temperature>) -> bool {
 pub(super) struct Terms {
     tier: ServiceTier,
     temperature: Option<Temperature>,
+    persistent: bool,
 }
 
 impl Terms {
@@ -118,6 +124,7 @@ impl Terms {
         Self {
             tier: run.requested_tier,
             temperature: run.temperature,
+            persistent: run.persistent,
         }
     }
 
@@ -125,17 +132,19 @@ impl Terms {
         Self {
             tier: run.requested_tier,
             temperature: run.temperature,
+            persistent: run.persistent,
         }
     }
 
     pub(super) fn admit(&self, send: &SendRecord) -> bool {
         super::service_tier::may_join(send.requested_tier, self.tier)
             && agrees(send.temperature, self.temperature.as_ref())
+            && (self.persistent || !send.persistent)
     }
 
     /// Whether `send` names anything that a run could disagree with.
     pub(super) fn named_by(send: &SendRecord) -> bool {
-        send.requested_tier.is_some() || send.temperature.is_some()
+        send.requested_tier.is_some() || send.temperature.is_some() || send.persistent
     }
 }
 
@@ -158,6 +167,7 @@ impl Runner {
             .filter(|run| !run.terminal())
             .map_or_else(OwnTerms::default, |run| OwnTerms {
                 temperature: of(&run).filter(|_| !thinks(&run)),
+                persistent: run.persistent,
             }))
     }
 }

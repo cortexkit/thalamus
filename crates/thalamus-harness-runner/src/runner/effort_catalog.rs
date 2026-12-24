@@ -84,6 +84,7 @@ struct ModelFacts {
     preserved_reasoning: Option<bool>,
     media: MediaFacts,
     temperature: super::temperature::Range,
+    persistent_reasoning: bool,
 }
 
 #[derive(Clone)]
@@ -546,6 +547,12 @@ impl Catalog {
         self.model_facts(provider, model, true).await.effort()
     }
 
+    /// Whether the catalog says that `model` takes persistent reasoning at `provider`.
+    pub(super) async fn takes_persistent_reasoning(&self, provider: &str, model: &str) -> bool {
+        let read = self.model_facts(provider, model, true).await;
+        matches!(read, ModelRead::Answered(facts) if facts.persistent_reasoning)
+    }
+
     fn preserved(&self, provider: &str, model: &str) -> Option<bool> {
         self.state()
             .row(catalog_provider(provider, model), model)?
@@ -589,7 +596,8 @@ impl Catalog {
                 json!({
                     "provider_id": provider, "model_id": model,
                     "fact_prefixes": &[FACT, PRESERVED_REASONING, IMAGE_COUNT, IMAGE_EDGE, REQUEST_BYTES, IMAGE_BYTES, IMAGE_FORMATS,
-                        super::temperature::SUPPORTED, super::temperature::BOUNDS][..],
+                        super::temperature::SUPPORTED, super::temperature::BOUNDS,
+                        super::persistent::SUPPORTED][..],
                 }),
             )
             .await
@@ -613,6 +621,7 @@ impl Catalog {
             preserved_reasoning: fact(PRESERVED_REASONING),
             media: MediaFacts::from_catalog(facts),
             temperature: super::temperature::Range::from_catalog(facts),
+            persistent_reasoning: fact(super::persistent::SUPPORTED) == Some(true),
         };
         let mut state = self.state();
         if !self.read_under(&mut state, reply.trust_id.as_deref()) {

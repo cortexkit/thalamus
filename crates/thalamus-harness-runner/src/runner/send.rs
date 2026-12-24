@@ -84,7 +84,10 @@ fn may_join(
         })
 }
 
-fn starting_model(session: &SessionRecord, named: Option<&RunModel>) -> Option<RunModel> {
+pub(super) fn starting_model(
+    session: &SessionRecord,
+    named: Option<&RunModel>,
+) -> Option<RunModel> {
     named.cloned().or_else(|| {
         session
             .head_selection
@@ -162,6 +165,7 @@ const ACCEPTED_FIELDS: &[&str] = &[
     "retention_policy",
     "route_decision_id",
     "service_tier",
+    "reasoning_mode",
     "model",
     "template",
     "expires_at_ms",
@@ -2303,6 +2307,17 @@ impl Runner {
             )
             .await?;
         }
+        if super::persistent::requested(&object) {
+            self.check_persistent_model(
+                session_ref,
+                guard,
+                selected_host.as_ref(),
+                &project_root,
+                model.as_ref(),
+                limits.no_tools,
+            )
+            .await?;
+        }
         clock.step("model_checks");
         // Structured output is checked against the tools the run is offered: none with
         // `tools: []`, otherwise the plan's.
@@ -2980,6 +2995,12 @@ impl Runner {
         self.follow_scope(session_ref, &mut session, binding);
         let structured = self.structured_admit(binding, &object, Some(&session))?;
         let own = super::temperature::OwnTerms::parse(&object)?;
+        // The run keeps the model that was checked for it, also when it starts later.
+        let send_model = if own.persistent {
+            Box::pin(self.persistent_follow(session_ref, guard, &session, send_model)).await?
+        } else {
+            send_model
+        };
         self.accept_boxed(
             session_ref,
             session,
@@ -3535,6 +3556,7 @@ impl Runner {
             route_decision_id: route_decision_id.clone(),
             requested_tier: tier,
             temperature: own.temperature,
+            persistent: own.persistent,
             agent_id,
             structured_request: structured_request.clone(),
             routing_checked: None,
@@ -3679,6 +3701,7 @@ impl Runner {
                         requested_tier,
                         applied_tier: Default::default(),
                         temperature: super::temperature::starting(&send),
+                        persistent: send.persistent,
                         routed_limits: None,
                         model: run_model.clone(),
                         effort_change_cache: None,
@@ -3731,6 +3754,7 @@ impl Runner {
                         requested_tier,
                         applied_tier: Default::default(),
                         temperature: super::temperature::starting(&send),
+                        persistent: send.persistent,
                         routed_limits: None,
                         model: run_model.clone(),
                         effort_change_cache: None,

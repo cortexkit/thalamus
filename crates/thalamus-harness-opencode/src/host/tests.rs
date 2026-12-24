@@ -844,6 +844,23 @@ fn launch_pins_inline_media_and_catalog_window_from_2_6_on() {
 }
 
 #[test]
+fn persistent_reasoning_needs_a_driver_from_2_6_on() {
+    for (version, sends) in [
+        ("2.5.1", false),
+        ("2.6.0", true),
+        ("2.6.7", true),
+        ("2.7.0", true),
+        ("3.0.0", false),
+    ] {
+        assert_eq!(
+            super::sends_persistent_reasoning(version),
+            sends,
+            "{version}"
+        );
+    }
+}
+
+#[test]
 fn version_output_is_read_only_in_its_measured_form_and_from_the_oldest_known_release_on() {
     let parse = |text: &str| parse_version_output(text).map_err(|e| e.to_string());
     assert_eq!(parse("opencode v2.0.26\n").unwrap(), "2.0.26");

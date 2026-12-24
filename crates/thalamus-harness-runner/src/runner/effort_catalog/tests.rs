@@ -17,7 +17,8 @@ fn expected_prefixes() -> Value {
         IMAGE_BYTES,
         IMAGE_FORMATS,
         "capability.temperature",
-        "limit.temperature_"
+        "limit.temperature_",
+        "capability.persistent_reasoning"
     ])
 }
 
