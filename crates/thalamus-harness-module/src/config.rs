@@ -647,7 +647,7 @@ impl LaunchConfig {
             idle_stop_minutes: settings.pi.idle_stop_minutes,
             hosted_heads,
         };
-        let pi = Some(match deployment.pi {
+        let pi = settings.pi.enabled.then(|| match deployment.pi {
             Some(config) => pi_with(config.hosted_heads.map(|mut hosted| {
                 hosted.plugins = config.plugins;
                 hosted.env = join_env("/pi/env", &settings.pi.env, hosted.env, &mut warnings);
@@ -657,8 +657,7 @@ impl LaunchConfig {
                 let env = join_env("/pi/env", &settings.pi.env, Env::new(), &mut warnings);
                 pi_with(Some(HostedHeadsConfig::found(env)))
             }
-        })
-        .filter(|_| settings.pi.enabled);
+        });
         let finds_claude_code = settings.claude_code.enabled && deployment.claude_code.is_none();
         let claude_code = deployment
             .claude_code

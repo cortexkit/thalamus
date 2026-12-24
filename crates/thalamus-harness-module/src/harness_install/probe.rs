@@ -75,11 +75,7 @@ pub(crate) async fn node_version(node: &Path, folder: &Path) -> Result<String> {
         .ok()
         .filter(|_| status.success())
         .map(str::trim)
-        .filter(|version| {
-            version
-                .strip_prefix('v')
-                .is_some_and(|version| valid_version_token(version))
-        })
+        .filter(|version| version.strip_prefix('v').is_some_and(valid_version_token))
         .map(str::to_owned)
         .ok_or_else(|| failed("node --version did not report a version"))
 }

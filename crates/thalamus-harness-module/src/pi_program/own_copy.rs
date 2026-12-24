@@ -276,10 +276,8 @@ fn copy_folder(from: &Path, to: &Path, package: bool) -> io::Result<()> {
             if !unused {
                 copy_folder(&path, &place, inside_modules(from, &text))?;
             }
-        } else if kind.is_file() {
-            if !unused_file(&text) {
-                fs::copy(&path, &place).map_err(|error| at(&path, error))?;
-            }
+        } else if kind.is_file() && !unused_file(&text) {
+            fs::copy(&path, &place).map_err(|error| at(&path, error))?;
         }
         // A link to another package is written from the plan, and no other is needed.
     }

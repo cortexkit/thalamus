@@ -904,7 +904,7 @@ async fn own_program(prefix: &Path, person: &Path) {
     let why = "sign-in plugins couldn't be downloaded";
     assert!(refused.message.contains(why), "{refused:?}");
     let new = computer.head("ses_new");
-    let refused = computer.call(&new, "session.send", send("new", "Hello?", FREE));
+    let refused = computer.call(&new, "session.send", send("new", "Hello?", CLAUDE));
     let refused = refused.await.unwrap_err();
     assert!(refused.message.contains(why), "{refused:?}");
     by_hand::real_sign_ins(computer.live.programs.store(), "2.6.7+2", keep_on_loopback);

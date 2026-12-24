@@ -126,8 +126,7 @@ async fn run_endings_share_stable_awaits_on_reads_and_replay() {
             })
             .unwrap();
 
-        let reads = |expected: Option<Value>| async {
-            let expected = &expected;
+        let reads = async |expected: Option<Value>| {
             let mut replies = Vec::new();
             for method in ["run.status", "run.result", "session.head"] {
                 let params = if method == "session.head" {
