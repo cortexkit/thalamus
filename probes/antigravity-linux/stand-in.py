@@ -97,7 +97,8 @@ class StandIn(BaseHTTPRequestHandler):
         # Each request in short, for chats whose requests are many megabytes.
         summary = {'title': is_title, 'bytes': len(data), 'items': len(content),
                    'first': content[0].get('parts', [{}])[0].get('text', '')[:4000], 'last': last[:200]}
-        long_answer = 'ANTIGRAVITY_LONG_ANSWER' in prompt
+        # `ANTIGRAVITY_LONG_ANSWER <turn> <n> MiB` answers with about that much text.
+        long_answer = re.search(r'ANTIGRAVITY_LONG_ANSWER (\d+) (\d+) MiB', prompt)
         with self.lock:
             with (self.out / 'summaries.jsonl').open('a') as log:
                 log.write(json.dumps(summary) + '\n')
@@ -162,7 +163,7 @@ class StandIn(BaseHTTPRequestHandler):
             elif last.startswith('You have been working on the task described above'):
                 self.send_part({'text': 'STAND_IN_SUMMARY of what came before.'}, True)
             elif long_answer:
-                self.send_part({'text': f'{prompt.split("LONG_ANSWER", 1)[1][:6]} ' + 'many words ' * 95_000}, True)
+                self.send_part({'text': f'{long_answer[1]} ' + 'many words ' * (95_000 * int(long_answer[2]))}, True)
             elif is_side:
                 self.send_part({'text': 'A side '}, False)
                 self.send_part({'text': 'answer.', 'thoughtSignature': 'YWd5U2lnU2lkZQ=='}, True)

@@ -1,10 +1,15 @@
-//! A chat whose agent holds more than 16 MiB of history. The agent sends all of it in every
-//! request until it writes a checkpoint of its own, and it does that by the usage it is told.
+//! A chat whose agent holds more history than the gateway lets it go on with. The agent sends all
+//! of it in every request until it writes a checkpoint of its own, and it does that by the usage it
+//! is told. The stand-in always counts a few tokens, as Google does for pictures, so only the
+//! gateway can tell the agent of a full context (`antigravity::gateway::intake`).
 use super::*;
 use crate::runner::store::harness_content::HarnessContent;
 
-/// Each answer is about 1 MiB, so the history is past 16 MiB after sixteen of them.
 const TURNS: usize = 20;
+/// The size of each answer in MiB. Under a view the agent is told to shorten its history past
+/// 12 MiB, and without one past 64 MiB. Both chats get there in their thirteenth or fourteenth turn.
+const UNDER_A_VIEW: usize = 1;
+const WITHOUT_A_VIEW: usize = 5;
 
 fn summaries(rig: &Rig) -> Vec<Value> {
     let text = std::fs::read_to_string(rig.out.join("summaries.jsonl")).unwrap();
@@ -14,17 +19,18 @@ fn summaries(rig: &Rig) -> Vec<Value> {
         .collect()
 }
 
-/// Grow a chat turn by turn and answer what went to Google for each request, and the turn
-/// after which the agent's journal first held a checkpoint.
+/// Grow a chat turn by turn, by `mib` MiB each, and answer what went to Google for each request,
+/// and the turn after which the agent's journal first held a checkpoint.
 async fn grow(
     rig: &Rig,
     module: &Module,
     binding: &crate::runner::Binding,
     plan: &Value,
+    mib: usize,
 ) -> (Vec<Value>, usize) {
     let mut checkpoint = None;
     for turn in 0..TURNS {
-        let prompt = format!("ANTIGRAVITY_LONG_ANSWER {turn:03}");
+        let prompt = format!("ANTIGRAVITY_LONG_ANSWER {turn:03} {mib} MiB");
         let id = format!("grow-{turn}");
         let run = module
             .start_run_planned(binding, &id, &prompt, plan.clone())
@@ -70,7 +76,7 @@ async fn real_antigravity_a_long_chat_goes_on_under_a_view() {
     let binding = rig.binding();
     let mut managed = plan();
     managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
-    let (sent, _) = grow(&rig, &module, &binding, &managed).await;
+    let (sent, _) = grow(&rig, &module, &binding, &managed, UNDER_A_VIEW).await;
     // Nobody cut the chat yet, so each request holds all of it: the newest one is longer than
     // what the gateway once took from the agent.
     assert_eq!(sent.len(), TURNS, "the checkpoint went to Google");
@@ -119,17 +125,21 @@ async fn real_antigravity_a_long_chat_goes_on_by_the_agents_own_checkpoint() {
     let rig = Rig::new();
     let module = rig.start().await;
     let binding = rig.binding();
-    let (sent, _) = grow(&rig, &module, &binding, &plan()).await;
+    let (sent, _) = grow(&rig, &module, &binding, &plan(), WITHOUT_A_VIEW).await;
     let asked = "You have been working on the task described above";
     let at = sent
         .iter()
         .position(|request| request["last"].as_str().unwrap().starts_with(asked))
         .expect("the model was never asked for a summary");
-    assert!(sent[at]["bytes"].as_u64().unwrap() > 12 << 20);
+    assert!(sent[at]["bytes"].as_u64().unwrap() > 64 << 20);
     let next = &sent[at + 1];
     let first = next["first"].as_str().unwrap();
     assert!(first.contains("CONTEXT_SUMMARY"), "{next}");
     assert!(first.contains("STAND_IN_SUMMARY"), "{next}");
-    assert!(next["bytes"].as_u64().unwrap() < 4 << 20, "{next}");
+    let few_answers = 4 * WITHOUT_A_VIEW as u64;
+    assert!(
+        next["bytes"].as_u64().unwrap() < few_answers << 20,
+        "{next}"
+    );
     module.stop().await;
 }
