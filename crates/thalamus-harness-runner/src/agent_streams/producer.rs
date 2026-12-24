@@ -8,6 +8,7 @@
 use super::cursor::{Cursor, Cursors, IdChanges, Position, Unconfirmed};
 use super::door::{Digest, Door, DoorError, Offsets, Transport, OFFSETS_WATCH};
 use super::frame::Kind;
+use super::records::Edits;
 use super::restore::{self, Recovery};
 use super::runner_state::RunnerFrame;
 use super::sources::{Out, Produced, Source, SourceError};
@@ -91,6 +92,10 @@ struct Stream {
     removals: bool,
     /// Look at every streamed record for edits, or the whole file prefix for changes.
     full_scan: bool,
+    /// Look at the ended run's records for edits.
+    run_ended: bool,
+    /// The last time all records of an OpenCode 2 session were compared.
+    compared: Option<Compared>,
     /// Where a full comparison of a chat's database goes on.
     scan: Option<super::journal::Scan>,
     /// The chat's database as it was before the last pass read it.
@@ -111,6 +116,16 @@ struct Stream {
     waiting_for_watch_slot: bool,
 }
 
+/// What the next checks of an OpenCode 2 session's records go by.
+#[derive(Clone, Copy)]
+struct Compared {
+    at: Instant,
+    /// The newest edit stamp streamed then.
+    stamp: i64,
+    /// The newest record streamed when an ended run's records, or all, were last compared.
+    seq: i64,
+}
+
 impl Stream {
     fn new(head: Head) -> Self {
         Self {
@@ -119,6 +134,8 @@ impl Stream {
             dirty: true,
             removals: true,
             full_scan: true,
+            run_ended: false,
+            compared: None,
             scan: None,
             stamp: None,
             retry_at: None,
@@ -1039,6 +1056,14 @@ impl Task {
             stream.dirty = true;
             match change {
                 Change::Finished => {}
+                Change::RunEnded
+                    if matches!(stream.head.source, Source::Records { .. })
+                        && stream
+                            .compared
+                            .is_some_and(|last| last.at.elapsed() < self.pacing.compare_all) =>
+                {
+                    stream.run_ended = true;
+                }
                 Change::RunEnded => {
                     stream.removals = true;
                     stream.full_scan = true;
@@ -1345,9 +1370,24 @@ impl Task {
             stream.scan = produced.scan;
         }
         if outcome == Outcome::Done && produced.caught_up {
+            if let Position::Records {
+                seq, time_updated, ..
+            } = cursor.position
+            {
+                if stream.full_scan {
+                    stream.compared = Some(Compared {
+                        at: Instant::now(),
+                        stamp: time_updated,
+                        seq,
+                    });
+                } else if let Some(last) = stream.compared.as_mut().filter(|_| stream.run_ended) {
+                    last.seq = seq;
+                }
+            }
             stream.dirty = false;
             stream.removals = false;
             stream.full_scan = false;
+            stream.run_ended = false;
         }
         let moved = cursor.end != started;
         let caught_up = outcome == Outcome::Done && produced.caught_up;
@@ -1428,7 +1468,24 @@ impl Task {
                 let cursors = self.cursors.clone();
                 let session_ref = key.to_owned();
                 let position = cursor.position.clone();
-                let full_scan = stream.full_scan;
+                let edits = match (stream.full_scan, stream.compared) {
+                    (true, last) => Edits::All {
+                        // What an earlier start compared last isn't known, only that no run
+                        // ended much later than this without it.
+                        since: last.map_or_else(
+                            || {
+                                let Position::Records { time_updated, .. } = &position else {
+                                    return i64::MIN;
+                                };
+                                let ago = self.pacing.compare_all.as_millis();
+                                time_updated.saturating_sub(i64::try_from(ago).unwrap_or(i64::MAX))
+                            },
+                            |last| last.stamp,
+                        ),
+                    },
+                    (false, Some(last)) if stream.run_ended => Edits::Run { after: last.seq },
+                    _ => Edits::Recent,
+                };
                 let removals = stream.removals;
                 let ratio = self.pacing.snapshot_ratio;
                 tokio::task::spawn_blocking(move || {
@@ -1442,7 +1499,7 @@ impl Task {
                         session_ref: &session_ref,
                         message_bytes,
                         info: &info,
-                        full_scan,
+                        edits,
                         check_removals: removals,
                         budget,
                         snapshot_ratio: ratio,

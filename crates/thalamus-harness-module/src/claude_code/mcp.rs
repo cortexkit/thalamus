@@ -134,6 +134,11 @@ pub trait PlanTools: Send + Sync {
     /// The session's tool definitions as its plan holds them (`name`, `description`,
     /// `input_schema`, and the `reply` bounds a tool declares).
     async fn list(&self) -> Result<Vec<Value>, &'static str>;
+    /// The server was asked for a call. [`Self::call_answered`] follows, also for a call that
+    /// is refused or stopped.
+    fn call_opened(&self) {}
+    /// The server is done with a call, and its answer is on its way.
+    fn call_answered(&self) {}
     /// Identify the native tool call this HTTP request answers. Claude Code supplies the
     /// call id explicitly; another client must prove its id from its own durable record.
     async fn native_call_id(&self, params: &Value) -> Option<String> {
@@ -852,6 +857,22 @@ enum PreparedCall {
     },
 }
 
+/// A call from its request to its answer, as [`PlanTools`] is told of it.
+struct Open(Arc<dyn PlanTools>);
+
+impl Open {
+    fn new(tools: Arc<dyn PlanTools>) -> Self {
+        tools.call_opened();
+        Self(tools)
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.call_answered();
+    }
+}
+
 type Step =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, &'static str>> + Send>>;
 
@@ -981,6 +1002,7 @@ impl Admitted {
             .get("progressToken")
             .filter(|token| token.is_string() || token.is_u64() || token.is_i64())
             .cloned();
+        let open = Open::new(self.tools.clone());
         // Validate the model call id before registering the JSON-RPC call.
         let Some(call_id) = self
             .tools
@@ -1030,6 +1052,7 @@ impl Admitted {
             frames,
             stopped,
             new_key,
+            open,
         ));
         #[cfg(test)]
         runs.lock()
@@ -1137,6 +1160,8 @@ impl Admitted {
         frames: tokio::sync::mpsc::Sender<Bytes>,
         mut stopped: tokio::sync::oneshot::Receiver<()>,
         new_key: Option<String>,
+        // Dropped once the answer is in the stream.
+        _open: Open,
     ) {
         if !registration.begin() {
             return;

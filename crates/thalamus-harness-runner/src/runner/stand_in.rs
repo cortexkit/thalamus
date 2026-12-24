@@ -148,6 +148,8 @@ pub struct StandInHost {
     /// How many times the runner asked this host what it holds: a report of its changes
     /// (`catch_up`) or its state.
     pub observations: std::sync::atomic::AtomicUsize,
+    /// The sessions whose kept window the host was told to drop.
+    pub let_go: Mutex<BTreeSet<String>>,
     pub restart_answer: Mutex<Option<Result<bool, &'static str>>>,
     pub restart_offers: std::sync::atomic::AtomicUsize,
     pub restart_waits_for_step: std::sync::atomic::AtomicBool,
@@ -296,6 +298,7 @@ impl StandInHost {
             point_reads: std::sync::atomic::AtomicUsize::new(0),
             delivered_steers: std::sync::atomic::AtomicBool::new(false),
             observations: std::sync::atomic::AtomicUsize::new(0),
+            let_go: Mutex::default(),
             restart_answer: Mutex::default(),
             restart_offers: std::sync::atomic::AtomicUsize::new(0),
             restart_waits_for_step: std::sync::atomic::AtomicBool::new(false),
@@ -1269,6 +1272,10 @@ impl host::Host for StandInHost {
         } else {
             Ok(false)
         }
+    }
+
+    async fn let_go_of_window(&self, session: &SessionId, _unused_for: std::time::Duration) {
+        self.let_go.lock().unwrap().insert(session.0.clone());
     }
 
     async fn stop(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {

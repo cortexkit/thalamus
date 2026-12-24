@@ -20,8 +20,9 @@
 //! and version, its model, the window's cut and the applied view. When any of them
 //! changes nothing kept is reused. Nothing here is stored: a module restart starts
 //! empty. Each session keeps only its latest window, a session's window is kept only up
-//! to [`SESSION_BYTES`], and all sessions together up to [`TOTAL_BYTES`], the sessions
-//! that read their windows longest ago going first.
+//! to [`SESSION_BYTES`], and all sessions together up to [`TOTAL_BYTES`] or a twentieth
+//! of the installed memory, the sessions that read their windows longest ago going first.
+//! An idle session's window goes sooner ([`MappedWindows::let_go`]).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -39,9 +40,9 @@ use crate::runner::store::harness_content::Row;
 /// is mapped afresh at every request rather than kept.
 pub const SESSION_BYTES: usize = 32 << 20;
 
-/// The most all sessions' kept windows together may take, by [`approximate_bytes`]. The
-/// module serves about 15 long-lived sessions at once, each with a window of a few
-/// megabytes.
+/// The most all sessions' kept windows together may take, by [`approximate_bytes`], on a
+/// computer with enough memory ([`thalamus_harness::memory::at_most_a_twentieth`]). The
+/// module serves about 15 long-lived sessions at once, each with a window of a few megabytes.
 pub const TOTAL_BYTES: usize = 160 << 20;
 
 /// The reading of a session's window that kept entries belong to: when any of it
@@ -202,8 +203,9 @@ struct Window {
     scope: Scope,
     by_mid: HashMap<String, Arc<Mapped>>,
     bytes: usize,
-    /// When the session last read its window, by [`Kept::reads`].
+    /// When the session last read its window, by [`Kept::reads`] and by the clock.
     read: u64,
+    used: tokio::time::Instant,
 }
 
 #[derive(Default)]
@@ -234,7 +236,10 @@ pub struct MappedWindows {
 
 impl Default for MappedWindows {
     fn default() -> Self {
-        Self::with_limits(SESSION_BYTES, TOTAL_BYTES)
+        Self::with_limits(
+            SESSION_BYTES,
+            thalamus_harness::memory::at_most_a_twentieth(TOTAL_BYTES),
+        )
     }
 }
 
@@ -269,6 +274,19 @@ impl MappedWindows {
     #[cfg(any(test, feature = "test-seams"))]
     pub fn set_fresh(&self, fresh: bool) {
         self.fresh.store(fresh, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Forget what is kept of the session's window if the session hasn't read it for
+    /// `unused_for`.
+    pub fn let_go(&self, session_ref: &str, unused_for: std::time::Duration) {
+        let unused = {
+            let kept = self.kept.lock().unwrap_or_else(|p| p.into_inner());
+            let window = kept.windows.get(session_ref);
+            window.is_some_and(|window| window.used.elapsed() >= unused_for)
+        };
+        if unused {
+            self.forget(session_ref);
+        }
     }
 
     /// Forget what is kept of the session's window.
@@ -440,6 +458,7 @@ impl MappedWindows {
                 by_mid,
                 bytes,
                 read,
+                used: tokio::time::Instant::now(),
             }),
         );
         while kept.bytes > self.limits.1 {

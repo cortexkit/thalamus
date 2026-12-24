@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+pub(super) mod pace;
 mod structured;
 pub(super) use structured::{carries_submit_result, refused_submits, stored_submit};
 
@@ -38,6 +39,7 @@ pub(super) struct Gate {
     calls: Mutex<HashMap<String, Call>>,
     submitted: AtomicBool,
     offers_submit: AtomicBool,
+    pub pace: pace::Pace,
 }
 
 struct Call {
@@ -79,6 +81,7 @@ impl Gate {
             counts_from: AtomicI64::new(i64::MAX),
             calls: Mutex::default(),
             submitted: AtomicBool::new(false),
+            pace: Default::default(),
         }
     }
 
@@ -281,6 +284,14 @@ impl PlanTools for Gate {
     async fn list(&self) -> Result<Vec<Value>, &'static str> {
         let listing = self.listing.lock().unwrap();
         Ok(listing.iter().map(super::gateway::tools::brief).collect())
+    }
+
+    fn call_opened(&self) {
+        self.pace.call_opened();
+    }
+
+    fn call_answered(&self) {
+        self.pace.call_answered();
     }
 
     async fn native_call_id(&self, params: &Value) -> Option<String> {

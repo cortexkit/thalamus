@@ -662,15 +662,9 @@ fn a_kept_transcript_takes_what_a_pass_read() {
     assert!(!held.rewrite("msg_3", Some(&writing)));
 }
 
-/// What a pass read reaches the kept transcript only when it was read under the
-/// event stream's current connection. Once the stream connects again, a transcript
-/// stays only when the driver read what its session missed meanwhile; nothing else
-/// kept before is trusted, fed or not.
-#[tokio::test]
-async fn a_reconnected_event_stream_keeps_only_the_transcripts_whose_missed_changes_were_read() {
-    let root = crate::tests::scratch::scratch("opencode2-reconnect");
+fn host_in(root: &std::path::Path) -> Opencode2Host {
     let (_store, ledger) = crate::tests::open(&root.join("store.db"));
-    let host = Opencode2Host::new(
+    Opencode2Host::new(
         ledger,
         Config {
             fork_tools: false,
@@ -682,8 +676,44 @@ async fn a_reconnected_event_stream_keeps_only_the_transcripts_whose_missed_chan
             providers: json!({}),
             hosts: Default::default(),
         },
-        &root,
-    );
+        root,
+    )
+}
+
+/// All kept transcripts together stay within a twentieth of the installed memory, and one
+/// that nothing used for the given time goes when its session is idle. A read starts that
+/// time again.
+#[tokio::test(start_paused = true)]
+async fn an_idle_sessions_transcript_goes_after_its_time() {
+    let root = crate::tests::scratch::scratch("opencode2-idle-rows");
+    let host = host_in(&root);
+    let installed = thalamus_harness::memory::installed().unwrap();
+    assert!(host.transcripts.lock().await.total as u64 <= installed / 20);
+    let session = SessionId("ses_a".into());
+    let minutes = |minutes: u64| std::time::Duration::from_secs(60 * minutes);
+    let kept = Held::new(vec![row("msg_1", "text")], false, None);
+    host.transcripts.lock().await.keep("ses_a", kept);
+    tokio::time::advance(minutes(9)).await;
+    let read = host.transcripts.lock().await.take("ses_a").unwrap();
+    host.transcripts.lock().await.keep("ses_a", read);
+    tokio::time::advance(minutes(9)).await;
+    host.let_go_of_window(&session, minutes(10)).await;
+    assert!(host.transcripts.lock().await.heap > 0);
+    tokio::time::advance(minutes(1)).await;
+    host.let_go_of_window(&session, minutes(10)).await;
+    let transcripts = host.transcripts.lock().await;
+    assert!(transcripts.held.is_empty());
+    assert_eq!(transcripts.heap, 0);
+}
+
+/// What a pass read reaches the kept transcript only when it was read under the
+/// event stream's current connection. Once the stream connects again, a transcript
+/// stays only when the driver read what its session missed meanwhile; nothing else
+/// kept before is trusted, fed or not.
+#[tokio::test]
+async fn a_reconnected_event_stream_keeps_only_the_transcripts_whose_missed_changes_were_read() {
+    let root = crate::tests::scratch::scratch("opencode2-reconnect");
+    let host = host_in(&root);
     let kept = || {
         Held::new(
             (0..3).map(|n| row(&format!("msg_{n}"), "text")).collect(),

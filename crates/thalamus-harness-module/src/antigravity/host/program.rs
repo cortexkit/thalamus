@@ -16,7 +16,15 @@ pub(super) enum Source {
     /// once, since only a restart changes the configuration.
     Configured(Config, OnceCell<(String, Arc<Decoder>)>),
     /// The copy on this computer when a process starts, with the last one read.
-    Installed(Arc<Programs>, Mutex<Option<Loaded>>),
+    Installed(Arc<Programs>, LastRead),
+}
+
+#[derive(Default)]
+pub(super) struct LastRead {
+    program: Mutex<Option<Loaded>>,
+    /// Held while a copy is read, so that chats which start together after an update read it
+    /// once between them.
+    reading: AsyncMutex<()>,
 }
 
 /// A copy that was read. The file is several hundred megabytes, so it is read again only
@@ -81,7 +89,11 @@ impl AntigravityHost {
     /// A host that runs whichever Antigravity this computer has when a process starts.
     pub(crate) fn installed(ledger: SharedLedger, programs: Arc<Programs>) -> Arc<Self> {
         let root = programs.root().to_owned();
-        Self::with_source(ledger, Source::Installed(programs, Mutex::default()), &root)
+        Self::with_source(
+            ledger,
+            Source::Installed(programs, LastRead::default()),
+            &root,
+        )
     }
 
     pub(in crate::antigravity) fn layouts(&self) -> Layouts {
@@ -114,6 +126,7 @@ impl AntigravityHost {
         match &self.source {
             Source::Configured(_, loaded) => loaded.get().cloned(),
             Source::Installed(_, last) => last
+                .program
                 .lock()
                 .unwrap()
                 .as_ref()
@@ -154,8 +167,9 @@ impl AntigravityHost {
                 let stamp = |path: &Path| {
                     FileStamp::read(path).map_err(|why| format!("{}: {why}", path.display()))
                 };
+                let _reading = last.reading.lock().await;
                 let before = stamp(&found.path)?;
-                let kept = last.lock().unwrap().clone().filter(|kept| {
+                let kept = last.program.lock().unwrap().clone().filter(|kept| {
                     releases == Releases::Any
                         && kept.path == found.path
                         && kept.stamp == before
@@ -180,7 +194,7 @@ impl AntigravityHost {
                             sha256,
                             decoder,
                         };
-                        *last.lock().unwrap() = Some(loaded.clone());
+                        *last.program.lock().unwrap() = Some(loaded.clone());
                         loaded
                     }
                 };

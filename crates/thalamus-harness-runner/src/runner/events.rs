@@ -26,6 +26,7 @@ mod reseal;
 mod shutdown;
 mod standby;
 mod startup_recovery;
+mod sweep_tick;
 #[cfg(any(test, feature = "test-seams"))]
 mod test_support;
 mod untaken_steers;
@@ -271,6 +272,10 @@ enum RecoveryScan {
 impl Recovery {
     fn scan_needed(&self) -> bool {
         self.scan == RecoveryScan::Needed
+    }
+
+    fn has_work(&self) -> bool {
+        self.scan_needed() || !self.pending.is_empty()
     }
 }
 
@@ -859,7 +864,7 @@ impl Runner {
     /// Explicit recovery is also used by restart tests without the wire loop.
     pub async fn recover(&self) -> Result<(), Error> {
         self.recovery.lock().unwrap_or_else(|p| p.into_inner()).scan = RecoveryScan::Needed;
-        self.recover_pending().await
+        self.recover_pending().await.map(drop)
     }
 
     /// [`store::entries::fill_bodies_later`] for a caller holding `session_ref`'s lock.
@@ -4058,181 +4063,6 @@ impl Runner {
         })
     }
 
-    /// One tick of the watcher: refresh the sessions with work outstanding, and expire or
-    /// finish deleting the ones past their retention.
-    ///
-    /// Nearly every stored session has ended or sits idle, so a tick doesn't visit them
-    /// all ([`super::SweepSets`]). It visits the sessions written since their last visit,
-    /// the ones whose last visit found work outstanding, the ones whose next timed duty
-    /// has come, and a share of the backstop pass, which visits every session once per
-    /// [`SWEEP_PASS`] to catch anything the others missed. The first sweep after a start
-    /// visits every session at once.
-    pub async fn sweep(&self) {
-        #[cfg(feature = "test-support")]
-        let clock = super::retention::TestClockRequest::path();
-        #[cfg(feature = "test-support")]
-        let advance = clock
-            .as_deref()
-            .and_then(super::retention::TestClockRequest::pending);
-        if let Err(error) = self.store.scrub_landed_receipt_text() {
-            tracing::warn!(target: "runner", %error, "landed receipt text conversion will retry on the next sweep");
-        }
-        if let Err(error) = self.recover_pending().await {
-            tracing::warn!(target: "runner", reason = "recovery_scan_failed", error = %error, "session recovery scan will retry from the watcher");
-        }
-        // Every tick: it reads only the fork records, which are few (a fork's go an hour
-        // after it finishes), and it polls what decides a fork's end and its child's
-        // deletion, a fork's own deadline, Astrocyte's read watermark and the backoff
-        // after a failed delete, none of which writes anything a tick could wait for.
-        self.reconcile_fork_bases();
-        self.fork_retention().await;
-        // Every tick: it checks one in-memory set and reads nothing while it is empty.
-        self.delete_changed_lines_later();
-        self.prune_events_later();
-        let started = tokio::time::Instant::now();
-        let starts_pass = self
-            .sweep_sets
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .pass_ends
-            .is_none_or(|ends| started >= ends);
-        // Each session to visit, and whether the full list of sessions named it.
-        let mut visits: BTreeMap<String, bool> = BTreeMap::new();
-        let mut finished = None;
-        let mut left = BTreeSet::new();
-        if starts_pass {
-            self.expire_harness_move_previews();
-            let Ok(refs) = self.store.session_refs() else {
-                return;
-            };
-            if let Err(error) = self.store.prune_deleted_calls(self.now()) {
-                tracing::warn!(target: "runner", %error, "deleted call identities will be pruned on the next retention pass");
-            }
-            // Writes that change what billing declares publish at once
-            // (`publish_billing_change`), and so do expiry's cleanup and a fork's
-            // deletion; each pass publishes again for a write site that missed it.
-            if let Err(error) = self.publish_billing(None) {
-                tracing::info!(target: "runner", %error, "OpenCode billing roots publication will retry on the next retention sweep");
-            }
-            self.settle_media_backfill();
-            let listed: BTreeSet<&String> = refs.iter().collect();
-            self.forget_unlisted_sessions(&listed);
-            self.sweep_skips
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .retain(|session, _| listed.contains(session));
-            let mut sets = self.sweep_sets.lock().unwrap_or_else(|p| p.into_inner());
-            sets.active.retain(|session| listed.contains(session));
-            sets.due.retain(|session, _| listed.contains(session));
-            if let Some(ends) = sets.pass_ends.replace(started + SWEEP_PASS) {
-                finished = Some((ends - SWEEP_PASS, std::mem::take(&mut sets.pass_stats)));
-                // Credit visits to the old pass if they were still on its backstop.
-                left.extend(sets.backstop.drain(..));
-                visits.extend(left.iter().cloned().map(|session| (session, true)));
-                sets.backstop = refs.into();
-            } else {
-                visits.extend(refs.into_iter().map(|session| (session, true)));
-            }
-        }
-        let now = self.now();
-        let written = self.store.written.take();
-        #[cfg(any(test, feature = "test-seams"))]
-        super::tests_sweep_cost::count("written", written.len());
-        {
-            let mut sets = self.sweep_sets.lock().unwrap_or_else(|p| p.into_inner());
-            // The pass's share for this tick: what it has left, spread over the seconds
-            // it has left, so a pass of every session never lands on one tick.
-            let seconds_left = sets
-                .pass_ends
-                .map_or(1, |ends| ends.saturating_duration_since(started).as_secs())
-                .max(1);
-            let share = sets
-                .backstop
-                .len()
-                .div_ceil(usize::try_from(seconds_left).unwrap_or(usize::MAX));
-            let share: Vec<String> = sets.backstop.drain(..share).collect();
-            #[cfg(any(test, feature = "test-seams"))]
-            super::tests_sweep_cost::count("backstop", share.len());
-            visits.extend(share.into_iter().map(|session| (session, true)));
-            let due: Vec<String> = sets
-                .due
-                .iter()
-                .filter(|(_, at)| **at <= now)
-                .map(|(session, _)| session.clone())
-                .collect();
-            #[cfg(any(test, feature = "test-seams"))]
-            {
-                super::tests_sweep_cost::count("active", sets.active.len());
-                super::tests_sweep_cost::count("due", due.len());
-            }
-            for session in written
-                .into_iter()
-                .chain(sets.active.iter().cloned())
-                .chain(due)
-            {
-                visits.entry(session).or_insert(false);
-            }
-        }
-        #[cfg(feature = "test-support")]
-        if let Some(request) = &advance {
-            visits.insert(request.session_ref.clone(), true);
-        }
-        let mut backfilled = false;
-        let mut tick = SweepPassStats::default();
-        #[cfg(any(test, feature = "test-seams"))]
-        super::tests_sweep_cost::count("selected", visits.len());
-        for (session_ref, listed) in visits {
-            // A session found other than through the full list is visited only if that
-            // list would name it, as before.
-            let stats = match &mut finished {
-                Some((_, stats)) if left.contains(&session_ref) => stats,
-                _ => &mut tick,
-            };
-            let (next, media) = self.sweep_visit(&session_ref, listed, stats).await;
-            backfilled |= media;
-            let mut sets = self.sweep_sets.lock().unwrap_or_else(|p| p.into_inner());
-            match next {
-                Next::Now => {
-                    stats.now += 1;
-                    sets.due.remove(&session_ref);
-                    sets.active.insert(session_ref);
-                }
-                Next::At(at) => {
-                    sets.active.remove(&session_ref);
-                    match at {
-                        Some(at) => sets.due.insert(session_ref, at),
-                        None => sets.due.remove(&session_ref),
-                    };
-                }
-                Next::Gone => {
-                    sets.active.remove(&session_ref);
-                    sets.due.remove(&session_ref);
-                }
-            }
-        }
-        // A media backfill step changed the pass's list: see whether the pass finished.
-        if backfilled {
-            self.settle_media_backfill();
-        }
-        #[cfg(feature = "test-support")]
-        if let (Some(path), Some(request)) = (clock.as_deref(), advance) {
-            if let Err(refusal) = self.acknowledge_test_retention_clock(path, &request) {
-                tracing::warn!(target: "runner", reason = %refusal.message, "retention clock acknowledgement will retry");
-            }
-        }
-        self.sweep_sets
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .pass_stats
-            .merge(tick);
-        if let Some((started, stats)) = finished {
-            tracing::info!(target: "runner", visited = stats.visited, observed = stats.observed,
-                observed_parked = stats.observed_parked, observed_outstanding = stats.observed_outstanding,
-                observed_unquiet = stats.observed_unquiet, now = stats.now, now_reasons = ?stats.now_reasons,
-                elapsed_ms = started.elapsed().as_millis() as u64, "runner sweep pass completed");
-        }
-    }
-
     /// One session's visit by [`Self::sweep`]: what every sweep did for each session, and
     /// what the session needs next. Also answers whether a media backfill step ran, which
     /// may have finished the backfill's pass.
@@ -4515,6 +4345,9 @@ impl Runner {
             return (Next::Now, backfill == Next::Now);
         }
         let now = self.now();
+        if now.saturating_sub(session.last_activity) >= WINDOW_KEPT_IDLE.as_millis() as u64 {
+            self.let_go_of_window(session_ref, &session).await;
+        }
         let reseal = self.reseal_next(session_ref, now);
         let change = self.change_visit(&session);
         let mut next = backfill
@@ -4797,12 +4630,13 @@ impl Runner {
         let runner = Arc::downgrade(self);
         let wake = self.wake.clone();
         tokio::spawn(async move {
+            let mut beside = sweep_tick::Beside::default();
             loop {
                 let _ = tokio::time::timeout(WATCH_INTERVAL, wake.notified()).await;
                 let Some(runner) = runner.upgrade() else {
                     return;
                 };
-                runner.sweep().await;
+                runner.sweep_beside(&mut beside).await;
             }
         })
     }
@@ -4873,6 +4707,8 @@ const MEDIA_BACKFILL_RETRY: std::time::Duration = std::time::Duration::from_secs
 /// How long the watcher's backstop pass takes to visit every session once
 /// ([`Runner::sweep`]): the longest a duty only that pass finds waits.
 const SWEEP_PASS: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long an idle session's window is kept in memory after its last read.
+const WINDOW_KEPT_IDLE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 /// When a visit can't tell when a session next has something to do, it is visited again
 /// this many milliseconds on, a backstop pass's length.
 const UNTIMED_MS: u64 = 60_000;

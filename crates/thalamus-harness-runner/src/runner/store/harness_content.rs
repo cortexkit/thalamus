@@ -187,6 +187,9 @@ pub trait HarnessContent: Send + Sync {
     }
     /// What to leave out from now on, given before each use of a reader that asks for it.
     fn leave_out(&self, _excluded: BTreeSet<String>) {}
+    /// Drop the rows kept from reads of the session's window when none was read for
+    /// `unused_for`.
+    fn let_go(&self, _unused_for: std::time::Duration) {}
     /// Whether a body miss would contact the running host rather than read a local
     /// immutable/cache or read-only file source.
     fn requires_live_host(&self) -> bool {
@@ -399,12 +402,19 @@ pub type Row = Arc<Value>;
 
 /// The most memory every session's kept window rows take together, per host that keeps
 /// them (the OpenCode 2 host's kept transcripts, and the Pi journal readers' served
-/// rows), as [`heap_size`] estimates it. A message takes about 2.4 times its JSON's size
+/// rows), on a computer with enough memory ([`kept_windows_limit`]), as [`heap_size`]
+/// estimates it. A message takes about 2.4 times its JSON's size
 /// once parsed (each small object of a tool call costs more than its text), so this holds
 /// 100 sessions each with 4 MiB of window JSON. Past it, the window read longest ago is
 /// dropped. That costs memory and time, never correctness: its session reads the window
 /// from the host again at its next read, as after a module restart.
 pub const KEPT_WINDOWS_HEAP_BYTES: usize = 1 << 30;
+
+/// The most memory one host's kept window rows take on this computer:
+/// [`KEPT_WINDOWS_HEAP_BYTES`], or a twentieth of the installed memory when that is less.
+pub fn kept_windows_limit() -> usize {
+    thalamus_harness::memory::at_most_a_twentieth(KEPT_WINDOWS_HEAP_BYTES)
+}
 
 /// What an allocation of `bytes` takes: a header, rounded up to 16 bytes.
 fn allocation(bytes: usize) -> usize {
@@ -934,7 +944,7 @@ impl BodyCache {
 /// The rows a read of the session's window serves are kept by the journal reader and
 /// shared with the read ([`PiJournalFile::served_after`]), so
 /// the next read serves only entries new since and hands the rest back as they are. Every
-/// reader's kept rows together stay within [`KEPT_WINDOWS_HEAP_BYTES`] ([`PiKept`]).
+/// reader's kept rows together stay within [`kept_windows_limit`] ([`PiKept`]).
 pub struct PiJournal {
     pub journal: Mutex<Box<dyn PiJournalFile>>,
     #[cfg(any(test, feature = "test-seams"))]
@@ -981,7 +991,7 @@ impl Drop for PiJournal {
 }
 
 /// How much memory each Pi journal reader's kept rows take, and when each last read its
-/// window. When they take more than [`KEPT_WINDOWS_HEAP_BYTES`] together, the rows of the
+/// window. When they take more than [`kept_windows_limit`] together, the rows of the
 /// readers that read longest ago are dropped; such a reader serves its whole window again
 /// at its next read.
 #[derive(Default)]
@@ -995,8 +1005,9 @@ struct PiKept {
 struct KeptReader {
     reader: std::sync::Weak<PiJournal>,
     heap: usize,
-    /// When it last read, by [`PiKept::reads`].
+    /// When it last read, by [`PiKept::reads`] and by the clock.
     read: u64,
+    used: tokio::time::Instant,
 }
 
 static PI_KEPT: std::sync::LazyLock<Mutex<PiKept>> = std::sync::LazyLock::new(Default::default);
@@ -1010,6 +1021,7 @@ impl PiKept {
                 reader,
                 heap: 0,
                 read: 0,
+                used: tokio::time::Instant::now(),
             },
         );
         self.next_id
@@ -1019,6 +1031,17 @@ impl PiKept {
         if let Some(gone) = self.readers.remove(&id) {
             self.heap -= gone.heap;
         }
+    }
+
+    /// Whether reader `id` keeps rows it hasn't used for `unused_for`. They count as gone
+    /// from now on; the caller drops them.
+    fn unused(&mut self, id: u64, unused_for: std::time::Duration) -> bool {
+        let unused = |kept: &&mut KeptReader| kept.heap > 0 && kept.used.elapsed() >= unused_for;
+        let Some(kept) = self.readers.get_mut(&id).filter(unused) else {
+            return false;
+        };
+        self.heap -= std::mem::take(&mut kept.heap);
+        true
     }
 
     /// Reader `id` just read, and now keeps `heap` bytes of rows. Answers the readers
@@ -1034,6 +1057,7 @@ impl PiKept {
         self.heap = self.heap - reader.heap + heap;
         reader.heap = heap;
         reader.read = self.reads;
+        reader.used = tokio::time::Instant::now();
         let mut dropped = Vec::new();
         while self.heap > total {
             let oldest = self
@@ -1112,7 +1136,20 @@ impl HarnessContent for PiJournal {
     /// follows its window, not the whole journal; and serves only the entries new since
     /// the last read of the same window, sharing the rows it served before.
     fn transcript_after(&self, after: Option<&str>) -> Result<Option<Vec<Row>>, String> {
-        self.read_within(after, KEPT_WINDOWS_HEAP_BYTES)
+        self.read_within(after, kept_windows_limit())
+    }
+
+    fn let_go(&self, unused_for: std::time::Duration) {
+        let unused = PI_KEPT
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .unused(self.id, unused_for);
+        if unused {
+            self.journal
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .forget_served();
+        }
     }
 
     fn messages(&self, mids: &[&str]) -> Result<HashMap<String, Value>, String> {

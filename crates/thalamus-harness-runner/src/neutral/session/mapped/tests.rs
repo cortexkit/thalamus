@@ -106,6 +106,25 @@ fn a_window_read_again_maps_only_its_new_rows() {
     assert_eq!(mapped, 2, "rows mapped before were mapped again");
 }
 
+/// A window goes once it wasn't read for the time given. A read starts that time again.
+#[tokio::test(start_paused = true)]
+async fn a_window_not_read_for_a_while_is_let_go() {
+    let kept = MappedWindows::default();
+    let installed = thalamus_harness::memory::installed().unwrap();
+    assert!(kept.limits.1 as u64 <= installed / 20);
+    let known = Known::default();
+    let minutes = |minutes: u64| std::time::Duration::from_secs(60 * minutes);
+    through(&kept, &scope(), &rows(), &known);
+    tokio::time::advance(minutes(9)).await;
+    assert_eq!(through(&kept, &scope(), &rows(), &known).1, 0);
+    tokio::time::advance(minutes(9)).await;
+    kept.let_go("s1", minutes(10));
+    assert_eq!(kept.kept().1, 1);
+    tokio::time::advance(minutes(1)).await;
+    kept.let_go("s1", minutes(10));
+    assert_eq!(kept.kept(), (0, 0));
+}
+
 #[test]
 fn a_session_start_window_is_not_reused_after_its_first_cut() {
     let kept = MappedWindows::default();

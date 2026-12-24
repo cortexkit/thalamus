@@ -9,6 +9,7 @@
 use super::cursor::{Cursors, IdChanges, Position, Put};
 use super::frame::Kind;
 use super::sources::{Out, Produced, SourceError};
+use rusqlite::OptionalExtension as _;
 use serde_json::{value::RawValue, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
@@ -18,13 +19,51 @@ use std::path::Path;
 const PAGE_ROWS: i64 = 256;
 
 /// How many of the newest streamed rows every pass checks for edits. OpenCode edits a
-/// finished message for its own bookkeeping within seconds of finishing it; older rows
-/// are checked by a full scan, at a run's end and at the producer's start.
+/// finished message for its own bookkeeping within seconds of finishing it.
 const RECENT_ROWS: i64 = 64;
 
-/// How far before the cursor's `time_updated` a full scan still looks at rows, so an edit
+/// How far before a comparison of all rows the next one still looks at rows, so an edit
 /// committed while a later row was being streamed isn't missed for its earlier stamp.
 const EDIT_SKEW_MS: i64 = 60_000;
+
+/// Which streamed rows a pass checks for edits. Each is sent again only when its payload
+/// differs from the stream's.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Edits {
+    /// The newest [`RECENT_ROWS`].
+    Recent,
+    /// Those, and every row after this `seq`: the rows of the run that ended.
+    Run { after: i64 },
+    /// Every row stamped since the session was compared like this last, when the newest
+    /// stamp was `since`. It walks over all the session's rows.
+    All { since: i64 },
+}
+
+impl Edits {
+    /// The `seq` the check begins after, and the stamp a row must be newer than.
+    fn bounds(
+        self,
+        conn: &rusqlite::Connection,
+        input: &Input<'_>,
+        seq: i64,
+    ) -> rusqlite::Result<(i64, i64)> {
+        let recent = || {
+            conn.query_row(
+                "SELECT seq FROM session_message WHERE session_id = ?1 AND seq <= ?2
+                 ORDER BY seq DESC LIMIT 1 OFFSET ?3",
+                rusqlite::params![input.native, seq, RECENT_ROWS],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(|seq| seq.unwrap_or(i64::MIN))
+        };
+        Ok(match self {
+            Self::Recent => (recent()?, i64::MIN),
+            Self::Run { after } => (recent()?.min(after), i64::MIN),
+            Self::All { since } => (i64::MIN, since.saturating_sub(EDIT_SKEW_MS)),
+        })
+    }
+}
 
 /// What one record pass needs besides the database.
 pub(crate) struct Input<'a> {
@@ -37,8 +76,7 @@ pub(crate) struct Input<'a> {
     pub message_bytes: u64,
     /// The session's public info as the server serves it now, encoded.
     pub info: &'a [u8],
-    /// Look at every streamed row for edits, not only the newest.
-    pub full_scan: bool,
+    pub edits: Edits,
     /// Compare the session's ids with the stream's and send a removal.
     pub check_removals: bool,
     pub budget: u64,
@@ -115,7 +153,6 @@ pub fn copied_rows(database: &Path, session: &str) -> Result<(u64, u64), String>
 pub(crate) fn produce(input: Input<'_>) -> Result<Produced, SourceError> {
     let Position::Records {
         seq,
-        time_updated,
         count,
         info,
         since_snapshot,
@@ -161,129 +198,122 @@ pub(crate) fn produce(input: Input<'_>) -> Result<Produced, SourceError> {
             snapshot: false,
         });
     }
-    // Rows at or below the cursor that may have been edited since they were streamed: the
-    // newest few on every pass, and on a full scan every row stamped near or after the
-    // cursor's time. Each is sent again only when its payload differs from the stream's.
-    let edited = reader
-        .read(|conn| {
-            Ok(if input.full_scan {
-                rows(
-                    conn,
-                    "SELECT id, type, seq, time_updated, data FROM session_message
-                     WHERE session_id = ?1 AND seq <= ?2 AND time_updated > ?3 ORDER BY seq",
-                    rusqlite::params![input.native, seq, time_updated.saturating_sub(EDIT_SKEW_MS)],
-                )?
-            } else {
-                rows(
-                    conn,
-                    "SELECT id, type, seq, time_updated, data FROM session_message
-                     WHERE session_id = ?1 AND seq <= ?2 ORDER BY seq DESC LIMIT ?3",
-                    rusqlite::params![input.native, seq, RECENT_ROWS],
-                )?
-                .into_iter()
-                .rev()
-                .collect()
-            })
-        })
+    let (mut look_after, since) = reader
+        .read(|conn| Ok(input.edits.bounds(conn, &input, seq)?))
         .map_err(busy)?;
     let mut used = 0u64;
     let mut caught_up = true;
+    // First the rows the stream holds that may have been edited since, then the new ones.
+    let mut checking = true;
     let mut through = seq;
-    let mut pending = edited;
     'pages: loop {
-        for page in pending.chunks(PAGE_ROWS as usize) {
+        let page = reader
+            .read(|conn| {
+                Ok(if checking {
+                    rows(
+                        conn,
+                        "SELECT id, type, seq, time_updated, data FROM session_message
+                         WHERE session_id = ?1 AND seq > ?2 AND seq <= ?3 AND time_updated > ?4
+                         ORDER BY seq LIMIT ?5",
+                        rusqlite::params![input.native, look_after, seq, since, PAGE_ROWS],
+                    )?
+                } else {
+                    rows(
+                        conn,
+                        "SELECT id, type, seq, time_updated, data FROM session_message
+                         WHERE session_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
+                        rusqlite::params![input.native, through, PAGE_ROWS],
+                    )?
+                })
+            })
+            .map_err(busy)?;
+        let Some(last) = page.last().map(|row| row.seq) else {
+            if !std::mem::take(&mut checking) {
+                break;
+            }
+            continue;
+        };
+        if checking {
+            look_after = last;
+        }
+        if used >= input.budget {
+            caught_up = false;
+            break 'pages;
+        }
+        let reviewed: Vec<_> = page.iter().map(|row| row.id.as_str()).collect();
+        let streamed = input
+            .cursors
+            .digests(input.session_ref, &reviewed)
+            .map_err(busy)?;
+        for row in &page {
+            if row.seq > seq && row.kind == "assistant" && !finished(&row.data) {
+                // The first unfinished reply ends what a pass streams: OpenCode's import
+                // drops an unsettled message, and this one is sent once it settles.
+                break 'pages;
+            }
             if used >= input.budget {
                 caught_up = false;
                 break 'pages;
             }
-            let reviewed: Vec<_> = page.iter().map(|row| row.id.as_str()).collect();
-            let streamed = input
-                .cursors
-                .digests(input.session_ref, &reviewed)
-                .map_err(busy)?;
-            for row in page {
-                if row.seq > seq && row.kind == "assistant" && !finished(&row.data) {
-                    // The first unfinished reply ends what a pass streams: OpenCode's import
-                    // drops an unsettled message, and this one is sent once it settles.
-                    break 'pages;
+            if row.seq > seq {
+                through = row.seq;
+            }
+            let payload = record(&row.id, &row.kind, &row.data);
+            let digest = super::hash::digest_hex(&payload);
+            let known = streamed.get(&row.id);
+            if known == Some(&digest) {
+                continue;
+            }
+            for (hash, mime, data) in blobs_of(&reader, input.native, &row.id, &after)? {
+                let blob = serde_json::to_vec(&serde_json::json!({
+                "hash": hash,
+                "mime": mime,
+                "bytes": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &data),
+            }))
+            .expect("a blob frame encodes");
+                if let Position::Records { blobs, .. } = &mut after {
+                    blobs.insert(hash);
                 }
-                if used >= input.budget {
-                    caught_up = false;
-                    break 'pages;
-                }
-                if row.seq > seq {
-                    through = row.seq;
-                }
-                let payload = record(&row.id, &row.kind, &row.data);
-                let digest = super::hash::digest_hex(&payload);
-                let known = streamed.get(&row.id);
-                if known == Some(&digest) {
-                    continue;
-                }
-                for (hash, mime, data) in blobs_of(&reader, input.native, &row.id, &after)? {
-                    let blob = serde_json::to_vec(&serde_json::json!({
-                    "hash": hash,
-                    "mime": mime,
-                    "bytes": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &data),
-                }))
-                .expect("a blob frame encodes");
-                    if let Position::Records { blobs, .. } = &mut after {
-                        blobs.insert(hash);
-                    }
-                    grow(&mut after, blob.len());
-                    used += blob.len() as u64;
-                    frames.push(Out {
-                        kind: Kind::Blob,
-                        payload: blob,
-                        after: after.clone(),
-                        ids: IdChanges::default(),
-                        snapshot: false,
-                    });
-                }
-                parts_refused(&reader, input.native, &row.id)?;
-                if let Position::Records {
-                    seq,
-                    time_updated,
-                    count,
-                    ..
-                } = &mut after
-                {
-                    *seq = (*seq).max(row.seq);
-                    *time_updated = (*time_updated).max(row.time_updated);
-                    if known.is_none() {
-                        *count += 1;
-                    }
-                }
-                grow(&mut after, payload.len());
-                used += payload.len() as u64;
+                grow(&mut after, blob.len());
+                used += blob.len() as u64;
                 frames.push(Out {
-                    kind: Kind::RecordPut,
-                    ids: IdChanges {
-                        put: vec![Put {
-                            id: row.id.clone(),
-                            bytes: payload.len() as u64,
-                            digest,
-                        }],
-                        removed: Vec::new(),
-                    },
-                    payload,
+                    kind: Kind::Blob,
+                    payload: blob,
                     after: after.clone(),
+                    ids: IdChanges::default(),
                     snapshot: false,
                 });
             }
-        }
-        pending = reader
-            .read(|conn| {
-                Ok(rows(
-                    conn,
-                    "SELECT id, type, seq, time_updated, data FROM session_message
-                     WHERE session_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
-                    rusqlite::params![input.native, through, PAGE_ROWS],
-                )?)
-            })
-            .map_err(busy)?;
-        if pending.is_empty() {
-            break;
+            parts_refused(&reader, input.native, &row.id)?;
+            if let Position::Records {
+                seq,
+                time_updated,
+                count,
+                ..
+            } = &mut after
+            {
+                *seq = (*seq).max(row.seq);
+                *time_updated = (*time_updated).max(row.time_updated);
+                if known.is_none() {
+                    *count += 1;
+                }
+            }
+            grow(&mut after, payload.len());
+            used += payload.len() as u64;
+            frames.push(Out {
+                kind: Kind::RecordPut,
+                ids: IdChanges {
+                    put: vec![Put {
+                        id: row.id.clone(),
+                        bytes: payload.len() as u64,
+                        digest,
+                    }],
+                    removed: Vec::new(),
+                },
+                payload,
+                after: after.clone(),
+                snapshot: false,
+            });
         }
     }
     if input.check_removals && caught_up {

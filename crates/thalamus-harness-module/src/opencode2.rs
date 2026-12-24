@@ -13,7 +13,7 @@
 //! The server's own config switches off project config, external skills and every built-in
 //! tool, so a session sees only its plan.
 use crate::runner::program_refusal::NoProgram;
-use crate::runner::store::harness_content::{kept_row_heap, Row, KEPT_WINDOWS_HEAP_BYTES};
+use crate::runner::store::harness_content::{kept_row_heap, kept_windows_limit, Row};
 use crate::{
     management::{OpenModel, SharedLedger},
     runner::{
@@ -1079,11 +1079,6 @@ const HISTORY_PAGE: u32 = 20;
 /// them. A window larger than this keeps only its newest messages, and a read reaching
 /// further back reads the server again.
 const TRANSCRIPT_BYTES: usize = 32 << 20;
-/// The most memory every session's kept transcripts take together, as [`kept_row_heap`]
-/// estimates it ([`KEPT_WINDOWS_HEAP_BYTES`]). Past it, the transcript read longest ago
-/// goes. That costs memory and time, never correctness: the session it belonged to reads
-/// its window from the server once, at its next read, as after a module restart.
-const TRANSCRIPTS_HEAP_BYTES: usize = KEPT_WINDOWS_HEAP_BYTES;
 
 /// A session's finished messages the host keeps, oldest first: the whole session
 /// (`whole`), or from the start of the runner's window on, so what a step reads stays
@@ -1102,6 +1097,8 @@ struct Held {
     older_pages: Vec<(usize, String)>,
     /// The event stream's connection it was read under ([`Transcripts::epoch`]).
     epoch: u64,
+    /// When a read or the driver last used it.
+    used: tokio::time::Instant,
     /// When the server it was read from was launched: a reply created before then was
     /// cut off by an earlier server and is never being written ([`writing`]).
     launched_at_ms: Option<u64>,
@@ -1117,6 +1114,7 @@ impl Held {
             whole,
             older_pages: Vec::new(),
             epoch: 0,
+            used: tokio::time::Instant::now(),
             launched_at_ms,
         };
         held.extend(rows);
@@ -1246,9 +1244,12 @@ fn json_size(value: &Value) -> usize {
 }
 
 /// Every session's kept transcript, each within `per_session` bytes of JSON and all
-/// within `total` bytes of memory ([`TRANSCRIPT_BYTES`] and [`TRANSCRIPTS_HEAP_BYTES`]).
+/// within `total` bytes of memory ([`TRANSCRIPT_BYTES`] and [`kept_windows_limit`]).
 struct Transcripts {
-    /// Each session's transcript, with when it was last kept.
+    /// Each session's transcript, with when it was last kept. Past `total`, the one kept
+    /// longest ago goes, and an idle session's goes sooner ([`Self::let_go`]). That costs
+    /// memory and time, never correctness: the session it belonged to reads its window from
+    /// the server once, at its next read, as after a module restart.
     held: BTreeMap<String, (Held, u64)>,
     /// The memory they take together, by [`kept_row_heap`].
     heap: usize,
@@ -1274,7 +1275,7 @@ impl Default for Transcripts {
             heap: 0,
             clock: 0,
             per_session: TRANSCRIPT_BYTES,
-            total: TRANSCRIPTS_HEAP_BYTES,
+            total: kept_windows_limit(),
             reading: BTreeMap::new(),
             epoch: 0,
             budget_warned: HashSet::new(),
@@ -1293,6 +1294,14 @@ impl Transcripts {
         let (held, _) = self.held.remove(native)?;
         self.heap -= held.cache_heap();
         Some(held)
+    }
+
+    /// Drop `native`'s transcript when nothing used it for `unused_for`.
+    fn let_go(&mut self, native: &str, unused_for: std::time::Duration) {
+        let kept = self.held.get(native);
+        if kept.is_some_and(|(held, _)| held.used.elapsed() >= unused_for) {
+            self.take(native);
+        }
     }
 
     /// Keep `held` as `native`'s transcript. One over its budget keeps its newest rows;
@@ -1319,6 +1328,7 @@ impl Transcripts {
             self.take(&oldest);
         }
         self.clock += 1;
+        held.used = tokio::time::Instant::now();
         self.heap += heap;
         self.held.insert(native.to_owned(), (held, self.clock));
     }
@@ -4847,6 +4857,14 @@ impl Host for Opencode2Host {
             Ok(false) => (HostState::Idle, None),
             Err(_) => (HostState::Unknown, None),
         })
+    }
+
+    async fn let_go_of_window(&self, session: &SessionId, unused_for: std::time::Duration) {
+        let workers = self.workers.as_ref().map(|workers| workers.server.as_ref());
+        for server in std::iter::once(self).chain(workers) {
+            let mut transcripts = server.transcripts.lock().await;
+            transcripts.let_go(&session.0, unused_for);
+        }
     }
 
     /// The shared server keeps running for its other sessions; only the session's

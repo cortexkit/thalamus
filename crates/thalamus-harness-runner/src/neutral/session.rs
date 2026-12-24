@@ -637,6 +637,12 @@ pub struct Compaction {
 }
 
 impl Compaction {
+    /// Free the memory the session's kept window takes if the session hasn't read it for
+    /// `unused_for`.
+    pub(crate) fn let_go(&self, session_ref: &str, unused_for: std::time::Duration) {
+        self.mapped.let_go(session_ref, unused_for);
+    }
+
     /// Whether the session's latest model request was rendered under the view applied now, and
     /// no newer view waits. Read from the store, so it's known after a restart as well.
     pub(crate) fn last_request_under_applied(&self, session_ref: &str) -> Result<bool, String> {

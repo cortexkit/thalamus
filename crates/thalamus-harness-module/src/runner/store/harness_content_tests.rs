@@ -131,6 +131,31 @@ fn a_pi_window_from_kept_rows_is_the_window_read_afresh() {
     assert_eq!(check("e30", "after another reader's read"), 0);
 }
 
+/// The rows kept for an idle chat go once none was read for the time given.
+#[tokio::test(start_paused = true)]
+async fn an_idle_pi_chats_rows_are_let_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = Journal {
+        file: dir.path().join("session.jsonl"),
+        lines: vec![header(3)],
+    };
+    journal.turns(0, 20, "root".into());
+    journal.lines[1]["parentId"] = Value::Null;
+    journal.write();
+    let reader = pi_reader(crate::runner_assembly::adapters(), &journal.file, SESSION);
+    let minutes = |minutes: u64| std::time::Duration::from_secs(60 * minutes);
+    let kept = || reader.journal.lock().unwrap().served_heap();
+    let first = reader.transcript_after(Some("e10")).unwrap().unwrap();
+    tokio::time::advance(minutes(9)).await;
+    reader.let_go(minutes(10));
+    assert!(kept() > 0);
+    tokio::time::advance(minutes(1)).await;
+    reader.let_go(minutes(10));
+    assert_eq!(kept(), 0);
+    let again = reader.transcript_after(Some("e10")).unwrap().unwrap();
+    assert_eq!(bytes(&again), bytes(&first));
+}
+
 const SESSION: &str = "pi-kept";
 
 /// The journal's header, `version` as Pi writes it.

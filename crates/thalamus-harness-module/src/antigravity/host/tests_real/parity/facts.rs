@@ -20,7 +20,7 @@ fn sent<'a>(rows: &'a [Value], words: &str) -> &'a Value {
 }
 
 /// Poll `subscription` until `done` holds for the frames so far.
-async fn follow(
+pub(super) async fn follow(
     module: &Module,
     subscription: &mut crate::runner::Subscription,
     frames: &mut Vec<Value>,

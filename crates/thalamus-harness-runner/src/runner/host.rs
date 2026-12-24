@@ -543,6 +543,10 @@ pub trait Host: std::any::Any + Send + Sync {
         Ok(StandbyBind::NotHeld)
     }
 
+    /// The session is idle. Drop the messages kept in memory for reads of its window when
+    /// none was read for `unused_for`.
+    async fn let_go_of_window(&self, _session: &SessionId, _unused_for: std::time::Duration) {}
+
     /// A private process supervisor can own idle parking instead of the runner's timer.
     fn supervises_idle_parking(&self) -> bool {
         false

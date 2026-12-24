@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Notify};
 
 const JOURNAL_WAIT: Duration = Duration::from_secs(30);
-const JOURNAL_POLL: Duration = Duration::from_millis(50);
+const JOURNAL_POLL: Duration = tools::pace::QUICK;
 const REFUSAL_CANCEL_WAIT: Duration = Duration::from_secs(2);
 /// How long the agent may take to end its turn for a steer. It answers a cancel within
 /// milliseconds when its model request is held (measured offline).
@@ -782,7 +782,8 @@ impl AntigravityHost {
                 let _ = send.send(update);
             });
         tokio::pin!(prompt);
-        let poll = tokio::time::interval(JOURNAL_POLL);
+        let pace = &turn.live.gate.pace;
+        let poll = tokio::time::sleep(Duration::ZERO);
         tokio::pin!(poll);
         let mut steered_by = None;
         let reply = loop {
@@ -807,11 +808,24 @@ impl AntigravityHost {
                     turn.live.acp.cancel(turn.native).await?;
                 }
                 result = &mut prompt => break result?,
-                Some(update) = updates.recv() => self.take_update(session, turn, update).await,
+                Some(update) = updates.recv() => {
+                    pace.heard();
+                    self.take_update(session, turn, update).await;
+                }
                 _ = turn.reported.notified(), if turn.before_start() => {
                     self.release_words(session, turn).await;
                 }
-                _ = poll.tick() => {
+                () = pace.woken.notified() => {
+                    // A read that is due soon anyway stays as it is, or a stream of words
+                    // would put off or repeat it with each piece.
+                    let now = tokio::time::Instant::now();
+                    if poll.deadline() > now + JOURNAL_POLL {
+                        poll.as_mut().reset(now);
+                    }
+                }
+                () = &mut poll => {
+                    #[cfg(test)]
+                    pace.reads.fetch_add(1, Ordering::Relaxed);
                     if steered_by.is_some_and(|by| tokio::time::Instant::now() >= by) {
                         return Err("Antigravity did not end its turn for a message".into());
                     }
@@ -819,6 +833,9 @@ impl AntigravityHost {
                         tracing::debug!(target:"antigravity", %error, "Antigravity step journal is not ready");
                     }
                     self.release_words(session, turn).await;
+                    // Nothing is indexed past the prompt before the run's start.
+                    let wait = if turn.before_start() { JOURNAL_POLL } else { pace.wait() };
+                    poll.as_mut().reset(tokio::time::Instant::now() + wait);
                 }
             }
         };

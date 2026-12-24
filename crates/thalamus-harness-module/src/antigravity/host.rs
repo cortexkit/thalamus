@@ -17,6 +17,7 @@ mod program;
 mod result_limits_tests;
 mod resume;
 mod run_start;
+mod starts;
 mod steers;
 #[cfg(all(test, any(target_os = "linux", windows)))]
 mod tests_real;
@@ -78,7 +79,7 @@ pub(crate) struct AntigravityHost {
     services: Mutex<Option<Arc<Services>>>,
     forks: Arc<crate::runner::fork::Forks>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
-    launching: AsyncMutex<()>,
+    starts: starts::Starts,
     /// The folders of first starts an earlier module didn't finish, until they are removed.
     leftovers: Arc<leftovers::Leftovers>,
     closing: AtomicBool,
@@ -268,7 +269,7 @@ impl AntigravityHost {
             services: Mutex::default(),
             forks: Arc::default(),
             sessions: Mutex::default(),
-            launching: AsyncMutex::new(()),
+            starts: Default::default(),
             leftovers: Arc::default(),
             closing: AtomicBool::new(false),
             steers_with_agent: Mutex::default(),
@@ -833,7 +834,7 @@ impl AntigravityHost {
 
     pub async fn shutdown(&self) {
         self.closing.store(true, Ordering::Release);
-        let _launching = self.launching.lock().await;
+        let _over = self.starts.over().await;
         let sessions = std::mem::take(&mut *self.sessions.lock().unwrap());
         futures_util::future::join_all(
             sessions
@@ -1369,7 +1370,7 @@ impl Host for AntigravityHost {
         launch: &Launch,
         _stamp: Option<&subc_protocol::scope::ScopeStamp>,
     ) -> Result<Launched, Value> {
-        let _launching = self.launching.lock().await;
+        let _starting = self.starts.of(key).await;
         if self.closing.load(Ordering::Acquire) {
             return Err(refused("Antigravity host stopped"));
         }

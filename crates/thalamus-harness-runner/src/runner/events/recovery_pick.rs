@@ -7,8 +7,8 @@ impl Recovery {
     /// The next session a recovery pass may start, and whether an operation waits on it:
     /// an eligible session some caller's operation is waiting on, if there is one, else the
     /// first eligible pending one after `cursor`, wrapping around at most once. A session
-    /// is eligible while it is pending, not yet `attempted` by this pass, not `skipped` by
-    /// this pick, and its retry is due.
+    /// is eligible while it is pending, not being recovered, not `skipped` by this pick, and
+    /// its retry is due.
     ///
     /// The walk resumes where the pass's previous pick stopped, so a start that scans
     /// every stored session walks each about once. Listing every eligible session for
@@ -16,7 +16,6 @@ impl Recovery {
     /// operations waiting for recovery take too.
     pub(super) fn next_candidate(
         &self,
-        attempted: &BTreeSet<String>,
         skipped: &BTreeSet<String>,
         cursor: Option<&String>,
         now: tokio::time::Instant,
@@ -25,7 +24,7 @@ impl Recovery {
             #[cfg(any(test, feature = "test-seams"))]
             crate::runner::tests_sweep_cost::count(WALKED, 1);
             self.pending.contains(key)
-                && !attempted.contains(key)
+                && !self.active.contains(key)
                 && !skipped.contains(key)
                 && self
                     .retries

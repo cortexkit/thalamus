@@ -289,6 +289,7 @@ impl AntigravityHost {
         else {
             return false;
         };
+        turn.live.gate.pace.heard();
         let digest: [u8; 32] = Sha256::digest(body["contents"].to_string()).into();
         let contents = body["contents"].as_array().map_or(&[][..], Vec::as_slice);
         let results = follows_results(contents, || {

@@ -1008,3 +1008,103 @@ async fn a_pending_change_on_a_restarted_host_is_not_visited_for_its_age() {
     );
     assert_eq!(session.baseline.applied_generation, 0);
 }
+
+/// Hold the next read of a chat's state at the host: fires once it is held, and goes on
+/// when the sender is used or dropped.
+fn hang_next_state(
+    rig: &stand_in::Fixture,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (started, hangs) = tokio::sync::oneshot::channel();
+    let (go_on, resume) = tokio::sync::oneshot::channel();
+    *rig.host.pause_next_state.lock().unwrap() = Some((started, resume));
+    (hangs, go_on)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_chat_whose_host_hangs_delays_no_other_chats_visits() {
+    let rig = stand_in::fixture();
+    let chats = [running(&rig, 1).await, running(&rig, 2).await];
+    let (hangs, go_on) = hang_next_state(&rig);
+    let watcher = rig.runner.spawn_watcher();
+    tokio::time::timeout(Duration::from_secs(5), hangs)
+        .await
+        .expect("no visit read a chat's state")
+        .unwrap();
+    let count = || visits(&rig, &[&chats[0], &chats[1]]);
+    let visited_since = |before: Vec<u64>| {
+        let later = count().into_iter().zip(before);
+        later.filter(|(after, before)| after > before).count()
+    };
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let before = count();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(visited_since(before), 1, "only the hanging chat waits");
+    go_on.send(()).unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let before = count();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(visited_since(before), 2);
+    watcher.abort();
+}
+
+/// One chat's host hangs while it is recovered, and the other's refuses at first. The second
+/// is recovered when its next try is due.
+#[tokio::test(start_paused = true)]
+async fn a_recovery_that_hangs_delays_no_other_chats_next_try() {
+    let mut rig = stand_in::fixture();
+    for n in [1, 2] {
+        running(&rig, n).await;
+    }
+    rig.host.forget();
+    rig.restart();
+    *rig.host.refuse.lock().unwrap() = Some(json!({"error": "pi_start_failed"}));
+    let (hangs, go_on) = hang_next_state(&rig);
+    rig.runner.expect_recovery();
+    let watcher = rig.runner.spawn_watcher();
+    tokio::time::timeout(Duration::from_secs(5), hangs)
+        .await
+        .expect("no recovery read a chat's state")
+        .unwrap();
+    let pending = || {
+        rig.runner.recovery_status()["pending"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(pending(), 2);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(pending(), 1, "the refused chat was tried again");
+    go_on.send(()).unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(pending(), 0);
+    watcher.abort();
+}
+
+/// An idle chat's window leaves memory after ten minutes, a working chat's stays.
+#[tokio::test(start_paused = true)]
+async fn only_an_idle_chats_window_is_let_go_after_ten_minutes() {
+    let rig = stand_in::fixture();
+    let idle = settled(&rig, 1).await;
+    let busy = running(&rig, 2).await;
+    let native = |reference: &str| {
+        let session = rig.runner.session(reference).unwrap().unwrap();
+        session.host.unwrap().id.0
+    };
+    // One pass visits every session.
+    let pass = async || {
+        for _ in 0..=60 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            sweep(&rig).await;
+        }
+    };
+    pass().await;
+    assert!(rig.host.let_go.lock().unwrap().is_empty());
+    rig.clock.fetch_add(10 * 60 * 1000, Ordering::SeqCst);
+    pass().await;
+    let let_go = rig.host.let_go.lock().unwrap().clone();
+    assert!(let_go.contains(&native(&idle)), "{let_go:?}");
+    assert!(!let_go.contains(&native(&busy)), "{let_go:?}");
+}

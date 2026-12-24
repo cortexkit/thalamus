@@ -2758,6 +2758,9 @@ struct SweepSets {
     /// sweep, which visits every session at once.
     pass_ends: Option<tokio::time::Instant>,
     pass_stats: events::SweepPassStats,
+    /// The sessions being visited, and whether each was written since. A visit can outlast
+    /// the tick that started it, and no other visits the session meanwhile.
+    visiting: BTreeMap<String, bool>,
     /// How many times each session was visited, for tests that check which sessions a
     /// tick visits.
     #[cfg(any(test, feature = "test-seams"))]

@@ -68,6 +68,9 @@ pub struct Pacing {
     /// A record stream is rewritten as a `record_snapshot` once its bytes since its last
     /// snapshot pass this many times the session's current message bytes.
     pub snapshot_ratio: u64,
+    /// How long after comparing all of a record stream with the harness's rows a run's end
+    /// compares only that run's.
+    pub compare_all: std::time::Duration,
 }
 
 impl Default for Pacing {
@@ -83,6 +86,7 @@ impl Default for Pacing {
             backoff_max: std::time::Duration::from_secs(60),
             sweep: std::time::Duration::from_secs(30),
             snapshot_ratio: 2,
+            compare_all: std::time::Duration::from_secs(24 * 60 * 60),
         }
     }
 }
@@ -150,7 +154,7 @@ pub(crate) fn agent_head_identity(owner: &subc_protocol::Principal, agent: Optio
 pub enum Change {
     /// A newly finished message: the session has something to stream.
     Finished,
-    /// The session's run ended: compare its record ids with the stream's.
+    /// The session's run ended: compare what it left with the stream.
     RunEnded,
     /// The host saw messages removed (an undo): compare record ids now.
     Removed,

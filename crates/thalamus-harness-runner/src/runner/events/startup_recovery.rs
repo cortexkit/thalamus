@@ -14,16 +14,17 @@ fn moving(error: &Error) -> bool {
 }
 
 impl Runner {
-    // `Runner::sweep` calls this first, and it waits for each pending session's lock. So
-    // one busy pending session delays the whole sweep, although the sweep's own loop
-    // over sessions skips busy ones. Removing that wait needs recovery scheduled per
-    // session.
-    pub(super) async fn recover_pending(&self) -> Result<(), Error> {
+    /// Recover the pending sessions that are due, a few at a time. It waits for each one's
+    /// lock and host, so the watcher runs it beside its ticks. A caller that finds a pass
+    /// under way leaves the work to it. Answers whether it tried any session.
+    pub(super) async fn recover_pending(&self) -> Result<bool, Error> {
         use futures_util::{stream::FuturesUnordered, StreamExt};
         {
             let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
             if state.running {
-                return Ok(());
+                // The pass takes in the sessions that have come due since it began.
+                self.recovery_priority.notify_one();
+                return Ok(false);
             }
             state.running = true;
         }
@@ -41,10 +42,10 @@ impl Runner {
             drop(state);
             self.recovery_changed.notify_waiters();
         }
-        let mut attempted = BTreeSet::new();
         // Where the pass's walk over pending sessions stopped ([`Recovery::next_candidate`]).
         let mut cursor: Option<String> = None;
         let mut jobs = FuturesUnordered::new();
+        let mut tried = false;
         loop {
             let queues_changed = self.outbox_changed();
             tokio::pin!(queues_changed);
@@ -59,12 +60,7 @@ impl Runner {
                         .recovery
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .next_candidate(
-                            &attempted,
-                            &waiting,
-                            cursor.as_ref(),
-                            tokio::time::Instant::now(),
-                        );
+                        .next_candidate(&waiting, cursor.as_ref(), tokio::time::Instant::now());
                     let Some((candidate, prioritized)) = found else {
                         break;
                     };
@@ -96,7 +92,7 @@ impl Runner {
                     priority.retain(|key| key != &session_ref && pending.contains(key));
                     state.active.insert(session_ref.clone());
                 }
-                attempted.insert(session_ref.clone());
+                tried = true;
                 jobs.push(async move {
                     let result = self.recover_session(&session_ref).await;
                     (session_ref, result)
@@ -131,7 +127,7 @@ impl Runner {
             }
             self.recovery_changed.notify_waiters();
         }
-        Ok(())
+        Ok(tried)
     }
 
     /// Intake can add message records while recovery reads the host without the session

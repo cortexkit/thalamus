@@ -1707,10 +1707,10 @@ async fn a_record_stream_follows_puts_edits_and_removals() {
     driver.settle().await;
     assert_eq!(rig.replay("oc").records, db.expected());
 
-    // An undo removes the newest turn; the run's end compares ids and sends the removal.
+    // An undo removes the newest turn. The host reports it, and the ids are compared.
     db.0.execute("DELETE FROM session_message WHERE seq >= 3", [])
         .unwrap();
-    note("oc", Change::RunEnded);
+    note("oc", Change::Removed);
     driver.settle().await;
     assert_eq!(rig.replay("oc").records, db.expected());
     assert_eq!(rig.replay("oc").records.len(), 2);
@@ -1719,6 +1719,53 @@ async fn a_record_stream_follows_puts_edits_and_removals() {
         .ids("oc")
         .unwrap();
     assert_eq!(ids, ["msg_1".to_string(), "msg_2".to_string()].into());
+}
+
+/// A run's end compares the rows of that run with the stream, and no older ones. All rows
+/// and ids are compared once a day, also what changed in a run before the last.
+#[tokio::test]
+async fn a_runs_end_checks_that_runs_rows_and_a_day_later_all_are() {
+    // Twice as many as every pass looks back at.
+    const RUN: i64 = 128;
+    let (rig, db) = record_rig();
+    let message = |text: &str| format!(r#"{{"time":{{"created":1}},"text":"{text}"}}"#);
+    let edit = |seq: i64| {
+        let id = format!("msg_{seq}");
+        db.put(&id, "user", seq, 1000 + seq, &message("edited"));
+    };
+    let edited = || -> Vec<String> {
+        let records = rig.replay("oc").records.into_iter();
+        records
+            .filter(|(_, payload)| String::from_utf8_lossy(payload).contains("edited"))
+            .map(|(id, _)| id)
+            .collect()
+    };
+    let mut driver = rig.driver(pacing(), false);
+    for run in 0..3 {
+        for seq in run * RUN + 1..=(run + 1) * RUN {
+            db.put(&format!("msg_{seq}"), "user", seq, seq, &message("first"));
+        }
+        note("oc", Change::Finished);
+        driver.settle().await;
+        if run == 2 {
+            edit(1);
+            edit(2 * RUN + 1);
+            db.0.execute("DELETE FROM session_message WHERE id = 'msg_2'", [])
+                .unwrap();
+        }
+        note("oc", Change::RunEnded);
+        driver.settle().await;
+    }
+    assert_eq!(edited(), ["msg_257"], "only the ended run's rows are read");
+    assert_eq!(rig.replay("oc").records.len(), 3 * RUN as usize);
+
+    tokio::time::pause();
+    tokio::time::advance(Pacing::default().compare_all).await;
+    tokio::time::resume();
+    note("oc", Change::RunEnded);
+    driver.settle().await;
+    assert_eq!(edited(), ["msg_1", "msg_257"]);
+    assert_eq!(rig.replay("oc").records, db.expected());
 }
 
 #[tokio::test]
@@ -2251,7 +2298,7 @@ async fn a_steady_records_pass_only_reads_digests_for_rows_under_review() {
     let removed_bytes = db.expected().last().unwrap().1.len() as u64;
     db.0.execute("DELETE FROM session_message WHERE seq = 257", [])
         .unwrap();
-    note(session, Change::RunEnded);
+    note(session, Change::Removed);
     driver.settle().await;
     assert_eq!(rig.replay(session).records, db.expected());
     let index = driver.cursors();
