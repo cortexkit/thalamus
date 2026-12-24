@@ -317,6 +317,12 @@ fn may_serve(provider: &str) -> bool {
 /// Whether catalog model `id` of `provider`, driven by `driver`, is served here.
 fn served(provider: &str, id: &str, driver: Option<&str>) -> bool {
     match provider {
+        // claustrum-auth 0.6 puts a key only on requests to Fireworks' main address, and the
+        // routers that stay in the US have one of their own.
+        "fireworks-ai" => {
+            let router = id.strip_prefix("accounts/fireworks/routers/");
+            !router.is_some_and(|name| name.ends_with("-us") || name.ends_with("-us-spot"))
+        }
         provider if WHOLE_PROVIDERS.contains(&provider) => true,
         "google" | super::provider_names::GOOGLE_PLATFORM => {
             super::provider_names::serves_native_model(provider, id)
@@ -328,10 +334,8 @@ fn served(provider: &str, id: &str, driver: Option<&str>) -> bool {
         "opencode-go" => driver.is_some_and(|driver| {
             !matches!(
                 driver,
-                "@opencode/ai/providers/anthropic"
-                    | "@opencode/ai/providers/google"
+                "@opencode/ai/providers/google"
                     | "@opencode/ai/providers/google-vertex"
-                    | "@ai-sdk/anthropic"
                     | "@ai-sdk/google"
                     | "@ai-sdk/google-vertex"
             )

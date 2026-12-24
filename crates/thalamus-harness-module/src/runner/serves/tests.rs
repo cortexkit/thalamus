@@ -122,6 +122,7 @@ async fn serves_catalog_waits_for_filtered_models_and_finishes_early_when_all_ar
         "google",
         "deepseek",
         "cerebras",
+        "fireworks-ai",
         "openrouter",
         "ollama-cloud",
         "opencode",
@@ -141,6 +142,16 @@ async fn serves_catalog_waits_for_filtered_models_and_finishes_early_when_all_ar
                 row("google", "gemini", google),
                 row("deepseek", "deep", compatible),
                 row("cerebras", "cbr", compatible),
+                row(
+                    "fireworks-ai",
+                    "accounts/fireworks/routers/glm-fast",
+                    compatible,
+                ),
+                row(
+                    "fireworks-ai",
+                    "accounts/fireworks/routers/glm-fast-us",
+                    compatible,
+                ),
                 row("openrouter", "open-router", compatible),
                 row("ollama-cloud", "ollama", compatible),
                 row("opencode", "paid", compatible),
@@ -152,7 +163,7 @@ async fn serves_catalog_waits_for_filtered_models_and_finishes_early_when_all_ar
                 ),
                 package_row(
                     "opencode-go",
-                    "rejected-anthropic",
+                    "claude-style",
                     "@opencode/ai/providers/anthropic",
                 ),
                 package_row(
@@ -188,10 +199,11 @@ async fn serves_catalog_waits_for_filtered_models_and_finishes_early_when_all_ar
             {"provider":"anthropic", "models":["claude"]},
             {"provider":"cerebras", "models":["cbr"]},
             {"provider":"deepseek", "models":["deep"]},
+            {"provider":"fireworks-ai", "models":["accounts/fireworks/routers/glm-fast"]},
             {"provider":"google", "models":["antigravity-a"]},
             {"provider":"ollama-cloud", "models":["ollama"]},
             {"provider":"openai", "models":["gpt"]},
-            {"provider":"opencode-go", "models":["allowed", "good-free"]},
+            {"provider":"opencode-go", "models":["allowed", "claude-style", "good-free"]},
             {"provider":"openrouter", "models":["open-router"]},
         ])
     );
