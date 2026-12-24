@@ -1104,13 +1104,13 @@ impl Runner {
         Ok(self.excluded_host_messages(reference)?.contains(mid))
     }
 
+    /// The messages in the harness's store that the session leaves out: what a restart left
+    /// behind, and the unfinished reply of a stopped run (`stopped_reply`). The list counts
+    /// also while runs aren't resumed after a restart: a message once left out stays so.
     pub fn excluded_host_messages(
         &self,
         reference: &str,
     ) -> Result<std::collections::BTreeSet<String>, Error> {
-        if !self.resume_after_restart() {
-            return Ok(Default::default());
-        }
         // A step answer reads this on every asked step, so read only the one member: the
         // record of an agent's main session also holds its whole plan, hundreds of
         // kilobytes to decode.
@@ -1377,13 +1377,19 @@ fn cut_through(tx: &store::Tx<'_>, run: &RunRecord) -> rusqlite::Result<Option<S
 /// Whether a tool call of host message `step` (its key's prefix, when it has one) must not
 /// be sent because a restart cut the step it belongs to. Before a resume is offered, every
 /// new call can only be from the cut step. The host keeps that fence until a model-step
-/// request names the restart trigger and is answered. Calls from excluded messages stay refused.
-pub(super) fn fences_new_call(tx: &store::Tx<'_>, step: Option<&str>) -> rusqlite::Result<bool> {
-    let waiting = tx.live_runs::<RunRecord>()?.iter().any(|run| {
-        run.restart.as_ref().is_some_and(|restart| {
-            restart.awaits_restart() && (restart.trigger.is_none() || restart.awaiting_step)
-        })
-    });
+/// request names the restart trigger and is answered. `resume` says whether cut runs are
+/// resumed at all. Calls from messages the session leaves out stay refused either way.
+pub(super) fn fences_new_call(
+    tx: &store::Tx<'_>,
+    step: Option<&str>,
+    resume: bool,
+) -> rusqlite::Result<bool> {
+    let waiting = resume
+        && tx.live_runs::<RunRecord>()?.iter().any(|run| {
+            run.restart.as_ref().is_some_and(|restart| {
+                restart.awaits_restart() && (restart.trigger.is_none() || restart.awaiting_step)
+            })
+        });
     if waiting {
         return Ok(true);
     }
@@ -1606,7 +1612,7 @@ mod tests {
         let fenced = |step| {
             f.runner
                 .store
-                .snapshot(&reference, |tx| fences_new_call(tx, Some(step)))
+                .snapshot(&reference, |tx| fences_new_call(tx, Some(step), true))
                 .unwrap()
         };
         assert!(fenced("unseen-cut-reply"));

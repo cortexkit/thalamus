@@ -455,6 +455,7 @@ impl Tx<'_> {
             params![self.session_ref, lineage],
         )?;
         self.drop_system_prefix()?;
+        self.cut_dropped_steps(lineage, keep_end)?;
         // Each run that lost entries is summarised again from those it keeps.
         let runs: std::collections::BTreeSet<&str> = removed
             .iter()

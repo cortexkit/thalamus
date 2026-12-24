@@ -19,6 +19,53 @@ struct Finalized {
     provider: String,
     model: String,
     timing: Option<crate::bridge::shim_v4::StepTiming>,
+    /// Set for a reply that a stop dropped: the session holds no entry of it, so what its
+    /// entry would have told a rebuilt run summary is kept here. An older build ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dropped: Option<Box<Dropped>>,
+}
+
+/// The facts of a dropped reply that a run's summary reads from an entry otherwise.
+#[derive(Clone, Serialize, Deserialize)]
+struct Dropped {
+    lineage: String,
+    /// The number the reply would have had. The next message stored has it.
+    ordinal: u64,
+    assistant: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    finish: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    variant: Option<String>,
+    /// The host's own reply reported every counter, so there is nothing to price it by but
+    /// what it reported: the step counts as a reported one, as it does with an entry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reported: bool,
+}
+
+impl Finalized {
+    /// Whether this is a record that a stored reply would have, too. The one of a dropped
+    /// reply that reported its own usage exists only for its run's totals.
+    fn is_stopped_record(&self) -> bool {
+        !self
+            .dropped
+            .as_ref()
+            .is_some_and(|dropped| dropped.reported)
+    }
+
+    /// The facts of the dropped reply this is the record of, as its entry's would be read.
+    fn dropped_facts(self) -> Option<EntryFacts> {
+        let dropped = self.dropped.clone()?;
+        let mut facts = EntryFacts::none();
+        facts.assistant = dropped.assistant;
+        facts.finish = dropped.finish;
+        facts.variant = dropped.variant;
+        let reported = dropped.reported;
+        let mut facts = Tx::apply_stopped_facts(facts, self);
+        if reported {
+            facts.stopped = None;
+        }
+        Some(facts)
+    }
 }
 
 /// The stopped-step records of some messages, read ahead of folding them.
@@ -61,9 +108,13 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// The facts to count `step` with, its stopped-step record written when it needs one.
+    /// `dropped` says that the step's reply is not stored: its record then also keeps what
+    /// its run's summary would read from the entry.
     pub(super) fn finalize_stopped_step(
         &self,
         step: &RecordedStep<'_>,
+        dropped: bool,
     ) -> rusqlite::Result<EntryFacts> {
         let mut facts = step.facts.clone();
         if !facts.step || facts.completed_step {
@@ -105,15 +156,27 @@ impl Tx<'_> {
                     Ok(None)
                 })
         })?;
-        if transcript_supplies(&facts, &usage) {
+        let reported = transcript_supplies(&facts, &usage);
+        if reported && !dropped {
             return Ok(facts);
         }
-        let record = Finalized {
+        let mut record = Finalized {
             usage,
             provider: facts.provider.clone(),
             model: facts.model.clone(),
             timing: facts.step_timing.clone(),
+            dropped: None,
         };
+        if dropped {
+            record.dropped = Some(Box::new(Dropped {
+                lineage: step.lineage.to_owned(),
+                ordinal: step.ordinal,
+                assistant: facts.assistant,
+                finish: facts.finish.clone(),
+                variant: facts.variant.clone(),
+                reported,
+            }));
+        }
         let response_id = match harness.as_str() {
             crate::runner::host::PI => step.row["message"]["responseId"].as_str(),
             _ => facts.host_message_id.as_deref(),
@@ -131,7 +194,96 @@ impl Tx<'_> {
              VALUES (?1,?2,?3,?4,?5,?6,?7)",
             params![self.session_ref, step.mid, step.run_id, facts.host_request_id, response_id, step_ref, super::encode(&record)?],
         )?;
+        if reported {
+            return Ok(facts);
+        }
         Ok(Self::apply_stopped_facts(facts, record))
+    }
+
+    /// The dropped replies of run `run_id` on `lineage`, oldest first, each with the number
+    /// it would have had.
+    fn dropped_records(
+        &self,
+        lineage: &str,
+        run_id: &str,
+    ) -> rusqlite::Result<Vec<(u64, Finalized)>> {
+        let mut query = self.tx.prepare_cached(
+            "SELECT facts FROM harness_runner_stopped_step
+             WHERE session_ref=?1 AND run_id=?2 AND json_extract(facts,'$.dropped.lineage')=?3",
+        )?;
+        let mut records = query
+            .query_map(params![self.session_ref, run_id, lineage], |row| {
+                super::decode::<Finalized>(&row.get::<_, String>(0)?)
+            })?
+            .map(|record| {
+                record.map(|record| (record.dropped.as_ref().map_or(0, |d| d.ordinal), record))
+            })
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        records.sort_by_key(|(ordinal, _)| *ordinal);
+        Ok(records)
+    }
+
+    /// The facts of run `run_id`'s dropped replies on `lineage` numbered up to `through`,
+    /// oldest first, for a summary folded again from the entries the line holds.
+    pub(super) fn dropped_steps(
+        &self,
+        lineage: &str,
+        run_id: &str,
+        through: u64,
+    ) -> rusqlite::Result<Vec<EntryFacts>> {
+        Ok(self
+            .dropped_records(lineage, run_id)?
+            .into_iter()
+            .filter(|(ordinal, _)| *ordinal <= through)
+            .filter_map(|(_, record)| record.dropped_facts())
+            .collect())
+    }
+
+    /// The line keeps only its entries before `keep_end`: a dropped reply that would have
+    /// stood behind them leaves its run's totals, as a removed entry does. One that would
+    /// have been the next entry stays, since everything before it does.
+    pub(super) fn cut_dropped_steps(&self, lineage: &str, keep_end: u64) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "UPDATE harness_runner_stopped_step SET facts=json_remove(facts,'$.dropped')
+             WHERE session_ref=?1 AND json_extract(facts,'$.dropped.lineage')=?2
+               AND json_extract(facts,'$.dropped.ordinal')>?3",
+            params![self.session_ref, lineage, sql_i64(keep_end)?],
+        )?;
+        Ok(())
+    }
+
+    /// The session moved from line `old` to line `new`, whose entries keep their numbers:
+    /// the dropped replies of the runs that went along stay in those runs' totals.
+    pub(in crate::runner) fn move_dropped_steps(
+        &self,
+        old: &str,
+        new: &str,
+    ) -> rusqlite::Result<()> {
+        let end = self.entry_catalog(new)?.end;
+        self.cut_dropped_steps(old, end)?;
+        let runs = self
+            .tx
+            .prepare(
+                "SELECT DISTINCT run_id FROM harness_runner_stopped_step
+                 WHERE session_ref=?1 AND json_extract(facts,'$.dropped.lineage')=?2",
+            )?
+            .query_map(params![self.session_ref, old], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        self.tx.execute(
+            "UPDATE harness_runner_stopped_step SET facts=json_set(facts,'$.dropped.lineage',?3)
+             WHERE session_ref=?1 AND json_extract(facts,'$.dropped.lineage')=?2",
+            params![self.session_ref, old, new],
+        )?;
+        for run in runs {
+            // A run none of whose entries went along has no totals on the new line.
+            if let Some(mut summary) = self.run_facts(new, &run)? {
+                for facts in self.dropped_steps(new, &run, end)? {
+                    summary.fold_dropped(&facts);
+                }
+                self.put_run_facts(new, &run, &summary)?;
+            }
+        }
+        Ok(())
     }
 
     fn stopped_record(&self, mid: &str) -> rusqlite::Result<Option<Finalized>> {
@@ -140,6 +292,7 @@ impl Tx<'_> {
                 super::decode(&row.get::<_, String>(0)?)
             })
             .optional()
+            .map(|record| record.filter(Finalized::is_stopped_record))
     }
 
     pub(super) fn stopped_usage_by_ref(
@@ -149,7 +302,7 @@ impl Tx<'_> {
         self.tx.query_row(
             "SELECT facts FROM harness_runner_stopped_step WHERE session_ref=?1 AND step_ref=?2",
             params![self.session_ref, step_ref], |row| super::decode::<Finalized>(&row.get::<_, String>(0)?),
-        ).optional().map(|record| record.map(|r| r.usage))
+        ).optional().map(|record| record.filter(Finalized::is_stopped_record).map(|r| r.usage))
     }
 
     pub(super) fn with_stopped_facts(
@@ -246,9 +399,12 @@ impl Tx<'_> {
         matched
             .map(|(run_id, step_ref, raw)| {
                 let record: Finalized = super::decode(&raw)?;
-                Ok((run_id, step_ref, record.usage))
+                Ok(record
+                    .is_stopped_record()
+                    .then_some((run_id, step_ref, record.usage)))
             })
             .transpose()
+            .map(Option::flatten)
     }
 
     /// Whether the run's last step stopped after its provider began the reply, so its spend
@@ -259,6 +415,10 @@ impl Tx<'_> {
         lineage: &str,
         run_id: &str,
     ) -> rusqlite::Result<bool> {
+        // A stop that drops a reply ends its run, so no stored step comes after it.
+        if let Some((_, dropped)) = self.dropped_records(lineage, run_id)?.pop() {
+            return Ok(dropped.is_stopped_record() && dropped.usage.reply_began);
+        }
         let newest = self.tx.query_row(
             "SELECT MAX(entry.ordinal) FROM harness_runner_entry AS entry
              JOIN harness_runner_stopped_step AS stopped USING(session_ref, mid)

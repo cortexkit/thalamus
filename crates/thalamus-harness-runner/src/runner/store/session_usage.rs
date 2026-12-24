@@ -45,20 +45,38 @@ impl Tx<'_> {
     /// Count `step`, if it is a finished model step, the first time it is stored under a
     /// run, and stage its live hint with this write.
     pub(super) fn count_step_facts(&self, step: &RecordedStep<'_>) -> rusqlite::Result<()> {
+        self.count_step_as_kept(step, false).map(drop)
+    }
+
+    /// [`Self::count_step_facts`] for a step whose reply a stop dropped, so that no entry of
+    /// it is stored. Answers the facts to count in the run's totals, or `None` for a reply
+    /// the session counted before.
+    pub(super) fn count_dropped_step(
+        &self,
+        step: &RecordedStep<'_>,
+    ) -> rusqlite::Result<Option<crate::runner::usage::EntryFacts>> {
+        self.count_step_as_kept(step, true)
+    }
+
+    fn count_step_as_kept(
+        &self,
+        step: &RecordedStep<'_>,
+        dropped: bool,
+    ) -> rusqlite::Result<Option<crate::runner::usage::EntryFacts>> {
         if !step.facts.step {
-            return Ok(());
+            return Ok(Some(step.facts.clone()));
         }
         self.tx.execute(
             "INSERT OR IGNORE INTO harness_runner_usage_step(session_ref,mid) VALUES (?1,?2)",
             params![self.session_ref, step.mid],
         )?;
         if self.tx.changes() == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let facts = if step.facts.completed_step {
             step.facts.clone()
         } else {
-            self.finalize_stopped_step(step)?
+            self.finalize_stopped_step(step, dropped)?
         };
         let step = RecordedStep {
             facts: &facts,
@@ -108,7 +126,7 @@ impl Tx<'_> {
             params![self.session_ref, super::encode(&usage)?],
         )?;
         self.stage_step_hint(&step, &cache);
-        Ok(())
+        Ok(Some(facts))
     }
 
     /// Mark `mid` counted when `earlier` is: the same model step, stored again under a new

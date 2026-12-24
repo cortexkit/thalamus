@@ -41,6 +41,9 @@ pub struct PiHostFacts<'a> {
     pub promotion: Option<&'a PiPromotionEntries>,
     /// Ids removed by the preceding journal cut, even if they had no block orders.
     pub cut_mids: &'a BTreeSet<String>,
+    /// Whether the runner looks at the session's runs after the batch. Not before a reply
+    /// that Pi wrote as stopped: its run ends only once the runner has its usage.
+    pub observes: bool,
 }
 
 /// Where a journal entry stands on a session's current history line.

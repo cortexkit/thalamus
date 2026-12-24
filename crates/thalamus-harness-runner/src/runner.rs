@@ -133,6 +133,8 @@ pub(crate) use step_transform::post_tool;
 pub use step_transform::pre_tool;
 pub mod steps;
 mod stop_all;
+pub(crate) mod stopped_reply;
+pub use stopped_reply::StoppedReply;
 pub mod store;
 mod tag_read;
 mod temperature;
@@ -1430,6 +1432,9 @@ pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
         let groups = groups_for_harness(harness);
         return groups.contains(&groups::PLANS) && groups.contains(&groups::PLAN_VIEW);
     }
+    if group == stopped_reply::GROUP {
+        return stopped_reply::declared(harness);
+    }
     groups_for_harness(harness).contains(&group)
 }
 
@@ -1484,6 +1489,9 @@ fn declared_host_groups_with_block_order(harness: &str, enabled: bool) -> Vec<&'
     }
     if declares_group(harness, groups::REPLY_METHOD) {
         capabilities.push(groups::REPLY_METHOD);
+    }
+    if stopped_reply::declared(harness) {
+        capabilities.push(stopped_reply::GROUP);
     }
     capabilities
 }

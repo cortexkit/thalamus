@@ -607,6 +607,14 @@ impl Endpoint {
             .runner
             .live_pi_promotion(reference)
             .map_err(|_| "shim_unavailable")?;
+        let promoted_page = |mids: BTreeSet<String>| {
+            let (run_id, resume) = promotion.as_ref().filter(|_| !mids.is_empty())?;
+            Some(PiPromotionEntries {
+                run_id: run_id.clone(),
+                resume: resume.clone(),
+                mids,
+            })
+        };
         let mut place = PromotionPlace::default();
         // The cursor may already be past the trigger. Prove only the short prefix
         // through it, then follow the pages intake was already going to visit.
@@ -663,12 +671,21 @@ impl Endpoint {
                     continue;
                 }
                 let id = id_of(&found.entry).ok_or("invalid_message")?;
-                if restart_enabled
-                    && self
-                        .runner
-                        .excluded_host_message(reference, id)
-                        .map_err(|_| "shim_unavailable")?
+                if self
+                    .runner
+                    .excluded_host_message(reference, id)
+                    .map_err(|_| "shim_unavailable")?
                 {
+                    // Read again after a restart: the reply that a stop dropped is still
+                    // Pi's word that the turn is over. One a restart cut says nothing.
+                    if abandoned_reply(&found.entry)
+                        && self
+                            .runner
+                            .stop_under_way(reference)
+                            .map_err(|_| "shim_unavailable")?
+                    {
+                        turn.take(&found.entry, found.last_edit.as_ref());
+                    }
                     continue;
                 }
                 if prefix > 0 {
@@ -685,6 +702,43 @@ impl Endpoint {
                             .map_err(|_| "shim_unavailable")?;
                         continue;
                     }
+                    if abandoned_reply(&found.entry) && !previously_stored.contains(id) {
+                        // The entries before it are stored first, so that the reply is
+                        // counted under its own run and at its own place. Nothing observes
+                        // the run in between: it ends only once the runner has the usage.
+                        stored |= self
+                            .store_entries(
+                                reference,
+                                session,
+                                std::mem::take(&mut entries),
+                                &absent,
+                                &previously_stored,
+                                false,
+                                None,
+                                replace.take(),
+                                read_at,
+                                &reader.turn,
+                                &mut turn,
+                                &reader.replay,
+                                promoted_page(std::mem::take(&mut promotion_mids)).as_ref(),
+                                false,
+                            )
+                            .await?;
+                        let run = promotion
+                            .as_ref()
+                            .filter(|_| promoted)
+                            .map(|(run_id, _)| run_id.clone());
+                        if self
+                            .drop_stopped_reply(reference, &found, run, read_at, &reader.replay)
+                            .await?
+                        {
+                            turn.take(&found.entry, found.last_edit.as_ref());
+                            *reader.turn.lock().unwrap() = turn.clone();
+                            // The run ends now, before a later prompt is taken in.
+                            self.stored_by_pi(reference, true).await;
+                            continue;
+                        }
+                    }
                     if !previously_stored.contains(id) {
                         absent.insert(id.to_owned());
                     }
@@ -694,13 +748,7 @@ impl Endpoint {
                     entries.push(found);
                 }
             }
-            let page_promotion = promotion.as_ref().and_then(|(run_id, resume)| {
-                (!promotion_mids.is_empty()).then(|| PiPromotionEntries {
-                    run_id: run_id.clone(),
-                    resume: resume.clone(),
-                    mids: promotion_mids,
-                })
-            });
+            let page_promotion = promoted_page(promotion_mids);
             #[cfg(all(test, debug_assertions))]
             if let Some(page) = &page_promotion {
                 promotion_cost::record(&reader.cost_path, 0, page.mids.len(), true);
@@ -720,6 +768,7 @@ impl Endpoint {
                     &mut turn,
                     &reader.replay,
                     page_promotion.as_ref(),
+                    true,
                 )
                 .await?;
             if !batch.more {
@@ -914,13 +963,57 @@ impl Endpoint {
         }
     }
 
+    /// Leave out `found`, a reply Pi wrote as aborted, when a stop of its run ended it
+    /// ([`Runner::drop_stopped_reply`]). `run` names that run when the entries before the
+    /// reply don't. Answers `false` for a reply that is stored like any other.
+    async fn drop_stopped_reply(
+        &self,
+        reference: &str,
+        found: &Found,
+        run: Option<String>,
+        read_at: crate::runner::DispatchMark,
+        replay: &Mutex<PiReplay>,
+    ) -> Result<bool, &'static str> {
+        let mid = id_of(&found.entry).ok_or("invalid_message")?.to_owned();
+        let lineage = self
+            .runner
+            .session(reference)
+            .map_err(|_| "shim_unavailable")?
+            .ok_or("session_missing")?
+            .lineage;
+        // The line held it before this read moved its entries.
+        if replay.lock().unwrap().had(&lineage, &mid) {
+            return Ok(false);
+        }
+        let reply = crate::runner::StoppedReply {
+            lineage: &lineage,
+            message: Message {
+                digest: crate::runner::store::transcript::digest(&found.entry),
+                mid: mid.clone(),
+                live: false,
+                point_read: false,
+                tag_rendered: None,
+                edit: found.last_edit.clone(),
+                tags: Vec::new(),
+                message: found.entry.clone(),
+            },
+            facts: None,
+            run,
+            ids: vec![mid],
+        };
+        self.runner
+            .drop_stopped_reply(reference, reply, read_at)
+            .await
+    }
+
     /// Store `entries`, the journal's counted entries the line doesn't hold, oldest
     /// first, in bounded writes. The user messages among them that the line never held
     /// (`absent`) are the deliveries Pi stored since the last read; each lands before the
     /// write that stores its entry. With `step`, the last write also records the model
     /// request's confirmation. `replace` is set when the line couldn't be cut in place:
     /// its first so many entries move to a new line and `entries` follow them, in one
-    /// write. Answers whether any entry was stored.
+    /// write. With `observes` false the runner doesn't look at the session's runs, and the
+    /// caller reports the host itself. Answers whether any entry was stored.
     #[allow(clippy::too_many_arguments)]
     async fn store_entries(
         &self,
@@ -937,6 +1030,7 @@ impl Endpoint {
         turn: &mut JournalTurn,
         replay: &Mutex<PiReplay>,
         promotion: Option<&crate::runner::host_journal::PiPromotionEntries>,
+        observes: bool,
     ) -> Result<bool, &'static str> {
         let mut messages = Vec::with_capacity(entries.len());
         for found in entries {
@@ -1049,6 +1143,7 @@ impl Endpoint {
                         replay,
                         promotion,
                         cut_mids: previously_stored,
+                        observes,
                     },
                 )
                 .await?;
@@ -1059,7 +1154,9 @@ impl Endpoint {
                 .writes
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 + 1;
-            self.stored_by_pi(reference, landed).await;
+            if observes {
+                self.stored_by_pi(reference, landed).await;
+            }
             #[cfg(test)]
             if self
                 .intake

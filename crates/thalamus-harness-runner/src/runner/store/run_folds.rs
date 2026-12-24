@@ -99,6 +99,8 @@ struct KeptRun {
     from: RunFacts,
     /// Its entries before the cut that `from` doesn't cover, oldest first.
     entries: Vec<Entry>,
+    /// Its replies that a stop dropped and that the cut leaves in its totals.
+    dropped: Vec<crate::runner::usage::EntryFacts>,
 }
 
 /// Everything [`KeptRuns::fold`] needs from the store, read in one snapshot.
@@ -185,6 +187,7 @@ impl Tx<'_> {
                 stored: self.run_facts(&cut.lineage, run_id)?,
                 from: memo.map(|memo| memo.facts.clone()).unwrap_or_default(),
                 entries,
+                dropped: self.dropped_steps(&cut.lineage, run_id, cut.keep_end)?,
             });
             if let Some(memo) = memo {
                 read.memo = Some(memo.clone());
@@ -307,6 +310,7 @@ impl KeptRuns {
                 stored,
                 from,
                 entries,
+                dropped,
             } = run;
             let mut facts = from;
             let entries = entries::fill_bodies_later(entries, bodies.clone()).await?;
@@ -339,6 +343,9 @@ impl KeptRuns {
                     digest: entry.entry_digest.clone(),
                     facts,
                 });
+            }
+            for dropped in &dropped {
+                facts.fold_dropped(dropped);
             }
             let left = facts.last_entry.is_some().then_some(facts);
             folded.insert(run_id, (stored, left));

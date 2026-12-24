@@ -106,9 +106,11 @@ pub(super) struct Turn {
     trigger: Option<String>,
     /// The agent went away under the turn.
     cut: AtomicBool,
-    /// The turn is over and wasn't cut, so a reply it stopped in is shown as it is. Until
-    /// then nobody knows whether that reply is left out.
+    /// The turn is over and wasn't cut, so a reply it stopped in can be settled: left out
+    /// when a person stopped the run, or shown as it is. Until then nobody knows which.
     shows_half_reply: AtomicBool,
+    /// The agent's process has ended after the turn: nothing it left unfinished changes.
+    agent_gone: AtomicBool,
     floor: i64,
     counts_from: i64,
     live: Arc<Live>,
@@ -477,6 +479,7 @@ impl AntigravityHost {
             trigger,
             cut: AtomicBool::new(false),
             shows_half_reply: AtomicBool::new(false),
+            agent_gone: AtomicBool::new(false),
             floor,
             counts_from,
             live,
@@ -586,6 +589,7 @@ impl AntigravityHost {
             // No later delivery may be written to a connection with a stopped or
             // unproven turn. Retire it and resume its session on the next send.
             turn.live.stop().await;
+            turn.agent_gone.store(true, Ordering::Release);
         }
         let unsent = turn.unsent.lock().unwrap().take();
         let refused_unsent = if let Some(unsent) = unsent {
@@ -942,6 +946,8 @@ impl AntigravityHost {
         let submit_active = runner
             .structured_submit_active(&session.reference)
             .map_err(|error| error.message)?;
+        // The newest stopped reply that was looked at and stays in the chat.
+        let mut kept = -1;
         loop {
             let page = session.journal.page(after)?;
             if page.is_empty() {
@@ -954,6 +960,28 @@ impl AntigravityHost {
                 .await?
             {
                 continue;
+            }
+            // One at a time, with the steps before it stored: a stopped reply is counted at
+            // the place it would have had.
+            let stopped = |kept: i64| {
+                page.iter().position(|(idx, body)| {
+                    *idx > kept && stopped_step(turn.as_deref(), *idx, body)
+                })
+            };
+            if stopped(kept) == Some(0) {
+                if self
+                    .drop_stopped_reply(session, &runner, turn.as_deref(), &page, mark)
+                    .await?
+                {
+                    continue;
+                }
+                kept = page[0].0;
+            }
+            let next_stopped = stopped(kept);
+            let more = page.len() == history::PAGE || next_stopped.is_some();
+            let mut page = page;
+            if let Some(at) = next_stopped {
+                page.truncate(at);
             }
             let count = page.len();
             let mut finished = Vec::new();
@@ -1106,7 +1134,7 @@ impl AntigravityHost {
                         .await;
                 }
             }
-            if took < history::PAGE || took < count {
+            if !more || took < count {
                 break;
             }
         }
@@ -1342,6 +1370,56 @@ impl AntigravityHost {
         Ok(true)
     }
 
+    /// Leave the reply at the head of `page`, which a stop ended half way, out of the chat
+    /// ([`Runner::drop_stopped_reply`]). Answers `false` for one that is stored like any
+    /// other step.
+    async fn drop_stopped_reply(
+        &self,
+        session: &Session,
+        runner: &Runner,
+        turn: Option<&Turn>,
+        page: &[(i64, Value)],
+        read_at: crate::runner::DispatchMark,
+    ) -> Result<bool, crate::Error> {
+        let Some(((idx, body), later)) = page.split_first() else {
+            return Ok(false);
+        };
+        // The agent stores a tool step for a call it took up. It names a call of this reply,
+        // and would stand in the chat without it.
+        let answered = later
+            .iter()
+            .map(|(_, step)| step["kind"].as_str())
+            .take_while(|kind| !matches!(kind, Some("prompt" | "model")))
+            .any(|kind| kind == Some("tool"));
+        if answered {
+            return Ok(false);
+        }
+        let lineage = runner
+            .session(&session.reference)
+            .map_err(|error| error.message)?
+            .ok_or("session_missing")?
+            .lineage;
+        let mut messages = batch(String::new(), [body.clone()]).messages;
+        let reply = crate::runner::StoppedReply {
+            lineage: &lineage,
+            message: messages.pop().ok_or("a stored step has no message")?,
+            facts: step_pictures(&session.journal, body)?,
+            run: turn
+                .filter(|turn| *idx > turn.floor)
+                .and_then(|turn| turn.run_id.clone()),
+            ids: vec![history::left_out_key(body).ok_or("a stored step has no id")?],
+        };
+        if !runner
+            .drop_stopped_reply(&session.reference, reply, read_at)
+            .await?
+        {
+            return Ok(false);
+        }
+        // Words of it that are still on their way aren't shown any more.
+        session.discarded.fetch_max(*idx, Ordering::AcqRel);
+        Ok(true)
+    }
+
     /// Publish live words in their order.
     async fn publish(&self, session: &Session, events: Vec<Value>) {
         let Some(runner) = self.runner() else { return };
@@ -1369,6 +1447,23 @@ impl AntigravityHost {
                 .await;
         }
     }
+}
+
+/// Whether step `idx` is a reply that a stop ended and that nothing changes any more: the
+/// agent called it cancelled, or was gone before it finished it. While `turn` still runs, its
+/// own steps aren't looked at.
+fn stopped_step(turn: Option<&Turn>, idx: i64, body: &Value) -> bool {
+    if body["kind"] != "model" {
+        return false;
+    }
+    let turn = turn.filter(|turn| idx > turn.floor && turn.ending().is_none());
+    let (over, agent_gone) = turn.map_or((true, true), |turn| {
+        (
+            turn.shows_half_reply.load(Ordering::Acquire),
+            turn.agent_gone.load(Ordering::Acquire),
+        )
+    });
+    (over && history::stopped_reply(body)) || (over && agent_gone && !history::written(body))
 }
 
 /// Stop the agent's turn from inside one of its model requests, and wait until it is over.

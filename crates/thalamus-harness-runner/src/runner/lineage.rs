@@ -504,6 +504,7 @@ impl SurvivorMove {
             }
         }
         tx.put_transcript(session, &self.snapshot, &self.attribution, &runs, None)?;
+        tx.move_dropped_steps(old, &session.lineage)?;
         // The removed entries' numbers are unknown from here on, as after a cut in
         // place: a host that sends one of them again gets it stored as a new entry.
         tx.forget_numbers_off_line(&session.lineage)?;

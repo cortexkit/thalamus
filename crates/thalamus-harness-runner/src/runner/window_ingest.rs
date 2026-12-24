@@ -15,6 +15,9 @@ pub enum Observe<'a> {
     Default,
     Publish(PiHostFacts<'a>),
     Opencode(&'a OpencodeOrder),
+    /// Store the messages and leave it to the caller to have the runs observed: more of
+    /// what the host wrote for the turn has to be taken in first.
+    Later(Option<&'a OpencodeOrder>),
 }
 
 impl Runner {
@@ -92,6 +95,29 @@ impl Runner {
             session_ref,
             batch,
             Some(Observe::Opencode(order)),
+            &mut guard,
+            None,
+            read_at,
+        ))
+        .await
+    }
+
+    /// Take in the messages before a reply that the host wrote as stopped. No run ends
+    /// here, so that the runner has the reply's usage before its run's end
+    /// ([`Runner::drop_stopped_reply`]). The caller reports the host once it is done
+    /// ([`Runner::host_reported`]). `order` is as for [`Self::batch_opencode_read_at`].
+    pub async fn batch_before_stopped_reply(
+        &self,
+        session_ref: &str,
+        batch: Batch,
+        read_at: DispatchMark,
+        order: Option<&OpencodeOrder>,
+    ) -> Result<BatchAck, &'static str> {
+        let mut guard = Some(self.bridge_lock(session_ref).await?);
+        Box::pin(self.batch_locked_inner(
+            session_ref,
+            batch,
+            Some(Observe::Later(order)),
             &mut guard,
             None,
             read_at,
@@ -224,7 +250,7 @@ impl Runner {
         if session.parked {
             return Err("host_parked");
         }
-        if self.resume_after_restart() && !session.excluded_message_ids.is_empty() {
+        if !session.excluded_message_ids.is_empty() {
             batch
                 .messages
                 .retain(|message| !session.excluded_message_ids.contains(&message.mid));
@@ -437,7 +463,11 @@ impl Runner {
             _ => None,
         };
         let native_order = match observe {
-            Some(Observe::Opencode(order)) if opencode && moving.is_none() => Some(order),
+            Some(Observe::Opencode(order) | Observe::Later(Some(order)))
+                if opencode && moving.is_none() =>
+            {
+                Some(order)
+            }
             _ => None,
         };
         let (mut current, fresh_users, mut active_run, limit_stop, promotion_owners) = self
@@ -1194,7 +1224,12 @@ impl Runner {
             #[cfg(feature = "runner-crash-hooks")]
             super::crash_hook::reached(cortexkit_role_llm_runner::points::TOOL_RESULT_RECORDED);
         }
-        if observe.is_some() {
+        let observes = match observe {
+            None | Some(Observe::Later(_)) => false,
+            Some(Observe::Publish(facts)) => facts.observes,
+            Some(Observe::Default | Observe::Opencode(_)) => true,
+        };
+        if observes {
             Box::pin(self.observe_locked(session_ref, guard)).await;
         }
         self.store.window_changed(session_ref);
@@ -1650,7 +1685,7 @@ mod step_facts_tests {
 /// message Pi would take for a command (`pi_head::unmark_entry`). That body, not the
 /// journal line, is what its parts, tags and digest describe, and what the model sees.
 /// An unedited, unmarked entry is unchanged.
-fn pi_served(message: &mut crate::bridge::shim_v4::Message) -> Result<(), &'static str> {
+pub(super) fn pi_served(message: &mut crate::bridge::shim_v4::Message) -> Result<(), &'static str> {
     if store::entry_codec::pi_delivery::unmark_entry(&mut message.message) {
         message.digest = store::transcript::digest(&message.message);
     }

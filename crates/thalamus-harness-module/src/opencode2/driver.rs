@@ -1670,8 +1670,19 @@ async fn store_rows_inner(
         }
     }
     let mut messages = Vec::new();
+    let mut wrote = false;
     let mut replies = Vec::new();
     let mut stopped_at = None;
+    let intake = Intake {
+        runner,
+        reference,
+        lineage,
+        read_at,
+        historical,
+        launched_at_ms,
+        order,
+        observes: true,
+    };
     let mut abandoned = std::collections::HashSet::new();
     let mut abandoned_order = Vec::new();
     for row in fresh {
@@ -1713,6 +1724,34 @@ async fn store_rows_inner(
                     }
                 }
             }
+            // The reply a person stopped, or one its server left unfinished after a stop. The
+            // messages before it are stored first, so that it is counted under its own run
+            // and at its own place. No observation comes in between: the run ends only once
+            // the runner has the reply's usage.
+            let stopped = row["error"]["type"] == "aborted" || (unfinished && previous_server);
+            if stopped && !historical && abandoned_before.is_none() {
+                wrote |= !messages.is_empty();
+                let before = Intake {
+                    observes: false,
+                    ..intake
+                };
+                before
+                    .store(std::mem::take(&mut messages), &mut abandoned)
+                    .await?;
+                let mid = id.ok_or("message without an id")?.to_owned();
+                let reply = crate::runner::StoppedReply {
+                    lineage,
+                    message: message(row.clone())?,
+                    facts: None,
+                    run: None,
+                    ids: vec![mid.clone()],
+                };
+                if runner.drop_stopped_reply(reference, reply, read_at).await? {
+                    abandoned.remove(&mid);
+                    abandoned_order.retain(|abandoned| *abandoned != mid);
+                    continue;
+                }
+            }
             if unfinished {
                 if previous_server {
                     messages.push(message(row)?);
@@ -1725,42 +1764,81 @@ async fn store_rows_inner(
         }
         messages.push(message(row)?);
     }
-    let wrote = !messages.is_empty();
-    while !messages.is_empty() {
-        let rest = messages.split_off(messages.len().min(BATCH));
-        let abandoned_in_batch: Vec<String> = messages
-            .iter()
-            .filter(|message| abandoned.remove(&message.mid))
-            .map(|message| message.mid.clone())
-            .collect();
-        let batch = Batch {
-            historical,
-            lineage: lineage.to_owned(),
-            base: None,
-            messages,
-            steps: Vec::new(),
-            refusal: None,
-        };
-        match order {
-            Some(order) => {
-                runner
-                    .batch_opencode_read_at(reference, batch, read_at, order)
-                    .await?
-            }
-            None => runner.batch_read_at(reference, batch, read_at).await?,
-        };
-        for mid in abandoned_in_batch {
-            tracing::warn!(target: "opencode2", session = %reference, message_id = %mid,
-                launched_at_ms, "stored an unfinished reply as abandoned: it predates the current server launch and its streaming server is gone");
-        }
-        messages = rest;
-    }
+    wrote |= !messages.is_empty();
+    intake.store(messages, &mut abandoned).await?;
     Ok(Stored {
         wrote,
         replies,
         stopped_at,
         abandoned: abandoned_order,
     })
+}
+
+/// How [`store_rows_inner`] hands messages to the runner.
+#[derive(Clone, Copy)]
+struct Intake<'a> {
+    runner: &'a Runner,
+    reference: &'a str,
+    lineage: &'a str,
+    read_at: crate::runner::DispatchMark,
+    historical: bool,
+    launched_at_ms: Option<u64>,
+    order: Option<&'a OpencodeOrder>,
+    /// Whether the runner looks at the session's runs after each batch.
+    observes: bool,
+}
+
+impl Intake<'_> {
+    /// Store `messages`, oldest first, in batches of [`BATCH`], taking the replies among
+    /// them that `abandoned` names off it.
+    async fn store(
+        self,
+        mut messages: Vec<Message>,
+        abandoned: &mut std::collections::HashSet<String>,
+    ) -> Result<(), crate::Error> {
+        let Self {
+            runner,
+            reference,
+            read_at,
+            launched_at_ms,
+            ..
+        } = self;
+        while !messages.is_empty() {
+            let rest = messages.split_off(messages.len().min(BATCH));
+            let abandoned_in_batch: Vec<String> = messages
+                .iter()
+                .filter(|message| abandoned.remove(&message.mid))
+                .map(|message| message.mid.clone())
+                .collect();
+            let batch = Batch {
+                historical: self.historical,
+                lineage: self.lineage.to_owned(),
+                base: None,
+                messages,
+                steps: Vec::new(),
+                refusal: None,
+            };
+            match self.order {
+                order if !self.observes => {
+                    runner
+                        .batch_before_stopped_reply(reference, batch, read_at, order)
+                        .await?
+                }
+                Some(order) => {
+                    runner
+                        .batch_opencode_read_at(reference, batch, read_at, order)
+                        .await?
+                }
+                None => runner.batch_read_at(reference, batch, read_at).await?,
+            };
+            for mid in abandoned_in_batch {
+                tracing::warn!(target: "opencode2", session = %reference, message_id = %mid,
+                    launched_at_ms, "stored an unfinished reply as abandoned: it predates the current server launch and its streaming server is gone");
+            }
+            messages = rest;
+        }
+        Ok(())
+    }
 }
 
 /// The second part of [`ingest`], for `replies`, the finished replies just stored.

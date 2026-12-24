@@ -51,6 +51,15 @@ impl RunFacts {
             self.completed_steps += 1;
         }
     }
+
+    /// Count a reply that a stop dropped. It has no entry, so it moves none of the run's
+    /// positions, and the entry that takes its number is still folded.
+    pub(super) fn fold_dropped(&mut self, facts: &EntryFacts) {
+        crate::runner::usage::stopped::record(&mut self.usage, facts);
+        if facts.assistant {
+            self.final_finish.clone_from(&facts.finish);
+        }
+    }
 }
 
 /// The unattributed entry `?3` and the unattributed entries answering it, oldest first.
@@ -380,7 +389,28 @@ impl Tx<'_> {
         self.put_run_facts(lineage, run_id, &facts)
     }
 
-    fn put_run_facts(&self, lineage: &str, run_id: &str, facts: &RunFacts) -> rusqlite::Result<()> {
+    /// Count a reply of run `run_id` that a stop dropped: its usage, its stopped-step
+    /// record, its step event and its place in the run's totals, as storing it would have.
+    pub(in crate::runner) fn count_dropped_reply(
+        &self,
+        step: &crate::runner::step_events::RecordedStep<'_>,
+    ) -> rusqlite::Result<()> {
+        let Some(facts) = self.count_dropped_step(step)? else {
+            return Ok(());
+        };
+        let mut summary = self
+            .run_facts(step.lineage, step.run_id)?
+            .unwrap_or_default();
+        summary.fold_dropped(&facts);
+        self.put_run_facts(step.lineage, step.run_id, &summary)
+    }
+
+    pub(super) fn put_run_facts(
+        &self,
+        lineage: &str,
+        run_id: &str,
+        facts: &RunFacts,
+    ) -> rusqlite::Result<()> {
         super::records::encoded(super::records::Kind::Run);
         #[cfg(any(test, feature = "test-seams"))]
         visit(|v| v.projection_writes += 1);
@@ -490,6 +520,11 @@ impl Tx<'_> {
                     self.facts_from_body(&entry.mid, &parse(&entry.raw)?)?,
                 );
             }
+            if !entries.is_empty() {
+                for facts in self.dropped_steps(lineage, run_id, u64::MAX)? {
+                    facts_of_run.fold_dropped(&facts);
+                }
+            }
             self.replace_run_facts(
                 lineage,
                 run_id,
@@ -544,7 +579,10 @@ impl Tx<'_> {
                 }
             }
         }
-        for (run_id, facts) in &runs {
+        for (run_id, facts) in &mut runs {
+            for dropped in self.dropped_steps(lineage, run_id, count)? {
+                facts.fold_dropped(&dropped);
+            }
             self.put_run_facts(lineage, run_id, facts)?;
         }
         self.tx.execute(

@@ -486,7 +486,7 @@ impl Runner {
             let Some(dispatch) = self.shutdown_tools.admit(Some(session_ref)) else {
                 return Ok(NewCall::CutByRestart);
             };
-            if resume && super::restart::fences_new_call(tx, step)? {
+            if super::restart::fences_new_call(tx, step, resume)? {
                 let prefix = record
                     .call_key
                     .strip_suffix(&record.tool_call_id)
@@ -525,11 +525,12 @@ impl Runner {
     /// Whether a restart cut the step that made a new call, whose host message is `step`: the
     /// call will be refused when it is recorded. An unreadable store says no.
     pub(crate) fn cut_step(&self, session_ref: &str, step: Option<&str>) -> bool {
-        self.resume_after_restart()
-            && self
-                .store
-                .snapshot(session_ref, |tx| super::restart::fences_new_call(tx, step))
-                .unwrap_or_default()
+        let resume = self.resume_after_restart();
+        self.store
+            .snapshot(session_ref, |tx| {
+                super::restart::fences_new_call(tx, step, resume)
+            })
+            .unwrap_or_default()
     }
 
     /// Whether run `run` ended or was asked to stop. An unreadable store says no.

@@ -3055,15 +3055,18 @@ impl Runner {
                 return Ok(());
             }
         }
-        if let Some(excluded) = record
-            .excluded_message_ids
-            .as_ref()
-            .filter(|_| self.resume_after_restart())
-        {
+        if let Some(excluded) = record.excluded_message_ids.as_ref() {
             batch.batch.retain(|frame| {
-                !canonical_event(frame)["mid"]
+                let event = canonical_event(frame);
+                let left_out = event["mid"]
                     .as_str()
-                    .is_some_and(|id| excluded.contains(id))
+                    .is_some_and(|id| excluded.contains(id));
+                // The words of a Pi reply went out under a `live_id` until this frame, which
+                // would have moved them to the message.
+                if let Some(live_id) = canonical_live_id(event).filter(|_| left_out) {
+                    self.drop_display(session, live_id);
+                }
+                !left_out
             });
         }
         let tags_moved = match &record.native_id {
@@ -3108,6 +3111,16 @@ impl Runner {
                 tracing::warn!(target: "thalamus-harness.events", session, %error,
                 "held user-message starts couldn't be released; the next stored entry retries")
             }
+        }
+    }
+
+    /// Forget the live words of message `mid`, or of the `live_id` it streams under, which
+    /// never gets a stored copy. Subscribers hear nothing of it.
+    pub(super) fn drop_display(&self, session: &str, mid: &str) {
+        let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(state) = states.get_mut(session) {
+            state.ordered.pending.remove(mid);
+            state.finish(mid);
         }
     }
 
@@ -3495,6 +3508,41 @@ fn finish_cut_calls(
         message_control(tx, finished);
     }
     Ok(!open.is_empty())
+}
+
+/// Forget the lifecycle of message `mid`, a reply that a stop dropped and that is never
+/// stored: a start still held for its entry isn't sent, and neither is a finish. A call that
+/// readers saw start without a finish ends here, as the end of its run would have ended it.
+pub(super) fn drop_live_message(tx: &mut store::Tx<'_>, mid: &str) -> rusqlite::Result<()> {
+    let (_, mut state) = tx.transport()?;
+    let mut changed = false;
+    let recorded = state["canonical_controls"]
+        .as_object_mut()
+        .and_then(|controls| controls.remove(mid));
+    if let Some(recorded) = recorded {
+        changed = true;
+        for (call, tool) in recorded["tools"].as_object().into_iter().flatten() {
+            if tool["started"] != true || tool["finished"] == true {
+                continue;
+            }
+            let mut event = json!({"type":"tool_finished","mid":mid,"tool_call_id":call,
+                "outcome":"cancelled","output_bytes":0});
+            if let Some(key) = tx.live_tool(mid, call)?.and_then(|call| call.call_key) {
+                event["call_key"] = json!(key);
+            }
+            message_control(tx, event);
+        }
+    }
+    for shown in [DISPLAY_ACTIVE, block_order::PENDING_DISPLAY] {
+        changed |= state[shown]
+            .as_object_mut()
+            .and_then(|shown| shown.remove(mid))
+            .is_some();
+    }
+    if changed {
+        tx.put_transport(&state)?;
+    }
+    tx.clear_live_message(mid)
 }
 
 /// A terminal run cannot leave a live tool looking as though it is still running.
