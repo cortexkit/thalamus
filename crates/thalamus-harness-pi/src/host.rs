@@ -576,6 +576,9 @@ fn head_env(
             "PI_CODING_AGENT_DIR".into(),
             agent_dir.as_os_str().to_owned(),
         ),
+        // Node then also trusts the computer's own certificate list, which a company network
+        // or an antivirus program that opens encrypted connections needs.
+        ("NODE_USE_SYSTEM_CA".into(), "1".into()),
     ];
     #[cfg(windows)]
     {

@@ -155,8 +155,10 @@ hyper = { version = "1", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "client-legacy", "http1"] }
 http-body-util = "0.1"
 bytes = "1"
-# Upstream TLS uses native roots and prefers hybrid X25519MLKEM768 key exchange.
-hyper-rustls = { version = "0.27", default-features = false, features = ["native-tokio", "aws-lc-rs", "http1", "tls12"] }
+# Upstream TLS prefers hybrid X25519MLKEM768 key exchange. cortexkit-tls checks certificates,
+# with the computer's own list where the built-in one doesn't know an issuer.
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "tls12"] }
+cortexkit-tls = "=0.1.0"
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum"] }
 
 # The subc daemon the real-daemon integration tests build and run (`ck-subc`). Cargo

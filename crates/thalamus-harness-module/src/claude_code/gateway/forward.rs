@@ -237,8 +237,7 @@ fn tls_client() -> std::io::Result<TlsClient> {
 }
 
 impl Sender {
-    /// Fails when the upstream needs TLS and the machine's trust store has no usable
-    /// root certificate: the gateway never falls back to trusting other authorities.
+    /// Fails for a gateway upstream, and for one whose address can't be used.
     pub(super) fn new(upstream: Upstream) -> std::io::Result<Self> {
         if upstream.gateway() {
             return Err(std::io::Error::other(
@@ -308,9 +307,7 @@ impl Sender {
                     .get_or_try_init(|| async { tls_client() })
                     .await
                     .map_err(|error| {
-                        Refusal::upstream(&format!(
-                            "the TLS trust store could not be read: {error}"
-                        ))
+                        Refusal::upstream(&format!("TLS could not be prepared: {error}"))
                     })?;
                 client.request(request).await
             }

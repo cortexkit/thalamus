@@ -219,9 +219,7 @@ pub(super) async fn verified(
         .pool_max_idle_per_host(0);
     let response = timeout_at(headers, async {
         if source.uri.scheme_str() == Some("https") {
-            let tls = tokio::task::spawn_blocking(crate::upstream_tls::config)
-                .await
-                .map_err(|why| failed(format!("cannot prepare artifact TLS: {why}")))?
+            let tls = crate::upstream_tls::config()
                 .map_err(|why| failed(format!("cannot configure artifact TLS: {why}")))?;
             let connector = HttpsConnectorBuilder::new()
                 .with_tls_config(tls)

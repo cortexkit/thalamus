@@ -98,7 +98,7 @@ pub struct NativeForward<C = hyper_rustls::HttpsConnector<HttpConnector>> {
 }
 
 impl NativeForward {
-    /// Fails when the machine's trust store has no usable root certificate.
+    /// Fails when the TLS settings can't be made.
     pub fn new(tokens: std::sync::Arc<dyn TokenVault>) -> std::io::Result<Self> {
         let connector = hyper_rustls::HttpsConnectorBuilder::new()
             .with_tls_config(crate::upstream_tls::config()?)

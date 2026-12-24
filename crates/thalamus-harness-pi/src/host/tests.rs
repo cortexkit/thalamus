@@ -281,6 +281,7 @@ async fn a_hosted_head_resumes_its_session_file_with_a_private_environment() {
                 "PI_CODING_AGENT_DIR".into(),
                 launch.head_dir.join("agent").display().to_string()
             ),
+            ("NODE_USE_SYSTEM_CA".into(), "1".into()),
             (
                 "THALAMUS_HEAD_DISCOVERY_FILE".into(),
                 fixture.root.join("run/heads.json").display().to_string()

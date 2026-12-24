@@ -1464,7 +1464,10 @@ fn host_environment(command: &mut Command, tree: &Tree, config: &HostConfig) {
         .env("XDG_STATE_HOME", tree.state_dir.join("state"))
         .env("XDG_CACHE_HOME", tree.state_dir.join("cache"))
         .env("OPENCODE_CONFIG", &tree.config_path)
-        .env("OPENCODE_DISABLE_AUTOUPDATE", "true");
+        .env("OPENCODE_DISABLE_AUTOUPDATE", "true")
+        // Bun then also trusts the computer's own certificate list, which a company network
+        // or an antivirus program that opens encrypted connections needs.
+        .env("NODE_USE_SYSTEM_CA", "1");
     seal_project_config(command);
     // OpenCode 2 roots its temp directory at TMPDIR/opencode, shared machine-wide
     // without a private TMPDIR; it fetches a model catalogue unless told not to; and its

@@ -1,17 +1,12 @@
-//! The TLS settings for every upstream a gateway in this module calls: the machine's own
-//! trust store, and the hybrid post-quantum key exchange first with X25519 as the fallback.
+//! The TLS settings for every connection of this module to the internet: the hybrid
+//! post-quantum key exchange first with X25519 as the fallback, and the shared certificate
+//! check. It asks the computer's own list only when the built-in one doesn't know an issuer, so
+//! that chats and downloads also work behind an antivirus program or a company network that
+//! opens encrypted connections with a certificate of its own.
 
-use hyper_rustls::ConfigBuilderExt;
-
-/// Fails when the machine's trust store has no usable root certificate: a gateway never
-/// falls back to trusting other authorities.
 pub(crate) fn config() -> std::io::Result<rustls::ClientConfig> {
-    let builder = rustls::ClientConfig::builder_with_provider(
-        rustls::crypto::aws_lc_rs::default_provider().into(),
-    )
-    .with_safe_default_protocol_versions()
-    .map_err(std::io::Error::other)?;
-    Ok(builder.with_native_roots()?.with_no_client_auth())
+    cortexkit_tls::client_config(rustls::crypto::aws_lc_rs::default_provider().into())
+        .map_err(std::io::Error::other)
 }
 
 #[test]

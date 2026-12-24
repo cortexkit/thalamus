@@ -101,6 +101,7 @@ serde_json = { workspace = true }
 serde_path_to_error = "0.1"
 sha2 = { workspace = true, features = ["compress"] }
 hyper-rustls = { workspace = true }
+cortexkit-tls = { workspace = true }
 rustls = { workspace = true }
 # Cloud Code answers Antigravity's native requests gzip-encoded, as the agent's client asks.
 flate2 = "1"
