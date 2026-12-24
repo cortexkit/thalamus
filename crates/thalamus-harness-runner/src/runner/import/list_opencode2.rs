@@ -31,7 +31,8 @@ pub fn list(location: &Path, own_root: Option<&Path>, after: Cursor<'_>, limit: 
     }
     match host_db::open_readonly(&path).and_then(|db| db.read(|conn| sessions(conn, after, limit)))
     {
-        Ok(mut rows) => {
+        Ok(None) => Page::empty(location, State::None),
+        Ok(Some(mut rows)) => {
             let limit = usize::from(limit);
             let has_more = rows.len() > limit;
             rows.truncate(limit);
@@ -123,15 +124,26 @@ fn first_user_text(conn: &rusqlite::Connection, session: &str) -> rusqlite::Resu
     Ok((!text.is_empty()).then(|| text.join("\n")))
 }
 
+/// `None` for a store that only OpenCode 1 has opened: it keeps its chats at the same path,
+/// in other tables. OpenCode 2 adds its own when it opens the store for the first time.
 fn sessions(
     conn: &rusqlite::Connection,
     after: Cursor<'_>,
     limit: u16,
-) -> crate::host_db::Result<Vec<Session>> {
+) -> crate::host_db::Result<Option<Vec<Session>>> {
     // SQLite's timestamps are signed. Every stored row is older than a cursor above i64::MAX.
     let time = after.and_then(|(time, _)| i64::try_from(time).ok());
     let id = after.map(|(_, id)| id);
     let tx = conn.unchecked_transaction()?;
+    let only_opencode_1: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session')
+            AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_v2')",
+        [],
+        |row| row.get(0),
+    )?;
+    if only_opencode_1 {
+        return Ok(None);
+    }
     let mut stmt = tx.prepare(PAGE_QUERY)?;
     let rows = stmt.query_map((time, id, i64::from(limit) + 1), |row| {
         Ok(Session {
@@ -175,7 +187,7 @@ fn sessions(
                 .unwrap_or_default();
         }
     }
-    Ok(rows)
+    Ok(Some(rows))
 }
 
 /// Thalamus knows how these stable OpenCode releases store messages and how to map their

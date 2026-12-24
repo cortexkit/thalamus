@@ -181,6 +181,29 @@ fn import_list_opencode_empty_cleaned_titles_use_only_the_first_user_message() {
     assert_eq!(reply["sessions"][2]["title"], "");
 }
 
+/// OpenCode 1 keeps its chats in a store at the same path. Whoever has only that one has no
+/// OpenCode 2 chats, which isn't a store that can't be read.
+#[test]
+fn a_store_that_only_opencode_1_opened_has_no_opencode_2_chats() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("opencode.db");
+    let conn = rusqlite::Connection::open(&store).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, version TEXT);
+         CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT);
+         CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, data TEXT);
+         CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT);
+         INSERT INTO session VALUES ('ses_one', 'An old chat', '1.19.6');",
+    )
+    .unwrap();
+    let state = || json!(list(&store, None, None, 10))["source"]["state"].clone();
+    assert_eq!(state(), "none");
+
+    conn.execute_batch("CREATE TABLE session_v2 (id TEXT PRIMARY KEY);")
+        .unwrap();
+    assert_eq!(state(), "unreadable", "OpenCode 2 has opened it");
+}
+
 #[test]
 fn import_list_opencode_distinguishes_absent_own_and_unknown_databases() {
     let root = tempfile::tempdir().unwrap();
