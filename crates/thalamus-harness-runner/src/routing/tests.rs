@@ -3629,6 +3629,37 @@ async fn a_duplicate_answer_deletes_the_row() {
     assert_eq!(restarted.snapshot()["observations"]["held"], 0);
 }
 
+/// In its first seconds routing doesn't know its callers yet and says so. The observation
+/// waits and goes out again, before the ones behind it: a finish that got lost would leave
+/// its run counted against the account.
+#[tokio::test(start_paused = true)]
+async fn an_observation_that_routing_cannot_take_yet_is_sent_again() {
+    let log = RoutingLog::default();
+    let _capture = crate::test_tracing::enter(log.clone());
+    let fake = Fake::new();
+    let not_yet = || {
+        Err(CallFailure::Refused(
+            json!({"code":SELECTION_UNAVAILABLE,"detail":{"retry_after_s":2}}),
+        ))
+    };
+    fake.observation_replies.lock().unwrap().extend([
+        Ok(json!({"observation":{"duplicate":false}})),
+        not_yet(),
+        not_yet(),
+    ]);
+    let store = scratch_store("routing-not-yet");
+    let (relay, id) = admitted(&fake, &store, None).await;
+    relay.report("s", 1, &exhausted());
+    relay.report("s", 2, &exhausted());
+    holding(&relay, 0).await;
+    assert_eq!(
+        sent_event_ids(&fake),
+        vec![start_id(&fake), id(1), id(1), id(1), id(2)]
+    );
+    assert!(log.at(tracing::Level::WARN).is_empty());
+    assert_eq!(stored(&store), vec![]);
+}
+
 /// A refusal other than routing being away is routing's word on that observation: it is
 /// logged with routing's code and the field it named, deleted, and never sent again,
 /// and the observations behind it are sent.

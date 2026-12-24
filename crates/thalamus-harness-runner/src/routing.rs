@@ -5,6 +5,7 @@
 //! routing's decision and routing would never hear of it.
 use crate::management::SessionScope;
 use async_trait::async_trait;
+use cortexkit_role_routing::refusals::{retry_class, RetryClass};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -3660,7 +3661,8 @@ enum Sent {
     Refused { code: String, field: Option<String> },
     /// Routing, or the daemon in front of it, is away: the daemon's code (see
     /// [`daemon_refusal`]), or the call got no answer (`unreachable`) or none in time
-    /// (`timeout`).
+    /// (`timeout`). Also when routing itself says that it can't take the observation yet, as
+    /// it does in its first seconds.
     Away(String),
     /// Sending it again would meet the same answer: why, as its row is parked under.
     Park(String),
@@ -3673,6 +3675,9 @@ impl Sent {
                 duplicate: answer["observation"]["duplicate"] == true,
             },
             Ok(Err(CallFailure::Refused(refusal))) => match refusal["code"].as_str() {
+                Some(code) if retry_class(code, &refusal["detail"]) != RetryClass::Permanent => {
+                    Self::Away(code.to_owned())
+                }
                 Some(code) => Self::Refused {
                     code: code.to_owned(),
                     field: refusal["detail"]["field"].as_str().map(str::to_owned),
@@ -3869,7 +3874,8 @@ async fn send_observations(
             () = drain_deadline(&mut stopping) => return,
         };
         // The scope is what failed when no connection opens under it, or the daemon refuses
-        // the call for a reason that names the scope.
+        // the call for a reason that names the scope. It isn't when routing itself answered.
+        let answered = matches!(&result, Ok(Err(CallFailure::Refused(_))));
         let mut sent = Sent::of(result);
         // An observation needs no run scope: routing matches it to its admission by id.
         // The run's scope can be gone by the time it is sent (a provider's child session
@@ -3877,7 +3883,7 @@ async fn send_observations(
         // every observation behind it. So a scoped send that reaches nothing is tried once
         // more without the scope; if routing is away for that send too, the row waits as
         // any other.
-        if let Some(scope) = scope.filter(|_| matches!(sent, Sent::Away(_))) {
+        if let Some(scope) = scope.filter(|_| !answered && matches!(sent, Sent::Away(_))) {
             let unscoped = tokio::select! {
                 biased;
                 result = tokio::time::timeout(
