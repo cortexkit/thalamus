@@ -107,9 +107,13 @@ pub(crate) fn strip_notes(row: &mut Value, notes: &[&str]) {
 /// CANCELED (the turn was stopped) and INTERRUPTED (`CortexStepStatus`).
 const ENDED_UNANSWERED: [u64; 3] = [4, 6, 12];
 
+/// The final statuses of a reply that broke off: those above and ERROR. The agent runs none of
+/// its calls, so a call without a tool step of its own never gets one.
+const BROKEN_OFF: [u64; 4] = [4, 6, 7, 12];
+
 /// The response to each call among `rows`, by the step that made the call and the call's id:
 /// null for a call that ended without one, which the agent stores as a tool step without a
-/// result. The id alone doesn't name a call: a chat moved here may use one again in a later
+/// result, or without any step when the reply that asked for it broke off. The id alone doesn't name a call: a chat moved here may use one again in a later
 /// step, as OpenCode 2's models do, and each call then has the response that follows it.
 pub(crate) fn results<R: Borrow<Value>>(rows: &[R]) -> HashMap<(&str, &str), &Value> {
     static UNANSWERED: Value = Value::Null;
@@ -118,9 +122,17 @@ pub(crate) fn results<R: Borrow<Value>>(rows: &[R]) -> HashMap<(&str, &str), &Va
     for row in rows {
         let row = row.borrow();
         let mid = row["id"].as_str().unwrap_or_default();
+        let has_status = |ended: &[u64]| {
+            let status = row["status"].as_u64();
+            status.is_some_and(|status| ended.contains(&status))
+        };
+        let broken_off = row["kind"] == "model" && has_status(&BROKEN_OFF);
         for part in parts(row) {
             if let Some(id) = part["functionCall"]["id"].as_str() {
                 callers.insert(id, mid);
+                if broken_off {
+                    results.insert((mid, id), &UNANSWERED);
+                }
             } else if let Some(response) = part.get("functionResponse") {
                 let id = response["id"].as_str().unwrap_or_default();
                 if let Some(&caller) = callers.get(id) {
@@ -128,10 +140,7 @@ pub(crate) fn results<R: Borrow<Value>>(rows: &[R]) -> HashMap<(&str, &str), &Va
                 }
             }
         }
-        let ended = row["kind"] == "tool"
-            && row["status"]
-                .as_u64()
-                .is_some_and(|status| ENDED_UNANSWERED.contains(&status));
+        let ended = row["kind"] == "tool" && has_status(&ENDED_UNANSWERED);
         if let Some(id) = row["toolCallId"].as_str().filter(|_| ended) {
             if let Some(&caller) = callers.get(id) {
                 results.entry((caller, id)).or_insert(&UNANSWERED);
@@ -486,6 +495,43 @@ mod tests {
             assert_eq!(
                 (&tool.status, tool.output.as_deref()),
                 (&expected, None),
+                "{status}"
+            );
+        }
+    }
+
+    /// A reply that a stop or a restart broke off has no tool step for its last call. Nothing
+    /// answers that call any more, so it must not look like a running one either.
+    #[test]
+    fn a_call_of_a_reply_that_broke_off_is_an_error_without_output() {
+        for (status, expected) in [
+            (2, ToolStatus::Running),
+            (3, ToolStatus::Running),
+            (4, ToolStatus::Error),
+            (6, ToolStatus::Error),
+            (7, ToolStatus::Error),
+            (12, ToolStatus::Error),
+        ] {
+            let rows = [
+                json!({"id":"step-0","kind":"model","role":"model","status":status,"parts":[
+                    {"functionCall":{"id":"done","name":"echo","args":{}}},
+                    {"functionCall":{"id":"call","name":"echo","args":{}}}]}),
+                json!({"id":"step-1","kind":"tool","role":"user","status":3,"toolCallId":"done","toolName":"echo",
+                    "parts":[{"functionResponse":{"id":"done","name":"echo","response":{"output":"yes"}}}]}),
+                json!({"id":"step-2","kind":"prompt","role":"user","status":3,"parts":[{"text":"go on"}]}),
+            ];
+            let mapped = entries(&rows, 1, &Known::default()).unwrap();
+            let told: Vec<_> = mapped[0]
+                .parts
+                .iter()
+                .map(|part| match &part.body {
+                    PartBody::Tool(tool) => (tool.status.clone(), tool.output.as_deref()),
+                    _ => panic!("expected a tool part"),
+                })
+                .collect();
+            assert_eq!(
+                told,
+                [(ToolStatus::Completed, Some("yes")), (expected, None)],
                 "{status}"
             );
         }
