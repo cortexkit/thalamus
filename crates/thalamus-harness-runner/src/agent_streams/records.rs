@@ -314,7 +314,11 @@ pub(crate) fn produce(input: Input<'_>) -> Result<Produced, SourceError> {
             });
         }
     }
-    Ok(Produced { frames, caught_up })
+    Ok(Produced {
+        frames,
+        caught_up,
+        ..Produced::default()
+    })
 }
 
 /// The newest `seq` of each `(key, database, session)`, read through the session's
@@ -600,7 +604,7 @@ fn snapshot(
             ids: IdChanges { put, removed },
             snapshot: true,
         }],
-        caught_up: false,
+        ..Produced::default()
     })
 }
 

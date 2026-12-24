@@ -106,16 +106,59 @@ pub(super) struct Spec<'a> {
     pub gateway: bool,
 }
 
+/// The custom agent of the chat whose folder is named by `id`.
+fn agent_name(id: uuid::Uuid) -> String {
+    format!("thalamus-{}", id.simple())
+}
+
+fn agent_header(id: uuid::Uuid) -> String {
+    format!(
+        "---\nname: {}\ndescription: Thalamus session\nmainAgent: true\nsubagent: false\ntools: []\nmodel: inherit\n---\n\n",
+        agent_name(id)
+    )
+}
+
+fn agent_file(folder: &Path, id: uuid::Uuid) -> PathBuf {
+    home(folder)
+        .join(".gemini/config/agents")
+        .join(format!("{}.md", agent_name(id)))
+}
+
+/// The plan text that the chat in `folder`, which is named by `id`, started with. `None`
+/// when no agent file holds it.
+pub(super) fn start_text(folder: &Path, id: uuid::Uuid) -> io::Result<Option<String>> {
+    match std::fs::read_to_string(agent_file(folder, id)) {
+        Ok(written) => Ok(written.strip_prefix(&agent_header(id)).map(str::to_owned)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Write the agent file of a chat that started with `text`, for the folder named by `id`.
+pub(super) fn write_start_text(folder: &Path, id: uuid::Uuid, text: &str) -> io::Result<()> {
+    let file = agent_file(folder, id);
+    private_dir(file.parent().expect("an agent file is in a folder"))?;
+    contained::write_private(&file, format!("{}{text}", agent_header(id)).as_bytes())
+}
+
+/// Refuses while an agent of the chat in `folder` runs, or may.
+pub(super) fn proven_idle(folder: &Path) -> Result<(), String> {
+    match contained::earlier_launch(folder)? {
+        Some(record) if !identity::proven_gone(&record) => {
+            Err("Antigravity still runs for this chat".into())
+        }
+        _ => Ok(()),
+    }
+}
+
 impl Spec<'_> {
     fn agent(&self) -> String {
-        format!("thalamus-{}", self.id.simple())
+        agent_name(self.id)
     }
 
+    #[cfg(test)]
     fn agent_header(&self) -> String {
-        format!(
-            "---\nname: {}\ndescription: Thalamus session\nmainAgent: true\nsubagent: false\ntools: []\nmodel: inherit\n---\n\n",
-            self.agent()
-        )
+        agent_header(self.id)
     }
 
     /// Write the launch's files, answering the plan text the custom agent file holds.
@@ -138,22 +181,10 @@ impl Spec<'_> {
         // Build them from the admitted tools whenever the host launches a process.
         let config = home(self.folder).join(".gemini/config");
         private_dir(&config)?;
-        let agents = config.join("agents");
-        private_dir(&agents)?;
-        let agent_file = agents.join(format!("{}.md", self.agent()));
-        let header = self.agent_header();
-        let kept = match std::fs::read_to_string(&agent_file) {
-            Ok(written) => written.strip_prefix(&header).map(str::to_owned),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
-        };
-        let start_text = match kept {
+        let start_text = match start_text(self.folder, self.id)? {
             Some(text) => text,
             None => {
-                contained::write_private(
-                    &agent_file,
-                    format!("{header}{}", self.system).as_bytes(),
-                )?;
+                write_start_text(self.folder, self.id, self.system)?;
                 self.system.to_owned()
             }
         };

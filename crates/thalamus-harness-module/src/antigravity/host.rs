@@ -310,6 +310,11 @@ impl AntigravityHost {
         &self.forks
     }
 
+    /// The folder that holds a folder for each chat.
+    pub(super) fn chats(&self) -> &Path {
+        &self.root
+    }
+
     fn runner(&self) -> Option<Arc<Runner>> {
         self.runner.get()?.upgrade()
     }
@@ -1414,6 +1419,19 @@ impl Host for AntigravityHost {
                     .map_or(launch.open_id, |record| record.launch.open_id),
                 (None, None) => launch.open_id,
             };
+            let folder = self.root.join(launch_id.to_string());
+            if let Some(native) = native {
+                // Starting would make a new folder that holds no chat, in place of the one a
+                // restore still has to write.
+                let aside = crate::agent_streams::journal::set_aside(&folder);
+                let missing = !history::path(&process::home(&folder), native).is_file();
+                if let Some(aside) = aside.last().filter(|_| missing) {
+                    return Err(refused(format!(
+                        "this chat's files are missing, because a restore of them did not finish; restore the chat again. Its earlier files are in {}",
+                        aside.display()
+                    )));
+                }
+            }
             let surface = if let Some(surface) = &launch.open_surface {
                 Surface {
                     system: surface.system_text.clone().unwrap_or_default(),

@@ -66,7 +66,8 @@ pub(crate) fn install(conn: &Connection, cut: &str) -> rusqlite::Result<()> {
          WHERE m.type='table' AND p.name='session_ref' AND m.name NOT IN
          ('runner_move_freeze','runner_move_receive','harness_runner_stream_discard',
            'harness_runner_agent_stream','harness_runner_agent_stream_id',
-          'harness_runner_move_stream','harness_runner_move_stream_id')",
+          'harness_runner_move_stream','harness_runner_move_stream_id',
+          'harness_runner_journal_position')",
         )?
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;

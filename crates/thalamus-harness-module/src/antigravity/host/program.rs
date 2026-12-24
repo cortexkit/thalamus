@@ -31,7 +31,7 @@ pub(super) struct Loaded {
 }
 
 /// The program for one process.
-pub(super) struct Program {
+pub(in crate::antigravity) struct Program {
     pub path: PathBuf,
     pub version: String,
     pub sha256: String,
@@ -40,7 +40,7 @@ pub(super) struct Program {
 }
 
 /// Why a process wasn't started.
-pub(super) enum NoStart {
+pub(in crate::antigravity) enum NoStart {
     /// The person has to install or update the program first.
     Missing(NoProgram),
     Failed(String),
@@ -84,7 +84,7 @@ impl AntigravityHost {
         Self::with_source(ledger, Source::Installed(programs, Mutex::default()), &root)
     }
 
-    pub(super) fn layouts(&self) -> Layouts {
+    pub(in crate::antigravity) fn layouts(&self) -> Layouts {
         Layouts::new(&self.root)
     }
 
@@ -97,8 +97,28 @@ impl AntigravityHost {
     }
 
     /// The program for a process started now.
-    pub(super) async fn program(&self) -> Result<Program, NoStart> {
+    pub(in crate::antigravity) async fn program(&self) -> Result<Program, NoStart> {
         self.program_of(Releases::Any).await
+    }
+
+    /// The version of the program a process would be started from now, without reading it.
+    pub(in crate::antigravity) async fn installed_version(&self) -> Option<String> {
+        match &self.source {
+            Source::Configured(config, _) => Some(config.version.clone()),
+            Source::Installed(programs, _) => programs.available(AGENT).await.ok(),
+        }
+    }
+
+    /// The program that was read last: its SHA-256 and what it describes.
+    pub(in crate::antigravity) fn read_program(&self) -> Option<(String, Arc<Decoder>)> {
+        match &self.source {
+            Source::Configured(_, loaded) => loaded.get().cloned(),
+            Source::Installed(_, last) => last
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|loaded| (loaded.sha256.clone(), loaded.decoder.clone())),
+        }
     }
 
     /// The program that writes a moved chat's steps. They are written in the form of the

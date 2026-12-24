@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 mod acp;
+pub(crate) mod backup;
 mod descriptor;
 mod fork;
 pub mod gateway;

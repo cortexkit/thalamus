@@ -294,7 +294,9 @@ impl FileConnection {
                     "the receiver cannot start Pi heads",
                 ))
             }
-            Kind::OpenCode => unreachable!("OpenCode does not have a session journal"),
+            Kind::OpenCode | Kind::Antigravity => {
+                unreachable!("{} does not have a session journal file", self.kind.name())
+            }
             _ => self.host().target(
                 &self.root,
                 key,
@@ -403,7 +405,9 @@ pub fn native(kind: Kind, file: &spool::File) -> Result<String, ErrorBody> {
                         id = Some(uuid.to_string());
                     }
                 }
-                Kind::OpenCode => unreachable!("OpenCode does not have a session journal"),
+                Kind::OpenCode | Kind::Antigravity => {
+                    unreachable!("{} does not have a session journal file", kind.name())
+                }
             }
         }
     }

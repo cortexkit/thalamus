@@ -1,3 +1,4 @@
+use crate::agent_streams::journal::ChatFolders;
 use crate::runner::import::app as chat_import;
 use crate::runner_assembly::UpgradeAssembly;
 use crate::{
@@ -1893,6 +1894,9 @@ async fn run_inner(
                 claude_code
                     .as_ref()
                     .map(|_| crate::claude_code::process::PINNED_VERSION.to_owned()),
+                antigravity
+                    .as_ref()
+                    .map(|running| running.host.clone() as Arc<dyn ChatFolders>),
                 restored,
                 crate::agent_data::STREAM_NAMING,
             ) {
@@ -1912,6 +1916,11 @@ async fn run_inner(
                                     claude.host.clone(),
                                 )
                             }),
+                        )
+                        .with_chats(
+                            antigravity
+                                .as_ref()
+                                .map(|running| running.host.clone() as Arc<dyn ChatFolders>),
                         ),
                     );
                     producer.discard = Some(crate::agent_streams::discard::Service::start(

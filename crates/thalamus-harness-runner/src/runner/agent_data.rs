@@ -838,6 +838,12 @@ impl Runner {
                 })?;
                 (version, Kind::ClaudeCode)
             }
+            crate::runner::host::ANTIGRAVITY => {
+                let agent_streams::sources::Source::Journal { program, .. } = &head.source else {
+                    unreachable!("Antigravity keeps a chat in a database")
+                };
+                (Some(program.version.clone()), Kind::Antigravity)
+            }
             _ => return Ok(None),
         };
         let version = version.ok_or_else(|| {
@@ -881,11 +887,14 @@ fn snapshot_for_export(
                     "the session's harness history is not available",
                 )));
             };
-            let source = if matches!(head.source, agent_streams::sources::Source::Records { .. })
-                || matches!(
-                    head.harness.as_str(),
-                    crate::runner::host::PI | crate::runner::host::CLAUDE_CODE
-                ) {
+            let source = if matches!(
+                head.source,
+                agent_streams::sources::Source::Records { .. }
+                    | agent_streams::sources::Source::Journal { .. }
+            ) || matches!(
+                head.harness.as_str(),
+                crate::runner::host::PI | crate::runner::host::CLAUDE_CODE
+            ) {
                 // The producer records the frozen file host's actual version at prepare;
                 // for OpenCode the cursor already knows the stream header's version.
                 let host_version: String = tx.tx.query_row(

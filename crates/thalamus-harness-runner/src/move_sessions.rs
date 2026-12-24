@@ -244,6 +244,11 @@ pub const TABLES: &[(&str, Treatment, SnapshotTreatment)] =
             NotMoved("the record index belongs to the source session-ref container"),
             Local,
         ),
+        (
+            "harness_runner_journal_position",
+            NotMoved("the position belongs to the source session-ref container"),
+            Local,
+        ),
         // A discard authorizes deletion of streams under this module's binding on
         // this computer. That authorization must not travel with the session.
         (

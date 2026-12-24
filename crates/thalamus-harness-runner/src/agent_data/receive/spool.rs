@@ -122,9 +122,9 @@ pub struct Records {
     end: u64,
 }
 
-pub(super) type RecordSpool = Arc<Mutex<Records>>;
+pub(crate) type RecordSpool = Arc<Mutex<Records>>;
 
-pub(super) fn lock(records: &RecordSpool) -> std::sync::MutexGuard<'_, Records> {
+pub(crate) fn lock(records: &RecordSpool) -> std::sync::MutexGuard<'_, Records> {
     records.lock().expect("native record spool lock")
 }
 
@@ -134,7 +134,7 @@ struct Id {
 }
 
 impl Records {
-    pub(super) fn create(folder: &Path) -> Result<Self, ErrorBody> {
+    pub(crate) fn create(folder: &Path) -> Result<Self, ErrorBody> {
         let dir = crate::private_fs::temp_dir_in(folder, |path, error| {
             tracing::warn!(path = %path.display(), %error, "could not remove receive spool");
         })
@@ -154,6 +154,10 @@ impl Records {
                               ord INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL,
                               off INTEGER NOT NULL, len INTEGER NOT NULL,
                               native_len INTEGER, native_hash TEXT
+                          );
+                          CREATE TABLE file (
+                              name TEXT PRIMARY KEY, hash TEXT NOT NULL,
+                              off INTEGER NOT NULL, len INTEGER NOT NULL
                           ); BEGIN;",
         )
         .map_err(stage::io_error)?;
@@ -165,7 +169,7 @@ impl Records {
         })
     }
 
-    pub(super) fn finish(self) -> Result<RecordSpool, ErrorBody> {
+    pub(crate) fn finish(self) -> Result<RecordSpool, ErrorBody> {
         self.db.execute_batch("COMMIT;").map_err(stage::io_error)?;
         Ok(Arc::new(Mutex::new(self)))
     }
@@ -183,7 +187,108 @@ impl Records {
         Ok(())
     }
 
-    pub(super) fn apply(&mut self, frame: Frame) -> Result<(), ErrorBody> {
+    /// Keep the file of a `blob` frame. One sent again under its name replaces the first.
+    pub(crate) fn put_file(&mut self, name: &str, bytes: &[u8]) -> Result<(), ErrorBody> {
+        self.payloads.write_all(bytes).map_err(stage::io_error)?;
+        self.db
+            .prepare_cached(
+                "INSERT INTO file(name, hash, off, len) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(name) DO UPDATE SET hash=excluded.hash, off=excluded.off, len=excluded.len",
+            )
+            .and_then(|mut stmt| {
+                stmt.execute(params![
+                    name,
+                    hash::digest_hex(bytes),
+                    self.end as i64,
+                    bytes.len() as i64
+                ])
+            })
+            .map_err(stage::io_error)?;
+        self.end += bytes.len() as u64;
+        Ok(())
+    }
+
+    /// The kept files' names with their hashes.
+    pub(crate) fn files(&self) -> rusqlite::Result<std::collections::BTreeMap<String, String>> {
+        self.db
+            .prepare("SELECT name, hash FROM file")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
+    }
+
+    /// The bytes of the kept file `name`.
+    pub(crate) fn file(&mut self, name: &str) -> Result<Vec<u8>, ErrorBody> {
+        let (off, len): (i64, i64) = self
+            .db
+            .query_row("SELECT off, len FROM file WHERE name=?1", [name], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .map_err(stage::io_error)?;
+        let mut bytes = vec![0; len as usize];
+        self.payloads
+            .seek(SeekFrom::Start(off as u64))
+            .and_then(|_| self.payloads.read_exact(&mut bytes))
+            .map_err(stage::io_error)?;
+        Ok(bytes)
+    }
+
+    /// Record every payload's own length and digest as those of the host's row, for a host
+    /// whose rows give the stream's bytes again.
+    pub(crate) fn index_payloads(&mut self) -> Result<(), ErrorBody> {
+        let (mut after, mut left) = (0, true);
+        while left {
+            let mut digests = Vec::new();
+            let mut from = after;
+            left = self.visit(&mut from, 256, |payload| {
+                digests.push((payload.len() as i64, hash::digest_hex(payload)));
+                Ok(())
+            })? != 0;
+            let ords: Vec<i64> = self
+                .db
+                .prepare_cached("SELECT ord FROM record WHERE ord>?1 AND ord<=?2 ORDER BY ord")
+                .and_then(|mut stmt| {
+                    stmt.query_map([after, from], |row| row.get(0))?
+                        .collect::<rusqlite::Result<_>>()
+                })
+                .map_err(stage::io_error)?;
+            for (ord, (len, digest)) in ords.into_iter().zip(digests) {
+                self.db
+                    .prepare_cached("UPDATE record SET native_len=?2, native_hash=?3 WHERE ord=?1")
+                    .and_then(|mut stmt| stmt.execute(params![ord, len, digest]))
+                    .map_err(stage::io_error)?;
+            }
+            after = from;
+        }
+        Ok(())
+    }
+
+    /// The digests [`Self::index_payloads`] recorded for those of `ids` that are kept.
+    pub(crate) fn digests(
+        &self,
+        ids: &[&str],
+    ) -> rusqlite::Result<std::collections::HashMap<String, String>> {
+        let mut found = std::collections::HashMap::with_capacity(ids.len());
+        let mut query = self
+            .db
+            .prepare_cached("SELECT native_hash FROM record WHERE id=?1")?;
+        for id in ids {
+            let mut rows = query.query([id])?;
+            if let Some(row) = rows.next()? {
+                found.insert((*id).to_owned(), row.get(0)?);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Up to `limit` kept ids after `after`, in the order of their bytes.
+    pub(crate) fn ids_after(&self, after: &str, limit: usize) -> rusqlite::Result<Vec<String>> {
+        self.db
+            .prepare_cached("SELECT id FROM record WHERE id>?1 ORDER BY id LIMIT ?2")?
+            .query_map(params![after, limit as i64], |row| row.get(0))?
+            .collect()
+    }
+
+    pub(crate) fn apply(&mut self, frame: Frame) -> Result<(), ErrorBody> {
         let invalid = |error| {
             stage::malformed(format!(
                 "{} frame at {}: {error}",
@@ -256,13 +361,13 @@ impl Records {
         Ok(info.get().as_bytes().to_vec())
     }
 
-    pub(super) fn contains(&self, id: &str) -> rusqlite::Result<bool> {
+    pub(crate) fn contains(&self, id: &str) -> rusqlite::Result<bool> {
         self.db
             .prepare_cached("SELECT 1 FROM record WHERE id=?1")?
             .exists([id])
     }
 
-    pub(super) fn count(&self) -> rusqlite::Result<u64> {
+    pub(crate) fn count(&self) -> rusqlite::Result<u64> {
         self.db.query_row("SELECT count(*) FROM record", [], |row| {
             row.get::<_, i64>(0).map(|count| count as u64)
         })
@@ -330,7 +435,7 @@ impl Records {
         out.into_inner().map_err(stage::io_error)?.finish()
     }
 
-    pub(super) fn visit(
+    pub(crate) fn visit(
         &mut self,
         after: &mut i64,
         limit: usize,

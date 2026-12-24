@@ -433,6 +433,26 @@ impl<'a> Message<'a> {
     pub fn bytes(&self, name: &str) -> Option<&'a [u8]> {
         self.field(name)?.bytes()
     }
+    /// The first text field `name` in this message or in any message below it, for a field
+    /// whose place this build doesn't have to know.
+    pub fn find_text(&self, name: &str) -> Option<&'a str> {
+        self.find_text_within(name, 8)
+    }
+
+    fn find_text_within(&self, name: &str, depth: usize) -> Option<&'a str> {
+        if let Some(text) = self.text(name).filter(|text| !text.is_empty()) {
+            return Some(text);
+        }
+        let depth = depth.checked_sub(1)?;
+        self.definition?.values().find_map(|attr| {
+            let kind = attr.message.as_deref()?;
+            self.fields
+                .all(attr.number)
+                .filter_map(|value| self.decoder.message(kind, value.bytes()?))
+                .find_map(|below| below.find_text_within(name, depth))
+        })
+    }
+
     pub fn named(&self, name: &str) -> Option<Self> {
         self.repeated(name).next_back()
     }

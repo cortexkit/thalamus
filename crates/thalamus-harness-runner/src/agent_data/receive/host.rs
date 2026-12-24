@@ -26,11 +26,13 @@ pub trait Host: Send + Sync {
 pub enum Connected {
     OpenCode(Arc<dyn Server>),
     File(super::journal::FileConnection),
+    Chat(super::chat::Connection),
 }
 
 pub enum Target<'a> {
     OpenCode(&'a dyn Server, &'a str),
     File(PathBuf, Arc<dyn super::journal::JournalHost>),
+    Chat(super::chat::Chat),
 }
 
 impl Connected {
@@ -38,6 +40,7 @@ impl Connected {
         match self {
             Self::OpenCode(server) => server.version().await,
             Self::File(host) => Ok(host.version.clone()),
+            Self::Chat(host) => Ok(host.version.clone()),
         }
     }
 
@@ -51,6 +54,7 @@ impl Connected {
             Self::File(host) => host
                 .target(key, pending)
                 .map(|path| Target::File(path, host.host().clone())),
+            Self::Chat(host) => host.target(pending).map(Target::Chat),
         }
     }
 }
@@ -60,6 +64,7 @@ impl Target<'_> {
         match self {
             Self::OpenCode(server, native) => Ok(server.session_info(native).await?.is_some()),
             Self::File(path, _) => super::journal::present(path),
+            Self::Chat(chat) => chat.present(),
         }
     }
 
@@ -94,6 +99,12 @@ impl Target<'_> {
                 }
                 Ok(())
             }
+            Self::Chat(chat) => {
+                record_intent()?;
+                let info = loaded.stream.info.clone().expect("validated session info");
+                let (chat, records) = (chat.clone(), loaded.records().clone());
+                stage::blocking(move || chat.write(&info, &records, replace)).await
+            }
             Self::File(path, _) => {
                 record_intent()?;
                 let path = path.clone();
@@ -111,6 +122,12 @@ impl Target<'_> {
         match self {
             Self::OpenCode(server, native) => {
                 verify(*server, &loaded.stream, native, &pending.folder.path).await
+            }
+            Self::Chat(chat) => {
+                let info = loaded.stream.info.clone().expect("validated session info");
+                let (chat, records) = (chat.clone(), loaded.records().clone());
+                let newest = loaded.newest.clone();
+                stage::blocking(move || chat.verify(&info, &records, newest.as_deref())).await
             }
             Self::File(path, host) => {
                 let path = path.clone();

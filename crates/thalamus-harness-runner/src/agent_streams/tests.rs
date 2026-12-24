@@ -350,6 +350,7 @@ async fn restore_prefers_the_new_backup_only_after_the_first_fill() {
         cursors: Arc::new(cursor::Cursors::open(rig.store.clone()).unwrap()),
         move_cursors: None,
         heads: rig.heads.clone(),
+        journals: None,
         opencode2: None,
     }
     .with_move_cursors(rig.store.clone())
@@ -1526,6 +1527,7 @@ async fn restore_rebuilds_a_missing_file_and_leaves_present_data_alone() {
         cursors: Arc::new(cursor::Cursors::open(rig.store.clone()).unwrap()),
         move_cursors: None,
         heads: Arc::new(Known(rig.heads.0.lock().unwrap().clone())),
+        journals: None,
         opencode2: None,
     };
     let plan = restorer

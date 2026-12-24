@@ -56,8 +56,8 @@ pub(crate) fn produce(input: Input<'_>) -> Result<Produced, SourceError> {
                 MissingFile::RefuseMove => Err(SourceError::MoveFileMissing),
                 // A session that hasn't written its file yet has nothing to stream.
                 MissingFile::Allow if input.partial.is_none() => Ok(Produced {
-                    frames: Vec::new(),
                     caught_up: true,
+                    ..Produced::default()
                 }),
                 _ => Err(busy(error)),
             };
@@ -113,6 +113,7 @@ pub(crate) fn produce(input: Input<'_>) -> Result<Produced, SourceError> {
                     }],
                     // Read no new bytes until Engram holds all of this frame.
                     caught_up: false,
+                    ..Produced::default()
                 });
             }
         }
@@ -134,12 +135,14 @@ pub(crate) fn produce(input: Input<'_>) -> Result<Produced, SourceError> {
                 snapshot: true,
             }],
             caught_up: false,
+            ..Produced::default()
         });
     }
     if len == *offset {
         return Ok(Produced {
             frames: Vec::new(),
             caught_up: true,
+            ..Produced::default()
         });
     }
     // Up to the budget, to the last newline in it; a line longer than the budget is read
@@ -157,6 +160,7 @@ pub(crate) fn produce(input: Input<'_>) -> Result<Produced, SourceError> {
         return Ok(Produced {
             frames: Vec::new(),
             caught_up: true,
+            ..Produced::default()
         });
     }
     bytes.truncate(end);
@@ -174,6 +178,7 @@ pub(crate) fn produce(input: Input<'_>) -> Result<Produced, SourceError> {
             snapshot: false,
         }],
         caught_up,
+        ..Produced::default()
     })
 }
 

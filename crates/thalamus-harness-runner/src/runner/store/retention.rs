@@ -195,6 +195,7 @@ const STREAM_TABLES: &[&str] = &[
     "harness_runner_agent_stream_id",
     "harness_runner_move_stream",
     "harness_runner_move_stream_id",
+    "harness_runner_journal_position",
 ];
 
 impl Store {

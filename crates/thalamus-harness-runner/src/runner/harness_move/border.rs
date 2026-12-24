@@ -157,9 +157,12 @@ impl Runner {
                 return tx.border();
             }
             // The first start of a moved chat launches the agent before the chat has a record
-            // of its own. Until then the move that staged the chat knows its border.
-            let staged = super::state::at_destination(tx.tx, session_ref)?;
-            Ok(staged.and_then(|staged| staged.intent.border))
+            // of its own. Until then the move that staged the chat knows its border: one from
+            // another harness, or one from another computer.
+            if let Some(staged) = super::state::at_destination(tx.tx, session_ref)? {
+                return Ok(staged.intent.border);
+            }
+            crate::runner_snapshot::pending_border(tx.tx, session_ref)
         })?;
         let closed = border.map_or(0, |border| border.ordinal);
         Ok(step_names_after(closed, conversation))

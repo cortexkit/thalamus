@@ -56,14 +56,44 @@ impl<'a> Saved<'a> {
         let Some(Some(db)) = self.db.get() else {
             return Ok(None);
         };
-        let mut query = db
-            .prepare_cached("SELECT payload FROM steps WHERE idx=?1 AND length(payload)<=?2")
-            .map_err(text)?;
-        query
-            .query_row([idx, MAX_STEP], |row| row.get(0))
-            .optional()
-            .map_err(text)
+        saved(db, idx)
     }
+}
+
+/// The saved payloads of one chat, for a reader that keeps the file open.
+pub(in crate::antigravity) struct Kept {
+    file: PathBuf,
+    db: Option<Option<Connection>>,
+}
+
+impl Kept {
+    /// Those of the chat whose step database is `journal`.
+    pub fn beside(journal: &Path) -> Self {
+        Self {
+            file: file(journal),
+            db: None,
+        }
+    }
+
+    pub fn payload(&mut self, idx: i64) -> Result<Option<Vec<u8>>, String> {
+        if self.db.is_none() {
+            self.db = Some(open_steps(&self.file)?);
+        }
+        match &self.db {
+            Some(Some(db)) => saved(db, idx),
+            _ => Ok(None),
+        }
+    }
+}
+
+fn saved(db: &Connection, idx: i64) -> Result<Option<Vec<u8>>, String> {
+    db.prepare_cached("SELECT payload FROM steps WHERE idx=?1 AND length(payload)<=?2")
+        .and_then(|mut query| {
+            query
+                .query_row([idx, MAX_STEP], |row| row.get(0))
+                .optional()
+        })
+        .map_err(text)
 }
 
 impl Journal {

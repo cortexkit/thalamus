@@ -185,6 +185,7 @@ fn row(kind: Kind, i: usize, text: &str) -> String {
             };
             format!("{row}\n")
         }
+        Kind::Antigravity => unreachable!("its chats have tests of their own"),
         Kind::OpenCode => format!(
             "{{\"id\":\"m{i:06}\",\"type\":\"assistant\",\"input\":{{\"z\":\"{text}\",\"a\":0}}}}"
         ),
@@ -232,6 +233,7 @@ fn generate_cut(
             }
         }
         Kind::ClaudeCode => {}
+        Kind::Antigravity => unreachable!("its chats have tests of their own"),
     }
     for i in 0..count {
         let row = row(kind, i, text);
@@ -328,7 +330,7 @@ async fn check_round_trip(kind: Kind, snapshot: bool, count: usize) {
         newest: match kind {
             Kind::Pi => Some("m000000".into()),
             Kind::ClaudeCode => Some("msg_memory_fixture".into()),
-            Kind::OpenCode => None,
+            Kind::OpenCode | Kind::Antigravity => None,
         },
     };
     if kind == Kind::Pi {
@@ -348,6 +350,7 @@ async fn check_round_trip(kind: Kind, snapshot: bool, count: usize) {
         closed: None,
         pi_paths: None,
         billing_cut: None,
+        closed_chat: None,
     };
     let native_path = temp.path().join("host");
     let server = Arc::new(PagedServer {

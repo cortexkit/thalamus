@@ -648,6 +648,7 @@ impl AntigravityHost {
         if let Some(runner) = self.runner() {
             runner.host_reported(&session.reference).await;
         }
+        crate::agent_streams::note(&session.reference, crate::agent_streams::Change::RunEnded);
     }
 
     async fn watch_turn(

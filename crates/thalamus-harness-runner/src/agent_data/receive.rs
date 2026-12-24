@@ -32,11 +32,12 @@ use std::{
     sync::Arc,
 };
 
+pub mod chat;
 pub mod folder;
 pub mod handoff;
 pub mod host;
 pub mod journal;
-mod spool;
+pub(crate) mod spool;
 pub mod stage;
 
 #[cfg(any(test, feature = "test-seams"))]
@@ -68,6 +69,7 @@ pub enum Kind {
     OpenCode,
     Pi,
     ClaudeCode,
+    Antigravity,
 }
 
 impl Kind {
@@ -76,6 +78,7 @@ impl Kind {
             Self::OpenCode => crate::runner::host::OPENCODE2,
             Self::Pi => crate::runner::host::PI,
             Self::ClaudeCode => crate::runner::host::CLAUDE_CODE,
+            Self::Antigravity => crate::runner::host::ANTIGRAVITY,
         }
     }
 
@@ -84,6 +87,7 @@ impl Kind {
             Self::OpenCode => "OpenCode 2",
             Self::Pi => "Pi",
             Self::ClaudeCode => "Claude Code",
+            Self::Antigravity => "Antigravity",
         }
     }
 
@@ -102,6 +106,7 @@ pub struct Receiver {
     probed_opencode: tokio::sync::OnceCell<String>,
     pi: Option<FileHost>,
     claude_code: Option<FileHost>,
+    chats: Option<chat::ChatHost>,
     #[cfg(feature = "test-seams")]
     after_return_cutoff: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -125,6 +130,10 @@ pub struct Pending {
     pub pi_paths: Option<crate::runner::host::PrivateHostPaths>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub billing_cut: Option<BillingCut>,
+    /// A returning chat that is kept in a database: the database of the copy this computer
+    /// closed, which lies in the folder the chat had here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_chat: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -149,6 +158,7 @@ impl Receiver {
             probed_opencode: tokio::sync::OnceCell::new(),
             pi: None,
             claude_code: None,
+            chats: None,
             #[cfg(feature = "test-seams")]
             after_return_cutoff: Default::default(),
         }
@@ -157,6 +167,15 @@ impl Receiver {
     pub fn with_file_hosts(mut self, pi: Option<FileHost>, claude_code: Option<FileHost>) -> Self {
         self.pi = pi;
         self.claude_code = claude_code;
+        self
+    }
+
+    /// The host that keeps each chat in a database of its own.
+    pub fn with_chats(
+        mut self,
+        chats: Option<Arc<dyn crate::agent_streams::journal::ChatFolders>>,
+    ) -> Self {
+        self.chats = chats.map(chat::ChatHost);
         self
     }
 
@@ -208,6 +227,7 @@ impl Receiver {
             Kind::OpenCode => self.opencode.as_deref(),
             Kind::Pi => self.pi.as_ref().map(|host| host as &dyn Host),
             Kind::ClaudeCode => self.claude_code.as_ref().map(|host| host as &dyn Host),
+            Kind::Antigravity => self.chats.as_ref().map(|host| host as &dyn Host),
         };
         host.ok_or_else(|| {
             failed(
@@ -287,6 +307,11 @@ impl Receiver {
                 } else {
                     None
                 };
+                let closed_chat = if kind == Kind::Antigravity && closed.is_some() {
+                    Some(closed_chat_file(runner, key, raw)?)
+                } else {
+                    None
+                };
                 if let Some(closed) = &closed {
                     let cut = self
                         .door
@@ -324,6 +349,7 @@ impl Receiver {
                             closed: Some(closed.clone()),
                             pi_paths,
                             billing_cut: None,
+                            closed_chat,
                         };
                         if !host.target(key, &pending)?.present().await? {
                             return Err(held(raw));
@@ -366,6 +392,7 @@ impl Receiver {
                     closed,
                     pi_paths,
                     billing_cut: None,
+                    closed_chat,
                 };
                 let target = host.target(key, &pending)?;
                 let present = target.present().await?;
@@ -636,6 +663,8 @@ impl Receiver {
                 target.verify(&loaded, &pending).await?;
                 let billing_cut = match &target {
                     host::Target::File(..) => Some(BillingCut::Bytes(loaded.journal().len())),
+                    // The module's own gateway records what each request of such a chat cost.
+                    host::Target::Chat(_) => None,
                     host::Target::OpenCode(_, _) => {
                         let database = receiver_host.stream_database().ok_or_else(|| {
                             failed(
@@ -855,6 +884,23 @@ fn closed_pi_paths(
     }
 }
 
+/// The database of the chat that this computer closed under session `key`.
+fn closed_chat_file(
+    runner: &crate::runner::Runner,
+    key: &str,
+    raw: &str,
+) -> Result<PathBuf, ErrorBody> {
+    use crate::agent_streams::sources::Source;
+    let session = runner
+        .session(key)
+        .map_err(|why| unavailable(why.message))?
+        .ok_or_else(|| held(raw))?;
+    match session.content.as_ref().and_then(Source::of) {
+        Some((Source::Journal { file, .. }, _)) => Ok(file),
+        _ => Err(held(raw)),
+    }
+}
+
 fn exact(pending: &Pending) -> bool {
     pending
         .closed
@@ -1030,6 +1076,16 @@ fn load_from_replay(
         info["id"]
             .as_str()
             .filter(|id| !id.is_empty())
+            .ok_or_else(|| bad("the cut has no native session id"))?
+            .to_owned()
+    } else if kind == Kind::Antigravity {
+        let info = stream
+            .info
+            .as_deref()
+            .ok_or_else(|| bad("the cut has no session info"))?;
+        crate::agent_streams::journal::Facts::decode(info)
+            .map_err(|error| failed("invalid_cut_stream", error))?
+            .conversation()
             .ok_or_else(|| bad("the cut has no native session id"))?
             .to_owned()
     } else {
@@ -1247,6 +1303,7 @@ fn check_ref(reference: &Ref) -> Result<Kind, ErrorBody> {
         "opencode2-session" => Kind::OpenCode,
         "pi-session" => Kind::Pi,
         "claude-code-session" => Kind::ClaudeCode,
+        "antigravity-session" => Kind::Antigravity,
         _ => {
             return Err(failed(
                 "receiver_harness_unsupported",
@@ -1303,24 +1360,51 @@ const CLAUDE_MOVE_VERSIONS: &[&str] = &[
     "2.1.357",
 ];
 
+/// The Antigravity releases this build knows the steps of, oldest first. A chat of an older
+/// release goes on under a newer one, as it does when the agent is updated, and brings the
+/// layout its steps are read with.
+pub const ANTIGRAVITY_MOVE_VERSIONS: &[&str] = &["1.5.29", "1.5.32", "1.6.1"];
+
 /// The format this build writes for `kind` when its host runs `version`, or `None` when
-/// moves at that version haven't been proven on a real host. This is the only rule for
-/// what this build reads: it reads exactly what it writes, because a move between
-/// different harness versions is refused until that pair has passed a real test.
+/// moves at that version haven't been proven on a real host.
 pub fn write_format(kind: Kind, version: &str) -> Option<String> {
     let proven = match kind {
         Kind::OpenCode => true,
         Kind::Pi => PI_MOVE_VERSIONS.contains(&version),
         Kind::ClaudeCode => CLAUDE_MOVE_VERSIONS.contains(&version),
+        Kind::Antigravity => true,
     };
     proven.then(|| super::format(kind.harness(), version, FRAME_VERSION))
+}
+
+/// The formats a computer whose host runs `version` reads for `kind`: exactly the one it
+/// writes, because a move between different harness versions is refused until that pair has
+/// passed a real test. Antigravity's are also those of the older releases this build knows.
+pub fn read_formats(kind: Kind, version: &str) -> Vec<String> {
+    let mut reads: Vec<String> = write_format(kind, version).into_iter().collect();
+    if kind == Kind::Antigravity {
+        reads.extend(
+            ANTIGRAVITY_MOVE_VERSIONS
+                .iter()
+                .filter(|older| release(older) < release(version))
+                .map(|older| super::format(kind.harness(), older, FRAME_VERSION)),
+        );
+    }
+    reads
+}
+
+/// The numbers of a release. One that isn't written as numbers comes before every other, so
+/// nothing counts as older than it.
+fn release(version: &str) -> Option<Vec<u64>> {
+    version.split('.').map(|part| part.parse().ok()).collect()
 }
 
 /// What `describe` declares: a write format for each harness whose host is enabled and
 /// installed on this computer, and no other. A ref kind is written in the format of the
 /// harness version this computer launches: OpenCode 2's running server or configured
 /// executable, or the configured Pi or Claude Code executable if that release supports
-/// moves. `reads` holds exactly the `writes` formats.
+/// moves, or the Antigravity a chat would be started with now. `reads` holds what each of
+/// them reads ([`read_formats`]).
 pub(crate) async fn formats(receiver: Option<&Receiver>) -> Result<Formats, ErrorBody> {
     let mut versions = Vec::new();
     if let Some(receiver) = receiver {
@@ -1333,34 +1417,46 @@ pub(crate) async fn formats(receiver: Option<&Receiver>) -> Result<Formats, Erro
         if let Some(claude) = &receiver.claude_code {
             versions.push((Kind::ClaudeCode, claude.version().await?));
         }
+        if let Some(chats) = &receiver.chats {
+            if let Some(version) = chats.installed().await? {
+                versions.push((Kind::Antigravity, version));
+            }
+        }
     }
+    // In the order of `writes`, so each kind's formats stand together.
+    versions.sort_by_key(|(kind, _)| kind.ref_kind());
+    let reads = versions
+        .iter()
+        .flat_map(|(kind, version)| read_formats(*kind, version))
+        .collect();
     let writes: BTreeMap<String, String> = versions
         .into_iter()
         .filter_map(|(kind, version)| {
             Some((kind.ref_kind().to_owned(), write_format(kind, &version)?))
         })
         .collect();
-    let reads = writes.values().cloned().collect();
     Ok(Formats::new(writes, reads))
 }
 
-/// Refuse a cut whose `format` this computer can't read: its reads for `kind` are the
-/// one format it writes with the host version it runs ([`write_format`]).
+/// Refuse a cut whose `format` this computer can't read with the host version it runs
+/// ([`read_formats`]).
 pub(crate) fn check_format(
     kind: Kind,
     found: &str,
     running: &str,
     fallbacks: &MoveFallbacks,
 ) -> Result<(), ErrorBody> {
-    let reads = write_format(kind, running);
-    if reads.as_deref() == Some(found) {
+    if read_formats(kind, running)
+        .iter()
+        .any(|reads| reads == found)
+    {
         return Ok(());
     }
-    let required = reads.unwrap_or_else(|| {
+    let required = write_format(kind, running).unwrap_or_else(|| {
         // The runtime has no move format. Suggest a supported version, without
         // advertising it as one this runtime can read.
         let proven = match kind {
-            Kind::OpenCode => running,
+            Kind::OpenCode | Kind::Antigravity => running,
             Kind::Pi => fallbacks.pi,
             Kind::ClaudeCode => fallbacks.claude_code,
         };

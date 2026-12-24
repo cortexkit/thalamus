@@ -15,13 +15,20 @@
 //! found by comparing them with OpenCode's own. It changes in the same transactions as the
 //! row, so it always describes the stream up to the recorded end. No message body is ever
 //! stored here.
+//!
+//! The position in a chat's own database ([`Position::Journal`]) is kept in a table apart.
+//! A build that doesn't know it refuses to read a stream row that holds one, and then
+//! `agent_streams.restore` would answer for no session at all while such a build runs after
+//! a rollback. So the stream row holds the empty record position in its place, which every
+//! build reads.
+use super::journal::Key;
 use super::ContainerNaming;
 use crate::sqlite_integer::read_u64;
 use crate::Error;
 use cortexkit_store::SqliteStore;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// The producer's place in the harness data at a stream end.
@@ -54,6 +61,20 @@ pub enum Position {
         /// on every pass; the whole prefix is checked once per start.
         window: String,
     },
+    /// A chat kept in a database of its own ([`super::journal`]).
+    Journal {
+        /// The highest key streamed of each table.
+        keys: BTreeMap<String, Key>,
+        /// How many records the stream holds.
+        count: u64,
+        /// SHA-256 of the last `session_info` payload sent, `None` before the first.
+        info: Option<String>,
+        /// Stream bytes since the stream's start.
+        since_snapshot: u64,
+        /// The files sent, by name, with the SHA-256 of their bytes.
+        #[serde(default)]
+        files: BTreeMap<String, String>,
+    },
 }
 
 impl Position {
@@ -75,6 +96,83 @@ impl Position {
             window: super::hash::digest_hex(&[]),
         }
     }
+
+    pub fn journal() -> Self {
+        Position::Journal {
+            keys: BTreeMap::new(),
+            count: 0,
+            info: None,
+            since_snapshot: 0,
+            files: BTreeMap::new(),
+        }
+    }
+
+    /// Whether the stream's record ids are kept beside its position.
+    pub(crate) fn indexes_records(&self) -> bool {
+        matches!(self, Position::Records { .. } | Position::Journal { .. })
+    }
+
+    /// The position as the stream's row holds it.
+    fn in_row(&self) -> std::borrow::Cow<'_, Position> {
+        match self {
+            Position::Journal { .. } => std::borrow::Cow::Owned(Position::records()),
+            other => std::borrow::Cow::Borrowed(other),
+        }
+    }
+}
+
+/// The positions of a stream that its row can't hold, as `harness_runner_journal_position`
+/// stores them: where the producer stands, and where it stood at each unconfirmed end.
+#[derive(Serialize, Deserialize)]
+struct Apart<'a> {
+    position: std::borrow::Cow<'a, Position>,
+    unconfirmed: Vec<std::borrow::Cow<'a, Position>>,
+}
+
+/// A cursor's `position` and `unconfirmed` columns.
+pub(crate) fn position_columns(cursor: &Cursor) -> (String, String) {
+    let unconfirmed: Vec<Unconfirmed> = cursor
+        .unconfirmed
+        .iter()
+        .map(|entry| Unconfirmed {
+            position: entry.position.in_row().into_owned(),
+            ..entry.clone()
+        })
+        .collect();
+    (encode(&cursor.position.in_row()), encode(&unconfirmed))
+}
+
+/// Keep `cursor`'s positions apart from its row in table `stream`, if the row can't hold
+/// them. Called in the transaction that writes the row.
+pub(crate) fn put_apart(
+    tx: &rusqlite::Connection,
+    stream: &str,
+    cursor: &Cursor,
+) -> rusqlite::Result<()> {
+    if !matches!(cursor.position, Position::Journal { .. }) {
+        return Ok(());
+    }
+    let apart = Apart {
+        position: std::borrow::Cow::Borrowed(&cursor.position),
+        unconfirmed: cursor
+            .unconfirmed
+            .iter()
+            .map(|entry| std::borrow::Cow::Borrowed(&entry.position))
+            .collect(),
+    };
+    tx.execute(
+        "INSERT INTO harness_runner_journal_position(stream, session_ref, stream_end, positions)
+         VALUES (?1,?2,?3,?4)
+         ON CONFLICT(stream, session_ref)
+         DO UPDATE SET stream_end=excluded.stream_end, positions=excluded.positions",
+        params![
+            stream,
+            cursor.session_ref,
+            cursor.end as i64,
+            encode(&apart)
+        ],
+    )?;
+    Ok(())
 }
 
 /// How many bytes before a file stream's offset every pass checks are unchanged.
@@ -180,6 +278,15 @@ pub struct Cursors {
 
 const COLUMNS: &str = "session_ref, container, harness, native_session, host_version, stream_end, hash_state, position, unconfirmed, cloud_end, covered, partial, retention";
 
+/// The positions kept apart from the stream row they belong to, while they are of its end.
+fn apart(stream: &str) -> String {
+    format!(
+        "(SELECT positions FROM harness_runner_journal_position apart
+          WHERE apart.stream = '{stream}' AND apart.session_ref = {stream}.session_ref
+            AND apart.stream_end = {stream}.stream_end)"
+    )
+}
+
 impl Cursors {
     #[cfg(any(test, feature = "test-seams"))]
     pub fn open(store: Arc<SqliteStore>) -> Result<Self, Error> {
@@ -218,8 +325,10 @@ impl Cursors {
             .with_read(|conn| {
                 conn.query_row(
                     &format!(
-                        "SELECT {COLUMNS}, {} FROM {} WHERE session_ref = ?1",
-                        self.fill_end, self.streams
+                        "SELECT {COLUMNS}, {}, {} FROM {} WHERE session_ref = ?1",
+                        self.fill_end,
+                        apart(self.streams),
+                        self.streams
                     ),
                     [session_ref],
                     row_cursor,
@@ -232,8 +341,10 @@ impl Cursors {
     pub(crate) fn all(&self) -> Result<Vec<Cursor>, Error> {
         let rows: Vec<Result<Cursor, Error>> = self.store.with_read(|conn| {
             conn.prepare(&format!(
-                "SELECT {COLUMNS}, {} FROM {} ORDER BY session_ref",
-                self.fill_end, self.streams
+                "SELECT {COLUMNS}, {}, {} FROM {} ORDER BY session_ref",
+                self.fill_end,
+                apart(self.streams),
+                self.streams
             ))?
             .query_map([], row_cursor)?
             .collect()
@@ -253,6 +364,24 @@ impl Cursors {
         })?)
     }
 
+    /// Up to `limit` record ids the stream holds after `after`, in the order of their bytes.
+    pub(crate) fn ids_after(
+        &self,
+        session_ref: &str,
+        after: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, Error> {
+        Ok(self.store.with_read(|conn| {
+            conn.prepare_cached(&format!(
+                "SELECT record_id FROM {} WHERE session_ref = ?1 AND record_id > ?2
+                 AND removed_at IS NULL ORDER BY record_id LIMIT ?3",
+                self.ids
+            ))?
+            .query_map(params![session_ref, after, limit as i64], |row| row.get(0))?
+            .collect()
+        })?)
+    }
+
     /// Record a new stream, before its first admit.
     pub fn create(&self, cursor: &Cursor) -> Result<(), Error> {
         self.store.with_conn_fenced(|tx| self.insert(tx, cursor))?;
@@ -260,6 +389,8 @@ impl Cursors {
     }
 
     fn insert(&self, tx: &rusqlite::Connection, cursor: &Cursor) -> rusqlite::Result<()> {
+        let (position, unconfirmed) = position_columns(cursor);
+        put_apart(tx, self.streams, cursor)?;
         tx.execute(
             &format!(
                 "INSERT INTO {}({COLUMNS}, updated_at_ms)
@@ -274,8 +405,8 @@ impl Cursors {
                 cursor.host_version,
                 cursor.end as i64,
                 cursor.hash,
-                encode(&cursor.position),
-                encode(&cursor.unconfirmed),
+                position,
+                unconfirmed,
                 cursor.cloud as i64,
                 cursor.covered,
                 cursor.partial.as_ref().map(encode),
@@ -321,6 +452,7 @@ impl Cursors {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let mut total = totals.get(&cursor.session_ref).copied();
+        let (position, unconfirmed) = position_columns(cursor);
         let moved = self.store.with_conn_fenced(|tx| {
             let moved = tx.execute(
                 &format!("UPDATE {}
@@ -332,8 +464,8 @@ impl Cursors {
                     cursor.session_ref,
                     at,
                     cursor.hash,
-                    encode(&cursor.position),
-                    encode(&cursor.unconfirmed),
+                    position,
+                    unconfirmed,
                     cursor.cloud as i64,
                     cursor.covered,
                     cursor.host_version,
@@ -346,6 +478,7 @@ impl Cursors {
             if moved != 1 {
                 return Ok(false);
             }
+            put_apart(tx, self.streams, cursor)?;
             let mut previous = tx.prepare_cached(&format!(
                 "SELECT bytes FROM {} WHERE session_ref = ?1 AND record_id = ?2 AND removed_at IS NULL",
                 self.ids
@@ -400,8 +533,9 @@ impl Cursors {
     /// Note how far Engram's cloud copy reaches: unconfirmed entries it passed leave, as do
     /// record ids whose removal it holds.
     pub(crate) fn confirmed(&self, cursor: &Cursor) -> Result<(), Error> {
+        let (_, unconfirmed) = position_columns(cursor);
         self.store.with_conn_fenced(|tx| {
-            tx.execute(
+            let updated = tx.execute(
                 &format!(
                     "UPDATE {}
                   SET unconfirmed = ?2, cloud_end = ?3, covered = ?4, updated_at_ms = ?5,
@@ -411,7 +545,7 @@ impl Cursors {
                 ),
                 params![
                     cursor.session_ref,
-                    encode(&cursor.unconfirmed),
+                    unconfirmed,
                     cursor.cloud as i64,
                     cursor.covered,
                     crate::now().0 as i64,
@@ -419,6 +553,9 @@ impl Cursors {
                     cursor.retention.as_ref().map(encode)
                 ],
             )?;
+            if updated == 1 {
+                put_apart(tx, self.streams, cursor)?;
+            }
             tx.execute(
                 &format!(
                     "DELETE FROM {}
@@ -471,6 +608,7 @@ impl Cursors {
             .message_totals
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        let (position, unconfirmed) = position_columns(cursor);
         self.store.with_conn_fenced(|tx| {
             tx.execute(
                 &format!(
@@ -485,8 +623,8 @@ impl Cursors {
                     cursor.session_ref,
                     at,
                     cursor.hash,
-                    encode(&cursor.position),
-                    encode(&cursor.unconfirmed),
+                    position,
+                    unconfirmed,
                     cursor.cloud as i64,
                     cursor.covered,
                     crate::now().0 as i64,
@@ -494,6 +632,7 @@ impl Cursors {
                     cursor.retention.as_ref().map(encode)
                 ],
             )?;
+            put_apart(tx, self.streams, cursor)?;
             tx.execute(
                 &format!(
                     "DELETE FROM {} WHERE session_ref = ?1 AND put_at > ?2",
@@ -523,6 +662,7 @@ impl Cursors {
             .message_totals
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        let (position, unconfirmed) = position_columns(cursor);
         self.store.with_conn_fenced(|tx| {
             let updated = tx.execute(
                 &format!(
@@ -537,8 +677,8 @@ impl Cursors {
                     cursor.session_ref,
                     at,
                     cursor.hash,
-                    encode(&cursor.position),
-                    encode(&cursor.unconfirmed),
+                    position,
+                    unconfirmed,
                     cursor.cloud as i64,
                     cursor.covered,
                     crate::now().0 as i64,
@@ -546,6 +686,7 @@ impl Cursors {
                     cursor.retention.as_ref().map(encode)
                 ],
             )?;
+            put_apart(tx, self.streams, cursor)?;
             // A runner reset on an older build could remove the row while the
             // producer still held it in memory. Persist the verified cursor before
             // the next admit, even if there is no longer a row to update.
@@ -568,7 +709,7 @@ impl Cursors {
             }
             self.clear_lost_fill_end(tx, cursor)
         })?;
-        if matches!(cursor.position, Position::Records { .. }) {
+        if cursor.position.indexes_records() {
             totals.insert(
                 cursor.session_ref.clone(),
                 puts.iter().map(|put| put.bytes).sum(),
@@ -673,8 +814,9 @@ fn row_cursor(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Cursor, Error>
     let unconfirmed: String = row.get(8)?;
     let partial: Option<String> = row.get(11)?;
     let retention: Option<String> = row.get(12)?;
+    let apart: Option<String> = row.get(14)?;
     let decoded = (|| -> Result<Cursor, Error> {
-        Ok(Cursor {
+        let mut cursor = Cursor {
             session_ref: row.get(0)?,
             container: row.get(1)?,
             harness: row.get(2)?,
@@ -693,7 +835,15 @@ fn row_cursor(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Cursor, Error>
             retention: retention
                 .map(|text| serde_json::from_str(&text))
                 .transpose()?,
-        })
+        };
+        if let Some(apart) = apart {
+            let apart: Apart<'_> = serde_json::from_str(&apart)?;
+            cursor.position = apart.position.into_owned();
+            for (entry, position) in cursor.unconfirmed.iter_mut().zip(apart.unconfirmed) {
+                entry.position = position.into_owned();
+            }
+        }
+        Ok(cursor)
     })();
     Ok(decoded)
 }

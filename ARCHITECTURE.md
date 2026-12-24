@@ -80,7 +80,10 @@ wiring are in `crates/thalamus-harness-module/`. `src/` paths below are in one o
   as the container name. The internal `agent-data/v1` service lets Entorhinal move
   heads between computers. Engram seals the move at a byte offset and records the
   history's SHA-256 digest. The receiver verifies both, then spools the native history
-  privately before rebuilding the journal or streaming an OpenCode 2 import.
+  privately before rebuilding the journal or streaming an OpenCode 2 import. A stream
+  holds OpenCode 2's messages, the bytes of Pi's or Claude Code's session file, or the
+  rows of the database that Antigravity keeps a chat in, each table as the agent declares
+  it. The host answers what those rows mean (`src/agent_streams/journal.rs`).
   `agent_streams.restore` remains the operator-only operation for rebuilding missing
   harness data. See [agent moves](docs/module-surface.md#agent-moves). Separately,
   `harness_move` (`src/runner/harness_move/`) switches an idle OpenCode 2 or Claude Code
@@ -424,7 +427,7 @@ unreduced until the provider's first view applies.
 The module opens its main SQLite store at the path the daemon gives in `HELLO_ACK`,
 through `cortexkit-store` under the daemon's single-writer lease. The separate payer
 store records who paid for each model request.
-The main store has twenty-six migration chains: the runner schema, delivery ledger,
+The main store has twenty-seven migration chains: the runner schema, delivery ledger,
 and restore high-water state, plus independent chains for open routing admissions,
 agent-data moves, head stream discard, the media digest boundary, superseded
 head backup cleanup, the tool-call tombstone expiry index, pending session erasure,
@@ -434,7 +437,8 @@ stopped-step facts, the submit-call lookup indexes, chat import preparations,
 tool-result format proofs and cut facts, the restart indexes for tool calls,
 deliveries and queued routing reports, the idle checks for runs and sends, the
 sealed parts of chats, the lookup of a message that an app sends again, the checks before
-tool calls, and the pictures of Antigravity steps.
+tool calls, the pictures of Antigravity steps, and how far a backup has read a chat's own
+database.
 `--migration-chains` prints them, and a test requires a fresh store to record exactly
 those chains. In-place upgrades require all versions from the last build before the squash;
 see the [migration chains](docs/data-model.md#2-migration-chains). Migrations only go

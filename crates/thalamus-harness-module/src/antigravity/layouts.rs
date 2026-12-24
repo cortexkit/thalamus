@@ -76,15 +76,7 @@ impl Layouts {
         if bytes.len() as u64 > MAX_FILE {
             return None;
         }
-        let saved: Saved = serde_json::from_slice(&bytes).ok()?;
-        if saved.format != FORMAT || saved.checksum != checksum(&saved.layout) {
-            return None;
-        }
-        let layout: SavedLayout = serde_json::from_str(saved.layout.get()).ok()?;
-        (layout.executable_sha256 == sha256)
-            .then_some(layout.messages)?
-            .complete()
-            .ok()
+        checked(&bytes, sha256)
     }
 
     /// Save what executable `sha256` describes, unless an intact file holds it already.
@@ -105,15 +97,39 @@ impl Layouts {
             checksum: checksum(&layout),
             layout,
         })?;
+        self.write(sha256, &path, &bytes)
+    }
+
+    /// The intact file of executable `sha256`, as it stands.
+    pub fn text(&self, sha256: &str) -> Option<String> {
+        self.read(sha256)?;
+        std::fs::read_to_string(self.file(sha256)?).ok()
+    }
+
+    /// Save `text`, the file of executable `sha256` from another computer, unless an intact
+    /// one is here. One that fails a check is refused.
+    pub fn take(&self, sha256: &str, text: &str) -> Result<(), String> {
+        if self.read(sha256).is_some() {
+            return Ok(());
+        }
+        let path = self
+            .file(sha256)
+            .ok_or("a step layout isn't named by a hash")?;
+        checked(text.as_bytes(), sha256).ok_or("a step layout is damaged")?;
+        self.write(sha256, &path, text.as_bytes())
+            .map_err(|error| format!("a step layout can't be saved: {error}"))
+    }
+
+    fn write(&self, sha256: &str, path: &Path, bytes: &[u8]) -> io::Result<()> {
         super::process::private_dir(&self.0)?;
         let partial = self
             .0
             .join(format!(".{sha256}-{}.tmp", uuid::Uuid::new_v4()));
         let written = private_fs::create_file(&partial).and_then(|mut file| {
-            file.write_all(&bytes)?;
+            file.write_all(bytes)?;
             file.sync_all()?;
             drop(file);
-            std::fs::rename(&partial, &path)?;
+            std::fs::rename(&partial, path)?;
             thalamus_harness::files::sync_dir(&self.0)
         });
         if written.is_err() {
@@ -130,6 +146,19 @@ impl Layouts {
                 "the step layout of this Antigravity could not be saved, so its chats need the program to be read");
         }
     }
+}
+
+/// The layout that `bytes`, a saved file, hold for executable `sha256`, if they are intact.
+fn checked(bytes: &[u8], sha256: &str) -> Option<Decoder> {
+    let saved: Saved = serde_json::from_slice(bytes).ok()?;
+    if saved.format != FORMAT || saved.checksum != checksum(&saved.layout) {
+        return None;
+    }
+    let layout: SavedLayout = serde_json::from_str(saved.layout.get()).ok()?;
+    (layout.executable_sha256 == sha256)
+        .then_some(layout.messages)?
+        .complete()
+        .ok()
 }
 
 fn checksum(layout: &RawValue) -> String {

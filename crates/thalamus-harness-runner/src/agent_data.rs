@@ -22,10 +22,11 @@ pub mod receive;
 /// transferring the session to another computer.
 pub const STREAM_NAMING: ContainerNaming = ContainerNaming::SessionRef;
 
-pub const REF_KINDS: [(&str, &str); 3] = [
+pub const REF_KINDS: [(&str, &str); 4] = [
     (crate::runner::host::OPENCODE2, "opencode2-session"),
     (crate::runner::host::PI, "pi-session"),
     (crate::runner::host::CLAUDE_CODE, "claude-code-session"),
+    (crate::runner::host::ANTIGRAVITY, "antigravity-session"),
 ];
 /// The ref kind a harness's sessions move under.
 pub(crate) fn ref_kind(harness: &str) -> Option<&'static str> {

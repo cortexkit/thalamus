@@ -29,6 +29,19 @@ const OFFSET_BACKSTOP: Duration = Duration::from_secs(60);
 const WATCH_SLOT_LOG_INTERVAL: Duration = Duration::from_secs(60);
 const RECOVERY_READ_LIMIT: usize = 2;
 
+/// The length and time of a chat's database and of its log: what tells a write to it without
+/// opening it.
+type Stamp = [Option<(u64, std::time::SystemTime)>; 2];
+
+fn stamp(file: &std::path::Path) -> Stamp {
+    let mut log = file.as_os_str().to_owned();
+    log.push("-wal");
+    [file, std::path::Path::new(&log)].map(|path| {
+        let meta = std::fs::metadata(path).ok()?;
+        Some((meta.len(), meta.modified().ok()?))
+    })
+}
+
 /// One session the producer streams.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Head {
@@ -59,6 +72,10 @@ pub trait Hosts: Send + Sync {
     /// OpenCode 2 server's can't be read, since a restore compares it with the receiving
     /// server's. A file host whose version isn't known answers `unknown`.
     async fn version(&self, head: &Head) -> Option<String>;
+    /// The host that keeps each chat in a database of its own, when the module runs one.
+    fn journals(&self) -> Option<Arc<dyn super::journal::ChatFolders>> {
+        None
+    }
 }
 
 /// Reports which streams are stopped, for the module's health: `None` when none is.
@@ -74,6 +91,10 @@ struct Stream {
     removals: bool,
     /// Look at every streamed record for edits, or the whole file prefix for changes.
     full_scan: bool,
+    /// Where a full comparison of a chat's database goes on.
+    scan: Option<super::journal::Scan>,
+    /// The chat's database as it was before the last pass read it.
+    stamp: Option<Stamp>,
     retry_at: Option<Instant>,
     backoff: Duration,
     stopped: Option<(String, String)>,
@@ -98,6 +119,8 @@ impl Stream {
             dirty: true,
             removals: true,
             full_scan: true,
+            scan: None,
+            stamp: None,
             retry_at: None,
             backoff: Duration::ZERO,
             stopped: None,
@@ -938,7 +961,9 @@ impl Task {
             match self.streams.get_mut(&head.session_ref) {
                 Some(stream) => {
                     if matches!((&stream.head.source, &head.source),
-                        (Source::File { path: old }, Source::File { path: new }) if old != new)
+                        (Source::File { path: old }, Source::File { path: new })
+                        | (Source::Journal { file: old, .. }, Source::Journal { file: new, .. })
+                            if old != new)
                     {
                         stream.dirty = true;
                         stream.full_scan = true;
@@ -975,7 +1000,7 @@ impl Task {
                 Source::Records {
                     database, native, ..
                 } => Some((key.clone(), database.clone(), native.clone())),
-                Source::File { .. } => None,
+                Source::File { .. } | Source::Journal { .. } => None,
             })
             .collect();
         let newest = tokio::task::spawn_blocking(move || super::records::newest(&records))
@@ -995,6 +1020,7 @@ impl Task {
                 (Source::Records { .. }, Position::Records { seq, .. }) => {
                     newest.get(key).is_some_and(|newest| newest > seq)
                 }
+                (Source::Journal { file, .. }, _) => stream.stamp != Some(stamp(file)),
                 _ => false,
             };
         }
@@ -1016,6 +1042,7 @@ impl Task {
                 Change::RunEnded => {
                     stream.removals = true;
                     stream.full_scan = true;
+                    stream.scan = None;
                 }
                 Change::Removed => stream.removals = true,
             }
@@ -1274,6 +1301,11 @@ impl Task {
                 return false;
             }
         }
+        let stream = self.streams.get_mut(key).expect("present");
+        if let Source::Journal { file, .. } = &stream.head.source {
+            // Taken before the read, so a write during it is found by the next sweep.
+            stream.stamp = Some(stamp(file));
+        }
         let produced = match self.derive(key, &cursor).await {
             Ok(produced) => produced,
             Err(SourceError::Busy(why)) => {
@@ -1309,6 +1341,9 @@ impl Task {
         let stream = self.streams.get_mut(key).expect("present");
         stream.pending = pending;
         stream.cursor = Some(cursor.clone());
+        if outcome == Outcome::Done {
+            stream.scan = produced.scan;
+        }
         if outcome == Outcome::Done && produced.caught_up {
             stream.dirty = false;
             stream.removals = false;
@@ -1329,7 +1364,7 @@ impl Task {
         if stream.stopped.is_none() && !stream.covering && should_cover {
             self.start_cover(key, final_cover, finish_fill);
         }
-        worked || (had_frames && moved)
+        worked || (had_frames && moved) || produced.progressed
     }
 
     fn header(&self, cursor: &Cursor) -> Out {
@@ -1361,18 +1396,13 @@ impl Task {
                     return Ok(Produced {
                         frames: Vec::new(),
                         caught_up: false,
+                        ..Produced::default()
                     });
                 }
                 let position = cursor.position.clone();
                 let partial = cursor.partial.clone();
                 let full_check = stream.full_scan;
-                let missing_file = if self.move_covers.contains_key(key) {
-                    super::files::MissingFile::RefuseMove
-                } else if self.first_fill_pending(cursor) {
-                    super::files::MissingFile::RetryFill
-                } else {
-                    super::files::MissingFile::Allow
-                };
+                let missing_file = self.missing_file(key, cursor);
                 tokio::task::spawn_blocking(move || {
                     super::files::produce(super::files::Input {
                         path: &path,
@@ -1421,6 +1451,57 @@ impl Task {
                 .await
                 .map_err(|error| SourceError::Busy(error.to_string()))?
             }
+            source @ Source::Journal { .. } => {
+                // The frame that is only partly in the stream goes on from memory.
+                if cursor.partial.is_some() && stream.pending.is_some() {
+                    return Ok(Produced::default());
+                }
+                let host = self
+                    .hosts
+                    .journals()
+                    .ok_or_else(|| SourceError::Busy("this chat's host isn't running".into()))?;
+                let cursors = self.cursors.clone();
+                let session_ref = key.to_owned();
+                let position = cursor.position.clone();
+                let partial = cursor.partial.clone();
+                let full_scan = stream.full_scan;
+                let removals = stream.removals;
+                let scan = stream.scan.clone();
+                let missing_file = self.missing_file(key, cursor);
+                tokio::task::spawn_blocking(move || {
+                    let rules = host.rules(&source).map_err(SourceError::Busy)?;
+                    let Source::Journal { file, .. } = &source else {
+                        unreachable!("matched above")
+                    };
+                    super::journal::produce(super::journal::Input {
+                        file,
+                        rules: rules.as_ref(),
+                        position: &position,
+                        held: &super::journal::Streamed {
+                            cursors: &cursors,
+                            session_ref: &session_ref,
+                        },
+                        full_scan,
+                        scan,
+                        check_removals: removals,
+                        missing_file,
+                        budget,
+                        partial: partial.as_ref(),
+                    })
+                })
+                .await
+                .map_err(|error| SourceError::Busy(error.to_string()))?
+            }
+        }
+    }
+
+    fn missing_file(&self, key: &str, cursor: &Cursor) -> super::files::MissingFile {
+        if self.move_covers.contains_key(key) {
+            super::files::MissingFile::RefuseMove
+        } else if self.first_fill_pending(cursor) {
+            super::files::MissingFile::RetryFill
+        } else {
+            super::files::MissingFile::Allow
         }
     }
 
@@ -1605,11 +1686,13 @@ impl Task {
             }
             Outcome::Rewound => {
                 stream.dirty = true;
+                stream.scan = None;
                 stream.pending = None;
                 true
             }
             Outcome::Reread => {
                 stream.dirty = true;
+                stream.scan = None;
                 stream.pending = None;
                 // Verify Engram's bytes before admitting again at its newer end.
                 stream.retry_at = None;
@@ -1699,6 +1782,7 @@ impl Task {
         stream.recovery = recovery;
         stream.cursor = Some(cursor);
         stream.full_scan = true;
+        stream.scan = None;
         stream.removals = true;
         if matches!(
             outcome,

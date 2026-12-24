@@ -227,7 +227,8 @@ fn decode(
     harness: Harness,
     hash: hash::State,
 ) -> Result<Stream, ErrorBody> {
-    let records = harness == Harness::OpenCode;
+    let chat = harness == Harness::Antigravity;
+    let records = chat || harness == Harness::OpenCode;
     let mut file = BufReader::with_capacity(PAYLOAD_CAP, file);
     let mut offset = floor;
     let mut header = None;
@@ -255,7 +256,7 @@ fn decode(
         if offset == floor {
             let expected = if floor == 0 {
                 Kind::Header
-            } else if records {
+            } else if records && !chat {
                 Kind::RecordSnapshot
             } else {
                 Kind::FileSnapshot
@@ -275,11 +276,15 @@ fn decode(
             }
             Kind::FileAppend | Kind::FileSnapshot if records => {
                 return Err(malformed(format!(
-                    "OpenCode 2 cannot import a {} frame",
+                    "{} cannot import a {} frame",
+                    harness.name(),
                     kind.name()
                 )));
             }
-            Kind::Blob => return Err(malformed("the receiver cannot import blob frames")),
+            Kind::RecordSnapshot if chat => {
+                return Err(malformed("a chat kept in a database has no snapshot frame"))
+            }
+            Kind::Blob if !chat => return Err(malformed("the receiver cannot import blob frames")),
             Kind::SessionInfo | Kind::RecordPut | Kind::RecordRemove | Kind::RecordSnapshot
                 if !records =>
             {
@@ -325,6 +330,19 @@ fn decode(
                                 .map_err(|error| malformed(format!("header frame: {error}")))?,
                         );
                     }
+                    Kind::SessionInfo | Kind::Blob | Kind::RecordPut | Kind::RecordRemove
+                        if chat =>
+                    {
+                        crate::agent_streams::journal::write::take(
+                            index.as_mut().expect("record stream"),
+                            &mut info,
+                            Frame {
+                                kind,
+                                start: offset,
+                                payload: bytes,
+                            },
+                        )?
+                    }
                     Kind::SessionInfo => info = Some(bytes),
                     Kind::RecordPut | Kind::RecordRemove => {
                         index.as_mut().expect("record stream").apply(Frame {
@@ -341,6 +359,9 @@ fn decode(
             return Err(truncated());
         }
         offset += frame::HEADER_LEN as u64 + len;
+    }
+    if let Some(index) = index.as_mut().filter(|_| chat) {
+        index.index_payloads()?;
     }
     let state =
         state.ok_or_else(|| failed("runner_state_missing", "the cut has no runner_state frame"))?;
@@ -394,7 +415,7 @@ pub(super) fn check_size(len: u64) -> Result<(), ErrorBody> {
     Ok(())
 }
 
-pub(super) fn malformed(message: impl Into<String>) -> ErrorBody {
+pub(crate) fn malformed(message: impl Into<String>) -> ErrorBody {
     failed("invalid_cut_stream", message)
 }
 

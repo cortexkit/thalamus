@@ -447,9 +447,6 @@ fn source_refs(reference: &str, harness: &str) -> rusqlite::Result<Refs> {
         .iter()
         .find(|(candidate, _)| *candidate == harness)
         .map(|(_, kind)| *kind)
-        // A computer move can't take an Antigravity chat yet, so that list has no kind for it.
-        // A hold only records which session it is for.
-        .or((harness == ANTIGRAVITY).then_some("antigravity-session"))
         .ok_or(rusqlite::Error::InvalidQuery)?;
     vec![Ref::new(kind, reference)]
         .try_into()

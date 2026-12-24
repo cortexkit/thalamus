@@ -47,6 +47,8 @@ pub(crate) enum NativeStamp {
         len: u64,
         modified: std::time::SystemTime,
     },
+    /// The highest key of each table of a chat's own database.
+    Journal(BTreeMap<String, crate::agent_streams::journal::Key>),
 }
 
 impl NativeStamp {
@@ -76,6 +78,9 @@ impl NativeStamp {
                     modified: metadata.modified()?,
                 })
             }
+            Source::Journal { file, .. } => crate::agent_streams::journal::write::newest_keys(file)
+                .map(Self::Journal)
+                .map_err(|why| why.message.into()),
         }
     }
 

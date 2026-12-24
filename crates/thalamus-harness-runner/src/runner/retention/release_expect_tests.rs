@@ -662,19 +662,24 @@ async fn release_expect_distinguishes_pending_steer_from_final_reconciliation() 
     );
 }
 
-/// An agent's head may ask for its messages to be backed up, which its stream does. An
-/// Antigravity chat isn't streamed: the same policy is refused rather than accepted and
-/// never kept, and a head without a policy says that it isn't backed up.
+/// An agent's head may ask for its messages to be backed up, which its stream does, on
+/// Antigravity too. A session that is no agent's head isn't streamed: the same policy is
+/// refused rather than accepted and never kept, and without one it says that it isn't
+/// backed up.
 #[tokio::test]
 async fn a_backup_is_promised_only_where_heads_are_streamed() {
-    for (profile, streamed) in [(host::OPENCODE2, true), (host::ANTIGRAVITY, false)] {
+    for (profile, streamed) in [
+        (host::OPENCODE2, true),
+        (host::ANTIGRAVITY, true),
+        (host::ANTIGRAVITY, false),
+    ] {
         let f = fixture_for(profile);
         let mut binding = owner();
         binding.identity.harness = profile.to_owned();
         let stamp = binding.stamp.as_mut().unwrap();
         stamp.kind = subc_protocol::scope::ScopeKind::Head;
         stamp.owner_authorized = true;
-        stamp.attributes.agent_id = Some("synthetic-agent".into());
+        stamp.attributes.agent_id = streamed.then(|| "synthetic-agent".into());
         let mut first = send("synthetic prompt", "first");
         first["retention_policy"] = json!(RetentionPolicy::new(Keep::forever(), 0, true, false));
         let answer = f.call(&binding, ops::SESSION_SEND, first).await;

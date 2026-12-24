@@ -32,6 +32,7 @@ const CONVERSATIONS: &str = ".gemini/antigravity-cli/conversations";
 
 mod kept;
 pub(super) mod pictures;
+pub(super) use kept::Kept;
 #[cfg(test)]
 mod thinking_tests;
 
@@ -913,7 +914,7 @@ fn body(mid: String, payload: &[u8], step: &Message<'_>) -> Result<Value, String
 // row in place until it gives the row one of the final values below.
 pub(super) const STEP_DONE: u64 = 3;
 pub(super) const STEP_INVALID: u64 = 4;
-const STEP_CLEARED: u64 = 5;
+pub(super) const STEP_CLEARED: u64 = 5;
 const STEP_CANCELED: u64 = 6;
 pub(super) const STEP_ERROR: u64 = 7;
 const STEP_INTERRUPTED: u64 = 12;
@@ -926,12 +927,14 @@ const FINAL: [u64; 6] = [
     STEP_INTERRUPTED,
 ];
 
+pub(super) fn is_final(status: u64) -> bool {
+    FINAL.contains(&status)
+}
+
 /// Whether the agent has finished writing the step: its status is final, so the row's
 /// bytes no longer change unless the agent rewrites its history (a resume or an undo).
 pub(super) fn written(body: &Value) -> bool {
-    body["status"]
-        .as_u64()
-        .is_some_and(|status| FINAL.contains(&status))
+    body["status"].as_u64().is_some_and(is_final)
 }
 
 /// Whether the step is a reply the agent threw away: it ran past the output limit, failed or

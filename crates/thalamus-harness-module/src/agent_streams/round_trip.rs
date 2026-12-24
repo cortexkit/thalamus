@@ -990,19 +990,51 @@ pub(crate) struct Streaming {
     store: Arc<cortexkit_store::SqliteStore>,
     _ledger: crate::management::SharedLedger,
     _dir: tempfile::TempDir,
-    listed: Arc<Listed>,
+    heads: Arc<dyn StreamedHeads>,
+    sessions: Vec<String>,
     driver: Option<Driver>,
+}
+
+/// The sessions a producer streams, as a restore asks for them too.
+pub(crate) trait StreamedHeads: Heads + RestoreHeads {}
+impl<T: Heads + RestoreHeads> StreamedHeads for T {}
+
+/// One session that no runner has.
+struct OneHead(Head);
+
+#[async_trait::async_trait]
+impl Heads for OneHead {
+    async fn heads(&self) -> Result<Vec<Head>, crate::Error> {
+        Ok(vec![self.0.clone()])
+    }
+}
+
+impl RestoreHeads for OneHead {
+    fn head(&self, session_ref: &str) -> Option<Head> {
+        (session_ref == self.0.session_ref).then(|| self.0.clone())
+    }
 }
 
 impl Streaming {
     pub(crate) fn start(listed: Arc<Listed>, hosts: Arc<dyn Hosts>) -> Self {
+        let sessions = listed.sessions.clone();
+        Self::of(listed, sessions, hosts)
+    }
+
+    /// Stream one session that no runner has.
+    pub(crate) fn of_head(head: Head, hosts: Arc<dyn Hosts>) -> Self {
+        let sessions = vec![head.session_ref.clone()];
+        Self::of(Arc::new(OneHead(head)), sessions, hosts)
+    }
+
+    fn of(heads: Arc<dyn StreamedHeads>, sessions: Vec<String>, hosts: Arc<dyn Hosts>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
         let door = Arc::new(StandInDoor::uploading());
         let driver = Driver::new(Parts {
             store: store.clone(),
             door: door.clone(),
-            heads: listed.clone(),
+            heads: heads.clone(),
             hosts,
             pacing: Pacing {
                 sweep: Duration::ZERO,
@@ -1021,7 +1053,8 @@ impl Streaming {
             store,
             _ledger: ledger,
             _dir: dir,
-            listed,
+            heads,
+            sessions,
             driver: Some(driver),
         }
     }
@@ -1030,7 +1063,7 @@ impl Streaming {
     pub(crate) async fn settle(&mut self) {
         let driver = self.driver.as_mut().expect("the streams were stopped");
         driver.settle().await;
-        for session in &self.listed.sessions {
+        for session in &self.sessions {
             assert_eq!(driver.stopped(session), None, "{session}'s stream stopped");
         }
     }
@@ -1057,12 +1090,23 @@ impl Streaming {
     /// has the module do: a dry run lists the session for a rebuild and changes nothing,
     /// the run rebuilds it, and a second dry run then finds it present.
     pub(crate) async fn restore(&self, session_ref: &str, opencode2: Option<Arc<dyn ImportHost>>) {
+        self.restore_with(session_ref, opencode2, None).await;
+    }
+
+    /// [`Self::restore`], for a host that keeps each chat in a database of its own too.
+    pub(crate) async fn restore_with(
+        &self,
+        session_ref: &str,
+        opencode2: Option<Arc<dyn ImportHost>>,
+        journals: Option<Arc<dyn super::journal::ChatFolders>>,
+    ) {
         let restorer = Restorer {
             door: Door::new(self.door.clone() as Arc<dyn Transport>),
             cursors: Arc::new(Cursors::open(self.store.clone()).unwrap()),
             move_cursors: None,
-            heads: self.listed.clone(),
+            heads: self.heads.clone(),
             opencode2,
+            journals,
         }
         .with_move_cursors(self.store.clone())
         .unwrap();

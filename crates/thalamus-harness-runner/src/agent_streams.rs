@@ -3,8 +3,9 @@
 //! Every runner session that is an agent's head streams its harness's own history into an
 //! Engram container of its own: OpenCode 2 as records (`record_put`, `record_remove`,
 //! `blob`, `session_info`, `record_snapshot`), Pi and Claude Code as their session file's
-//! bytes (`file_append`, `file_snapshot`). Replaying a stream's frames in order rebuilds
-//! the harness data exactly. See [`frame`] for the stream format, [`door`] for
+//! bytes (`file_append`, `file_snapshot`), and Antigravity as the rows of the chat's own
+//! database (`record_put`, `record_remove`, `blob`, `session_info`; [`journal`]). Replaying
+//! a stream's frames in order rebuilds the harness data exactly. See [`frame`] for the stream format, [`door`] for
 //! the Engram interface, and [`cursor`] for the durable read position.
 //!
 //! One background task produces every stream ([`producer`]). It never runs on a step or
@@ -17,6 +18,7 @@ pub mod door;
 pub(crate) mod files;
 pub mod frame;
 pub mod hash;
+pub mod journal;
 pub mod live;
 pub mod producer;
 pub mod records;
@@ -124,11 +126,12 @@ pub fn is_agent_head(record: &crate::runner::SessionRecord) -> bool {
         && agent_head_identity(&record.owner.principal, record.launch.agent.as_deref())
 }
 
-/// Whether sessions on `harness` can be streamed, and so backed up, message by message.
-/// Antigravity keeps a chat in a database of its own that no stream source reads yet
-/// ([`sources::Source::of`]).
+/// Whether sessions on `harness` can be streamed, and so backed up, message by message:
+/// whether [`sources::Source::of`] names a source for them. OpenCode 1, which no host runs
+/// any more, has none.
 pub(crate) fn streams_harness(harness: &str) -> bool {
-    harness != crate::runner::host::ANTIGRAVITY
+    use crate::runner::host::{ANTIGRAVITY, CLAUDE_CODE, OPENCODE2, PI};
+    [OPENCODE2, PI, CLAUDE_CODE, ANTIGRAVITY].contains(&harness)
 }
 
 /// Whether the messages of the session in `record` are backed up: it is an agent's head on a

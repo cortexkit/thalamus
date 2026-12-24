@@ -44,6 +44,7 @@ async fn real_opencode2_agent_data_freeze_blocks_send_until_abort() {
         Arc::new(LiveHosts {
             opencode2: Some(rig.running.host().clone()),
             claude_code_version: None,
+            journals: None,
         }),
     )
     .await;
@@ -282,6 +283,7 @@ async fn opencode_move_and_return(rebuild_reader: Option<RebuildReader>, named: 
         Arc::new(LiveHosts {
             opencode2: Some(source_host.clone()),
             claude_code_version: None,
+            journals: None,
         }),
         rebuild,
     )
@@ -446,6 +448,7 @@ async fn opencode_move_and_return(rebuild_reader: Option<RebuildReader>, named: 
                 Arc::new(LiveHosts {
                     opencode2: Some(destination_host.clone()),
                     claude_code_version: None,
+                    journals: None,
                 }),
             )
             .await;
@@ -838,6 +841,7 @@ async fn real_opencode2_session_is_rebuilt_exactly_from_its_stream() {
         Arc::new(LiveHosts {
             opencode2: Some(host.clone()),
             claude_code_version: None,
+            journals: None,
         }),
     );
     streaming.settle().await;
@@ -944,6 +948,7 @@ async fn real_opencode2_a_turn_never_waits_on_a_stalled_stream() {
         hosts: Arc::new(LiveHosts {
             opencode2: Some(rig.running.host().clone()),
             claude_code_version: None,
+            journals: None,
         }),
         pacing: Pacing::default(),
         restored: false,

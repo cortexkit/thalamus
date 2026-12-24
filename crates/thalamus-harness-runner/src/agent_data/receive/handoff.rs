@@ -1,7 +1,7 @@
 //! Continue the producer from the verified cut and the receiver's local host data.
 use super::{failed, host::Target, spool, stage, ErrorBody, Host, Loaded, Pending};
 use crate::agent_streams::{
-    cursor::{Cursor, Position, Unconfirmed},
+    cursor::{position_columns, put_apart, Cursor, Position, Unconfirmed},
     hash,
 };
 use cortexkit_store::SqliteStore;
@@ -44,6 +44,20 @@ pub async fn prepare(
                     index
                         .native_baseline(&database, &native, &info)
                         .map_err(|why| failed("stream_source_mismatch", why.to_string()))
+                }
+            })
+            .await?;
+            (position, Some(records))
+        }
+        Target::Chat(chat) => {
+            let records = loaded.records().clone();
+            let info = loaded.stream.info.clone().expect("validated session info");
+            let file = chat.place_file()?;
+            let position = stage::blocking({
+                let records = records.clone();
+                move || {
+                    crate::agent_streams::journal::write::position(&file, &info, &records)
+                        .map_err(|why| failed("stream_source_mismatch", why.message))
                 }
             })
             .await?;
@@ -94,14 +108,15 @@ impl Seed {
     pub fn write(&self, tx: &Transaction<'_>) -> rusqlite::Result<()> {
         let c = &self.cursor;
         let end = i64::try_from(c.end).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let (position, unconfirmed) = position_columns(c);
+        put_apart(tx, "harness_runner_move_stream", c)?;
         tx.execute(
             "INSERT INTO harness_runner_move_stream
                 (session_ref, container, harness, native_session, host_version, stream_end,
                  hash_state, position, unconfirmed, cloud_end, covered, updated_at_ms, first_fill_end)
              VALUES (?1,?1,?2,?3,?4,?5,?6,?7,?8,?5,1,?9,?5)",
             params![c.session_ref, c.harness, c.native_session, c.host_version, end, c.hash,
-                serde_json::to_string(&c.position).expect("a cursor position encodes"),
-                serde_json::to_string(&c.unconfirmed).expect("a cursor's rewind points encode"),
+                position, unconfirmed,
                 crate::now().0 as i64],
         )?;
         if let Some(records) = &self.records {
@@ -125,6 +140,11 @@ pub(super) fn clear(tx: &Transaction<'_>, key: &str) -> rusqlite::Result<()> {
     )?;
     tx.execute(
         "DELETE FROM harness_runner_move_stream WHERE session_ref=?1",
+        [key],
+    )?;
+    tx.execute(
+        "DELETE FROM harness_runner_journal_position
+         WHERE stream='harness_runner_move_stream' AND session_ref=?1",
         [key],
     )?;
     Ok(())

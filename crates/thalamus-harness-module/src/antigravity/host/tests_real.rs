@@ -35,6 +35,7 @@ mod pre_tool;
 mod process_tree;
 mod release_change;
 mod restart;
+mod restored_journal;
 mod side_questions;
 mod slash_words;
 mod steers;

@@ -186,9 +186,8 @@ These work as on the other hosts, with what is particular to Antigravity:
   that would follow them.
 - **Expiry and `session.release`** erase the chat's folder: the agent's own files and the
   saved copy of its steps. Such a chat is billed by payer rows alone, which stay until
-  Astrocyte has read them, so the folder waits for no reader. The messages of an Antigravity
-  chat are not backed up yet, so a `retention_policy` with `backup: true` is refused
-  `backup_unsupported`.
+  Astrocyte has read them, so the folder waits for no reader. An agent's head on Antigravity
+  is backed up as on the other harnesses, so its `retention_policy` may ask for `backup: true`.
 
 Samples: [`thalamus-antigravity-parity-a-v1`](../crates/thalamus-harness-module/test-vectors/thalamus-antigravity-parity-a-v1/).
 

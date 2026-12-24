@@ -375,7 +375,7 @@ impl<T: Transport + ?Sized> Writer<T> {
         {
             next.retention = None;
         }
-        let save = if matches!(next.position, Position::Records { .. }) {
+        let save = if next.position.indexes_records() {
             // The index stores just the newest version of each record. Replaying the
             // verified prefix restores old digests and sizes that offsets can't recover.
             let puts = match super::restore::rewind_index(&self.door, &next, &ours).await {

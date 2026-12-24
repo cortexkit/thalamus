@@ -344,6 +344,38 @@ pub fn take_pending(tx: &Transaction<'_>, session_ref: &str) -> Result<bool, Err
     Ok(true)
 }
 
+/// The border that the chat staged for `session_ref` brings, when it left closed messages in
+/// sealed files. Its first start asks before the session has a record.
+pub(crate) fn pending_border(
+    conn: &Connection,
+    session_ref: &str,
+) -> rusqlite::Result<Option<thalamus_harness_archive::SealedThrough>> {
+    let table: Option<String> = conn
+        .query_row(
+            "SELECT json_extract(CAST(snapshot AS TEXT),'$.tables.runner_compaction_session')
+             FROM harness_runner_pending_import WHERE session_ref=?1 AND length(snapshot)<=?2",
+            params![session_ref, MAX_MOVE_STATE as i64],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(table) = table else {
+        return Ok(None);
+    };
+    let border = || -> Result<_, Error> {
+        let table: rows::Table = serde_json::from_str(&table)?;
+        let column = table.column("views")?;
+        for views in table.rows.iter().filter_map(|row| row.get(column)?.text()) {
+            let views: crate::neutral::views::Views = serde_json::from_str(views)?;
+            if views.border.is_some() {
+                return Ok(views.border);
+            }
+        }
+        Ok(None)
+    };
+    border().map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+}
+
 /// Drop a pending import without touching any admitted session. Repeating abort
 /// after a successful abort or admission has no effect.
 pub fn abort(tx: &Transaction<'_>, session_ref: &str) -> Result<(), Error> {

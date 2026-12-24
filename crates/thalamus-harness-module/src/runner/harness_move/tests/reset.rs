@@ -522,6 +522,7 @@ async fn harness_move_reset_preserves_head_backup_cursor_and_index() {
         hosts: Arc::new(crate::opencode2::runner_hosts::LiveHosts {
             opencode2: None,
             claude_code_version: None,
+            journals: None,
         }),
         pacing: Pacing {
             sweep: Duration::ZERO,

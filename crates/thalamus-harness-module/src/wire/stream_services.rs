@@ -1,4 +1,5 @@
 use super::Serving;
+use crate::agent_streams::journal::ChatFolders;
 use crate::agent_streams::ContainerNaming;
 use crate::agent_streams::{door::Transport, producer, Producer, Restorer};
 use crate::{opencode2::Opencode2Host, runner::Runner, session_events::Publisher, Error};
@@ -15,6 +16,7 @@ pub(super) fn ready(
     door: Arc<dyn Transport>,
     opencode2: Option<Arc<Opencode2Host>>,
     claude_code_version: Option<String>,
+    journals: Option<Arc<dyn ChatFolders>>,
     restored: bool,
     naming: ContainerNaming,
 ) -> Result<(Serving, Producer), Error> {
@@ -25,7 +27,8 @@ pub(super) fn ready(
         opencode2
             .clone()
             .map(|host| host as Arc<dyn crate::agent_streams::restore::ImportHost>),
-    )?;
+    )?
+    .with_journals(journals.clone());
     let restorer = if naming == ContainerNaming::SessionRef {
         restorer.with_move_cursors(store.clone())?
     } else {
@@ -38,6 +41,7 @@ pub(super) fn ready(
         Arc::new(crate::opencode2::runner_hosts::LiveHosts {
             opencode2: opencode2.clone(),
             claude_code_version,
+            journals,
         }),
         restored,
         naming,
@@ -216,6 +220,7 @@ mod tests {
             None,
             fixture.store.clone(),
             door.clone(),
+            None,
             None,
             None,
             false,

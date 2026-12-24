@@ -44,7 +44,14 @@ const MEMBERS: &[Member] = &[
     Member::new::<Vec<plan_notes::PlanNote>>(&["change", "notes"], false),
     Member::new::<Option<plan_notes::NotedSurface>>(&["change", "noted"], false),
     Member::new::<Vec<usize>>(&["change", "replayed_notes"], false),
+    LEFT_OUT,
 ];
+
+/// What a restart left behind in the harness's own store, which every read leaves out. It
+/// travels only for Antigravity: its reader is told what to leave out
+/// (`HarnessContent::leaves_out`), so without this a moved chat would show it.
+const LEFT_OUT: Member =
+    Member::new::<std::collections::BTreeSet<String>>(&["excluded_message_ids"], false);
 
 const MEDIA_SIZE_BOUNDARY: Member = Member::new::<u64>(&["media_size_boundary"], false);
 
@@ -83,6 +90,9 @@ fn set(record: &mut Map<String, Value>, path: &[&str], value: Option<&Value>) {
 pub(super) fn portable(record: &Value) -> Map<String, Value> {
     let mut copy = Map::new();
     for &Member { path, .. } in members() {
+        if path == LEFT_OUT.path && record["harness"] != crate::runner::host::ANTIGRAVITY {
+            continue;
+        }
         set(&mut copy, path, field(record, path));
     }
     copy

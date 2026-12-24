@@ -131,10 +131,24 @@ support is separate from
 The manifest and `role.describe` advertise `agent-data/v1`. Its `agent-data` service
 uses the internal bulk transport and only admits the daemon-stamped Entorhinal
 principal. The service's own `describe` names the ref kinds and formats the destination
-can import: OpenCode 2, hosted Pi, and Claude Code, subject to the installed host and
-the format recorded in the cut (the sealed move snapshot). The `thalamus_agent_data`
+can import: OpenCode 2, hosted Pi, Claude Code and Antigravity, subject to the installed
+host and the format recorded in the cut (the sealed move snapshot). A chat moves only
+between computers that run the same version of its harness, except on Antigravity: a
+computer also takes chats of the older Antigravity releases that this build knows,
+because a chat goes on when the agent is updated. A chat of a newer release is refused
+`incompatible_version`. The `thalamus_agent_data`
 migration namespace tracks the store schema for move state. This service is separate
 from the offline `move-sessions` command and the operator's `restore-agents` command.
+
+What travels of an Antigravity chat, in its backup and in a move, are the rows of the
+agent's own database, the pictures the agent stored beside it for a tool's result, the
+plan text the chat started with, and the description of the steps that the agent's program
+carries, so the chat can be read without that program. The rest of the agent's folder stays
+behind: its copies of long outputs, its logs and its sign-in. A line in an old message that
+names such a file points nowhere on the other computer. If the plan text the chat started
+with is no longer stored, the backup stops with `agent_stream_start_text_missing`, and with
+`agent_stream_unsupported_journal` if the agent's database has a table whose rows can't be
+told apart by one column.
 
 The first start after upgrading to the move-enabled build begins filling Engram
 containers named by session reference for existing heads. It uses the normal
@@ -641,7 +655,12 @@ The module declares `events_get` (query), described in
 [session events](harness-session-events.md#events_get), and `diagnostics.findings`
 (query), described [below](#diagnosticsfindings). It also declares
 `agent_streams.restore` (mutate), which `restore-agents` calls. An unscoped operator
-can rebuild missing harness data from agent streams. Other callers are refused
+can rebuild missing harness data from agent streams. An Antigravity chat counts as missing
+when its database is gone, damaged, or holds fewer steps than the backup. It comes back in
+the folder it had. A folder that is still there is never written into or deleted: it is
+renamed to `<folder>.set-aside-<time>`, and only while no agent runs for the chat
+(`agent_stream_chat_runs` otherwise). The answer lists such folders as `set_aside`, also on
+a dry run; delete them once you don't need them. Other callers are refused
 `caller_forbidden`; a restorer that is not running or cannot complete the request
 returns `unavailable`.
 

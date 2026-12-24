@@ -24,6 +24,10 @@ pub(crate) struct Produced {
     pub frames: Vec<Out>,
     /// Nothing more is waiting past these frames right now.
     pub caught_up: bool,
+    /// The pass compared rows without finding anything to send, and has more to compare.
+    pub progressed: bool,
+    /// Where a full comparison that isn't at its end goes on.
+    pub scan: Option<super::journal::Scan>,
 }
 
 /// Why a pass couldn't read the harness data.
@@ -51,11 +55,26 @@ pub enum Source {
     },
     /// A Pi or Claude Code session file.
     File { path: PathBuf },
+    /// A chat its agent keeps in a database of its own, and the program its steps are read
+    /// with.
+    Journal {
+        file: PathBuf,
+        native: String,
+        program: Program,
+    },
+}
+
+/// The program that a chat's record says its steps are read with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Program {
+    pub executable: PathBuf,
+    pub version: String,
+    pub sha256: String,
 }
 
 impl Source {
     /// The source a session's content locator names, if this producer streams it.
-    pub(crate) fn of(
+    pub fn of(
         locator: &crate::runner::store::harness_content::ContentLocator,
     ) -> Option<(Source, String)> {
         use crate::runner::store::harness_content::ContentLocator;
@@ -71,7 +90,25 @@ impl Source {
             ContentLocator::Pi { file, session } | ContentLocator::ClaudeCode { file, session } => {
                 Some((Source::File { path: file.clone() }, session.clone()))
             }
-            ContentLocator::Opencode { .. } | ContentLocator::Antigravity { .. } => None,
+            ContentLocator::Antigravity {
+                file,
+                session,
+                executable,
+                version,
+                sha256,
+            } => Some((
+                Source::Journal {
+                    file: file.clone(),
+                    native: session.clone(),
+                    program: Program {
+                        executable: executable.clone(),
+                        version: version.clone(),
+                        sha256: sha256.clone(),
+                    },
+                },
+                session.clone(),
+            )),
+            ContentLocator::Opencode { .. } => None,
         }
     }
 
@@ -79,6 +116,7 @@ impl Source {
         match self {
             Source::Records { .. } => Position::records(),
             Source::File { .. } => Position::file(),
+            Source::Journal { .. } => Position::journal(),
         }
     }
 }

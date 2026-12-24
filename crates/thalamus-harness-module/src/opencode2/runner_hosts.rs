@@ -4,6 +4,7 @@
 //! `agent_streams::restore::ImportHost`); the module implements them here, so the runner
 //! never names the concrete host or its client.
 use crate::agent_data::receive::{self, Connected, Server};
+use crate::agent_streams::journal::ChatFolders;
 use crate::agent_streams::producer::{Head, Hosts};
 use crate::agent_streams::restore::ImportHost;
 use crate::agent_streams::sources::Source;
@@ -100,6 +101,7 @@ fn server_error(error: impl std::fmt::Display) -> ErrorBody {
 pub(crate) struct LiveHosts {
     pub opencode2: Option<Arc<Opencode2Host>>,
     pub claude_code_version: Option<String>,
+    pub journals: Option<Arc<dyn ChatFolders>>,
 }
 
 #[async_trait::async_trait]
@@ -122,12 +124,19 @@ impl Hosts for LiveHosts {
         if let Source::Records { server, .. } = &head.source {
             return version(server).await.ok();
         }
+        if let Source::Journal { program, .. } = &head.source {
+            return Some(program.version.clone());
+        }
         if head.harness == crate::claude_code::HARNESS {
             if let Some(version) = &self.claude_code_version {
                 return Some(version.clone());
             }
         }
         Some("unknown".into())
+    }
+
+    fn journals(&self) -> Option<Arc<dyn ChatFolders>> {
+        self.journals.clone()
     }
 }
 

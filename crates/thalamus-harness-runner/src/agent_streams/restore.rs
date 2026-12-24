@@ -238,12 +238,19 @@ fn removed_ids(frame: &Frame) -> Result<Vec<String>, String> {
 }
 
 fn blob_hash(frame: &Frame) -> Result<String, String> {
+    blob(frame).map(|(hash, _)| hash)
+}
+
+/// A `blob` frame's hash, and the file it names if it belongs to a chat kept in a database.
+fn blob(frame: &Frame) -> Result<(String, Option<String>), String> {
     #[derive(serde::Deserialize)]
     struct Blob {
         hash: String,
+        #[serde(default)]
+        name: Option<String>,
     }
     serde_json::from_slice::<Blob>(&frame.payload)
-        .map(|blob| blob.hash)
+        .map(|blob| (blob.hash, blob.name))
         .map_err(|error| format!("blob frame at {}: {error}", frame.start))
 }
 
@@ -310,6 +317,7 @@ struct CursorReplay {
     puts: HashMap<String, Put>,
     info: Option<String>,
     blobs: BTreeSet<String>,
+    files: BTreeMap<String, String>,
     snapshot_at: u64,
 }
 
@@ -369,6 +377,25 @@ impl CursorReplay {
                     ..Self::default()
                 }))
             }
+            (
+                Position::Journal {
+                    count,
+                    info,
+                    since_snapshot,
+                    files,
+                    ..
+                },
+                Source::Journal { .. },
+            ) => {
+                let puts = cursors.active_puts(&cursor.session_ref)?;
+                Ok((puts.len() as u64 == *count).then(|| Self {
+                    puts,
+                    info: info.clone(),
+                    files: files.clone(),
+                    snapshot_at: cursor.end.saturating_sub(*since_snapshot),
+                    ..Self::default()
+                }))
+            }
             _ => Ok(None),
         }
     }
@@ -386,9 +413,14 @@ impl CursorReplay {
                     self.puts.remove(&id);
                 }
             }
-            Kind::Blob => {
-                self.blobs.insert(blob_hash(&frame)?);
-            }
+            Kind::Blob => match blob(&frame)? {
+                (hash, Some(name)) => {
+                    self.files.insert(name, hash);
+                }
+                (hash, None) => {
+                    self.blobs.insert(hash);
+                }
+            },
             Kind::RecordSnapshot => {
                 let snapshot = snapshot(&frame)?;
                 self.info = Some(hash::digest_hex(snapshot.info.get().as_bytes()));
@@ -589,6 +621,21 @@ async fn finish_recovery<T: Transport + ?Sized>(
                 puts,
             )
         }
+        // Without its keys the position sends the producer through every row again. It
+        // compares each with the record ids, and sends what differs.
+        Source::Journal { .. } => {
+            let puts: Vec<Put> = replay.puts.values().cloned().collect();
+            (
+                Position::Journal {
+                    keys: BTreeMap::new(),
+                    count: puts.len() as u64,
+                    info: replay.info.clone(),
+                    since_snapshot: end - replay.snapshot_at,
+                    files: replay.files.clone(),
+                },
+                puts,
+            )
+        }
     };
     let partial =
         match recover_partial(source, &position, cursor.partial.as_ref(), &read.decoder).await {
@@ -668,7 +715,7 @@ pub(crate) async fn rewind_index<T: Transport + ?Sized>(
     cursor: &Cursor,
     digest: &str,
 ) -> Result<Vec<Put>, Outcome> {
-    let mut replay = Replay::default();
+    let mut replay = CursorReplay::default();
     let read = read_stream(door, &cursor.container, |frame| replay.apply(frame)).await?;
     if read.end != cursor.end || read.state.hex() != digest {
         return Err(Outcome::Retry(DoorError::new(
@@ -676,19 +723,7 @@ pub(crate) async fn rewind_index<T: Transport + ?Sized>(
             "Engram's end changed while rebuilding the record index",
         )));
     }
-    Ok(record_index(&replay))
-}
-
-fn record_index(replay: &Replay) -> Vec<Put> {
-    replay
-        .records
-        .iter()
-        .map(|(id, payload)| Put {
-            id: id.clone(),
-            bytes: payload.len() as u64,
-            digest: hash::digest_hex(payload),
-        })
-        .collect()
+    Ok(replay.puts.into_values().collect())
 }
 
 /// The `(seq, time_updated)` cursor of the longest run of the session's rows, in `seq`
@@ -749,6 +784,8 @@ pub struct Restorer {
     pub move_cursors: Option<Arc<Cursors>>,
     pub heads: Arc<dyn RestoreHeads>,
     pub opencode2: Option<Arc<dyn ImportHost>>,
+    /// The host that keeps each chat in a database of its own.
+    pub journals: Option<Arc<dyn super::journal::ChatFolders>>,
 }
 
 /// Where each streamed session's harness data belongs, from the runner's records.
@@ -821,7 +858,13 @@ impl Restorer {
             move_cursors: None,
             heads: Arc::new(RunnerRecords(Arc::downgrade(runner))),
             opencode2,
+            journals: None,
         })
+    }
+
+    pub fn with_journals(mut self, journals: Option<Arc<dyn super::journal::ChatFolders>>) -> Self {
+        self.journals = journals;
+        self
     }
 
     pub fn with_move_cursors(
@@ -880,6 +923,10 @@ impl Restorer {
                 "native_session": cursor.native_session,
                 "stream_end": cursor.end,
             });
+            let entry = match self.set_aside(&cursor.session_ref) {
+                Some(aside) => with(entry, "set_aside", json!(aside)),
+                None => entry,
+            };
             sessions.push(match self.one(&cursor, request.dry_run).await {
                 Ok(action) => with(entry, "action", json!(action)),
                 Err((code, message)) => {
@@ -888,6 +935,17 @@ impl Restorer {
             });
         }
         Ok(json!({"dry_run": request.dry_run, "sessions": sessions}))
+    }
+
+    /// Earlier copies of the session's chat that a restore renamed. A restore never deletes
+    /// one, and one can be all that is left of a chat when a restore was cut short.
+    fn set_aside(&self, session_ref: &str) -> Option<Vec<std::path::PathBuf>> {
+        let head = self.heads.head(session_ref)?;
+        let Source::Journal { file, .. } = &head.source else {
+            return None;
+        };
+        let folder = self.journals.as_ref()?.folder(file)?;
+        Some(super::journal::write::set_aside(&folder)).filter(|found| !found.is_empty())
     }
 
     async fn one(&self, cursor: &Cursor, dry_run: bool) -> Result<&'static str, (String, String)> {
@@ -905,6 +963,19 @@ impl Restorer {
                 .holds(native)
                 .await
                 .map_err(|why| refuse("opencode2_unavailable", why))?,
+            Source::Journal { file, .. } => {
+                let steps = self.journal_host()?.steps();
+                let newest = match &cursor.position {
+                    Position::Journal { keys, .. } => keys.get(steps).cloned(),
+                    _ => None,
+                };
+                let file = file.clone();
+                blocking(move || {
+                    super::journal::write::whole(&file, steps, newest.as_ref())
+                        .map_err(|why| ("agent_stream_chat_unreadable".to_owned(), why))
+                })
+                .await?
+            }
         };
         if present {
             return Ok("present");
@@ -913,15 +984,18 @@ impl Restorer {
             return Ok("rebuild");
         }
         let _move_activity = self.heads.begin_restore(&cursor.session_ref)?;
+        if let Source::Journal { file, native, .. } = &head.source {
+            self.write_chat(cursor, file, native).await?;
+            tracing::info!(target: "agent_streams", session = %cursor.session_ref, container = %cursor.container, harness = %cursor.harness,
+                "rebuilt a session's harness data from its stream");
+            return Ok("rebuilt");
+        }
         let mut replay = Replay::default();
         read_stream(&self.door, &cursor.container, |frame| replay.apply(frame))
             .await
-            .map_err(|outcome| match outcome {
-                Outcome::Stop { code, message } => (code, message),
-                Outcome::Retry(error) => (error.code, error.message),
-                other => refuse("agent_stream_read_failed", format!("{other:?}")),
-            })?;
+            .map_err(read_refusal)?;
         match &head.source {
+            Source::Journal { .. } => unreachable!("written above"),
             Source::File { path } => {
                 write_journal(path, |file| std::io::Write::write_all(file, &replay.file))
                     .map_err(|error| refuse("agent_stream_write_failed", error.to_string()))?;
@@ -975,6 +1049,70 @@ impl Restorer {
         Ok("rebuilt")
     }
 
+    /// Write a chat kept in a database back to the folder it had. The stream is taken apart
+    /// on disk beside that folder, so the chat is never held in memory.
+    async fn write_chat(
+        &self,
+        cursor: &Cursor,
+        file: &std::path::Path,
+        native: &str,
+    ) -> Result<(), (String, String)> {
+        use super::journal::write;
+        use crate::agent_data::receive::spool::{self, Records};
+        let host = self.journal_host()?.clone();
+        let refuse = |why: String| ("agent_stream_write_failed".to_owned(), why);
+        let place = host
+            .folder(file)
+            .ok_or_else(|| refuse("the session's record names no chat folder".into()))?;
+        host.idle(&place)
+            .map_err(|why| ("agent_stream_chat_runs".to_owned(), why))?;
+        let root = host.root().to_owned();
+        let mut records = blocking(move || {
+            write::make_dirs(&root).map_err(|why| (why.code.to_owned(), why.message))?;
+            Records::create(&root).map_err(|error| refuse(error.message))
+        })
+        .await?;
+        let mut info = None;
+        read_stream(&self.door, &cursor.container, |frame| {
+            write::take(&mut records, &mut info, frame).map_err(|error| error.message)
+        })
+        .await
+        .map_err(read_refusal)?;
+        let info = info.ok_or_else(|| {
+            (
+                "agent_stream_no_session_info".to_owned(),
+                "the stream holds no session info".to_owned(),
+            )
+        })?;
+        let native = native.to_owned();
+        blocking(move || {
+            let records = records.finish().map_err(|error| refuse(error.message))?;
+            let mut records = spool::lock(&records);
+            write::write(
+                &write::Order {
+                    host: host.as_ref(),
+                    native: &native,
+                    place: &place,
+                    earlier: None,
+                    info: &info,
+                },
+                &mut records,
+            )
+            .map(|_| ())
+            .map_err(|why| (why.code.to_owned(), why.message))
+        })
+        .await
+    }
+
+    fn journal_host(&self) -> Result<&Arc<dyn super::journal::ChatFolders>, (String, String)> {
+        self.journals.as_ref().ok_or_else(|| {
+            (
+                "agent_stream_host_unavailable".to_owned(),
+                "this module doesn't host the chat's agent".to_owned(),
+            )
+        })
+    }
+
     fn import_host(&self) -> Result<&Arc<dyn ImportHost>, (String, String)> {
         self.opencode2.as_ref().ok_or_else(|| {
             (
@@ -983,6 +1121,22 @@ impl Restorer {
             )
         })
     }
+}
+
+fn read_refusal(outcome: Outcome) -> (String, String) {
+    match outcome {
+        Outcome::Stop { code, message } => (code, message),
+        Outcome::Retry(error) => (error.code, error.message),
+        other => ("agent_stream_read_failed".to_owned(), format!("{other:?}")),
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, (String, String)> + Send + 'static,
+) -> Result<T, (String, String)> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| ("unavailable".to_owned(), error.to_string()))?
 }
 
 fn with(mut entry: Value, key: &str, value: Value) -> Value {
