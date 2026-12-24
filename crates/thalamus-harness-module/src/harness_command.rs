@@ -23,6 +23,11 @@ use flow::Screen;
 
 pub const SUBCOMMAND: &str = "harness";
 
+/// `ck` runs `ck harness` only when the program answers this argument with one line, which
+/// `ck --help` shows, within two seconds.
+const HANDSHAKE: &str = "--ck-domain";
+const HEADLINE: &str = "agent programs that chats run on: status, install, remove";
+
 /// Reading the state may start each program once to ask its version.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(60);
 /// Longer than a person is given to confirm that it's them.
@@ -86,7 +91,7 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
         (Some("install"), Some(harness)) => Action::Install(harness),
         (Some("remove"), Some(harness)) => Action::Remove(harness),
         (Some("install" | "remove"), None) => {
-            return Err("Say which program: claude-code or antigravity.".into())
+            return Err("Say which program: claude-code, antigravity or opencode.".into())
         }
         (Some(other), _) => {
             return Err(format!(
@@ -178,9 +183,17 @@ fn help(args: &[OsString]) -> Option<String> {
         .or_else(|| crate::cli::command_usage(SUBCOMMAND))
 }
 
+fn handshake(args: &[OsString]) -> Option<&'static str> {
+    matches!(args, [only] if only == HANDSHAKE).then_some(HEADLINE)
+}
+
 /// Run the command and answer its exit code: 0 when it did what was asked, 1 when it
 /// didn't, 2 for wrong arguments.
 pub fn run(args: Vec<OsString>) -> i32 {
+    if let Some(headline) = handshake(&args) {
+        println!("{headline}");
+        return 0;
+    }
     if let Some(usage) = help(&args) {
         println!("{}", spoken(&usage));
         return 0;

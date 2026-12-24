@@ -399,3 +399,16 @@ fn ctrl_c_leaves_the_install_running_and_says_so() {
     let methods = daemon.methods.lock().unwrap();
     assert!(methods[1..].iter().all(|method| method == "harness.status"));
 }
+
+/// Without this answer `ck` refuses to run `ck harness` at all, and `ck --help` doesn't list it.
+#[test]
+fn ck_takes_the_second_name_as_a_command_of_its_own() {
+    let folder = tempfile::tempdir().unwrap();
+    let program = second_name(folder.path());
+    let answer = Command::new(program).arg("--ck-domain").output().unwrap();
+    assert!(answer.status.success(), "{answer:?}");
+    let said = String::from_utf8(answer.stdout).unwrap();
+    assert_eq!(said.lines().count(), 1, "{said:?}");
+    assert!(!said.trim().is_empty());
+    assert!(answer.stderr.is_empty());
+}
