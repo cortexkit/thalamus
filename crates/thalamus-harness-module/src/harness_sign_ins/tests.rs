@@ -81,7 +81,7 @@ fn only_a_login_that_the_program_can_run_on_needs_it() {
 }
 
 #[test]
-fn the_file_holds_three_answers_and_a_time_and_no_login_detail() {
+fn the_file_holds_two_answers_and_a_time_and_no_login_detail() {
     let root = tempfile::tempdir().unwrap();
     listed(root.path(), &[claude(), antigravity()], ON);
     let path = root.path().join(FILE);
@@ -95,7 +95,7 @@ fn the_file_holds_three_answers_and_a_time_and_no_login_detail() {
         .is_u64());
     assert_eq!(
         value,
-        serde_json::json!({"claude-code": true, "antigravity": true, "opencode": false})
+        serde_json::json!({"claude-code": true, "antigravity": true})
     );
     #[cfg(unix)]
     {
