@@ -3942,6 +3942,13 @@ impl Runner {
                 return Err(runs_changed(session_ref));
             }
             for (earlier, successor, state) in superseded {
+                if state == "completed" {
+                    // Its turn was over, and the message waiting behind it began the next one
+                    // before this pass saw the end.
+                    tracing::debug!(target: "runner", session = session_ref, run = %earlier,
+                        next_run = %successor, "a run ended with the next one already begun");
+                    continue;
+                }
                 tracing::warn!(target: "runner", session = session_ref, run = %earlier,
                     next_run = %successor, %state, "ended an active run after its host wrote output for a newer turn");
             }
