@@ -188,6 +188,11 @@ stand-in model. Each needs its pinned version:
   `<folder>/claude.exe`. Pass `2.1.357` to both steps for rollback. Both steps verify
   the archive's checksum; do not commit it.
 
+- **Antigravity 1.6.1:** `probes/antigravity-linux/fetch.sh <folder>` or
+  `probes/antigravity-windows/fetch.sh <folder>`, then unpack the archive in that folder.
+  Set `THALAMUS_ANTIGRAVITY_BIN` to the unpacked program and `THALAMUS_TEST_HOLDER_IMAGE`
+  as described below. The tests need `python3`, on Windows `python`.
+
 Run the ones covering a change to a host, its plugin or its extension. For example,
 set `OPENCODE_BIN` to the staged OpenCode 2.5.1 executable and run:
 
