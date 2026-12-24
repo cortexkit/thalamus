@@ -41,6 +41,8 @@ async fn a_new_computer_installs_from_the_public_list() {
         assert_eq!(row.source, Some("thalamus"));
         assert_eq!(row.label, Some("verified"));
         let program = row.path.expect("an installed program has a path");
-        assert!(std::path::Path::new(&program).starts_with(folder.path().canonicalize().unwrap()));
+        // Windows resolves a path to another form of it.
+        let program = std::fs::canonicalize(program).unwrap();
+        assert!(program.starts_with(folder.path().canonicalize().unwrap()));
     }
 }
