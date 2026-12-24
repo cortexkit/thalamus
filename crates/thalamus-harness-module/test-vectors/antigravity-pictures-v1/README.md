@@ -20,7 +20,8 @@ which joins the turn after the tool's answer.
   isn't shown. A tool's follow the result's own text, one line each, and `parts` is left out.
 - `session-history-display`: a person's picture is a `file` part, a tool's are the `files` of its
   `tool_result`.
-- `session-entries`: a person's picture is a `file` part, a tool's are the `attachments` of the
+- `session-entries`: from a second chat of the same form, which has a compaction provider and no
+  second message. A person's picture is a `file` part, a tool's are the `attachments` of the
   call's part, on the reply that made the call. Their ids are their places among the result's
   pictures.
 - `session-media-read-person`, `session-media-read-tool`: the bytes of two of the pictures.

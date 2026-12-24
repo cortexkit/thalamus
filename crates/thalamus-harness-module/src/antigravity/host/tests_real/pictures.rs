@@ -93,7 +93,7 @@ async fn reads(module: &Module, binding: &Binding) -> Vec<(&'static str, Value, 
         (
             "session-history-display",
             "session.history",
-            json!({"form": "display", "limit": 100}),
+            json!({"form": "display", "from_ordinal": 1, "limit": 100}),
         ),
     ] {
         let answer = module.call(binding, method, params.clone()).await;
@@ -252,7 +252,6 @@ async fn real_antigravity_shows_the_pictures_of_people_and_tools() {
         })
         .collect();
     assert_eq!(files.len(), 4, "{rows:?}");
-    let entries_request = request("session.entries", json!({"from_ordinal": 1, "limit": 100}));
     let pictures = [&red, &blue, &large, &green];
     let mut samples = Vec::new();
     for picture in pictures {
@@ -285,8 +284,6 @@ async fn real_antigravity_shows_the_pictures_of_people_and_tools() {
                 .filter(|(name, ..)| *name != "session-read-blocks")
                 .map(|(name, request, answer)| (*name, request, answer.clone())),
         );
-        let entries = module.call(&owner, "session.entries", entries_request["params"].clone());
-        described.push(("session-entries", &entries_request, entries.await));
         write_samples(Path::new(&dir), README, &described);
     }
 
@@ -309,7 +306,9 @@ async fn real_antigravity_shows_the_pictures_of_people_and_tools() {
         }
     };
     again(reads(&module, &reader).await);
-    let run = module.start_run(&owner, "after", "After a restart.").await;
+    let run = module
+        .start_run_planned(&owner, "after", "After a restart.", planned.clone())
+        .await;
     let ended = settle(&module.runner, &owner, &run, 45).await;
     assert_eq!(ended["state"], "completed", "{ended}");
     let next = planners_from(&rig, 0);
@@ -322,7 +321,7 @@ async fn real_antigravity_shows_the_pictures_of_people_and_tools() {
     let module = rig.start().await;
     module.runner.background_recovery().await;
     let run = module
-        .start_run(&owner, "emptied", "Please list the labels.")
+        .start_run_planned(&owner, "emptied", "Please list the labels.", planned)
         .await;
     let ended = settle(&module.runner, &owner, &run, 90).await;
     assert_eq!(ended["state"], "completed", "{ended}");
@@ -358,5 +357,79 @@ async fn real_antigravity_shows_the_pictures_of_people_and_tools() {
     let read = request("session.media_read", params).to_string();
     let missing = Box::pin(module.runner.dispatch(&reader, read.as_bytes())).await;
     assert_eq!(missing.unwrap_err().code, "unknown_media");
+    module.stop().await;
+}
+
+/// In a chat whose history a compaction provider renders, the model gets the same pictures and
+/// the provider reads them as attachments.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_gives_pictures_to_the_compaction_provider() {
+    let rig = Rig::new();
+    let mc = Arc::new(crate::runner::test_providers::Mc::default());
+    let module = rig.start().await;
+    crate::runner::test_providers::attach_to_runner(&module.runner, &rig.store, &mc);
+    let owner = rig.binding();
+    let (red, blue, large) = (bytes(RED), bytes(BLUE), large());
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("prefrontal-core".into(), "echo".into()),
+        json!({"content": [{"type": "text", "text": "SEEN"}, image(&blue), image(&large)]}),
+    );
+    let mut managed = plan();
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    let run = module
+        .start_run_planned(&owner, "hello", "Hello.", managed.clone())
+        .await;
+    let ended = settle(&module.runner, &owner, &run, 45).await;
+    assert_eq!(ended["state"], "completed", "{ended}");
+    let photo = upload(&module, &owner, RED).await;
+    let send = json!({"send_id": "look", "prompt": PROMPT, "content": uploaded(&photo),
+        "model": {"provider": "google", "model": AGENT_MODEL}, "plan": managed});
+    let run = module.start_run_with(&owner, send).await;
+    let ended = settle(&module.runner, &owner, &run, 45).await;
+    assert_eq!(ended["state"], "completed", "{ended}");
+
+    let planners = planners_from(&rig, 0);
+    let contents = &planners.last().unwrap()["contents"];
+    let parts: Vec<&Value> = contents
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|item| item["parts"].as_array().unwrap())
+        .collect();
+    let shown: Vec<&&Value> = parts
+        .iter()
+        .filter(|part| part.get("inlineData").is_some())
+        .collect();
+    assert_eq!(shown, [&&inline(&red)]);
+    let result = parts
+        .iter()
+        .find_map(|part| part.get("functionResponse"))
+        .unwrap();
+    let output = result["response"]["output"].as_str().unwrap();
+    assert!(output.ends_with("SEEN"), "{output}");
+    assert_eq!(result["parts"], json!([inline(&blue), inline(&large)]));
+
+    let params = json!({"select": {"by": "after"}, "detail": "full"});
+    let entries = module
+        .call(&provider(&owner), "session.entries", params.clone())
+        .await;
+    without_paths(&rig, &[("session-entries", Value::Null, entries.clone())]);
+    let parts: Vec<&Value> = entries["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|entry| entry["parts"].as_array().unwrap())
+        .collect();
+    let photos = parts.iter().filter(|part| part["kind"] == "file").count();
+    assert_eq!(photos, 1, "{entries}");
+    let call = parts.iter().find(|part| part["kind"] == "tool").unwrap();
+    assert_eq!(call["output"], "SEEN", "{call}");
+    assert_eq!(call["attachments"].as_array().unwrap().len(), 2, "{call}");
+    if let Some(dir) = std::env::var_os("THALAMUS_RECORD_ANTIGRAVITY_PICTURES") {
+        let request = request("session.entries", params);
+        let dir = Path::new(&dir).with_extension("entries");
+        write_samples(&dir, README, &[("session-entries", &request, entries)]);
+    }
     module.stop().await;
 }
