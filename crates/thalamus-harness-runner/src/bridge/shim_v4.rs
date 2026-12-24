@@ -482,6 +482,13 @@ pub fn block_started(
     event
 }
 
+/// Name the part that the deltas of a started block carry, for a host whose parts aren't named
+/// by the block's position.
+pub fn with_delta_part(mut start: Value, part: &str) -> Value {
+    start["delta_part"] = Value::String(part.to_owned());
+    start
+}
+
 /// A private barrier after the last block announcement, not a reader event.
 pub fn display_ended(mid: &str) -> Value {
     serde_json::json!({"kind": "control", "event": {"type": "display_ended", "mid": mid}})

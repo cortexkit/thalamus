@@ -26,6 +26,7 @@ mod long_history;
 mod made_up_turn;
 mod neighbouring_steps;
 mod notes;
+mod ordered_feed;
 mod outages;
 mod parity;
 mod pictures;

@@ -7,8 +7,6 @@ use tokio::{io::DuplexStream, sync::mpsc, task::JoinHandle, time::timeout};
 const READER: &str = "occipital";
 const PROMPT: &str = "ANTIGRAVITY_STREAMED_TOOL: Please echo the streamed text.";
 const FINAL_REPLY: &str = "The streamed echo is complete.";
-const README: &str =
-    include_str!("../../../../test-vectors/thalamus-antigravity-plain-feed-v1.1/README.md");
 
 /// A test peer binds the caller, scope, and session as a daemon would, then reads
 /// the actual response bodies, including errors and bare stream frames.
@@ -100,7 +98,7 @@ pub(super) fn request(method: &str, params: Value) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
-async fn real_antigravity_records_plain_feed() {
+async fn real_antigravity_keeps_the_plain_feed_for_a_reader_that_asks_for_no_order() {
     let rig = Rig::new();
     let module = rig.start().await;
     let owner = rig.binding();
@@ -115,16 +113,8 @@ async fn real_antigravity_records_plain_feed() {
         .answer(2, &describe_request, FrameType::Response)
         .await;
     let checked = check_describe(&describe["result"]).unwrap();
-    assert!(!checked.declares("block_order"));
+    assert!(checked.declares("block_order"));
     assert!(checked.declares("history_display"));
-
-    let ordered_request = request("session.subscribe", json!({"block_order":true}));
-    let refusal = route.answer(3, &ordered_request, FrameType::Error).await;
-    assert_eq!(
-        refusal,
-        json!({"code":"invalid_params",
-        "message":"invalid or unsupported parameter block_order","detail":{"field":"block_order"}})
-    );
 
     let plain_request = request("session.subscribe", json!({}));
     route.request(4, &plain_request).await;
@@ -185,25 +175,6 @@ async fn real_antigravity_records_plain_feed() {
     check_planner_tool_parts(&rig);
     route.close().await;
     module.stop().await;
-
-    if let Some(dir) = std::env::var_os("THALAMUS_RECORD_ANTIGRAVITY_PLAIN_FEED") {
-        // The recorded set also held an OpenCode 2 comparison, which this test no longer
-        // makes.
-        let readme: String = README
-            .split_inclusive('\n')
-            .filter(|line| !line.contains("opencode2-role-describe"))
-            .collect();
-        write_samples(
-            Path::new(&dir),
-            &readme,
-            &[
-                ("antigravity-role-describe", &describe_request, describe),
-                ("ordered-subscribe", &ordered_request, refusal),
-                ("plain-subscribe", &plain_request, Value::Array(frames)),
-                ("session-history-display", &history_request, history),
-            ],
-        );
-    }
 }
 
 /// Wait until the session has its one subscriber.

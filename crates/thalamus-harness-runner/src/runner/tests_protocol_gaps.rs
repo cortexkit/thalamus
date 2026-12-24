@@ -30,9 +30,12 @@ const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
     ("restart_survival", "OPCA", WITH_THE_HOST),
     ("sealed_history", "OPCA", WITH_THE_HOST),
     ("persistent_reasoning", "OPCA", TO_BUILD),
-    ("block_order", "A", TO_BUILD),
-    ("fork_effort", "A", TO_BUILD),
-    ("media_only_send", "A", TO_BUILD),
+    (
+        "fork_effort",
+        "A",
+        "Google serves each effort of a model as a model of its own, so a question at another \
+         effort would miss the chat's cached prefix, which the group must keep",
+    ),
     ("output_refs", "PCA", TO_BUILD),
     ("call_outcomes", "OPCA", NOBODY_ASKS),
     ("dispatch_attribution", "OPCA", NOBODY_ASKS),

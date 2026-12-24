@@ -2154,3 +2154,186 @@ async fn block_order_logs_a_long_hold_of_a_withdrawn_reply() {
     assert!(lines[0].contains("pieces=1"), "{lines:?}");
     assert!(lines[0].contains("ended_by=Withdrawn"), "{lines:?}");
 }
+
+/// A session of Antigravity, whose thinking stands beside the stored reply and streams under a
+/// part that is no position, with its run going on.
+async fn antigravity() -> (stand_in::Fixture, Binding) {
+    let harness = crate::runner::host::ANTIGRAVITY;
+    let f = stand_in::fixture_for(harness);
+    let mut owner = stand_in::owner();
+    owner.identity = subc_protocol::BindIdentity::new(harness, "s1");
+    let send = json!({"prompt":"hello", "send_id":"block-test",
+        "model":{"provider":"google","model":"sample-model"}});
+    let sent = f.call(&owner, "session.send", send).await.unwrap();
+    let reference = owner.session_ref().unwrap();
+    f.handover_finished(&reference).await;
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            let run = sent["run_id"].as_str().unwrap();
+            let mut record = tx.run_state::<RunRecord>(run)?.unwrap();
+            record.state = "active".into();
+            tx.put_run_state(run, &record)?;
+            tx.event(record.started_event());
+            Ok(())
+        })
+        .unwrap();
+    (f, owner)
+}
+
+fn started(position: u32, kind: &str, part: &str) -> Value {
+    let start = block_started(BlockMessage::Mid(REPLY), position, kind, None);
+    crate::bridge::shim_v4::with_delta_part(start, part)
+}
+
+fn piece(kind: &str, part: &str, delta: &str) -> Value {
+    json!({"kind":"display", "event":{"type":kind, "mid":REPLY, "part":part, "delta":delta}})
+}
+
+/// The deltas keep the names of the parts they belong to, and carry the places of their blocks.
+/// The stored reply has no part for its thinking, so that place stays empty, and a reader that
+/// didn't ask for the order gets the same frames as ever.
+#[tokio::test]
+async fn block_order_places_a_part_that_is_named_by_no_position() {
+    let (f, owner) = antigravity().await;
+    enable_block_order(&f);
+    let head = f
+        .runner
+        .store
+        .last_cursor(&owner.session_ref().unwrap())
+        .unwrap()
+        .unwrap()
+        .to_head();
+    let mut plain = f
+        .runner
+        .subscribe(&owner, &json!({"from": head}))
+        .await
+        .unwrap();
+    let mut opted = ordered(&f, &owner, json!({"from": head, "block_order": true})).await;
+    let call = block_started(
+        BlockMessage::Mid(REPLY),
+        2,
+        "tool_call",
+        Some(("c1", "echo")),
+    );
+    ingest(
+        &f,
+        &owner,
+        vec![
+            started(0, "reasoning", "thought"),
+            piece("reasoning_delta", "thought", "Hm. "),
+            started(1, "text", "0"),
+            piece("text_delta", "0", "I will "),
+            piece("reasoning_delta", "thought", "Yes."),
+            piece("text_delta", "0", "echo."),
+        ],
+    )
+    .await;
+    let live = events(&f, &mut opted);
+    let seen: Vec<_> = live
+        .iter()
+        .map(|event| {
+            let part = event["part"].as_str().unwrap_or("-");
+            (
+                event["type"].as_str().unwrap(),
+                part,
+                event["order"].as_u64(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("block_started", "-", Some(0)),
+            ("reasoning_delta", "thought", Some(0)),
+            ("block_started", "-", Some(1)),
+            ("text_delta", "0", Some(1)),
+            ("reasoning_delta", "thought", Some(0)),
+            ("text_delta", "0", Some(1)),
+        ]
+    );
+    assert!(!json!(live).to_string().contains("delta_part"));
+    let mut late = ordered(&f, &owner, json!({"block_order": true})).await;
+    let snapshot = events(&f, &mut late);
+    let whole: Vec<_> = snapshot
+        .iter()
+        .filter_map(|event| Some((event["delta"].as_str()?, event["order"].as_u64())))
+        .collect();
+    assert_eq!(whole, [("Hm. Yes.", Some(0)), ("I will echo.", Some(1))]);
+
+    ingest(
+        &f,
+        &owner,
+        vec![call, crate::bridge::shim_v4::display_ended(REPLY)],
+    )
+    .await;
+    store_native(
+        &f,
+        &owner,
+        json!({"id":REPLY, "kind":"model", "role":"model", "status":3, "createdAt":1,
+            "finishedAt":2, "stepDigest":"d", "parts":[{"text":"I will echo."},
+            {"functionCall":{"id":"c1", "name":"mcp_thalamus_echo", "args":{}}}]}),
+    )
+    .await;
+    let reference = owner.session_ref().unwrap();
+    let orders = f.runner.store.read(&reference, |tx| tx.block_orders(REPLY));
+    assert_eq!(orders.unwrap(), Some(vec![1, 2]));
+    assert_eq!(f.runner.block_order_mismatches(), 0);
+    // The row was stored for no run, and only a run's replies are announced as finished. The
+    // tests with the real agent check that end.
+    let rest = reply_events(&f, &mut opted);
+    assert_eq!(stamps(&rest), [("block_started", Some(2))]);
+
+    let frames = f.runner.poll(&mut plain).unwrap();
+    let displays: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame["kind"] == "display")
+        .collect();
+    assert_eq!(displays.len(), 4, "{displays:?}");
+    for frame in displays {
+        assert!(frame["event"].get("order").is_none(), "{frame}");
+        assert_ne!(frame["event"]["type"], "block_started");
+    }
+}
+
+/// The host threw a reply away. Its blocks are withdrawn once, and the next reply can stand
+/// under the same id with other blocks.
+#[tokio::test]
+async fn block_order_a_thrown_away_reply_frees_its_id() {
+    let (f, owner) = antigravity().await;
+    let mut opted = ordered(&f, &owner, json!({"block_order": true})).await;
+    events(&f, &mut opted);
+    let reset = json!({"kind":"display", "event":{"type":"display_reset"}});
+    ingest(
+        &f,
+        &owner,
+        vec![
+            started(0, "reasoning", "thought"),
+            piece("reasoning_delta", "thought", "Hm."),
+            reset,
+        ],
+    )
+    .await;
+    let reference = owner.session_ref().unwrap();
+    let thrown_away = [REPLY.to_owned()];
+    f.runner
+        .forget_unstored_blocks(&reference, Some(&thrown_away))
+        .await
+        .unwrap();
+    let pending = f.runner.store.read(&reference, |tx| tx.pending_displays());
+    assert!(pending.unwrap().is_empty());
+    let next = vec![started(0, "text", "0"), piece("text_delta", "0", "Hi.")];
+    ingest(&f, &owner, next).await;
+    let seen = events(&f, &mut opted);
+    assert_eq!(
+        stamps(&seen),
+        [
+            ("block_started", Some(0)),
+            ("reasoning_delta", Some(0)),
+            ("display_reset", None),
+            ("block_started", Some(0)),
+            ("text_delta", Some(0)),
+        ]
+    );
+    assert_eq!(seen[3]["kind"], "text");
+}

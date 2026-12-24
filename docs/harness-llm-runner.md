@@ -917,6 +917,10 @@ there is one, and otherwise places the note according to the provider's message-
   and the model request hold the images alone. When Pi resizes such an image, the note it
   adds for the model is the message's only text; blocks and descriptors reads serve that
   note, and the others leave it out.
+- **Antigravity photos without words** (`media_only_send`). A picture without a `prompt`
+  starts a turn or joins one. The agent stores a prompt without text, and reads serve the
+  picture alone. The agent wraps the message for the model in its own words, as it does
+  every message. That wrapper takes no message number.
 - **Claude Code uploads**. The same upload operations accept PNG, JPEG, WebP and PDF.
   Claude Code accepts an upload-only send. Reads refer to the media Claude Code
   records in its session file, which can differ from the original upload if Claude
@@ -1895,7 +1899,9 @@ words, and words wait until every block up to theirs has started. When a reply's
 waited more than half a second, the runner logs one line at the reply's end (target
 `thalamus-harness.display`, "a reply's live words were held back from ordered readers")
 with the message id, how many pieces waited, the longest wait and the block they waited
-for. Claude Code keeps a reply's tool calls behind all of its text, so a reply with text
+for. Antigravity announces a reply's thinking and words as they stream and its calls when the
+reply is stored. Its thinking stands beside the stored message, so `part_orders` leaves that
+position empty. Claude Code keeps a reply's tool calls behind all of its text, so a reply with text
 after a call streams in the order the model wrote it but is stored without `part_orders`.
 
 ## Compaction
@@ -2144,7 +2150,8 @@ request prefix so a provider can serve that prefix from its prompt cache.
   effort. On OpenCode 2 the module also switches the fork's session to the lowered
   variant. On Pi the extension asks the sign-in plugin for it. On Claude Code the gateway
   places it, when the head's request went with a per-message effort beta. Antigravity
-  doesn't declare `fork_effort`. The answer names `effort_applied` only when the request
+  doesn't declare `fork_effort`: Google serves each effort of a model as a model of its own,
+  so a question at another effort would miss the head's cached prefix. The answer names `effort_applied` only when the request
   carried the lowered effort; an answer without it ran at the head's effort. `effort` is part of the ask's identity: the same
   `ask_id` with another effort is `ask_id_reuse`.
 - **On Pi.** Prepare does not create a Pi process or a journal. The head's extension

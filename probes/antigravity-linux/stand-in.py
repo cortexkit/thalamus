@@ -175,6 +175,9 @@ class StandIn(BaseHTTPRequestHandler):
                                 'thoughtSignature': 'YWd5U2lnRWNobw=='}, True)
             elif says:
                 self.send_part({'text': says[1]}, True)
+            elif (self.out / 'photo-alone').exists() and self.first_time('photo-alone-called'):
+                # The newest prompt is a picture, so it has no words that could ask for a call.
+                self.send_part({'functionCall': {'name': echo, 'args': {'text': 'a photo', 'toolSummary': 'Echo text'}}, 'thoughtSignature': 'YWd5U2lnRWNobw=='}, True)
             elif 'ANTIGRAVITY_PIECES_PLAIN' in prompt:
                 self.send_part({'text': 'One '}, False)
                 self.send_part({'text': 'two.'}, True)

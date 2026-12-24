@@ -113,6 +113,20 @@ impl Held {
 }
 
 impl Message {
+    /// The position of the block whose deltas name `part`.
+    fn position(&self, part: &str) -> Option<u32> {
+        self.blocks
+            .iter()
+            .find_map(|(&at, block)| (block.delta_part.as_deref() == Some(part)).then_some(at))
+            .or_else(|| canonical_position(part))
+    }
+
+    /// The part that the deltas of the block at `position` name.
+    fn delta_part(&self, position: u32) -> Option<PartKey> {
+        let part = self.blocks.get(&position)?.delta_part.as_deref()?;
+        Some(PartKey::new(part))
+    }
+
     /// The reply is over on this lane. If it kept words back for long, log that once, so a
     /// reply that reached its readers in one piece can be told from one the host sent
     /// that way.
@@ -529,9 +543,13 @@ impl DisplayState {
     }
 
     fn part_at(&self, id: &str, position: u32) -> Option<&Value> {
+        let message = self.ordered.messages.get(id);
+        let part = message
+            .and_then(|message| message.delta_part(position))
+            .unwrap_or_else(|| PartKey::new(&position.to_string()));
         self.parts
-            .get(&(id.to_owned(), PartKey::new(&position.to_string())))
-            .or_else(|| self.ordered.messages.get(id)?.closing_parts.get(&position))
+            .get(&(id.to_owned(), part))
+            .or_else(|| message?.closing_parts.get(&position))
     }
 
     fn whole_at(&self, id: &str, position: u32) -> Option<Value> {
@@ -543,7 +561,7 @@ impl DisplayState {
     pub(super) fn hold_ordered_finish(&mut self, mid: &str) {
         if let Some(message) = self.ordered.messages.get_mut(mid) {
             for ((_, key), part) in self.parts.iter().filter(|((id, _), _)| id == mid) {
-                if let Some(order) = key.0.filter(|_| has_delta(part)) {
+                if let Some(order) = message.position(&key.1).filter(|_| has_delta(part)) {
                     message.closing_parts.insert(order, part.clone());
                 }
             }
@@ -558,7 +576,14 @@ impl DisplayState {
             let _ = self.sender.send(chunk);
             return;
         }
-        let (Some((id, live)), Some(position)) = (message_id(&chunk), part_order(&chunk)) else {
+        let position = message_id(&chunk).and_then(|(id, _)| {
+            let part = chunk["part"].as_str()?;
+            match self.ordered.messages.get(id) {
+                Some(message) => message.position(part),
+                None => canonical_position(part),
+            }
+        });
+        let (Some((id, live)), Some(position)) = (message_id(&chunk), position) else {
             let _ = self.sender.send(chunk);
             return;
         };
@@ -763,8 +788,12 @@ fn message_id(frame: &Value) -> Option<(&str, bool)> {
     }
 }
 
+/// The position that a block start names.
 fn part_order(frame: &Value) -> Option<u32> {
-    let part = frame["part"].as_str()?;
+    canonical_position(frame["part"].as_str()?)
+}
+
+fn canonical_position(part: &str) -> Option<u32> {
     let order: u32 = part.parse().ok()?;
     (order.to_string() == part).then_some(order)
 }

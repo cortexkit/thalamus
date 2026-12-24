@@ -1153,6 +1153,12 @@ impl DisplayState {
         self.sender.receiver_count()
     }
 
+    /// How many of them asked for the blocks of a reply in order.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn ordered_subscribers(&self) -> usize {
+        self.ordered_sender.receiver_count()
+    }
+
     /// The live parts a new subscriber starts from. Parts of a message not stored yet,
     /// keyed by `live_id`, go only to a subscriber that asked for them.
     fn replay(&self, live_ids: bool) -> Vec<Value> {
@@ -2890,6 +2896,21 @@ impl Runner {
             event["_order"] = json!(order);
             state.send_both(event);
         }
+    }
+
+    /// Replies that no store will ever get: `mids`, or all that are still announced. The host
+    /// has thrown them away, or their turn is over. Forget their blocks, so nothing waits for
+    /// their end and another reply can take the id.
+    pub async fn forget_unstored_blocks(
+        &self,
+        session: &str,
+        mids: Option<&[String]>,
+    ) -> Result<(), Error> {
+        let _guard = self.lock(session).await;
+        self.abandon_ordered_display(session, |mid, evidence| {
+            !evidence.is_stored() && mids.is_none_or(|mids| mids.iter().any(|own| own == mid))
+        })
+        .map(|_| ())
     }
 
     pub(super) fn forget_display(&self, session: &str) {

@@ -1,5 +1,5 @@
 use super::*;
-use crate::bridge::shim_v4::{Batch, EventBatch, Message, Step};
+use crate::bridge::shim_v4::{display_drained, Batch, EventBatch, Message, Step};
 use crate::runner::store::harness_content::HarnessContent as _;
 use crate::runner::{subscribe::RunStart, thinking};
 use cortexkit_role_llm_runner::live::tool_outcomes;
@@ -666,6 +666,13 @@ impl AntigravityHost {
         self.sync(session)
             .await
             .map_err(|error| error.to_string())?;
+        session.blocks.lock().unwrap().begin(turn.floor);
+        if let Some(runner) = self.runner() {
+            runner
+                .forget_unstored_blocks(&session.reference, None)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
         // The tools this run is offered, and a plan change due at its start, go on the agent
         // before its prompt. If the agent doesn't list the tools, the prompt isn't sent and the
         // run ends with the reason. A turn that goes on after a cut keeps the plan its run
@@ -770,7 +777,11 @@ impl AntigravityHost {
             Some(steer) => (&steer.text, &written),
             None => (resume.as_ref().unwrap_or(&turn.text), &turn.sent),
         };
-        let mut content = vec![json!({"type":"text","text":text})];
+        // A photo sent without words is the whole message.
+        let mut content = Vec::new();
+        if !text.is_empty() {
+            content.push(json!({"type":"text","text":text}));
+        }
         // A turn that goes on after a restart has its message, and its pictures, already.
         let message = match steer {
             Some(steer) => Some(&steer.id),
@@ -943,6 +954,7 @@ impl AntigravityHost {
                     .await;
             }
         }
+        let ordered = runner.block_order_on(HARNESS);
         let submit_active = runner
             .structured_submit_active(&session.reference)
             .map_err(|error| error.message)?;
@@ -987,6 +999,10 @@ impl AntigravityHost {
             let mut finished = Vec::new();
             let mut step_facts = Vec::new();
             let mut tool_steps = Vec::new();
+            // Ordered readers know a reply's blocks before its message, and the runner gives the
+            // message their places. A reply that nobody followed live has none.
+            let mut block_frames = Vec::new();
+            let mut unseen = Vec::new();
             for (idx, body) in page {
                 if let Some(turn) = turn
                     .as_ref()
@@ -1047,15 +1063,15 @@ impl AntigravityHost {
                 } else {
                     0
                 };
+                let live = turn
+                    .as_ref()
+                    .is_some_and(|turn| idx > turn.floor && turn.ending().is_none());
                 let mut facts = step_pictures(&session.journal, &body)?;
                 let mut own = std::borrow::Cow::Borrowed(&body);
                 if let Some(found) = facts.as_ref().and_then(|facts| facts.pictures.as_ref()) {
                     found.leave_out_lines(own.to_mut());
                 }
-                if turn
-                    .as_ref()
-                    .is_some_and(|turn| idx > turn.floor && turn.ending().is_none())
-                {
+                if live {
                     tool_steps.extend(stored_tools(&own, notes));
                 }
                 if submit_active && body["kind"] == "tool" {
@@ -1091,6 +1107,13 @@ impl AntigravityHost {
                         step_facts.push(facts);
                     }
                 }
+                if ordered && body["kind"] == "model" {
+                    if live {
+                        block_frames.extend(session.blocks.lock().unwrap().finish(idx, &body));
+                    } else {
+                        unseen.push(session.journal.names().mid(idx));
+                    }
+                }
                 after = idx;
                 finished.push(body);
             }
@@ -1113,9 +1136,16 @@ impl AntigravityHost {
                     ..Default::default()
                 });
             }
+            if !block_frames.is_empty() {
+                ingest(&runner, session, block_frames).await;
+            }
             runner
                 .batch_read_at(&session.reference, batch, mark)
                 .await?;
+            if !unseen.is_empty() {
+                let mids = unseen.iter().map(String::as_str).collect();
+                ingest(&runner, session, vec![display_drained(mids)]).await;
+            }
             // The compaction provider hears of a chat's new messages only from here.
             runner.compaction_wrote(&session.reference);
             if let Some(turn) = turn.as_ref().filter(|_| !tool_steps.is_empty()) {
@@ -1123,15 +1153,7 @@ impl AntigravityHost {
                 // the call's name and arguments from it even if ACP was early.
                 let frames = tool_frames(&mut turn.tool_mids.lock().unwrap(), tool_steps);
                 if !frames.is_empty() {
-                    let _ = runner
-                        .ingest_events(
-                            &session.reference,
-                            EventBatch {
-                                batch: frames,
-                                gap: false,
-                            },
-                        )
-                        .await;
+                    ingest(&runner, session, frames).await;
                 }
             }
             if !more || took < count {
@@ -1358,15 +1380,16 @@ impl AntigravityHost {
         }
         tracing::info!(target: "antigravity", session = %session.reference, step = *newest,
             "a reply the agent threw away is left out of the chat");
-        let _ = runner
-            .ingest_events(
-                &session.reference,
-                EventBatch {
-                    batch: vec![json!({"kind":"display","event":{"type":"display_reset"}})],
-                    gap: false,
-                },
-            )
-            .await;
+        session.blocks.lock().unwrap().withdraw(*newest);
+        let reset = json!({"kind":"display","event":{"type":"display_reset"}});
+        ingest(runner, session, vec![reset]).await;
+        let mids: Vec<_> = discarded
+            .iter()
+            .map(|(idx, _)| session.journal.names().mid(*idx))
+            .collect();
+        runner
+            .forget_unstored_blocks(&session.reference, Some(&mids))
+            .await?;
         Ok(true)
     }
 
@@ -1423,6 +1446,7 @@ impl AntigravityHost {
     /// Publish live words in their order.
     async fn publish(&self, session: &Session, events: Vec<Value>) {
         let Some(runner) = self.runner() else { return };
+        let ordered = runner.block_order_on(HARNESS);
         for step in events.chunk_by(|a, b| a["mid"] == b["mid"]) {
             let idx = step[0]["mid"]
                 .as_str()
@@ -1438,13 +1462,14 @@ impl AntigravityHost {
             if idx <= session.discarded.load(Ordering::Acquire) {
                 continue;
             }
-            let batch = step
-                .iter()
-                .map(|event| json!({"kind":"display","event":event}))
-                .collect();
-            let _ = runner
-                .ingest_events(&session.reference, EventBatch { batch, gap: false })
-                .await;
+            let mut batch = Vec::with_capacity(step.len());
+            for event in step {
+                if ordered {
+                    batch.extend(session.blocks.lock().unwrap().before(idx, event));
+                }
+                batch.push(json!({"kind":"display","event":event}));
+            }
+            ingest(&runner, session, batch).await;
         }
     }
 }
@@ -1466,6 +1491,15 @@ fn stopped_step(turn: Option<&Turn>, idx: i64, body: &Value) -> bool {
     (over && history::stopped_reply(body)) || (over && agent_gone && !history::written(body))
 }
 
+/// Hand live frames to the runner. They are best effort: readers get the stored steps anyway.
+async fn ingest(runner: &Runner, session: &Session, batch: Vec<Value>) {
+    let batch = EventBatch { batch, gap: false };
+    if let Err(error) = runner.ingest_events(&session.reference, batch).await {
+        tracing::debug!(target: "antigravity", session = %session.reference, error,
+            "live frames of a turn weren't taken");
+    }
+}
+
 /// Stop the agent's turn from inside one of its model requests, and wait until it is over.
 async fn end_turn(turn: &Turn) {
     let _ = turn.interrupt().await;
@@ -1474,8 +1508,11 @@ async fn end_turn(turn: &Turn) {
     }
 }
 
+/// Whether step `row` stores a prompt with the words `text`. A message of photos alone has no
+/// words, and its step no text part.
 pub(super) fn matches_prompt(row: &Value, text: &str) -> bool {
-    row["kind"] == "prompt" && row["parts"][0]["text"] == text
+    let stored = row["parts"][0]["text"].as_str().unwrap_or_default();
+    row["kind"] == "prompt" && stored == text
 }
 
 impl AntigravityHost {
@@ -1597,7 +1634,7 @@ fn live_event(names: &StepNames, update: &Value, thinking: bool) -> Option<Value
                 }
                 ("reasoning_delta", thinking::PART)
             } else {
-                ("text_delta", "0")
+                ("text_delta", blocks::WORDS)
             };
             Some(
                 json!({"type":event_type,"mid":mid,"part":part,"delta":update["content"]["text"].as_str()?}),
@@ -1716,6 +1753,18 @@ mod tests {
         assert!(shown.steps.is_empty());
         assert!(shown.missing(7, "Never sent.", "", start));
         assert!(!shown.missing(7, "Never sent.", "", start + LAST_WORDS_WAIT));
+    }
+
+    #[test]
+    fn antigravity_a_photo_without_words_lands_on_a_step_without_words() {
+        let step = |kind: &str, parts: Value| json!({"kind": kind, "parts": parts});
+        let photo = json!({"inlineData": {"mimeType": "image/png", "data": "AA=="}});
+        let words = json!({"text": "Look."});
+        assert!(matches_prompt(&step("prompt", json!([])), ""));
+        assert!(matches_prompt(&step("prompt", json!([photo])), ""));
+        assert!(!matches_prompt(&step("prompt", json!([words, photo])), ""));
+        assert!(!matches_prompt(&step("prompt", json!([photo])), "Look."));
+        assert!(!matches_prompt(&step("model", json!([])), ""));
     }
 
     /// The agent names a step by its number alone in every conversation. Readers get the words

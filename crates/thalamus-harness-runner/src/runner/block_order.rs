@@ -22,6 +22,8 @@ pub(super) struct Block {
     pub kind: &'static str,
     pub call: Option<String>,
     pub name: Option<String>,
+    /// The part that the block's live deltas name, where that isn't the block's position.
+    pub delta_part: Option<String>,
     words: Option<String>,
 }
 
@@ -62,6 +64,7 @@ impl Block {
             kind,
             call: tool_field("tool_call_id"),
             name: tool_field("name"),
+            delta_part: start["delta_part"].as_str().map(str::to_owned),
             words: None,
         }
     }
@@ -155,6 +158,7 @@ pub(super) fn stored(profile: &str, message: &Value) -> Result<Stored, display::
                 kind,
                 call,
                 name,
+                delta_part: None,
                 words,
             },
         ));
@@ -183,6 +187,7 @@ impl WindowBlocks {
                                 kind: block_kinds::OTHER,
                                 call: None,
                                 name: None,
+                                delta_part: None,
                                 words: None,
                             },
                         )

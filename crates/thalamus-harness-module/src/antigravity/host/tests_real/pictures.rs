@@ -11,6 +11,8 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cortexkit_role_llm_runner::content_digest::{content_digest, sha256_hex};
 use subc_protocol::FrameType;
 
+mod alone;
+
 const README: &str = include_str!("../../../../test-vectors/antigravity-pictures-v1/README.md");
 const RED: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGO4IycHRAwQCgAhpgRhTxp8CQAAAABJRU5ErkJggg==";
 const BLUE: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGOQk7sDRAwQCgAbtgRhi9/FKQAAAABJRU5ErkJggg==";

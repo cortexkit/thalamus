@@ -311,7 +311,8 @@ pub fn pair(items: &[Value], all: &[Step]) -> Result<Option<Pairing>, String> {
 /// that part, in order: each text after the stored texts, each image after the stored
 /// files, each call after the stored calls. A prompt's text carries the agent's wrapper,
 /// so it must hold the stored text; a reply's text must equal it. A message's pictures follow
-/// its text, and the step can hold them outside its body.
+/// its text, and the step can hold them outside its body. Pictures sent without words have the
+/// wrapper too, which is then no part of the step.
 fn paired_parts(item: &Value, kind: &str, step: &Step) -> Result<Vec<Option<String>>, String> {
     let stored = stored_parts(&step.body);
     let first = parts(&step.body)
@@ -328,9 +329,21 @@ fn paired_parts(item: &Value, kind: &str, step: &Step) -> Result<Vec<Option<Stri
     let mut calls = stored
         .iter()
         .filter(|part| matches!(part, Stored::Call { .. }));
+    let has_pictures = !step.pictures.is_empty()
+        || stored
+            .iter()
+            .any(|part| matches!(part, Stored::File { .. }));
+    let has_words = stored
+        .iter()
+        .any(|part| matches!(part, Stored::Text { .. }));
+    let mut wrapper = kind == "prompt" && has_pictures && !has_words;
     let mut paired = Vec::new();
     for part in parts(item) {
         if let Some(text) = part["text"].as_str().filter(|text| !text.is_empty()) {
+            if std::mem::take(&mut wrapper) {
+                paired.push(None);
+                continue;
+            }
             let Some(Stored::Text { id, text: stored }) = texts.next() else {
                 return Err("the item has more texts than the step".into());
             };
@@ -624,6 +637,8 @@ fn rendered_entry(
     };
     let reply = item["role"] == "model";
     let mut kept = Vec::with_capacity(known.len());
+    // Whether a stored part of the message stays, and not just the agent's wrapper.
+    let mut stays = known.iter().all(Option::is_none);
     let mut prefixed = HashSet::new();
     let mut first_call_dropped = false;
     let mut calls_seen = 0;
@@ -641,6 +656,7 @@ fn rendered_entry(
             uploads.extend(pictures::upload(part));
             continue;
         }
+        stays = true;
         match parts.get(id.as_str()) {
             None => kept.push(part.clone()),
             Some(plan_part) => kept.push(
@@ -649,7 +665,7 @@ fn rendered_entry(
             ),
         }
     }
-    if kept.is_empty() {
+    if kept.is_empty() || (!reply && !stays) {
         return Ok(None);
     }
     // Google signs only the first call of a parallel step; with it left out, the first

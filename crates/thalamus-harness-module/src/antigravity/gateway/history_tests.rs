@@ -905,3 +905,43 @@ fn a_returned_chat_s_plan_names_the_steps_of_its_new_conversation() {
         .is_err());
     }
 }
+
+/// The agent wraps a picture without words as it does a text. The wrapper stands for no part of
+/// the step, and goes with the picture when a view leaves that out.
+#[test]
+fn a_photo_without_words_pairs_with_its_step_and_takes_no_number() {
+    let photo = json!({"inlineData": {"mimeType": "image/png", "data": "AA=="}});
+    let wrapped = json!({"role": "user", "parts": [
+        {"text": "<USER_REQUEST>\n\n</USER_REQUEST>"}, photo]});
+    // A new picture is a file that the step names outside its body.
+    let mut new = step(0, "prompt", "user", json!([]));
+    new.pictures = vec![Mark {
+        line: None,
+        file: Some("file:///a.png".into()),
+        sent: true,
+    }];
+    let moved = step(0, "prompt", "user", json!([photo]));
+    for stored in [new, moved] {
+        let paired = pair(std::slice::from_ref(&wrapped), &[stored])
+            .unwrap()
+            .unwrap();
+        let Known::Entry { parts, .. } = &paired.known[0] else {
+            panic!("{paired:?}");
+        };
+        assert_eq!(*parts, [None, Some("0".to_owned())]);
+        let sent = |plan: &HostPlan| {
+            let items = std::slice::from_ref(&wrapped);
+            let unsent = HashSet::new();
+            render(items, &paired.known, &unsent, plan, EPOCH, &Notes::new()).unwrap()
+        };
+        let keep = json!([{"item": "entry", "ordinal": 1, "mid": "step-0",
+            "parts": [{"id": "0", "tag": 4, "prefix": true}]}]);
+        let kept = plan(keep.clone(), json!({}), Some("step-0"));
+        assert_eq!(sent(&kept), [wrapped.clone()]);
+        let dropped = plan(keep, json!({"step-0": ["0"]}), Some("step-0"));
+        assert!(sent(&dropped).is_empty(), "an empty message goes out");
+    }
+    // A text the step doesn't hold is still an error where the step has no picture.
+    let bare = step(0, "prompt", "user", json!([]));
+    assert!(pair(std::slice::from_ref(&wrapped), &[bare]).is_err());
+}

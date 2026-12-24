@@ -1358,6 +1358,8 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     // records each when it takes the step in, and reads name them from there
     // (`runner::step_pictures`).
     groups::ATTACHMENTS,
+    // Pictures sent without words go to the agent alone, and it stores a prompt without text.
+    groups::MEDIA_ONLY_SEND,
     groups::MEDIA_REFS,
     groups::TOOL_MEDIA_REFS,
 ];
@@ -1458,9 +1460,9 @@ pub fn declared_host_groups(harness: &str) -> Vec<&'static str> {
 // skipping a position. The ordered lane sends words only once every block up to theirs has
 // started, so one missing start holds back all later words until the whole reply is
 // stored, and readers see the reply arrive in one piece. The module's
-// `the_ordered_feed_keeps` tests check this on real OpenCode 2, Pi and Claude Code, and
-// `subscribe/ordered.rs` logs each reply whose words were held for long. Antigravity can't
-// order its frames and is left out in `block_order_declared`.
+// `the_ordered_feed_keeps` tests check this on real OpenCode 2, Pi and Claude Code, the
+// `ordered_feed` tests on real Antigravity, and `subscribe/ordered.rs` logs each reply whose
+// words were held for long.
 const DECLARE_BLOCK_ORDER: bool = true;
 
 fn declare_block_order() -> bool {
@@ -1472,7 +1474,11 @@ fn declare_block_order() -> bool {
 }
 
 fn block_order_declared(harness: &str, enabled: bool) -> bool {
-    if !enabled || !matches!(harness, host::OPENCODE2 | host::PI | host::CLAUDE_CODE) {
+    let announces = matches!(
+        harness,
+        host::OPENCODE2 | host::PI | host::CLAUDE_CODE | host::ANTIGRAVITY
+    );
+    if !enabled || !announces {
         return false;
     }
     let groups = groups_for_harness(harness);

@@ -1,5 +1,6 @@
 //! One sealed ACP process and one agent-owned step journal per runner session.
 
+mod blocks;
 #[cfg(all(
     test,
     feature = "test-support",
@@ -117,6 +118,8 @@ struct Session {
     streaming: AtomicI64,
     /// The newest reply left out because the agent threw it away.
     discarded: AtomicI64,
+    /// The blocks announced to ordered readers for the replies that aren't indexed yet.
+    blocks: Mutex<blocks::Blocks>,
     notes: notes::Notes,
 }
 
@@ -1504,6 +1507,7 @@ impl Host for AntigravityHost {
                 answers: Mutex::default(),
                 streaming: AtomicI64::new(-1),
                 discarded: AtomicI64::new(-1),
+                blocks: Mutex::default(),
                 notes: Default::default(),
             });
             self.sessions
