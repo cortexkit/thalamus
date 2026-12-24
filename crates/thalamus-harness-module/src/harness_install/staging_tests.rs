@@ -527,7 +527,7 @@ async fn artifact_staging_rejects_archive_entries_that_are_unsafe_or_incomplete(
         ("../escape", "not a safe relative"),
         ("/escape", "not a safe relative"),
         ("package\\escape", "not a safe relative"),
-        ("package/CON.txt", "not a portable tar path"),
+        ("package/CON.txt", "not a portable path"),
     ] {
         let mut tar = valid.clone();
         tar_member(&mut tar, name, EntryType::Regular, b"not allowed");
@@ -846,11 +846,11 @@ async fn artifact_staging_total_deadline_wins_even_with_periodic_body_bytes() {
     rig.old_selection();
     let (mut socket, mut progress, pending) = stalled(&rig).await;
     socket
-        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\na")
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\na")
         .await
         .unwrap();
     progress.wait_for(|p| p.received_bytes == 1).await.unwrap();
-    for expected in 2..=18 {
+    for expected in 2..=144 {
         time::advance(Duration::from_secs(50)).await;
         socket.write_all(b"b").await.unwrap();
         progress
@@ -861,12 +861,12 @@ async fn artifact_staging_total_deadline_wins_even_with_periodic_body_bytes() {
     time::advance(Duration::from_secs(49)).await;
     assert!(!pending.is_finished());
     time::advance(Duration::from_millis(1001)).await;
-    fail(pending.await.unwrap(), "did not complete within 15 minutes");
+    fail(pending.await.unwrap(), "did not complete within 2 hours");
     assert_eq!(
         *progress.borrow(),
         DownloadProgress {
-            received_bytes: 18,
-            total_bytes: Some(100)
+            received_bytes: 144,
+            total_bytes: Some(200)
         }
     );
     rig.assert_unchanged();
@@ -900,7 +900,7 @@ async fn artifact_staging_refuses_nonliteral_hosts_before_any_transfer() {
         let mut progress = Vec::new();
         fail(
             job.download_for(platform, |p| progress.push(p)).await,
-            "literal 127.0.0.1 or [::1]",
+            "not its publisher's",
         );
         assert_eq!(progress, [DownloadProgress::default()]);
         rig.assert_unchanged();
