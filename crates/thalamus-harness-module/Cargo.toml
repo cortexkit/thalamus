@@ -104,6 +104,8 @@ hyper-rustls = { workspace = true }
 rustls = { workspace = true }
 # Cloud Code answers Antigravity's native requests gzip-encoded, as the agent's client asks.
 flate2 = "1"
+# Google publishes the Windows build of its agent as a zip.
+zip = { version = "6", default-features = false, features = ["deflate-flate2"] }
 tar = { version = "0.4", default-features = false }
 unicode-normalization = "0.1"
 caseless = "0.2"

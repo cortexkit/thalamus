@@ -4,13 +4,12 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use cortexkit_trust::VerifiedKeyList;
 use jiff::Timestamp;
 
 use super::{
     envelope::{VerifiedEnvelope, MAX_ENVELOPE_BYTES},
     high_water::{read_file, replace_file, Watermark, CACHE_FILE},
-    DefaultRefusal, Document, EligibleDefault, Harness, Label,
+    DefaultRefusal, Document, EligibleDefault, Harness, Label, Trust,
 };
 
 #[derive(Debug)]
@@ -66,7 +65,7 @@ impl ListState {
     /// Reads the standalone files in an existing data directory. Production provides no bundle.
     pub fn open(
         data_dir: &Path,
-        trust: Option<&VerifiedKeyList>,
+        trust: Option<&Trust>,
         now: Timestamp,
         bundled_test_envelope: Option<&[u8]>,
     ) -> Self {
@@ -99,7 +98,7 @@ impl ListState {
     pub fn accept(
         &mut self,
         bytes: &[u8],
-        trust: Option<&VerifiedKeyList>,
+        trust: Option<&Trust>,
         now: Timestamp,
     ) -> Result<u64, ListError> {
         self.consider(bytes, trust, now, Source::Fetch)
@@ -114,7 +113,7 @@ impl ListState {
     /// Recheck the list without network or writes; this also handles a 304 response.
     pub fn revalidate(
         &self,
-        trust: Option<&VerifiedKeyList>,
+        trust: Option<&Trust>,
         now: Timestamp,
     ) -> Result<Option<u64>, ListError> {
         Ok(self.current(trust, now)?.map(Document::seq))
@@ -124,7 +123,7 @@ impl ListState {
         &self,
         harness: Harness,
         version: &str,
-        trust: Option<&VerifiedKeyList>,
+        trust: Option<&Trust>,
         now: Timestamp,
     ) -> Label<'_> {
         self.current(trust, now)
@@ -139,7 +138,7 @@ impl ListState {
         &self,
         harness: Harness,
         platform: &str,
-        trust: Option<&VerifiedKeyList>,
+        trust: Option<&Trust>,
         now: Timestamp,
     ) -> Result<EligibleDefault<'_>, DefaultRefusal> {
         self.current(trust, now)
@@ -156,7 +155,7 @@ impl ListState {
         harness: Harness,
         platform: &str,
         probed: Option<&str>,
-        trust: Option<&VerifiedKeyList>,
+        trust: Option<&Trust>,
         now: Timestamp,
     ) -> Option<bool> {
         self.current(trust, now)
@@ -166,17 +165,13 @@ impl ListState {
     }
 
     /// Keep a validated document while doing async work without holding the list lock.
-    pub(crate) fn snapshot(
-        &self,
-        trust: Option<&VerifiedKeyList>,
-        now: Timestamp,
-    ) -> Option<Document> {
+    pub(crate) fn snapshot(&self, trust: Option<&Trust>, now: Timestamp) -> Option<Document> {
         self.current(trust, now).ok().flatten().cloned()
     }
 
     fn current(
         &self,
-        trust: Option<&VerifiedKeyList>,
+        trust: Option<&Trust>,
         now: Timestamp,
     ) -> Result<Option<&Document>, ListError> {
         let Some(list) = self.held()? else {
@@ -230,7 +225,7 @@ impl ListState {
     fn consider(
         &mut self,
         bytes: &[u8],
-        trust: Option<&VerifiedKeyList>,
+        trust: Option<&Trust>,
         now: Timestamp,
         source: Source,
     ) -> Result<u64, ListError> {
@@ -241,7 +236,7 @@ impl ListState {
     fn consider_inner(
         &mut self,
         bytes: &[u8],
-        trust: Option<&VerifiedKeyList>,
+        trust: Option<&Trust>,
         now: Timestamp,
         source: Source,
     ) -> Result<u64, ListError> {

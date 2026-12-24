@@ -3,6 +3,8 @@
 
 mod operations;
 mod probes;
+#[cfg(test)]
+mod public_list_tests;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod tests;
 mod wire_request;
@@ -26,7 +28,9 @@ use crate::{
     harness_install::{
         ArtifactPlatform, DownloadProgress, FailureCause, InstallStore, JobState, VersionPin,
     },
-    harness_versions::{Document, Harness, Label, ListClient, ListError, ListState},
+    harness_versions::{
+        Document, Harness, Label, ListClient, ListEndpoint, ListError, ListState, Trust,
+    },
 };
 
 pub use operations::{decode_mutation, Reply};
@@ -196,15 +200,34 @@ impl SearchEnvironment {
 }
 
 impl StatusReader {
-    /// Management starts without a trust source, bundled list, or refresh endpoint.
-    pub(crate) fn unconfigured(root: PathBuf) -> Self {
+    /// A reader for `root` that uses the version list the module stored there, and fetches none.
+    pub(crate) fn stored(root: PathBuf) -> Self {
+        Self::with_list(root, |_| ())
+    }
+
+    /// The module's own reader, which also keeps the list fresh. Needs a Tokio runtime.
+    pub(crate) fn refreshing(root: PathBuf) -> Self {
+        Self::with_list(root, |list| {
+            if let Err(why) = list.start(ListEndpoint::public()) {
+                tracing::warn!(reason = %why, "the harness version list can't be refreshed");
+            }
+        })
+    }
+
+    fn with_list(root: PathBuf, start: impl FnOnce(&mut ListClient)) -> Self {
         // The way to the data folder may lead through links, such as `/home` on some Linux
         // systems. They are resolved here, once; below it the installer refuses any link.
         #[cfg(unix)]
         let root = root.canonicalize().unwrap_or(root);
-        let list = ListState::open(&root, None, Timestamp::now(), None);
-        let list = Arc::new(ListClient::new(list, || (None, Timestamp::now())));
-        Self::new(root.clone(), InstallStore::new(root), list)
+        let trust = Trust::of_this_build(&root).map(Arc::new);
+        let list = ListState::open(&root, trust.as_deref(), Timestamp::now(), None);
+        let folder = root.clone();
+        let mut list = ListClient::new(list, move || {
+            let trust = Trust::of_this_build(&folder).map(Arc::new);
+            (trust, Timestamp::now())
+        });
+        start(&mut list);
+        Self::new(root.clone(), InstallStore::new(root), Arc::new(list))
     }
 
     pub fn new(root: PathBuf, store: InstallStore, list: Arc<ListClient>) -> Self {
@@ -512,8 +535,14 @@ struct CurrentList<'a> {
 
 impl<'a> CurrentList<'a> {
     fn label(&self, harness: Harness, version: &str) -> Label<'a> {
-        self.document.map_or(Label::NotVerifiedYet, |doc| {
+        let label = self.document.map_or(Label::NotVerifiedYet, |doc| {
             doc.label(harness, version, self.now)
-        })
+        });
+        match label {
+            Label::NotVerifiedYet if harness.too_old(version) => Label::KnownBroken {
+                reason: "It is too old for CortexKit.",
+            },
+            label => label,
+        }
     }
 }

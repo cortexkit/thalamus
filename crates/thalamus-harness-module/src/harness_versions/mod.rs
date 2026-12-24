@@ -1,15 +1,18 @@
-//! Probe syntax, signed version-list state, and optional loopback refresh, independent of host launch.
+//! Probe syntax, signed version-list state and its refresh, independent of host launch.
 
 mod client;
 mod document;
 mod envelope;
 mod high_water;
 mod list;
+mod trust;
 mod version;
 
 pub use client::{ListClient, ListEndpoint};
+pub(crate) use document::accepted_artifacts;
 pub use document::{Artifact, DefaultRefusal, Document, EligibleDefault, HARNESS_LIST_LEVEL};
 pub use list::{ListError, ListState};
+pub use trust::Trust;
 pub use version::{
     compare_versions, parse_claude_code_version_output, parse_opencode_version_output,
     parse_pi_version_output, safe_version_component, valid_version_token, ProbeVersionError,
@@ -43,6 +46,18 @@ impl Harness {
             Self::OpenCode => &["apikey:opencode-zen"],
             Self::Pi => &[],
         }
+    }
+
+    /// Whether `version` is older than any this build was made to work with. No list is needed
+    /// to know that, and no list says so of every version ever published.
+    pub fn too_old(self, version: &str) -> bool {
+        let oldest = match self {
+            Self::ClaudeCode => "2.1.330",
+            Self::Antigravity => "1.5.29",
+            // Found only where the deployment file names them, with their version.
+            Self::OpenCode | Self::Pi => return false,
+        };
+        compare_versions(version, oldest) == Some(std::cmp::Ordering::Less)
     }
 
     fn managed(self) -> bool {

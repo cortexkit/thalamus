@@ -94,7 +94,7 @@ impl Daemon {
         signal: Arc<Upgrade>,
         serving: watch::Sender<Serving>,
     ) -> (Control<'_>, DuplexStream) {
-        let management = harness_ops::StatusReader::unconfigured(
+        let management = harness_ops::StatusReader::stored(
             self.deployment.parent().unwrap().canonicalize().unwrap(),
         );
         self.running_with_management(signal, serving, Arc::new(management))

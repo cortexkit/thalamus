@@ -2,20 +2,26 @@ use std::{fs::File, time::Duration};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Empty};
-use hyper::{header, Request, StatusCode, Uri};
+use hyper::{body::Incoming, header, Request, Response, StatusCode, Uri};
 use hyper_rustls::HttpsConnectorBuilder;
-use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+use hyper_util::{
+    client::legacy::{connect::Connect, Client},
+    rt::TokioExecutor,
+};
 use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncSeekExt, AsyncWriteExt},
     time::{timeout_at, Instant},
 };
 
-use super::{ErrorCode, FailureCause, InstallError, Result};
+use super::{DiscoverableHarness, ErrorCode, FailureCause, InstallError, Result};
 
 const HEADERS: Duration = Duration::from_secs(30);
 const IDLE: Duration = Duration::from_secs(60);
-const TOTAL: Duration = Duration::from_secs(15 * 60);
+/// Long enough for some 200 MB over a slow line. A line that sends nothing ends sooner.
+const TOTAL: Duration = Duration::from_secs(2 * 60 * 60);
+/// More than any program needs. Holds for a list that names no size.
+const MOST_BYTES: u64 = 1 << 30;
 
 /// A point-in-time count for a running or failed download. The caller retains the last
 /// report with the job; the download never waits for a status reader.
@@ -25,6 +31,110 @@ pub struct DownloadProgress {
     pub total_bytes: Option<u64>,
 }
 
+/// Where a program is fetched from.
+pub(super) struct Source {
+    uri: Uri,
+    /// The hosts to which the publisher may send a request on, once.
+    sends_to: &'static [&'static str],
+}
+
+/// A place in which a publisher keeps its programs.
+struct Place {
+    harness: DiscoverableHarness,
+    prefix: &'static str,
+    sends_to: &'static [&'static str],
+}
+
+const PLACES: &[Place] = &[
+    Place {
+        harness: DiscoverableHarness::ClaudeCode,
+        prefix: "https://registry.npmjs.org/@anthropic-ai/",
+        sends_to: &[],
+    },
+    Place {
+        harness: DiscoverableHarness::Antigravity,
+        prefix: "https://github.com/google-antigravity/antigravity-cli/releases/download/",
+        sends_to: &["release-assets.githubusercontent.com"],
+    },
+    Place {
+        harness: DiscoverableHarness::Antigravity,
+        prefix: "https://storage.googleapis.com/antigravity-public/antigravity-cli/",
+        sends_to: &[],
+    },
+];
+
+/// Where the list's `url` for `harness` is fetched. The list also names the file's digest;
+/// this holds a mistake in the list to the publishers' own places.
+pub(super) fn source(harness: DiscoverableHarness, url: &str) -> Result<Source> {
+    #[cfg(test)]
+    if let Ok(uri) = loopback_uri(url) {
+        return Ok(Source { uri, sends_to: &[] });
+    }
+    let place = PLACES.iter().find(|place| {
+        let path = url
+            .strip_prefix(place.prefix)
+            .filter(|_| place.harness == harness);
+        path.is_some_and(|path| {
+            // No other place under that address, however it is written.
+            path.bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_./".contains(&byte))
+                && !path.split('/').any(|part| matches!(part, "" | "." | ".."))
+        })
+    });
+    let place = place.ok_or_else(|| failed("artifact URL is not its publisher's"))?;
+    let uri = url
+        .parse()
+        .map_err(|why| failed(format!("invalid artifact URL: {why}")))?;
+    Ok(Source {
+        uri,
+        sends_to: place.sends_to,
+    })
+}
+
+impl Source {
+    /// The address that `reply`, a redirect, sends a request on to.
+    fn sent_on(&self, reply: &Response<Incoming>) -> Option<Uri> {
+        let to = reply.headers().get(header::LOCATION)?.to_str().ok()?;
+        let to: Uri = to.parse().ok()?;
+        // The whole authority, so neither a port nor a user name comes along.
+        let known = self.sends_to.contains(&to.authority()?.as_str());
+        (known && to.scheme() == self.uri.scheme()).then_some(to)
+    }
+
+    async fn request<C>(&self, client: &Client<C, Empty<Bytes>>) -> Result<Response<Incoming>>
+    where
+        C: Connect + Clone + Send + Sync + 'static,
+    {
+        let get = async |uri: Uri| {
+            let request = Request::get(uri)
+                .header(header::CONNECTION, "close")
+                .header(
+                    header::USER_AGENT,
+                    concat!("ck-thalamus-harness/", env!("CARGO_PKG_VERSION")),
+                )
+                .body(Empty::new())
+                .map_err(|why| failed(why.to_string()))?;
+            let reply = client.request(request).await;
+            reply.map_err(|why| failed(format!("artifact request failed: {why}")))
+        };
+        let reply = get(self.uri.clone()).await?;
+        match self.sent_on(&reply) {
+            Some(to) => get(to).await,
+            None => Ok(reply),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn sending_to(uri: Uri, hosts: &'static [&'static str]) -> Self {
+        Self {
+            uri,
+            sends_to: hosts,
+        }
+    }
+}
+
+/// A stand-in for the publisher at one of the two literal loopback addresses.
+#[cfg(test)]
 pub(super) fn loopback_uri(url: &str) -> Result<Uri> {
     if url.contains('#') {
         return Err(failed("artifact URL may not have a fragment"));
@@ -62,7 +172,7 @@ pub(super) fn loopback_uri(url: &str) -> Result<Uri> {
 }
 
 pub(super) async fn verified(
-    uri: Uri,
+    source: Source,
     file: File,
     sha256: &str,
     // The size the signed list names, when it names one.
@@ -73,21 +183,12 @@ pub(super) async fn verified(
     let headers = start + HEADERS;
     let total = start + TOTAL;
     let mut builder = Client::builder(TokioExecutor::new());
-    // The connector is direct, with no proxy, retry, redirect or cache layer.
+    // The connector is direct, with no proxy, retry or cache layer.
     builder
         .retry_canceled_requests(false)
         .pool_max_idle_per_host(0);
-    let use_tls = uri.scheme_str() == Some("https");
-    let request = Request::get(uri)
-        .header(header::CONNECTION, "close")
-        .header(
-            header::USER_AGENT,
-            concat!("ck-thalamus-harness/", env!("CARGO_PKG_VERSION")),
-        )
-        .body(Empty::<Bytes>::new())
-        .map_err(|why| failed(why.to_string()))?;
     let response = timeout_at(headers, async {
-        let response = if use_tls {
+        if source.uri.scheme_str() == Some("https") {
             let tls = tokio::task::spawn_blocking(crate::upstream_tls::config)
                 .await
                 .map_err(|why| failed(format!("cannot prepare artifact TLS: {why}")))?
@@ -97,11 +198,10 @@ pub(super) async fn verified(
                 .https_only()
                 .enable_http1()
                 .build();
-            builder.build(connector).request(request).await
+            source.request(&builder.build(connector)).await
         } else {
-            builder.build_http().request(request).await
-        };
-        response.map_err(|why| failed(format!("artifact request failed: {why}")))
+            source.request(&builder.build_http()).await
+        }
     })
     .await
     .map_err(|_| failed("artifact response headers did not arrive within 30 seconds"))??;
@@ -128,7 +228,8 @@ pub(super) async fn verified(
     if progress.total_bytes.is_some() {
         report(progress);
     }
-    let too_long = |length: u64| size.is_some_and(|size| length > size);
+    let most = size.unwrap_or(MOST_BYTES).min(MOST_BYTES);
+    let too_long = |length: u64| length > most;
     if progress.total_bytes.is_some_and(too_long) {
         return Err(longer_than_listed());
     }
@@ -189,7 +290,7 @@ pub(super) async fn verified(
 }
 
 fn total_deadline() -> InstallError {
-    failed("artifact download did not complete within 15 minutes")
+    failed("artifact download did not complete within 2 hours")
 }
 
 fn body_deadline(idle: Instant, total: Instant) -> InstallError {
@@ -201,7 +302,7 @@ fn body_deadline(idle: Instant, total: Instant) -> InstallError {
 }
 
 fn longer_than_listed() -> InstallError {
-    failed("artifact body is longer than the size in the list")
+    failed("artifact body is longer than the size it may have")
         .because(FailureCause::ChecksumMismatch)
 }
 

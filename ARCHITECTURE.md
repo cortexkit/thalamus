@@ -109,9 +109,14 @@ The module:
   and whether its provider checks earlier reasoning against everything sent before it,
   so that reasoning must be left out once that earlier part changes;
 - serves operator operations that say which harnesses are available (`harness.status`) and
-  install or remove private copies of Claude Code and Antigravity. No session uses such a
-  copy yet: a launch still runs what `config.json` names, and the module isn't given the
-  signed version list from which the operations install.
+  install or remove private copies of Claude Code and Antigravity. A launch runs what
+  `config.json` names, else the person's own copy, else the private one. Which version is
+  installed, and from where, comes from a signed list that the module fetches about once an
+  hour from `models.cortexkit.io` (`src/harness_versions/`). The build carries the one key
+  that may sign it. Once the computer has accepted the fleet's own signed list of keys, that
+  key counts for nothing, for good. Programs come only from their publishers' own places
+  (Claude Code's npm packages, Google's releases of its agent) and are checked against the
+  size and SHA-256 in the list before anything is unpacked.
 
 Spending limits join routing, the runner and the Spending Tracker's `budget/v1` service.
 Routing can attach a budget hold to a pay-per-use run, and the runner checks later main

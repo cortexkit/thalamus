@@ -115,7 +115,7 @@ async fn round_trip(
     result.unwrap().1
 }
 
-fn local_client(state: ListState, trust: VerifiedKeyList) -> ListClient {
+fn local_client(state: ListState, trust: Trust) -> ListClient {
     let trust = Arc::new(trust);
     ListClient::new(state, move || (Some(trust.clone()), now()))
 }
@@ -354,7 +354,9 @@ async fn refresh_is_opt_in_deadline_bounded_and_does_not_block_local_reads() {
         "stalled socket should close"
     );
     assert!(!dir.path().join(CACHE_FILE).exists());
-    time::advance(started + Duration::from_secs(66 * 60) - time::Instant::now()).await;
+    // The attempt failed, so the next one doesn't wait for the hourly one.
+    peer.assert_no_connection();
+    time::advance(started + FIRST_RETRY - time::Instant::now()).await;
     let (request, second) = peer.request().await;
     assert_get(&request, None);
     reply(second, "200 OK", "", BUNDLE).await;
@@ -375,11 +377,19 @@ async fn periodic_deadline_is_between_54_and_66_minutes_from_attempt_start() {
     let started = time::Instant::now();
     // Even if post-response storage has taken a long time, the deadline uses the attempt start.
     time::advance(Duration::from_secs(2 * 3600)).await;
-    let delay = next_deadline(started) - started;
+    let hourly = Duration::from_secs(54 * 60)..=Duration::from_secs(66 * 60);
+    let delay = |failures| next_deadline(started, failures) - started;
     assert!(
-        (Duration::from_secs(54 * 60)..=Duration::from_secs(66 * 60)).contains(&delay),
-        "expected a 54–66 minute start-to-start interval, got {delay:?}"
+        hourly.contains(&delay(0)),
+        "expected a 54–66 minute start-to-start interval, got {:?}",
+        delay(0)
     );
+    // Without a network the first tries are close together, and never less than hourly.
+    let minutes: Vec<_> = (1..=6).map(|failed| delay(failed).as_secs() / 60).collect();
+    assert_eq!(minutes, [1, 2, 4, 8, 16, 32]);
+    for failures in [7, 40, u32::MAX] {
+        assert!(hourly.contains(&delay(failures)), "{failures}");
+    }
 }
 
 #[test]
@@ -480,6 +490,45 @@ async fn check_redirect_refusals() {
         original.assert_no_connection();
         target.assert_no_connection();
     }
+}
+
+/// Somebody who waits for an install doesn't wait for the next hourly attempt, and doesn't wait
+/// long for a server that says nothing.
+#[tokio::test(start_paused = true)]
+async fn a_wanted_list_is_fetched_at_once_and_waited_for_only_so_long() {
+    let dir = data_dir();
+    let trust = active();
+    let state = ListState::open(dir.path(), Some(&trust), now(), None);
+    let mut client = local_client(state, trust);
+    let wait = Duration::from_secs(20);
+    // One that never fetches has nothing to wait for.
+    client.fetch_now(wait).await;
+    let peer = Peer::new().await;
+    client.start(peer.endpoint()).unwrap();
+    let (_, socket) = peer.request().await;
+    reply(socket, "503 Service Unavailable", "", b"").await;
+    bounded(async {
+        while *client.shared.attempts.borrow() == 0 {
+            task::yield_now().await;
+        }
+    })
+    .await;
+    peer.assert_no_connection();
+
+    let begun = time::Instant::now();
+    let ((), ()) = tokio::join!(bounded(client.fetch_now(wait)), async {
+        let (_, socket) = peer.request().await;
+        reply(socket, "200 OK", "", BUNDLE).await;
+    });
+    assert_eq!(time::Instant::now(), begun);
+    assert_eq!(label(&client), "verified");
+
+    let ((), _silent) = tokio::join!(client.fetch_now(wait), async {
+        let silent = peer.request().await;
+        time::advance(wait).await;
+        silent
+    });
+    client.shutdown().await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]

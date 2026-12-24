@@ -3,15 +3,14 @@ use std::{
     time::Duration,
 };
 
-use cortexkit_trust::VerifiedKeyList;
 use jiff::Timestamp;
 use rand::Rng;
 use tokio::{
-    sync::{oneshot, watch},
+    sync::{oneshot, watch, Notify},
     task, time,
 };
 
-use super::ListState;
+use super::{ListState, Trust};
 
 mod http;
 pub use http::ListEndpoint;
@@ -20,13 +19,20 @@ use http::{Reply, Transport};
 // Measure from attempt start, including the time spent waiting for the response.
 const MIN_INTERVAL_SECS: u64 = 54 * 60;
 const MAX_INTERVAL_SECS: u64 = 66 * 60;
+/// After a failed attempt the next comes sooner, since a computer is often started before its
+/// network is there: after a minute, and after twice as long each time from then on.
+const FIRST_RETRY: Duration = Duration::from_secs(60);
 
-type Context = dyn Fn() -> (Option<Arc<VerifiedKeyList>>, Timestamp) + Send + Sync;
+type Context = dyn Fn() -> (Option<Arc<Trust>>, Timestamp) + Send + Sync;
 
 struct Shared {
     state: RwLock<ListState>,
     context: Box<Context>,
     accepted: watch::Sender<()>,
+    /// Asks for an attempt now.
+    wanted: Notify,
+    /// How many attempts have ended.
+    attempts: watch::Sender<u64>,
 }
 
 /// A local list reader with optional background refresh. Construction never starts a fetch.
@@ -46,23 +52,22 @@ impl ListClient {
     /// local reads and after a fetch completes. It must not wait on the network.
     pub fn new(
         state: ListState,
-        context: impl Fn() -> (Option<Arc<VerifiedKeyList>>, Timestamp) + Send + Sync + 'static,
+        context: impl Fn() -> (Option<Arc<Trust>>, Timestamp) + Send + Sync + 'static,
     ) -> Self {
         Self {
             shared: Arc::new(Shared {
                 state: RwLock::new(state),
                 context: Box::new(context),
                 accepted: watch::Sender::new(()),
+                wanted: Notify::new(),
+                attempts: watch::Sender::new(0),
             }),
             worker: None,
         }
     }
 
     /// Run a synchronous, local read. Copy out any needed values before returning.
-    pub fn read<T>(
-        &self,
-        read: impl FnOnce(&ListState, Option<&VerifiedKeyList>, Timestamp) -> T,
-    ) -> T {
+    pub fn read<T>(&self, read: impl FnOnce(&ListState, Option<&Trust>, Timestamp) -> T) -> T {
         let state = self.shared.state.read().expect("list state lock poisoned");
         let (trust, now) = (self.shared.context)();
         read(&state, trust.as_deref(), now)
@@ -94,6 +99,17 @@ impl ListClient {
         Ok(())
     }
 
+    /// Fetch the list now, for an answer that needs one, and wait for the attempt's end, for
+    /// at most `wait`. Does nothing for a reader that never fetches.
+    pub(crate) async fn fetch_now(&self, wait: Duration) {
+        if self.worker.is_none() {
+            return;
+        }
+        let mut attempts = self.shared.attempts.subscribe();
+        self.shared.wanted.notify_one();
+        let _ = time::timeout(wait, attempts.changed()).await;
+    }
+
     /// Cancel any in-flight request or scheduled wait and join the worker. A local list update
     /// already dispatched is allowed to finish. Dropping the client signals stop without joining.
     pub async fn shutdown(mut self) -> Result<(), task::JoinError> {
@@ -106,21 +122,35 @@ impl ListClient {
 }
 
 async fn refresh_loop(shared: Arc<Shared>, transport: Transport, mut stop: oneshot::Receiver<()>) {
+    let mut failures = 0;
     while let Some((started, result)) = refresh_once(&shared, &transport, &mut stop).await {
-        if let Err(why) = result {
-            tracing::warn!(reason = %why, "harness version list refresh failed");
+        match result {
+            Ok(()) => failures = 0,
+            Err(why) => {
+                tracing::warn!(reason = %why, "harness version list refresh failed");
+                failures += 1;
+            }
         }
+        shared.attempts.send_modify(|ended| *ended += 1);
         tokio::select! {
             biased;
             _ = &mut stop => return,
-            _ = time::sleep_until(next_deadline(started)) => (),
+            _ = shared.wanted.notified() => (),
+            _ = time::sleep_until(next_deadline(started, failures)) => (),
         }
     }
 }
 
-fn next_deadline(started: time::Instant) -> time::Instant {
-    let delay = rand::thread_rng().gen_range(MIN_INTERVAL_SECS..=MAX_INTERVAL_SECS);
-    started + Duration::from_secs(delay)
+fn next_deadline(started: time::Instant, failures: u32) -> time::Instant {
+    let regular = rand::thread_rng().gen_range(MIN_INTERVAL_SECS..=MAX_INTERVAL_SECS);
+    let regular = Duration::from_secs(regular);
+    let delay = match failures.checked_sub(1) {
+        Some(earlier) => FIRST_RETRY
+            .saturating_mul(1 << earlier.min(16))
+            .min(regular),
+        None => regular,
+    };
+    started + delay
 }
 
 async fn refresh_once(

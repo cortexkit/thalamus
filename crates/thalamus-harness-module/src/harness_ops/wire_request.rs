@@ -95,7 +95,7 @@ impl WireRequest {
 #[test]
 fn the_question_names_cortexkit_and_the_program() {
     let root = tempfile::tempdir().unwrap();
-    let reader = StatusReader::unconfigured(root.path().to_owned());
+    let reader = StatusReader::stored(root.path().to_owned());
     for (method, harness, summary) in [
         (INSTALL, "claude-code", "Install Claude Code for CortexKit"),
         (INSTALL, "antigravity", "Install Antigravity for CortexKit"),

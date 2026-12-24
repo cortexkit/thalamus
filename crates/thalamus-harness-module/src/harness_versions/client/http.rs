@@ -16,11 +16,20 @@ use crate::harness_versions::envelope::MAX_ENVELOPE_BYTES;
 const TIMEOUT: Duration = Duration::from_secs(60);
 const AGENT: &str = concat!("ck-thalamus-harness/", env!("CARGO_PKG_VERSION"));
 
-/// A list endpoint at one of the two literal loopback addresses.
+/// Where the signed list is fetched.
 #[derive(Clone, Debug)]
 pub struct ListEndpoint(Uri);
 
 impl ListEndpoint {
+    /// The list of every CortexKit computer.
+    pub fn public() -> Self {
+        Self(Uri::from_static(
+            "https://models.cortexkit.io/v1/harness-versions",
+        ))
+    }
+
+    /// A stand-in at one of the two literal loopback addresses.
+    #[cfg(test)]
     pub fn parse(url: &str) -> Result<Self, String> {
         if url.contains('#') {
             return Err("list endpoint URL may not have a fragment".into());

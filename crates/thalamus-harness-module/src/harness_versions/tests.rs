@@ -394,6 +394,8 @@ fn ineligible_defaults_do_not_fall_back_or_disable_another_harness() {
         (Antigravity, "linux-x64", "kind", "tgz"),
         (Antigravity, "linux-x64", "entry", "./antigravity"),
         (Antigravity, "win32-x64", "entry", "CLI_WINDOWS_X64.EXE"),
+        // A zip holds another entry than the bare program's name.
+        (Antigravity, "win32-x64", "kind", "zip"),
         (Antigravity, "win32-x64", "entry", "cli_windows_arm64.exe"),
         (Antigravity, "win32-x64", "entry", "../cli_windows_x64.exe"),
     ] {
@@ -460,4 +462,19 @@ fn update_availability_distinguishes_strictly_newer_from_false_and_absent() {
             .unwrap_err(),
         DefaultRefusal::NoList
     );
+}
+
+/// Windows has two builds of Antigravity: Google's own release and the one for the ACP registry.
+#[test]
+fn a_zip_from_google_is_eligible_on_windows() {
+    let now = stamp(ISSUED);
+    for platform in ["win32-x64", "win32-arm64"] {
+        let mut value = json_fixture();
+        let artifact = &mut value["harnesses"]["antigravity"]["versions"][0]["artifacts"][platform];
+        artifact["kind"] = json!("zip");
+        artifact["entry"] = json!("antigravity.exe");
+        let document = parse_changed(&value).unwrap();
+        let default = document.eligible_default(Harness::Antigravity, platform, now);
+        assert_eq!(default.unwrap().artifact.kind, "zip");
+    }
 }

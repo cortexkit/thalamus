@@ -257,24 +257,26 @@ impl Store {
                 })?)
             },
             |temporary| {
-                let _timing = super::WriterTiming::new("");
-                // Serialize the file writer with the same fenced writer used by sessions.
-                // A superseded module cannot replace a newer module's declaration.
-                Ok(self.db.with_conn_fenced(|_| {
-                    #[cfg(any(test, feature = "test-seams"))]
-                    let started = std::time::Instant::now();
-                    let directory = temporary.parent().expect("billing temporary directory");
-                    std::fs::rename(temporary, directory.join("roots.json"))
-                        .and_then(|()| thalamus_harness::files::sync_dir(directory))
-                        .map_err(|error| {
-                            rusqlite::Error::ToSqlConversionFailure(Box::new(error))
-                        })?;
-                    #[cfg(any(test, feature = "test-seams"))]
-                    {
-                        *billing.writer_hold.lock().unwrap() = started.elapsed();
-                    }
-                    Ok(())
-                })?)
+                let directory = temporary.parent().expect("billing temporary directory");
+                {
+                    let _timing = super::WriterTiming::new("");
+                    // Serialize the file writer with the same fenced writer used by sessions.
+                    // A superseded module cannot replace a newer module's declaration.
+                    self.db.with_conn_fenced(|_| {
+                        #[cfg(any(test, feature = "test-seams"))]
+                        let started = std::time::Instant::now();
+                        std::fs::rename(temporary, directory.join("roots.json")).map_err(
+                            |error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)),
+                        )?;
+                        #[cfg(any(test, feature = "test-seams"))]
+                        {
+                            *billing.writer_hold.lock().unwrap() = started.elapsed();
+                        }
+                        Ok(())
+                    })?;
+                }
+                // On a busy disk this takes seconds, in which no session could write.
+                Ok(thalamus_harness::files::sync_dir(directory)?)
             },
             done,
             required_return,

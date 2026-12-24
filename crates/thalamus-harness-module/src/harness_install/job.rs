@@ -383,7 +383,7 @@ impl InstallJob {
     ) -> Result<Self> {
         report(DownloadProgress::default());
         platform.check_artifact(self.harness, &self.target.artifact)?;
-        let uri = download::loopback_uri(&self.target.url)?;
+        let source = download::source(self.harness, &self.target.url)?;
         self.create_stage()?;
         self.scratch = Some(new_stage(
             &self.store.layout(self.harness),
@@ -393,7 +393,7 @@ impl InstallJob {
         let file = tempfile::tempfile_in(&folder)
             .map_err(|error| InstallError::io(ErrorCode::InstallFailed, &folder, error))?;
         let file = download::verified(
-            uri,
+            source,
             file,
             &self.target.artifact.sha256,
             self.target.bytes,
@@ -407,7 +407,11 @@ impl InstallJob {
             .map_err(|error| InstallError::new(ErrorCode::InstallFailed, error.to_string()))?
     }
 
-    fn unpack(&mut self, artifact: impl io::Read, platform: ArtifactPlatform) -> Result<()> {
+    fn unpack(
+        &mut self,
+        artifact: impl io::Read + io::Seek,
+        platform: ArtifactPlatform,
+    ) -> Result<()> {
         let stage = self.checked_stage(self.stage.as_ref())?;
         archive::extract(artifact, &stage, &self.target.artifact, || {
             self.checked_stage(self.stage.as_ref()).map(|_| ())

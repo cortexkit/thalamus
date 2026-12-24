@@ -6,6 +6,7 @@ use std::{
 use thalamus_harness_support::private_fs;
 
 use super::{ArtifactId, ErrorCode, Harness, InstallError, Result};
+use crate::harness_versions::accepted_artifacts;
 
 /// A platform key in the signed version list. Native staging chooses this from the build
 /// target, never from a caller's input or an artifact's name.
@@ -41,16 +42,8 @@ impl ArtifactPlatform {
     }
 
     pub(super) fn check_artifact(self, harness: Harness, artifact: &ArtifactId) -> Result<()> {
-        let expected = match (harness, self) {
-            (Harness::ClaudeCode, Self::Win32X64 | Self::Win32Arm64) => {
-                ("tgz", "package/claude.exe")
-            }
-            (Harness::ClaudeCode, _) => ("tgz", "package/claude"),
-            (Harness::Antigravity, Self::Win32X64) => ("file", "cli_windows_x64.exe"),
-            (Harness::Antigravity, Self::Win32Arm64) => ("file", "cli_windows_arm64.exe"),
-            (Harness::Antigravity, _) => ("tar.gz", "antigravity"),
-        };
-        if (artifact.kind.as_str(), artifact.entry.as_str()) != expected {
+        let accepted = accepted_artifacts(harness.into(), self.as_str());
+        if !accepted.contains(&(&*artifact.kind, &*artifact.entry)) {
             return Err(InstallError::new(
                 ErrorCode::InstallFailed,
                 format!(

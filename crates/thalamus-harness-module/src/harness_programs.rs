@@ -83,7 +83,7 @@ impl Programs {
     /// For tests that open a runner without a module around it.
     #[cfg(test)]
     pub(crate) fn stand_in(root: &Path) -> Arc<Self> {
-        Self::new(Arc::new(StatusReader::unconfigured(root.to_owned())))
+        Self::new(Arc::new(StatusReader::stored(root.to_owned())))
     }
 
     /// The module's data folder.
@@ -285,7 +285,7 @@ pub(crate) async fn release_when_gone(pin: VersionPin, folder: PathBuf) {
 /// Whether some copy of `harness` is on this computer, without starting it. For the doctor,
 /// which may not run programs, and so can't tell a working copy from a broken one.
 pub(crate) fn any_copy(root: &Path, harness: DiscoverableHarness) -> bool {
-    StatusReader::unconfigured(root.to_owned()).any_copy(harness)
+    StatusReader::stored(root.to_owned()).any_copy(harness)
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]

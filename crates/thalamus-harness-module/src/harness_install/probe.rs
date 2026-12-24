@@ -40,11 +40,6 @@ pub(crate) async fn status_reported(
     folder: &Path,
     node: Option<&Path>,
 ) -> Result<String> {
-    if cfg!(windows) && harness == ListedHarness::Antigravity {
-        return Err(failed(
-            "Antigravity --version has not been measured on Windows",
-        ));
-    }
     let executable = std::path::absolute(executable).map_err(process_error)?;
     let folder = std::path::absolute(folder).map_err(process_error)?;
     let node = node

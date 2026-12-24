@@ -634,7 +634,7 @@ async fn a_data_folder_behind_a_link_is_read_like_any_other() {
     // What an earlier start of the module left there.
     fixture::boot(&folder, &fixture::active());
 
-    let reader = StatusReader::unconfigured(temp.path().join("home/thalamus-harness"));
+    let reader = StatusReader::stored(temp.path().join("home/thalamus-harness"));
     assert_eq!(reader.root, folder);
     assert!(reader
         .list

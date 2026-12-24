@@ -1,4 +1,4 @@
-use std::{cmp::Ordering, path::Path};
+use std::{cmp::Ordering, path::Path, time::Duration};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -13,6 +13,9 @@ use crate::{
     harness_versions::{compare_versions, DefaultRefusal, Document, ListError},
     runner::Refusal,
 };
+
+/// How long an install waits for the version list when none is there.
+const LIST_WAIT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Serialize)]
 pub struct Reply<T> {
@@ -78,6 +81,7 @@ impl StatusReader {
             return Ok(Reply { result: row });
         }
 
+        let mut fetched = false;
         loop {
             let (document, now) = self.snapshot();
             let list = CurrentList {
@@ -143,6 +147,13 @@ impl StatusReader {
                     let platform = ArtifactPlatform::native().map_or("", ArtifactPlatform::as_str);
                     doc.eligible_default(harness.into(), platform, now)
                 });
+            // Right after the module's first start, or a start without a network, there is no
+            // list yet. The person is waiting for this install, so ask for it now.
+            if matches!(default, Err(DefaultRefusal::NoList)) && !fetched {
+                fetched = true;
+                self.list.fetch_now(LIST_WAIT).await;
+                continue;
+            }
             if row.state == State::Ready {
                 let installed = row
                     .version

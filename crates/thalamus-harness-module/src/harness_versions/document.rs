@@ -118,12 +118,11 @@ impl Document {
         if entry.min_level > HARNESS_LIST_LEVEL {
             return Err(DefaultRefusal::UpdateRequired);
         }
-        let (kind, path) =
-            accepted_artifact(harness, platform).ok_or(DefaultRefusal::UnsupportedPlatform)?;
+        let accepted = accepted_artifacts(harness, platform);
         let artifact = entry
             .artifacts
             .get(platform)
-            .filter(|artifact| artifact.kind == kind && artifact.entry == path)
+            .filter(|artifact| accepted.contains(&(&*artifact.kind, &*artifact.entry)))
             .ok_or(DefaultRefusal::UnsupportedPlatform)?;
         Ok(EligibleDefault {
             version: &entry.version,
@@ -326,17 +325,28 @@ impl fmt::Display for DefaultRefusal {
 
 impl std::error::Error for DefaultRefusal {}
 
-fn accepted_artifact(harness: Harness, platform: &str) -> Option<(&'static str, &'static str)> {
+/// The archives of `harness` for `platform` that this build can install, as the list's `kind` and
+/// `entry`.
+pub(crate) fn accepted_artifacts(
+    harness: Harness,
+    platform: &str,
+) -> &'static [(&'static str, &'static str)] {
     match (harness, platform) {
         (Harness::ClaudeCode, "darwin-arm64" | "linux-x64" | "linux-arm64") => {
-            Some(("tgz", "package/claude"))
+            &[("tgz", "package/claude")]
         }
-        (Harness::ClaudeCode, "win32-x64" | "win32-arm64") => Some(("tgz", "package/claude.exe")),
+        (Harness::ClaudeCode, "win32-x64" | "win32-arm64") => &[("tgz", "package/claude.exe")],
         (Harness::Antigravity, "darwin-arm64" | "linux-x64" | "linux-arm64") => {
-            Some(("tar.gz", "antigravity"))
+            &[("tar.gz", "antigravity")]
         }
-        (Harness::Antigravity, "win32-x64") => Some(("file", "cli_windows_x64.exe")),
-        (Harness::Antigravity, "win32-arm64") => Some(("file", "cli_windows_arm64.exe")),
-        _ => None,
+        // Google's own releases are zips, the ones for the ACP registry bare programs.
+        (Harness::Antigravity, "win32-x64") => {
+            &[("zip", "antigravity.exe"), ("file", "cli_windows_x64.exe")]
+        }
+        (Harness::Antigravity, "win32-arm64") => &[
+            ("zip", "antigravity.exe"),
+            ("file", "cli_windows_arm64.exe"),
+        ],
+        _ => &[],
     }
 }

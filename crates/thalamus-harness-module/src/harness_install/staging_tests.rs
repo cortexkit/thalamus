@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use cortexkit_trust::{TrustRoot, VerifiedKeyList};
+use cortexkit_trust::TrustRoot;
 use ed25519_dalek::{Signer, SigningKey};
 use flate2::{write::GzEncoder, Compression};
 use jiff::Timestamp;
@@ -26,7 +26,7 @@ use tokio::{
 use super::*;
 use crate::{
     harness_discovery::SelectionMode,
-    harness_versions::{Artifact, ListState},
+    harness_versions::{Artifact, ListState, Trust},
 };
 
 const CC: Harness = Harness::ClaudeCode;
@@ -278,7 +278,7 @@ fn signed(document: Value, domain: &[u8], key_id: &str, key: &SigningKey) -> Vec
 const ISSUED: &str = "2040-01-01T00:00:00Z";
 const EXPIRES: &str = "2040-01-02T00:00:00Z";
 
-fn fixture_trust(state: &str) -> VerifiedKeyList {
+fn fixture_trust(state: &str) -> Trust {
     let root = SigningKey::from_bytes(b"\x9d\x61\xb1\x9d\xef\xfd\x5a\x60\xba\x84\x4a\xf4\x92\xec\x2c\xc4\x44\x49\xc5\x69\x7b\x32\x69\x19\x70\x3b\xac\x03\x1c\xae\x7f\x60");
     let keys = signed(
         json!({
@@ -310,9 +310,7 @@ fn signed_list(seq: u64, harnesses: Value) -> Vec<u8> {
     )
 }
 
-fn sealed_list(
-    bodies: &BTreeMap<String, BTreeMap<String, Value>>,
-) -> (Timestamp, VerifiedKeyList, Vec<u8>) {
+fn sealed_list(bodies: &BTreeMap<String, BTreeMap<String, Value>>) -> (Timestamp, Trust, Vec<u8>) {
     let harnesses = bodies.iter().map(|(harness, artifacts)| {
         (harness.clone(), json!({"default":"2", "versions":[{"version":"2", "label":"verified", "artifacts":artifacts}]}))
     }).collect();
@@ -588,7 +586,7 @@ fn artifact_staging_interrupted_extraction_cleans_a_partially_written_tree() {
         b"second file",
     );
     let tar = tar_end(tar);
-    let result = archive::extract(tar.as_slice(), &root, &target.artifact, || {
+    let result = archive::extract(io::Cursor::new(tar), &root, &target.artifact, || {
         if root.join(ENTRY).exists() {
             Err(InstallError::new(
                 ErrorCode::InstallFailed,
@@ -621,6 +619,14 @@ impl<F: FnOnce()> io::Read for Interrupted<F> {
             between();
         }
         io::Read::read(&mut self.chunks[1], output)
+    }
+}
+
+impl<F> io::Seek for Interrupted<F> {
+    fn seek(&mut self, _: io::SeekFrom) -> io::Result<u64> {
+        Err(io::Error::other(
+            "a tar archive is read once, from its start",
+        ))
     }
 }
 
@@ -1056,5 +1062,105 @@ async fn artifact_staging_native_probes_both_harnesses_and_refuses_a_version_mis
             version
         );
         worker.await.unwrap();
+    }
+}
+
+/// A zip of `members`: each one's name, Unix mode and bytes.
+fn zip_file(members: &[(&str, u32, &[u8])]) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    for &(name, mode, bytes) in members {
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .unix_permissions(mode);
+        match name.strip_suffix('/') {
+            Some(folder) => zip.add_directory(folder, options).unwrap(),
+            None if mode & 0o170_000 == 0o120_000 => {
+                let to = std::str::from_utf8(bytes).unwrap();
+                zip.add_symlink(name, to, options).unwrap();
+            }
+            None => {
+                zip.start_file(name, options).unwrap();
+                zip.write_all(bytes).unwrap();
+            }
+        }
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+/// Google's own release for Windows is a zip with the bare program in it.
+#[tokio::test]
+async fn a_windows_agent_is_staged_from_its_zip() {
+    const PROGRAM: &str = "antigravity.exe";
+    let rig = Rig::new();
+    rig.old_selection();
+    for platform in [ArtifactPlatform::Win32X64, ArtifactPlatform::Win32Arm64] {
+        let program = header(platform);
+        let body = zip_file(&[
+            (PROGRAM, 0o600, &program),
+            ("docs/", 0o755, b""),
+            ("docs/LICENSE", 0o644, b"license"),
+        ]);
+        let (url, worker) = serve(body.clone()).await;
+        let mut job = rig
+            .begin(AG, target("2", url, "zip", PROGRAM, &body))
+            .unwrap()
+            .download_for(platform, |_| ())
+            .await
+            .unwrap();
+        worker.await.unwrap();
+        assert_eq!(fs::read(job.staged_entry().unwrap()).unwrap(), program);
+        let stage = job.staged_entry().unwrap().parent().unwrap().to_owned();
+        assert_eq!(fs::read(stage.join("docs/LICENSE")).unwrap(), b"license");
+        job.abort().unwrap();
+        rig.assert_unchanged();
+    }
+
+    let platform = ArtifactPlatform::Win32X64;
+    let program = header(platform);
+    let other = header(ArtifactPlatform::Win32Arm64);
+    let whole = zip_file(&[(PROGRAM, 0o600, &program)]);
+    let mut damaged = whole.clone();
+    // Inside the compressed program, after the entry's own 30 bytes and its name.
+    damaged[30 + PROGRAM.len() + 8] ^= 0xff;
+    for (body, reason) in [
+        (
+            zip_file(&[("agent.exe", 0o600, &program)]),
+            "missing expected zip entry",
+        ),
+        (
+            zip_file(&[(PROGRAM, 0o600, &other)]),
+            "header does not match",
+        ),
+        (
+            zip_file(&[(PROGRAM, 0o600, &program), ("../escape", 0o600, b"x")]),
+            "invalid artifact archive",
+        ),
+        (
+            zip_file(&[(PROGRAM, 0o600, &program), ("NUL", 0o600, b"x")]),
+            "not a portable path",
+        ),
+        (
+            zip_file(&[(PROGRAM, 0o600, &program), ("ANTIGRAVITY.EXE", 0o600, b"x")]),
+            "duplicate or colliding path",
+        ),
+        (
+            zip_file(&[(PROGRAM, 0o120_777, b"C:\\\\Windows\\\\System32\\\\cmd.exe")]),
+            "disallowed zip entry mode",
+        ),
+        (
+            whole[..whole.len() - 1].to_vec(),
+            "invalid artifact archive",
+        ),
+        (damaged, "cannot extract artifact"),
+        (b"not a zip".to_vec(), "invalid artifact archive"),
+    ] {
+        let (url, worker) = serve(body.clone()).await;
+        let job = rig
+            .begin(AG, target("2", url, "zip", PROGRAM, &body))
+            .unwrap();
+        fail(job.download_for(platform, |_| ()).await, reason);
+        worker.await.unwrap();
+        rig.assert_unchanged();
+        assert!(!rig.temp.path().join("escape").exists());
     }
 }

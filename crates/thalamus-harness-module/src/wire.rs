@@ -1370,7 +1370,7 @@ async fn run_inner(
     let deployment = crate::config::config_path(root);
     // The status operations and the hosts share one install store, version list and set of
     // version probes: a pin a host takes is what refuses a removal.
-    let management = Arc::new(harness_ops::StatusReader::unconfigured(root.clone()));
+    let management = Arc::new(harness_ops::StatusReader::refreshing(root.clone()));
     let programs = crate::harness_programs::Programs::new(management.clone());
     let mut control = upgrade::Control::new(
         #[cfg(not(windows))]

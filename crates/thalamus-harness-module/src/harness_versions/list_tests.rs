@@ -1,6 +1,6 @@
 use std::{fs, path::Path};
 
-use cortexkit_trust::{TrustRoot, VerifiedKeyList};
+use cortexkit_trust::TrustRoot;
 use ed25519_dalek::{Signer, SigningKey};
 use jiff::Timestamp;
 use serde_json::{json, Value};
@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     high_water::{CACHE_FILE, HIGH_WATER_FILE},
-    DefaultRefusal, Harness, Label, ListError, ListState,
+    DefaultRefusal, Harness, Label, ListError, ListState, Trust,
 };
 
 pub(crate) const BUNDLE: &[u8] =
@@ -46,7 +46,7 @@ pub(super) fn envelope(document: &str) -> Vec<u8> {
     sign(document, SIGNER_ID, &signer(), b"harness-versions/v1\0")
 }
 
-pub(super) fn trust(purpose: &str, state: &str, cutoff: Option<(u64, &str)>) -> VerifiedKeyList {
+pub(super) fn trust(purpose: &str, state: &str, cutoff: Option<(u64, &str)>) -> Trust {
     let mut entry = json!({
         "purpose": purpose,
         "key_id": SIGNER_ID,
@@ -68,17 +68,14 @@ pub(super) fn trust(purpose: &str, state: &str, cutoff: Option<(u64, &str)>) -> 
         &root(),
         b"cortexkit-keys/v1\0",
     );
-    cortexkit_trust::verify(
-        &bytes,
-        &TrustRoot {
-            key_id: ROOT_ID.into(),
-            public_key: root().verifying_key(),
-        },
-    )
-    .unwrap()
+    let root = TrustRoot {
+        key_id: ROOT_ID.into(),
+        public_key: root().verifying_key(),
+    };
+    Trust::Fleet(cortexkit_trust::verify(&bytes, &root).unwrap())
 }
 
-pub(crate) fn active() -> VerifiedKeyList {
+pub(crate) fn active() -> Trust {
     trust("harness-versions", "active", None)
 }
 
@@ -114,15 +111,11 @@ pub(super) fn data_dir() -> tempfile::TempDir {
     tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
 }
 
-pub(crate) fn boot(dir: &Path, trust: &VerifiedKeyList) -> ListState {
+pub(crate) fn boot(dir: &Path, trust: &Trust) -> ListState {
     ListState::open(dir, Some(trust), now(), Some(BUNDLE))
 }
 
-fn default(
-    list: &ListState,
-    trust: &VerifiedKeyList,
-    time: Timestamp,
-) -> Result<String, DefaultRefusal> {
+fn default(list: &ListState, trust: &Trust, time: Timestamp) -> Result<String, DefaultRefusal> {
     list.eligible_default(Harness::ClaudeCode, "linux-x64", Some(trust), time)
         .map(|default| default.version.to_owned())
 }
@@ -134,7 +127,7 @@ pub(super) fn files(dir: &Path) -> (Vec<u8>, Vec<u8>) {
     )
 }
 
-fn reject(list: &mut ListState, bytes: &[u8], trust: Option<&VerifiedKeyList>, why: &str) {
+fn reject(list: &mut ListState, bytes: &[u8], trust: Option<&Trust>, why: &str) {
     let result = list.accept(bytes, trust, now());
     assert!(
         matches!(&result, Err(ListError::Rejected(reason)) if reason.contains(why)),

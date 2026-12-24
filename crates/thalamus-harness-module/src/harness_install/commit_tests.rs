@@ -1,5 +1,5 @@
 use super::*;
-use crate::harness_versions::ListEndpoint;
+use crate::harness_versions::{ListEndpoint, Trust};
 use tokio::sync::oneshot;
 
 const BROKEN: &str = "fixture withdrew version 2";
@@ -22,7 +22,7 @@ fn document(seq: u64, default: &str, versions: Vec<Value>) -> Vec<u8> {
     )
 }
 
-type Context = Arc<Mutex<(Arc<VerifiedKeyList>, Timestamp)>>;
+type Context = Arc<Mutex<(Arc<Trust>, Timestamp)>>;
 
 fn client(rig: &Rig, envelope: &[u8]) -> (ListClient, Context) {
     let active = Arc::new(fixture_trust("active"));

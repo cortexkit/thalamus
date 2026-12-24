@@ -242,6 +242,8 @@ struct Harness {
     stopped: Mutex<Vec<String>>,
     /// Whether a turn runs there.
     busy: AtomicBool,
+    /// What happens the next time messages are read by their ids.
+    on_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[async_trait::async_trait]
@@ -343,6 +345,9 @@ impl Host for Harness {
         session: &SessionId,
         mids: &[&str],
     ) -> Result<std::collections::HashMap<String, Value>, ReadError> {
+        if let Some(happens) = self.on_read.lock().unwrap().take() {
+            happens();
+        }
         let rows = self.rows.transcript_rows(key, session, mids).await?;
         let saved = rows
             .iter()
@@ -398,6 +403,7 @@ fn harness_of(shape: Shape, rows: Arc<WindowHost>) -> Arc<Harness> {
         deleted: Mutex::default(),
         stopped: Mutex::default(),
         busy: AtomicBool::new(false),
+        on_read: Mutex::default(),
     })
 }
 

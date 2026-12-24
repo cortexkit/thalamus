@@ -847,6 +847,42 @@ async fn the_header_tells_the_applied_view_also_when_another_one_waits() {
     assert_eq!(entries[0].source_entry, border.ordinal + 1);
 }
 
+/// The header names the view that the messages belong to. When another one applies while they
+/// are read, the export says so and leaves nothing, and the next try has the new one.
+#[tokio::test]
+async fn a_view_that_changes_during_an_export_is_never_told_with_the_old_messages() {
+    let (world, rig) = usual(Shape::Opencode2).await;
+    let owner = owner_of(&rig);
+    let frozen = freeze(&rig.runner, &owner, "one", MODEL_RUNNER)
+        .await
+        .unwrap();
+    let mut request = export_request("one", &frozen);
+    request["reader"] = json!(MODEL_RUNNER);
+    let (runner, key) = (rig.runner.clone(), rig.key.clone());
+    let changes = move || {
+        let compaction = runner.compaction().unwrap();
+        let store = compaction.sessions.store_for_test();
+        let mut stored = store.load(&key).unwrap();
+        let views = Arc::make_mut(&mut stored.views);
+        views.applied.as_mut().unwrap().version += 1;
+        store.put(&key, &stored).unwrap();
+    };
+    let host = &world.harnesses[OPENCODE2];
+    *host.on_read.lock().unwrap() = Some(Box::new(changes));
+    let refused = call(&rig.runner, &owner, EXPORT, request.clone()).await;
+    let refused = refused.unwrap_err();
+    assert!(host.on_read.lock().unwrap().is_none(), "the view changed");
+    assert!(cortexkit_role_llm_runner::errors::is_retryable(
+        &refused.code
+    ));
+    assert!(find(&world.root(), "package.jsonl").is_empty());
+
+    let package = call(&rig.runner, &owner, EXPORT, request).await.unwrap();
+    let package = taken(&rig.runner, &owner, &package).await;
+    let told = decoded(&package.bytes).0.compaction.unwrap();
+    assert_eq!(told.view.unwrap()["version"], rig.version + 1);
+}
+
 /// Another module can take its time over a page. Meanwhile nobody waits for a session.
 #[tokio::test]
 async fn no_session_is_locked_while_a_page_is_read_and_an_abort_ends_the_wait() {
@@ -895,6 +931,24 @@ async fn no_session_is_locked_while_a_page_is_read_and_an_abort_ends_the_wait() 
     let abort = json!({"move_id": "two", "request_key": "k3"});
     assert!(call(&rig.runner, &stranger, ABORT, abort).await.is_err());
     assert!(rig.runner.test_staged_at(&destination).is_some());
+    // A move of the same id that somebody else imported is none of this caller's business.
+    let owned_by = |owner: Value| {
+        let changed = world.store.with_conn(|tx| {
+            tx.execute(
+                "UPDATE runner_move_reply
+                 SET reply=json_set(reply,'$.intent.elsewhere.owner',json(?2))
+                 WHERE json_extract(reply,'$.intent.destination')=?1",
+                rusqlite::params![destination, owner.to_string()],
+            )
+        });
+        assert_eq!(changed.unwrap(), 1);
+    };
+    owned_by(json!(stranger.principal));
+    let abort = json!({"move_id": "two", "request_key": "k5"});
+    let answer = call(&rig.runner, &route, ABORT, abort).await;
+    assert_eq!(answer.unwrap(), json!({}));
+    assert!(rig.runner.test_staged_at(&destination).is_some());
+    owned_by(json!(route.principal));
     let abort = json!({"move_id": "two", "request_key": "k4"});
     call(&rig.runner, &route, ABORT, abort).await.unwrap();
     assert_nothing_staged(&world, &route, "aborted when staged");
@@ -932,7 +986,26 @@ async fn a_session_is_left_for_another_runner_only_after_its_export() {
     rig.runner = world.runner();
     rig.runner.expire_harness_move_previews();
     assert!(find(&world.root(), "package.jsonl").is_empty());
-    call(&rig.runner, &owner, LEAVE, leave("k3", "one"))
+    // A chat in which a tool call still runs isn't left: its result would be lost.
+    let live = |sql: &str| {
+        world
+            .store
+            .with_conn_fenced(|tx| tx.execute(sql, [&rig.key]))
+            .unwrap()
+    };
+    live(
+        "INSERT INTO harness_runner_run(session_ref,run_id,seq,record,summary)
+         VALUES (?1,'running',1000,'{}','{\"state\":\"active\"}')",
+    );
+    live(
+        "INSERT INTO harness_runner_live_call(session_ref,run_id,native_mid,position,tool_call_id,record)
+         VALUES (?1,'running','msg_running',0,'call_running','{\"name\":\"bash\"}')",
+    );
+    let refused = call(&rig.runner, &owner, LEAVE, leave("k3", "one")).await;
+    assert_eq!(refused.unwrap_err().code, "session_not_frozen");
+    live("DELETE FROM harness_runner_live_call WHERE session_ref=?1");
+    live("DELETE FROM harness_runner_run WHERE session_ref=?1 AND run_id='running'");
+    call(&rig.runner, &owner, LEAVE, leave("k5", "one"))
         .await
         .unwrap();
     assert_left(&rig).await;

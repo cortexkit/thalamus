@@ -4,7 +4,7 @@ use jiff::Timestamp;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use super::Document;
+use super::{trust, Document, Trust};
 
 const DOMAIN: &[u8] = b"harness-versions/v1\0";
 pub(super) const MAX_ENVELOPE_BYTES: usize = 1_048_576;
@@ -28,11 +28,7 @@ pub(super) struct VerifiedEnvelope {
 }
 
 impl VerifiedEnvelope {
-    pub fn read(
-        bytes: &[u8],
-        trust: Option<&VerifiedKeyList>,
-        now: Timestamp,
-    ) -> Result<Self, String> {
+    pub fn read(bytes: &[u8], trust: Option<&Trust>, now: Timestamp) -> Result<Self, String> {
         if bytes.len() > MAX_ENVELOPE_BYTES {
             return Err("list envelope is too large".into());
         }
@@ -65,11 +61,7 @@ impl VerifiedEnvelope {
         })
     }
 
-    pub fn revalidate(
-        &self,
-        trust: Option<&VerifiedKeyList>,
-        now: Timestamp,
-    ) -> Result<(), String> {
+    pub fn revalidate(&self, trust: Option<&Trust>, now: Timestamp) -> Result<(), String> {
         let (key, history_seq) = resolve_key(trust, &self.key_id, &self.digest)?;
         // The signed bytes are immutable; the signature only needs rechecking for a different key.
         if key != self.key {
@@ -81,11 +73,14 @@ impl VerifiedEnvelope {
 }
 
 fn resolve_key(
-    trust: Option<&VerifiedKeyList>,
+    trust: Option<&Trust>,
     key_id: &str,
     digest: &[u8; 32],
 ) -> Result<(VerifyingKey, Option<u64>), String> {
-    let trust = trust.ok_or("no verified trust list for harness versions")?;
+    let trust = match trust.ok_or("no key is trusted for harness versions")? {
+        Trust::Fleet(keys) => keys,
+        Trust::BuiltIn => return Ok((trust::built_in(key_id)?, None)),
+    };
     let purpose = Purpose::HarnessVersions;
     match trust.for_new(&purpose, key_id) {
         Ok(key) => Ok((key, None)),

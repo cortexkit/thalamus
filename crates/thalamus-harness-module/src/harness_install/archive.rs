@@ -1,18 +1,19 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{self, Read},
+    io::{self, Read, Seek},
     path::Path,
 };
 
 use flate2::read::MultiGzDecoder;
 use tar::{Archive, Entry, EntryType};
 use thalamus_harness_support::private_fs;
+use zip::ZipArchive;
 
 use super::{disk, name_key, ArtifactId, ErrorCode, FailureCause, InstallError, Result};
 
 pub(super) fn extract(
-    mut verified: impl Read,
+    mut verified: impl Read + Seek,
     stage: &Path,
     artifact: &ArtifactId,
     check_stage: impl Fn() -> Result<()>,
@@ -22,6 +23,9 @@ pub(super) fn extract(
         let path = stage.join(&artifact.entry);
         write_file(&mut verified, &path, true)?;
         return Ok(());
+    }
+    if artifact.kind == "zip" {
+        return extract_zip(verified, stage, artifact, check_stage);
     }
     if !matches!(artifact.kind.as_str(), "tgz" | "tar.gz") {
         return Err(invalid("unsupported artifact kind"));
@@ -100,6 +104,57 @@ pub(super) fn extract(
     Ok(())
 }
 
+/// By the rules of the tar reader: plain files and folders under portable names, each once,
+/// and the expected executable among them.
+fn extract_zip(
+    verified: impl Read + Seek,
+    stage: &Path,
+    artifact: &ArtifactId,
+    check_stage: impl Fn() -> Result<()>,
+) -> Result<()> {
+    const KIND: u32 = 0o170_000;
+    const FILE: u32 = 0o100_000;
+    const DIRECTORY: u32 = 0o040_000;
+    let mut archive = ZipArchive::new(verified).map_err(invalid)?;
+    let mut tree = BTreeMap::new();
+    let mut found = false;
+    for index in 0..archive.len() {
+        let mut member = archive.by_index(index).map_err(invalid)?;
+        let is_dir = member.is_dir();
+        let mode = member.unix_mode().unwrap_or_default();
+        // An archive made on Windows has no kind here.
+        let kind = if is_dir { DIRECTORY } else { FILE };
+        if ![0, kind].contains(&(mode & KIND)) {
+            return Err(invalid(format!("disallowed zip entry mode {mode:o}")));
+        }
+        let name = std::str::from_utf8(member.name_raw()).map_err(invalid)?;
+        let name = clean_name(name, is_dir)?.to_owned();
+        let is_entry = name == artifact.entry;
+        let size = member.size();
+        if is_dir && (size != 0 || is_entry) {
+            return Err(invalid(
+                "zip directory has data or is the expected executable",
+            ));
+        }
+        check_stage()?;
+        add_path(stage, &name, is_dir, &mut tree)?;
+        if !is_dir {
+            let path = stage.join(&name);
+            if write_file(&mut member, &path, is_entry || mode & 0o111 != 0)? != size {
+                return Err(invalid(format!("truncated zip entry {path:?}")));
+            }
+            found |= is_entry;
+        }
+    }
+    if !found {
+        return Err(invalid(format!(
+            "missing expected zip entry {:?}",
+            artifact.entry
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Pax {
     path: Option<Vec<u8>>,
@@ -170,7 +225,9 @@ fn clean_name(mut name: &str, directory: bool) -> Result<&str> {
                     )
                 })
         {
-            return Err(invalid(format!("not a portable tar path: {name:?}")));
+            return Err(invalid(format!(
+                "not a portable path in an archive: {name:?}"
+            )));
         }
     }
     Ok(name)
@@ -199,7 +256,7 @@ fn add_path(
         let path = stage.join(name);
         if let Some(node) = tree.get_mut(&key) {
             if node.name != name || !node.is_dir || !directory || (node.explicit && explicit) {
-                return Err(invalid(format!("duplicate or colliding tar path {name:?}")));
+                return Err(invalid(format!("duplicate or colliding path {name:?}")));
             }
             let metadata = fs::symlink_metadata(&path).map_err(invalid)?;
             if !private_fs::directory(&metadata) {
