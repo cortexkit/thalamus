@@ -375,10 +375,13 @@ impl State {
 fn catalog_provider<'a>(provider: &'a str, model: &str) -> &'a str {
     // Antigravity's own catalog aliases are under google, never the canonical model
     // from another route. A wire-only model name with no alias row stays unsupported.
-    if provider == "google-antigravity" && model.starts_with("antigravity-") {
-        "google"
-    } else {
-        super::provider_names::fleet_provider(provider)
+    match provider {
+        "google-antigravity" if model.starts_with("antigravity-") => "google",
+        // Routing tells a paid key's models from a plan's by the provider. The catalog knows
+        // each model once, under its maker.
+        super::provider_names::OPENAI_PLATFORM => "openai",
+        super::provider_names::ANTHROPIC_PLATFORM => "anthropic",
+        _ => super::provider_names::fleet_provider(provider),
     }
 }
 

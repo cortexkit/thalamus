@@ -96,6 +96,8 @@ async fn catalog_reads_and_caches_host_aliases_under_the_fleet_name() {
     for (alias, fleet, model) in [
         ("openai-codex", "openai", "gpt-test"),
         ("google-platform", "google", "gemini-test"),
+        ("openai-platform", "openai", "gpt-paid-test"),
+        ("anthropic-platform", "anthropic", "claude-test"),
     ] {
         assert!(catalog.supports(alias, model).await);
         assert_eq!(catalog.preserved(fleet, model), Some(true));
@@ -103,9 +105,11 @@ async fn catalog_reads_and_caches_host_aliases_under_the_fleet_name() {
         assert_eq!(catalog.cached(alias, model), Some(true));
     }
     let calls = transport.calls.lock().unwrap();
-    assert_eq!(calls.len(), 2);
-    assert_eq!(calls[0]["arguments"]["provider_id"], "openai");
-    assert_eq!(calls[1]["arguments"]["provider_id"], "google");
+    let asked: Vec<_> = calls
+        .iter()
+        .map(|call| call["arguments"]["provider_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(asked, ["openai", "google", "openai", "anthropic"]);
 }
 
 #[tokio::test]

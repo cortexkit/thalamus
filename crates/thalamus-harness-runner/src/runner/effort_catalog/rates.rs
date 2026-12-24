@@ -134,6 +134,7 @@ fn token_counts(usage: StepUsage) -> Option<[u64; 4]> {
 
 impl Catalog {
     async fn rates(&self, provider: &str, model: &str, budget: Duration) -> Option<Arc<Rates>> {
+        let provider = super::catalog_provider(provider, model);
         let revision = {
             let state = self.state();
             if let Some(rates) = state.rates.get(provider).and_then(|rows| rows.get(model)) {

@@ -154,9 +154,10 @@ async fn caches_answered_rates_by_route_and_invalidates_them_when_the_version_ad
     let remote = Arc::new(PricingCatalog::default());
     let catalog = Catalog::new(remote.clone());
     let expected_price = |rates: Arc<Rates>| rates.price([1, 0, 0, 1]).unwrap();
-    for _ in 0..2 {
+    // A paid key's step has the same price under the provider that routing gives it.
+    for provider in ["anthropic", "anthropic-platform"] {
         assert_eq!(
-            expected_price(catalog.rates("anthropic", "opus", BUDGET).await.unwrap()),
+            expected_price(catalog.rates(provider, "opus", BUDGET).await.unwrap()),
             7_000
         );
         assert!(catalog
