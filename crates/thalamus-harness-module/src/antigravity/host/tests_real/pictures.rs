@@ -8,7 +8,7 @@ use super::steers::{as_module, called, hold_tools, session_of, PROMPT};
 use super::*;
 use crate::runner::Binding;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use cortexkit_role_llm_runner::content_digest::sha256_hex;
+use cortexkit_role_llm_runner::content_digest::{content_digest, sha256_hex};
 use subc_protocol::FrameType;
 
 const README: &str = include_str!("../../../../test-vectors/antigravity-pictures-v1/README.md");
@@ -231,16 +231,17 @@ async fn real_antigravity_shows_the_pictures_of_people_and_tools() {
     assert!(plain.get("parts").is_none(), "{plain}");
     let text = plain["response"]["output"].as_str().unwrap();
     assert_eq!(text.matches("[media not shown: ").count(), 2, "{text}");
-    let digests = |name: &str| -> Vec<Value> {
-        messages(&before, name)
-            .iter()
-            .map(|row| row["digest"].clone())
-            .collect()
-    };
-    assert_eq!(
-        digests("session-read-media-refs"),
-        digests("session-read-descriptors")
-    );
+    // The digest that a read of references gives is the one of the message with the bytes.
+    let whole = messages(&before, "session-read-blocks");
+    let described = messages(&before, "session-read-descriptors");
+    assert_eq!(whole.len(), described.len());
+    for (whole, described) in whole.iter().zip(described) {
+        let pictures = whole["message"].to_string().contains("inlineData");
+        if pictures {
+            let digest = content_digest(&whole["message"]);
+            assert_eq!(described["digest"], digest, "{}", whole["mid"]);
+        }
+    }
     let rows = messages(&before, "session-history-display");
     let files: Vec<&Value> = rows
         .iter()

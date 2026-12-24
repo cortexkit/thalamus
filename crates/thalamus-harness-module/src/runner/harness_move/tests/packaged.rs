@@ -401,14 +401,10 @@ async fn reads_name_pictures_without_reading_them() {
             digest(BLUE)
         );
         assert_eq!(result(page)["response"]["output"], "the other result");
-        assert_eq!(
-            page["messages"][6]["digest"],
-            named["messages"][6]["digest"]
-        );
     }
     assert!(result(&plain).get("parts").is_none(), "{plain}");
     assert_eq!(
-        rows["messages"][6]["parts"][0]["files"][0]["ref"]["sha256"],
+        rows["messages"][6]["parts"][0]["files"][0]["media"]["sha256"],
         digest(BLUE)
     );
     let calls = entries["entries"][5]["parts"].as_array().unwrap();
@@ -423,6 +419,15 @@ async fn reads_name_pictures_without_reading_them() {
 
     let whole = read("session.read", json!({"media": "blocks"})).await;
     assert_eq!(result(&whole)["parts"][0]["inlineData"]["data"], BLUE);
+    // The digest that a read of references gives is the one of the message with the bytes.
+    for at in [2, 6] {
+        assert_eq!(
+            described["messages"][at]["digest"],
+            cortexkit_role_llm_runner::content_digest::content_digest(
+                &whole["messages"][at]["message"]
+            )
+        );
+    }
     assert_eq!(read_so_far(), before + 2);
 }
 

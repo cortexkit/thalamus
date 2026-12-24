@@ -276,9 +276,10 @@ impl Host for Harness {
         after: Option<&str>,
     ) -> Result<Option<Vec<HostRow>>, ReadError> {
         let rows = self.rows.transcript_after(key, session, after).await?;
-        let saved = |row: HostRow| match row.get("saved_parts") {
-            Some(_) => Arc::new(packaged::saved_copy(&row)),
-            None => row,
+        let of_antigravity = ["saved_parts", "pictures"];
+        let saved = |row: HostRow| match of_antigravity.iter().any(|own| row.get(own).is_some()) {
+            true => Arc::new(packaged::saved_copy(&row)),
+            false => row,
         };
         Ok(rows.map(|rows| rows.into_iter().map(saved).collect()))
     }
