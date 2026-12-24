@@ -579,6 +579,7 @@ impl Chat {
             replay: &replay,
             promotion: None,
             cut_mids: &cut_mids,
+            observes: true,
         };
         self.measure(runner.batch_with_host_facts(&self.reference, batch, None, mark, facts))
             .await

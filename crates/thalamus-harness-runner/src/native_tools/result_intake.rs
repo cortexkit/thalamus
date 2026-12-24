@@ -476,6 +476,14 @@ impl ProviderReply {
         }
     }
 
+    /// The reply to a request to let a held call go. It says what becomes of the call and
+    /// holds nothing of a tool's output, so no hook is asked about it.
+    pub(super) fn yield_answer(
+        self,
+    ) -> Option<cortexkit_role_tool_provider::call_yield::YieldAnswer> {
+        super::call_yield::read_answer(self.0)
+    }
+
     /// The reply as a result still to be hooked and cut, or the outcome of a call whose
     /// provider answered something that isn't a result.
     pub(crate) fn read(self, policy: Policy) -> Result<UncutResult, Outcome> {
@@ -632,6 +640,14 @@ impl ToolFailure {
 
     pub fn unsent(self, unsent: bool) -> Self {
         Self { unsent, ..self }
+    }
+
+    /// Why the provider didn't get the request, when that is certain. `None` when it may have
+    /// got it, or refused it itself.
+    pub(super) fn never_sent(self) -> Option<Outcome> {
+        let this_side =
+            matches!(self.outcome, Outcome::ProviderError { .. }) && !self.provider_refusal;
+        (self.unsent || this_side).then_some(self.outcome)
     }
 
     pub(crate) fn provider_refusal(&self) -> bool {

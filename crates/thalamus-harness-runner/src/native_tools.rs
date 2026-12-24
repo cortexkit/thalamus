@@ -4046,7 +4046,7 @@ impl OwnerLane {
                             ),
                         );
                         if let Some(log) = &identity.log {
-                            log.held(reason, call_yield::can_hand_back(tool, self.late_results));
+                            log.held(&reason, call_yield::can_hand_back(tool, self.late_results));
                         }
                         // Until its result is here, a message can ask its provider to let
                         // the call go.

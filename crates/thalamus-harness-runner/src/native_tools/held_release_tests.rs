@@ -62,17 +62,17 @@ impl Route for ReleaseRoute {
     async fn request(&self, _: Value, _: Duration) -> Result<Value, Outcome> {
         unreachable!()
     }
-    async fn request_model_tool(&self, body: Value, _: Duration) -> Result<Value, ToolFailure> {
+    async fn request_model_tool(
+        &self,
+        body: Value,
+        _: Duration,
+    ) -> Result<ProviderReply, ToolFailure> {
         if matches!(self.1, Next::Unsent) {
-            return Err(ToolFailure {
-                outcome: Outcome::unavailable(),
-                provider_refusal: false,
-                unsent: true,
-            });
+            return Err(ToolFailure::from(Outcome::unavailable()).unsent(true));
         }
         self.0.release.asked.lock().unwrap().push(body);
         match &self.1 {
-            Next::Answer(answer) => Ok(answer.clone()),
+            Next::Answer(answer) => Ok(ProviderReply::new(answer.clone())),
             _ => std::future::pending().await,
         }
     }

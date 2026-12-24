@@ -961,6 +961,7 @@ async fn block_order_pi_context_edit_keeps_sealed_orders_across_cut() {
                 replay: &Mutex::new(PiReplay::default()),
                 promotion: None,
                 cut_mids: &removed.into_iter().collect(),
+                observes: true,
             },
         )
         .await

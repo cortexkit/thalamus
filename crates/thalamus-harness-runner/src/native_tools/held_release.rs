@@ -183,13 +183,10 @@ async fn ask(call: &HeldCall, reason: &'static str, waits: &impl Fn() -> bool) -
     let reply = tokio::time::timeout(budget, route.request_model_tool(body, budget)).await;
     route.close().await;
     match reply {
-        Ok(Ok(answer)) => Ask::Answered(call_yield::read_answer(answer)),
-        Ok(Err(failure)) if failure.unsent => Ask::NotSent(failure.outcome),
-        Ok(Err(ToolFailure {
-            outcome: outcome @ Outcome::ProviderError { .. },
-            provider_refusal: false,
-            ..
-        })) => Ask::NotSent(outcome),
-        _ => Ask::Answered(None),
+        Ok(Ok(reply)) => Ask::Answered(reply.yield_answer()),
+        Ok(Err(failure)) => failure
+            .never_sent()
+            .map_or(Ask::Answered(None), Ask::NotSent),
+        Err(_) => Ask::Answered(None),
     }
 }

@@ -415,7 +415,7 @@ impl Runner {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .get(harness)
-            .is_some_and(|providers| providers.iter().any(|listed| listed == provider))
+            .is_some_and(|providers| providers.contains(&provider))
     }
 
     /// Whether the session's clock proves its prompt cache expired by `now_ms` (rule RD3
