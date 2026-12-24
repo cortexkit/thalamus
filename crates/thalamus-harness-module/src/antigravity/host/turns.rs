@@ -225,6 +225,11 @@ impl Turn {
         self.interrupting.load(Ordering::Acquire)
     }
 
+    /// The model was asked in this turn: the agent is alive and at work.
+    pub fn asked_the_model(&self) {
+        self.live.gate.pace.heard();
+    }
+
     /// Whether the agent was given `delivery` in this turn.
     pub fn carries(&self, delivery: &DeliveryId) -> bool {
         self.id == *delivery || self.steers.carries(delivery)

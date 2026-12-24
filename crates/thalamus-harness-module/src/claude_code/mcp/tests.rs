@@ -1021,6 +1021,7 @@ async fn a_stalled_response_does_not_block_cancellation_or_deadline() {
             frames,
             stopped,
             None,
+            Open::new(admission.tools.clone()),
         ));
         // Keep the receiver open without taking a single frame. The producer reaches
         // the response buffer's capacity before the deadline or the cancel.
@@ -1088,6 +1089,7 @@ async fn a_keyed_mcp_call_answers_unknown_before_waiting_on_stop() {
     let id = json!(42);
     let (registration, stopped) = admission.register(&id).unwrap();
     let (frames, mut body) = tokio::sync::mpsc::channel(2);
+    let open = Open::new(admission.tools.clone());
     let running = tokio::spawn(admission.run(
         registration,
         id,
@@ -1098,6 +1100,7 @@ async fn a_keyed_mcp_call_answers_unknown_before_waiting_on_stop() {
         frames,
         stopped,
         Some("msg/held".to_owned()),
+        open,
     ));
     assert_eq!(body.recv().await.unwrap(), ": running\n\n");
     lane.stopping.notified().await;
@@ -1902,6 +1905,7 @@ async fn run_keyed(tools: Arc<dyn PlanTools>, bound: Duration) -> String {
     let id = json!(7);
     let (registration, stopped) = admission.register(&id).unwrap();
     let (frames, mut body) = tokio::sync::mpsc::channel(64);
+    let open = Open::new(admission.tools.clone());
     admission
         .run(
             registration,
@@ -1914,6 +1918,7 @@ async fn run_keyed(tools: Arc<dyn PlanTools>, bound: Duration) -> String {
             frames,
             stopped,
             Some("msg_test/away".into()),
+            open,
         )
         .await;
     let mut response = String::new();

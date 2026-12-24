@@ -698,6 +698,8 @@ async fn real_opencode2_sends_no_claude_turn_without_a_claude_sign_in() {
     computer.live.running.shutdown().await;
 }
 
+const PERSONS_KEY: &str = "the-persons-own-key";
+
 /// Everything in `folder`: what the files hold, and where the links lead.
 fn contents(folder: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
     let mut found = std::collections::BTreeMap::new();
@@ -749,7 +751,7 @@ fn real_opencode2_that_the_person_installed_is_copied_and_left_alone() {
     );
     write(
         ".local/share/opencode/auth.json",
-        json!({"opencode": {"type": "api", "key": "the-persons-own-key"}}).to_string(),
+        json!({"opencode": {"type": "api", "key": PERSONS_KEY}}).to_string(),
     );
     // Before any thread of this test's runtime is there.
     std::env::set_var("HOME", &person);
@@ -785,7 +787,9 @@ async fn own_program(prefix: &Path, person: &Path) {
         .status()
         .unwrap();
     assert!(copied.success());
-    let mut computer = Computer::with_path("ocown", &[], Some(place.join("bin"))).await;
+    let mut computer =
+        Computer::with_path("ocown", &["oauth:anthropic"], Some(place.join("bin"))).await;
+    computer.routes_to("oauth:anthropic");
     let row = async |computer: &Computer| {
         let rows = computer.live.reader.read().await.unwrap();
         serde_json::to_value(rows).unwrap()["harnesses"][2].clone()
@@ -805,7 +809,7 @@ async fn own_program(prefix: &Path, person: &Path) {
     let binding = computer.head("ses_own");
     let from = std::time::Instant::now();
     computer
-        .completes(&binding, send("first", "Say hello.", FREE))
+        .completes(&binding, send("first", "Say hello.", CLAUDE))
         .await;
     eprintln!("the first turn ended after {:?}", from.elapsed());
     let program = |pid: u32| std::fs::read_link(format!("/proc/{pid}/exe")).unwrap();
@@ -827,7 +831,7 @@ async fn own_program(prefix: &Path, person: &Path) {
     // An update of theirs while a turn runs: the file goes, and a newer one comes.
     let before = computer.upstream.captures().len();
     let run = computer
-        .started(&binding, &send("held", "HOLD this reply.", FREE))
+        .started(&binding, &send("held", "HOLD this reply.", CLAUDE))
         .await;
     computer
         .until("the held request arrived", async || {
@@ -857,14 +861,16 @@ async fn own_program(prefix: &Path, person: &Path) {
         "{second:?}"
     );
     computer
-        .completes(&binding, send("second", "And now?", FREE))
+        .completes(&binding, send("second", "And now?", CLAUDE))
         .await;
     computer
         .until("the copy that nothing runs is deleted", async || {
             !first.exists()
         })
         .await;
-    no_login(&computer.upstream.captures());
+    for request in computer.upstream.captures() {
+        assert!(!request.to_string().contains(PERSONS_KEY), "{request}");
+    }
 
     computer
         .until("the removal waits only for reads", async || {
@@ -891,7 +897,7 @@ async fn own_program(prefix: &Path, person: &Path) {
         .call(
             &binding,
             "session.send",
-            send("third", "Still there?", FREE),
+            send("third", "Still there?", CLAUDE),
         )
         .await;
     eprintln!("without the plugins: {refused:?}");

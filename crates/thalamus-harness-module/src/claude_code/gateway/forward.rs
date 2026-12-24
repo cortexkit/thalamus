@@ -591,7 +591,7 @@ mod certificate_tests {
     #[tokio::test]
     async fn a_certificate_nobody_signed_is_told_apart_from_no_connection_and_not_tried_again() {
         let refusal = refused(crate::upstream_tls::tests::untrusted_server().await).await;
-        assert_eq!(refusal.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(refusal.status, hyper::StatusCode::BAD_GATEWAY);
         assert_eq!(
             refusal.unreached,
             Some(Unreached::Certificate(Fault::Untrusted))

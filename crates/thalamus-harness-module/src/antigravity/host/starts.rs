@@ -129,6 +129,7 @@ mod tests {
             streaming: AtomicI64::new(-1),
             discarded: AtomicI64::new(-1),
             notes: Default::default(),
+            blocks: Default::default(),
         })
     }
 }

@@ -106,11 +106,13 @@ pub fn snapshot(root: &Path) -> BTreeMap<PathBuf, (SystemTime, Vec<u8>)> {
             if item.file_type().unwrap().is_dir() {
                 walk(root, &path, out);
             } else {
-                let stamp = item.metadata().unwrap().modified().unwrap();
-                // On Windows nobody can read the file that a writer holds its lock on.
+                let mut stamp = item.metadata().unwrap().modified().unwrap();
+                // On Windows nobody can read the file that a writer holds its lock on, and its
+                // time can still change after the lock was taken.
                 const LOCK_VIOLATION: i32 = 33;
                 let bytes = match fs::read(&path) {
                     Err(error) if cfg!(windows) && error.raw_os_error() == Some(LOCK_VIOLATION) => {
+                        stamp = SystemTime::UNIX_EPOCH;
                         Vec::new()
                     }
                     read => read.unwrap(),
