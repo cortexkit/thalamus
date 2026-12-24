@@ -616,6 +616,7 @@ async fn real_antigravity_a_restored_chat_from_another_harness_keeps_its_marker_
         generation: 0,
         system_text: Some("The plan in effect.".into()),
         tools: Vec::new(),
+        pre_tool_wait_ms: Default::default(),
     });
     let launched = module
         .host
