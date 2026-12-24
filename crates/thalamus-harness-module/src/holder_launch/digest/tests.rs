@@ -729,7 +729,9 @@ fn a_joined_user_environment_change_drains_the_held_server_without_a_loader() {
 
 /// A module update that changes this digest replaces the server of every computer that has a
 /// deployment file, and with it every OpenCode chat's running turn. Both values were
-/// recorded from the build before OpenCode could run without such a file.
+/// recorded from the build before OpenCode could run without such a file. They hold Unix
+/// paths, and no Windows computer ever had a deployment file.
+#[cfg(unix)]
 #[test]
 fn a_deployment_file_gives_the_launch_it_always_gave() {
     let data = tempfile::tempdir().unwrap();

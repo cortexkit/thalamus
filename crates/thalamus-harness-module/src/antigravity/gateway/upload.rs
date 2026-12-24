@@ -227,6 +227,10 @@ mod tests {
             read(&mut socket, LARGE, Duration::from_millis(60)).await;
             tokio::time::sleep(Duration::from_secs(3)).await;
             socket.write_all(OK).await.unwrap();
+            // The request's head counted as body above, so its last bytes are still unread.
+            // Closing now would reset the connection, and Windows then drops the answer.
+            let mut rest = [0; 4096];
+            while socket.read(&mut rest).await.is_ok_and(|read| read > 0) {}
         });
         assert_eq!(answer.await, Ok(200));
         assert!(started.elapsed() > PATIENCE.answer);
