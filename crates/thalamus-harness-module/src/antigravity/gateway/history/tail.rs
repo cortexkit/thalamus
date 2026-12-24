@@ -166,7 +166,7 @@ pub(super) fn align(items: &[Value], steps: &[Step], cut: i64) -> Result<Option<
     // carries it as little as the ones further on.
     found
         .unsent
-        .extend(between.map(|step| history::mid(step.idx)));
+        .extend(between.map(|step| step.mid()));
     if padding {
         found.known.insert(0, Known::Padding);
     }
