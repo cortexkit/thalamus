@@ -2,7 +2,8 @@
 //!
 //! The channel is a Unix domain socket, `vault-relay/relay.sock` in the module's data
 //! folder: the folder is made owner-only (0700) and the socket 0600, so only this user
-//! can connect. On Windows it is a named pipe that admits only the current user's SID
+//! can connect. A data folder whose path is too long for a socket gets one with a short path
+//! instead ([`super::place`]). On Windows it is a named pipe that admits only the current user's SID
 //! and refuses remote clients. Never loopback TCP.
 //!
 //! A connection must present a valid launch token first; otherwise it closes without an
@@ -32,6 +33,8 @@
 
 use super::capability::{HostedRelay, Registry};
 use super::fanout::{Ending, Event, Fanout, Subscription};
+#[cfg(unix)]
+use super::place::Place;
 use super::share::{Plugin, Row};
 use super::vault::{Failure, Service, Vault};
 #[cfg(windows)]
@@ -997,18 +1000,20 @@ pub struct Relay {
     hosted: HostedRelay,
     shared: Arc<Shared>,
     accept: tokio::task::JoinHandle<()>,
+    /// Removes the socket when the relay goes.
     #[cfg(unix)]
-    socket: std::path::PathBuf,
+    _place: Place,
 }
 
 impl Relay {
     /// Open the relay at the same address on each start, with no grants installed yet.
     #[cfg(unix)]
     pub fn start(data: &Path, vault: Arc<dyn Vault>) -> Result<Self, crate::Error> {
+        let place = Place::open(data, &super::place::parents())?;
         let shared = Shared::new(vault);
-        let (listener, socket) = bind(data)?;
+        let listener = bind(&place)?;
         let hosted = HostedRelay {
-            address: socket.to_string_lossy().into_owned(),
+            address: place.socket().to_string_lossy().into_owned(),
             registry: Registry::default(),
         };
         let accept = tokio::spawn(accept_unix(
@@ -1020,7 +1025,7 @@ impl Relay {
             hosted,
             shared,
             accept,
-            socket,
+            _place: place,
         })
     }
 
@@ -1086,10 +1091,6 @@ impl Drop for Relay {
     fn drop(&mut self) {
         self.accept.abort();
         self.shared.close();
-        #[cfg(unix)]
-        {
-            let _ = std::fs::remove_file(&self.socket);
-        }
     }
 }
 
@@ -1104,45 +1105,26 @@ impl Shared {
     }
 }
 
-/// The relay's folder in `data`, owner-only, and its socket in it, owner-only. A socket
-/// an earlier start left behind is replaced.
+/// The relay's socket in `place`, owner-only. A socket an earlier start left behind is
+/// replaced.
 #[cfg(unix)]
-fn bind(data: &Path) -> std::io::Result<(tokio::net::UnixListener, std::path::PathBuf)> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+fn bind(place: &Place) -> std::io::Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+    let socket = place.socket();
     // Each failure names what it was doing and where, for the log line that reports it.
-    let at = |doing: &str, path: &Path| {
-        let what = format!("{doing} {}", path.display());
+    let at = |doing: &str| {
+        let what = format!("{doing} {}", socket.display());
         move |error: std::io::Error| std::io::Error::new(error.kind(), format!("{what}: {error}"))
     };
-    let folder = data.join("vault-relay");
-    match std::fs::symlink_metadata(&folder) {
-        Ok(metadata) if metadata.is_dir() => {}
-        Ok(_) => {
-            return Err(std::io::Error::other(format!(
-                "{} isn't a folder",
-                folder.display()
-            )))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&folder)
-                .map_err(at("creating", &folder))?;
-        }
-        Err(error) => return Err(at("reading", &folder)(error)),
-    }
-    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700))
-        .map_err(at("making owner-only", &folder))?;
-    let socket = folder.join("relay.sock");
     match std::fs::remove_file(&socket) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(at("removing", &socket)(error)),
+        Err(error) => return Err(at("removing")(error)),
     }
-    let listener = tokio::net::UnixListener::bind(&socket).map_err(at("binding", &socket))?;
+    let listener = tokio::net::UnixListener::bind(&socket).map_err(at("binding"))?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
-        .map_err(at("making owner-only", &socket))?;
-    Ok((listener, socket))
+        .map_err(at("making owner-only"))?;
+    Ok(listener)
 }
 
 #[cfg(unix)]

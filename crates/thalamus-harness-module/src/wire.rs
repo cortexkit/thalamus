@@ -38,6 +38,9 @@ mod upgrade;
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
 const QUEUE_CAPACITY: usize = 64;
+/// How many answers to one of the daemon's own questions (its health check, a settings
+/// review) are made at once.
+const CONTROL_CAPACITY: usize = 8;
 /// How many `session.subscribe` streams one connection holds open at once. A stream is
 /// an idle task until its session changes, so it is bounded apart from the requests in
 /// flight ([`QUEUE_CAPACITY`]), and ends when its route closes.
@@ -67,18 +70,25 @@ pub(crate) fn manifest_with_harnesses(
     nonce: Option<subc_os::LaunchNonceSource>,
     harnesses: &[&str],
 ) -> ModuleManifest {
-    let routine = vec![
+    // What a person can undo without having to install anything again.
+    let routine: Vec<String> = vec![
         crate::runner::harness_move::TRANSLATE.into(),
         crate::scenario_copy::OPERATION.into(),
-        harness_ops::INSTALL.into(),
-        harness_ops::REMOVE.into(),
     ];
+    // CortexKit's own desktop and phone apps, which the daemon recognizes, may confirm these
+    // themselves. From a terminal the daemon always asks the person about a program that comes
+    // or goes.
+    let confirmed = [
+        routine.clone(),
+        vec![harness_ops::INSTALL.into(), harness_ops::REMOVE.into()],
+    ]
+    .concat();
     ModuleManifest::builder(MODULE_ID, env!("CARGO_PKG_VERSION"))
         .trust_tier(Some(TrustTier::FirstParty))
         // OpenCode, Pi, Claude Code and Antigravity run as this module's child programs, with
         // their sign-in plugins.
         .hosts_third_party_code(true)
-        .confirm_operations(Some(routine.clone()))
+        .confirm_operations(Some(confirmed))
         .routine_operations(Some(routine))
         .capabilities(Some(CapabilityDeclarations {
             // `compaction-runner/v1`: this module serves a compaction provider's calls
@@ -2585,6 +2595,13 @@ async fn serve_control<R: AsyncRead + Unpin>(
     let mut role_versions =
         std::collections::BTreeMap::<(u16, u32), std::collections::BTreeMap<String, String>>::new();
     let mut event_jobs = tokio::task::JoinSet::new();
+    // Reads of stored events and of current problems. They wait for a start that still runs,
+    // so they have places of their own: however many wait, other operations go on.
+    let mut read_jobs = tokio::task::JoinSet::new();
+    // The daemon's own questions, apart from all other work and from each other: a busy
+    // module still says how it is.
+    let mut health_jobs = tokio::task::JoinSet::new();
+    let mut review_jobs = tokio::task::JoinSet::new();
     let result = async {
         loop {
             let frame = match read_frame(reader).await? {
@@ -2702,14 +2719,19 @@ async fn serve_control<R: AsyncRead + Unpin>(
                     send(tx, pong).await?;
                 }
                 FrameType::Request if frame.header.channel == 0 => {
-                    if is_blocking_control(&frame) {
-                        while event_jobs.try_join_next().is_some() {}
-                        if event_jobs.len() >= QUEUE_CAPACITY {
-                            send(tx, error(&frame, "busy", "bounded query queue full")?).await?;
+                    let jobs = match blocking_control(&frame) {
+                        Some(BlockingControl::Health) => Some(&mut health_jobs),
+                        Some(BlockingControl::Review) => Some(&mut review_jobs),
+                        None => None,
+                    };
+                    if let Some(jobs) = jobs {
+                        while jobs.try_join_next().is_some() {}
+                        if jobs.len() >= CONTROL_CAPACITY {
+                            send(tx, error(&frame, "busy", "the same request is being answered already")?).await?;
                             continue;
                         }
                         let (egress, health) = (tx.clone(), health.clone());
-                        event_jobs.spawn(async move {
+                        jobs.spawn(async move {
                             let answer = control(&frame, &health).await
                                 .or_else(|e| error(&frame, "invalid_request", &e.to_string()));
                             if let Ok(answer) = answer {
@@ -2834,8 +2856,8 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         let principal = binding
                             .as_ref()
                             .and_then(|(principal, _, _, _)| principal.as_ref());
-                        while event_jobs.try_join_next().is_some() {}
-                        if event_jobs.len() >= QUEUE_CAPACITY {
+                        while read_jobs.try_join_next().is_some() {}
+                        if read_jobs.len() >= QUEUE_CAPACITY {
                             log_event_get_refusal(&frame, principal, event_name, "busy");
                             send(tx, error(&frame, "busy", "bounded query queue full")?).await?;
                             continue;
@@ -2845,7 +2867,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         let stamp = binding.as_ref().and_then(|(_, _, stamp, _)| stamp.clone());
                         let principal = principal.cloned();
                         let egress = tx.clone();
-                        event_jobs.spawn(async move {
+                        read_jobs.spawn(async move {
                             let events = served_once_started(events)
                                 .await
                                 .ok()
@@ -2884,14 +2906,14 @@ async fn serve_control<R: AsyncRead + Unpin>(
                                 continue;
                             }
                         };
-                        while event_jobs.try_join_next().is_some() {}
-                        if event_jobs.len() >= QUEUE_CAPACITY {
+                        while read_jobs.try_join_next().is_some() {}
+                        if read_jobs.len() >= QUEUE_CAPACITY {
                             send(tx, error(&frame, "busy", "bounded query queue full")?).await?;
                             continue;
                         }
                         let (serving, health, egress) =
                             (serving.clone(), health.clone(), tx.clone());
-                        event_jobs.spawn(async move {
+                        read_jobs.spawn(async move {
                             let runner = served_once_started(serving).await.map(|(runner, ..)| runner);
                             let response =
                                 match diagnostics_findings::answer(runner, health, window_ms).await {
@@ -2929,7 +2951,13 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         }
                         let (restorer, egress) = (serving.clone(), tx.clone());
                         let op = crate::agent_streams::RESTORE_OPERATION;
-                        let question = confirmations.ask(tx, &frame, op, operator_confirm::summary(op, &frame.body))?;
+                        let question = match confirmations.ask(tx, &frame, op, operator_confirm::summary(op, &frame.body))? {
+                            Ok(question) => question,
+                            Err(refusal) => {
+                                send(tx, refusal_frame(&frame, &refusal)?).await?;
+                                continue;
+                            }
+                        };
                         event_jobs.spawn(async move {
                             let response = operator_confirm::then(&frame, Some(question), async {
                                 let restorer = served_once_started(restorer)
@@ -2973,7 +3001,13 @@ async fn serve_control<R: AsyncRead + Unpin>(
                             continue;
                         }
                         let (runner, egress) = (serving.clone(), tx.clone());
-                        let question = confirmations.ask(tx, &frame, retention_apply::OPERATION, operator_confirm::retention_summary(&request))?;
+                        let question = match confirmations.ask(tx, &frame, retention_apply::OPERATION, operator_confirm::retention_summary(&request))? {
+                            Ok(question) => question,
+                            Err(refusal) => {
+                                send(tx, refusal_frame(&frame, &refusal)?).await?;
+                                continue;
+                            }
+                        };
                         event_jobs.spawn(async move {
                             let response = operator_confirm::then(&frame, Some(question), async {
                                 match served_once_started(runner).await {
@@ -3011,10 +3045,15 @@ async fn serve_control<R: AsyncRead + Unpin>(
                             send(tx, error(&frame, "busy", "bounded query queue full")?).await?;
                             continue;
                         }
-                        let question = if request.apply {
-                            Some(confirmations.ask(tx, &frame, op, operator_confirm::summary(op, &frame.body))?)
-                        } else {
-                            None
+                        let question = request.apply.then(|| {
+                            confirmations.ask(tx, &frame, op, operator_confirm::summary(op, &frame.body))
+                        });
+                        let question = match question.transpose()?.transpose() {
+                            Ok(question) => question,
+                            Err(refusal) => {
+                                send(tx, refusal_frame(&frame, &refusal)?).await?;
+                                continue;
+                            }
                         };
                         let (runner, egress) = (serving.clone(), tx.clone());
                         event_jobs.spawn(async move {
@@ -3115,10 +3154,15 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         // other move operations are prefrontal's and carry llm-runner's
                         // `{"result": ...}`.
                         let bare = operation == crate::runner::harness_move::LIST_PAGE;
-                        let question = if matches!(principal, Some(subc_protocol::Principal::Direct)) {
-                            Some(confirmations.ask(tx, &frame, operation, operator_confirm::summary(operation, &frame.body))?)
-                        } else {
-                            None
+                        let question = matches!(principal, Some(subc_protocol::Principal::Direct)).then(|| {
+                            confirmations.ask(tx, &frame, operation, operator_confirm::summary(operation, &frame.body))
+                        });
+                        let question = match question.transpose()?.transpose() {
+                            Ok(question) => question,
+                            Err(refusal) => {
+                                send(tx, refusal_frame(&frame, &refusal)?).await?;
+                                continue;
+                            }
                         };
                         event_jobs.spawn(async move {
                             let response = operator_confirm::then(&frame, question, async {
@@ -3204,7 +3248,13 @@ async fn serve_control<R: AsyncRead + Unpin>(
                             continue;
                         }
                         let (runner, egress) = (serving.clone(), tx.clone());
-                        let question = confirmations.ask(tx, &frame, op, operator_confirm::summary(op, &frame.body))?;
+                        let question = match confirmations.ask(tx, &frame, op, operator_confirm::summary(op, &frame.body))? {
+                            Ok(question) => question,
+                            Err(refusal) => {
+                                send(tx, refusal_frame(&frame, &refusal)?).await?;
+                                continue;
+                            }
+                        };
                         event_jobs.spawn(async move {
                             let response = operator_confirm::then(&frame, Some(question), async {
                                 let runner = served_once_started(runner)
@@ -3241,9 +3291,15 @@ async fn serve_control<R: AsyncRead + Unpin>(
                             send(tx, error(&frame, "unavailable", "harness management has no module data directory")?).await?;
                             continue;
                         };
-                        let question = match request.confirmation(&management) {
-                            Ok(Some(summary)) => Some(confirmations.ask(tx, &frame, op, summary)?),
-                            Ok(None) => None,
+                        let question = request.confirmation(&management).map(|summary| {
+                            summary.map(|summary| confirmations.ask(tx, &frame, op, summary))
+                        });
+                        let question = match question {
+                            Ok(question) => question.transpose()?.transpose(),
+                            Err(refusal) => Err(refusal),
+                        };
+                        let question = match question {
+                            Ok(question) => question,
                             Err(refusal) => {
                                 send(tx, refusal_frame(&frame, &refusal)?).await?;
                                 continue;
@@ -3782,17 +3838,22 @@ pub(crate) fn event_request(
     }
 }
 
-fn is_blocking_control(frame: &Frame) -> bool {
+/// The daemon's questions whose answer can take a while, and so never on the control loop.
+enum BlockingControl {
+    Health,
+    Review,
+}
+
+fn blocking_control(frame: &Frame) -> Option<BlockingControl> {
     #[derive(serde::Deserialize)]
     struct Op<'a> {
         op: &'a str,
     }
-    serde_json::from_slice::<Op<'_>>(&frame.body).is_ok_and(|op| {
-        matches!(
-            op.op,
-            subc_protocol::config::CONFIG_REVIEW_OP | "health.check"
-        )
-    })
+    match serde_json::from_slice::<Op<'_>>(&frame.body).ok()?.op {
+        subc_protocol::config::CONFIG_REVIEW_OP => Some(BlockingControl::Review),
+        "health.check" => Some(BlockingControl::Health),
+        _ => None,
+    }
 }
 
 /// The report `health.check` answers with.

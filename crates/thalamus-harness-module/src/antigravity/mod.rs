@@ -13,6 +13,7 @@ pub(crate) mod layouts;
 pub(crate) use layouts::save_recorded as save_recorded_layouts;
 pub(crate) mod ports;
 mod process;
+mod prompt_text;
 mod resume;
 mod route;
 pub(crate) use route::served;

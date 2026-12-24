@@ -5,6 +5,7 @@
 
 use super::descriptor::{Decoder, STEP};
 use super::history::{STEP_DONE, STEP_ERROR};
+use super::prompt_text;
 use crate::runner::move_hosts::{AntigravityCall, AntigravityStep};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
@@ -55,7 +56,7 @@ pub(super) fn encode(decoder: &Decoder, step: &AntigravityStep) -> Result<Encode
         AntigravityStep::Prompt { text, media, .. } => {
             payload.child("user_input", "", |mut prompt| {
                 if !text.is_empty() {
-                    prompt = prompt.text("user_response", text)?;
+                    prompt = prompt.text("user_response", &prompt_text::to_agent(text))?;
                 }
                 for item in media {
                     let data = STANDARD

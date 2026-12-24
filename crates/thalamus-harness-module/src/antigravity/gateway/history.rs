@@ -304,7 +304,7 @@ fn paired_parts(item: &Value, kind: &str, body: &Value) -> Result<Vec<Option<Str
                 return Err("the item has more texts than the step".into());
             };
             let matches = if kind == "prompt" {
-                text.contains(stored)
+                super::super::prompt_text::holds(text, stored)
             } else {
                 text == *stored
             };

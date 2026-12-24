@@ -464,6 +464,38 @@ mod relay {
         assert_eq!(relay.launch().token.len(), 64);
     }
 
+    /// A person's home can be so deep that no socket fits in the data folder. Plugins reach
+    /// the relay all the same, at the same address after a restart.
+    #[tokio::test]
+    async fn a_data_folder_with_a_long_path_still_has_a_relay() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("a".repeat(60)).join("b".repeat(60));
+        std::fs::create_dir_all(&data).unwrap();
+        let mut addresses = Vec::new();
+        for _ in 0..2 {
+            let (relay, _) = start(&data);
+            let launch = relay.launch();
+            assert!(!launch.address.starts_with(dir.path().to_str().unwrap()));
+            Client::connect(&launch, "anthropic-auth").await;
+            addresses.push(launch.address);
+            drop(relay);
+        }
+        assert_eq!(addresses[0], addresses[1]);
+        let folder = std::path::Path::new(&addresses[0]).parent().unwrap();
+        assert!(!folder.exists(), "{} is left", folder.display());
+    }
+
+    /// Health tells a person what to change.
+    #[test]
+    fn health_names_a_path_that_is_too_long() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("a".repeat(120));
+        let error = crate::vault_relay::place::Place::open(&data, &[]).unwrap_err();
+        let shown = crate::vault_relay::shown(&error);
+        assert!(shown.contains("is too long"), "{shown}");
+        assert!(shown.contains(data.to_str().unwrap()), "{shown}");
+    }
+
     #[tokio::test]
     async fn a_connection_without_this_starts_token_gets_nothing() {
         let dir = tempfile::tempdir().unwrap();

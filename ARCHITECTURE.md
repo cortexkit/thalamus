@@ -28,7 +28,7 @@ the user settings and installed by the corresponding section of the deployment
 | `opencode2` | OpenCode 2 sessions on the shared heads server by default, with a separate workers server when enabled. Each session stays on its recorded server. | `opencode2` |
 | `pi` | One headless Pi process per session, on Unix and Windows. With `pi.hosted_heads` configured, the module starts listed heads at startup and can start other sessions on demand when `session.send` admits them. | `pi` |
 | `claude-code` | Claude Code sessions on Linux, macOS and Windows (below). | `claude_code` |
-| `antigravity` | One Antigravity agent process per session, driven over the Agent Client Protocol (ACP). Off by default. | `antigravity` |
+| `antigravity` | One Antigravity agent process per session, driven over the Agent Client Protocol (ACP). On by default when the program is found on the computer. | `antigravity` |
 
 The module has one daemon identity and data folder
 (`<data home>/cortexkit/thalamus-harness/`), with stores and logs shared by every host. What
@@ -54,7 +54,10 @@ wiring are in `crates/thalamus-harness-module/`. `src/` paths below are in one o
   (Model Context Protocol) server that serves the plan's tools are in `src/claude_code/`.
   Antigravity is `src/antigravity/`: its gateway renders the plan and compaction view into
   each model request and forwards it to Google's Cloud Code with the routed account, plan
-  tools are served over MCP, and history is read from the agent's SQLite step journal.
+  tools are served over MCP, and history is read from the agent's SQLite step journal. The
+  agent takes a `/word` in a message for a command of its own, so the host puts a mark
+  before each one, and the journal reader and the gateway take it off again
+  (`prompt_text.rs`).
 - **Plugin and extension**: code that runs inside the host process and renders model
   requests: `opencode2-plugin/thalamus/` and `pi-extension/thalamus/`. The hook asks the
   module when it needs a fresh plan. If the module has pre-authorized reuse and the held
@@ -66,7 +69,8 @@ wiring are in `crates/thalamus-harness-module/`. `src/` paths below are in one o
   compaction), and applies the run's model and effort to its main-thread steps.
 - **Vault relay** (`src/vault_relay.rs`, `src/vault_relay/`): gives the auth plugins
   inside a host the vault accounts they may use, through the module's own vault grant,
-  over a socket only this user can open. Each OpenCode server, hosted Pi and sign-in
+  over a socket only this user can open. A data folder whose path is too long for a
+  socket gets one in a private folder with a short path. Each OpenCode server, hosted Pi and sign-in
   update check gets its own token, limited to the plugin families it loads. Adopted
   hosts keep their access across module restarts; once a host is proven gone, the relay
   revokes its token and closes its connections. If the relay cannot open, hosts start

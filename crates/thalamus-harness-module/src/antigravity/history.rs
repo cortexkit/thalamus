@@ -7,6 +7,7 @@
 
 use super::descriptor::{self, Decoder, Message};
 use super::layouts::Layouts;
+use super::prompt_text;
 use super::resume;
 use crate::neutral::antigravity::StepNames;
 use crate::runner::store::harness_content::HarnessContent;
@@ -715,7 +716,8 @@ fn body(mid: String, payload: &[u8], decoder: &Decoder) -> Result<Value, String>
             let prompt = step
                 .named("user_input")
                 .ok_or("Antigravity user input has no payload")?;
-            text_part(prompt.text("user_response"), &mut parts);
+            let text = prompt.text("user_response").map(prompt_text::from_agent);
+            text_part(text.as_deref(), &mut parts);
             for media in prompt.repeated("media") {
                 if let (Some(mime), Some(data)) = (
                     media.text_or_tag("mime_type", 1),
@@ -849,6 +851,11 @@ pub(super) fn finished_turn(body: &Value) -> bool {
         && body["parts"]
             .as_array()
             .is_some_and(|parts| parts.iter().all(|part| part.get("functionCall").is_none()))
+}
+
+#[cfg(test)]
+pub(super) fn read_step(payload: &[u8], decoder: &Decoder) -> Value {
+    body(mid(0), payload, decoder).unwrap()
 }
 
 #[cfg(test)]

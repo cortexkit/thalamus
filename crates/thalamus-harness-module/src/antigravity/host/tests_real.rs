@@ -32,6 +32,7 @@ mod pre_tool;
 mod release_change;
 mod restart;
 mod side_questions;
+mod slash_words;
 mod steers;
 mod step_events;
 mod thrown_away_reply;

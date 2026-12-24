@@ -192,3 +192,55 @@ async fn real_antigravity_joins_neighbouring_moved_replies() {
         ]
     );
 }
+
+/// Moved words after a slash are stored as the agent would have been given them, and read back
+/// as they were moved. The agent repeats them in its next request, which goes out under a
+/// compaction view too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_takes_moved_words_after_a_slash() {
+    use crate::antigravity::prompt_text;
+    let texts = [
+        "MOVED /learn one",
+        "/plan MOVED two",
+        "my own \u{E000}/usage MOVED",
+    ];
+    let rig = Rig::new();
+    let module = rig.start().await;
+    let (_, decoder) = module.host.decoder().await.unwrap();
+    for text in texts {
+        let payload = crate::antigravity::steps::encode(&decoder, &prompt(text))
+            .unwrap()
+            .payload;
+        let given = prompt_text::to_agent(text);
+        assert_ne!(given, text);
+        assert!(
+            payload
+                .windows(given.len())
+                .any(|bytes| bytes == given.as_bytes()),
+            "{text:?}"
+        );
+        let read = history::read_step(&payload, &decoder);
+        assert_eq!(read["parts"][0]["text"], text);
+    }
+    module.stop().await;
+
+    let steps = [
+        prompt(texts[0]),
+        reply("MOVED answer"),
+        prompt(texts[2]),
+        reply("MOVED answer"),
+    ];
+    for managed in [false, true] {
+        let (status, contents) = turn_after(&steps, managed).await;
+        assert_eq!(status["state"], "completed", "managed={managed}: {status}");
+        assert_eq!(
+            holding(&contents, &[texts[0], "my own /usage MOVED"]),
+            [
+                json!(["user", [texts[0]]]),
+                json!(["user", ["my own /usage MOVED"]])
+            ],
+            "managed={managed}"
+        );
+    }
+}

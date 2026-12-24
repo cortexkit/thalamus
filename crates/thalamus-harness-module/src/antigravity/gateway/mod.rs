@@ -1,7 +1,6 @@
 //! A session-authenticated, loopback-only Antigravity gateway.
 
 use std::collections::HashMap;
-use std::convert::Infallible;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,18 +11,18 @@ use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::header::{CONNECTION, CONTENT_TYPE};
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinHandle;
 
 pub(crate) mod fork;
 mod forward;
 mod generate;
 pub mod history;
 mod kept;
+mod listen;
 mod native;
 pub mod native_forward;
 mod payer;
@@ -50,8 +49,8 @@ use crate::Error;
 
 pub const SESSION_HEADER: &str = "x-thalamus-antigravity-key";
 
-const MAX_CONNECTIONS: usize = 16;
 const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+/// How long the body of a request may take.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 type BoxError = Error;
@@ -174,7 +173,7 @@ pub async fn start(deps: GatewayDeps) -> Result<GatewayHandle, Error> {
         kept: kept::Kept::default(),
     });
     let forks = Arc::new(fork::ForkLane::new(state.clone()));
-    let listener = tokio::spawn(accept(tcp, state));
+    let listener = tokio::spawn(listen::accept(tcp, state));
     Ok(GatewayHandle {
         address,
         sessions,
@@ -189,61 +188,27 @@ struct State {
     kept: kept::Kept,
 }
 
-async fn accept(tcp: TcpListener, state: Arc<State>) {
-    let mut connections = JoinSet::new();
-    loop {
-        tokio::select! {
-            _ = connections.join_next(), if !connections.is_empty() => {},
-            accepted = tcp.accept(), if connections.len() < MAX_CONNECTIONS => {
-                let (stream, peer) = match accepted {
-                    Ok(accepted) => accepted,
-                    Err(error) => {
-                        tracing::warn!(target: "antigravity", %error, "the gateway could not accept a connection");
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        continue;
-                    }
-                };
-                if !peer.ip().is_loopback() {
-                    continue;
-                }
-                let state = state.clone();
-                connections.spawn(async move {
-                    let service = hyper::service::service_fn(move |request| {
-                        let state = state.clone();
-                        async move { Ok::<_, Infallible>(handle(&state, request).await) }
-                    });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .timer(TokioTimer::new())
-                        .header_read_timeout(READ_TIMEOUT)
-                        .serve_connection(TokioIo::new(stream), service)
-                        .await;
-                });
-            }
-        }
+async fn handle(
+    state: &State,
+    registration: &Registration,
+    request: Request<Incoming>,
+) -> Response<Body> {
+    // The path names only the gateway route and the model, never a secret.
+    let path = request.uri().path().to_owned();
+    match serve(state, registration, request).await {
+        Ok(response) => response,
+        Err(refusal) => refused(&path, refusal),
     }
 }
 
-async fn handle(state: &State, request: Request<Incoming>) -> Response<Body> {
-    // The path names only the gateway route and the model, never a secret.
-    let path = request.uri().path().to_owned();
-    let result = match authenticate(&state.sessions, &request) {
-        Ok(registration) => serve(state, &registration, request).await,
-        Err(refusal) => Err(refusal),
-    };
-    result.unwrap_or_else(|refusal| {
-        tracing::info!(target: "antigravity", status = refusal.status.as_u16(), code = refusal.code,
-            %path, reason = %refusal.message, "the gateway refused a request");
-        let mut response = json_response(
-            refusal.status,
-            json!({"error": {
-                "code": refusal.status.as_u16(), "status": refusal.code, "message": refusal.message
-            }}),
-        );
-        response
-            .headers_mut()
-            .insert(CONNECTION, "close".parse().expect("valid header value"));
-        response
-    })
+fn refused(path: &str, refusal: Refusal) -> Response<Body> {
+    tracing::info!(target: "antigravity", status = refusal.status.as_u16(), code = refusal.code,
+        %path, reason = %refusal.message, "the gateway refused a request");
+    let mut response = json_response(refusal.status, refusal.body());
+    response
+        .headers_mut()
+        .insert(CONNECTION, "close".parse().expect("valid header value"));
+    response
 }
 
 fn authenticate(
@@ -411,6 +376,13 @@ impl Refusal {
             message: message.into(),
             run_error: None,
         }
+    }
+
+    /// The answer's body, in the form Google's own refusals have.
+    fn body(&self) -> Value {
+        json!({"error": {
+            "code": self.status.as_u16(), "status": self.code, "message": self.message
+        }})
     }
 
     /// This refusal, ending the run with `error`.

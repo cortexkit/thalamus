@@ -280,13 +280,13 @@ async fn harness_management_bounds_pending_requests() {
     let rig = Rig::for_wire(None);
     let (_control, mut wire) = running(&daemon, &rig);
     bind(&mut wire, Principal::Direct).await;
-    for corr in CALL..CALL + QUEUE_CAPACITY as u64 {
-        call(&mut wire, corr, "harness.install", claude()).await;
-        question(&mut wire, "harness.install").await;
+    call(&mut wire, CALL, "harness.install", claude()).await;
+    question(&mut wire, "harness.install").await;
+    // However often it is asked again, the person has one question to answer.
+    for again in CALL + 1..=CALL + QUEUE_CAPACITY as u64 {
+        call(&mut wire, again, "harness.install", claude()).await;
+        refusal(&mut wire, again, "busy").await;
     }
-    let overflow = CALL + QUEUE_CAPACITY as u64;
-    call(&mut wire, overflow, "harness.install", claude()).await;
-    refusal(&mut wire, overflow, "busy").await;
     assert_eq!(rig.store().job_state(CLAUDE).unwrap(), None);
 }
 

@@ -10,7 +10,7 @@ use hyper_util::rt::TokioExecutor;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::super::resume;
+use super::super::{prompt_text, resume};
 use super::kept::Keeping;
 use super::payer::Attempt;
 use super::provider_error::{self, Outcome};
@@ -93,6 +93,7 @@ pub(super) async fn serve(
 ) -> Result<Response<Body>, Refusal> {
     let deps = &state.deps;
     let session = &registration.session;
+    prompt_text::restore_request(&mut request.body);
     // Before anything looks at the request: the model never learns that a restart cut the
     // turn, and what goes out is the request that was cut.
     if resume::mentions(&request.body) {

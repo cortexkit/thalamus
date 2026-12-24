@@ -304,6 +304,9 @@ auth plugins access to their accounts through the module's vault grant, without 
 plugin a direct vault connection.
 If the relay cannot open, hosts still start without relay access to the vault and
 health reports the relay unavailable. There is no direct-connection fallback.
+A socket's path can hold about 100 characters. If the data folder's path is longer, the
+socket lies in a private folder with a short path instead ([data folder](#22-data-folder)).
+If that isn't possible either, health says that the folder's path is too long.
 
 ### 2.2 Data folder
 
@@ -323,7 +326,7 @@ The store's folder, which the daemon's storage descriptor names; by default
 | `opencode2-server/`, `opencode2-worker-server/`, `hosts/` | Private state for the heads and optional workers servers, and their process records, which name their holders as owners. |
 | `holders/` | Owner-only, one set per held host (`<host id>` is `opencode2` for the heads server, `opencode2-workers` for the workers server, and `pi-<name>` for a hosted Pi head): `<host id>.json`, the holder record (identities of the holder, the host and the keeper that launches and reaps the host; the holder's control endpoint; the generation it was last attached at; and how the host ended); `<host id>.stop-report`, the host's direct children before each signal of a stop; `<host id>.holder.log` and `<host id>.host.log` (the OpenCode 2 server's output, with launch secrets masked, up to 1 MiB of output plus a truncation marker per launch). The logs rotate to `.prev` on launch; if rotation fails, the launch can append instead. Control secrets live only in Claustrum as `holder.<host id>`, not in this folder. For each OpenCode 2 server, `<host id>.ending` records the ended holder's identity and the reason its runs end with. It is written before replacing that holder's record and removed once its runs have ended; it has no `.json` ending, so no reader takes it for a holder record. It lives outside the store and changes nothing in it. |
 | `opencode-sessions/roots.json` | The sessions Astrocyte reads for billing, including the copied-history sequence cutoff for a received OpenCode 2 session. |
-| `vault-relay/` | On Unix, the owner-only directory for `relay.sock`; Windows uses a named pipe instead. The relay issues per-launch tokens. Claustrum keeps a held host's token hash and plugin allowlist so the host can keep using the relay after a module restart. |
+| `vault-relay/` | On Unix, the owner-only directory for `relay.sock`; Windows uses a named pipe instead. When this path is too long for a socket, the socket lies in `ck-relay-<digest of the data folder's path>/` in `$XDG_RUNTIME_DIR`, else in the user's temporary folder, else in `/tmp`; that folder is owner-only and goes when the module stops. The relay issues per-launch tokens. Claustrum keeps a held host's token hash and plugin allowlist so the host can keep using the relay after a module restart. |
 | `claude-code/roots.json` | Claude Code billing roots, including the runner's `owner_session` name from the build that sends request-id step keys; see [Claude Code notes](harness-llm-runner.md#claude-code-notes). |
 | `payer/payer.db`, `payer/store.high-water` | The payer store Astrocyte reads who paid for each request from, and its restore detection; see [data model](data-model.md#6-the-payer-store). |
 | `moved-views/` | First views placed by `install-moved-view`. |
@@ -638,7 +641,11 @@ request before doing any work. From a terminal or other plain connection:
 |---|---|
 | `agent_streams.restore`, `session.retention_apply`, `harness_move.abort`, `harness_move.reset_destination` | Ask: the person must approve the prompt each time. At Locked, the daemon refuses these operations without prompting. |
 | `operator.repair_hidden_pi_replies` with `apply: true` | Ask: the person must approve the prompt each time. At Locked, the daemon refuses the apply without prompting. The check does not ask. |
+| `harness.install`, `harness.remove` | Ask: from a terminal the person must approve the prompt each time, at every level. CortexKit's own desktop and phone apps, which the daemon recognizes, may confirm it themselves. At Locked, the daemon refuses these operations from a terminal without prompting. |
 | `harness_move.translate`, `scenario.copy` | Routine: the daemon can approve without a prompt at Open. At Balanced and Locked, the person must approve the prompt. |
+
+At most one question for each operation, and four in all, wait for the person at a time. A
+further request is refused `busy`, and its message says which question to answer first.
 
 A decline (`operator_declined`) or an unavailable prompt (`operator_presence_unavailable`)
 leaves the operation undone. Where required, confirmation applies to one request,

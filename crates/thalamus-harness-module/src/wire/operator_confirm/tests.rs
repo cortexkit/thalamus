@@ -94,6 +94,19 @@ impl Daemon {
         .await;
     }
 
+    /// Ask for `op` on the bound route under the correlation `corr`.
+    async fn ask(&mut self, corr: u64, op: &str, params: &Value) {
+        let body = json!({"method": op, "params": params});
+        self.send(FrameType::Request, CHANNEL, EPOCH, corr, body)
+            .await;
+    }
+
+    async fn answer_to(&mut self, corr: u64, ty: FrameType) -> Value {
+        let frame = self.receive().await;
+        assert_eq!((frame.header.corr, frame.header.ty), (corr, ty));
+        serde_json::from_slice(&frame.body).unwrap()
+    }
+
     async fn question(&mut self, op: &str, target: &str) -> u64 {
         let frame = self.receive().await;
         assert_eq!(
@@ -154,16 +167,96 @@ impl Daemon {
 }
 
 #[test]
-fn operator_confirmation_declares_chat_and_harness_mutations_as_routine() {
+fn operator_confirmation_never_declares_installs_and_removals_as_routine() {
     let advertised = json!(manifest(None));
-    let routine = json!([
-        "harness_move.translate",
-        "scenario.copy",
-        "harness.install",
-        "harness.remove"
-    ]);
-    assert_eq!(advertised["confirm_operations"], routine);
-    assert_eq!(advertised["routine_operations"], routine);
+    assert_eq!(
+        advertised["confirm_operations"],
+        json!([
+            "harness_move.translate",
+            "scenario.copy",
+            "harness.install",
+            "harness.remove"
+        ])
+    );
+    assert_eq!(
+        advertised["routine_operations"],
+        json!(["harness_move.translate", "scenario.copy"])
+    );
+}
+
+/// Four different operations may wait for the person, each once. One more is refused at once
+/// and says why, and there is room again when a question is answered. The module's health and
+/// other callers' reads go on meanwhile.
+#[tokio::test]
+async fn open_questions_are_few_and_hold_up_nothing_else() {
+    let mut daemon = Daemon::connect(Serving::Unavailable, Principal::Direct, "").await;
+    let chat = json!({"session_ref": "chat"});
+    let copy = json!({"session": "chat"});
+    let repair = json!({"session_ref": "chat", "ordinals": [2], "apply": true});
+    let waiting = [
+        ("agent_streams.restore", json!({})),
+        ("harness_move.abort", chat.clone()),
+        ("harness_move.reset_destination", chat),
+        ("scenario.copy", copy.clone()),
+    ];
+    let mut questions = Vec::new();
+    for (at, (op, params)) in waiting.iter().enumerate() {
+        daemon.ask(20 + at as u64, op, params).await;
+        questions.push(daemon.question(op, "").await);
+        // Asked again, it isn't put to the person a second time.
+        daemon.ask(40, op, params).await;
+        let refused = daemon.answer_to(40, FrameType::Error).await;
+        assert_eq!(refused["code"], "busy", "{refused}");
+        let why = refused["message"].as_str().unwrap();
+        assert!(why.contains(op) && why.contains("already waits"), "{why}");
+    }
+    let fifth = crate::repair_hidden_pi_replies::OPERATION;
+    daemon.ask(41, fifth, &repair).await;
+    let refused = daemon.answer_to(41, FrameType::Error).await;
+    assert_eq!(refused["code"], "busy", "{refused}");
+    let why = refused["message"].as_str().unwrap();
+    assert!(why.contains("4 other operations"), "{why}");
+
+    let health = json!({"op": "health.check"});
+    daemon.send(FrameType::Request, 0, 0, 42, health).await;
+    let frame = daemon.receive().await;
+    assert_eq!(
+        (frame.header.corr, frame.header.ty),
+        (42, FrameType::Response)
+    );
+
+    daemon.approve(questions[3]).await;
+    daemon.answer_to(23, FrameType::Error).await;
+    daemon.ask(43, fifth, &repair).await;
+    daemon.question(fifth, "chat").await;
+    daemon.disconnect().await;
+}
+
+/// While the module starts, reads of stored events wait for it. However many there are, the
+/// daemon's health check is answered, and an operator's action gets its question.
+#[tokio::test]
+async fn reads_waiting_for_the_start_hold_up_nothing_else() {
+    let mut daemon = Daemon::connect(Serving::Starting, Principal::Direct, "").await;
+    let read = json!({"event_name": "message_finished", "event_key": "key"});
+    for corr in 100..164 {
+        daemon.ask(corr, "events_get", &read).await;
+    }
+    daemon.ask(200, "events_get", &read).await;
+    let refused = daemon.answer_to(200, FrameType::Error).await;
+    assert_eq!(refused["code"], "busy", "every place for reads is taken");
+    let health = json!({"op": "health.check"});
+    for corr in 201..204 {
+        daemon
+            .send(FrameType::Request, 0, 0, corr, health.clone())
+            .await;
+        let frame = daemon.receive().await;
+        assert_eq!(
+            (frame.header.corr, frame.header.ty),
+            (corr, FrameType::Response)
+        );
+    }
+    daemon.ask(204, "agent_streams.restore", &json!({})).await;
+    daemon.question("agent_streams.restore", "").await;
 }
 
 #[tokio::test]

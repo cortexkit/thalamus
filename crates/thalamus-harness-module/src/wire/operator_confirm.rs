@@ -25,8 +25,13 @@ static NEXT_CORRELATION: AtomicU64 = AtomicU64::new(1 << 62);
 
 type Caller = (u16, u32, u64);
 
+/// How many questions wait for the person at once, each about another operation. Every one
+/// holds a request open until it is answered, and nobody reads a pile of them with care.
+const MAX_OPEN: usize = 4;
+
 struct Pending {
     caller: Caller,
+    operation: String,
     reply: Option<oneshot::Sender<Frame>>,
 }
 
@@ -40,13 +45,15 @@ impl Confirmations {
         self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// The question whether the person wants `operation`, not sent yet; or why it can't be
+    /// asked while others are open.
     pub(super) fn ask(
         self: &Arc<Self>,
         tx: &mpsc::Sender<Frame>,
         caller: &Frame,
         operation: &str,
         summary: String,
-    ) -> Result<Question, Error> {
+    ) -> Result<Result<Question, Refusal>, Error> {
         let corr = NEXT_CORRELATION.fetch_add(1, Ordering::Relaxed);
         let header = &caller.header;
         let request = OperatorConfirmRequest::new(summary, header.channel, header.epoch)
@@ -63,14 +70,20 @@ impl Confirmations {
         )?;
         let (reply, received) = oneshot::channel();
         // Register before spawning the work: the next frame may cancel this request.
-        self.pending().insert(
+        let mut pending = self.pending();
+        if let Some(refusal) = no_room(&pending, operation) {
+            return Ok(Err(refusal));
+        }
+        pending.insert(
             corr,
             Pending {
                 caller: (header.channel, header.epoch, header.corr),
+                operation: operation.to_owned(),
                 reply: Some(reply),
             },
         );
-        Ok(Question {
+        drop(pending);
+        Ok(Ok(Question {
             confirmed: self.clone(),
             tx: tx.clone(),
             frame: Some(frame),
@@ -78,7 +91,7 @@ impl Confirmations {
             corr,
             version: header.ver,
             waiting_on_daemon: false,
-        })
+        }))
     }
 
     pub(super) fn receive(&self, frame: &Frame) -> bool {
@@ -111,6 +124,21 @@ impl Confirmations {
             (c, e) != (channel, epoch)
         });
     }
+}
+
+fn no_room(open: &HashMap<u64, Pending>, operation: &str) -> Option<Refusal> {
+    // One that was answered is kept until its own task has read the answer.
+    let waiting: Vec<_> = open.values().filter(|open| open.reply.is_some()).collect();
+    let why = if waiting.iter().any(|other| other.operation == operation) {
+        format!(
+            "{operation} already waits for the person to confirm it; answer that question first"
+        )
+    } else if waiting.len() >= MAX_OPEN {
+        format!("{MAX_OPEN} other operations already wait for the person to confirm them; answer one of those questions first")
+    } else {
+        return None;
+    };
+    Some(Refusal::new("busy", &why, None))
 }
 
 pub(super) struct Question {

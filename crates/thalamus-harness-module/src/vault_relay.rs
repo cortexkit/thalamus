@@ -34,6 +34,8 @@ use std::sync::Arc;
 
 pub(crate) mod capability;
 pub mod fanout;
+#[cfg(unix)]
+mod place;
 pub mod server;
 pub mod share;
 pub mod vault;
@@ -168,6 +170,17 @@ pub struct Opened {
     pub hosts: HostVault,
 }
 
+/// What health says of a relay that didn't open. A path that is too long is the one cause a
+/// person can do something about; any other stands in the log.
+fn shown(error: &crate::Error) -> String {
+    #[cfg(unix)]
+    if let Some(too_long) = error.downcast_ref::<place::TooLong>() {
+        return format!("vault relay unavailable: {too_long}");
+    }
+    let _ = error;
+    "vault relay unavailable".into()
+}
+
 /// Open the relay and have the servers `opencode2` starts carry its launch environment.
 pub async fn open_for_hosts(
     root: &Path,
@@ -197,7 +210,7 @@ pub async fn open_for_hosts(
         Err(error) => {
             tracing::error!(target: "vault_relay", %error,
                 "the hosts' auth plugins get no vault until a module start opens the relay");
-            health.vault_relay_unavailable();
+            health.vault_relay_unavailable(shown(&error));
             Opened {
                 relay: None,
                 hosts: HostVault::Unavailable,

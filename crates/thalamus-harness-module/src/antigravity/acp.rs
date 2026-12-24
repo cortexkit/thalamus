@@ -1,6 +1,7 @@
 //! NDJSON ACP over the owned agent's stdio. Only cancellation writes while a request
 //! is in flight: a second prompt would let the agent end the first RPC early.
 
+use super::prompt_text;
 use crate::claude_code::process::{ChildStdin, ChildStdout};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -145,6 +146,8 @@ impl Connection {
         Ok(id)
     }
 
+    /// Give the agent the user message `text`, with none of its words left for a command of
+    /// the agent's own ([`prompt_text`]).
     pub async fn prompt(
         &self,
         native: uuid::Uuid,
@@ -154,7 +157,7 @@ impl Connection {
     ) -> Result<Value, String> {
         self.exchange(
             "session/prompt",
-            json!({"sessionId":native,"prompt":[{"type":"text","text":text}]}),
+            json!({"sessionId":native,"prompt":[{"type":"text","text":prompt_text::to_agent(text)}]}),
             Some(native),
             Some(sent),
             updates,

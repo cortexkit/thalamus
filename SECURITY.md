@@ -98,12 +98,22 @@ of its own:
 | Each OpenCode 2 server's own API | Its holder alone | A password the holder makes at each server start, hands the server in its environment and sends as Basic auth. No module instance holds it. |
 | The Claude Code gateway | Claude Code | The request must name a session the module hosts (`x-claude-code-session-id`) and carry that session's launch key (`x-api-key`, or `authorization: Bearer`). Otherwise it gets `401` with an `authentication_error`, and nothing is read from the vault or sent upstream. The gateway also refuses a connection from an address other than loopback. |
 | The Claude Code MCP server (`/mcp`) | Claude Code | Exactly one `x-thalamus-session-token` header holding the current launch's token, 32 random bytes made before the process starts. Anything else, and every request carrying an `Origin` header, gets `403`. |
+| The Antigravity gateway | Antigravity | Exactly one `x-thalamus-antigravity-key` header holding the launch key of a session the module hosts. Otherwise it gets `401`, and nothing is read from the vault or sent upstream. The gateway also refuses a connection from an address other than loopback. |
+
+Any local account can open connections to these ports without a token. At the Antigravity
+gateway such a connection takes none of the 256 places of the hosted sessions: at most 32 may
+wait to show a key, each for 5 seconds, and further ones are refused with `503`. A program
+that keeps those 32 taken can still delay the first request of a new connection.
 
 The vault relay is not a loopback endpoint. It is a Unix domain socket,
 `vault-relay/relay.sock` in the module's data folder, whose folder is owner-only (0700)
-and socket 0600; on Windows it is a named pipe that grants access only to the current
-user's security identifier (SID) and refuses remote clients. A connection must present
-a valid launch token first; one presenting an unknown or revoked token is closed without
+and socket 0600. When that path is too long for a socket, the folder is a private one
+(`ck-relay-` and a digest of the data folder's path) in the user's runtime folder or the
+system's temporary folder. The module uses it only if this user owns it, nobody else can
+enter it, it is no link, and no other account can replace it; it removes it when it stops.
+On Windows the relay is a named pipe that grants access only to the current user's
+security identifier (SID) and refuses remote clients. A connection must
+present a valid launch token first; one presenting an unknown or revoked token is closed without
 an answer. Every request on that connection is limited to the token's allowlist. The
 plugins in the OpenCode 2 server and in Pi read the relay's address and token from their
 launch environment and remove both.

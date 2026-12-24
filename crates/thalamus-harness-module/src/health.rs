@@ -348,11 +348,11 @@ impl Health {
         r.settings_warnings = warnings;
     }
 
-    pub(crate) fn vault_relay_unavailable(&self) {
+    pub(crate) fn vault_relay_unavailable(&self, reason: String) {
         self.readiness
             .write()
             .unwrap_or_else(|p| p.into_inner())
-            .vault_relay = Some("vault relay unavailable".into());
+            .vault_relay = Some(reason);
     }
     /// Record the held hosts adopted with settings this build wouldn't launch them with
     /// (`Some` naming each and what differs), or that there is none (`None`).
@@ -1028,14 +1028,17 @@ mod tests {
             "Settings aren't approved; the runner is using defaults",
             vec!["/pi/env/SHARED_DIR: user variable unused".into()],
         );
-        health.vault_relay_unavailable();
+        health.vault_relay_unavailable("the folder's path is too long".into());
         let (status, _, metrics) = health.report();
         assert_eq!(status, HealthStatus::Ok);
         assert_eq!(
             metrics["components"]["settings"]["warnings"],
             json!(["/pi/env/SHARED_DIR: user variable unused"])
         );
-        assert_eq!(metrics["components"]["vault_relay"]["ready"], false);
+        assert_eq!(
+            metrics["components"]["vault_relay"],
+            json!({"ready": false, "reason": "the folder's path is too long"})
+        );
         assert!(metrics["components"].get("agent_streams").is_none());
     }
 

@@ -165,6 +165,15 @@ fn each_item_pairs_with_the_steps_behind_it() {
     );
 }
 
+/// The agent stores a prompt whole and drops what shows nothing from its request.
+#[test]
+fn a_prompt_pairs_without_the_invisible_characters_the_agent_drops() {
+    let mut steps = steps();
+    steps[0].body["parts"][0]["text"] = json!("FI\u{200B}RST\u{E000}\u{1B}");
+    let known = pair(&items(), &steps).unwrap().unwrap().known;
+    assert_eq!(known[0], entry(0, &[Some("0")]));
+}
+
 #[test]
 fn a_step_not_stored_yet_leaves_the_pairing_open() {
     let mut steps = steps();
