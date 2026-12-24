@@ -5,7 +5,7 @@
         "command": "printf EACH_TOOL",
         "description": "Print a probe marker"
       },
-      "call_key": "msg_2a63e7fb0001m0hRISyyHnqtQW/call_each",
+      "call_key": "msg_2a6a582b8001s72EF0Fwcc63lM/call_each",
       "name": "bash",
       "ordinal": 2,
       "outcome": "refused",

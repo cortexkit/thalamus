@@ -1,7 +1,7 @@
 {
   "method": "transform.hook",
   "params": {
-    "call_key": "msg_2a63e8353001x95WgFAcc7fGs3/call_each",
+    "call_key": "msg_2a6a5864300182PMsZqdssGKsb/call_each",
     "hook": "pre_tool",
     "input": {
       "command": "CHECKED_ARGUMENT",
@@ -11,7 +11,7 @@
       "level": "strict"
     },
     "phase": "validate",
-    "step_id": "msg_2a63e8353001x95WgFAcc7fGs3",
+    "step_id": "msg_2a6a5864300182PMsZqdssGKsb",
     "tool": "bash",
     "tool_call_id": "call_each"
   }

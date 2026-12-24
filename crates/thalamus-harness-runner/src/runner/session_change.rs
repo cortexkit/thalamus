@@ -455,8 +455,8 @@ fn tools_not_listed(definitions: &Value, answer: &Value) -> Option<Value> {
     (!added.is_empty()).then_some(Value::Array(added))
 }
 
-/// The definitions `tools` as a host gets them in a surface of a plan with `items`. A host that
-/// registers a tool ahead compares it with the one its request then names.
+/// The definitions `tools` as a host gets them once a plan with the step-transform `items` is in
+/// effect. A host that registers a tool ahead compares it with the one its request then names.
 fn as_served(tools: Value, items: &[super::step_transform::StepItem]) -> Value {
     let mut surface = json!({ "tools": tools });
     super::pre_tool::note_waits(items, &mut surface);

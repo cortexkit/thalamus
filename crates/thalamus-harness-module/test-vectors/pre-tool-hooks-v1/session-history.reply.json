@@ -1,13 +1,13 @@
 {
   "history_version": 0,
-  "incarnation": "inc_f27452bd3b394742989ccbc0662d3e30",
+  "incarnation": "inc_daca0406f8bc4319877a882d2d490cec",
   "messages": [
     {
       "delivered_as": {
         "mode": "idle_start"
       },
       "message": {
-        "id": "msg_2a63e7f27001c0qGyVZP9PZwlS",
+        "id": "msg_2a6a582350016qMiaf3YpvVyW9",
         "metadata": {
           "cortexkit_delivery": {
             "delivery_id": "llmr:74e18bbc9b41d971bd33a15770ec8758:1:242a2509e9d4d75da33c5837:start",
@@ -16,11 +16,11 @@
         },
         "text": "EACH_TOOL Please run the sample command.",
         "time": {
-          "created": 1798085443468
+          "created": 1798092194448
         },
         "type": "user"
       },
-      "mid": "msg_2a63e7f27001c0qGyVZP9PZwlS",
+      "mid": "msg_2a6a582350016qMiaf3YpvVyW9",
       "ordinal": 1,
       "role": "user",
       "run": {
@@ -30,7 +30,7 @@
       },
       "send_id": "denied",
       "sender": "prefrontal-core",
-      "written_at": 1798085443468
+      "written_at": 1798092194448
     },
     {
       "message": {
@@ -52,16 +52,16 @@
               "status": "error"
             },
             "time": {
-              "completed": 1798085443884,
-              "created": 1798085443827,
-              "ran": 1798085443840
+              "completed": 1798092194856,
+              "created": 1798092194765,
+              "ran": 1798092194776
             },
             "type": "tool"
           }
         ],
         "cost": 0,
         "finish": "tool-calls",
-        "id": "msg_2a63e7fb0001m0hRISyyHnqtQW",
+        "id": "msg_2a6a582b8001s72EF0Fwcc63lM",
         "model": {
           "id": "probe",
           "providerID": "probe",
@@ -69,10 +69,10 @@
         },
         "rawFinish": "tool_calls",
         "time": {
-          "completed": 1798085443896,
-          "created": 1798085443797,
-          "firstToken": 1798085443823,
-          "streamed": 1798085443845
+          "completed": 1798092194865,
+          "created": 1798092194735,
+          "firstToken": 1798092194761,
+          "streamed": 1798092194780
         },
         "tokens": {
           "cache": {
@@ -85,7 +85,7 @@
         },
         "type": "assistant"
       },
-      "mid": "msg_2a63e7fb0001m0hRISyyHnqtQW",
+      "mid": "msg_2a6a582b8001s72EF0Fwcc63lM",
       "ordinal": 2,
       "role": "assistant",
       "run": {
@@ -95,12 +95,12 @@
       },
       "tool_calls": [
         {
-          "call_key": "msg_2a63e7fb0001m0hRISyyHnqtQW/call_each",
+          "call_key": "msg_2a6a582b8001s72EF0Fwcc63lM/call_each",
           "indeterminate": false,
           "tool_call_id": "call_each"
         }
       ],
-      "written_at": 1798085443797
+      "written_at": 1798092194735
     },
     {
       "message": {
@@ -113,7 +113,7 @@
         ],
         "cost": 0,
         "finish": "stop",
-        "id": "msg_2a63e814f001P7CKpWsjF0piS3",
+        "id": "msg_2a6a5844f001jkKMva489rgFBD",
         "model": {
           "id": "probe",
           "providerID": "probe",
@@ -121,10 +121,10 @@
         },
         "rawFinish": "stop",
         "time": {
-          "completed": 1798085443974,
-          "created": 1798085443928,
-          "firstToken": 1798085443953,
-          "streamed": 1798085443971
+          "completed": 1798092194959,
+          "created": 1798092194911,
+          "firstToken": 1798092194936,
+          "streamed": 1798092194954
         },
         "tokens": {
           "cache": {
@@ -137,7 +137,7 @@
         },
         "type": "assistant"
       },
-      "mid": "msg_2a63e814f001P7CKpWsjF0piS3",
+      "mid": "msg_2a6a5844f001jkKMva489rgFBD",
       "ordinal": 3,
       "role": "assistant",
       "run": {
@@ -145,14 +145,14 @@
         "final": true,
         "run_id": "run_12dd913bffd07c463f5bdbf3"
       },
-      "written_at": 1798085443928
+      "written_at": 1798092194911
     },
     {
       "delivered_as": {
         "mode": "idle_start"
       },
       "message": {
-        "id": "msg_2a63e83150014p6LJ1OLNzRx5n",
+        "id": "msg_2a6a585f5001T17NFB447xSYYg",
         "metadata": {
           "cortexkit_delivery": {
             "delivery_id": "llmr:74e18bbc9b41d971bd33a15770ec8758:1:eac6a8a80535b295976c6309:start",
@@ -161,11 +161,11 @@
         },
         "text": "EACH_TOOL Please run the sample command.",
         "time": {
-          "created": 1798085444415
+          "created": 1798092195370
         },
         "type": "user"
       },
-      "mid": "msg_2a63e83150014p6LJ1OLNzRx5n",
+      "mid": "msg_2a6a585f5001T17NFB447xSYYg",
       "ordinal": 4,
       "role": "user",
       "run": {
@@ -175,7 +175,7 @@
       },
       "send_id": "rewritten",
       "sender": "prefrontal-core",
-      "written_at": 1798085444415
+      "written_at": 1798092195370
     },
     {
       "message": {
@@ -202,16 +202,16 @@
               "status": "completed"
             },
             "time": {
-              "completed": 1798085444540,
-              "created": 1798085444470,
-              "ran": 1798085444479
+              "completed": 1798092195477,
+              "created": 1798092195427,
+              "ran": 1798092195434
             },
             "type": "tool"
           }
         ],
         "cost": 0,
         "finish": "tool-calls",
-        "id": "msg_2a63e8353001x95WgFAcc7fGs3",
+        "id": "msg_2a6a5864300182PMsZqdssGKsb",
         "model": {
           "id": "probe",
           "providerID": "probe",
@@ -219,10 +219,10 @@
         },
         "rawFinish": "tool_calls",
         "time": {
-          "completed": 1798085444545,
-          "created": 1798085444445,
-          "firstToken": 1798085444463,
-          "streamed": 1798085444482
+          "completed": 1798092195484,
+          "created": 1798092195407,
+          "firstToken": 1798092195423,
+          "streamed": 1798092195437
         },
         "tokens": {
           "cache": {
@@ -235,7 +235,7 @@
         },
         "type": "assistant"
       },
-      "mid": "msg_2a63e8353001x95WgFAcc7fGs3",
+      "mid": "msg_2a6a5864300182PMsZqdssGKsb",
       "ordinal": 5,
       "role": "assistant",
       "run": {
@@ -245,13 +245,13 @@
       },
       "tool_calls": [
         {
-          "call_key": "msg_2a63e8353001x95WgFAcc7fGs3/call_each",
+          "call_key": "msg_2a6a5864300182PMsZqdssGKsb/call_each",
           "dispatched_to": "aft",
           "indeterminate": false,
           "tool_call_id": "call_each"
         }
       ],
-      "written_at": 1798085444445
+      "written_at": 1798092195407
     },
     {
       "message": {
@@ -264,7 +264,7 @@
         ],
         "cost": 0,
         "finish": "stop",
-        "id": "msg_2a63e83d6001T5DgsB53xlO4h3",
+        "id": "msg_2a6a586b3001JnhZzzbQMuCLVz",
         "model": {
           "id": "probe",
           "providerID": "probe",
@@ -272,10 +272,10 @@
         },
         "rawFinish": "stop",
         "time": {
-          "completed": 1798085444611,
-          "created": 1798085444578,
-          "firstToken": 1798085444595,
-          "streamed": 1798085444608
+          "completed": 1798092195549,
+          "created": 1798092195518,
+          "firstToken": 1798092195534,
+          "streamed": 1798092195546
         },
         "tokens": {
           "cache": {
@@ -288,7 +288,7 @@
         },
         "type": "assistant"
       },
-      "mid": "msg_2a63e83d6001T5DgsB53xlO4h3",
+      "mid": "msg_2a6a586b3001JnhZzzbQMuCLVz",
       "ordinal": 6,
       "role": "assistant",
       "run": {
@@ -296,7 +296,7 @@
         "final": true,
         "run_id": "run_c906943587be3464d26fdf28"
       },
-      "written_at": 1798085444578
+      "written_at": 1798092195518
     }
   ]
 }
