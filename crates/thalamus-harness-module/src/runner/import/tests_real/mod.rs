@@ -195,7 +195,14 @@ impl<'a> Chat<'a> {
             // An OpenCode 2 install must name a preparation of the chat.
             let mut prepare = params.clone();
             prepare["request_key"] = json!(format!("{native}-prepare"));
-            let prepared = management(runner, "prefrontal-core", app::PREPARE, prepare).await;
+            let prepared = loop {
+                let answer =
+                    management(runner, "prefrontal-core", app::PREPARE, prepare.clone()).await;
+                if answer["state"] != "running" {
+                    break answer;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            };
             params["prepare_id"] = prepared["prepared"]["prepare_id"].clone();
         }
         let reply = management(runner, "prefrontal-core", app::INSTALL, params).await;

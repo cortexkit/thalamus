@@ -181,6 +181,10 @@ another credential. Launch-facts sidecars keep digests of the environment, provi
 authentication settings, and login configuration. Retiring a plaintext sidecar does not
 change the comparison digest used to place an unchanged server.
 
+The OpenCode 2 server that converts an OpenCode 1 chat for an import gets a private home and
+configuration too, but no plugins, sign-ins or access to the vault relay. It listens on
+loopback behind a password that is made for this run, and it sees a copy of the one chat.
+
 A hosted Pi head's environment is built from nothing
 (`a_hosted_head_resumes_its_session_file_with_a_private_environment` in
 `thalamus-harness-pi`), and its configured `env` may not set the variables the launch

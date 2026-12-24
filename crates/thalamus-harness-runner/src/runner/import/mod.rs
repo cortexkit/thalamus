@@ -4,6 +4,8 @@ pub(super) mod admission;
 pub mod app;
 pub mod install;
 pub mod list;
+#[cfg(test)]
+mod opencode1_store;
 pub mod store;
 pub mod view;
 

@@ -29,6 +29,8 @@ use hyper_util::rt::TokioIo;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub mod convert;
 mod session_dir;
 pub use session_dir::session_directory;
 #[cfg(all(test, target_os = "linux"))]
@@ -84,17 +86,9 @@ pub fn runs(version: &str) -> bool {
     accepted(version) || since(version, OLDEST) && !since(version, (3, 0, 0))
 }
 
-/// What a person with OpenCode 1 does before an import: OpenCode 2 converts the old chats when
-/// it's first opened, and only the converted ones can be read. `None` for later versions.
-pub fn convert_first(version: &str) -> Option<String> {
-    let (major, ..) = release(version)?;
-    (major < 2).then(|| {
-        format!(
-            "OpenCode {version} is too old for CortexKit. Update it to version 2 and open it once, \
-             so that it converts your chats. Then import them, and don't go on in version 1 \
-             afterwards."
-        )
-    })
+/// Whether `version` is an OpenCode 1.
+pub fn is_opencode_1(version: &str) -> bool {
+    release(version).is_some_and(|(major, ..)| major < 2)
 }
 
 /// Why this module doesn't start `version`, as one sentence for the person.

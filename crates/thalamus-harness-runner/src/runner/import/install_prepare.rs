@@ -8,8 +8,9 @@
 //! cleanup of expired preparations, holds that source's [`Gate`].
 
 use super::{
-    blocking, busy, clean, cleanup, exactly_one, internal, key_reply, opencode2, preflight,
-    prepare, store_reply, stored_reply, Claim, Destination, Digests, Gate, Reply,
+    blocking, busy, clean, cleanup, exactly_one, internal, key_reply, opencode1, opencode2,
+    preflight, prepare, running, store_reply, stored_reply, Claim, Destination, Digests, Gate,
+    Prepared, Reply,
 };
 use crate::{
     runner::{
@@ -221,6 +222,9 @@ enum Begin {
 
 /// Read, check and seal the source as an install would, into this preparation's own
 /// staging folder. Nothing outside that folder is written.
+///
+/// A chat of OpenCode 1 has to be converted first, which can take minutes. That work goes on
+/// by itself, and this call and each identical one answers how far it is ([`running`]).
 pub async fn serve_from(
     runner: &Runner,
     request: Prepare,
@@ -233,6 +237,9 @@ pub async fn serve_from(
     root.to_str().ok_or_else(unavailable)?;
     let digest = request_digest(&request)?;
     let id = prepare_id(&digest);
+    if let Some(reply) = running::ask(runner, &request.request_key, &digest).await {
+        return reply;
+    }
     let dest = Destination::preparing(root, &request.source, &id);
     let native = &request.source.session;
     let gate = Gate::take(runner, dest.harness, native)?;
@@ -253,12 +260,42 @@ pub async fn serve_from(
         Begin::Answer(reply) => return reply,
         Begin::Run(ended) => ended,
     };
-    let (gate, _) = clean_staging(runner, root, gate, ended).await?;
+    let (mut gate, _) = clean_staging(runner, root, gate, ended).await?;
+    let mut opencode1_store = None;
     if let (Harness::Opencode2, Some(location)) = (request.source.harness, location.as_deref()) {
         // The same source checks as an install's: see `install::serve_from`.
         if let Err(refusal) = opencode2::resolve(location, root) {
             return fail(runner, &request, &dest, &digest, &id, refusal);
         }
+        let store = location.to_owned();
+        (gate, opencode1_store) =
+            blocking(gate, move || opencode1::is_source(&store).then_some(store)).await?;
+    }
+    if let Some(store) = opencode1_store {
+        let work = opencode1::Work {
+            hosts,
+            dest: dest.clone(),
+            root: root.clone(),
+            store,
+            native: native.clone(),
+            floor: request.tag_floor,
+            line: runner.import_conversions.clone(),
+        };
+        let (key, this, repeat) = (
+            request.request_key.clone(),
+            runner.self_ref.clone(),
+            digest.clone(),
+        );
+        running::start(runner, &key, &repeat, move |job, stop| async move {
+            let (_gate, outcome) =
+                opencode1::run(this.clone(), gate, work, job, stop, before_check).await?;
+            match this.upgrade() {
+                Some(runner) => finish(&runner, &request, &dest, &digest, &id, outcome),
+                None => running::stopped(),
+            }
+        });
+        let reply = running::ask(runner, &key, &repeat).await;
+        return reply.unwrap_or_else(running::stopped);
     }
     if let Err(refusal) = preflight(runner, hosts.as_ref(), root, &dest, native).await {
         return fail(runner, &request, &dest, &digest, &id, refusal);
@@ -282,9 +319,22 @@ pub async fn serve_from(
         )
     })
     .await?;
+    finish(runner, &request, &dest, &digest, &id, outcome)
+}
+
+/// Record the sealed snapshot and the reply that names it, or stop the preparation. The
+/// caller still holds the source's gate.
+fn finish(
+    runner: &Runner,
+    request: &Prepare,
+    dest: &Destination,
+    digest: &str,
+    id: &str,
+    outcome: Result<(Prepared, Value), Refusal>,
+) -> Reply {
     let (prepared, fingerprint) = match outcome {
         Ok(outcome) => outcome,
-        Err(refusal) => return fail(runner, &request, &dest, &digest, &id, refusal),
+        Err(refusal) => return fail(runner, request, dest, digest, id, refusal),
     };
     let expires = runner.now().saturating_add(LIFETIME_MS);
     let reply: Reply = Ok(json!({"prepared": {"prepare_id": id, "expires_at_ms": expires}}));
@@ -305,10 +355,10 @@ pub async fn serve_from(
                 fingerprint.to_string()
             ],
         )?)?;
-        store_reply(tx.tx, PREPARE, &request.request_key, &digest, &reply)
+        store_reply(tx.tx, PREPARE, &request.request_key, digest, &reply)
     });
     if let Err(error) = ready {
-        return fail(runner, &request, &dest, &digest, &id, internal(error));
+        return fail(runner, request, dest, digest, id, internal(error));
     }
     reply
 }
@@ -585,6 +635,30 @@ async fn clean_staging(
 /// Release an unused preparation. Repeating it, or naming an id that is unknown,
 /// expired or already released, answers `discarded: true`. Once an install has taken
 /// the preparation nothing is changed and the answer is `discarded: false`.
+///
+/// Naming the key of the request instead of its preparation also stops a conversion that
+/// still runs for it, and answers once nothing is left of it.
+pub(in crate::runner::import) async fn discard_request(runner: &Runner, key: &str) -> Reply {
+    running::discard(runner, key).await;
+    let id: Option<String> = runner
+        .store
+        .read("", |tx| {
+            tx.tx
+                .query_row(
+                    "SELECT prepare_id FROM thalamus_import_preparation WHERE request_key=?1",
+                    [key],
+                    |row| row.get(0),
+                )
+                .optional()
+        })
+        .map_err(internal)?;
+    match id {
+        Some(id) => discard(runner, &id).await,
+        None => Ok(json!({"discarded": true})),
+    }
+}
+
+/// [`discard_request`] by the preparation's id.
 pub(in crate::runner::import) async fn discard(runner: &Runner, id: &str) -> Reply {
     if !valid_prepare_id(id) {
         return Err(Refusal::invalid("prepare_id"));

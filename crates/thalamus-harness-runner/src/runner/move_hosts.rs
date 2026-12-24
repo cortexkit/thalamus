@@ -6,7 +6,9 @@ use serde_json::Value;
 use std::{
     fs::File,
     path::{Path, PathBuf},
+    time::Duration,
 };
+use tokio::sync::watch;
 use uuid::Uuid;
 
 pub struct OpenCodeMove<'a> {
@@ -81,6 +83,47 @@ pub struct AntigravityMedia {
     pub data: String,
 }
 
+/// Tells work that it isn't wanted any more, which it is once the sender is dropped.
+#[derive(Clone)]
+pub struct Stop(watch::Receiver<()>);
+
+impl Stop {
+    pub fn new() -> (watch::Sender<()>, Self) {
+        let (keep, stop) = watch::channel(());
+        (keep, Self(stop))
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.0.has_changed().is_err()
+    }
+
+    pub async fn wait(&self) {
+        let mut stop = self.0.clone();
+        while stop.changed().await.is_ok() {}
+    }
+}
+
+/// A database with one chat, as OpenCode 1 stored it, for OpenCode 2 to convert.
+pub struct Conversion {
+    /// A private folder for everything the conversion writes. The caller deletes it.
+    pub folder: PathBuf,
+    /// The database, in `folder`. It may be moved within it.
+    pub database: PathBuf,
+    pub stop: Stop,
+    pub limit: Duration,
+}
+
+/// Why a conversion gave nothing.
+#[derive(Debug)]
+pub enum NotConverted {
+    Stopped,
+    TimedOut,
+    /// The reason is for the log and quotes nothing of the chat.
+    Failed(String),
+    /// OpenCode 2 can't be started at all.
+    Refused(Refusal),
+}
+
 pub struct ClaudeJournalFormat {
     pub version: &'static str,
     pub line_limit: usize,
@@ -117,6 +160,15 @@ pub trait MoveHosts: Send + Sync {
         native: &str,
         expected: &crate::neutral::mapping::MessageRanges,
     ) -> Result<(), Refusal>;
+    /// Have OpenCode 2 convert the chat, and answer the path of the converted database.
+    /// Whatever the answer, the program that was started for it has ended by then.
+    async fn convert_opencode(&self, _: Conversion) -> Result<PathBuf, NotConverted> {
+        Err(NotConverted::Refused(Refusal::new(
+            "host_unavailable",
+            "OpenCode 2 is not configured",
+            None,
+        )))
+    }
     fn import_pi_path(&self, data: &Path, reference: &str) -> std::io::Result<PathBuf>;
     fn import_pi_host_paths(
         &self,

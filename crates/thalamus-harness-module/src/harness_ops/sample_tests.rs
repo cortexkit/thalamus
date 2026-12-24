@@ -685,6 +685,30 @@ async fn record_own_opencode(capture: &mut Capture, daemon: &Daemon) {
     assert_eq!(old["state"], "needs_update");
 }
 
+/// The computer has only an OpenCode 1. An import from OpenCode goes on once CortexKit has
+/// installed its own OpenCode 2, so its refusal is the one that an app offers an install for.
+async fn record_import_with_opencode_1(capture: &mut Capture) {
+    use crate::runner::{import::app, program_refusal::NoProgram, stand_in::fixture_for};
+
+    let status: Value = serde_json::from_str(&capture.0["opencode-1-only.reply.json"]).unwrap();
+    let row = &status["result"]["harnesses"][2];
+    assert_eq!(row["can_install"], true);
+    // The runner that answers the import finds the program of that status.
+    let missing = NoProgram::Outdated(row["reason"].as_str().unwrap().to_owned());
+    let f = fixture_for("opencode2");
+    f.runner.set_harness_move_root(f._dir.path().to_owned());
+    *f.host.program.lock().unwrap() = Some(Some(missing));
+    let params = json!({"request_key":"prepare-example", "import_id":"import-example",
+        "source":{"harness":"opencode2","session":"ses_0a11b22c3ffeExample000001"},
+        "tag_floor":0});
+    let body = json!({"method":app::PREPARE, "params":params});
+    let request = app::decode(&serde_json::to_vec(&body).unwrap()).unwrap();
+    let refused = app::serve(&f.runner, request, false).await.unwrap_err();
+    assert_eq!(refused.code, "harness_not_installed");
+    capture.body("opencode-1-only-import", "params", &params);
+    capture.body("opencode-1-only-import", "reply", &json!(refused));
+}
+
 const PI: DiscoverableHarness = DiscoverableHarness::Pi;
 
 fn pi() -> Value {
@@ -839,6 +863,7 @@ async fn harness_management_install_vectors_match_recorded_wire_bodies() {
     record_opencode_failure(&mut capture, &daemon).await;
     record_opencode(&mut capture, &daemon).await;
     record_own_opencode(&mut capture, &daemon).await;
+    record_import_with_opencode_1(&mut capture).await;
     record_pi_failure(&mut capture, &daemon).await;
     record_pi(&mut capture, &daemon).await;
     capture.finish(VECTORS, OUTPUT);

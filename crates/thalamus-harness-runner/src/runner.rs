@@ -2691,6 +2691,9 @@ pub struct Runner {
     /// The imports that read one now.
     imports: harness_move::Running,
     import_gate: Arc<Mutex<std::collections::HashSet<String>>>,
+    import_running: import::install::running::Conversions,
+    /// One chat of OpenCode 1 is converted at a time; the others wait here in order.
+    import_conversions: Arc<tokio::sync::Semaphore>,
     pub move_hosts: Arc<dyn move_hosts::MoveHosts>,
     /// The host versions a move refusal suggests (`agent_data::receive::check_format`).
     pub(crate) move_fallbacks: crate::agent_data::receive::MoveFallbacks,
@@ -3152,6 +3155,8 @@ impl Runner {
             package_source: Default::default(),
             imports: Default::default(),
             import_gate: Default::default(),
+            import_running: Default::default(),
+            import_conversions: Arc::new(tokio::sync::Semaphore::new(1)),
             move_hosts: move_hosts.into(),
             move_fallbacks,
             pi_move_versions: Default::default(),

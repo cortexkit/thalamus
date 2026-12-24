@@ -135,8 +135,11 @@ pub struct Prepare {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Discard {
-    pub(super) prepare_id: String,
+struct Discard {
+    #[serde(default, deserialize_with = "present_string")]
+    prepare_id: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    request_key: Option<String>,
 }
 
 /// A field that may be absent but, when present, must be a string: `null` is refused
@@ -233,10 +236,12 @@ pub fn decode(bytes: &[u8]) -> Result<Validated, Refusal> {
             crate::sqlite_integer::sql_i64(params.tag_floor)
                 .map_err(|_| Refusal::invalid("tag_floor"))?;
         }
-        Request::Discard(params) if !valid_prepare_id(&params.prepare_id) => {
-            return Err(Refusal::invalid("prepare_id"))
-        }
-        Request::Discard(_) => {}
+        Request::Discard(params) => match (&params.prepare_id, &params.request_key) {
+            (Some(id), None) if valid_prepare_id(id) => {}
+            (None, Some(key)) => required(key, "request_key")?,
+            (Some(_), Some(_)) => return Err(Refusal::invalid("request_key")),
+            _ => return Err(Refusal::invalid("prepare_id")),
+        },
         Request::Install(params) => {
             required(&params.request_key, "request_key")?;
             required(&params.import_id, "import_id")?;
@@ -299,7 +304,13 @@ async fn answer(
             check_host(runner, PREPARE, &params.request_key, params.source.harness)?;
             install::prepared::serve(runner, params).await
         }
-        Request::Discard(params) => install::prepared::discard(runner, &params.prepare_id).await,
+        Request::Discard(Discard {
+            request_key: Some(key),
+            ..
+        }) => install::prepared::discard_request(runner, &key).await,
+        Request::Discard(params) => {
+            install::prepared::discard(runner, &params.prepare_id.unwrap_or_default()).await
+        }
         Request::Install(params) => {
             check_key(runner, INSTALL, &params.request_key, &params)?;
             check_host(runner, INSTALL, &params.request_key, params.source.harness)?;

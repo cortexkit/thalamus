@@ -624,17 +624,12 @@ async fn a_program_that_is_being_updated_is_not_taken() {
 
     // An OpenCode 1 in its place is no half update.
     own(&rig, "1.19.5", "old");
-    let Err(NoProgram::Outdated { reason, import }) = source.available().await else {
+    let Err(NoProgram::Outdated(reason)) = source.available().await else {
         panic!("OpenCode 1 can't run")
     };
     assert_eq!(
         reason,
         "OpenCode 1.19.5 is too old for CortexKit. It needs OpenCode 2."
-    );
-    assert_eq!(
-        import,
-        "OpenCode 1.19.5 is too old for CortexKit. Update it to version 2 and open it once, so \
-         that it converts your chats. Then import them, and don't go on in version 1 afterwards."
     );
     assert_eq!(super::own::unusable(&rig.root), Some(reason));
     harness_refusal(

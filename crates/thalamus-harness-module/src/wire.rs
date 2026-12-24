@@ -2066,6 +2066,9 @@ async fn run_inner(
     drop(control);
     let result = end.result;
     serving.send_replace(Serving::Unavailable);
+    if let Some(runner) = &runner {
+        runner.stop_import_conversions();
+    }
     drop(producer);
     drop(recovery_jobs);
     // The drain notice, when the daemon sent one, and the carried-containment setting

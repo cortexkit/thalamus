@@ -26,7 +26,9 @@ use crate::{
     management::OpenModel,
     runner::{
         host::ModelsUnknown,
-        move_hosts::{BeforeImport, ClaudeJournalFormat, OpenCodeMove, ScenarioCopy},
+        move_hosts::{
+            BeforeImport, ClaudeJournalFormat, Conversion, NotConverted, OpenCodeMove, ScenarioCopy,
+        },
         stand_in::{fixture_for, owner, Fixture, StandInSession},
         store::harness_content::ContentLocator,
     },
@@ -60,6 +62,8 @@ pub(crate) const PI_ID: &str = "B41066F2-A457-4AF0-B448-84966AC0BAEB";
 pub(crate) const OC_ID: &str = "ses_00000000000000000000000000000001";
 const OC_MARKER_KEY: &str = "io.cortexkit.thalamus.import_id";
 
+#[path = "prepare_opencode1_tests.rs"]
+pub(crate) mod prepare_opencode1_tests;
 #[path = "prepare_tests.rs"]
 mod prepare_tests;
 
@@ -75,6 +79,17 @@ pub(crate) struct Hosts {
     lose_reply: AtomicBool,
     session_lookup_pause: Mutex<Option<SessionLookupPause>>,
     session_lookups: AtomicUsize,
+    pub(crate) converter: Arc<prepare_opencode1_tests::Converter>,
+}
+
+impl Hosts {
+    #[cfg(feature = "test-support")]
+    pub(crate) fn converting(converter: Arc<prepare_opencode1_tests::Converter>) -> Self {
+        Self {
+            converter,
+            ..Self::default()
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -147,6 +162,9 @@ impl MoveHosts for Hosts {
             ));
         }
         Ok(())
+    }
+    async fn convert_opencode(&self, conversion: Conversion) -> Result<PathBuf, NotConverted> {
+        self.converter.convert(conversion).await
     }
     fn import_pi_path(&self, data: &Path, reference: &str) -> io::Result<PathBuf> {
         crate::runner_assembly::test_move_hosts().import_pi_path(data, reference)

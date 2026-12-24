@@ -400,17 +400,36 @@ impl WindowsOwnedChild {
         if self.wait_stopped(KEEPER_GRACE)? {
             return Ok(WindowsStopStep::Terminated);
         }
-        // SAFETY: the private job handle belongs to this launch, not a computed PID list.
-        let killed = check(unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) });
+        let killed = self.terminate_job();
         log(WindowsStopStep::Killed, killed.as_ref().err());
         killed?;
-        if !self.wait_stopped(REAP_MARGIN)? {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "host job did not empty",
-            ));
-        }
+        self.wait_emptied()?;
         Ok(WindowsStopStep::Killed)
+    }
+
+    /// Ends the job at once and waits until it is empty, for a host with nothing left to
+    /// lose. [`Self::stop`] first gives the host time to end by itself.
+    pub fn end_job(&mut self) -> io::Result<()> {
+        if self.is_stopped()? {
+            return Ok(());
+        }
+        self.terminate_job()?;
+        self.wait_emptied()
+    }
+
+    fn terminate_job(&self) -> io::Result<()> {
+        // SAFETY: the private job handle belongs to this launch, not a computed PID list.
+        check(unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) })
+    }
+
+    fn wait_emptied(&self) -> io::Result<()> {
+        if self.wait_stopped(REAP_MARGIN)? {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "host job did not empty",
+        ))
     }
 
     fn send_break(&self) -> io::Result<()> {

@@ -5,7 +5,10 @@ use crate::{
     opencode2::{self, Opencode2Host},
     runner::{
         host::{Host, ModelsUnknown, OPENCODE2},
-        move_hosts::{BeforeImport, ClaudeJournalFormat, MoveHosts, OpenCodeMove, ScenarioCopy},
+        move_hosts::{
+            BeforeImport, ClaudeJournalFormat, Conversion, MoveHosts, NotConverted, OpenCodeMove,
+            ScenarioCopy,
+        },
         store::harness_content::ContentLocator,
         Refusal,
     },
@@ -227,6 +230,15 @@ impl MoveHosts for Adapters {
             ));
         }
         Ok(())
+    }
+
+    async fn convert_opencode(&self, conversion: Conversion) -> Result<PathBuf, NotConverted> {
+        match &self.opencode2 {
+            Some(host) => host.convert(conversion).await,
+            None => Err(NotConverted::Refused(import_unavailable(
+                "OpenCode 2 is not configured",
+            ))),
+        }
     }
 
     fn import_pi_path(&self, data: &Path, reference: &str) -> std::io::Result<PathBuf> {

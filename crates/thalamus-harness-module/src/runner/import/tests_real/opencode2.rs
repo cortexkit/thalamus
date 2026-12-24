@@ -13,6 +13,8 @@ use std::{collections::BTreeMap, fs, net::TcpListener, path::PathBuf, sync::Arc}
 #[cfg(target_os = "linux")]
 mod converted;
 #[cfg(target_os = "linux")]
+mod from_opencode1;
+#[cfg(target_os = "linux")]
 mod installed;
 #[cfg(target_os = "linux")]
 mod interrupted;

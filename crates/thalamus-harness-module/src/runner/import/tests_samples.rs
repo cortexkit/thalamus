@@ -3,6 +3,7 @@
 //! recording of the v1 examples instead of checking its pinned bytes.
 //! Set `THALAMUS_TEST_IMPORT_SAMPLES_V2_3_DIR` to write the listing examples.
 //! Set `THALAMUS_TEST_IMPORT_CONVERTED_V4_DIR` to write the converted-chat examples.
+//! Set `THALAMUS_TEST_IMPORT_OPENCODE1_V1_DIR` to write the examples of OpenCode 1 chats.
 
 use crate::runner::import::{app, list::pi::TruncateAfterHeader};
 use crate::runner::{
@@ -14,6 +15,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, path::Path, process::Command, sync::atomic::Ordering};
 use subc_protocol::{scope::ScopeKind, Principal};
+
+use crate::runner_tests::runner_import_install_tests::prepare_opencode1_tests::{store, Converter};
 
 async fn call(runner: &Runner, request: &Value) -> Result<Value, Refusal> {
     let request = app::decode(&serde_json::to_vec(request).unwrap())?;
@@ -994,5 +997,196 @@ async fn import_record_converted_samples_v4() {
     let vectors =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/thalamus-import-converted-v4");
     publish_or_check(&vectors, recording, "THALAMUS_TEST_IMPORT_CONVERTED_V4_DIR");
+    fs::write(root.join("checked"), []).unwrap();
+}
+
+/// The converter that the stand-in hosts of the recording child share with the test.
+fn shared_converter() -> std::sync::Arc<Converter> {
+    static CONVERTER: std::sync::OnceLock<std::sync::Arc<Converter>> = std::sync::OnceLock::new();
+    CONVERTER.get_or_init(Default::default).clone()
+}
+
+#[tokio::test(start_paused = true)]
+async fn import_record_opencode1_samples_v1() {
+    use crate::runner::{import::install::free_bytes_for_test, move_hosts::NotConverted};
+    use crate::runner_tests::runner_import_install_tests::Hosts;
+    use thalamus_harness_runner::test_assembly::{
+        use_module_assembly, ModuleAssembly, TEST_MOVE_FALLBACKS,
+    };
+
+    const CHILD: &str = "THALAMUS_TEST_IMPORT_OPENCODE1_V1_CHILD";
+    let Some(root) = std::env::var_os(CHILD) else {
+        let isolated = tempfile::tempdir().unwrap();
+        let root = isolated.path();
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let test = format!("{module}::import_record_opencode1_samples_v1");
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env(CHILD, root)
+            .env("HOME", root)
+            .env("XDG_DATA_HOME", root)
+            .status()
+            .unwrap();
+        assert!(status.success() && root.join("checked").is_file());
+        return;
+    };
+    let root = Path::new(&root);
+    let path = root.join("opencode").join("opencode.db");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let conn = store::create(&path, store::SCHEMA_1_19);
+    const NEWEST: &str = "ses_0a11b22c3ffeExample000001";
+    const SECOND: &str = "ses_0a11b22c3ffeExample000002";
+    const OLD: &str = "ses_0a11b22c3ffeExample000003";
+    for (id, title, version, updated) in [
+        (NEWEST, "Review the example", "1.19.6", 1_796_724_000_000),
+        (SECOND, "", "1.2.21", 1_796_723_000_000),
+        (
+            OLD,
+            "Before the first release",
+            "0.15.31",
+            1_760_000_000_000,
+        ),
+    ] {
+        store::chat(&conn, id, title, version, updated);
+        store::turns(&conn, id, 2);
+    }
+    conn.execute_batch(
+        "UPDATE session SET directory='/home/example/work/sample', time_created=time_updated-60000;
+         UPDATE message SET time_created=1796723000000+time_created,
+             time_updated=1796723000000+time_updated;",
+    )
+    .unwrap();
+    drop(conn);
+    use_module_assembly(ModuleAssembly {
+        adapters: crate::runner_assembly::adapters(),
+        move_hosts: |_| Box::new(Hosts::converting(shared_converter())),
+        fallbacks: TEST_MOVE_FALLBACKS,
+    });
+    let converter = shared_converter();
+    let f = fixture_for("opencode2");
+    f.runner.set_harness_move_root(f._dir.path().to_owned());
+    f.clock.store(1_797_523_200_000, Ordering::SeqCst);
+    let mut recording = Recording::new();
+
+    let list = request(app::LIST_SOURCES, json!({"harness":"opencode2","limit":3}));
+    let mut listed = management(&f, &list).await.unwrap();
+    assert_eq!(listed["source"]["location"], json!(path));
+    listed["source"]["location"] = json!("/home/example/.local/share/opencode/opencode.db");
+    let titles: Vec<_> = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| &row["title"])
+        .collect();
+    assert_eq!(titles[1], &json!(format!("user 0 of {SECOND}")));
+    record_json(&mut recording, "list-sources.request.json", &list);
+    record_json(
+        &mut recording,
+        "list-sources.reply.json",
+        &json!({"result":listed}),
+    );
+
+    let prepare = |key: &str, session: &str| {
+        request(
+            app::PREPARE,
+            json!({"request_key":key,"import_id":"import-example","tag_floor":FLOOR,
+                   "source":{"harness":"opencode2","session":session}}),
+        )
+    };
+    converter.hold.send_replace(true);
+    let first = prepare("prepare-example", NEWEST);
+    let running = management(&f, &first).await.unwrap();
+    assert_eq!(running["progress"], json!({"done":4,"total":4}));
+    record_json(&mut recording, "prepare.request.json", &first);
+    record_json(
+        &mut recording,
+        "prepare-running.reply.json",
+        &json!({"result":running}),
+    );
+
+    // Another chat waits in line, so nothing of it has been counted.
+    let second = prepare("prepare-second", SECOND);
+    let waiting = management(&f, &second).await.unwrap();
+    assert_eq!(waiting["state"], "running");
+    assert!(waiting.get("progress").is_none());
+    record_json(&mut recording, "prepare-second.request.json", &second);
+    record_json(
+        &mut recording,
+        "prepare-second-waiting.reply.json",
+        &json!({"result":waiting}),
+    );
+    let discard = request(app::DISCARD, json!({"request_key":"prepare-second"}));
+    let discarded = management(&f, &discard).await.unwrap();
+    assert_eq!(discarded, json!({"discarded":true}));
+    record_json(&mut recording, "discard-running.request.json", &discard);
+    record_json(
+        &mut recording,
+        "discard-running.reply.json",
+        &json!({"result":discarded}),
+    );
+
+    converter.hold.send_replace(false);
+    let ready = management(&f, &first).await.unwrap();
+    record_json(
+        &mut recording,
+        "prepare-ready.reply.json",
+        &json!({"result":ready}),
+    );
+
+    for (name, why) in [
+        (
+            "prepare-conversion-failed.reply.json",
+            NotConverted::Failed("sample".into()),
+        ),
+        (
+            "prepare-conversion-timed-out.reply.json",
+            NotConverted::TimedOut,
+        ),
+    ] {
+        *converter.fails.lock().unwrap() = Some(why);
+        let refused = management(&f, &second).await.unwrap_err();
+        record_json(&mut recording, name, &json!({"error":refused}));
+    }
+    free_bytes_for_test(Some(150_000_000));
+    let refused = management(&f, &second).await.unwrap_err();
+    assert_eq!(refused.code, "not_enough_space");
+    free_bytes_for_test(None);
+    record_json(
+        &mut recording,
+        "prepare-not-enough-space.reply.json",
+        &json!({"error":refused}),
+    );
+    let old = prepare("prepare-old", OLD);
+    let refused = management(&f, &old).await.unwrap_err();
+    assert_eq!(refused.code, "unsupported");
+    record_json(&mut recording, "prepare-unsupported.request.json", &old);
+    record_json(
+        &mut recording,
+        "prepare-unsupported.reply.json",
+        &json!({"error":refused}),
+    );
+
+    let mut install = first.clone();
+    install["method"] = json!(app::INSTALL);
+    install["params"]["request_key"] = json!("install-example");
+    install["params"]["prepare_id"] = ready["prepared"]["prepare_id"].clone();
+    let installed = management(&f, &install).await.unwrap();
+    record_json(&mut recording, "install.request.json", &install);
+    record_json(
+        &mut recording,
+        "install.reply.json",
+        &json!({"result":installed}),
+    );
+    let page = request(
+        LIST_PAGE,
+        json!({"list_id":installed["installed"]["list"]["id"],"offset":0,"limit":65536}),
+    );
+    let answer = call(&f.runner, &page).await.unwrap();
+    record_json(&mut recording, "list-page.request.json", &page);
+    record_json(&mut recording, "list-page.reply.json", &answer);
+
+    let vectors =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/thalamus-import-opencode1-v1");
+    publish_or_check(&vectors, recording, "THALAMUS_TEST_IMPORT_OPENCODE1_V1_DIR");
     fs::write(root.join("checked"), []).unwrap();
 }

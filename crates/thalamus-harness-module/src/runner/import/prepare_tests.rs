@@ -369,25 +369,25 @@ async fn an_import_without_the_program_is_refused_before_anything_is_written() {
     assert_eq!(encoded(&rig.serve(request()).await), encoded(&Ok(reply)));
 }
 
-/// The old chats are only there once OpenCode 2 has converted them, which no install of
-/// CortexKit's own does.
+/// The app offers an install for this refusal. CortexKit's own OpenCode 2 then converts the
+/// chats, and the person's OpenCode 1 stays as it is.
 #[tokio::test]
-async fn an_import_says_what_to_do_with_an_opencode_that_is_too_old() {
+async fn an_import_with_only_an_opencode_1_asks_for_an_install() {
     use crate::runner::program_refusal::NoProgram;
     let rig = Rig::new();
     let _conn = opencode_db(&rig.location);
     let host = &rig.f.host;
-    *host.program.lock().unwrap() = Some(Some(NoProgram::Outdated {
-        reason: "It is too old.".into(),
-        import: "Convert the chats first.".into(),
-    }));
+    *host.program.lock().unwrap() = Some(Some(NoProgram::Outdated("It is too old.".into())));
     let refused = rig
         .prepare_source("opencode2", OC_ID, "prepare")
         .await
         .unwrap_err();
     assert_eq!(
         (refused.code.as_str(), refused.message.as_str()),
-        ("harness_broken", "Convert the chats first.")
+        (
+            "harness_not_installed",
+            "OpenCode isn't installed on this computer"
+        )
     );
     assert_eq!(host.program_needed.load(Ordering::SeqCst), 0);
     // A program that nothing was started from yet is needed from here on.

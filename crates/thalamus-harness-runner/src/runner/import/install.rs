@@ -32,12 +32,19 @@ use std::{
 mod cleanup;
 #[path = "older_opencode2.rs"]
 mod older_opencode2;
+#[path = "install_opencode1.rs"]
+mod opencode1;
 #[path = "install_opencode2.rs"]
 mod opencode2;
 #[path = "install_pi.rs"]
 pub mod pi;
 #[path = "install_prepare.rs"]
 pub mod prepared;
+#[path = "install_running.rs"]
+pub mod running;
+
+#[cfg(any(test, feature = "test-seams"))]
+pub use opencode1::{copy_for_test, free_bytes_for_test};
 
 pub type Reply = Result<Value, Refusal>;
 
@@ -891,6 +898,20 @@ pub fn prepare(
 ) -> Result<(Prepared, Value), Refusal> {
     clean(&dest.staging).map_err(internal)?;
     fs::create_dir_all(&dest.staging).map_err(internal)?;
+    seal(hosts, dest, root, location, native, floor, before_check)
+}
+
+/// Read, check and seal the source chat into the staging folder, which exists and has no
+/// sealed file yet.
+fn seal(
+    hosts: &dyn MoveHosts,
+    dest: &Destination,
+    root: &Path,
+    location: Option<&Path>,
+    native: &str,
+    floor: u64,
+    before_check: impl FnOnce(),
+) -> Result<(Prepared, Value), Refusal> {
     let location = location.ok_or_else(unavailable)?;
     let image = dest.image();
     let Snapshot {

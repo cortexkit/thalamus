@@ -1,15 +1,15 @@
 use super::*;
 
-const CONTINUATION: &str = "CONTINUATION";
+pub(super) const CONTINUATION: &str = "CONTINUATION";
 const PIXEL: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 const TEST: &str = "runner::import::tests_real::opencode2::converted::real_opencode2_imports_converted_open_code_1";
 
-fn bin(name: &str) -> PathBuf {
+pub(super) fn bin(name: &str) -> PathBuf {
     fs::canonicalize(std::env::var_os(name).unwrap_or_else(|| panic!("set {name}"))).unwrap()
 }
 
-fn write_v1(writer: &Path, version: &str, data: &Path, folder: &Path) -> String {
+pub(super) fn write_v1(writer: &Path, version: &str, data: &Path, folder: &Path) -> String {
     let output = process::Command::new(writer)
         .arg("--version")
         .output()
@@ -36,7 +36,12 @@ fn write_v1(writer: &Path, version: &str, data: &Path, folder: &Path) -> String 
     id
 }
 
-fn converted_rows(db: &Path, native: &str, version: &str, has_parts: bool) -> Vec<Value> {
+pub(super) fn converted_rows(
+    db: &Path,
+    native: &str,
+    version: &str,
+    has_parts: bool,
+) -> Vec<Value> {
     let db = crate::host_db::open_readonly(db).unwrap();
     db.read(|conn| {
         assert_eq!(
@@ -76,7 +81,7 @@ fn converted_rows(db: &Path, native: &str, version: &str, has_parts: bool) -> Ve
     .unwrap()
 }
 
-fn numbered(source: &[Value]) -> Vec<Row<'_>> {
+pub(super) fn numbered(source: &[Value]) -> Vec<Row<'_>> {
     const TEXT: &[(usize, &str)] = &[(1, "Fixture reply.")];
     const TOOLS: &[(usize, &str)] = &[(1, "read result"), (2, "read error")];
     const PLAIN: &[(usize, &str)] = &[(0, "PLAIN_PRE")];
@@ -154,7 +159,7 @@ fn numbered(source: &[Value]) -> Vec<Row<'_>> {
         .collect()
 }
 
-fn assert_image_positions(list: &Value, messages: &[Value]) {
+pub(super) fn assert_image_positions(list: &Value, messages: &[Value]) {
     for index in [5, 11] {
         let id = &messages[index]["id"];
         let entry = list["messages"]
@@ -172,7 +177,7 @@ fn assert_image_positions(list: &Value, messages: &[Value]) {
     }
 }
 
-fn untag(value: &mut Value) {
+pub(super) fn untag(value: &mut Value) {
     match value {
         Value::Array(values) => values.iter_mut().for_each(untag),
         Value::Object(values) => values.values_mut().for_each(untag),

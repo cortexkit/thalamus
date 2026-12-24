@@ -169,7 +169,7 @@ pub(super) fn snapshot(
     })
 }
 
-fn read_error(error: crate::Error) -> Refusal {
+pub(super) fn read_error(error: crate::Error) -> Refusal {
     if error.to_string() == "database_read_busy" {
         source_changed()
     } else {

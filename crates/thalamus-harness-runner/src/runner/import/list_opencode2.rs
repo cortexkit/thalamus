@@ -1,6 +1,6 @@
 use super::{
-    clean_title, nonnegative_integer, source_root, text_content, Code, Cursor, Page, Session,
-    State, Subagent, Unsupported,
+    clean_title, nonnegative_integer, opencode1, source_root, text_content, Code, Cursor, Page,
+    Session, State, Subagent, Unsupported,
 };
 use crate::{host_db, runner::host::ServerRole};
 use rusqlite::OptionalExtension;
@@ -30,8 +30,7 @@ pub fn list(location: &Path, own_root: Option<&Path>, after: Cursor<'_>, limit: 
         return Page::empty(location, State::None);
     }
     match open_store(&path).and_then(|db| db.read(|conn| sessions(conn, after, limit))) {
-        Ok(None) => Page::empty(location, State::None),
-        Ok(Some(mut rows)) => {
+        Ok(mut rows) => {
             let limit = usize::from(limit);
             let has_more = rows.len() > limit;
             rows.truncate(limit);
@@ -112,7 +111,10 @@ pub const USER_TEXT_PARTS_QUERY: &str = "
     SELECT data FROM session_part
     WHERE session_id = ?1 AND message_id = ?2 AND type = 'text' ORDER BY ordinal";
 
-fn first_user_text(conn: &rusqlite::Connection, session: &str) -> rusqlite::Result<Option<String>> {
+pub(super) fn first_user_text(
+    conn: &rusqlite::Connection,
+    session: &str,
+) -> rusqlite::Result<Option<String>> {
     let first = conn
         .prepare_cached(FIRST_USER_QUERY)?
         .query_row([session], |row| {
@@ -143,25 +145,17 @@ fn first_user_text(conn: &rusqlite::Connection, session: &str) -> rusqlite::Resu
     Ok((!text.is_empty()).then(|| text.join("\n")))
 }
 
-/// `None` for a store that only OpenCode 1 has opened: it keeps its chats at the same path,
-/// in other tables. OpenCode 2 adds its own when it opens the store for the first time.
 fn sessions(
     conn: &rusqlite::Connection,
     after: Cursor<'_>,
     limit: u16,
-) -> crate::host_db::Result<Option<Vec<Session>>> {
+) -> crate::host_db::Result<Vec<Session>> {
     // SQLite's timestamps are signed. Every stored row is older than a cursor above i64::MAX.
     let time = after.and_then(|(time, _)| i64::try_from(time).ok());
     let id = after.map(|(_, id)| id);
     let tx = conn.unchecked_transaction()?;
-    let only_opencode_1: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session')
-            AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_v2')",
-        [],
-        |row| row.get(0),
-    )?;
-    if only_opencode_1 {
-        return Ok(None);
+    if opencode1::is_store(&tx)? {
+        return Ok(opencode1::sessions(&tx, time, id, limit)?);
     }
     let mut stmt = tx.prepare(PAGE_QUERY)?;
     let rows = stmt.query_map((time, id, i64::from(limit) + 1), |row| {
@@ -206,7 +200,7 @@ fn sessions(
                 .unwrap_or_default();
         }
     }
-    Ok(Some(rows))
+    Ok(rows)
 }
 
 /// Thalamus knows how these stable OpenCode releases store messages and how to map their
@@ -290,7 +284,7 @@ pub(in crate::runner::import) enum Family {
     Converted,
 }
 
-fn stable_open_code_1(version: &str) -> bool {
+pub(in crate::runner::import) fn stable_open_code_1(version: &str) -> bool {
     let Some((minor, patch)) = version.strip_prefix("1.").and_then(|v| v.split_once('.')) else {
         return false;
     };

@@ -71,7 +71,7 @@ Your own program stays yours. CortexKit's copy has its own settings, chats and s
 
 `ck harness remove opencode` or `ck harness remove pi` removes CortexKit's parts. Your own program stays, and CortexKit stops using it until you need it again.
 
-**OpenCode.** If you have OpenCode 1, `ck harness status` says so, for example "OpenCode 1.19.5 is too old for CortexKit. It needs OpenCode 2." To bring its chats over, update it to version 2 and open it once, so that it converts your chats. Then import them, and don't go on in version 1 afterwards. If you only want to chat in OpenCode, `ck harness install opencode` installs a copy for CortexKit, and yours stays as it is.
+**If you have OpenCode 1**, `ck harness status` says so, for example "OpenCode 1.19.5 is too old for CortexKit. It needs OpenCode 2." You don't have to update it. `ck harness install opencode` installs an OpenCode 2 for CortexKit, and yours stays as it is. You can then import the chats of your OpenCode 1 like all others. CortexKit converts a copy of each chat that you choose, and changes nothing in your OpenCode. A long chat can take a few minutes. If a chat can't be converted, the app says so, and the others aren't affected.
 
 **Pi.** CortexKit needs the Pi that npm or Pi's own installer puts on your computer, and a Node.js that is new enough for it. The finished program from Pi's download page can't be used. If your Pi can't be used, `ck harness status` says why.
 

@@ -63,7 +63,7 @@ impl NotStarted {
     pub(crate) fn reason(self) -> String {
         match self {
             Self::Missing(NoProgram::NotInstalled) => "it isn't installed".into(),
-            Self::Missing(NoProgram::Broken(why) | NoProgram::Outdated { reason: why, .. })
+            Self::Missing(NoProgram::Broken(why) | NoProgram::Outdated(why))
             | Self::Unanswered(why) => why,
         }
     }
@@ -207,15 +207,15 @@ impl Programs {
                 Selection::Broken(failure) => Err(match failure.kind {
                     FailureKind::KnownBroken { reason, version } => {
                         let reason = reason.into_owned();
-                        let import = (harness == DiscoverableHarness::OpenCode)
-                            .then(|| thalamus_harness_opencode::host::convert_first(&version))
-                            .flatten();
+                        let outdated_generation = harness == DiscoverableHarness::OpenCode
+                            && thalamus_harness_opencode::host::is_opencode_1(&version);
                         if failure.source == Source::Person {
                             outdated = failure.path.map(|path| (path, version));
                         }
-                        NotStarted::Missing(match import {
-                            Some(import) => NoProgram::Outdated { reason, import },
-                            None => NoProgram::Broken(reason),
+                        NotStarted::Missing(if outdated_generation {
+                            NoProgram::Outdated(reason)
+                        } else {
+                            NoProgram::Broken(reason)
                         })
                     }
                     FailureKind::Failed(why) => NotStarted::Unanswered(why.reason),

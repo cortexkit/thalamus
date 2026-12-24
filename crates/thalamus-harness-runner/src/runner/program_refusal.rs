@@ -13,11 +13,9 @@ pub enum NoProgram {
     NotInstalled,
     /// Every copy found is known to be broken or can't be started; with the first reason.
     Broken(String),
-    /// Every copy found is too old, and an import has more to say about it than other work.
-    Outdated {
-        reason: String,
-        import: String,
-    },
+    /// The only copies found are of an earlier generation, which this module never runs. An
+    /// import can go on with a copy that this module installs, whatever the old one holds.
+    Outdated(String),
 }
 
 /// [`host::Host::program_refusal`]'s answer, once its search finished.
@@ -27,7 +25,7 @@ impl NoProgram {
     pub fn code(&self) -> &'static str {
         match self {
             Self::NotInstalled => HARNESS_NOT_INSTALLED,
-            Self::Broken(_) | Self::Outdated { .. } => HARNESS_BROKEN,
+            Self::Broken(_) | Self::Outdated(_) => HARNESS_BROKEN,
         }
     }
 
@@ -39,7 +37,7 @@ impl NoProgram {
                 missing = format!("{} isn't installed on this computer", display_name(harness));
                 &missing
             }
-            Self::Broken(reason) | Self::Outdated { reason, .. } => reason,
+            Self::Broken(reason) | Self::Outdated(reason) => reason,
         };
         Refusal::new(
             self.code(),
@@ -120,9 +118,7 @@ impl Runner {
             return Ok(());
         };
         match check.await {
-            Some(NoProgram::Outdated { import, .. }) => {
-                Err(refused("", harness, &NoProgram::Broken(import)))
-            }
+            Some(NoProgram::Outdated(_)) => Err(refused("", harness, &NoProgram::NotInstalled)),
             Some(missing) => Err(refused("", harness, &missing)),
             None => {
                 host.program_needed();

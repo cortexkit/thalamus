@@ -65,6 +65,7 @@ mod window_pages;
 pub(crate) use endpoint::plugin_protocol;
 pub(crate) mod auth_plugins;
 pub(crate) mod content;
+mod converting;
 mod ended_runs;
 #[cfg(test)]
 mod ended_tests;

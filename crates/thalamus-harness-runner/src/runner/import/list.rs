@@ -6,6 +6,8 @@ use serde_json::Value;
 use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 
+#[path = "list_opencode1.rs"]
+pub mod opencode1;
 #[path = "list_opencode2.rs"]
 pub mod opencode2;
 #[path = "list_pi.rs"]
