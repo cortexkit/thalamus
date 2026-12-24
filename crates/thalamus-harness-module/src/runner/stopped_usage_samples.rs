@@ -76,7 +76,20 @@ pub(crate) fn record_stopped_reply(
             .to_string()
             .replace(&*path, "/scratch")
             .replace(&path.replace('/', "-"), "-scratch");
-        let found = crate::runner::tests::private(&text);
+        // The test's own folder may hold a `home` for the harness; that names nobody.
+        let outside: String = text
+            .split("/scratch")
+            .enumerate()
+            .map(|(at, piece)| {
+                let path = |c: char| c.is_alphanumeric() || "/._-".contains(c);
+                if at == 0 {
+                    piece
+                } else {
+                    piece.trim_start_matches(path)
+                }
+            })
+            .collect();
+        let found = crate::runner::tests::private(&outside);
         assert_eq!(found, None, "personal data in {harness}-{name}");
         let page: Value = serde_json::from_str(&text).unwrap();
         write_sample(&dir, &format!("{harness}-{name}.json"), &page);

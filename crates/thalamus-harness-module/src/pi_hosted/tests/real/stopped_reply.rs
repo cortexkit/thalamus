@@ -216,12 +216,19 @@ async fn real_pi_a_stopped_reply_is_neither_shown_nor_sent() {
                 call(&runner, &provider, "session.entries", entries).await,
             ),
         ];
-        for (_, page) in &pages {
+        // Readers get Pi's entries as Pi wrote them, and Pi hangs the next prompt on the
+        // stopped reply in its file. That is the only place where the reply's id stands.
+        let parent = json!({"parentId": mid}).to_string();
+        let parent = parent.trim_matches(['{', '}']);
+        for (name, page) in &pages {
             let text = page.to_string();
             assert_unmentioned(&text);
-            // Pi's next entry still names the stopped one as its parent, as Pi wrote it.
-            let parent = format!("\"parentId\":\"{mid}\"");
-            assert!(!text.replace(&parent, "").contains(&mid), "{text}");
+            let rest = text.replace(parent, "");
+            if let Some(at) = rest.find(&mid) {
+                let around: String = rest[..at].chars().rev().take(300).collect();
+                let around: String = around.chars().rev().collect();
+                panic!("{name} names the stopped reply after: {around}");
+            }
         }
         crate::runner::stopped_usage_samples::assert_numbers_agree(&text, &pages[3].1);
         if at == 0 {
