@@ -137,11 +137,11 @@ pub fn self_executable() -> std::io::Result<std::path::PathBuf> {
 /// later restart; re-executing the installed path then runs the new build, whose
 /// identity check refuses to supervise for this one, and no host can start. Linux needs
 /// nothing, because `/proc/self/exe` already names the running inode. Elsewhere the
-/// executable is hard-linked into `dir`, or copied when `dir` is on another volume,
-/// under a name derived from `identity`, and other builds' pinned files there are
-/// removed, except each one `keep` asks to keep: a holder or keeper an earlier build
-/// started, which outlives that build's module, runs from its build's pinned file, and that
-/// file must stay while any of them may still run. Call it once this process holds its
+/// executable is copied into `dir` under a name derived from `identity`, with its whole app
+/// folder when it lies in one ([`app_folder`]); Windows links it where it can. Other builds'
+/// pinned files there are removed, except each one `keep` asks to keep: a holder or keeper an
+/// earlier build started, which outlives that build's module, runs from its build's pinned
+/// file, and that file must stay while any of them may still run. Call it once this process holds its
 /// store lease, so no other instance of the module is still launching hosts from those
 /// files. A deploy that lands in the moment between this process starting and this call
 /// pins the new build, which the identity check then refuses, as before.
@@ -164,52 +164,19 @@ pub fn pin_self_executable(
 }
 
 #[cfg(any(test, not(target_os = "linux")))]
-/// Link `source` into `dir` under a name derived from `identity`, copying it when a link
-/// can't be made, then remove every other file in `dir` that `keep` doesn't ask to keep.
-/// The new file is completed under a temporary name and renamed into place, so a
-/// supervisor already started from an earlier copy keeps its own inode.
-fn pin_executable(
-    source: &std::path::Path,
-    dir: &std::path::Path,
-    identity: &str,
-    keep: &dyn Fn(&std::path::Path) -> bool,
-) -> std::io::Result<std::path::PathBuf> {
-    let mut name: String = identity
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
-    if cfg!(windows) {
-        name.push_str(".exe");
-    }
-    std::fs::create_dir_all(dir)?;
-    let target = dir.join(&name);
-    let partial = dir.join(format!(".{name}.{}", std::process::id()));
-    let _ = std::fs::remove_file(&partial);
-    if std::fs::hard_link(source, &partial).is_err() {
-        std::fs::copy(source, &partial)?;
-    }
-    #[cfg(not(windows))]
-    std::fs::rename(&partial, &target)?;
-    #[cfg(windows)]
-    if let Err(error) = std::fs::rename(&partial, &target) {
-        // A holder from an earlier module process may still be running this build's pin.
-        // Windows won't replace a mapped executable; reuse it only if the bytes match.
-        let same = pin_windows::same_contents(&partial, &target);
-        let _ = std::fs::remove_file(&partial);
-        if !same.unwrap_or(false) {
-            return Err(error);
-        }
-    }
-    for entry in std::fs::read_dir(dir)?.flatten() {
-        if entry.file_name() != name.as_str() && !keep(&entry.path()) {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
-    Ok(target)
-}
+mod pin;
+#[cfg(any(test, not(target_os = "linux")))]
+use pin::pin_executable;
 
-#[cfg(windows)]
-mod pin_windows;
+/// The app folder that `program` lies in, for a program at `<name>.app/Contents/MacOS/`.
+/// macOS takes a program's name and its permissions from that folder.
+pub fn app_folder(program: &std::path::Path) -> Option<&std::path::Path> {
+    let macos = program
+        .parent()
+        .filter(|dir| dir.ends_with("Contents/MacOS"))?;
+    let app = macos.parent()?.parent()?;
+    (app.extension()? == "app").then_some(app)
+}
 
 /// Command does not expose whether env_clear was used, so callers state the
 /// policy explicitly when its configured environment is copied into execve.
@@ -330,104 +297,5 @@ mod bound_tests {
         assert_eq!(super::KEEPER_GRACE, std::time::Duration::from_millis(500));
         assert_eq!(super::REAP_MARGIN, std::time::Duration::from_secs(2));
         assert_eq!(super::NOTICE_MARGIN, std::time::Duration::from_secs(1));
-    }
-}
-
-#[cfg(test)]
-mod pin_tests {
-    use std::path::PathBuf;
-
-    pub(super) fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "pin-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    /// A deploy renames a new build over the installed file. The pinned file must keep
-    /// the build the module started as, and pinning a later build removes the earlier
-    /// one's file.
-    #[test]
-    fn a_pinned_executable_survives_a_deploy_replacing_the_installed_file() {
-        let root = scratch("deploy");
-        let installed = root.join("ck-thalamus-harness");
-        std::fs::write(&installed, b"build one").unwrap();
-        let pins = root.join("host-supervisor");
-        let pinned = super::pin_executable(
-            &installed,
-            &pins,
-            "thalamus-host-supervisor/2:aaa:clean",
-            &|_| false,
-        )
-        .unwrap();
-        assert_eq!(
-            pinned,
-            pins.join(if cfg!(windows) {
-                "thalamus-host-supervisor-2-aaa-clean.exe"
-            } else {
-                "thalamus-host-supervisor-2-aaa-clean"
-            })
-        );
-
-        let staged = root.join("staged");
-        std::fs::write(&staged, b"build two").unwrap();
-        std::fs::rename(&staged, &installed).unwrap();
-        assert_eq!(std::fs::read(&pinned).unwrap(), b"build one");
-
-        let next = super::pin_executable(
-            &installed,
-            &pins,
-            "thalamus-host-supervisor/2:bbb:clean",
-            &|_| false,
-        )
-        .unwrap();
-        assert_eq!(std::fs::read(&next).unwrap(), b"build two");
-        let left: Vec<_> = std::fs::read_dir(&pins)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(
-            left,
-            vec![std::ffi::OsString::from(if cfg!(windows) {
-                "thalamus-host-supervisor-2-bbb-clean.exe"
-            } else {
-                "thalamus-host-supervisor-2-bbb-clean"
-            })]
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// A pinned file some earlier build's holder or keeper may still run from stays when a
-    /// later build pins itself; only the files no one asks to keep go.
-    #[test]
-    fn pinning_keeps_every_file_a_running_holder_or_keeper_may_use() {
-        let root = scratch("keep");
-        let installed = root.join("ck-thalamus-harness");
-        let pins = root.join("host-supervisor");
-        // Each build is deployed as a deploy does it, renamed over the installed file, so
-        // a pinned link keeps the build it was made from.
-        let deploy = |bytes: &[u8]| {
-            let staged = root.join("staged");
-            std::fs::write(&staged, bytes).unwrap();
-            std::fs::rename(&staged, &installed).unwrap();
-        };
-        deploy(b"build one");
-        let one = super::pin_executable(&installed, &pins, "one", &|_| false).unwrap();
-        deploy(b"build two");
-        let two = super::pin_executable(&installed, &pins, "two", &|_| false).unwrap();
-        assert!(!one.exists(), "nothing asked to keep build one's file");
-        deploy(b"build three");
-        let kept = two.clone();
-        let three =
-            super::pin_executable(&installed, &pins, "three", &|path| path == kept).unwrap();
-        assert_eq!(std::fs::read(&two).unwrap(), b"build two");
-        assert_eq!(std::fs::read(&three).unwrap(), b"build three");
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

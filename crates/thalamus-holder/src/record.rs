@@ -419,14 +419,17 @@ pub enum PinsInUse {
 }
 
 impl PinsInUse {
-    /// Whether the pinned file at `path` must stay. Pins are matched by file name: each one
-    /// is named after the build it holds, in the one pin folder.
+    /// Whether what is pinned at `path` must stay. Pins are matched by name: each program, or
+    /// the folder around its app ([`thalamus_host_supervisor::app_folder`]), is named after the
+    /// build it holds, in the one pin folder.
     pub fn keeps(&self, path: &Path) -> bool {
         match self {
             Self::All => true,
-            Self::These(pins) => pins
-                .iter()
-                .any(|pin| pin.file_name().is_some() && pin.file_name() == path.file_name()),
+            Self::These(pins) => pins.iter().any(|pin| {
+                let around = thalamus_host_supervisor::app_folder(pin).and_then(Path::parent);
+                let named = around.unwrap_or(pin).file_name();
+                named.is_some() && named == path.file_name()
+            }),
         }
     }
 }
@@ -713,6 +716,12 @@ mod tests {
         assert!(in_use.keeps(&pin("build-two")));
         assert!(!in_use.keeps(&pin("build-three")));
         assert!(!in_use.keeps(&pin("build-four")));
+        let app = PinsInUse::These(BTreeSet::from([pin(
+            "build-five-app/Third-Party Harnesses.app/Contents/MacOS/ck-thalamus-harness",
+        )]));
+        assert!(app.keeps(&pin("build-five-app")));
+        assert!(!app.keeps(&pin("build-six-app")));
+        assert!(!app.keeps(&pin("ck-thalamus-harness")));
         // The keeper's stop report and the logs beside the records are not records.
         std::fs::write(stop_report_path(dir.path(), "running"), b"{}").unwrap();
         std::fs::write(holder_log_path(dir.path(), "running"), b"log").unwrap();
