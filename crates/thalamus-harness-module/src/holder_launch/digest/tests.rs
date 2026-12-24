@@ -180,6 +180,7 @@ fn a_heads_digests_ignore_the_build_commit_and_change_with_its_launch() {
         agent_dir: root.join("heads/demo/agent"),
     };
     let hosted = crate::config::HostedHeadsConfig {
+        found: None,
         loader: None,
         pi: root.join("pi/node_modules/pi/dist/cli.js"),
         node: root.join("node"),

@@ -27,6 +27,8 @@ pub(crate) use decisions::{archive, listed, receive as receive_download, respond
 pub(crate) mod opencode;
 #[path = "opencode_real_tests.rs"]
 mod opencode_real;
+#[path = "pi_tests.rs"]
+mod pi;
 
 pub(crate) struct Rig {
     temp: tempfile::TempDir,
@@ -84,9 +86,29 @@ impl Rig {
             home: None,
             local_app_data: None,
             app_data: None,
+            program_files: None,
+            data_home: None,
         });
         self.config(json!({"format": 2}));
         self
+    }
+
+    /// A list with `harnesses`, and a search through `dirs` alone, as on Unix.
+    pub(crate) fn searching(harnesses: Value, dirs: &[&str]) -> Self {
+        let mut rig = Self::with_bundle(&decisions::signed_bundle(harnesses));
+        let path_dirs = dirs.iter().map(|dir| rig.path(dir)).collect();
+        let reader = Arc::get_mut(&mut rig.reader).unwrap();
+        reader.search = Some(SearchEnvironment {
+            platform: SearchPlatform::Unix,
+            path_dirs,
+            home: None,
+            local_app_data: None,
+            app_data: None,
+            program_files: None,
+            data_home: None,
+        });
+        rig.config(json!({"format": 2}));
+        rig
     }
 
     /// Start the module again, with `harnesses` as a newer version list.
@@ -131,6 +153,8 @@ impl Rig {
             home: None,
             local_app_data: None,
             app_data: None,
+            program_files: None,
+            data_home: None,
         };
         let status = self.reader.rows(config, &paths).await.unwrap();
         status
@@ -382,11 +406,11 @@ async fn status_rows_probe_opencode_and_hosted_pi_in_private_homes() {
     assert!(!scratch.starts_with(rig.path("harnesses")));
 
     rig.script("opencode", "echo 'opencode v2.5.2'");
-    rig.script("node/node", "echo 2.0");
+    rig.script("node/node", "echo 1.99.0");
     assert!(node.is_file());
     let [_, _, opencode, hosted] = rig.rows(&config).await;
     assert_eq!(opencode["version"], "2.5.2");
-    assert_eq!(hosted["version"], "2.0");
+    assert_eq!(hosted["version"], "1.99.0");
     assert_eq!(opencode["label"], "not_verified_yet");
     assert_eq!(hosted["label"], "not_verified_yet");
 }

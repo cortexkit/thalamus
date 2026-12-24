@@ -7,11 +7,11 @@ Third-Party Harnesses lets the chats of your Fonsos and Projects run in Claude C
 - **A Claude plan runs in Claude Code.** The program has to be on the computer where CortexKit runs.
 - **An Antigravity plan runs in Antigravity.** The same goes for this program.
 - **OpenCode:** CortexKit uses the OpenCode 2 you already have, or installs one for you. It has to be version 2.3.2 or later. OpenCode 1 is too old.
-- **Pi** runs only if CortexKit was set up with it on your computer. CortexKit doesn't pick up a copy you installed yourself, and `ck harness install` doesn't install it.
+- **Pi:** CortexKit uses the Pi you already have. It has to be version 1.6.0 or later. CortexKit doesn't install Pi; to get it, run `npm install -g @earendil-works/pi-coding-agent`.
 
 If you use none of these, you need nothing from this page. Chats that run in Model Runner work without these programs.
 
-If you already have Claude Code, Antigravity or OpenCode 2, CortexKit finds your copy and uses it. If you don't, CortexKit can install one for you.
+If you already have Claude Code, Antigravity or OpenCode 2, CortexKit finds your copy and uses it. If you don't, CortexKit can install one for you. Pi you install yourself.
 
 In Antigravity chats you can send photos, ask side questions and use the `/` commands. They also take a limit on the length of a reply and tasks without tools. A side question is a quick question about a chat that isn't added to it. A Pi chat is gone as soon as you delete it.
 
@@ -41,7 +41,7 @@ ck harness install antigravity
 ck harness install opencode
 ```
 
-CortexKit asks you to confirm that it's you, then downloads the program and shows how far it is. Claude Code comes from npm and is about 160 MB; Antigravity comes from Google's release on GitHub and is about 100 to 130 MB. CortexKit installs only a version on a list it has signed, and throws a download away if it isn't exactly the listed file. A copy of your own that works is left as it is, and nothing is downloaded. For OpenCode, see [below](#use-the-opencode-you-have).
+CortexKit asks you to confirm that it's you, then downloads the program and shows how far it is. Claude Code comes from npm and is about 160 MB; Antigravity comes from Google's release on GitHub and is about 100 to 130 MB. CortexKit installs only a version on a list it has signed, and throws a download away if it isn't exactly the listed file. A copy of your own that works is left as it is, and nothing is downloaded. For your own OpenCode or Pi, see [below](#use-the-opencode-or-pi-you-have).
 
 OpenCode here runs with your sign-ins and keys, so it needs at least one of them. OpenCode's own free models, the ones that need no key, aren't offered: OpenCode's service answers them only in its own app. The free models of an OpenCode Go plan are offered as long as OpenCode has them.
 
@@ -57,21 +57,23 @@ ck harness remove opencode
 
 A copy you installed yourself stays. If chats are still using CortexKit's copy, end them first. You can still read old chats after the program is gone.
 
-## Use the OpenCode you have
+## Use the OpenCode or Pi you have
 
-If OpenCode 2 is on your computer, CortexKit finds it, but starts nothing until you need it. You need it when you:
+If OpenCode 2 or Pi is on your computer, CortexKit finds it, but copies, downloads and starts nothing until you need it. You need it when you:
 
-- send a message in a chat that runs in OpenCode,
-- import a chat from OpenCode, or
-- run `ck harness install opencode`.
+- send a message in a chat that runs in it,
+- import a chat from it, or
+- run `ck harness install opencode` or `ck harness install pi`.
 
-CortexKit then downloads four small sign-in plugins of its own, and no second OpenCode. From then on you can choose the models that OpenCode runs on your sign-ins and keys.
+CortexKit then makes a copy of the program for itself and downloads four small sign-in plugins of its own. From then on you can choose the models that the program runs on your sign-ins and keys.
 
-Your OpenCode stays yours. CortexKit runs a copy of the program with its own settings, chats and sign-ins, and changes nothing in your OpenCode. Your plugins, your configuration and your logins aren't used. Update your OpenCode whenever you like: CortexKit takes the new version when the answers that are being written are finished.
+Your own program stays yours. CortexKit's copy has its own settings, chats and sign-ins, and changes nothing in yours. Your plugins, your configuration and your logins aren't used. Update your program whenever you like: a running answer is finished on the old version, and CortexKit takes the new one after it.
 
-`ck harness remove opencode` removes CortexKit's parts. Your own OpenCode stays, and CortexKit stops using it until you need it again.
+`ck harness remove opencode` or `ck harness remove pi` removes CortexKit's parts. Your own program stays, and CortexKit stops using it until you need it again.
 
-**If you have OpenCode 1**, `ck harness status` says so, for example "OpenCode 1.19.5 is too old for CortexKit. It needs OpenCode 2." To bring its chats over, update it to version 2 and open it once, so that it converts your chats. Then import them, and don't go on in version 1 afterwards. If you only want to chat in OpenCode, `ck harness install opencode` installs a copy for CortexKit, and yours stays as it is.
+**OpenCode.** If you have OpenCode 1, `ck harness status` says so, for example "OpenCode 1.19.5 is too old for CortexKit. It needs OpenCode 2." To bring its chats over, update it to version 2 and open it once, so that it converts your chats. Then import them, and don't go on in version 1 afterwards. If you only want to chat in OpenCode, `ck harness install opencode` installs a copy for CortexKit, and yours stays as it is.
+
+**Pi.** CortexKit needs the Pi that npm or Pi's own installer puts on your computer, and a Node.js that is new enough for it. The finished program from Pi's download page can't be used. If your Pi can't be used, `ck harness status` says why.
 
 ## After you sign in to Claude or Antigravity
 
@@ -88,6 +90,7 @@ You don't need to sign in again inside Claude Code or Antigravity. If you forget
 Your message wasn't sent, and your chat is still there. Run `ck harness status` and do what its line says:
 
 - **"not installed"**: install the program with the command in the line.
+- **"it can't be used"** or **"is too old for CortexKit"**, for Pi: the line says what your Pi needs, for example a newer Node.js. Update Pi with the program you installed it with.
 - **"it can't be started"** or **"this version doesn't work with CortexKit"**: run the command in the line. CortexKit then installs a copy of its own and uses it while yours doesn't work. If the line has no command, install or update that program yourself.
 - **"the last install didn't work"**: the line says why, for example that the disk is full, and what to do.
 
@@ -153,7 +156,7 @@ Extra environment variables for OpenCode, for example `{"TZ": "UTC"}`. Never put
 
 ### `/pi`
 
-Settings for chats in Pi. They matter only if CortexKit was set up with Pi. While Pi is switched off, the app hides the others and keeps their values.
+Settings for chats in Pi. They matter only if CortexKit has a Pi. While Pi is switched off, the app hides the others and keeps their values.
 
 ### `/pi/enabled`
 
@@ -245,14 +248,16 @@ CortexKit decides what each session sees (its system text, tools, model and cont
 
 ### Where the programs come from
 
-A harness runs only if its `enabled` setting is `true` and there is a program for it. For Pi, that is the program named in the deployment file, `config.json` in the module's data folder. For Claude Code, Antigravity and OpenCode, a section in that file is optional. A section that is there wins, and has to name a supported version.
+A harness runs only if its `enabled` setting is `true` and there is a program for it. A section in the deployment file, `config.json` in the module's data folder, can name one. It is optional. A section that is there wins, and has to name a supported version.
 
 Without a section, each start of a process takes the first usable copy: the person's own, on `PATH`, then in `~/.local/bin`, then in `/opt/homebrew/bin` and `/usr/local/bin` (on Windows `%LOCALAPPDATA%\Programs\claude-code` or `\antigravity`), then the one that `ck harness install` put into the module's data folder. For OpenCode, both `opencode` and `opencode2` are looked for on `PATH`, then in `~/.opencode/bin`, `~/.local/bin`, `~/.bun/bin`, `~/.npm-global/bin` and Homebrew's folders (on Windows also in npm's and Scoop's). A copy that the signed version list calls broken, or that is too old, is skipped. With no usable copy, a message is refused with `harness_not_installed` or `harness_broken`, before anything is recorded.
+
+Pi is looked for in the same way, in these folders after `PATH`: `~/.local/bin`, `~/.pi/agent/bin`, `~/.bun/bin`, `/opt/homebrew/bin`, `/usr/local/bin` and `~/.npm-global/bin` (on Windows the first three and `%APPDATA%\npm`). The module never runs the `pi` it finds, which can be a script. It finds the npm package behind it and starts that package's entry with Node. Pi's finished program from its GitHub releases has no such package and can't be used. How a found Pi is set up and copied is in the [module surface](https://github.com/cortexkit/thalamus/blob/main/docs/module-surface.md#35-a-persons-own-pi).
 
 ### Supported versions
 
 - **OpenCode 2:** 2.5.1 for new Linux deployments and rollback. 2.6.0 to 2.6.7 can be staged explicitly.
-- **Pi:** 1.11.0, with 1.10.0 for rollback. 1.9.1, 1.9.0, 1.8.0, 1.7.0, 1.6.1 and 1.6.0 are still accepted. Pi 1.11.0 needs Node 22.19 or newer.
+- **Pi:** 1.6.0 and every later 1.x. Tested are 1.6.0, 1.6.1, 1.7.0, 1.8.0, 1.9.0, 1.9.1, 1.10.0 and 1.11.0; a newer one runs and is labelled `not_verified_yet`, unless the signed version list calls it broken. Pi 1.11.0 needs Node 22.19 or newer.
 - **Claude Code:** the pin is 2.1.358, with 2.1.357 for rollback. A deployment can also name one of the older releases that this build lists, back to 2.1.330.
 - **Antigravity:** a deployment names 1.6.1, or 1.5.32 or 1.5.29 for rollback.
 
@@ -266,7 +271,7 @@ A listed provider with no matching sign-in stays in `opencode2.enabled_providers
 
 ### Pi
 
-Pi runs headless, one process per session. When the deployment configures hosted heads, the module starts Pi on demand for a session, and its next message starts it again on the same session journal. A session that needs a new process is refused with `pi_sessions_not_configured` without that configuration. An invalid shared agent folder degrades health with `pi_sessions_agent_invalid`, and new starts are refused until it is repaired.
+Pi runs headless, one process per session. The module starts Pi on demand for a session, and its next message starts it again on the same session journal. It runs the Pi that the deployment names, or else the person's own. A deployment with a `pi` section but without hosted heads refuses a session that needs a new process with `pi_sessions_not_configured`. An invalid shared agent folder degrades health with `pi_sessions_agent_invalid`, and new starts are refused until it is repaired.
 
 Heads listed by an operator start with the module and don't count for `pi.sessions_max`. One that exits is started again after one second, waiting longer each time while starts keep failing, up to a minute. The session file must be a Pi session file whose header names a working directory. The head's agent folder, `pi-heads/<name>/agent/` in the module's data folder, must already exist, with:
 

@@ -802,6 +802,9 @@ pub(crate) fn open_runner(
         None => None,
     };
     if let Some((host, _)) = &pi {
+        if config.finds_pi() {
+            host.set_programs(programs.clone());
+        }
         host.catalog_trust.set_launches(compat.clone());
         hosts.insert(
             crate::pi_head::HARNESS.into(),
@@ -966,9 +969,14 @@ async fn start_pi(
     generation: u64,
     compat: Arc<crate::holder_launch::compat::Compat>,
     secrets: crate::module_secrets::Secrets,
+    programs: &Arc<crate::harness_programs::Programs>,
 ) -> Result<Pi, Error> {
     #[cfg(test)]
     startup_compat_tests::received(root, "pi", &compat);
+    let found = config
+        .hosted_heads
+        .as_ref()
+        .is_some_and(|hosted| hosted.found.is_some());
     let endpoint = crate::pi_head::open::Endpoint::new(
         runner.clone(),
         host.clone(),
@@ -993,6 +1001,26 @@ async fn start_pi(
             .ok_or("a Pi loader needs this build's extension commit")?;
         endpoint.configure_loader(loader, &root.join(format!("pi-extension-{commit}")), health);
     }
+    if found {
+        // A chat that is stored here is one somebody goes on with.
+        if !runner
+            .private_host_launches(crate::pi_head::HARNESS)?
+            .is_empty()
+        {
+            programs.pi.need_for_stored_chats()?;
+        }
+        let (endpoint, health) = (Arc::downgrade(&endpoint), health.clone());
+        programs.pi.on_extension(move |tree| {
+            if let Some(endpoint) = endpoint.upgrade() {
+                endpoint.configure_loader(tree, tree, &health);
+            }
+        });
+        if programs.pi.needed() {
+            // A Pi of an earlier instance asks for this build's extension right after its
+            // attach. Before Pi is needed there is none, and nothing is written for it.
+            programs.pi.prepare_extension().await?;
+        }
+    }
     // Every head an earlier instance left running under its holder: its attach waits
     // (`503 recovering`) until this instance's supervisor adopts it, rather than being
     // refused as a Pi this instance never started.
@@ -1002,6 +1030,7 @@ async fn start_pi(
         root.to_path_buf(),
         secrets,
         config.hosted_heads,
+        found.then(|| programs.pi.clone()),
         host,
         vault,
         generation,
@@ -1030,6 +1059,7 @@ async fn start_pi(
     generation: u64,
     compat: Arc<crate::holder_launch::compat::Compat>,
     secrets: crate::module_secrets::Secrets,
+    _programs: &Arc<crate::harness_programs::Programs>,
 ) -> Result<Pi, Error> {
     #[cfg(test)]
     startup_compat_tests::received(root, "pi", &compat);
@@ -1037,6 +1067,7 @@ async fn start_pi(
         root.to_path_buf(),
         secrets,
         config.hosted_heads,
+        None,
         host,
         vault,
         generation,
@@ -1272,14 +1303,24 @@ pub async fn run_started(
     // Only online entry points adopt. The inherited descriptor must be close-on-exec
     // before startup can launch any holder or host; holder/offline modes never get here.
     let inherited = subc_client_rs::registration::adopt_channel()?;
-    run_inner(
-        connection_file_path,
-        user_path,
-        |_, _| {},
-        inherited,
-        started,
-    )
+    on_heap(|| {
+        run_inner(
+            connection_file_path,
+            user_path,
+            |_, _| {},
+            inherited,
+            started,
+        )
+    })
     .await
+}
+
+/// `future`'s result as a future on the heap. A module start is one deep chain of large
+/// futures, which together can fill the stack of the thread that runs them. A function of its
+/// own, so that the caller's stack frame has no room set aside for the whole future.
+#[inline(never)]
+fn on_heap<F: std::future::Future>(future: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(future())
 }
 
 pub(crate) fn log_startup_phase(phase: &'static str, started: tokio::time::Instant) {
@@ -1667,6 +1708,8 @@ async fn run_inner(
                     own.all_held();
                 }
             });
+            let persons_pi = programs.pi.clone();
+            tokio::spawn(async move { persons_pi.clean_up_from_now().await });
             if !config.hosts_claude_code() {
                 crate::harness_sign_ins::forget(&root);
             }
@@ -1711,19 +1754,22 @@ async fn run_inner(
             // Pi heads are lost: every other host's sessions keep being served.
             let phase_started = tokio::time::Instant::now();
             let pi = match pi {
-                Some((host, config)) => match start_pi(
-                    &runner,
-                    host,
-                    config,
-                    &root,
-                    &health,
-                    &connection_file_path,
-                    nonce.as_ref(),
-                    Some(vault_relay.hosts.clone()),
-                    attach_generation(&root, store.epoch()),
-                    compat.clone(),
-                    secrets.clone(),
-                )
+                Some((host, config)) => match on_heap(|| {
+                    start_pi(
+                        &runner,
+                        host,
+                        config,
+                        &root,
+                        &health,
+                        &connection_file_path,
+                        nonce.as_ref(),
+                        Some(vault_relay.hosts.clone()),
+                        attach_generation(&root, store.epoch()),
+                        compat.clone(),
+                        secrets.clone(),
+                        &programs,
+                    )
+                })
                 .await
                 {
                     Ok(started) => Some(started),

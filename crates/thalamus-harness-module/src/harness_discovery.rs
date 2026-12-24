@@ -13,6 +13,7 @@ use std::{
 use crate::{
     harness_install::{FailureCause, InstallError, SignInPlugin},
     harness_versions::{safe_version_component, Harness, Label},
+    pi_program::find,
     private_fs,
 };
 
@@ -25,6 +26,8 @@ pub enum DiscoverableHarness {
     ClaudeCode,
     Antigravity,
     OpenCode,
+    /// Only the person's own; Thalamus installs none.
+    Pi,
     /// The sign-in plugins for a person's own OpenCode. They're installed like a program but
     /// aren't one: no search finds them, and nothing starts them.
     OpenCodeSignIns,
@@ -36,6 +39,7 @@ impl From<DiscoverableHarness> for Harness {
             DiscoverableHarness::ClaudeCode => Self::ClaudeCode,
             DiscoverableHarness::Antigravity => Self::Antigravity,
             DiscoverableHarness::OpenCode | DiscoverableHarness::OpenCodeSignIns => Self::OpenCode,
+            DiscoverableHarness::Pi => Self::Pi,
         }
     }
 }
@@ -53,7 +57,12 @@ pub struct SearchPaths<'a> {
     /// HOME on Unix, USERPROFILE on Windows.
     pub home: Option<&'a Path>,
     pub local_app_data: Option<&'a Path>,
+    /// APPDATA on Windows, below which npm keeps a person's global programs.
     pub app_data: Option<&'a Path>,
+    /// ProgramFiles on Windows, where Node's installer puts Node.
+    pub program_files: Option<&'a Path>,
+    /// XDG_DATA_HOME, when it is set.
+    pub data_home: Option<&'a Path>,
 }
 
 impl SearchPaths<'_> {
@@ -75,9 +84,16 @@ impl SearchPaths<'_> {
                 "opencode2.exe",
                 "opencode2.cmd",
             ],
+            // Windows starts `pi.cmd`; npm's `pi` beside it is a shell script.
+            (DiscoverableHarness::Pi, false) => &["pi"],
+            (DiscoverableHarness::Pi, true) => &["pi.cmd", "pi.exe"],
         };
         let usual = if harness == DiscoverableHarness::OpenCode {
             self.opencode_folders()
+        } else if harness == DiscoverableHarness::Pi {
+            let mut folders = self.pi_folders();
+            folders.retain(|folder| !self.path_dirs.contains(folder));
+            folders
         } else {
             let home_bin = self
                 .home
@@ -104,6 +120,46 @@ impl SearchPaths<'_> {
             .cloned()
             .chain(usual)
             .flat_map(move |dir| names.iter().map(move |name| dir.join(name)))
+    }
+
+    /// The folders of PATH and then those in which Pi's installers put it and its Node, in
+    /// this order and each once.
+    pub(crate) fn pi_and_path_folders(&self) -> Vec<PathBuf> {
+        let mut folders = Vec::new();
+        let path_dirs = self.path_dirs.iter().filter(|dir| dir.is_absolute());
+        for folder in path_dirs.cloned().chain(self.pi_folders()) {
+            if !folders.contains(&folder) {
+                folders.push(folder);
+            }
+        }
+        folders
+    }
+
+    /// Where a person's Pi is put. A background service gets a short PATH without most of
+    /// these folders.
+    fn pi_folders(&self) -> Vec<PathBuf> {
+        let windows = self.platform == SearchPlatform::Windows;
+        let below = |base: Option<&Path>, folder: &str| {
+            base.filter(|base| base.is_absolute()).map(|base| {
+                folder
+                    .split('/')
+                    .fold(base.to_owned(), |at, part| at.join(part))
+            })
+        };
+        let on_unix = |folder: &str| (!windows).then(|| PathBuf::from(folder));
+        [
+            below(self.home, ".local/bin"),
+            // Where Pi's own installer puts it.
+            below(self.home, ".pi/agent/bin"),
+            below(self.home, ".bun/bin"),
+            on_unix("/opt/homebrew/bin"),
+            on_unix("/usr/local/bin"),
+            below(self.home, ".npm-global/bin").filter(|_| !windows),
+            below(self.app_data, "npm").filter(|_| windows),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     /// Where OpenCode's ways to install it put its entry. A background service gets a short
@@ -148,6 +204,11 @@ impl SearchPaths<'_> {
     pub(crate) fn any_copy(&self, harness: DiscoverableHarness) -> bool {
         self.candidates(harness).any(|path| match harness {
             DiscoverableHarness::OpenCode => opencode_entry::program(&path).is_some(),
+            // What a package manager put there says its version without being started.
+            DiscoverableHarness::Pi => {
+                path.is_file()
+                    && find::package(&path).is_ok_and(|package| package.refusal().is_none())
+            }
             _ => path.is_file(),
         })
     }
@@ -383,6 +444,10 @@ async fn probe_path<'list, G>(
     })?;
     let label = label(harness, &version);
     let broken = match label {
+        // The same sentence for each of them, whatever the list says.
+        _ if harness == Harness::Pi && harness.unsupported(&version).is_some() => {
+            harness.unsupported(&version).map(Cow::Owned)
+        }
         Label::KnownBroken { reason } => Some(Cow::Borrowed(reason)),
         Label::NotVerifiedYet => harness.unsupported(&version).map(Cow::Owned),
         // A later list can verify versions that this build's launcher doesn't start.
@@ -623,6 +688,8 @@ mod tests {
                 home: None,
                 local_app_data: None,
                 app_data: None,
+                program_files: None,
+                data_home: None,
             },
             data_root: root,
             explicit: None,
@@ -673,6 +740,8 @@ mod tests {
                 home: Some(&home),
                 local_app_data: Some(&local),
                 app_data: None,
+                program_files: None,
+                data_home: None,
             };
             for (harness, key, unix_names, win_names) in [
                 (
@@ -720,6 +789,53 @@ mod tests {
     }
 
     #[test]
+    fn pi_is_looked_for_in_path_and_then_where_package_managers_put_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let app_data = temp.path().join("roaming");
+        // A folder that is in PATH as well is looked at once, at its place in PATH.
+        let path_dirs = [temp.path().join("first"), home.join(".bun/bin")];
+        let search = |platform| {
+            SearchPaths {
+                platform,
+                path_dirs: &path_dirs,
+                home: Some(&home),
+                local_app_data: None,
+                app_data: Some(&app_data),
+                program_files: None,
+                data_home: None,
+            }
+            .candidates(DiscoverableHarness::Pi)
+            .collect::<Vec<_>>()
+        };
+        // macOS and Linux are searched alike.
+        assert_eq!(
+            search(SearchPlatform::Unix),
+            [
+                path_dirs[0].join("pi"),
+                path_dirs[1].join("pi"),
+                home.join(".local/bin/pi"),
+                home.join(".pi/agent/bin/pi"),
+                "/opt/homebrew/bin/pi".into(),
+                "/usr/local/bin/pi".into(),
+                home.join(".npm-global/bin/pi"),
+            ]
+        );
+        let folders = [
+            path_dirs[0].clone(),
+            path_dirs[1].clone(),
+            home.join(".local/bin"),
+            home.join(".pi/agent/bin"),
+            app_data.join("npm"),
+        ];
+        let expected: Vec<_> = folders
+            .iter()
+            .flat_map(|dir| [dir.join("pi.cmd"), dir.join("pi.exe")])
+            .collect();
+        assert_eq!(search(SearchPlatform::Windows), expected);
+    }
+
+    #[test]
     fn opencode_is_looked_for_where_its_installers_put_it() {
         let temp = tempfile::tempdir().unwrap();
         let path_dirs = [temp.path().join("path"), "relative".into()];
@@ -731,6 +847,8 @@ mod tests {
             home: Some(&home),
             local_app_data: None,
             app_data: Some(&app_data),
+            program_files: None,
+            data_home: None,
         };
         for (platform, folders, names) in [
             (
@@ -800,6 +918,8 @@ mod tests {
                     home: None,
                     local_app_data: None,
                     app_data: None,
+                    program_files: None,
+                    data_home: None,
                 },
                 ..request(temp.path(), &dirs)
             },
@@ -966,7 +1086,7 @@ mod tests {
                 FailureKind::KnownBroken {
                     version: actual, ..
                 } => assert_eq!(Some(actual.as_str()), version),
-                FailureKind::Failed(_) => assert!(version.is_none()),
+                _ => assert!(version.is_none()),
             }
         }
         assert_eq!(calls.into_inner(), [broken, known_broken]);

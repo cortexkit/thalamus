@@ -6,12 +6,31 @@ import { failure } from "../transport.ts";
 import type { ExtensionAPI, ExtensionContext, PiModel, PiSettings } from "../host.ts";
 import type { OpenBody, OpenState, ReportedModel } from "../wire.ts";
 
-// The Pi versions a head attaches from: those whose session journal, extension events
-// and exported helpers this extension has been proven against on real Pi. The module
-// keeps the same list (`SUPPORTED_PI_VERSIONS`), and a module test keeps the two equal.
-// Accepting older releases lets the operator roll back by swapping the binary.
-// Plan tools use the running release's schema validator.
+// The Pi versions tested on real Pi: their session journal, extension events and exported
+// helpers. The module keeps the same list (`SUPPORTED_PI_VERSIONS`), and a module test keeps
+// the two equal. A newer 1.x attaches too (`versionRefusal`).
 export const SUPPORTED_VERSIONS = new Set(["1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.0", "1.9.1", "1.10.0", "1.11.0"]);
+const OLDEST_VERSION = "1.6.0";
+
+// Why a head doesn't attach from Pi `version`, in the words the module uses too
+// (`pi_refusal` in its harness_versions/pi.rs). Undefined for 1.6.0 and every later 1.x.
+export function versionRefusal(version: unknown): string | undefined {
+  const parts = typeof version === "string" ? /^(\d+)\.(\d+)\.(\d+)(-.+)?(?:\+.*)?$/.exec(version) : null;
+  if (!parts) {
+    return `Pi reports the version ${JSON.stringify(version ?? "")}, which CortexKit can't read. It needs Pi ${OLDEST_VERSION} or newer.`;
+  }
+  const oldest = OLDEST_VERSION.split(".").map(Number);
+  const at = oldest.findIndex((number, index) => Number(parts[index + 1]) !== number);
+  // A pre-release comes before the release it is named after.
+  if (at === -1 ? parts[4] !== undefined : Number(parts[at + 1]) < oldest[at]!) {
+    return `Pi ${version} is too old for CortexKit. It needs Pi ${OLDEST_VERSION} or newer.`;
+  }
+  if (Number(parts[1]) > oldest[0]!) {
+    return `Pi ${version} is too new for this CortexKit. It needs a Pi ${oldest[0]}.x, ${OLDEST_VERSION} or newer.`;
+  }
+  return undefined;
+}
+
 // The variable the Pi heads module gives a Pi it starts its launch token in
 // (`pi_hosted::LAUNCH_ENV`). The attach names the token, which ties the session to the
 // RPC pipe of that Pi: the module reads from it whether a turn runs, stops turns and
@@ -181,8 +200,9 @@ export function registerHead(pi: ExtensionAPI, { readVersion = readPiVersion, co
           return;
         }
         const version = await readVersion() as string;
-        if (!SUPPORTED_VERSIONS.has(version)) {
-          warn(ctx, `Unsupported Pi version ${typeof version === "string" ? version : "unknown"}; use Pi 1.11.0.`);
+        const refusal = versionRefusal(version);
+        if (refusal) {
+          warn(ctx, refusal);
           return;
         }
         const settings: PiSettings & ResourceSettings = pi.getSettings();

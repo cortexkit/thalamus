@@ -27,12 +27,15 @@ use crate::{
     },
     harness_install::{
         ArtifactPlatform, DownloadProgress, FailureCause, InstallStore, InstallTarget, JobState,
-        VersionPin,
+        SignInSet, VersionPin,
     },
+    harness_programs::NotStarted,
     harness_versions::{
         Document, Harness, Label, ListClient, ListEndpoint, ListError, ListState, Trust,
     },
     opencode2::installed::own::{Own, SIGN_INS},
+    pi_program::find,
+    runner::program_refusal::NoProgram,
 };
 
 pub use operations::{decode_mutation, Reply};
@@ -174,12 +177,15 @@ pub struct StatusReader {
     store: InstallStore,
     list: Arc<ListClient>,
     probes: probes::Probes,
+    nodes: probes::Nodes,
     /// The person's own OpenCode.
     own_opencode: Arc<Own>,
     looked: watch::Sender<()>,
     /// The host of the OpenCode servers, which run on between turns: a removal asks it to
     /// stop them.
     opencode: std::sync::OnceLock<std::sync::Weak<crate::opencode2::Opencode2Host>>,
+    /// What sets the person's Pi up; none in a reader that only looks.
+    pi: std::sync::OnceLock<std::sync::Weak<crate::pi_program::PersonsPi>>,
     #[cfg(test)]
     search: Option<SearchEnvironment>,
 }
@@ -191,6 +197,8 @@ struct SearchEnvironment {
     home: Option<PathBuf>,
     local_app_data: Option<PathBuf>,
     app_data: Option<PathBuf>,
+    program_files: Option<PathBuf>,
+    data_home: Option<PathBuf>,
 }
 
 impl SearchEnvironment {
@@ -207,6 +215,10 @@ impl SearchEnvironment {
                 .map(PathBuf::from),
             local_app_data: std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
             app_data: std::env::var_os("APPDATA").map(PathBuf::from),
+            program_files: std::env::var_os("ProgramFiles").map(PathBuf::from),
+            data_home: std::env::var_os("XDG_DATA_HOME")
+                .filter(|folder| !folder.is_empty())
+                .map(PathBuf::from),
         }
     }
 
@@ -217,6 +229,8 @@ impl SearchEnvironment {
             home: self.home.as_deref(),
             local_app_data: self.local_app_data.as_deref(),
             app_data: self.app_data.as_deref(),
+            program_files: self.program_files.as_deref(),
+            data_home: self.data_home.as_deref(),
         }
     }
 }
@@ -242,6 +256,8 @@ impl StatusReader {
             home: None,
             local_app_data: None,
             app_data: None,
+            program_files: None,
+            data_home: None,
         });
         reader
     }
@@ -278,8 +294,10 @@ impl StatusReader {
             store,
             list,
             probes: Default::default(),
+            nodes: Default::default(),
             looked: watch::Sender::new(()),
             opencode: Default::default(),
+            pi: Default::default(),
             #[cfg(test)]
             search: None,
         }
@@ -294,6 +312,60 @@ impl StatusReader {
 
     pub(crate) fn set_opencode(&self, host: &Arc<crate::opencode2::Opencode2Host>) {
         let _ = self.opencode.set(Arc::downgrade(host));
+    }
+
+    pub(crate) fn set_pi(&self, pi: &Arc<crate::pi_program::PersonsPi>) {
+        let _ = self.pi.set(Arc::downgrade(pi));
+    }
+
+    fn pi_set_up(&self) -> Option<Arc<crate::pi_program::PersonsPi>> {
+        self.pi.get()?.upgrade()
+    }
+
+    /// The package behind the person's Pi and the Node that runs it, looked up now.
+    pub(crate) async fn persons_pi(&self) -> Result<(find::Package, PathBuf), NotStarted> {
+        let found = self
+            .find(
+                DiscoverableHarness::Pi,
+                SelectionMode::Status,
+                |selection| match selection {
+                    Selection::Ready(copy) => Ok(copy.path),
+                    Selection::NotInstalled => Err(NotStarted::Missing(NoProgram::NotInstalled)),
+                    Selection::Broken(failure) => Err(match failure.kind {
+                        FailureKind::Failed(why) => NotStarted::Unanswered(why.reason),
+                        _ => NotStarted::Missing(NoProgram::Broken(failure.reason().to_owned())),
+                    }),
+                },
+            )
+            .await?;
+        let unanswered = |why: Unusable| NotStarted::Unanswered(why.reason);
+        let package = find::package(&found).map_err(unanswered)?;
+        let search = self.search_environment();
+        let node = self
+            .node_for(&package, &found, &search.paths())
+            .await
+            .map_err(unanswered)?;
+        Ok((package, node))
+    }
+
+    /// The sets of sign-in plugins that the current list names for Pi, in its order. Without
+    /// a list it is asked for first.
+    pub(crate) async fn pi_sign_in_sets(&self) -> Vec<SignInSet> {
+        if self.snapshot().0.is_none() {
+            self.list.fetch_now(operations::LIST_WAIT).await;
+        }
+        self.listed_pi_sign_ins()
+    }
+
+    fn listed_pi_sign_ins(&self) -> Vec<SignInSet> {
+        let (document, now) = self.snapshot();
+        document
+            .as_ref()
+            .and_then(|document| document.pi_sign_ins(now))
+            .into_iter()
+            .flat_map(|sign_ins| sign_ins.sets())
+            .map(SignInSet::new)
+            .collect()
     }
 
     /// Wakes after each status read, which can be the first to see that a person installed
@@ -392,7 +464,7 @@ impl StatusReader {
                 document: document.as_ref(),
                 now,
             };
-            let (mut claude, mut antigravity, mut opencode, pi) = tokio::join!(
+            let (mut claude, mut antigravity, mut opencode, mut pi) = tokio::join!(
                 self.discover(
                     DiscoverableHarness::ClaudeCode,
                     config.claude_code.as_deref(),
@@ -411,7 +483,7 @@ impl StatusReader {
                     paths,
                     &list
                 ),
-                self.pi(config, &list),
+                self.pi(config, paths, &list),
             );
             // A probe may have finished after a list refresh, expiry or change in key
             // authorization. Revisit the candidates with the new list and cached probes.
@@ -420,6 +492,7 @@ impl StatusReader {
                 continue;
             }
             for (harness, row) in [
+                (DiscoverableHarness::Pi, &mut pi),
                 (DiscoverableHarness::ClaudeCode, &mut claude),
                 (DiscoverableHarness::Antigravity, &mut antigravity),
                 (DiscoverableHarness::OpenCode, &mut opencode),
@@ -475,6 +548,8 @@ impl StatusReader {
             home: None,
             local_app_data: None,
             app_data: None,
+            program_files: None,
+            data_home: None,
         };
         #[cfg(test)]
         let paths = match harness {
@@ -494,7 +569,12 @@ impl StatusReader {
             selected_private,
             |path| {
                 let path = path.to_owned();
-                async move { self.probes.get(harness.into(), &path, None, reuse).await }
+                async move {
+                    if harness == DiscoverableHarness::Pi {
+                        return self.pi_version(&path, paths).await;
+                    }
+                    self.probes.get(harness.into(), &path, None, reuse).await
+                }
             },
             move |harness, version| list.label(harness, version),
         )
@@ -586,9 +666,71 @@ impl StatusReader {
             .and_then(|listed| InstallTarget::from(&listed).download_bytes());
     }
 
-    async fn pi(&self, config: &HarnessPaths, list: &CurrentList<'_>) -> StatusRow {
+    /// The version of the person's Pi that `pi` starts. A version this build can't run is
+    /// answered without asking whether it starts, or looking for a Node.
+    async fn pi_version(&self, pi: &Path, paths: &SearchPaths<'_>) -> Result<String, Unusable> {
+        let package = find::package(pi)?;
+        if Harness::Pi.unsupported(&package.version).is_some() {
+            return Ok(package.version);
+        }
+        let node = self.node_for(&package, pi, paths).await?;
+        // A file of the package answers, not a wrapper, so an unchanged one answers the same.
+        let reported = self
+            .probes
+            .get(
+                Harness::Pi,
+                &package.entry,
+                Some(&node),
+                probes::Reuse::Finished,
+            )
+            .await?;
+        if reported != package.version {
+            return Err(Unusable::new(
+                FailureCause::DoesntStart,
+                format!(
+                    "{} calls itself {reported}, and its package says {}; it may be in the middle of an update",
+                    pi.display(),
+                    package.version
+                ),
+            ));
+        }
+        Ok(reported)
+    }
+
+    /// The first Node that is new enough for `package`.
+    async fn node_for(
+        &self,
+        package: &find::Package,
+        pi: &Path,
+        paths: &SearchPaths<'_>,
+    ) -> Result<PathBuf, Unusable> {
+        let mut too_old = None;
+        for node in package.nodes(pi, paths) {
+            if !node.is_file() || find::node_folder(&node).is_none() {
+                continue;
+            }
+            // One that doesn't answer is passed over: a version manager's stand-in, say, that
+            // finds no Node in the empty home folder it is asked in.
+            let Ok(version) = self.nodes.version(&node).await else {
+                continue;
+            };
+            if package.runs_on(&version) {
+                return Ok(node);
+            }
+            too_old.get_or_insert(version);
+        }
+        Err(package.without_node(too_old.as_deref()))
+    }
+
+    /// The person's Pi, or the one `config.json` names.
+    async fn pi(
+        &self,
+        config: &HarnessPaths,
+        paths: &SearchPaths<'_>,
+        list: &CurrentList<'_>,
+    ) -> StatusRow {
         match &config.pi {
-            None => StatusRow::new(Harness::Pi),
+            None => self.persons_pi_row(paths, list).await,
             Some(None) => StatusRow {
                 state: State::Ready,
                 source: Some("config"),
@@ -602,6 +744,32 @@ impl StatusReader {
                     .await
             }
         }
+    }
+
+    /// The person's Pi, which nothing runs before it is set up for CortexKit.
+    async fn persons_pi_row(&self, paths: &SearchPaths<'_>, list: &CurrentList<'_>) -> StatusRow {
+        let mut row = self
+            .discover_with(DiscoverableHarness::Pi, None, paths, list, || Ok(None))
+            .await;
+        let set_up = self.pi_set_up();
+        // Installing is an app's word for it: a person's yes to a Pi they already have.
+        if row.state == State::Ready {
+            let ready = crate::pi_program::is_set_up(&self.root);
+            let sets = self.listed_pi_sign_ins();
+            row.can_install = ready || !sets.is_empty();
+            if !ready {
+                row.state = State::NotInstalled;
+                let fetched = |set: &SignInSet| set.is_in(&crate::pi_program::folder(&self.root));
+                row.download_bytes = sets
+                    .first()
+                    .filter(|set| !fetched(set))
+                    .map(SignInSet::bytes);
+            }
+            if set_up.is_some_and(|pi| pi.asking()) {
+                row.state = State::Installing;
+            }
+        }
+        row
     }
 
     async fn config_only(
@@ -628,10 +796,13 @@ impl StatusReader {
                 Err(why) => Err(why),
             };
             match result {
-                Ok(version) => {
-                    let label = list.label(harness, &version);
-                    row.probed(version, label);
-                }
+                Ok(version) => match harness.unsupported(&version) {
+                    Some(reason) => row.probed(version, Label::KnownBroken { reason: &reason }),
+                    None => {
+                        let label = list.label(harness, &version);
+                        row.probed(version, label);
+                    }
+                },
                 Err(why) => row.fail(why),
             }
         }

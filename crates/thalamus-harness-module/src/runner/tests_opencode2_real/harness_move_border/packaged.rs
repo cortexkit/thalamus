@@ -237,6 +237,7 @@ fn start_pi(fixture: &pi::Fixture, data: &Path, home: &Path, port: u16) -> pi_ho
         ("PI_TELEMETRY", "0"),
     ];
     let config = HostedHeadsConfig {
+        found: None,
         loader: None,
         pi: PathBuf::from(std::env::var_os("PI_BIN").expect("set PI_BIN"))
             .canonicalize()

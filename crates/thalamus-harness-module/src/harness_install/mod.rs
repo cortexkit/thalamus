@@ -6,6 +6,7 @@ mod download;
 mod job;
 mod platform;
 mod probe;
+mod sign_in_set;
 
 use std::{
     collections::BTreeMap,
@@ -29,7 +30,8 @@ pub use job::InstallTarget;
 #[cfg(test)]
 use job::{InstallJob, OutgoingSelection};
 pub use platform::ArtifactPlatform;
-pub(crate) use probe::status_reported as reported;
+pub(crate) use probe::{node_version, status_reported as reported};
+pub(crate) use sign_in_set::SignInSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorCode {
@@ -83,6 +85,11 @@ impl InstallError {
             ErrorCode::Conflict => "conflict",
             ErrorCode::InstallFailed => "install_failed",
         }
+    }
+
+    /// A failure outside this module's own folders, of an install that it runs.
+    pub(crate) fn failed(cause: FailureCause, reason: impl Into<String>) -> Self {
+        Self::new(ErrorCode::InstallFailed, reason).because(cause)
     }
 
     fn new(kind: ErrorCode, reason: impl Into<String>) -> Self {
@@ -203,7 +210,8 @@ fn slot(harness: Harness) -> usize {
         Harness::ClaudeCode => 0,
         Harness::Antigravity => 1,
         Harness::OpenCode => 2,
-        Harness::OpenCodeSignIns => 3,
+        Harness::Pi => 3,
+        Harness::OpenCodeSignIns => 4,
     }
 }
 
@@ -229,8 +237,8 @@ pub struct InstallStore(Arc<Inner>);
 
 struct Inner {
     root: PathBuf,
-    activity: [Mutex<Activity>; 4],
-    jobs: [Mutex<Option<JobState>>; 4],
+    activity: [Mutex<Activity>; 5],
+    jobs: [Mutex<Option<JobState>>; 5],
     selection: watch::Sender<()>,
     verified: Verified,
 }
@@ -353,6 +361,36 @@ impl InstallStore {
             #[cfg(test)]
             None,
         )
+    }
+
+    /// Run `work` as `harness`'s one job, whose state `harness.status` tells.
+    pub(crate) async fn as_job<T>(
+        &self,
+        harness: Harness,
+        progress: DownloadProgress,
+        work: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        job::as_job(self, harness, progress, work).await
+    }
+
+    /// Tell `why` as the outcome of `harness`'s last job, for one that failed before it began.
+    pub(crate) fn fail(&self, harness: Harness, why: &str) {
+        if let Ok(mut state) = self.jobs(harness) {
+            state.get_or_insert_with(|| JobState::Failed {
+                reason: why.to_owned(),
+                cause: FailureCause::DoesntStart,
+                progress: DownloadProgress::default(),
+            });
+        }
+    }
+
+    /// The counts of the job that runs for `harness`, which only that job reports.
+    pub(crate) fn report(&self, harness: Harness, progress: DownloadProgress) {
+        if let Ok(mut state) = self.jobs(harness) {
+            if matches!(*state, Some(JobState::Running(_))) {
+                *state = Some(JobState::Running(progress));
+            }
+        }
     }
 
     /// Leave `error` as the last job's outcome, for a failure a test can't cause in a job.

@@ -45,6 +45,7 @@ shared area, under the same folder name):
 | `neutral/`, `runner/compaction.rs`, `compaction/` | The compaction contract: per-host entry mapping, Setup, notices, rides, views, render plans. |
 | `opencode2.rs`, `opencode2/` | The OpenCode 2 host: the default server and an optional separate server for worker sessions, their message intake drivers, plugin endpoints, native content reader (`content.rs`), and fork adapter (`fork.rs`). |
 | `holder_launch.rs`, `holder_launch/` | The module's holder launch wiring, supported host and plugin combinations, and launch digests. |
+| `pi_program.rs`, `pi_program/` | The person's own Pi: from its `pi` to the npm package and the Node that runs it (`find.rs`), CortexKit's copy (`own_copy.rs`), the set-up on first need, and which files running Pis still use (`files.rs`). |
 | `pi_head.rs`, `pi_head/`, `pi_hosted.rs`, `pi_hosted/` | Pi's host and attach endpoint, journal intake (`pi_head/open/intake.rs`), and core's plan at listed-head attach. Pi uses the shared holder on Unix and Windows; on Windows the keeper runs the npm CLI via `node.exe` in a Job Object. `pi_hosted/on_demand.rs` supervises Pi processes started by a send; `pi_hosted/sessions.rs` chooses their journal paths and prepares the shared agent folder; `pi_hosted/billing.rs` maintains their folder declarations. |
 | `head_tools.rs`, `native_tools.rs`, `native_tools/` | Plan tool catalogs and on-demand calls through tool providers, with the late-results feed and handed-back call notices. Tool-route pushes are drained and dropped. Every provider's answer passes `native_tools/result_intake.rs`, which asks the plan's `post_tool` hooks and then cuts the result; `native_tools/unstored.rs` keeps late results whose hooks haven't seen them. |
 | `routing.rs`, `routing/` | The routing relay for account choices, its observation outbox and its record of open admissions. |
@@ -165,6 +166,18 @@ stand-in model. Each needs its pinned version:
     @cortexkit/pi-openai-auth@1.29.3 @cortexkit/pi-claustrum-auth@0.6.3 \
     @cortexkit/pi-antigravity-auth@3.2.14
   export THALAMUS_TEST_PI_AUTH_PACKAGES="$auth_dir/node_modules/@cortexkit"
+  ```
+
+- **A person's own Pi** (`cargo nextest` filter `test(persons_pi::)`, Linux x86-64): npm's
+  global install of Pi, and a set of its sign-in plugins as the signed version list names
+  them. It also needs Node, `python3` and `THALAMUS_TEST_HOLDER_IMAGE`:
+
+  ```sh
+  own_pi=$(mktemp -d)
+  npm install -g --prefix "$own_pi/npm" @earendil-works/pi-coding-agent@1.11.0
+  node probes/pi-sign-ins/set.mjs 1 "$own_pi/set" anthropic-auth@2.29.0 \
+    openai-auth@1.32.1 claustrum-auth@0.6.6 antigravity-auth@3.2.14
+  export THALAMUS_TEST_PERSONS_PI="$own_pi/npm" THALAMUS_TEST_PI_SIGN_INS="$own_pi/set"
   ```
 
 - **A ChatGPT turn that waits for a saved reset** (`cargo nextest` filter

@@ -719,3 +719,189 @@ fn a_list_with_wrong_sign_ins_is_refused() {
         .unwrap_err()
         .contains("only opencode has"));
 }
+
+/// A list whose `pi` names `sets` of sign-in plugins.
+fn pi_list(sets: Value) -> Value {
+    let mut value = json_fixture();
+    value["harnesses"]["pi"]["sign_ins"] = sets;
+    value
+}
+
+fn pi_set(revision: &str, level: u64) -> Value {
+    let mut set = list_tests::pi_sign_ins(revision, |name, version| {
+        json!({"url": format!("https://registry.npmjs.org/{name}/-/{version}.tgz"),
+            "sha256": "5".repeat(64), "bytes": 7})
+    });
+    set["min_level"] = json!(level);
+    set
+}
+
+#[test]
+fn pi_names_its_sign_in_plugins_beside_its_versions() {
+    let now = stamp(ISSUED);
+    let later = json!({"min_level": HARNESS_LIST_LEVEL + 1, "another": "form"});
+    let value = pi_list(json!([later, pi_set("2", 3), pi_set("1", 3)]));
+    let document = parse_changed(&value).unwrap();
+    let sets = document.pi_sign_ins(now).unwrap().sets();
+    // In the list's order, without the one that needs a newer build.
+    let revisions: Vec<_> = sets.iter().map(|set| set.revision()).collect();
+    assert_eq!(revisions, ["2", "1"]);
+    assert_eq!(sets[0].plugins().len(), 4);
+    assert_eq!(document.label(Harness::Pi, "1.10.0", now), Label::Verified);
+    assert!(document.pi_sign_ins(stamp(EXPIRES)).is_none());
+    let without = parse_changed(&json_fixture()).unwrap();
+    assert!(without.pi_sign_ins(now).unwrap().sets().is_empty());
+}
+
+#[test]
+fn a_list_with_wrong_sign_ins_of_pi_is_refused() {
+    let refused = |sets: Value, why: &str| {
+        let error = parse_changed(&pi_list(sets)).unwrap_err();
+        assert!(error.contains("pi ") && error.contains(why), "{error}");
+    };
+    refused(Value::Null, "sign_ins");
+    refused(json!([pi_set("1", 2)]), "below min_level 3");
+    refused(json!([pi_set("1", 3), pi_set("1", 3)]), "twice");
+    refused(json!([pi_set("../1", 3)]), "unsafe revision");
+    let mut opencodes = list_tests::sign_ins(
+        "1",
+        |_, _| json!({"url": "https://registry.npmjs.org/a", "sha256": "5".repeat(64), "bytes": 7}),
+    );
+    opencodes["min_level"] = json!(3);
+    refused(json!([opencodes]), "not the plugin's own package");
+}
+
+/// The readers of the two earlier list levels, as those builds had them: level 1 from the
+/// first signed list on, level 2 since OpenCode's sign-in plugins. Both take a list that names
+/// Pi's plugins and still tell Pi's versions by it. Without that, publishing such a list would
+/// take every update from the builds people have.
+mod earlier_readers {
+    use std::collections::HashMap;
+
+    use serde::{Deserialize, Deserializer};
+
+    #[derive(Deserialize)]
+    pub struct Envelope {
+        pub document: String,
+    }
+
+    #[derive(Deserialize)]
+    #[allow(dead_code)]
+    pub struct WireDocument<L> {
+        format: String,
+        seq: u64,
+        issued_at: String,
+        valid_until: String,
+        pub harnesses: Harnesses<L>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "kebab-case", bound = "L: Deserialize<'de>")]
+    #[allow(dead_code)]
+    pub struct Harnesses<L> {
+        #[serde(default, deserialize_with = "deserialize_listed")]
+        claude_code: Option<L>,
+        #[serde(default, deserialize_with = "deserialize_listed")]
+        antigravity: Option<L>,
+        #[serde(default, deserialize_with = "deserialize_listed")]
+        opencode: Option<L>,
+        #[serde(default, deserialize_with = "deserialize_listed")]
+        pub pi: Option<L>,
+    }
+
+    fn deserialize_listed<'de, L: Deserialize<'de>, D: Deserializer<'de>>(
+        reader: D,
+    ) -> Result<Option<L>, D::Error> {
+        L::deserialize(reader).map(Some)
+    }
+
+    #[derive(Deserialize)]
+    #[allow(dead_code)]
+    pub struct HarnessList<E> {
+        pub default: String,
+        pub versions: Vec<E>,
+    }
+
+    #[derive(Deserialize)]
+    #[allow(dead_code)]
+    pub struct Level1 {
+        pub version: String,
+        #[serde(flatten)]
+        label: EntryLabel,
+        #[serde(default = "first_level")]
+        pub min_level: u64,
+        #[serde(default)]
+        artifacts: HashMap<String, Artifact>,
+    }
+
+    #[derive(Deserialize)]
+    #[allow(dead_code)]
+    pub struct Level2 {
+        pub version: String,
+        #[serde(flatten)]
+        label: EntryLabel,
+        #[serde(default = "first_level")]
+        pub min_level: u64,
+        #[serde(default)]
+        artifacts: HashMap<String, Artifact>,
+        /// Refused in an entry of Pi up to level 2.
+        #[serde(default)]
+        pub sign_ins: Option<serde_json::Value>,
+    }
+
+    fn first_level() -> u64 {
+        1
+    }
+
+    #[derive(Deserialize)]
+    #[serde(tag = "label", rename_all = "snake_case")]
+    #[allow(dead_code)]
+    enum EntryLabel {
+        Verified,
+        KnownBroken { reason: String },
+    }
+
+    #[derive(Deserialize)]
+    #[allow(dead_code)]
+    struct Artifact {
+        url: String,
+        kind: String,
+        sha256: String,
+        entry: String,
+        bytes: Option<u64>,
+    }
+}
+
+#[test]
+fn earlier_builds_accept_a_signed_list_that_names_pis_sign_ins() {
+    use earlier_readers::{Envelope, HarnessList, Level1, Level2, WireDocument};
+    let mut value = pi_list(json!([pi_set("1", 3)]));
+    value["seq"] = json!(2);
+    // The way a fetched list takes: signed, checked and stored.
+    let signed = list_tests::envelope(&value.to_string());
+    let (dir, trust) = (list_tests::data_dir(), list_tests::active());
+    let mut list = list_tests::boot(dir.path(), &trust);
+    list.accept(&signed, Some(&trust), list_tests::now())
+        .unwrap();
+
+    // The signature covers the document's bytes, whatever they say, so only the reading of
+    // them can differ between builds.
+    let document = serde_json::from_slice::<Envelope>(&signed)
+        .unwrap()
+        .document;
+    let level_1: WireDocument<HarnessList<Level1>> = serde_json::from_str(&document).unwrap();
+    let pi = level_1.harnesses.pi.unwrap();
+    assert_eq!(
+        (&*pi.default, &*pi.versions[0].version),
+        ("1.10.0", "1.10.0")
+    );
+    assert_eq!(pi.versions[0].min_level, 1);
+    let level_2: WireDocument<HarnessList<Level2>> = serde_json::from_str(&document).unwrap();
+    let pi = level_2.harnesses.pi.unwrap();
+    assert_eq!(
+        (&*pi.default, &*pi.versions[0].version),
+        ("1.10.0", "1.10.0")
+    );
+    assert_eq!(pi.versions[0].min_level, 1);
+    assert!(pi.versions.iter().all(|entry| entry.sign_ins.is_none()));
+}

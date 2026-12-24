@@ -123,14 +123,17 @@ The module:
   them is another installed version, and only an OpenCode version this build knows is
   installed. A person's own OpenCode (`src/opencode2/installed/own.rs`) gets the plugins
   alone, and runs from a copy of its program, so that an update of theirs never touches a
-  running chat. Nothing of it starts until somebody needs OpenCode here. Which version is
-  installed, and from where, comes from a signed list that the module fetches about once an
-  hour from `models.cortexkit.io` (`src/harness_versions/`). The build carries the one key
-  that may sign it. Once the computer has accepted the fleet's own signed list of keys, that
-  key counts for nothing, for good. Programs come only from their publishers' own places
-  (Claude Code's, OpenCode's and CortexKit's npm packages, npm's `jsonc-parser`,
-  `xxhash-wasm` and `zod`, and Google's releases of its agent) and are checked against the
-  size and SHA-256 in the list before anything is unpacked.
+  running chat. Nothing of it starts until somebody needs OpenCode here. Pi is only ever the
+  person's own (`src/pi_program.rs`): its npm package is copied with the packages it needs,
+  its plugins come from the list's `sign_ins` of `pi`, and it waits for a need in the same
+  way. Which version is installed, and from where, comes from a signed list that the module
+  fetches about once an hour from `models.cortexkit.io` (`src/harness_versions/`). The build
+  carries the one key that may sign it. Once the computer has accepted the fleet's own
+  signed list of keys, that key counts for nothing, for good. Programs come only from their
+  publishers' own places (Claude Code's, OpenCode's and CortexKit's npm packages, npm's
+  `jsonc-parser`, `xdg-basedir`, `xxhash-wasm` and `zod`, and Google's releases of its
+  agent) and are checked against the size and SHA-256 in the list before anything is
+  unpacked.
 
 Spending limits join routing, the runner and the Spending Tracker's `budget/v1` service.
 Routing can attach a budget hold to a pay-per-use run, and the runner checks later main
@@ -211,10 +214,10 @@ sends the fork's request itself, without an agent process.
 
 A Pi head runs the same runner with a different host:
 
-- **Release and rollback.** New deployments use Pi 1.11.0. Pi 1.10.0 is the rollback
-  release on the same version 3 session journal. Older supported releases, including
-  Pi 1.8.0, remain accepted. Network session moves still require matching Pi releases
-  with proven move support.
+- **Versions.** Pi 1.6.0 and every later 1.x runs, named by `config.json` or found as the
+  person's own (`src/harness_versions/pi.rs`, and the same rule in the extension). The
+  tested ones are listed in `src/pi_head/open.rs`; all write version 3 session journals.
+  Network session moves still require matching Pi releases with proven move support.
 - **Start.** `ck-thalamus-harness pi-head add` lists a head. The module starts each
   listed head headless, as `pi --mode rpc` on its session file with the Thalamus
   extension loaded, under a holder (`<data>/holders/pi-<name>.json`) that alone holds

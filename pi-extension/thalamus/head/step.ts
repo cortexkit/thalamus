@@ -1,7 +1,7 @@
 import { pathToFileURL } from "node:url";
 import { failure, within } from "../shim/deadline.ts";
 import { load } from "../vendor/compaction-view/index.mjs";
-import { readPiPackage, SUPPORTED_VERSIONS } from "./bootstrap.ts";
+import { readPiPackage, versionRefusal } from "./bootstrap.ts";
 import { blockId, renderWithPlan, UNRECORDED_RENDER_EPOCH } from "./plan.ts";
 import type { FailedEdit } from "./plan.ts";
 import type { Row, ToMessages } from "./plan.ts";
@@ -81,7 +81,7 @@ export async function loadPiHelpers({ entry }: { entry?: string } = {}): Promise
   try {
     const host = await readPiPackage({ entry });
     const pi = await import(pathToFileURL(host.entry).href);
-    if (pi.VERSION !== host.version || !SUPPORTED_VERSIONS.has(host.version)) throw new Error("pi_version_mismatch");
+    if (pi.VERSION !== host.version || versionRefusal(host.version)) throw new Error("pi_version_mismatch");
     if (typeof pi.sessionEntryToContextMessages !== "function") throw new Error("pi_helper_missing");
     return {
       toMessages: pi.sessionEntryToContextMessages,

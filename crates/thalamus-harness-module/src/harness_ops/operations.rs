@@ -16,7 +16,7 @@ use crate::{
 };
 
 /// How long an install waits for the version list when none is there.
-const LIST_WAIT: Duration = Duration::from_secs(20);
+pub(super) const LIST_WAIT: Duration = Duration::from_secs(20);
 
 /// How long after a try the sign-in plugins of a person's own OpenCode are downloaded again by
 /// themselves: missing ones keep every chat waiting, older ones none.
@@ -41,7 +41,7 @@ pub fn decode_mutation(params: &[u8]) -> Result<DiscoverableHarness, Refusal> {
         "claude-code" => Ok(DiscoverableHarness::ClaudeCode),
         "antigravity" => Ok(DiscoverableHarness::Antigravity),
         "opencode" => Ok(DiscoverableHarness::OpenCode),
-        "pi" => Err(default_refusal(DefaultRefusal::UnsupportedHarness)),
+        "pi" => Ok(DiscoverableHarness::Pi),
         name => Err(refusal(
             "invalid_params",
             &format!("unknown harness {name:?}"),
@@ -77,6 +77,9 @@ impl StatusReader {
         let harness = decode_mutation(params)?;
         for store in stores(harness) {
             self.store.clear_failure(*store).map_err(store_refusal)?;
+        }
+        if harness == DiscoverableHarness::Pi {
+            return self.set_up_pi(paths).await;
         }
 
         let running = self.running(harness)?;
@@ -203,6 +206,45 @@ impl StatusReader {
         }
     }
 
+    /// `harness.install` for Pi: set the person's own up. Nothing installs a Pi.
+    async fn set_up_pi(&self, paths: &SearchPaths<'_>) -> Result<Reply<StatusRow>, Refusal> {
+        let row = self.pi_now(paths).await?;
+        if row.state == State::Ready {
+            return Ok(Reply { result: row });
+        }
+        let usable = row.source == Some("person")
+            && matches!(row.state, State::NotInstalled | State::Installing);
+        if !usable {
+            return Err(match row.reason {
+                Some(why) => refusal(
+                    cortexkit_role_llm_runner::errors::HARNESS_BROKEN,
+                    &why,
+                ),
+                None => refusal(
+                    cortexkit_role_llm_runner::errors::HARNESS_NOT_INSTALLED,
+                    &format!(
+                        "Pi isn't installed on this computer. CortexKit uses the one you install: npm install -g {}",
+                        crate::pi_program::find::PACKAGE
+                    ),
+                ),
+            });
+        }
+        let pi = self
+            .pi_set_up()
+            .ok_or_else(|| refusal("unavailable", "Pi can't be set up here"))?;
+        let started = !pi.asking();
+        pi.install().map_err(store_refusal)?;
+        let mut row = row;
+        if started {
+            // As the row stood, so the reply doesn't depend on how far the work already is.
+            row.apply_job(JobState::Running(DownloadProgress {
+                received_bytes: 0,
+                total_bytes: row.download_bytes,
+            }));
+        }
+        Ok(Reply { result: row })
+    }
+
     /// Set up the person's own OpenCode, which `row` describes. The program is there, so at
     /// most its sign-in plugins are downloaded.
     async fn install_own(
@@ -235,6 +277,19 @@ impl StatusReader {
             }
         }
         Ok(Reply { result: row })
+    }
+
+    async fn pi_now(&self, paths: &SearchPaths<'_>) -> Result<StatusRow, Refusal> {
+        let config = self
+            .config_paths()
+            .map_err(|why| refusal("unavailable", &why))?;
+        self.rows(&config, paths)
+            .await
+            .map(|rows| {
+                let [_, _, _, pi] = rows.harnesses;
+                pi
+            })
+            .map_err(|why| refusal("unavailable", &why))
     }
 
     /// Download the listed sign-in plugins for a person's own OpenCode `version`, or join the
@@ -347,6 +402,14 @@ impl StatusReader {
         harness: DiscoverableHarness,
         paths: &SearchPaths<'_>,
     ) -> Result<Reply<StatusRow>, Refusal> {
+        if harness == DiscoverableHarness::Pi {
+            if let Some(pi) = self.pi_set_up() {
+                pi.remove().await.map_err(store_refusal)?;
+            }
+            return Ok(Reply {
+                result: self.pi_now(paths).await?,
+            });
+        }
         let config = self
             .config_paths()
             .map_err(|why| refusal("unavailable", &why))?;
@@ -415,7 +478,7 @@ fn explicit_path(config: &HarnessPaths, harness: DiscoverableHarness) -> Option<
         DiscoverableHarness::ClaudeCode => config.claude_code.as_deref(),
         DiscoverableHarness::Antigravity => config.antigravity.as_deref(),
         DiscoverableHarness::OpenCode => config.opencode.as_deref(),
-        DiscoverableHarness::OpenCodeSignIns => None,
+        DiscoverableHarness::OpenCodeSignIns | DiscoverableHarness::Pi => None,
     }
 }
 
@@ -425,6 +488,7 @@ fn stores(harness: DiscoverableHarness) -> &'static [DiscoverableHarness] {
         DiscoverableHarness::ClaudeCode => &[DiscoverableHarness::ClaudeCode],
         DiscoverableHarness::Antigravity => &[DiscoverableHarness::Antigravity],
         DiscoverableHarness::OpenCode | DiscoverableHarness::OpenCodeSignIns => &STORES,
+        DiscoverableHarness::Pi => &[DiscoverableHarness::Pi],
     }
 }
 

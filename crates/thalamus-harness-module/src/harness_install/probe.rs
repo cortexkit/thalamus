@@ -67,6 +67,23 @@ pub(crate) async fn status_reported(
         .map_err(|why| failed(why.to_string()))
 }
 
+/// The version Node at `node` reports, such as `v24.1.0`.
+pub(crate) async fn node_version(node: &Path, folder: &Path) -> Result<String> {
+    let folder = std::path::absolute(folder).map_err(process_error)?;
+    let (status, stdout) = run(node, &folder, DEADLINE, ListedHarness::Pi, None).await?;
+    std::str::from_utf8(&stdout)
+        .ok()
+        .filter(|_| status.success())
+        .map(str::trim)
+        .filter(|version| {
+            version
+                .strip_prefix('v')
+                .is_some_and(|version| valid_version_token(version))
+        })
+        .map(str::to_owned)
+        .ok_or_else(|| failed("node --version did not report a version"))
+}
+
 fn parse_antigravity(stdout: &str) -> Result<&str> {
     // Recorded Unix releases print one bare token and a final line feed.
     stdout

@@ -86,6 +86,7 @@ pub mod opencode2;
 pub(crate) use thalamus_harness_runner::payer;
 pub mod pi_head;
 pub mod pi_hosted;
+pub(crate) mod pi_program;
 pub mod preflight;
 #[cfg(test)]
 mod program_only_data;

@@ -562,6 +562,7 @@ async fn windows_pi_starts_its_hosted_supervisor_without_a_listed_head() {
     let host = Arc::new(crate::pi_head::PiHeadHost::new(fixture.ledger.clone()).unwrap());
     let config = crate::config::PiConfig {
         hosted_heads: Some(crate::config::HostedHeadsConfig {
+            found: None,
             pi: root.join("cli.js"),
             node: root.join("node"),
             loader: None,

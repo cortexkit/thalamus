@@ -131,10 +131,10 @@ pub(crate) fn expected(
 /// `root`: the person's home folder its hosted heads run in (`HOME`, as the daemon started
 /// the module), and this build's commit.
 ///
-/// An OpenCode without a section in `config.json` is looked up here, so the source describes
-/// the one installed now.
+/// An OpenCode or a Pi without a section in `config.json` is looked up here, so the source
+/// describes the ones installed now.
 pub(crate) fn source(root: &Path, config: std::sync::Arc<crate::config::LaunchConfig>) -> Source {
-    let config = match config.finds_opencode2 {
+    let config = match config.finds_opencode2 || config.finds_pi() {
         true => std::sync::Arc::new(config.with_installed(root)),
         false => config,
     };

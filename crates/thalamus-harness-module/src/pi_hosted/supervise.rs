@@ -67,7 +67,10 @@ const AUTH_PACKAGE_SUFFIX: &str = "@cortexkit/pi-anthropic-auth";
 pub(crate) struct Settings {
     pub data: PathBuf,
     pub secrets: crate::module_secrets::Secrets,
+    /// As the configuration has it. A Pi without a section has its paths from `persons`.
     pub hosted: HostedHeadsConfig,
+    /// The person's Pi, when the configuration has no section for one.
+    pub persons: Option<Arc<crate::pi_program::PersonsPi>>,
     /// `HOME` for each Pi and the location of the legacy sign-in configuration.
     pub home: PathBuf,
     /// The first nine hex digits of this build's commit, which name the extension folder
@@ -255,10 +258,11 @@ impl Drop for Hosted {
 /// which controls the head's Pi once it has. With `vault_relay`, each head's plugins
 /// reach the vault through that relay.
 #[allow(clippy::too_many_arguments)]
-pub fn start(
+pub(crate) fn start(
     data: PathBuf,
     secrets: crate::module_secrets::Secrets,
     config: Option<HostedHeadsConfig>,
+    persons: Option<Arc<crate::pi_program::PersonsPi>>,
     host: Arc<PiHeadHost>,
     vault_relay: Option<crate::vault_relay::HostVault>,
     generation: u64,
@@ -279,7 +283,11 @@ pub fn start(
         );
         return Hosted::idle();
     };
-    let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) else {
+    let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
+    // On Windows a service can have `USERPROFILE` alone.
+    let home = home
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|_| cfg!(windows) && persons.is_some()));
+    let Some(home) = home else {
         tracing::warn!(target: "pi_hosted", "HOME is not set; hosted Pi is not started");
         return Hosted::idle();
     };
@@ -289,6 +297,7 @@ pub fn start(
             data,
             secrets,
             hosted,
+            persons,
             home: home.into(),
             commit: build_commit(),
             poll: POLL,
@@ -558,10 +567,7 @@ fn pi_launch_for(
     token: &str,
     purpose: LaunchPurpose,
 ) -> Result<host::SessionLaunch, String> {
-    let commit = settings.commit.as_deref().ok_or(
-        "this build names no commit (it isn't a clean build), so no extension folder belongs to it",
-    )?;
-    let extension_folder = settings.data.join(format!("pi-extension-{commit}"));
+    let extension_folder = hosted.extension(&settings.data, settings.commit.as_deref())?;
     let extension = match purpose {
         LaunchPurpose::Session => hosted
             .loader
@@ -602,7 +608,7 @@ fn pi_launch_for(
         (LAUNCH_ENV.into(), token.into()),
         (
             crate::config::HeadLaunchEnv::AUTH_FILE.into(),
-            settings.home.join(".pi/agent/anthropic-auth.json").into(),
+            hosted.auth_file(&settings.home).into(),
         ),
     ];
     env.extend(
@@ -636,20 +642,27 @@ pub(super) fn hosted_for(settings: &Settings) -> HostedHeadsConfig {
 
 fn hosted_launch(settings: &Settings) -> (HostedHeadsConfig, Option<crate::model_facts::Paths>) {
     let paths = settings.compat.model_paths();
-    let mut hosted = settings.hosted.clone();
+    let mut hosted = settings
+        .persons
+        .as_ref()
+        .and_then(|_| crate::pi_program::located(&settings.data, &settings.hosted))
+        .unwrap_or_else(|| settings.hosted.clone());
     if let Some(paths) = &paths {
         paths.apply(&mut hosted.env);
     }
     (hosted, paths)
 }
 
-/// What a Pi started now runs with, checked against the model catalog's trust state.
+/// What a Pi started now runs with, checked against the model catalog's trust state. A
+/// person's Pi is looked up and set up here, and the hold keeps its files until the started
+/// Pi has its holder's record.
 async fn launch_config(
     settings: &Settings,
 ) -> Result<
     (
         HostedHeadsConfig,
         crate::holder_launch::compat::LaunchCatalog,
+        Option<crate::pi_program::Hold>,
     ),
     String,
 > {
@@ -658,11 +671,18 @@ async fn launch_config(
         .launch_catalog()
         .await
         .map_err(|why| format!("{}: {why}", why.reason()))?;
-    let mut hosted = settings.hosted.clone();
+    let (mut hosted, hold) = match &settings.persons {
+        Some(pi) => pi
+            .launch(&settings.hosted)
+            .await
+            .map(|(hosted, hold)| (hosted, Some(hold)))
+            .map_err(crate::harness_programs::NotStarted::reason)?,
+        None => (settings.hosted.clone(), None),
+    };
     if let Some(paths) = &catalog.paths {
         paths.apply(&mut hosted.env);
     }
-    Ok((hosted, catalog))
+    Ok((hosted, catalog, hold))
 }
 
 pub(super) fn program_revision(hosted: &HostedHeadsConfig, home: &Path) -> Result<String, String> {
@@ -745,7 +765,7 @@ fn head_facts(
             relay.then_some(&crate::vault_relay::HostVault::Unavailable),
         ),
         "home": home,
-        "auth_file": home.join(".pi/agent/anthropic-auth.json"),
+        "auth_file": hosted.auth_file(home),
     });
     facts
         .as_object_mut()
@@ -765,12 +785,8 @@ pub(crate) fn head_digests(
     data: &Path,
     commit: Option<&str>,
 ) -> Result<crate::holder_launch::compat::Digests, String> {
-    let commit =
-        commit.ok_or("this build names no commit, so no extension folder belongs to it")?;
-    let extension = hosted
-        .loader
-        .clone()
-        .unwrap_or_else(|| data.join(format!("pi-extension-{commit}")));
+    let extension = hosted.extension(data, commit)?;
+    let extension = hosted.loader.clone().unwrap_or(extension);
     Ok(crate::holder_launch::compat::Digests {
         algorithm: crate::holder_launch::digest::ALGORITHM.into(),
         launch: crate::holder_launch::digest::launch_digest(&launch_facts(
@@ -815,18 +831,11 @@ pub(crate) fn launch_digests(
     for (name, record) in listed() {
         let launch = launch_facts(&record, hosted, home, true)
             .map(|facts| crate::holder_launch::digest::launch_digest(&facts));
-        let plugin = match commit {
-            None => Err("this build names no commit, so no extension folder belongs to it".into()),
-            Some(commit) => {
-                let extension = hosted
-                    .loader
-                    .clone()
-                    .unwrap_or_else(|| root.join(format!("pi-extension-{commit}")));
-                crate::holder_launch::digest::content_digest(&extension).map_err(|error| {
-                    format!("the extension folder {}: {error}", extension.display())
-                })
-            }
-        };
+        let plugin = hosted.extension(root, commit).and_then(|extension| {
+            let extension = hosted.loader.clone().unwrap_or(extension);
+            crate::holder_launch::digest::content_digest(&extension)
+                .map_err(|error| format!("the extension folder {}: {error}", extension.display()))
+        });
         for error in [&launch, &plugin]
             .into_iter()
             .filter_map(|digest| digest.as_ref().err())
@@ -1386,7 +1395,7 @@ async fn launch(record: &HeadRecord, settings: &Settings) -> Result<HeldHead, St
         hook(HookPoint::Launch(record.name.clone()))?;
     }
     let token = launch_token();
-    let (hosted, catalog) = launch_config(settings).await?;
+    let (hosted, catalog, hold) = launch_config(settings).await?;
     let launch = launch_with(record, settings, &hosted, &token)?;
     let held = host::prepare_held_head(launch)
         .await
@@ -1440,6 +1449,7 @@ async fn launch(record: &HeadRecord, settings: &Settings) -> Result<HeldHead, St
             limit: held.stderr_limit,
         }),
     };
+    note_files(settings, hold.as_ref(), &spec.host_id)?;
     let found = spawn_holder(settings, &hosted, &spec, catalog.paths).await?;
     settings
         .host
@@ -1454,6 +1464,16 @@ fn plugin_link() -> thalamus_holder::plugin::PluginLink {
         token_fd_variable: Some(HOLDER_TOKEN_FD_ENV.into()),
         withhold_token: false,
     }
+}
+
+/// Record what the Pi that `holder` is about to start runs from, before it starts.
+fn note_files(
+    settings: &Settings,
+    hold: Option<&crate::pi_program::Hold>,
+    holder: &str,
+) -> Result<(), String> {
+    hold.map_or(Ok(()), |hold| hold.note(&settings.data, holder))
+        .map_err(|error| format!("recording Pi's files: {error}"))
 }
 
 async fn spawn_holder(

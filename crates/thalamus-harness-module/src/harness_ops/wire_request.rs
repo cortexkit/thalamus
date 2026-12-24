@@ -62,6 +62,7 @@ impl WireRequest {
             DiscoverableHarness::ClaudeCode => "Claude Code",
             DiscoverableHarness::Antigravity => "Antigravity",
             DiscoverableHarness::OpenCode | DiscoverableHarness::OpenCodeSignIns => "OpenCode",
+            DiscoverableHarness::Pi => "Pi",
         };
         // A person reads this in the question whether it's them.
         Ok(Some(match self.op {

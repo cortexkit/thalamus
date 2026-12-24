@@ -461,6 +461,8 @@ pub struct PiHeadHost {
     attached: Arc<Mutex<BTreeMap<String, Attached>>>,
     /// The Pis the module started, by launch token, until each is stopped or gone.
     hosted: Mutex<BTreeMap<String, HostedPi>>,
+    /// Where Pi comes from when `config.json` has no section for it.
+    programs: std::sync::OnceLock<Arc<crate::harness_programs::Programs>>,
     #[cfg(any(unix, windows))]
     session_supervisor: Mutex<std::sync::Weak<crate::pi_hosted::on_demand::Supervisor>>,
     /// Token routing is independent of the supervisor's room lock.
@@ -625,6 +627,7 @@ impl PiHeadHost {
             ledger,
             attached: Arc::default(),
             hosted: Mutex::new(BTreeMap::new()),
+            programs: Default::default(),
             #[cfg(any(unix, windows))]
             session_supervisor: Mutex::default(),
             #[cfg(any(unix, windows))]
@@ -649,6 +652,11 @@ impl PiHeadHost {
             #[cfg(test)]
             replay_hold: Mutex::new(None),
         })
+    }
+
+    /// This host's Pi is the one the person installed.
+    pub(crate) fn set_programs(&self, programs: Arc<crate::harness_programs::Programs>) {
+        let _ = self.programs.set(programs);
     }
 
     #[cfg(any(unix, windows))]
@@ -2960,11 +2968,39 @@ impl Host for PiHeadHost {
     fn starts_sessions(&self) -> bool {
         #[cfg(any(unix, windows))]
         {
+            // A person's Pi that nothing has used here isn't started for work that another
+            // harness can do.
             self.session_supervisor().is_some()
+                && self
+                    .programs
+                    .get()
+                    .is_none_or(|programs| programs.pi.is_set_up())
         }
         #[cfg(not(any(unix, windows)))]
         {
             false
+        }
+    }
+
+    fn program_refusal<'a>(
+        &'a self,
+        key: Option<&'a str>,
+    ) -> Option<crate::runner::program_refusal::ProgramCheck<'a>> {
+        let programs = self.programs.get()?;
+        if key.is_some_and(|key| self.attached.lock().unwrap().contains_key(key)) {
+            return None;
+        }
+        Some(Box::pin(async move {
+            programs.available(crate::pi_program::PI).await.err()
+        }))
+    }
+
+    fn program_needed(&self) {
+        let Some(programs) = self.programs.get() else {
+            return;
+        };
+        if let Err(error) = programs.pi.need() {
+            tracing::warn!(target: "pi_head", %error, "could not record that Pi is needed");
         }
     }
 

@@ -4,7 +4,7 @@
 
 use subc_protocol::ErrorBody;
 
-use super::{confirmation, flow::Row, Failed};
+use super::{confirmation, flow::Row, pi, Failed};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Asked<'a> {
@@ -14,7 +14,7 @@ pub(super) enum Asked<'a> {
 }
 
 impl Asked<'_> {
-    fn command(self) -> String {
+    pub(super) fn command(self) -> String {
         match self {
             Self::Status => "`ck harness status`".into(),
             Self::Install(harness) => format!("`ck harness install {harness}`"),
@@ -43,7 +43,7 @@ pub(super) fn name(harness: &str) -> &str {
 }
 
 /// The program's name, with its version when that is known.
-fn title(row: &Row) -> String {
+pub(super) fn title(row: &Row) -> String {
     match &row.version {
         Some(version) => format!("{} {version}", name(&row.harness)),
         None => name(&row.harness).to_owned(),
@@ -63,15 +63,18 @@ fn whence(row: &Row) -> &'static str {
     }
 }
 
-/// The person's own OpenCode, which can run. CortexKit adds only its sign-in plugins.
-fn is_own_opencode(row: &Row) -> bool {
-    row.harness == "opencode"
+/// The person's own OpenCode or Pi, which can run. CortexKit adds only its sign-in plugins.
+fn is_own(row: &Row) -> bool {
+    matches!(&*row.harness, "opencode" | pi::PI)
         && row.source.as_deref() == Some("person")
         && row.state != "needs_update"
 }
 
 /// One line of `ck harness status`.
 pub(super) fn status(row: &Row) -> String {
+    if let Some(line) = pi::status(row) {
+        return line;
+    }
     let title = title(row);
     let install = Asked::Install(&row.harness).command();
     let named = row.source.as_deref() == Some("config");
@@ -79,7 +82,7 @@ pub(super) fn status(row: &Row) -> String {
         "ready" => format!("{title}: {}", whence(row)),
         "installing" => {
             let far = amount(row).map(|amount| format!(" ({amount})"));
-            let doing = if is_own_opencode(row) {
+            let doing = if is_own(row) {
                 "being set up"
             } else {
                 "being installed"
@@ -90,7 +93,7 @@ pub(super) fn status(row: &Row) -> String {
                 far.unwrap_or_default()
             )
         }
-        "not_installed" if is_own_opencode(row) => format!(
+        "not_installed" if is_own(row) => format!(
             "{title}: found on this computer, but CortexKit doesn't use it yet. To set it up, run {install}."
         ),
         "not_installed" if installable(&row.harness) => {
@@ -147,7 +150,7 @@ fn megabytes(bytes: u64) -> u64 {
 }
 
 /// How much has been downloaded, as far as that is known.
-fn amount(row: &Row) -> Option<String> {
+pub(super) fn amount(row: &Row) -> Option<String> {
     let received = row.received_bytes.unwrap_or(0);
     match row.total_bytes.or(row.download_bytes) {
         Some(total) => Some(format!(
@@ -160,7 +163,10 @@ fn amount(row: &Row) -> Option<String> {
 }
 
 pub(super) fn progress(row: &Row) -> String {
-    let name = if is_own_opencode(row) {
+    if row.harness == pi::PI {
+        return pi::progress(row);
+    }
+    let name = if is_own(row) {
         "the sign-in plugins for OpenCode"
     } else {
         name(&row.harness)
@@ -176,14 +182,14 @@ pub(super) fn progress(row: &Row) -> String {
 }
 
 pub(super) fn installed(row: &Row) -> String {
-    if is_own_opencode(row) {
+    if is_own(row) {
         return format!("CortexKit now uses {} on this computer.", title(row));
     }
     format!("{} is installed.", title(row))
 }
 
 pub(super) fn already_installed(row: &Row) -> String {
-    if is_own_opencode(row) {
+    if is_own(row) {
         return format!("CortexKit already uses {} on this computer.", title(row));
     }
     format!("{} is already installed.", title(row))
@@ -191,9 +197,15 @@ pub(super) fn already_installed(row: &Row) -> String {
 
 /// Why an install that ran ended without a program.
 pub(super) fn not_installed(row: &Row) -> String {
+    if let Some(why) = (row.harness == pi::PI)
+        .then(|| pi::not_installed(row))
+        .flatten()
+    {
+        return why;
+    }
     let name = name(&row.harness);
     match row.state.as_str() {
-        "failed" if is_own_opencode(row) => {
+        "failed" if is_own(row) => {
             format!("{name} wasn't set up. {}", why_failed(row))
         }
         "failed" => format!("{name} wasn't installed. {}", why_failed(row)),
@@ -209,9 +221,10 @@ pub(super) fn not_installed(row: &Row) -> String {
     }
 }
 
-const SEND_REPORT: &str = "Run `ck doctor` and send its report, so that this can be repaired.";
+pub(super) const SEND_REPORT: &str =
+    "Run `ck doctor` and send its report, so that this can be repaired.";
 
-fn why_failed(row: &Row) -> String {
+pub(super) fn why_failed(row: &Row) -> String {
     let again = Asked::Install(&row.harness).command();
     match row.reason_code.as_deref() {
         Some("download_failed") => format!(
@@ -236,10 +249,13 @@ fn why_failed(row: &Row) -> String {
 /// After a removal, or in place of one that would remove nothing. `before` and `after` are
 /// the program's rows around it.
 pub(super) fn removed(before: &Row, after: &Row) -> String {
+    if before.harness == pi::PI {
+        return pi::removed(before, after);
+    }
     let name = name(&before.harness);
     let stays = match after.source.as_deref() {
         Some("thalamus") | None => false,
-        Some(_) => after.state == "ready" || is_own_opencode(after),
+        Some(_) => after.state == "ready" || is_own(after),
     };
     let own = stays.then(|| {
         format!(
@@ -258,6 +274,9 @@ pub(super) fn removed(before: &Row, after: &Row) -> String {
 }
 
 pub(super) fn nothing_to_remove(harness: &str) -> String {
+    if harness == pi::PI {
+        return pi::NOTHING_TO_REMOVE.into();
+    }
     format!(
         "There is nothing to remove: CortexKit hasn't installed {} on this computer.",
         name(harness)
@@ -319,6 +338,11 @@ fn refused(asked: Asked<'_>, body: &ErrorBody) -> String {
     let found = " If you install it yourself, CortexKit finds it.";
     if let Some(sentence) = confirmation::sentence(body.detail.as_ref()) {
         return sentence.into();
+    }
+    if asked == Asked::Install(pi::PI) {
+        if let Some(sentence) = pi::refused(&body.code, &body.message) {
+            return sentence;
+        }
     }
     match (body.code.as_str(), asked) {
         ("operator_declined", _) => format!("It wasn't confirmed that it's you, {nothing_done}."),

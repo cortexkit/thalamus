@@ -6,13 +6,12 @@ use super::*;
 use crate::{
     harness_install::{download_tests::Registry, DownloadProgress, JobState},
     harness_ops::tests::{opencode as opencode_tests, until},
+    harness_programs::Programs,
     harness_versions::HARNESS_LIST_LEVEL,
     opencode2::installed::own::SIGN_INS,
 };
 
-const VECTORS: &str = "test-vectors/thalamus-harness-install-v1.2";
-const OWN_VECTORS: &str = "test-vectors/thalamus-harness-install-v1.4";
-const OWN_OUTPUT: &str = "THALAMUS_HARNESS_OWN_OPENCODE_VECTOR_OUTPUT";
+const VECTORS: &str = "test-vectors/thalamus-harness-install-v1.3";
 const OUTPUT: &str = "THALAMUS_HARNESS_INSTALL_VECTOR_OUTPUT";
 const STATUS: &str = "harness.status";
 const INSTALL: &str = "harness.install";
@@ -198,16 +197,14 @@ async fn record_explicit_paths(capture: &mut Capture, daemon: &Daemon) {
 async fn record_refusals(capture: &mut Capture, daemon: &Daemon) {
     let rig = Rig::for_wire_with_list(loopback_list());
     let mut wire = Recorder::new(daemon, &rig).await;
-    for (harness, code) in [("unknown", "invalid_params"), ("pi", "unsupported_harness")] {
-        wire.record(
-            capture,
-            &format!("refusal-{}", code.replace('_', "-")),
-            INSTALL,
-            json!({"harness":harness}),
-            Outcome::Refusal(code),
-        )
-        .await;
-    }
+    wire.record(
+        capture,
+        "refusal-invalid-params",
+        INSTALL,
+        json!({"harness":"unknown"}),
+        Outcome::Refusal("invalid_params"),
+    )
+    .await;
 
     let mut not_listed = loopback_list();
     not_listed.as_object_mut().unwrap().remove("claude-code");
@@ -621,35 +618,18 @@ async fn record_opencode(capture: &mut Capture, daemon: &Daemon) {
     assert!(rows.iter().all(|row| row["can_install"] == false));
 }
 
-#[tokio::test]
-async fn harness_management_install_vectors_match_recorded_wire_bodies() {
-    let daemon = Daemon::new();
-    let mut capture = Capture::default();
-    record_explicit_paths(&mut capture, &daemon).await;
-    record_refusals(&mut capture, &daemon).await;
-    record_download(&mut capture, &daemon).await;
-    record_failed_rows(&mut capture, &daemon).await;
-    record_remove(&mut capture, &daemon).await;
-    record_opencode_failure(&mut capture, &daemon).await;
-    record_opencode(&mut capture, &daemon).await;
-    capture.finish(VECTORS, OUTPUT);
-}
-
 /// The person has an OpenCode 2, which CortexKit doesn't use until it's asked to, and then an
 /// OpenCode 1 alone.
-#[tokio::test]
-async fn harness_management_install_v1_4_vectors_match_recorded_wire_bodies() {
+async fn record_own_opencode(capture: &mut Capture, daemon: &Daemon) {
     const FIRST: (&str, &str) = ("@cortexkit/opencode-anthropic-auth", "2.29.0");
-    let daemon = Daemon::new();
-    let mut capture = Capture::default();
     let npm = Registry::start().await;
     let list = opencode_list(npm.opencode("2.6.7", "20261224-1"));
     let rig = Rig::for_wire_with_list(list.clone());
     opencode_tests::own(&rig, "opencode", "2.6.7");
     let opencode_row = |reply: &Value| reply["result"]["harnesses"][2].clone();
     {
-        let mut wire = Recorder::new(&daemon, &rig).await;
-        let found = opencode_row(&wire.status(&mut capture, "opencode-own-found").await);
+        let mut wire = Recorder::new(daemon, &rig).await;
+        let found = opencode_row(&wire.status(capture, "opencode-own-found").await);
         assert_eq!(found["state"], "not_installed");
         assert_eq!(found["source"], "person");
         assert_eq!(found["can_install"], true);
@@ -659,7 +639,7 @@ async fn harness_management_install_v1_4_vectors_match_recorded_wire_bodies() {
         npm.hold(FIRST.0, FIRST.1, 100);
         let started = wire
             .record(
-                &mut capture,
+                capture,
                 "opencode-own-install",
                 INSTALL,
                 opencode(),
@@ -672,7 +652,7 @@ async fn harness_management_install_v1_4_vectors_match_recorded_wire_bodies() {
             other => panic!("not running: {other:?}"),
         };
         until(|| received() == 100).await;
-        let running = opencode_row(&wire.status(&mut capture, "opencode-own-installing").await);
+        let running = opencode_row(&wire.status(capture, "opencode-own-installing").await);
         assert_eq!(running["state"], "installing");
         assert_eq!(running["received_bytes"], 100);
         npm.go_on();
@@ -683,12 +663,12 @@ async fn harness_management_install_v1_4_vectors_match_recorded_wire_bodies() {
             )
         })
         .await;
-        let ready = opencode_row(&wire.status(&mut capture, "opencode-own-ready").await);
+        let ready = opencode_row(&wire.status(capture, "opencode-own-ready").await);
         assert_eq!(ready["state"], "ready", "{ready}");
         assert_eq!(ready["source"], "person");
         let removed = wire
             .record(
-                &mut capture,
+                capture,
                 "opencode-own-remove",
                 REMOVE,
                 opencode(),
@@ -700,8 +680,166 @@ async fn harness_management_install_v1_4_vectors_match_recorded_wire_bodies() {
 
     let rig = Rig::for_wire_with_list(list);
     opencode_tests::own(&rig, "opencode", "1.19.5");
-    let mut wire = Recorder::new(&daemon, &rig).await;
-    let old = opencode_row(&wire.status(&mut capture, "opencode-1-only").await);
+    let mut wire = Recorder::new(daemon, &rig).await;
+    let old = opencode_row(&wire.status(capture, "opencode-1-only").await);
     assert_eq!(old["state"], "needs_update");
-    capture.finish(OWN_VECTORS, OWN_OUTPUT);
+}
+
+const PI: DiscoverableHarness = DiscoverableHarness::Pi;
+
+fn pi() -> Value {
+    json!({"harness":"pi"})
+}
+
+/// The usual list with `set` as Pi's sign-in plugins.
+fn pi_list(set: &Value) -> Value {
+    let mut harnesses = loopback_list();
+    harnesses["pi"] = json!({"default": "1.11.0", "sign_ins": [set],
+        "versions": [{"version": "1.11.0", "label": "verified"}]});
+    harnesses
+}
+
+/// `set` with round sizes, which don't change with the program that packs the test's files.
+fn round(mut set: Value) -> Value {
+    for plugin in set["plugins"].as_array_mut().unwrap() {
+        for package in plugin["packages"].as_array_mut().unwrap() {
+            package["bytes"] = json!(2_000_000);
+        }
+    }
+    set
+}
+
+async fn record_pi_failure(capture: &mut Capture, daemon: &Daemon) {
+    const FIRST: (&str, &str) = ("@cortexkit/pi-anthropic-auth", "2.29.0-1");
+    let npm = Registry::start().await;
+    let set = round(npm.pi_sign_ins("1", "*"));
+    // Not the file that the list names.
+    npm.put(FIRST.0, FIRST.1, vec![0; 512]);
+    npm.hold(FIRST.0, FIRST.1, 100);
+    {
+        // Searches with the file names of Windows, so that a Pi of the computer that runs the
+        // test isn't found.
+        let rig = Rig::for_wire_with_list(pi_list(&set));
+        let mut wire = Recorder::new(daemon, &rig).await;
+        let refused = wire
+            .record(
+                capture,
+                "refusal-harness-not-installed",
+                INSTALL,
+                pi(),
+                Outcome::ConfirmedRefusal("harness_not_installed"),
+            )
+            .await;
+        assert!(refused["message"].as_str().unwrap().contains("npm install"));
+    }
+
+    let rig = Rig::searching(pi_list(&set), &["npm/bin"]);
+    let _programs = Programs::new(rig.reader.clone());
+    let mut wire = Recorder::new(daemon, &rig).await;
+    rig.npm_pi("npm", "1.11.0", "v24.1.0");
+    let found = wire.status(capture, "pi-found").await;
+    let row = &found["result"]["harnesses"][3];
+    assert_eq!(
+        (&row["state"], &row["source"], &row["version"]),
+        (&json!("not_installed"), &json!("person"), &json!("1.11.0"))
+    );
+    assert_eq!(row["can_install"], true);
+    assert_eq!(row["download_bytes"], 16_000_000);
+    let started = wire
+        .record(capture, "pi-install", INSTALL, pi(), Outcome::Confirmed)
+        .await;
+    assert_eq!(started["result"]["state"], "installing");
+    assert_eq!(started["result"]["total_bytes"], 16_000_000);
+    until(|| {
+        matches!(
+            rig.store().job_state(PI).unwrap(),
+            Some(JobState::Running(progress)) if progress.received_bytes == 100
+        )
+    })
+    .await;
+    let running = wire.status(capture, "pi-in-progress").await;
+    let row = &running["result"]["harnesses"][3];
+    assert_eq!(row["state"], "installing");
+    assert_eq!(row["received_bytes"], 100);
+    npm.go_on();
+    until(|| {
+        matches!(
+            rig.store().job_state(PI).unwrap(),
+            Some(JobState::Failed { .. })
+        )
+    })
+    .await;
+    let failed = wire.status(capture, "pi-failed").await;
+    let row = &failed["result"]["harnesses"][3];
+    assert_eq!(
+        (&row["state"], &row["reason_code"]),
+        (&json!("failed"), &json!("checksum_mismatch"))
+    );
+}
+
+async fn record_pi(capture: &mut Capture, daemon: &Daemon) {
+    let npm = Registry::start().await;
+    let set = npm.pi_sign_ins("1", "*");
+    let mut rig = Rig::searching(pi_list(&set), &["npm/bin"]);
+    let theirs = rig.npm_pi("npm", "1.11.0", "v24.1.0");
+    {
+        let programs = Programs::new(rig.reader.clone());
+        let started = programs.pi.launch(&Default::default()).await;
+        assert!(started.is_ok(), "{:?}", rig.store().job_state(PI));
+    }
+    rig.relist(2, pi_list(&round(set)));
+    let _programs = Programs::new(rig.reader.clone());
+    let mut wire = Recorder::new(daemon, &rig).await;
+    let ready = wire.status(capture, "pi-ready").await;
+    let row = &ready["result"]["harnesses"][3];
+    assert_eq!(
+        (&row["state"], &row["source"]),
+        (&json!("ready"), &json!("person"))
+    );
+    let kept = wire
+        .record(
+            capture,
+            "pi-install-kept",
+            INSTALL,
+            pi(),
+            Outcome::Confirmed,
+        )
+        .await;
+    assert_eq!(kept["result"], *row);
+    let removed = wire
+        .record(capture, "pi-remove", REMOVE, pi(), Outcome::Confirmed)
+        .await;
+    assert_eq!(removed["result"]["state"], "not_installed");
+    assert_eq!(removed["result"]["version"], "1.11.0");
+    assert!(theirs.exists(), "the person's own stays");
+
+    let rig = Rig::searching(loopback_list(), &["npm/bin"]);
+    rig.npm_pi("npm", "1.5.2", "v24.1.0");
+    let mut wire = Recorder::new(daemon, &rig).await;
+    let old = wire.status(capture, "pi-too-old").await;
+    let row = &old["result"]["harnesses"][3];
+    assert_eq!(row["state"], "needs_update");
+    assert_eq!(
+        row["reason"],
+        "Pi 1.5.2 is too old for CortexKit. It needs Pi 1.6.0 or newer."
+    );
+}
+
+// One function above for each program and outcome. Another program adds its own, with cases
+// that start with its name, and a section to the set's README.
+#[tokio::test]
+async fn harness_management_install_vectors_match_recorded_wire_bodies() {
+    let daemon = Daemon::new();
+    let mut capture = Capture::default();
+    record_explicit_paths(&mut capture, &daemon).await;
+    record_refusals(&mut capture, &daemon).await;
+    record_download(&mut capture, &daemon).await;
+    record_failed_rows(&mut capture, &daemon).await;
+    record_remove(&mut capture, &daemon).await;
+    record_opencode_failure(&mut capture, &daemon).await;
+    record_opencode(&mut capture, &daemon).await;
+    record_own_opencode(&mut capture, &daemon).await;
+    record_pi_failure(&mut capture, &daemon).await;
+    record_pi(&mut capture, &daemon).await;
+    capture.finish(VECTORS, OUTPUT);
 }

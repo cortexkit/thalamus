@@ -36,6 +36,8 @@ fn test_paths(dirs: &[PathBuf]) -> SearchPaths<'_> {
         home: None,
         local_app_data: None,
         app_data: None,
+        program_files: None,
+        data_home: None,
     }
 }
 
@@ -127,7 +129,6 @@ async fn mutation_decoding_refuses_before_changing_job_or_install_state() {
             "invalid_params",
         ),
         (br#"{"harness":"other"}"#, "invalid_params"),
-        (br#"{"harness":"pi"}"#, "unsupported_harness"),
     ] {
         assert_eq!(rig.reader.install(params).await.unwrap_err().code, code);
         assert_eq!(rig.reader.check_remove(params).unwrap_err().code, code);

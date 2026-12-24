@@ -45,7 +45,7 @@ impl Default for PiConfig {
 }
 
 /// Deployment facts for the Pi heads listed with `ck-thalamus-harness pi-head add`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostedHeadsConfig {
     pub pi: PathBuf,
@@ -58,6 +58,21 @@ pub struct HostedHeadsConfig {
     /// Resolved from `pi.plugins`, not from the nested `hosted_heads` object.
     #[serde(skip)]
     pub plugins: Option<Vec<PathBuf>>,
+    /// `config.json` has no section for Pi: the paths here are the ones of the person's Pi,
+    /// once it is set up (`crate::pi_program`), and empty before.
+    #[serde(skip)]
+    pub found: Option<FoundPi>,
+}
+
+/// What a Pi without a section gets instead of the files that belong to a deployment.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FoundPi {
+    /// The folder of the person's settings file.
+    pub user_folder: PathBuf,
+    /// This build's own extension.
+    pub extension: PathBuf,
+    /// Where the Claude sign-in keeps its state.
+    pub auth_file: PathBuf,
 }
 
 pub(crate) struct HeadLaunchEnv;
@@ -79,7 +94,43 @@ impl HeadLaunchEnv {
     }
 }
 
+/// The providers whose sign-in plugin for Pi reads a session's cache policy.
+const PI_CACHE_POLICY: [&str; 1] = ["anthropic"];
+
 impl HostedHeadsConfig {
+    /// A Pi that `config.json` doesn't name.
+    fn found(env: Env) -> Self {
+        Self {
+            env,
+            cache_policy: PI_CACHE_POLICY.map(String::from).to_vec(),
+            plugins: Some(Vec::new()),
+            found: Some(FoundPi::default()),
+            ..Default::default()
+        }
+    }
+
+    /// The folder of the extension that belongs to this build. A deployment places it by the
+    /// build's `commit`.
+    pub(crate) fn extension(&self, data: &Path, commit: Option<&str>) -> Result<PathBuf, String> {
+        match (&self.found, commit) {
+            (Some(found), _) => Ok(found.extension.clone()),
+            (None, Some(commit)) => Ok(data.join(format!("pi-extension-{commit}"))),
+            (None, None) => Err(
+                "this build names no commit (it isn't a clean build), so no extension folder belongs to it"
+                    .into(),
+            ),
+        }
+    }
+
+    /// The file that the Claude sign-in's settings and state are in, for a person whose home
+    /// folder is `home`.
+    pub(crate) fn auth_file(&self, home: &Path) -> PathBuf {
+        match &self.found {
+            Some(found) => found.auth_file.clone(),
+            None => home.join(".pi/agent/anthropic-auth.json"),
+        }
+    }
+
     fn check(&self) -> Result<(), Problem> {
         for (field, path) in [("pi", &self.pi), ("node", &self.node)]
             .into_iter()
@@ -484,6 +535,9 @@ impl LaunchConfig {
     /// The person's settings file is `user`.
     pub(crate) fn beside(mut self, user: &Path) -> Self {
         self.user_folder = user.parent().map(Path::to_owned).unwrap_or_default();
+        if let Some(found) = self.found_pi() {
+            found.user_folder = user.parent().map(Path::to_owned).unwrap_or_default();
+        }
         self
     }
 
@@ -496,9 +550,9 @@ impl LaunchConfig {
         })
     }
 
-    /// This configuration with the OpenCode installed in the module's data folder `root` now
-    /// in place of a missing section, to judge a running server by. Without an installed one,
-    /// it names none.
+    /// This configuration with the OpenCode installed in the module's data folder `root` now,
+    /// and the Pi set up there, in place of missing sections, to judge running hosts by.
+    /// Without an installed OpenCode, it names none.
     pub(crate) fn with_installed(&self, root: &Path) -> Self {
         let mut located = self.clone();
         if self.finds_opencode2 {
@@ -507,7 +561,27 @@ impl LaunchConfig {
                 .zip(crate::opencode2::installed::recorded(root))
                 .and_then(|(config, program)| config.with_program(program).ok());
         }
+        if self.finds_pi() {
+            // One that isn't set up keeps its empty paths, which nothing can be started from.
+            let hosted = located.pi.as_mut().and_then(|pi| pi.hosted_heads.as_mut());
+            if let Some(hosted) = hosted {
+                if let Some(set_up) = crate::pi_program::located(root, hosted) {
+                    *hosted = set_up;
+                }
+            }
+        }
         located
+    }
+
+    fn found_pi(&mut self) -> Option<&mut FoundPi> {
+        self.pi.as_mut()?.hosted_heads.as_mut()?.found.as_mut()
+    }
+
+    /// Whether Pi is switched on and `config.json` has no section for it: its heads run the
+    /// person's Pi (`crate::pi_program`).
+    pub(crate) fn finds_pi(&self) -> bool {
+        let hosted = self.pi.as_ref().and_then(|pi| pi.hosted_heads.as_ref());
+        hosted.is_some_and(|hosted| hosted.found.is_some())
     }
 
     /// Whether this start has a Claude Code host, wherever its program comes from.
@@ -520,12 +594,22 @@ impl LaunchConfig {
         self.antigravity.is_some() || self.finds_antigravity
     }
 
+    /// Pi's part without the place of the settings file, which is no setting.
+    #[cfg(not(windows))]
+    fn pi_settings(&self) -> Option<PiConfig> {
+        let mut config = self.clone();
+        if let Some(found) = config.found_pi() {
+            found.user_folder = PathBuf::new();
+        }
+        config.pi
+    }
+
     #[cfg(not(windows))]
     pub(crate) fn same_settings(&self, other: &Self) -> bool {
         self.settings == other.settings
             && self.opencode2 == other.opencode2
             && self.finds_opencode2 == other.finds_opencode2
-            && self.pi == other.pi
+            && self.pi_settings() == other.pi_settings()
             && self.claude_code == other.claude_code
             && self.finds_claude_code == other.finds_claude_code
             && self.antigravity == other.antigravity
@@ -556,20 +640,25 @@ impl LaunchConfig {
             .opencode2
             .map(|section| resolve_opencode2(section, &settings, &mut warnings))
             .filter(|_| settings.opencode2.enabled);
-        let pi = deployment
-            .pi
-            .map(|config| PiConfig {
-                fork_tools: settings.pi.fork_tools,
-                drain_max_minutes: settings.pi.drain_max_minutes,
-                sessions_max: settings.pi.sessions_max,
-                idle_stop_minutes: settings.pi.idle_stop_minutes,
-                hosted_heads: config.hosted_heads.map(|mut hosted| {
-                    hosted.plugins = config.plugins;
-                    hosted.env = join_env("/pi/env", &settings.pi.env, hosted.env, &mut warnings);
-                    hosted
-                }),
-            })
-            .filter(|_| settings.pi.enabled);
+        let pi_with = |hosted_heads| PiConfig {
+            fork_tools: settings.pi.fork_tools,
+            drain_max_minutes: settings.pi.drain_max_minutes,
+            sessions_max: settings.pi.sessions_max,
+            idle_stop_minutes: settings.pi.idle_stop_minutes,
+            hosted_heads,
+        };
+        let pi = Some(match deployment.pi {
+            Some(config) => pi_with(config.hosted_heads.map(|mut hosted| {
+                hosted.plugins = config.plugins;
+                hosted.env = join_env("/pi/env", &settings.pi.env, hosted.env, &mut warnings);
+                hosted
+            })),
+            None => {
+                let env = join_env("/pi/env", &settings.pi.env, Env::new(), &mut warnings);
+                pi_with(Some(HostedHeadsConfig::found(env)))
+            }
+        })
+        .filter(|_| settings.pi.enabled);
         let finds_claude_code = settings.claude_code.enabled && deployment.claude_code.is_none();
         let claude_code = deployment
             .claude_code

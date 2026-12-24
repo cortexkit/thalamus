@@ -5,6 +5,8 @@ mod document;
 mod envelope;
 mod high_water;
 mod list;
+mod pi;
+mod range;
 mod sign_ins;
 mod trust;
 mod version;
@@ -15,7 +17,9 @@ pub use document::{
     Artifact, DefaultRefusal, Document, EligibleDefault, ListedSignIns, HARNESS_LIST_LEVEL,
 };
 pub use list::{ListError, ListState};
-pub use sign_ins::{Package, SignIn, SignIns};
+pub use pi::{pi_refusal, OLDEST_PI};
+pub use range::in_range;
+pub use sign_ins::{Package, PiSignIns, SignIn, SignIns};
 pub use trust::Trust;
 pub use version::{
     compare_versions, parse_claude_code_version_output, parse_opencode_version_output,
@@ -58,8 +62,7 @@ impl Harness {
             Self::ClaudeCode => "2.1.330",
             Self::Antigravity => "1.5.29",
             Self::OpenCode => return thalamus_harness_opencode::host::unsupported(version),
-            // The deployment file names it.
-            Self::Pi => return None,
+            Self::Pi => return pi_refusal(version),
         };
         (compare_versions(version, oldest) == Some(std::cmp::Ordering::Less))
             .then(|| "It is too old for CortexKit.".into())

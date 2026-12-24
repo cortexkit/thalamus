@@ -124,6 +124,25 @@ impl Registry {
             "artifacts": {"linux-x64": artifact}, "sign_ins": sign_ins})
     }
 
+    /// A set of Pi's sign-in plugins in the list, with all its files here. Each says that it
+    /// loads in the Pis that `peer` names.
+    pub(crate) fn pi_sign_ins(&self, revision: &str, peer: &str) -> Value {
+        list_tests::pi_sign_ins(revision, |name, version| {
+            let json = json!({"name": name, "version": version,
+                "peerDependencies": {"@earendil-works/pi-coding-agent": peer}});
+            let files = [
+                ("package/package.json", 0o644, json.to_string().into_bytes()),
+                ("package/index.js", 0o644, revision.as_bytes().to_vec()),
+            ];
+            let files: Vec<_> = files
+                .iter()
+                .map(|(name, mode, bytes)| (*name, *mode, &bytes[..]))
+                .collect();
+            // Sets differ in their files, so each has addresses of its own.
+            self.put(name, &format!("{version}-{revision}"), tarball(&files))
+        })
+    }
+
     /// The names of the files asked for so far, in order. Empties the record.
     pub(crate) fn asked(&self) -> Vec<String> {
         std::mem::take(&mut self.shelf.lock().unwrap().asked)

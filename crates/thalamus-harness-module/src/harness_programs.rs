@@ -59,6 +59,16 @@ pub(crate) enum NotStarted {
     Unanswered(String),
 }
 
+impl NotStarted {
+    pub(crate) fn reason(self) -> String {
+        match self {
+            Self::Missing(NoProgram::NotInstalled) => "it isn't installed".into(),
+            Self::Missing(NoProgram::Broken(why) | NoProgram::Outdated { reason: why, .. })
+            | Self::Unanswered(why) => why,
+        }
+    }
+}
+
 /// What a harness's last look found: the version that would run, or why none can.
 pub(crate) type Found = Result<String, NoProgram>;
 
@@ -74,7 +84,9 @@ fn found(result: &Result<Program, NotStarted>) -> Found {
 /// list and the finished probes with `harness.status` ([`StatusReader`]).
 pub(crate) struct Programs {
     reader: Arc<StatusReader>,
-    harnesses: [Watched; 3],
+    harnesses: [Watched; 4],
+    /// The person's Pi and what CortexKit runs of it.
+    pub(crate) pi: Arc<crate::pi_program::PersonsPi>,
     /// The versions that running OpenCode servers were started from.
     pub(crate) opencode: crate::opencode2::installed::running::Running,
 }
@@ -103,6 +115,7 @@ impl Drop for Following {
 impl Programs {
     pub(crate) fn new(reader: Arc<StatusReader>) -> Arc<Self> {
         Arc::new(Self {
+            pi: crate::pi_program::PersonsPi::new(reader.clone()),
             reader,
             harnesses: Default::default(),
             opencode: Default::default(),
@@ -151,6 +164,7 @@ impl Programs {
             DiscoverableHarness::ClaudeCode => 0,
             DiscoverableHarness::Antigravity => 1,
             DiscoverableHarness::OpenCode | DiscoverableHarness::OpenCodeSignIns => 2,
+            DiscoverableHarness::Pi => 3,
         }]
     }
 

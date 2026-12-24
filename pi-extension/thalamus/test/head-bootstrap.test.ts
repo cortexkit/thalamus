@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import thalamus from "../index.ts";
 import manifest from "../package.json" with { type: "json" };
-import { readPiVersion, registerHead, SUPPORTED_VERSIONS, takeLaunchToken } from "../head/bootstrap.ts";
+import { readPiVersion, registerHead, SUPPORTED_VERSIONS, takeLaunchToken, versionRefusal } from "../head/bootstrap.ts";
 import type { HeadOptions } from "../head/bootstrap.ts";
 import type { HeadConnection } from "../head/connect.ts";
 import type { ExtensionAPI } from "../host.ts";
@@ -123,7 +123,8 @@ async function refused(f: ReturnType<typeof fixture>, reason: RegExp) {
 
 test("supported_versions_attach_with_project_metadata_and_the_launch_token_without_persona", async () => {
   assert.deepEqual(SUPPORTED_VERSIONS, new Set(["1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.0", "1.9.1", "1.10.0", defaultPiVersion]));
-  for (const version of SUPPORTED_VERSIONS) {
+  // A newer 1.x that nobody has tested yet attaches like the newest tested one.
+  for (const version of [...SUPPORTED_VERSIONS, "1.6.2", "1.12.0", "1.99.3"]) {
     const f = fixture({ version });
     await Promise.all([f.start(), f.start()]);
     assert.deepEqual(f.opens, [{ session_id: "head-session", session_file: "/project/head-session.jsonl", cwd: "/project",
@@ -181,14 +182,16 @@ test("a_held_head_attaches_through_its_holder_and_a_link_it_couldnt_read_is_name
 });
 
 test("unsupported_versions_do_not_attach", async () => {
-  for (const version of ["1.2.0", "1.3.0", "1.3.1", "1.4.0", "1.4.0-dev", "1.5.0", "1.5.1", "1.5.2", "1.6.2", "2.0.0", "", undefined]) {
+  for (const version of ["1.2.0", "1.3.0", "1.3.1", "1.4.0", "1.4.0-dev", "1.5.0", "1.5.1", "1.5.2", "1.6.0-rc.1", "2.0.0", "1.x", "", undefined]) {
     const f = fixture();
     // Supplying undefined explicitly must not fall back to the fixture's default.
     const head = registerHead(f.pi, { launch: LAUNCH, holder: HOLDER, readVersion: async () => version, connect: () => assert.fail("unsupported version connected") });
     f.head = head;
-    await refused(f, /Unsupported Pi version/);
-    assert.equal(f.notices[0].message, `Thalamus did not attach this Pi. Unsupported Pi version ${version ?? "unknown"}; use Pi ${defaultPiVersion}.`);
+    await refused(f, /CortexKit/);
+    assert.equal(f.notices[0].message, `Thalamus did not attach this Pi. ${versionRefusal(version)}`);
   }
+  assert.equal(versionRefusal("1.5.2"), "Pi 1.5.2 is too old for CortexKit. It needs Pi 1.6.0 or newer.");
+  assert.match(versionRefusal("2.0.0")!, /^Pi 2\.0\.0 is too new for this CortexKit\./);
 });
 
 test("unsafe_settings_do_not_attach", async () => {

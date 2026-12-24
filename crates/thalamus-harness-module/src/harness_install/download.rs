@@ -68,9 +68,9 @@ const PLACES: &[Place] = &[
     },
 ];
 
-/// The packages of others that OpenCode's sign-in plugins load. A list that names one more
+/// The packages of others that the sign-in plugins load. A list that names one more
 /// needs a build that knows it.
-const THIRD_PARTIES: &[&str] = &["jsonc-parser", "xxhash-wasm", "zod"];
+const THIRD_PARTIES: &[&str] = &["jsonc-parser", "xdg-basedir", "xxhash-wasm", "zod"];
 
 /// Where the list's `url` for `harness` is fetched. The list also names the file's digest;
 /// this holds a mistake in the list to the publishers' own places.

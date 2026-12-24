@@ -573,6 +573,7 @@ pub(super) fn settings(layout: &Layout, home: &Path, commit: Option<&str>) -> Se
         data: layout.data.clone(),
         secrets: layout.secrets.clone(),
         hosted: HostedHeadsConfig {
+            found: None,
             loader: None,
             pi: layout.root.join("bin/pi"),
             node: layout.root.join("node"),
@@ -584,6 +585,7 @@ pub(super) fn settings(layout: &Layout, home: &Path, commit: Option<&str>) -> Se
             cache_policy: Vec::new(),
             plugins: None,
         },
+        persons: None,
         home: home.to_path_buf(),
         commit: commit.map(str::to_owned),
         poll: Duration::from_millis(100),

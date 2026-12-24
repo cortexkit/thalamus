@@ -97,12 +97,12 @@ paths if you invoke the module's `doctor check` command directly.
 | `store.schema_ahead` | The main or payer database was upgraded by a newer release; this build cannot use that schema. |
 | `store.unreadable` | The main or payer database is damaged, or could not be read. `reason` is `damaged` or `not_readable`. The other checks still run. |
 | `settings.invalid` | User settings break a rule the module checks in addition to the declared settings schema. |
-| `deployment.none` | No agent program was set up on this computer yet: the install file is absent, no agent ever ran, and no sign-in is known to need one. |
+| `deployment.none` | No agent program was set up on this computer yet: the install file is absent, there are no chats that need one, and no sign-in is known to need one. |
 | `host.not_installed` | Claude Code or Antigravity is switched on, isn't on this computer, and no sign-in is known to need it. The text names the command that installs it. |
 | `harness.claude_code_needed` | The vault holds a Claude plan's login, and Claude Code isn't on this computer. Known from `harness-sign-ins.json` (§2.2); replaces `host.not_installed` for Claude Code. |
 | `harness.antigravity_needed` | The same for an Antigravity login. |
 | `harness.opencode_needed` | OpenCode isn't installed, or only one that is too old, and there are OpenCode chats on this computer. Without one, a missing OpenCode isn't reported. The text names the version that is too old, as the module last found it. |
-| `deployment.missing` | The install file is absent although agents ran here before. |
+| `harness.pi_needed` | There are Pi chats on this computer, and no Pi that CortexKit can use. Without such chats, a missing Pi isn't reported. |
 | `deployment.invalid` | The install file could not be read or did not pass deployment validation. |
 | `host.executable_missing` | An enabled, installed host's program is missing or is not executable. |
 | `host.version_unsupported` | A version named in the install file is not supported by this build. Doctor does not launch a program to ask its version. |
@@ -161,10 +161,10 @@ containers. See the [rollback note](deploy-and-rollback.md#agent-moves-and-backu
 ### 2.1 Configuration
 
 The module reads two files at start: user settings choose how it runs, and the
-deployment file describes what is installed. Pi runs only when its `enabled` setting is
-`true` and the deployment file has its section. Claude Code, Antigravity and OpenCode 2 need
-only the setting: without a section, the module runs the copy it finds on this computer, the
-person's own or one it installed. HELLO still advertises all supported
+deployment file describes what is installed. A harness runs only when its `enabled` setting
+is `true`. A section in the deployment file is optional: without one, the module runs the
+copy it finds on this computer, the person's own or, except for Pi, one it installed. HELLO
+still advertises all supported
 harnesses, but a send naming a harness that is disabled, or that has neither a section nor
 this search, is refused as `invalid_params {field: "harness"}`. When the search finds no
 usable copy, the send is refused as `harness_not_installed` or `harness_broken`.
@@ -311,9 +311,8 @@ expansion tokens.
 
 The module reads `config.json` in its data folder, or the file named by
 `THALAMUS_HARNESS_CONFIG`. The deployment writes this file; it is not a user settings
-layer. Claude Code, Antigravity and OpenCode need no section: each runs the installed
-program then. A missing file means that Pi isn't installed. The format-2 file has only
-these keys:
+layer. No harness needs a section: each runs the program found on this computer then, and
+the file itself may be missing. The format-2 file has only these keys:
 
 | Key | Meaning |
 |---|---|
@@ -378,7 +377,7 @@ The store's folder, which the daemon's storage descriptor names; by default
 | `harness-sign-ins.json` | For `ck doctor`: whether the vault holds a login that Claude Code, Antigravity or OpenCode would run on; see [data model](data-model.md#7-which-programs-the-sign-ins-need). |
 | `hosts/opencode/` | `own.json` says whether a person's own OpenCode is needed, and which program was copied. `own-<version>-<digest>/` is that copy. |
 | `harnesses/` | The programs that `harness.install` installed, and in `opencode-sign-ins/` the sign-in plugins for a person's own OpenCode. |
-| `provider-auth/` | Owner-only state of the sign-in plugins of an OpenCode without an `opencode2` section. |
+| `provider-auth/` | Owner-only state of the sign-in plugins of an OpenCode or a Pi without a section in the deployment file. |
 | `config.json` | Deployment state (optional); user settings live outside the data folder. |
 | `host-supervisor/` | This build's pinned executable, on platforms that need one. |
 | `logs/` | The module's log files. |
@@ -397,6 +396,7 @@ The store's folder, which the daemon's storage descriptor names; by default
 | `pi-sessions/<key>/session.jsonl` | Journal for an on-demand Pi session. Pi writes it for a new session; for an imported chat Thalamus first places an unchanged copy of the source journal here. The holder uses the same path after a park or idle stop. |
 | `pi/roots.json` | Billing folder declarations for send-started sessions, never listed heads. A declaration gets its native session id at attach and includes the byte cutoff for a received journal. |
 | `hosted-heads-processes/` | Process records of running hosted heads. |
+| `hosts/pi/` | The person's own Pi as CortexKit runs it ([§3.5](#35-a-persons-own-pi)): `set-up.json`, a folder `own-<version>-<digest>` per copy and `sign-ins-<revision>-<digest>` per set of sign-in plugins. Absent until something needs Pi. |
 | `pi-extension-<commit>/` | The Pi extension placed for a build, named by the first nine hex digits of its commit. |
 
 After an `agent-data/v1` move, a received OpenCode 2 session's item in the shared
@@ -433,19 +433,20 @@ can attest the module's own claim.
 
 ### 3.1 Identity and attach
 
-The module hosts Pi heads only if `pi.enabled` is `true` in user settings and the
-deployment file has a `pi` section. It registers the Pi host and serves the
-holder-facing Pi attach endpoint. It launches listed heads and starts new sessions from
-`session.send` only with `pi.hosted_heads` in the deployment file (§3.2). A fresh send
-without that configuration refuses with `transient` and
+The module hosts Pi heads only if `pi.enabled` is `true` in user settings. It registers
+the Pi host and serves the holder-facing Pi attach endpoint. It launches listed heads and
+starts new sessions from `session.send` with the Pi that `pi.hosted_heads` in the
+deployment file names (§3.2), or without a `pi` section with the person's own (§3.5). With
+a `pi` section that has no `hosted_heads`, a fresh send refuses with `transient` and
 `detail.host_error: "pi_sessions_not_configured"`. Session references use runner
 `thalamus-harness` and harness `pi`, and every route a Pi head's session opens
 attests `thalamus-harness`.
 
 Every head attaches to the module through the holder process that runs Pi; there is no
 discovery file or direct attach listener. A Pi without a connection to its holder stays
-unattached. Hosted heads use Pi 1.11.0, with 1.10.0 for rollback, and still accept
-1.9.1, 1.9.0, 1.8.0, 1.7.0, 1.6.1 and 1.6.0.
+unattached. Pi 1.6.0 and every later 1.x attaches; tested are 1.6.0, 1.6.1, 1.7.0, 1.8.0,
+1.9.0, 1.9.1, 1.10.0 and 1.11.0. The extension and the module refuse any other version
+alike.
 Pi's compaction and cache warming must be switched off in every admitted version.
 
 A Pi tool call the module keys is keyed `<Pi session id>/<assistant entry id>/<call id>`,
@@ -682,6 +683,45 @@ start. The command refuses:
 Exit codes: 0 done, 1 refused or failed after the arguments were read, 2 bad arguments.
 See [deploy and roll back](deploy-and-rollback.md#6-reclaim-dead-history-lines) for
 running it on the live store.
+
+### 3.5 A person's own Pi
+
+Without a `pi` section in the deployment file, Pi runs from the copy a person installed.
+The module looks for `pi` (`pi.cmd` and `pi.exe` on Windows) in the folders of `PATH`, then
+in `~/.local/bin`, `~/.pi/agent/bin`, `~/.bun/bin`, `/opt/homebrew/bin`, `/usr/local/bin`,
+`~/.npm-global/bin` and, on Windows, `%APPDATA%\npm`. It never runs the file it finds, but
+the npm package `@earendil-works/pi-coding-agent` behind it: an npm link or `.cmd`, or the
+release that Pi's own installer names in `~/.pi/agent/install/current-version`. The Node is
+the one that belongs to that copy, else the one beside it, else the first in the same
+folders, and has to satisfy the package's `engines.node`. A copy that can't be used doesn't
+end the search. If none can, `harness.status` and the refusals say why the first one found
+can't. Pi's finished program from its GitHub releases has no package and can't be used.
+
+A Pi that is only found is copied nowhere, downloads nothing and starts nothing beyond one
+`--version`; `harness.status` shows it as `not_installed` with its `source`, `path` and
+`version`. It is needed once an import of a Pi chat begins, a Pi chat is stored, a send
+names Pi, or `harness.install` is called for `pi`. The module then
+
+- copies the package with the packages it needs to `hosts/pi/own-<version>-<digest>/`, as
+  clones where the file system can, without type declarations, source maps, TypeScript
+  sources and documents. Pi runs from the copy, so an update of the person's never changes
+  files under a running Pi. The digest covers each package's `package.json` and the name,
+  size and time of the files of Pi's own program, so files changed by hand elsewhere in a
+  package go unnoticed. Node isn't copied;
+- downloads the four sign-in plugins that the signed version list names for Pi. It takes
+  the first listed set that it can read and whose plugins say they load in that Pi. If
+  none does, Pi isn't started and the refusal says which version it needs;
+- asks that Pi once for its models, which the served list then has at every start.
+
+Each new process looks again, so an updated Pi or a newer set counts from the next one on.
+A running Pi keeps its files until it stops, also across a module restart, and what no Pi
+uses is deleted. `harness.remove` deletes all of it, is refused as `busy` while a Pi runs,
+and leaves the person's own Pi as it is. Stored chats don't bring it back after that; new
+work does.
+
+Its settings, sessions and sign-ins are the module's own ([data folder](#22-data-folder)).
+The person's `~/.pi/agent` is neither read nor written, except by an import, which reads the
+chat that it copies.
 
 ## 4. Management operations
 

@@ -10,14 +10,14 @@ use serde::{Deserialize, Deserializer};
 
 use super::{
     compare_versions, safe_version_component,
-    sign_ins::{self, SignIns},
+    sign_ins::{self, PiSignIns, SignIns},
     Harness, Label,
 };
 
 const FORMAT: &str = "harness-versions/v1";
 pub(super) const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
-/// Level 2 added OpenCode's sign-in plugins ([`SignIns`]).
-pub const HARNESS_LIST_LEVEL: u64 = 2;
+/// Level 2 added OpenCode's sign-in plugins ([`SignIns`]), level 3 Pi's ([`PiSignIns`]).
+pub const HARNESS_LIST_LEVEL: u64 = 3;
 
 /// A structurally valid document. Parsing does not establish signature authorization or
 /// sequence eligibility; the signed-list reader must check those before using it.
@@ -131,6 +131,12 @@ impl Document {
         entry.eligible(harness, platform)
     }
 
+    /// The sets of Pi's sign-in plugins, unless the list has run out.
+    pub fn pi_sign_ins(&self, now: Timestamp) -> Option<&PiSignIns> {
+        self.check_current(now).ok()?;
+        self.harnesses.pi.as_ref().map(|pi| &pi.pi_sign_ins)
+    }
+
     /// The sign-in plugins for a person's own OpenCode `version`: those listed with exactly
     /// that version, else those of the newest listed one that CortexKit would install itself
     /// (`thalamus_harness_opencode::host::ACCEPTED`).
@@ -214,6 +220,11 @@ impl Harnesses {
 struct HarnessList {
     default: String,
     versions: Vec<Entry>,
+    /// Only `pi` has them here. As the list has them; read by [`Self::validate`].
+    #[serde(default, rename = "sign_ins", deserialize_with = "deserialize_any")]
+    listed_sign_ins: Option<serde_json::Value>,
+    #[serde(skip)]
+    pi_sign_ins: PiSignIns,
 }
 
 impl HarnessList {
@@ -284,6 +295,16 @@ impl HarnessList {
 
     fn validate(&mut self, harness: Harness) -> Result<(), String> {
         let name = harness.as_str();
+        // Builds that know no sign-ins here ignore the member, and so does this one for the
+        // other harnesses.
+        if let Some(listed) = self
+            .listed_sign_ins
+            .take()
+            .filter(|_| harness == Harness::Pi)
+        {
+            self.pi_sign_ins = PiSignIns::read(listed, HARNESS_LIST_LEVEL)
+                .map_err(|why| format!("{name} {why}"))?;
+        }
         for entry in &mut self.versions {
             entry
                 .read_sign_ins(harness)

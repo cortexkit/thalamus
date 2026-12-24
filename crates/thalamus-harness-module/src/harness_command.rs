@@ -4,6 +4,7 @@
 
 mod confirmation;
 mod flow;
+mod pi;
 mod texts;
 
 use std::{
@@ -68,9 +69,10 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
                     "claude-code" => "claude-code",
                     "antigravity" => "antigravity",
                     "opencode" => "opencode",
+                    pi::PI => pi::PI,
                     other => {
                         return Err(format!(
-                        "CortexKit can install claude-code, antigravity and opencode, not {other}."
+                        "CortexKit knows claude-code, antigravity, opencode and pi, not {other}."
                     ))
                     }
                 });
@@ -91,7 +93,7 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
         (Some("install"), Some(harness)) => Action::Install(harness),
         (Some("remove"), Some(harness)) => Action::Remove(harness),
         (Some("install" | "remove"), None) => {
-            return Err("Say which program: claude-code, antigravity or opencode.".into())
+            return Err("Say which program: claude-code, antigravity, opencode or pi.".into())
         }
         (Some(other), _) => {
             return Err(format!(

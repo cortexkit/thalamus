@@ -59,6 +59,7 @@ fn pi_config(root: &Path, port: u16, commit: &str) -> HostedHeadsConfig {
     )
     .unwrap();
     HostedHeadsConfig {
+        found: None,
         loader: None,
         pi,
         node: node.parent().unwrap().to_owned(),

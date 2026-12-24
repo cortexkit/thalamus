@@ -117,7 +117,7 @@ fn the_longest_refused_setting_is_reported() {
 }
 
 #[test]
-fn deployment_none_missing_and_invalid_are_distinct() {
+fn deployment_none_and_invalid_are_distinct() {
     let (_temp, paths) = rig();
     // Claude Code and Antigravity need no install file, so they aren't part of this.
     write(
@@ -127,11 +127,6 @@ fn deployment_none_missing_and_invalid_are_distinct() {
     assert_eq!(
         ids(&deployment_findings(&paths, Mode::Quick)),
         ["deployment.none"]
-    );
-    std::fs::create_dir_all(paths.root().join("pi-sessions/one")).unwrap();
-    assert_eq!(
-        ids(&deployment_findings(&paths, Mode::Quick)),
-        ["deployment.missing"]
     );
     deploy(&paths, json!({"format": 1}));
     assert_eq!(
@@ -558,6 +553,27 @@ fn an_agent_that_is_not_installed_is_only_a_note() {
         r#"{"claude_code":{"enabled":false},"antigravity":{"enabled":false}}"#,
     );
     assert!(deployment_findings(&paths, Mode::Quick).is_empty());
+}
+
+/// Chats on Pi need the person's Pi. A version that can't run is as good as none.
+#[test]
+fn a_missing_pi_is_a_finding_only_when_there_are_chats_on_it() {
+    let (_temp, paths) = rig();
+    write(
+        &paths.settings,
+        r#"{"claude_code":{"enabled":false},"antigravity":{"enabled":false}}"#,
+    );
+    let found = || ids(&deployment_findings(&paths, Mode::Quick)).join(" ");
+    assert_eq!(found(), "deployment.none");
+    fs::create_dir_all(paths.root().join("pi-sessions/one")).unwrap();
+    assert_eq!(found(), "harness.pi_needed");
+    deploy(&paths, json!({"format": 2}));
+    assert_eq!(found(), "harness.pi_needed");
+    write(
+        &paths.settings,
+        r#"{"claude_code":{"enabled":false},"antigravity":{"enabled":false},"pi":{"enabled":false}}"#,
+    );
+    assert_eq!(found(), "");
 }
 
 fn store_a_chat(database: &Path) {

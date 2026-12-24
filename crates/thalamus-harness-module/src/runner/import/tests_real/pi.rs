@@ -57,7 +57,7 @@ pub(super) fn assert_list_rows(actual: &Value, mut expected: Vec<Value>) {
     assert_eq!(*actual, json!(expected));
 }
 
-fn journal(folder: &Path, id: &str, empty: bool) -> String {
+pub(super) fn journal(folder: &Path, id: &str, empty: bool) -> String {
     let mut entries =
         vec![json!({"type":"session","version":3,"id":id,"cwd":folder,"timestamp":AT})];
     if !empty {
@@ -143,6 +143,7 @@ impl Rig {
             ))
         };
         let config = HostedHeadsConfig {
+            found: None,
             loader,
             pi,
             node: node.parent().unwrap().to_owned(),

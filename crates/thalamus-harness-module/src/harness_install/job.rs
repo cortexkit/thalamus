@@ -35,68 +35,77 @@ pub struct InstallTarget {
 }
 
 #[derive(Debug, Clone)]
-struct PackageDownload {
+pub(super) struct PackageDownload {
     name: String,
     url: String,
     sha256: String,
-    bytes: u64,
+    pub bytes: u64,
 }
 
 impl From<&EligibleDefault<'_>> for InstallTarget {
     fn from(default: &EligibleDefault<'_>) -> Self {
-        let mut target = Self {
+        let mut sign_ins = SignInPackages::default();
+        if let Some(set) = default.sign_ins {
+            sign_ins.add(set, "sign-ins/");
+        }
+        Self {
             version: default.version.into(),
             folder: default.folder(),
             artifact: default.artifact.into(),
             url: default.artifact.url.clone(),
             bytes: default.artifact.bytes,
-            sign_ins: Vec::new(),
-            packages: Vec::new(),
-        };
-        if let Some(sign_ins) = default.sign_ins {
-            target.add(sign_ins);
+            sign_ins: sign_ins.folders,
+            packages: sign_ins.packages,
         }
-        target
     }
 }
 
 impl From<&ListedSignIns<'_>> for InstallTarget {
     /// The sign-in plugins alone, for [`Harness::OpenCodeSignIns`].
     fn from(listed: &ListedSignIns<'_>) -> Self {
-        let mut target = Self {
-            version: listed.version.into(),
-            folder: listed.folder(),
-            artifact: ArtifactId {
-                sha256: String::new(),
-                kind: "packages".into(),
-                entry: String::new(),
-            },
-            url: String::new(),
-            bytes: Some(0),
-            sign_ins: Vec::new(),
-            packages: Vec::new(),
-        };
-        target.add(listed.sign_ins);
+        let mut sign_ins = SignInPackages::default();
+        sign_ins.add(listed.sign_ins, "sign-ins/");
         // An install's record names one download and one of its files. Here it's the first
         // plugin's own package.
-        if let Some(first) = target.sign_ins.first() {
-            target.artifact.entry = format!("{}/package.json", first.folder);
-            target.artifact.sha256 = first
-                .packages
-                .get(&first.folder)
+        let first = sign_ins.folders.first();
+        let artifact = ArtifactId {
+            sha256: first
+                .and_then(|first| first.packages.get(&first.folder))
                 .cloned()
-                .unwrap_or_default();
+                .unwrap_or_default(),
+            kind: "packages".into(),
+            entry: first
+                .map(|first| format!("{}/package.json", first.folder))
+                .unwrap_or_default(),
+        };
+        Self {
+            version: listed.version.into(),
+            folder: listed.folder(),
+            artifact,
+            url: String::new(),
+            bytes: Some(0),
+            sign_ins: sign_ins.folders,
+            packages: sign_ins.packages,
         }
-        target
     }
 }
 
-impl InstallTarget {
-    fn add(&mut self, sign_ins: &SignIns) {
-        for plugin in sign_ins.plugins() {
+/// A set of sign-in plugins as an install needs it: OpenCode's with or without its program,
+/// and Pi's ([`super::SignInSet`]).
+#[derive(Default)]
+pub(super) struct SignInPackages {
+    pub folders: Vec<SignInFolder>,
+    /// Plugins share some packages, and each is downloaded once.
+    pub packages: Vec<PackageDownload>,
+}
+
+impl SignInPackages {
+    /// The plugins of `set`, each in a folder of its own below `at`.
+    pub fn add(&mut self, set: &SignIns, at: &str) {
+        for plugin in set.plugins() {
             // One folder per plugin, by the id from which the vault relay tells whose
             // logins the plugin may see.
-            let root = format!("sign-ins/{}", plugin.plugin);
+            let root = format!("{at}{}", plugin.plugin);
             let mut packages = BTreeMap::new();
             for package in &plugin.packages {
                 packages.insert(format!("{root}/{}", package.path), package.sha256.clone());
@@ -115,14 +124,16 @@ impl InstallTarget {
                     });
                 }
             }
-            self.sign_ins.push(SignInFolder {
+            self.folders.push(SignInFolder {
                 plugin: plugin.plugin.clone(),
                 folder: format!("{root}/{}", plugin.folder),
                 packages,
             });
         }
     }
+}
 
+impl InstallTarget {
     pub(crate) fn folder(&self) -> &str {
         &self.folder
     }
@@ -239,6 +250,34 @@ impl Drop for Lease {
             }
         };
     }
+}
+
+/// Run `work`, which sets up something else than a listed program, as the one job of
+/// `harness`, with its counts and its outcome where every job's are. Unless a job runs
+/// already.
+pub(super) async fn as_job<T>(
+    store: &InstallStore,
+    harness: Harness,
+    progress: DownloadProgress,
+    work: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let lease = Lease {
+        store: store.clone(),
+        harness,
+        outcome: Mutex::new(None),
+    };
+    {
+        let mut state = store.idle(harness)?;
+        *state = Some(JobState::Running(progress));
+    }
+    let result = work.await;
+    let outcome = result.as_ref().map(drop).map_err(|error| InstallError {
+        kind: error.kind,
+        cause: error.cause,
+        reason: error.reason.clone(),
+    });
+    *lease.outcome.lock().expect("job outcome lock poisoned") = Some(outcome);
+    result
 }
 
 pub(super) fn start_or_join(
@@ -525,11 +564,7 @@ impl InstallJob {
         } else {
             None
         };
-        let packages = &self.target.packages;
-        let sources = packages
-            .iter()
-            .map(|package| download::package_source(&package.name, &package.url))
-            .collect::<Result<Vec<_>>>()?;
+        let sources = package_sources(&self.target.packages)?;
         self.create_stage()?;
         self.scratch = Some(new_stage(
             &self.store.layout(self.harness),
@@ -540,7 +575,7 @@ impl InstallJob {
             tempfile::tempfile_in(&folder)
                 .map_err(|error| InstallError::io(ErrorCode::InstallFailed, &folder, error))
         };
-        let mut sums = Sums {
+        let sums = Sums {
             before: 0,
             after: self.target.package_bytes(),
             listed: self.target.progress().total_bytes,
@@ -559,36 +594,17 @@ impl InstallJob {
             ),
             None => None,
         };
-        let program_size = match &program {
-            Some(program) => file_size(program, &folder)?,
-            None => 0,
+        let sums = Sums {
+            before: match &program {
+                Some(program) => file_size(program, &folder)?,
+                None => 0,
+            },
+            ..sums
         };
-        let mut files = Vec::with_capacity(sources.len());
-        for (source, package) in sources.into_iter().zip(&self.target.packages) {
-            let done: u64 = files.iter().map(|(_, bytes)| bytes).sum();
-            sums = Sums {
-                before: program_size + done,
-                after: sums.after - package.bytes,
-                ..sums
-            };
-            let file = download::verified(
-                source,
-                spool()?,
-                &package.sha256,
-                Some(package.bytes),
-                |progress| report(sums.with(progress)),
-            )
-            .await
-            .map_err(|error| {
-                let reason = format!("package {:?}: {}", package.name, error.reason);
-                InstallError { reason, ..error }
-            })?;
-            let size = file_size(&file, &folder)?;
-            files.push((file, size));
-        }
+        let packages = &self.target.packages;
+        let packages = fetch_packages(packages, sources, spool, &folder, sums, &mut report).await?;
         // The blocking task owns the job while it writes. If the waiter is dropped, the
         // staging cleanup cannot race the still-running extractor.
-        let packages = files.into_iter().map(|(file, _)| file).collect();
         tokio::task::spawn_blocking(move || self.unpack(program, packages, platform).map(|()| self))
             .await
             .map_err(|error| InstallError::new(ErrorCode::InstallFailed, error.to_string()))?
@@ -613,31 +629,11 @@ impl InstallJob {
         Ok(())
     }
 
-    fn unpack_packages(&self, stage: &Path, mut files: Vec<File>) -> Result<()> {
-        let wanted = self.target.sign_ins.iter().flat_map(|it| &it.packages);
-        // In the order of their folders, so that a package is there before one inside it.
-        for (place, sha256) in wanted.collect::<BTreeMap<_, _>>() {
-            let index = self
-                .target
-                .packages
-                .iter()
-                .position(|package| package.sha256 == *sha256)
-                .expect("every package has a download");
-            let folder = stage.join(place);
-            self.checked_stage(self.stage.as_ref())?;
-            disk::create_below(stage, place)?;
-            let file = &mut files[index];
-            file.rewind()
-                .map_err(|error| InstallError::io(ErrorCode::InstallFailed, &folder, error))?;
-            archive::extract_package(file, &folder, || {
-                self.checked_stage(self.stage.as_ref()).map(|_| ())
-            })
-            .map_err(|error| {
-                let reason = format!("{place}: {}", error.reason);
-                InstallError { reason, ..error }
-            })?;
-        }
-        Ok(())
+    fn unpack_packages(&self, stage: &Path, files: Vec<File>) -> Result<()> {
+        let (folders, packages) = (&self.target.sign_ins, &self.target.packages);
+        unpack_packages(stage, folders, packages, files, || {
+            self.checked_stage(self.stage.as_ref()).map(|_| ())
+        })
     }
 
     fn checked_stage(&self, stage: Option<&Stage>) -> Result<PathBuf> {
@@ -1081,15 +1077,82 @@ impl InstallJob {
     }
 }
 
+pub(super) fn package_sources(packages: &[PackageDownload]) -> Result<Vec<download::Source>> {
+    packages
+        .iter()
+        .map(|package| download::package_source(&package.name, &package.url))
+        .collect()
+}
+
+/// Download `packages` from `sources`, in their order, each into a file of `spool`.
+pub(super) async fn fetch_packages(
+    packages: &[PackageDownload],
+    sources: Vec<download::Source>,
+    spool: impl Fn() -> Result<File>,
+    folder: &Path,
+    mut sums: Sums,
+    report: &mut (impl FnMut(DownloadProgress) + Send),
+) -> Result<Vec<File>> {
+    let mut files = Vec::with_capacity(packages.len());
+    for (source, package) in sources.into_iter().zip(packages) {
+        sums.after -= package.bytes;
+        let file = download::verified(
+            source,
+            spool()?,
+            &package.sha256,
+            Some(package.bytes),
+            |progress| report(sums.with(progress)),
+        )
+        .await
+        .map_err(|error| {
+            let reason = format!("package {:?}: {}", package.name, error.reason);
+            InstallError { reason, ..error }
+        })?;
+        sums.before += file_size(&file, folder)?;
+        files.push(file);
+    }
+    Ok(files)
+}
+
+/// Unpack `files`, the downloads of `packages` in their order, into the places below `stage`
+/// that `folders` name.
+pub(super) fn unpack_packages(
+    stage: &Path,
+    folders: &[SignInFolder],
+    packages: &[PackageDownload],
+    mut files: Vec<File>,
+    check_stage: impl Fn() -> Result<()>,
+) -> Result<()> {
+    let wanted = folders.iter().flat_map(|it| &it.packages);
+    // In the order of their folders, so that a package is there before one inside it.
+    for (place, sha256) in wanted.collect::<BTreeMap<_, _>>() {
+        let index = packages
+            .iter()
+            .position(|package| package.sha256 == *sha256)
+            .expect("every package has a download");
+        let folder = stage.join(place);
+        check_stage()?;
+        disk::create_below(stage, place)?;
+        let file = &mut files[index];
+        file.rewind()
+            .map_err(|error| InstallError::io(ErrorCode::InstallFailed, &folder, error))?;
+        archive::extract_package(file, &folder, &check_stage).map_err(|error| {
+            let reason = format!("{place}: {}", error.reason);
+            InstallError { reason, ..error }
+        })?;
+    }
+    Ok(())
+}
+
 /// The other downloads of a job, around the one that runs.
 #[derive(Clone, Copy)]
-struct Sums {
+pub(super) struct Sums {
     /// Received by those that are done.
-    before: u64,
+    pub before: u64,
     /// The listed sizes of those still to come.
-    after: u64,
+    pub after: u64,
     /// The size of all of them, when the list says it.
-    listed: Option<u64>,
+    pub listed: Option<u64>,
 }
 
 impl Sums {

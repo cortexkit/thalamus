@@ -1,6 +1,8 @@
 //! Import through the management and runner handlers, with real hosts and a loopback model.
 
 mod opencode2;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod persons_pi;
 #[cfg(unix)]
 mod pi;
 

@@ -106,7 +106,7 @@ async fn question(stream: &mut (impl AsyncRead + Unpin), operation: &str) -> u64
     assert_eq!(prompt.kind, Some(OperatorConfirmKind::Operation));
     assert_eq!(prompt.operation.as_deref(), Some(operation));
     assert!(
-        ["Claude Code", "OpenCode"]
+        ["Claude Code", "OpenCode", "Pi"]
             .iter()
             .any(|name| prompt.summary.contains(name)),
         "{}",
@@ -157,7 +157,6 @@ async fn harness_management_decodes_mutations_before_confirmation_and_never_prom
     for op in ["harness.install", "harness.remove"] {
         for (params, code) in [
             (json!({"harness": "unknown"}), "invalid_params"),
-            (json!({"harness": "pi"}), "unsupported_harness"),
             (
                 json!({"harness": "claude-code", "extra":true}),
                 "invalid_params",

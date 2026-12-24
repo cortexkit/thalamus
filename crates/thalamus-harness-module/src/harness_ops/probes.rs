@@ -186,13 +186,44 @@ impl Slot {
     }
 }
 
-async fn run(harness: Harness, path: &Path, node: Option<&Path>) -> ProbeResult {
-    let scratch = tempfile::tempdir().map_err(|why| {
+/// The versions of the Nodes that a Pi may run on, each asked once while its file is the same.
+#[derive(Default)]
+pub(super) struct Nodes(Mutex<HashMap<PathBuf, (FileStamp, String)>>);
+
+impl Nodes {
+    pub(super) async fn version(&self, node: &Path) -> ProbeResult {
+        let stamp = FileStamp::read(node)
+            .map_err(|why| doesnt_start(format!("{}: {why}", node.display())))?;
+        let known = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(node)
+            .filter(|(then, _)| *then == stamp)
+            .map(|(_, version)| version.clone());
+        if let Some(version) = known {
+            return Ok(version);
+        }
+        let version = harness_install::node_version(node, scratch()?.path()).await?;
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(node.to_owned(), (stamp, version.clone()));
+        Ok(version)
+    }
+}
+
+fn scratch() -> Result<tempfile::TempDir, Unusable> {
+    tempfile::tempdir().map_err(|why| {
         Unusable::new(
             FailureCause::of_io(&why, FailureCause::Internal),
             format!("version probe needs a private folder: {why}"),
         )
-    })?;
+    })
+}
+
+async fn run(harness: Harness, path: &Path, node: Option<&Path>) -> ProbeResult {
+    let scratch = scratch()?;
     harness_install::reported(harness, path, scratch.path(), node)
         .await
         .map_err(Unusable::from)

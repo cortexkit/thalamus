@@ -149,11 +149,15 @@ fn installed_hosts_use_defaults_without_creating_a_user_file() {
     assert!(config.pi.as_ref().unwrap().fork_tools);
     assert!(!dir.path().join("user.jsonc").exists());
     let vacant = resolve(&json!({"format":2}), Settings::default());
-    assert!(vacant.opencode2.is_none() && vacant.pi.is_none() && vacant.claude_code.is_none());
+    assert!(vacant.opencode2.is_none() && vacant.claude_code.is_none());
     // Claude Code needs no section: its program is looked for on this computer. A section
     // wins, and the setting switches off both.
     assert!(vacant.finds_claude_code && !config.finds_claude_code);
     assert!(vacant.finds_opencode2 && !config.finds_opencode2);
+    assert!(vacant.finds_pi() && !config.finds_pi());
+    // Where the settings file lies is no setting: a daemon upgrade restarts nothing for it.
+    #[cfg(not(windows))]
+    assert!(vacant.same_settings(&vacant.clone().beside(&dir.path().join("user.jsonc"))));
     // The model facts come with an OpenCode that has no model list of its own.
     assert!(vacant.model_facts_enabled && !config.model_facts_enabled);
     let mut settings = Settings::default();

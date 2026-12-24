@@ -16,15 +16,16 @@ pub(crate) fn plugin_protocol() -> String {
     format!("pi-head/{PROTOCOL_VERSION}")
 }
 
-/// The Pi versions a head may attach from: those whose session journal and extension
-/// surface this runner has been proven against on real Pi. The extension refuses others
-/// before it attaches (`SUPPORTED_VERSIONS` in pi-extension/thalamus/head/bootstrap.ts),
-/// and a test keeps the two lists equal. Accepting older releases lets the operator
-/// roll back by swapping the binary.
+/// The Pi versions tested on real Pi: their session journal and extension interface. A
+/// newer 1.x attaches as well and is served like the newest one here; which versions attach
+/// is [`crate::harness_versions::pi_refusal`]. The extension keeps the same list
+/// (`SUPPORTED_VERSIONS` in pi-extension/thalamus/head/bootstrap.ts), and a test keeps the
+/// two equal.
+#[cfg(test)]
 pub(crate) const SUPPORTED_PI_VERSIONS: &[&str] = &[
     "1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.0", "1.9.1", "1.10.0", "1.11.0",
 ];
-/// The pinned release to suggest when the installed Pi is not admitted.
+/// The newest release tested, which a newer one is served like.
 pub(crate) const DEFAULT_PI_VERSION: &str = "1.11.0";
 /// How the module controls an attached Pi's turns, named in the attach reply. The
 /// extension attaches only when the reply names it (`RUN_CONTROL` in
@@ -1651,7 +1652,7 @@ impl Endpoint {
         let forks = value["forks"] == 1;
         let tool_order = value["tool_order"].take();
         let request: OpenRequest = serde_json::from_value(value).map_err(|_| "invalid_request")?;
-        if !SUPPORTED_PI_VERSIONS.contains(&request.pi_version.as_str())
+        if crate::harness_versions::pi_refusal(&request.pi_version).is_some()
             || request.cwd.is_empty()
             || !Path::new(&request.cwd).is_absolute()
             || request.model.context_window == 0

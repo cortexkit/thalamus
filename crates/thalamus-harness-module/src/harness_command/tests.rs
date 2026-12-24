@@ -201,6 +201,7 @@ fn arguments_name_one_action_and_the_program_it_is_for() {
             "remove opencode",
             args(Action::Remove("opencode"), false, None),
         ),
+        ("install pi", args(Action::Install("pi"), false, None)),
     ] {
         assert_eq!(given(line), Ok(expected), "{line}");
     }
@@ -209,7 +210,7 @@ fn arguments_name_one_action_and_the_program_it_is_for() {
         "--json",
         "update claude-code",
         "install",
-        "install pi",
+        "install codex",
         "install claude-code antigravity",
         "remove --json",
         "status claude-code",
@@ -568,4 +569,132 @@ async fn json_prints_each_reply_and_nothing_else() {
         assert_eq!(lines, values(&answers()));
         assert_eq!((shown.code, &*shown.err), (code, ""));
     }
+}
+
+/// A status reply whose Pi has `members` over one that isn't there.
+fn pi_status(members: Value) -> Result<Value, Failed> {
+    let mut reply = status(json!({}))?;
+    reply["result"]["harnesses"][3] = pi_row(members);
+    Ok(reply)
+}
+
+fn pi_row(members: Value) -> Value {
+    let mut row = json!({"harness": "pi", "state": "not_installed", "sign_ins": []});
+    for (name, value) in members.as_object().unwrap() {
+        row[name] = value.clone();
+    }
+    row
+}
+
+fn pi_reply(members: Value) -> Result<Value, Failed> {
+    Ok(json!({"result": pi_row(members)}))
+}
+
+fn pi_in(state: &str) -> Value {
+    json!({"state": state, "source": "person", "path": "/p/pi", "version": "1.11.0"})
+}
+
+const INSTALL_PI: Action = Action::Install("pi");
+const TOO_OLD: &str = "Pi 1.5.2 is too old for CortexKit. It needs Pi 1.6.0 or newer.";
+
+#[tokio::test]
+async fn status_says_whether_cortexkit_uses_the_persons_own_pi() {
+    for (row, expected) in [
+        (
+            json!({}),
+            "Pi: not installed. CortexKit uses the one you install. To get it, run `npm install -g @earendil-works/pi-coding-agent`.",
+        ),
+        (
+            pi_in("not_installed"),
+            "Pi 1.11.0: found on this computer, but CortexKit doesn't use it yet. To set it up, run `ck harness install pi`.",
+        ),
+        (pi_in("ready"), "Pi 1.11.0: found on this computer"),
+        (
+            json!({"state": "installing", "version": "1.11.0",
+                "received_bytes": 2_000_000, "total_bytes": 10_000_000}),
+            "Pi: being set up now (2 of 10 MB)",
+        ),
+        (
+            json!({"state": "needs_update", "source": "person", "version": "1.5.2",
+                "reason": TOO_OLD}),
+            "Pi 1.5.2: found on this computer. Pi 1.5.2 is too old for CortexKit. It needs Pi 1.6.0 or newer.",
+        ),
+        (
+            json!({"state": "failed", "source": "person", "path": "/p/pi",
+                "reason": "Pi 1.11.0 needs Node.js 22.19.0 or newer, and this computer has none.",
+                "reason_code": "doesnt_start"}),
+            "Pi: found on this computer (/p/pi), but it can't be used. Pi 1.11.0 needs Node.js 22.19.0 or newer, and this computer has none.",
+        ),
+    ] {
+        let shown = ran(Action::Status, How::Plain, [pi_status(row)], None).await;
+        assert_eq!(shown.out.lines().nth(3), Some(expected));
+    }
+}
+
+/// Unlike an install, a set-up leaves the version as it was.
+#[tokio::test(start_paused = true)]
+async fn pi_is_set_up_and_given_back() {
+    let mut begun = pi_in("installing");
+    begun["received_bytes"] = json!(0);
+    begun["total_bytes"] = json!(10_000_000);
+    let mut half = begun.clone();
+    half["received_bytes"] = json!(5_000_000);
+    let answers = [
+        pi_reply(begun),
+        pi_status(half),
+        // The models are asked for once the download is over.
+        pi_status(pi_in("installing")),
+        pi_status(pi_in("ready")),
+    ];
+    let ended = ran(INSTALL_PI, How::Plain, answers, None).await;
+    assert_eq!(
+        (ended.code, &*ended.out),
+        (
+            0,
+            "Setting up Pi\nDownloading the sign-in plugins for Pi: 5 of 10 MB\nCortexKit now uses Pi 1.11.0 on this computer.\n"
+        )
+    );
+    let answers = [pi_status(pi_in("ready")), pi_reply(pi_in("not_installed"))];
+    let ended = ran(Action::Remove("pi"), How::Plain, answers, None).await;
+    assert_eq!(
+        (ended.code, &*ended.out),
+        (
+            0,
+            "CortexKit doesn't use Pi any more. Pi 1.11.0 stays: CortexKit didn't install that copy.\n"
+        )
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pi_that_cant_be_set_up_says_why() {
+    let refused = |code: &str, message: &str| {
+        let body = json!({"code": code, "message": message});
+        Err(Failed::Refused(serde_json::from_value(body).unwrap()))
+    };
+    for (answer, expected) in [
+        (
+            refused("harness_not_installed", "internal"),
+            "Pi isn't installed on this computer, so there is nothing to set up. CortexKit uses the one you install. Run `npm install -g @earendil-works/pi-coding-agent`, then run `ck harness install pi` again.\n".to_owned(),
+        ),
+        (
+            refused("harness_broken", TOO_OLD),
+            format!("CortexKit can't use the Pi on this computer. {TOO_OLD}\n"),
+        ),
+    ] {
+        let ended = ran(INSTALL_PI, How::Plain, [answer], None).await;
+        assert_eq!((ended.code, ended.err), (1, expected));
+    }
+    let mut failed = pi_in("failed");
+    failed["received_bytes"] = json!(0);
+    failed["reason_code"] = json!("doesnt_start");
+    failed["reason"] = json!("Pi was changed while CortexKit copied it. Try again.");
+    let answers = [pi_reply(pi_in("installing")), pi_status(failed)];
+    let ended = ran(INSTALL_PI, How::Plain, answers, None).await;
+    assert_eq!(
+        (ended.code, &*ended.err),
+        (
+            1,
+            "Pi wasn't set up. Pi was changed while CortexKit copied it. Try again.\n"
+        )
+    );
 }

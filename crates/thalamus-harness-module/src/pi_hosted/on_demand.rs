@@ -582,7 +582,7 @@ impl Supervisor {
         use std::{process::Stdio, time::Duration};
         use tokio::io::AsyncReadExt;
         const STDOUT_LIMIT: u64 = 64 * 1024;
-        let config = &self.settings.hosted;
+        let config = &hosted_for(&self.settings);
         let scratch = tempfile::tempdir_in(&self.settings.data)
             .map_err(|why| format!("Pi version probe needs a private folder: {why}"))?;
         #[cfg(unix)]
@@ -753,6 +753,19 @@ impl Supervisor {
             .is_dir()
         {
             return Err(error("invalid_working_directory"));
+        }
+        // The time a Pi has to attach starts later: a first start copies the person's Pi and
+        // fetches its sign-ins.
+        if let Some(pi) = &self.settings.persons {
+            use crate::harness_programs::NotStarted;
+            pi.launch(&self.settings.hosted)
+                .await
+                .map_err(|why| match why {
+                    NotStarted::Missing(missing) => missing.launch_reply(crate::pi_head::HARNESS),
+                    NotStarted::Unanswered(why) => {
+                        json!({"ok": false, "error": "host_unavailable", "message": why})
+                    }
+                })?;
         }
         let agent_dir = crate::pi_hosted::sessions::prepare_agent(
             &self.settings.data,
@@ -1482,6 +1495,9 @@ impl Supervisor {
         } else {
             generation.cleaned.send_replace(true);
         }
+        if let Some(pi) = self.settings.persons.clone() {
+            tokio::spawn(async move { pi.clean_up().await });
+        }
         if !running || stop == "session_stopped" || (unexpected && recorded == Some(true)) {
             return;
         }
@@ -1580,7 +1596,7 @@ impl Supervisor {
             request.paths.launch_dir.parent().expect("launch tree"),
         )
         .map_err(|error| error.to_string())?;
-        let (hosted, catalog) = super::launch_config(settings).await?;
+        let (hosted, catalog, hold) = super::launch_config(settings).await?;
         let _ = generation
             .program_revision
             .set(program_revision(&hosted, &settings.home)?);
@@ -1645,6 +1661,7 @@ impl Supervisor {
         if generation.state.borrow().phase == Phase::Retired {
             return Err("launch abandoned before starting its holder".into());
         }
+        super::note_files(settings, hold.as_ref(), &spec.host_id)?;
         let found = super::spawn_holder(settings, &hosted, &spec, catalog.paths).await?;
         let found = generation.holder.get_or_init(|| found);
         let (send, events) = tokio::sync::mpsc::unbounded_channel();

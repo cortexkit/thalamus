@@ -12,7 +12,7 @@ impl Endpoint {
         known_limits(&value["model"])?;
         let request: OpenRequest =
             serde_json::from_value(value.clone()).map_err(|_| "invalid_request")?;
-        if !SUPPORTED_PI_VERSIONS.contains(&request.pi_version.as_str())
+        if crate::harness_versions::pi_refusal(&request.pi_version).is_some()
             || request.model.model.provider.is_empty()
             || request.model.model.id.is_empty()
         {

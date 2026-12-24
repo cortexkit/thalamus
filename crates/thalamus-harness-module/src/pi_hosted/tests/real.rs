@@ -562,6 +562,7 @@ impl Rig {
             data: self.data.clone(),
             secrets: self.secrets.clone(),
             hosted: HostedHeadsConfig {
+                found: None,
                 loader: None,
                 pi: self.pi.clone(),
                 node: self.node.clone(),
@@ -581,6 +582,7 @@ impl Rig {
                 cache_policy: Vec::new(),
                 plugins: None,
             },
+            persons: None,
             home: self.home.clone(),
             commit: Some(self.commit.clone()),
             poll: Duration::from_millis(200),

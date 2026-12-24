@@ -73,7 +73,8 @@ fn commit_of(revision: &str, state: &str) -> Option<String> {
     .then(|| revision[..9].to_owned())
 }
 #[cfg(any(unix, windows))]
-pub use supervise::{on_demand, recovering, start, Hosted};
+pub(crate) use supervise::start;
+pub use supervise::{on_demand, recovering, Hosted};
 
 #[cfg(all(unix, test))]
 pub(crate) fn start_for_import_test(
@@ -97,6 +98,35 @@ pub(crate) fn start_for_import_test(
         health,
     );
     supervise::start_with(settings)
+}
+
+/// [`start_for_import_test`] for the Pi a person installed. Its models are listed too.
+#[cfg(all(unix, test))]
+pub(crate) fn start_persons_for_test(
+    fixture: &crate::pi_head::open::tests::Fixture,
+    data: &std::path::Path,
+    home: &std::path::Path,
+    hosted: crate::config::HostedHeadsConfig,
+    pi: std::sync::Arc<crate::pi_program::PersonsPi>,
+    secrets: crate::module_secrets::Secrets,
+    health: std::sync::Arc<crate::health::Health>,
+) -> Hosted {
+    use crate::pi_head::open::tests as open_tests;
+    let mut settings = settings_for_test(
+        &fixture.endpoint,
+        open_tests::epoch(fixture),
+        data,
+        home,
+        String::new(),
+        hosted,
+        secrets,
+        health,
+    );
+    settings.commit = None;
+    settings.persons = Some(pi);
+    settings.vault_relay = Some(crate::vault_relay::HostVault::Unavailable);
+    let serves = open_tests::runner(fixture).serves.clone();
+    supervise::start_with_catalog(settings, Some(serves))
 }
 
 /// The hosted Pis behind `endpoint`, whose model catalog the module reads as it does when it
@@ -146,6 +176,7 @@ fn settings_for_test(
         data: data.to_owned(),
         secrets,
         hosted,
+        persons: None,
         home: home.to_owned(),
         commit: Some(commit),
         poll: Duration::from_millis(200),
@@ -753,10 +784,11 @@ pub(crate) fn launch_digests(
 
 #[cfg(not(any(unix, windows)))]
 #[allow(clippy::too_many_arguments)]
-pub fn start(
+pub(crate) fn start(
     _data: PathBuf,
     _secrets: crate::module_secrets::Secrets,
     _config: Option<crate::config::HostedHeadsConfig>,
+    _persons: Option<std::sync::Arc<crate::pi_program::PersonsPi>>,
     _host: std::sync::Arc<crate::pi_head::PiHeadHost>,
     _vault_relay: Option<crate::vault_relay::HostVault>,
     _generation: u64,

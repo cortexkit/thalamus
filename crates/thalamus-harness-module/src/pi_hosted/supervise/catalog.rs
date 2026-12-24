@@ -21,6 +21,7 @@ use super::{
     LaunchPurpose, PiRpc, Settings, STOP_BOUND,
 };
 use crate::{
+    harness_programs::NotStarted,
     holder_launch::digest,
     model_facts::Paths,
     module_secrets::Secrets,
@@ -98,7 +99,56 @@ pub(super) async fn watch(
     let mut selected: Option<SelectedHead> = None;
     let mut warned = false;
     let mut retry = Retry::default();
+    let mut set_up = Retry::default();
+    let mut changes = settings.persons.as_ref().map(|pi| pi.changes());
     'scan: while *stop.borrow_and_update() == Halt::Run {
+        // Keeps the files of a Pi that is started below.
+        let mut _hold = None;
+        if let Some(pi) = &settings.persons {
+            let wait = if !pi.needed() {
+                // Nothing copies or starts a Pi that is only there.
+                state.replace(HARNESS, None);
+                Some(CHECK_INPUTS)
+            } else {
+                let launched = tokio::select! {
+                    biased;
+                    _ = stop.changed() => return,
+                    launched = pi.launch(&settings.hosted) => launched,
+                };
+                match launched {
+                    Ok((_, hold)) => {
+                        _hold = Some(hold);
+                        None
+                    }
+                    Err(NotStarted::Missing(_)) => {
+                        // No Pi can start, so none of its models can be used.
+                        state.replace(HARNESS, Some(Vec::new()));
+                        Some(CHECK_INPUTS)
+                    }
+                    Err(NotStarted::Unanswered(why)) => {
+                        tracing::warn!(target: "pi_hosted", %why, "the person's Pi can't be set up yet");
+                        set_up.after(&Err::<(), _>(()));
+                        Some(set_up.pause())
+                    }
+                }
+            };
+            // A change that this look made or saw needs no second one.
+            if let Some(changes) = &mut changes {
+                changes.mark_unchanged();
+            }
+            if let Some(wait) = wait {
+                previous = None;
+                selected = None;
+                tokio::select! {
+                    biased;
+                    _ = stop.changed() => return,
+                    () = pi_changed(&mut changes) => {}
+                    () = tokio::time::sleep(wait) => {}
+                }
+                continue;
+            }
+            set_up = Retry::default();
+        }
         let (hosted, paths) = hosted_launch(&settings);
         let scan = tokio::task::spawn_blocking({
             let settings = settings.clone();
@@ -157,6 +207,9 @@ pub(super) async fn watch(
                     settings.host.note_catalog(rows);
                 }
                 publish(&state, result, &mut warned);
+                if let Some(pi) = &settings.persons {
+                    pi.models_listed();
+                }
             }
         }
         previous = Some(inputs);
@@ -193,6 +246,9 @@ pub(super) async fn watch(
                         settings.host.note_catalog(roster.rows());
                     }
                     head.publish(&state, result, started, &mut warned);
+                    if let Some(pi) = &settings.persons {
+                        pi.models_listed();
+                    }
                     // A notice can arrive during an RPC or publication. Check once more
                     // before sleeping; the receiver is not replaced on input timer ticks.
                     if head.needs_refresh() {
@@ -204,6 +260,7 @@ pub(super) async fn watch(
                 biased;
                 _ = stop.changed() => return,
                 _ = &mut tick => continue 'scan,
+                () = pi_changed(&mut changes) => continue 'scan,
                 _ = wait_for_notice(selected.as_mut()) => {}
             }
         }
@@ -241,6 +298,12 @@ impl Retry {
         self.at.is_some_and(|at| at <= tokio::time::Instant::now())
     }
 
+    fn pause(&self) -> Duration {
+        self.at.map_or(CHECK_INPUTS, |at| {
+            at.saturating_duration_since(tokio::time::Instant::now())
+        })
+    }
+
     fn after<T, E>(&mut self, result: &Result<T, E>) {
         if result.is_ok() {
             *self = Self::default();
@@ -250,6 +313,17 @@ impl Retry {
         self.failures += 1;
         self.at = Some(tokio::time::Instant::now() + pause.min(LONGEST_RETRY));
     }
+}
+
+/// Wakes when the person's Pi became needed, was set up anew or was removed. Never without
+/// one.
+async fn pi_changed(changes: &mut Option<watch::Receiver<()>>) {
+    if let Some(changes) = changes {
+        if changes.changed().await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
 }
 
 async fn wait_for_notice(head: Option<&mut SelectedHead>) {

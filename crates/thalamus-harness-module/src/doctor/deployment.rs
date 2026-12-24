@@ -78,11 +78,8 @@ pub(super) fn check(
     let mut nothing_set_up = false;
     let deployment = match read(&path, &paths.data_home) {
         Ok(None) => {
-            if ran_agents(paths.root()) {
-                deployment_finding(out, &path, "deployment.missing");
-            } else {
-                nothing_set_up = true;
-            }
+            // Every agent program is found without the file.
+            nothing_set_up = true;
             Deployment::default()
         }
         result => match result
@@ -116,6 +113,7 @@ pub(super) fn check(
                 (config.finds_claude_code, DiscoverableHarness::ClaudeCode),
                 (config.finds_antigravity, DiscoverableHarness::Antigravity),
                 (config.finds_opencode2, DiscoverableHarness::OpenCode),
+                (config.finds_pi(), DiscoverableHarness::Pi),
             ]
         })
         .filter(|(finds, _)| *finds)
@@ -157,6 +155,7 @@ pub(super) fn report_missing(
         .partition(|harness| {
             sign_ins.is_some_and(|sign_ins| sign_ins.need(*harness))
                 || *harness == DiscoverableHarness::OpenCode && has_opencode_chats(paths.root())
+                || *harness == DiscoverableHarness::Pi && has_pi_chats(paths.root())
         });
     for harness in &needed {
         let id = match harness {
@@ -165,6 +164,7 @@ pub(super) fn report_missing(
             DiscoverableHarness::OpenCode | DiscoverableHarness::OpenCodeSignIns => {
                 "harness.opencode_needed"
             }
+            DiscoverableHarness::Pi => "harness.pi_needed",
         };
         let too_old = (*harness == DiscoverableHarness::OpenCode)
             .then(|| own::unusable(paths.root()))
@@ -186,10 +186,16 @@ pub(super) fn report_missing(
         deployment_finding(out, &paths.root().join("config.json"), "deployment.none");
     } else {
         let mut missing = Targets::default();
-        // Nobody chooses OpenCode for new work, so it is named only when something needs it.
+        // Nobody chooses OpenCode for new work, and people bring Pi themselves, so these are
+        // named only when something needs them.
         let unneeded: Vec<_> = unneeded
             .into_iter()
-            .filter(|harness| *harness != DiscoverableHarness::OpenCode)
+            .filter(|harness| {
+                !matches!(
+                    harness,
+                    DiscoverableHarness::OpenCode | DiscoverableHarness::Pi
+                )
+            })
             .collect();
         for harness in &unneeded {
             missing.push([("harness", code(Harness::from(*harness).as_str()))]);
@@ -210,11 +216,8 @@ fn sign_ins(paths: &Paths) -> Option<SignIns> {
     harness_sign_ins::read(&bytes, crate::now().0)
 }
 
-/// Whether an agent program that only the install file can name ever ran under data folder
-/// `root`. Each one keeps its chats in a folder of its own, made when it first starts.
-/// Without it, a missing install file means that none was set up, not that the file was
-/// lost. The other programs are found without the file, so their folders say nothing.
-fn ran_agents(root: &Path) -> bool {
+/// Each of Pi's chats has a folder of its own, made when it first starts or is brought here.
+fn has_pi_chats(root: &Path) -> bool {
     std::fs::read_dir(root.join("pi-sessions")).is_ok_and(|mut entries| entries.next().is_some())
 }
 
@@ -262,6 +265,7 @@ fn check_executables(paths: &Paths, config: LaunchConfig, out: &mut Vec<Finding>
         .pi
         .as_ref()
         .and_then(|host| host.hosted_heads.as_ref())
+        .filter(|head| head.found.is_none())
     {
         check("pi", &head.pi, None, cfg!(windows));
         let node = head

@@ -91,6 +91,17 @@ pub(crate) fn expired() -> Timestamp {
 /// package, by its name and version. Plugins share some packages, and one has a package of
 /// its own inside another.
 pub(crate) fn sign_ins(revision: &str, file: impl Fn(&str, &str) -> Value) -> Value {
+    sign_ins_for("opencode", revision, file)
+}
+
+/// [`sign_ins`] for the plugins of Pi, as one set.
+pub(crate) fn pi_sign_ins(revision: &str, file: impl Fn(&str, &str) -> Value) -> Value {
+    let mut set = sign_ins_for("pi", revision, file);
+    set["min_level"] = json!(3);
+    set
+}
+
+fn sign_ins_for(host: &str, revision: &str, file: impl Fn(&str, &str) -> Value) -> Value {
     let package = |path: &str, name: &str, version: &str| {
         let mut package = file(name, version);
         package["path"] = json!(path);
@@ -104,7 +115,7 @@ pub(crate) fn sign_ins(revision: &str, file: impl Fn(&str, &str) -> Value) -> Va
     ]
     .into_iter()
     .map(|(plugin, version)| {
-        let name = format!("@cortexkit/opencode-{plugin}");
+        let name = format!("@cortexkit/{host}-{plugin}");
         let folder = format!("node_modules/{name}");
         let mut packages = vec![
             package(&folder, &name, version),

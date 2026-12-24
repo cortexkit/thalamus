@@ -52,6 +52,8 @@ impl SignIns {
             DiscoverableHarness::Antigravity => self.antigravity,
             // Every key that runs in OpenCode runs in Model Runner too.
             DiscoverableHarness::OpenCode | DiscoverableHarness::OpenCodeSignIns => false,
+            // No sign-in needs Pi.
+            DiscoverableHarness::Pi => false,
         }
     }
 }

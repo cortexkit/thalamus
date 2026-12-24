@@ -9309,11 +9309,10 @@ async fn batches_before_setup_send_no_notice() {
     assert_eq!(mc.calls_to("compaction.setup").len(), 1);
 }
 
-/// The module accepts exactly the Pi versions the extension does. The extension checks
-/// first, so a version only it accepts would attach to a module that refuses it with a
-/// bare `invalid_request`, leaving the person's Pi running unmanaged.
+/// The module and the extension were tested on the same Pi versions. Which others attach is
+/// one rule on both sides (`harness_versions::pi_refusal`).
 #[test]
-fn the_module_and_the_extension_accept_the_same_pi_versions() {
+fn the_module_and_the_extension_name_the_same_tested_pi_versions() {
     let source = include_str!("../../../../../pi-extension/thalamus/head/bootstrap.ts");
     let line = source
         .lines()

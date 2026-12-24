@@ -17,7 +17,7 @@ const POLL: Duration = Duration::from_secs(1);
 const SILENCE: Duration = Duration::from_secs(30);
 
 /// The members of a status row that this command reads. The samples in
-/// `test-vectors/thalamus-harness-install-v1.2` show whole ones.
+/// `test-vectors/thalamus-harness-install-v1.3` show whole ones.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub(super) struct Row {
     pub harness: String,
@@ -25,6 +25,7 @@ pub(super) struct Row {
     pub source: Option<String>,
     pub path: Option<String>,
     pub version: Option<String>,
+    pub reason: Option<String>,
     pub reason_code: Option<String>,
     pub download_bytes: Option<u64>,
     pub received_bytes: Option<u64>,
