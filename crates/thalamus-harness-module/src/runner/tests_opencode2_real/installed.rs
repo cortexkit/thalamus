@@ -485,7 +485,7 @@ async fn real_opencode2_chat_goes_on_once_it_is_installed_updated_and_removed() 
         )
         .await;
     eprintln!("ready on an empty vault after {:?}", from.elapsed());
-    // A provider without a sign-in never lists a model, and is otherwise given a minute.
+    // The list would wait a minute for the providers that never answer without a sign-in.
     assert!(from.elapsed() < Duration::from_secs(60));
     let served = computer.serves().await;
     let own: Vec<&Value> = served

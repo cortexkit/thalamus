@@ -72,7 +72,8 @@ pub(crate) struct CallClient {
 /// A use of a server that a removal of its program must not cut off.
 pub(crate) struct Call(#[allow(dead_code)] Arc<()>);
 
-// By state folder, like the endpoints: content readers know nothing else of a server.
+// By the server's state folder: what reads a chat's messages from a server knows it only by
+// the folder that the chat's record names.
 static CALLS: Mutex<BTreeMap<String, Arc<()>>> = Mutex::new(BTreeMap::new());
 
 pub(crate) fn call_on(server: &str) -> Call {

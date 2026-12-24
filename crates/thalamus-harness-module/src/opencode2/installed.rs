@@ -1,7 +1,7 @@
 //! OpenCode as Thalamus installs it: what a server gets when `config.json` has no `opencode2`
 //! section. The program and its sign-in plugins are looked up for each server started, so an
 //! install or an update counts from the next one on, without a module restart. Everything
-//! else is named here, in the form of a section, and goes the way a section goes.
+//! else that a section would say is said here ([`section`]).
 
 use super::{launcher, Config, HARNESS};
 use crate::{
@@ -31,8 +31,9 @@ pub(crate) const OPENCODE: DiscoverableHarness = DiscoverableHarness::OpenCode;
 ///
 /// All are listed whichever sign-ins the vault holds: a login only sets the plugin up, so a
 /// sign-in the person adds later needs no new server. They run one after another before a
-/// first start, the subscriptions first. The order is part of a server's launch identity,
-/// since the enabled providers follow it, so changing it replaces every running server.
+/// first start, the personal plans (Claude, ChatGPT, Antigravity) before the API keys. The
+/// enabled providers follow this order, and a running server with others is replaced, so
+/// changing it replaces every running server.
 const LOGINS: [(&str, &str, Plugin); 12] = [
     ("anthropic", "native-claude-vault", Plugin::Anthropic),
     ("openai", "openai-auth-vault", Plugin::OpenAi),
@@ -51,7 +52,7 @@ const LOGINS: [(&str, &str, Plugin); 12] = [
 const CLAUSTRUM_METHOD: &str = "claustrum-auth";
 
 /// The sign-in plugins in the order OpenCode loads them, which is also the order their hooks
-/// run in. It is part of the launch identity too.
+/// run in. Changing it replaces every running server too.
 const PLUGINS: [Plugin; 4] = [
     Plugin::Anthropic,
     Plugin::OpenAi,
@@ -172,7 +173,8 @@ fn load_order(sign_ins: &[SignInPlugin]) -> Result<Vec<PathBuf>, String> {
                 .iter()
                 .find(|sign_in| sign_in.plugin == id)
                 .ok_or_else(|| format!("the installed OpenCode has no {id}"))?;
-            // The vault relay reads from the path which logins a plugin may see.
+            // The module's relay to the vault tells by the plugin's path which logins the plugin
+            // may see.
             if Plugin::from_path(&found.folder) != Some(*plugin) {
                 return Err(format!(
                     "the folder of {id} doesn't name it: {}",

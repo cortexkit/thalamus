@@ -3804,11 +3804,18 @@ impl Runner {
                 || recovery_reads::stored_read(method)
                 || recovery_reads::command_replay(method)
             {
-                return Box::pin(self.stored_during_recovery(binding, method, &params, deadline))
-                    .await;
+                let stored = self.stored_during_recovery(binding, method, &params, deadline);
+                return match Box::pin(stored).await {
+                    // A host without its program isn't on its way back.
+                    Err(refusal) if program_refusal::host_may_be_missing(&refusal) => {
+                        Err(self.explain_missing_program(binding, refusal).await)
+                    }
+                    answered => answered,
+                };
             }
             if method != ops::RUN_CANCEL && method != ops::SESSION_STOP_ALL {
-                return Err(recovery_reads::recovering());
+                let refusal = recovery_reads::recovering();
+                return Err(self.explain_missing_program(binding, refusal).await);
             }
         }
         if method != ops::ROLE_DESCRIBE

@@ -339,7 +339,8 @@ async fn a_running_server_keeps_its_version_through_a_module_restart() {
     running.hold(&rig.root, "opencode2", pin()).unwrap();
     assert_eq!(running.version("opencode2").as_deref(), Some("2.6.7+1"));
     rig.running(&spec);
-    // One file names one version, so a second start waits for the first server's end.
+    // The file beside the holder's record names one version, so no second server starts before
+    // the first one's end.
     assert!(running.hold(&rig.root, "opencode2", pin()).is_err());
     running.release_gone(&rig.root, "opencode2");
     assert!(store.remove(OPENCODE).is_err(), "the server still runs");

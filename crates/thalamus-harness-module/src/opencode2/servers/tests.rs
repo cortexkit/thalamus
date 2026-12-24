@@ -475,7 +475,7 @@ async fn an_unbound_chat_reaches_a_stopped_workers_server_but_no_unproven_one() 
     assert!(workers.reclassify().await.is_err());
     assert_eq!(quiet(workers), Unknown);
 
-    // The heads server is wanted all the time, so its absence is no rest.
+    // The heads server is meant to run all the time: while it is away, its chats wait for it.
     rig.host.mark_dormant();
     assert_eq!(quiet(&rig.host), NotClassified);
 }

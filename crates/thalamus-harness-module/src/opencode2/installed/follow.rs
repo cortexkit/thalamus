@@ -74,7 +74,8 @@ pub(crate) struct LetGo {
 impl Drop for LetGo {
     fn drop(&mut self) {
         self.host.installed_state().set_removal(Removal::None);
-        // Sends held meanwhile go on: to a new server, or to the refusal without a program.
+        // Messages sent while the servers were stopped go on: to a new server, or to the
+        // refusal when the program is gone.
         self.host.servers().for_each(Opencode2Host::finish_drain);
         self.host.installed_state().removal_ended.notify_one();
     }

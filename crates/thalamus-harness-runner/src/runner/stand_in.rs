@@ -724,6 +724,9 @@ impl host::Host for StandInHost {
             .load(Ordering::SeqCst)
             .then(|| Box::pin(async { Some(super::program_refusal::NoProgram::NotInstalled) }) as _)
     }
+    fn reads_through_program(&self) -> bool {
+        self.not_installed.load(Ordering::SeqCst)
+    }
     fn has_configured_model(&self) -> bool {
         self.configured_model.load(Ordering::SeqCst)
     }

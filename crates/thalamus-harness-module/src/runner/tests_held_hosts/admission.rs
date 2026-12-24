@@ -430,3 +430,28 @@ async fn a_queue_wait_that_timed_out_is_not_started_again() {
         "a recovery retry restarted the queue wait budget"
     );
 }
+
+/// "Recovering" would have the caller ask again for ever: a host whose program was removed
+/// comes back only with an install.
+#[tokio::test]
+async fn an_unresolved_host_without_its_program_names_the_missing_program() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let f = held_fixture();
+    answered(&f).await;
+    *f.host.held_classification.lock().unwrap() = HeldClassification::NotClassified;
+    f.host.not_installed.store(true, SeqCst);
+    for (method, params) in [
+        ("session.send", send("still there?", "after-removal")),
+        ("harness.host_start", json!({"send_id": "start"})),
+    ] {
+        let refusal = f.call(&owner(), method, params).await.unwrap_err();
+        assert_eq!(
+            refusal.code, "harness_not_installed",
+            "{method}: {refusal:?}"
+        );
+    }
+    f.host.not_installed.store(false, SeqCst);
+    let params = send("still there?", "after-removal");
+    let refusal = f.call(&owner(), "session.send", params).await.unwrap_err();
+    assert_eq!(refusal.code, "transient", "{refusal:?}");
+}

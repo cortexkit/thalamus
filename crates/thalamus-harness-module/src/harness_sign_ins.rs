@@ -1,5 +1,5 @@
-//! Whether the vault holds a login that Claude Code, Antigravity or OpenCode would run on, kept in a
-//! small file for the doctor.
+//! Whether the vault holds a login that Claude Code, Antigravity or OpenCode would run on,
+//! kept in a small file for the doctor.
 //!
 //! The doctor reads files only: it asks neither the vault nor the running module. This file
 //! is how it knows that a program which isn't installed is one somebody needs. It says yes
@@ -68,7 +68,7 @@ impl SignIns {
     }
 }
 
-/// Only OpenCode runs on these keys, so no plugin's share tells them from another key.
+/// An API key that only OpenCode runs on. Its id alone tells it from other keys.
 fn needs_opencode(row: &ListedCredential) -> bool {
     row.state == "active"
         && row.operations.iter().any(|op| op == "read")

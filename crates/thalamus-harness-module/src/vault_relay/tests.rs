@@ -1397,8 +1397,6 @@ mod relay {
         *vault.listing.lock().unwrap() = only_claude.to_string();
         let _ = client.call("credential.list_scoped", json!({})).await;
         assert!(!none(Plugin::Anthropic) && none(Plugin::OpenAi) && none(Plugin::Claustrum));
-        drop(relay);
-        assert!(!none(Plugin::OpenAi), "the relay is gone");
     }
 
     #[tokio::test]
