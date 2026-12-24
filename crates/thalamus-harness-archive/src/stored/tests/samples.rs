@@ -102,11 +102,14 @@ fn stored(row: Row) -> Value {
 fn chats() -> Vec<PathBuf> {
     let recording = std::env::var_os("THALAMUS_SEALED_SAMPLE_DIR").map(PathBuf::from);
     let committed = Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors");
+    let recorded = recording.is_some();
     let folder = recording.unwrap_or(committed);
     let sets = SETS.map(|set| std::fs::read_dir(folder.join(set)).unwrap());
     let chats = sets.into_iter().flatten().map(|chat| chat.unwrap().path());
     let chats: Vec<_> = chats.filter(|chat| chat.is_dir()).collect();
-    assert_eq!(chats.len(), 7, "every recorded chat is there");
+    // A recording writes Claude Code's chat to the newest set only.
+    let count = if recorded { 6 } else { 7 };
+    assert_eq!(chats.len(), count, "every recorded chat is there");
     chats
 }
 

@@ -64,11 +64,19 @@
             "type": "tool_call"
           }
         ],
+        "origin": {
+          "model_id": "claude-opus-5",
+          "provider_module_id": "anthropic"
+        },
         "role": "assistant"
       },
       "mid": "msg_00000001",
       "ordinal": 2,
       "reply_method": "say",
+      "reply_model": {
+        "model": "claude-opus-5",
+        "provider": "anthropic"
+      },
       "rich_ui": {
         "catalog_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "dialect": "1.0"
@@ -151,11 +159,19 @@
             "type": "tool_call"
           }
         ],
+        "origin": {
+          "model_id": "claude-opus-5",
+          "provider_module_id": "anthropic"
+        },
         "role": "assistant"
       },
       "mid": "msg_00000003",
       "ordinal": 4,
       "reply_method": "say",
+      "reply_model": {
+        "model": "claude-opus-5",
+        "provider": "anthropic"
+      },
       "rich_ui": {
         "catalog_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "dialect": "1.0"
@@ -224,11 +240,19 @@
             "type": "tool_call"
           }
         ],
+        "origin": {
+          "model_id": "claude-opus-5",
+          "provider_module_id": "anthropic"
+        },
         "role": "assistant"
       },
       "mid": "msg_00000005",
       "ordinal": 6,
       "reply_method": "say",
+      "reply_model": {
+        "model": "claude-opus-5",
+        "provider": "anthropic"
+      },
       "rich_ui": {
         "catalog_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "dialect": "1.0"
@@ -317,11 +341,19 @@
             "type": "tool_call"
           }
         ],
+        "origin": {
+          "model_id": "claude-opus-5",
+          "provider_module_id": "anthropic"
+        },
         "role": "assistant"
       },
       "mid": "msg_00000008",
       "ordinal": 8,
       "reply_method": "say",
+      "reply_model": {
+        "model": "claude-opus-5",
+        "provider": "anthropic"
+      },
       "rich_ui": {
         "catalog_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "dialect": "1.0"
@@ -390,11 +422,19 @@
             "type": "tool_call"
           }
         ],
+        "origin": {
+          "model_id": "claude-opus-5",
+          "provider_module_id": "anthropic"
+        },
         "role": "assistant"
       },
       "mid": "msg_00000010",
       "ordinal": 10,
       "reply_method": "say",
+      "reply_model": {
+        "model": "claude-opus-5",
+        "provider": "anthropic"
+      },
       "rich_ui": {
         "catalog_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "dialect": "1.0"
@@ -464,11 +504,19 @@
             "type": "tool_call"
           }
         ],
+        "origin": {
+          "model_id": "claude-opus-5",
+          "provider_module_id": "anthropic"
+        },
         "role": "assistant"
       },
       "mid": "msg_00000012",
       "ordinal": 12,
       "reply_method": "say",
+      "reply_model": {
+        "model": "claude-opus-5",
+        "provider": "anthropic"
+      },
       "rich_ui": {
         "catalog_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "dialect": "1.0"
@@ -537,11 +585,19 @@
             "type": "tool_call"
           }
         ],
+        "origin": {
+          "model_id": "claude-opus-5",
+          "provider_module_id": "anthropic"
+        },
         "role": "assistant"
       },
       "mid": "msg_00000014",
       "ordinal": 14,
       "reply_method": "say",
+      "reply_model": {
+        "model": "claude-opus-5",
+        "provider": "anthropic"
+      },
       "rich_ui": {
         "catalog_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "dialect": "1.0"

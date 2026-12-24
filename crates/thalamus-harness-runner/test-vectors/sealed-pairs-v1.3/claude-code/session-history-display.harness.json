@@ -35,6 +35,7 @@
       "mid": "msg_00000001",
       "ordinal": 2,
       "row": {
+        "model": "claude-opus-5",
         "parts": [
           {
             "part": "0",
@@ -99,6 +100,7 @@
       "mid": "msg_00000003",
       "ordinal": 4,
       "row": {
+        "model": "claude-opus-5",
         "parts": [
           {
             "part": "0",
@@ -150,6 +152,7 @@
       "mid": "msg_00000005",
       "ordinal": 6,
       "row": {
+        "model": "claude-opus-5",
         "parts": [
           {
             "part": "0",
@@ -217,6 +220,7 @@
       "mid": "msg_00000008",
       "ordinal": 8,
       "row": {
+        "model": "claude-opus-5",
         "parts": [
           {
             "part": "0",
@@ -269,6 +273,7 @@
       "mid": "msg_00000010",
       "ordinal": 10,
       "row": {
+        "model": "claude-opus-5",
         "parts": [
           {
             "part": "0",
@@ -322,6 +327,7 @@
       "mid": "msg_00000012",
       "ordinal": 12,
       "row": {
+        "model": "claude-opus-5",
         "parts": [
           {
             "part": "0",
@@ -373,6 +379,7 @@
       "mid": "msg_00000014",
       "ordinal": 14,
       "row": {
+        "model": "claude-opus-5",
         "parts": [
           {
             "part": "0",

@@ -36,6 +36,7 @@
       "mid": "msg_00000001",
       "ordinal": 2,
       "row": {
+        "model": "anthropic/claude-opus-5",
         "parts": [
           {
             "part": "m1#0",
@@ -102,6 +103,7 @@
       "mid": "msg_00000003",
       "ordinal": 4,
       "row": {
+        "model": "anthropic/claude-opus-5",
         "parts": [
           {
             "part": "m3#0",
@@ -154,6 +156,7 @@
       "mid": "msg_00000005",
       "ordinal": 6,
       "row": {
+        "model": "anthropic/claude-opus-5",
         "parts": [
           {
             "part": "m5#0",
@@ -224,6 +227,7 @@
       "mid": "msg_00000008",
       "ordinal": 8,
       "row": {
+        "model": "anthropic/claude-opus-5",
         "parts": [
           {
             "part": "m7#0",
@@ -277,6 +281,7 @@
       "mid": "msg_00000010",
       "ordinal": 10,
       "row": {
+        "model": "anthropic/claude-opus-5",
         "parts": [
           {
             "part": "m9#0",
@@ -331,6 +336,7 @@
       "mid": "msg_00000012",
       "ordinal": 12,
       "row": {
+        "model": "anthropic/claude-opus-5",
         "parts": [
           {
             "part": "m11#0",
@@ -383,6 +389,7 @@
       "mid": "msg_00000014",
       "ordinal": 14,
       "row": {
+        "model": "anthropic/claude-opus-5",
         "parts": [
           {
             "part": "m13#0",

@@ -52,6 +52,9 @@
     "claude-code",
     "antigravity"
   ],
+  "session-history-display.messages[].row.model: another value": [
+    "claude-code"
+  ],
   "session-history-display.messages[].row.notices[].call_carrier: only in the sealed file": [
     "opencode2",
     "pi",
@@ -222,6 +225,9 @@
   ],
   "session-read.messages[].message.message: only in the harness's store": [
     "pi"
+  ],
+  "session-read.messages[].message.origin: only in the sealed file": [
+    "claude-code"
   ],
   "session-read.messages[].message.parentId: only in the harness's store": [
     "pi"

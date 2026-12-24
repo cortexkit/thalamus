@@ -1,10 +1,17 @@
-# Sealed pairs v1.2
+# Sealed pairs v1.3
 
 One chat of each harness (OpenCode 2, Pi, Claude Code, Antigravity), read twice: from the harness's
 own store, and from a sealed file as after a move to another session. The chats are synthetic
 fixtures. They run through the real producers of the runner, not through a live harness.
 
-New since v1.1:
+New since v1.2: **Claude Code's replies name their model.** Its messages always said which model
+wrote them, and now the runner passes it on. `session.read` has it as `reply_model` on both sides. A
+display row has it as `model`: the harness's own row the bare id, `claude-opus-5`, and the closed one
+`anthropic/claude-opus-5`, the form that section 4.2 of the runner contract gives the closed rows of
+every harness. The closed row's `message` also names it as `origin`, a member of Model Runner's
+message schema.
+
+New in v1.2:
 
 - **A closed row names its parts as Model Runner's own rows do.** `session.read` and
   `session.history` say `m7#0`: the message's number minus one, then the block's position. Every
@@ -73,6 +80,8 @@ records the set compares it, so nothing differs that isn't listed there.
 | `status` of a call that nobody answered: `running`, sealed `error` | A closed message is over, so its call will never get a result. |
 | `output`, `output_bytes` and `tokens` of such a call in Pi | Pi makes up the text "No result provided" for the model and stores it nowhere, so it is no result to keep. |
 | `output_refs` in OpenCode 2's display rows | Reference sets belong to one session (section 9.13 of the same contract), so a moved chat has none for its older messages. |
+| `model` of Claude Code's display rows | The bare id, and sealed `<provider>/<model>`, as above. |
+| `message.origin` of Claude Code, only sealed | Model Runner's message schema names a reply's model there. |
 | `newer` in the display page | The cursor is opaque. |
 | `delivered[].send_id` and `delivered[].forms` in `session.entries` | See below. |
 
