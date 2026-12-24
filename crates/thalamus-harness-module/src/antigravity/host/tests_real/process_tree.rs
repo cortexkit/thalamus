@@ -7,7 +7,7 @@ use crate::runner::Binding;
 use thalamus_harness::process_identity::{proven_gone, read_identity, ProcessIdentity};
 
 /// The running processes of the chat's agent. The agent's log names the workers.
-fn processes(module: &Module, binding: &Binding) -> Vec<ProcessIdentity> {
+pub(super) fn processes(module: &Module, binding: &Binding) -> Vec<ProcessIdentity> {
     let folder = session_of(module, binding).folder.clone();
     let front = crate::claude_code::process::earlier_launch(&folder)
         .unwrap()

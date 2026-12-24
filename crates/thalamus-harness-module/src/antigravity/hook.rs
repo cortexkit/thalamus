@@ -29,7 +29,6 @@ pub(super) fn install(
     tools: &[String],
     no_tools: bool,
 ) -> io::Result<()> {
-    let image = super::process::for_agent(image);
     let image = image.to_str().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,

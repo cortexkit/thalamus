@@ -60,8 +60,43 @@ impl Drop for Upstream {
     }
 }
 
+/// The folder of a rig. A test that fails prints what the agent wrote about itself, since the
+/// folder is deleted with the rig.
+struct Folder(tempfile::TempDir);
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let tail = |file: &Path, lines: usize| {
+            let text = std::fs::read(file).unwrap_or_default();
+            let text = String::from_utf8_lossy(&text);
+            println!("---- {}", file.display());
+            for line in text
+                .lines()
+                .rev()
+                .take(lines)
+                .collect::<Vec<_>>()
+                .iter()
+                .rev()
+            {
+                println!("{}", line.chars().take(600).collect::<String>());
+            }
+        };
+        let homes = std::fs::read_dir(self.0.path().join(HARNESS));
+        for home in homes.into_iter().flatten().flatten() {
+            let logs = process::home(&home.path()).join(".gemini/antigravity-cli/log");
+            for log in std::fs::read_dir(logs).into_iter().flatten().flatten() {
+                tail(&log.path(), 60);
+            }
+        }
+        tail(&self.0.path().join("upstream/summaries.jsonl"), 30);
+    }
+}
+
 struct Rig {
-    _temp: tempfile::TempDir,
+    _temp: Folder,
     root: PathBuf,
     out: PathBuf,
     _upstream: Upstream,
@@ -85,16 +120,18 @@ impl Module {
         let request = json!({"method":method,"params":params}).to_string();
         // A temporary refusal, as a session's first send after a restart can get, asks its
         // sender to repeat the same request.
+        let mut last = None;
         for _ in 0..50 {
             match Box::pin(self.runner.dispatch(binding, request.as_bytes())).await {
                 Ok(answer) => return serde_json::from_str(&answer).unwrap(),
                 Err(refusal) if refusal.code == "transient" => {
+                    last = Some(refusal);
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
                 Err(refusal) => panic!("{method}: {refusal:?}"),
             }
         }
-        panic!("{method}: still refused as temporary after 5 seconds");
+        panic!("{method}: still refused as temporary after 50 tries: {last:?}");
     }
 
     async fn send(&self, binding: &crate::runner::Binding, id: &str, prompt: &str) -> Value {
@@ -202,7 +239,7 @@ impl Rig {
             crate::payer::Payer::open_declaring(&root, None, [crate::payer::ANTIGRAVITY].into())
                 .unwrap();
         Self {
-            _temp: temp,
+            _temp: Folder(temp),
             root,
             out,
             _upstream: upstream,

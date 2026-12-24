@@ -4,9 +4,10 @@
 use super::prompt_text;
 use crate::claude_code::process::{ChildStdin, ChildStdout};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::path::Path;
 use std::time::Duration;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 
 const STARTUP: Duration = Duration::from_secs(30);
@@ -28,9 +29,49 @@ pub(super) enum Auth<'a> {
     OauthPersonal,
 }
 
-struct Read {
-    stdout: BufReader<ChildStdout>,
+struct Read<R = ChildStdout> {
+    stdout: BufReader<R>,
     id: u64,
+    /// The start of a frame whose end hasn't come yet.
+    partial: Vec<u8>,
+    /// Frames read while no request ran, for the next one to take.
+    early: VecDeque<Vec<u8>>,
+}
+
+impl<R: AsyncRead + Unpin> Read<R> {
+    fn new(stdout: R) -> Self {
+        Self {
+            stdout: BufReader::new(stdout),
+            id: 0,
+            partial: Vec::new(),
+            early: VecDeque::new(),
+        }
+    }
+
+    async fn frame(&mut self) -> Result<Vec<u8>, String> {
+        if let Some(early) = self.early.pop_front() {
+            return Ok(early);
+        }
+        self.new_frame().await
+    }
+
+    /// Nothing is lost when this is given up half way.
+    async fn new_frame(&mut self) -> Result<Vec<u8>, String> {
+        frame(&mut self.stdout, &mut self.partial).await?;
+        Ok(std::mem::take(&mut self.partial))
+    }
+
+    /// Wait until the agent has closed its output. What it still writes before that is kept.
+    async fn closed(&mut self) {
+        loop {
+            match self.new_frame().await {
+                Ok(frame) => self.early.push_back(frame),
+                Err(error) if error == STDOUT_CLOSED => return,
+                // The connection is no good any more, but that doesn't say the agent is gone.
+                Err(_) => std::future::pending().await,
+            }
+        }
+    }
 }
 
 pub(super) struct Connection {
@@ -41,16 +82,18 @@ pub(super) struct Connection {
 impl Connection {
     pub fn new(stdin: ChildStdin, stdout: ChildStdout) -> Self {
         Self {
-            read: Mutex::new(Read {
-                stdout: BufReader::new(stdout),
-                id: 0,
-            }),
+            read: Mutex::new(Read::new(stdout)),
             stdin: Mutex::new(Some(stdin)),
         }
     }
 
     pub async fn close(&self) {
         self.stdin.lock().await.take();
+    }
+
+    /// Wait until the agent is gone, while no request runs.
+    pub async fn closed(&self) {
+        self.read.lock().await.closed().await;
     }
 
     async fn send(&self, message: Value) -> Result<(), String> {
@@ -201,9 +244,8 @@ impl Connection {
         if let Some(sent) = sent {
             sent.notify_one();
         }
-        let mut bytes = Vec::new();
         loop {
-            frame(&mut read.stdout, &mut bytes).await?;
+            let bytes = read.frame().await?;
             let mut message: Value = serde_json::from_slice(&bytes)
                 .map_err(|_| "Antigravity ACP returned a malformed JSON frame")?;
             if message["jsonrpc"] != "2.0" {
@@ -270,11 +312,11 @@ fn permission(params: &Value, matches_session: bool) -> Value {
     }
 }
 
+/// Read on until `bytes` is a whole frame.
 async fn frame(
     reader: &mut (impl AsyncBufRead + Unpin),
     bytes: &mut Vec<u8>,
 ) -> Result<(), String> {
-    bytes.clear();
     loop {
         let available = reader.fill_buf().await.map_err(|error| error.to_string())?;
         if available.is_empty() {
@@ -290,6 +332,30 @@ async fn frame(
         if newline.is_some() {
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod reading_tests {
+    use super::*;
+
+    /// Waiting for the agent to go away takes nothing from the next request, whether a frame
+    /// came whole or in two pieces with the wait given up in between.
+    #[tokio::test]
+    async fn waiting_for_the_agents_end_keeps_what_it_still_writes() {
+        let (mut agent, ours) = tokio::io::duplex(64);
+        let mut read = Read::new(ours);
+        for piece in ["{\"n\":1}\n{\"n\"", ":2}\n"] {
+            agent.write_all(piece.as_bytes()).await.unwrap();
+            let waited = tokio::time::timeout(Duration::from_millis(50), read.closed()).await;
+            assert!(waited.is_err(), "the agent still runs");
+        }
+        assert_eq!(read.frame().await.unwrap(), b"{\"n\":1}\n");
+        drop(agent);
+        let waited = tokio::time::timeout(Duration::from_secs(5), read.closed()).await;
+        assert!(waited.is_ok(), "the agent's end wasn't noticed");
+        assert_eq!(read.frame().await.unwrap(), b"{\"n\":2}\n");
+        assert_eq!(read.frame().await.unwrap_err(), STDOUT_CLOSED);
     }
 }
 

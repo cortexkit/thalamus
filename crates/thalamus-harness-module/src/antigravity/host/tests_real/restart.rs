@@ -1,5 +1,6 @@
 //! Runs that a restart cuts, against the real agent: they go on by themselves with the very
 //! request that was cut, and nobody ever sees how.
+use super::process_tree::processes;
 use super::steers::{
     called, fill, finished, hold_tools, items, reached, receipt, session_of, steer, wait_active,
     FIRST, PROMPT, SECOND,
@@ -9,6 +10,7 @@ use crate::runner::store::harness_content::HarnessContent;
 use crate::runner::test_providers::Mc;
 use crate::runner::{Binding, RestartOfferGate, RESTART_OFFER_GATES};
 use cortexkit_role_compaction::view::{Edit, EditOp, View};
+use thalamus_harness::process_identity::proven_gone;
 use tokio::runtime::{EnterGuard, Handle, Runtime};
 
 const HOLDS_REPLY: &str = "ANTIGRAVITY_HOLD";
@@ -24,7 +26,13 @@ pub(super) enum How {
     Crash,
     /// The agent is killed, and the module goes on.
     Agent,
+    /// Each process of the agent is asked to end, by an interrupt or, on Windows, a console
+    /// break, and the module goes on. The agent still answers its prompt before it goes.
+    Asked,
 }
+
+/// Every way to cut a run.
+const EVERY: [How; 4] = [How::Stop, How::Crash, How::Agent, How::Asked];
 
 /// A running agent, to be ended from outside.
 struct Agent(
@@ -44,6 +52,32 @@ impl Agent {
             true
         }
     }
+}
+
+/// Ask each process of the chat's agent to end, and wait until none is left.
+pub(super) async fn ask_to_end(module: &Module, binding: &Binding) {
+    let agent = processes(module, binding);
+    #[cfg(unix)]
+    {
+        let pids = agent.iter().map(|process| process.pid.to_string());
+        let asked = Command::new("kill").arg("-INT").args(pids).status();
+        assert!(asked.unwrap().success());
+    }
+    // Its input stays open, so this sends the group the console's break.
+    #[cfg(windows)]
+    {
+        let session = session_of(module, binding);
+        let live = session.live.lock().await.clone().expect("the agent runs");
+        let child = live.process.lock().await.as_ref().unwrap().outside();
+        child.stop(|| {}).await.unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !agent.iter().all(proven_gone) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the agent didn't end: {agent:?}"));
 }
 
 /// One life of the module, on a runtime of its own so that it can end without a word.
@@ -123,6 +157,10 @@ impl Life {
             How::Crash => self.crash(binding).await,
             How::Agent => {
                 self.kill_agent(binding).await;
+                return self;
+            }
+            How::Asked => {
+                ask_to_end(&self.module, binding).await;
                 return self;
             }
         }
@@ -307,7 +345,7 @@ async fn goes_on(prompt: &str, how: How) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_goes_on_after_a_cut_in_a_reply() {
-    for how in [How::Stop, How::Crash, How::Agent] {
+    for how in EVERY {
         goes_on(HOLDS_REPLY, how).await;
     }
 }
@@ -315,7 +353,7 @@ async fn real_antigravity_goes_on_after_a_cut_in_a_reply() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_goes_on_after_a_cut_before_the_first_answer() {
-    for how in [How::Stop, How::Crash, How::Agent] {
+    for how in EVERY {
         goes_on(HOLDS_FIRST_REQUEST, how).await;
     }
 }
@@ -323,7 +361,7 @@ async fn real_antigravity_goes_on_after_a_cut_before_the_first_answer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_goes_on_after_a_cut_between_two_steps() {
-    for how in [How::Stop, How::Crash, How::Agent] {
+    for how in EVERY {
         goes_on(HOLDS_AFTER_TOOL, how).await;
     }
 }
@@ -386,7 +424,7 @@ async fn real_antigravity_a_live_reader_loses_the_half_reply() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_a_cut_during_a_tool_call_ends_the_run() {
-    for how in [How::Stop, How::Crash, How::Agent] {
+    for how in EVERY {
         let rig = Rig::new();
         let tools = hold_tools(&rig);
         let binding = rig.binding();
@@ -465,7 +503,7 @@ async fn real_antigravity_a_resumed_run_keeps_its_step_limit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_a_waiting_steer_joins_the_resumed_run() {
-    for how in [How::Stop, How::Crash, How::Agent] {
+    for how in EVERY {
         let rig = Rig::new();
         let tools = hold_tools(&rig);
         let binding = rig.binding();
@@ -477,8 +515,8 @@ async fn real_antigravity_a_waiting_steer_joins_the_resumed_run() {
         steer(&life.module, &binding, "steer", FIRST).await;
         tools.add_permits(1);
         reached(&gate).await;
-        let life = if how == How::Agent {
-            life.kill_agent(&binding).await;
+        let life = if matches!(how, How::Agent | How::Asked) {
+            let life = life.cut(&rig, &binding, how, None).await;
             *life.module.host.steer_gate.lock().unwrap() = None;
             gate.go.notify_one();
             life

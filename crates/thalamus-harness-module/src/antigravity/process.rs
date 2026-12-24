@@ -18,18 +18,7 @@ pub(super) fn home(folder: &Path) -> PathBuf {
 }
 
 pub(super) fn cwd(folder: &Path) -> PathBuf {
-    for_agent(&home(folder)).join("workspace")
-}
-
-/// `path` as the agent and its hook command are given it. The module resolves its data
-/// folder when it starts, and a resolved path on Windows is spelled `\\?\C:\…`. Programs
-/// that take apart a path themselves don't know that spelling.
-pub(super) fn for_agent(path: &Path) -> PathBuf {
-    #[cfg(windows)]
-    if let Some(path) = path.to_str() {
-        return contained::ordinary_windows_path(path).into_owned().into();
-    }
-    path.to_owned()
+    home(folder).join("workspace")
 }
 
 fn directories(folder: &Path) -> BTreeMap<String, PathBuf> {
@@ -75,7 +64,7 @@ pub(super) fn private_dir(path: &Path) -> io::Result<()> {
 fn environment(folder: &Path, gateway: bool) -> BTreeMap<String, String> {
     let mut env: BTreeMap<_, _> = directories(folder)
         .into_iter()
-        .map(|(name, path)| (name, for_agent(&path).to_string_lossy().into_owned()))
+        .map(|(name, path)| (name, path.to_string_lossy().into_owned()))
         .collect();
     #[cfg(unix)]
     env.extend([
@@ -257,14 +246,11 @@ impl Spec<'_> {
             (child, stdin, stdout)
         };
         #[cfg(windows)]
-        let (child, stdin, stdout) = contained::windows::spawn(
-            &for_agent(self.executable),
-            args,
-            &cwd(self.folder),
-            env,
-            |identity| contained::record_launch(self.folder, identity),
-        )
-        .map_err(|error| error.to_string())?;
+        let (child, stdin, stdout) =
+            contained::windows::spawn(self.executable, args, &cwd(self.folder), env, |identity| {
+                contained::record_launch(self.folder, identity)
+            })
+            .map_err(|error| error.to_string())?;
         Ok((
             Process {
                 child,
@@ -490,36 +476,6 @@ mod tests {
         );
         drop(written);
         assert!(!path.exists());
-    }
-
-    /// The module's data folder is resolved when it starts, which spells it `\\?\C:\…`. The
-    /// agent and its hook command get the ordinary spelling of every path.
-    #[test]
-    #[cfg(windows)]
-    fn the_agent_is_given_no_path_in_the_resolved_spelling() {
-        let root = tempfile::tempdir().unwrap();
-        let folder = root.path().canonicalize().unwrap();
-        assert!(folder.to_str().unwrap().starts_with(r"\\?\"));
-        for (name, value) in environment(&folder, true) {
-            assert!(
-                !value.contains(r"\\?\") && !value.contains('/'),
-                "{name}={value}"
-            );
-        }
-        assert!(!cwd(&folder).to_str().unwrap().contains(r"\\?\"));
-        let module = folder.join("ck-thalamus-harness.exe");
-        private_dir(&home(&folder).join(".gemini/config")).unwrap();
-        let mcp = "http://127.0.0.1:99/mcp";
-        write_tool_config(&folder, &[], Duration::ZERO, false, mcp, "t", &module).unwrap();
-        let hooks = home(&folder).join(".gemini/config/hooks.json");
-        let hooks: Value = serde_json::from_slice(&std::fs::read(hooks).unwrap()).unwrap();
-        let command = &hooks["thalamus-tool-gate"]["PreToolUse"][0]["hooks"][0]["command"];
-        let ordinary = for_agent(&module);
-        assert_eq!(
-            command.as_str().unwrap(),
-            format!("\"{}\" {}", ordinary.display(), hook::COMMAND)
-        );
-        assert!(!command.as_str().unwrap().contains(r"\\?\"), "{command}");
     }
 
     /// The agent keeps the text a session started with, so a later launch of the same

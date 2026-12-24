@@ -26,6 +26,17 @@ impl Sent {
     }
 }
 
+/// How `folder` reads in the JSON of a request: as the system spells it, and with the slashes
+/// of a link. Windows spells it with backslashes, which JSON doubles, and [`planners`] leaves
+/// out the `\\?\` that a resolved path starts with there.
+fn as_sent(folder: &Path) -> [String; 2] {
+    let folder = folder.display().to_string();
+    let folder = folder.strip_prefix(r"\\?\").unwrap_or(&folder);
+    let quoted = json!(folder).to_string();
+    let quoted = quoted.trim_matches('"').to_owned();
+    [quoted, folder.replace('\\', "/")]
+}
+
 /// `text` without the times the agent puts beside each prompt and into its notice after a
 /// restart, which no two runs share.
 fn without_time(text: &str) -> String {
@@ -45,7 +56,8 @@ fn without_time(text: &str) -> String {
     text
 }
 
-/// The planner requests after line `from` of the stand-in's log.
+/// The planner requests after line `from` of the stand-in's log, each path without the
+/// `\\?\` that Windows puts in front of a resolved one.
 fn planners(rig: &Rig, from: usize) -> Vec<Sent> {
     #[derive(serde::Deserialize)]
     struct Envelope {
@@ -70,6 +82,7 @@ fn planners(rig: &Rig, from: usize) -> Vec<Sent> {
                 system: line.request.system_instruction?.get().to_owned(),
             })
         })
+        .map(|sent: Sent| sent.naming(r"\\\\?\\", ""))
         .collect()
 }
 
@@ -471,22 +484,23 @@ async fn moves(mut from: Rig, to: Rig) {
     let at = logged(&to);
     turn(&there, &target, "after", ask).await;
     there.stop().await;
-    let (here, away) = (folder.display().to_string(), place.display().to_string());
+    let (here, away) = (as_sent(&folder), as_sent(&place));
     // The agent lists the folder it works in now beside the one its journal names, in either
     // order.
-    let one = format!("- {}\\n", process::cwd(&folder).display());
+    let one = format!("- {}\\n", as_sent(&process::cwd(&folder))[0]);
     let both = format!("{one}{one}");
     let sent: Vec<Sent> = planners(&to, at)
         .iter()
         .map(|sent| {
-            let sent = sent.naming(&away, &here);
+            let sent = sent.naming(&away[0], &here[0]);
+            let sent = sent.naming(&away[1], &here[1]);
             assert_eq!(
                 sent.system.matches(&both).count(),
                 1,
-                "the folders in the system text: {:?}",
+                "{both:?} isn't in the system text: {:?}",
                 sent.system
                     .split("\\n")
-                    .filter(|line| line.contains(&here))
+                    .filter(|line| line.contains("workspace") || line.starts_with("- "))
                     .collect::<Vec<_>>()
             );
             sent.naming(&both, &one)

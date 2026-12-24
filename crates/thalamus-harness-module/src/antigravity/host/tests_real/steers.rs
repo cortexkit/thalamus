@@ -855,7 +855,10 @@ async fn real_antigravity_stop_between_cancel_and_prompt_ends_the_run() {
 #[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_a_left_steer_no_agent_takes_reads_not_delivered() {
     let mut rig = Rig::new();
-    let agent = rig.root.join("agent");
+    // The agent starts its workers from its own file, which Windows runs only under this name.
+    let agent = rig
+        .root
+        .join(if cfg!(windows) { "agent.exe" } else { "agent" });
     #[cfg(unix)]
     std::os::unix::fs::symlink(&rig.config.executable, &agent).unwrap();
     // A link needs a privilege on Windows that a test may not have.
@@ -873,7 +876,7 @@ async fn real_antigravity_a_left_steer_no_agent_takes_reads_not_delivered() {
     tools.add_permits(1);
     reached(&gate).await;
     // Windows moves a running program, but doesn't remove it.
-    std::fs::rename(&agent, rig.root.join("removed-agent")).unwrap();
+    std::fs::rename(&agent, rig.root.join("removed-agent.exe")).unwrap();
     module
         .call(&binding, "run.cancel", json!({"run_id":run}))
         .await;

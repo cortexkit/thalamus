@@ -18,6 +18,9 @@ const RUN_START_WAIT: Duration = Duration::from_secs(5);
 /// How long a stored step waits for the last of its live words. The agent can store a reply
 /// that calls a tool a moment before it sends the reply's last piece.
 const LAST_WORDS_WAIT: Duration = Duration::from_secs(1);
+/// How long an agent that ended its turn without an answer may take to be gone. One that was
+/// asked to end goes well within a second of its last reply.
+const LEAVES_WAIT: Duration = Duration::from_secs(2);
 /// The reason a run ends with when its prompt was kept from the agent because the agent
 /// didn't list the tools the run is offered.
 const PLAN_TOOLS_UNLISTED: &str = "plan_tools_unlisted";
@@ -733,10 +736,17 @@ impl AntigravityHost {
         // The agent also ends its turn once it gave up on a model request. It stores no answer
         // then, so there is none to wait for.
         if let Some(error) = turn.live.unanswered() {
+            // An agent that is asked to end breaks off its model request, answers its prompt
+            // and goes. That is no failure of the model: the turn was cut.
+            let gone = tokio::time::timeout(LEAVES_WAIT, turn.live.acp.closed());
+            if gone.await.is_ok() {
+                return Err(acp::STDOUT_CLOSED.into());
+            }
             *turn.unanswered.lock().unwrap() = Some(error);
             return Ok(reply);
         }
         let deadline = tokio::time::Instant::now() + JOURNAL_WAIT;
+        let mut gone = false;
         loop {
             let rows = session.journal.newest(1)?;
             if rows
@@ -749,12 +759,18 @@ impl AntigravityHost {
                 if turn.landed.load(Ordering::Acquire) && turn.steers.landed() {
                     return Ok(reply);
                 }
+            } else if gone {
+                return Err(acp::STDOUT_CLOSED.into());
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err("Antigravity ended its turn without storing an answer.".into());
             }
             tokio::select! {
                 _ = wait_for_refusal(refusal) => return Ok(reply),
+                // An agent that is asked to end answers its prompt before it does. Without a
+                // stored answer it was lost in the middle of its turn. It may have stored one
+                // just before it went, so the journal is read once more.
+                () = turn.live.acp.closed(), if !gone => gone = true,
                 _ = tokio::time::sleep(JOURNAL_POLL) => (),
             }
         }
