@@ -221,12 +221,12 @@ async fn mutation_antigravity_finds_the_personal_copy_when_disabled_but_honors_a
         "bin/agy.exe",
         &format!("echo wrong >> '{}'; echo 1.5.29", log.display()),
     );
-    let explicit = rig.script("explicit-agy", "echo 1.5.28");
+    let explicit = rig.script("explicit-agy", "echo 1.5.30");
     let config =
         rig.config(json!({"format":2,"antigravity":{"executable":explicit,"version":"stale"}}));
     let configured = &rig.rows(&config).await[1];
     assert_eq!(configured["source"], "config");
-    assert_eq!(configured["version"], "1.5.28");
+    assert_eq!(configured["version"], "1.5.30");
     assert_eq!(
         install(&rig, AGY).await.unwrap(),
         json!({"result":configured})
@@ -268,7 +268,7 @@ async fn mutation_install_checks_damage_before_private_noop_but_after_personal_c
         remove(&rig, CLAUDE).await.unwrap_err().code,
         "install_state_damaged"
     );
-    let copy = rig.script("bin/claude.exe", "echo '2.0 (Claude Code)'");
+    let copy = rig.script("bin/claude.exe", "echo '3.0 (Claude Code)'");
     let same_bytes = fs::read(&copy).unwrap();
     assert_eq!(
         install(&rig, CLAUDE).await.unwrap()["result"]["path"],
@@ -300,12 +300,14 @@ async fn mutation_install_checks_damage_before_private_noop_but_after_personal_c
 
 #[tokio::test]
 async fn mutation_install_keeps_a_usable_private_copy_until_a_new_default_is_needed() {
-    let rig = Rig::new();
+    let artifact = json!({"linux-x64":{"url":"http://example.invalid/claude.tgz","entry":ENTRY,
+        "kind":"tgz","sha256":"1".repeat(64)}});
+    let rig = Rig::with_bundle(&signed_bundle(listed("2.1.400", 1, artifact)));
     let config = rig.config(json!({"format":2}));
     for (installed, expired) in [
-        (DEFAULT, false),
-        ("2.01.010", false),
-        ("2.1.11", false),
+        ("2.1.400", false),
+        ("2.01.0400", false),
+        ("2.1.401", false),
         ("1.2-RC", true),
     ] {
         rig.expired.store(expired, Ordering::SeqCst);
@@ -403,14 +405,14 @@ pub(crate) fn archive(version: &str) -> Vec<u8> {
 
 #[tokio::test]
 async fn mutation_install_joins_polls_retries_and_downloads_a_strictly_newer_default() {
-    let archive = archive(DEFAULT);
+    let (old, newer) = ("2.1.400", "2.1.401");
+    let archive = archive(newer);
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/claude.tgz", server.local_addr().unwrap());
     let artifact = json!({"linux-x64":{"url":url,"entry":ENTRY,"kind":"tgz",
         "sha256":format!("{:x}", Sha256::digest(&archive))}});
-    let rig = Rig::with_bundle(&signed_bundle(listed(DEFAULT, 1, artifact)));
+    let rig = Rig::with_bundle(&signed_bundle(listed(newer, 1, artifact)));
     let config = rig.config(json!({"format":2}));
-    let old = "2.1.8";
     let old_entry = seed(&rig, old, None);
     let old_bytes = fs::read(&old_entry).unwrap();
     let initial = install(&rig, CLAUDE).await.unwrap();
@@ -462,11 +464,11 @@ async fn mutation_install_joins_polls_retries_and_downloads_a_strictly_newer_def
     respond(receive(&server).await, &archive).await;
     until(|| !matches!(job(&rig), Some(JobState::Running(_)))).await;
     assert_eq!(job(&rig), None);
-    assert_eq!(selected(&rig), DEFAULT);
+    assert_eq!(selected(&rig), newer);
     assert_eq!(disk_state(&rig)["rollback"], old);
     assert_eq!(fs::read(old_entry).unwrap(), old_bytes);
     let ready = &rig.rows(&config).await[0];
-    assert_eq!(ready["version"], DEFAULT);
+    assert_eq!(ready["version"], newer);
     assert_eq!(ready["state"], "ready");
 }
 
@@ -515,10 +517,10 @@ async fn mutation_confirmed_noops_clear_a_prior_failure_without_starting_another
         if next == "thalamus" {
             seed(&rig, DEFAULT, None);
         } else if next == "person" {
-            rig.script("bin/claude.exe", "echo '2.0 (Claude Code)'");
+            rig.script("bin/claude.exe", "echo '3.0 (Claude Code)'");
         } else if next.ends_with("config") {
             let path = if next == "config" {
-                rig.script("explicit", "echo '2.0 (Claude Code)'")
+                rig.script("explicit", "echo '3.0 (Claude Code)'")
             } else {
                 rig.path("missing")
             };

@@ -405,14 +405,9 @@ async fn record_failed_rows(capture: &mut Capture, daemon: &Daemon) {
 }
 
 async fn record_remove(capture: &mut Capture, daemon: &Daemon) {
-    let mut harnesses = loopback_list();
-    harnesses["claude-code"]["versions"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|version| version["version"] != "2.1.8");
-    let rig = Rig::for_wire_with_list(harnesses);
+    let rig = Rig::for_wire_with_list(loopback_list());
     let entry = rig.seed_for_wire();
-    let rollback = rig.path("harnesses/claude-code/2.1.7/package/claude");
+    let rollback = rig.path("harnesses/claude-code/2.1.400/package/claude");
     rig.script("bin/agy.exe", "echo 1.5.29");
     rig.config(json!({"format": 2, "pi": {}}));
     let mut wire = Recorder::new(daemon, &rig).await;

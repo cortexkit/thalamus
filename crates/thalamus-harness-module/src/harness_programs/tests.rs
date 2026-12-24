@@ -269,7 +269,10 @@ async fn work_that_starts_a_process_is_refused_before_anything_is_recorded() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_served_models_follow_the_program_at_once() {
-    let rig = Rig::for_wire(None);
+    let rig = Rig::for_wire_with_list(json!({"claude-code": {"default": "2.1.401", "versions": [
+        {"version": "2.1.401", "label": "verified"},
+        {"version": "2.1.400", "label": "known_broken", "reason": "test"},
+    ]}}));
     let programs = programs(&rig);
     let module = module(&programs);
     let host = module.host.clone();
@@ -348,7 +351,7 @@ async fn the_served_models_follow_the_program_at_once() {
     soon("a removed copy serves nothing", || list() == json!([])).await;
 
     // A newer list takes back that a version is broken.
-    rig.script("bin/claude.exe", &says("2.1.9"));
+    rig.script("bin/claude.exe", &says("2.1.400"));
     rig.reader.status(b"{}").await.unwrap();
     assert!(programs.available(CLAUDE).await.is_err());
     rig.expire_list();

@@ -176,7 +176,8 @@ async fn harness_management_decodes_mutations_before_confirmation_and_never_prom
     assert_eq!(
         answer(&mut wire, CALL, FrameType::Response).await,
         json!({"result":{"harnesses":[
-            {"harness":"claude-code", "state":"not_installed", "sign_ins":["oauth:anthropic"]},
+            {"harness":"claude-code", "state":"not_installed", "sign_ins":["oauth:anthropic"],
+            "can_install":true},
             {"harness":"antigravity", "state":"not_installed", "sign_ins":["antigravity:google"]},
             {"harness":"opencode", "state":"not_installed", "sign_ins":["apikey:opencode-zen"]},
             {"harness":"pi", "state":"not_installed", "sign_ins":[]},
@@ -238,7 +239,7 @@ async fn harness_management_remove_checks_pins_before_and_after_confirmation() {
         .ancestors()
         .nth(3)
         .unwrap()
-        .join("2.1.7/package/claude");
+        .join("2.1.400/package/claude");
     let (_control, mut wire) = running(&daemon, &rig);
     bind(&mut wire, Principal::Direct).await;
 
@@ -269,7 +270,8 @@ async fn harness_management_remove_checks_pins_before_and_after_confirmation() {
     approve(&mut wire, corr).await;
     assert_eq!(
         answer(&mut wire, CALL, FrameType::Response).await,
-        json!({"result":{"harness":"claude-code", "state":"not_installed", "sign_ins":["oauth:anthropic"]}})
+        json!({"result":{"harness":"claude-code", "state":"not_installed", "sign_ins":["oauth:anthropic"],
+            "can_install":true}})
     );
     assert!(!entry.exists() && !rollback.exists());
 }
@@ -304,7 +306,7 @@ async fn harness_management_polls_before_download_headers_and_keeps_job_across_r
     let corr = question(&mut old, "harness.install").await;
     approve(&mut old, corr).await;
     let installing = json!({"harness":"claude-code", "state":"installing",
-        "sign_ins":["oauth:anthropic"], "received_bytes":0});
+        "sign_ins":["oauth:anthropic"], "can_install":true, "received_bytes":0});
     assert_eq!(
         answer(&mut old, CALL, FrameType::Response).await,
         json!({"result":installing})

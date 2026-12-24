@@ -92,7 +92,7 @@ impl Rig {
     }
 
     pub(crate) fn seed_for_wire(&self) -> PathBuf {
-        decisions::seed(self, "2.1.8", Some("2.1.7"))
+        decisions::seed(self, "2.1.401", Some("2.1.400"))
     }
 
     pub(crate) fn path(&self, path: &str) -> PathBuf {
@@ -311,12 +311,12 @@ async fn status_rows_prefer_first_usable_copy_and_do_not_probe_unsafe_private_pa
         &json!({"harness":"claude-code", "state":"needs_update", "source":"person",
         "path":broken, "version":"2.1.9", "label":"known_broken", "reason":"Exits while reading café", "update_available":true})
     );
-    let later = rig.script("later/claude.exe", "echo '2.1.010 (Claude Code)'");
+    let later = rig.script("later/claude.exe", "echo '2.1.400 (Claude Code)'");
     let ready = &rig.rows(&config).await[0];
     assert_eq!(
         ready,
         &json!({"harness":"claude-code", "state":"ready", "source":"person",
-        "path":later, "version":"2.1.010", "label":"not_verified_yet", "update_available":false})
+        "path":later, "version":"2.1.400", "label":"not_verified_yet", "update_available":false})
     );
     assert_eq!(fs::read_to_string(state).unwrap(), "broken JSON");
 }
@@ -377,13 +377,17 @@ pub(crate) async fn until(mut condition: impl FnMut() -> bool) {
 
 #[tokio::test]
 async fn status_rows_share_a_probe_and_recheck_the_list_after_it_finishes() {
-    let rig = Rig::new();
+    let list = json!({"claude-code": {"default": "2.1.401", "versions": [
+        {"version": "2.1.401", "label": "verified"},
+        {"version": "2.1.400", "label": "known_broken", "reason": "test"},
+    ]}});
+    let rig = Rig::with_bundle(&decisions::signed_bundle(list));
     let log = rig.path("runs");
     let release = rig.path("release");
     let executable = rig.script(
         "claude",
         &format!(
-        "echo run >> '{}'; while [ ! -e '{}' ]; do sleep 0.01; done; echo '2.1.9 (Claude Code)'",
+        "echo run >> '{}'; while [ ! -e '{}' ]; do sleep 0.01; done; echo '2.1.400 (Claude Code)'",
         log.display(), release.display()),
     );
     let config = rig
@@ -395,7 +399,7 @@ async fn status_rows_share_a_probe_and_recheck_the_list_after_it_finishes() {
     });
     for row in [&read.0[0], &read.1[0], &rig.rows(&config).await[0]] {
         assert_eq!(row["state"], "ready");
-        assert_eq!(row["version"], "2.1.9");
+        assert_eq!(row["version"], "2.1.400");
         assert_eq!(row["label"], "not_verified_yet");
         assert!(row.get("update_available").is_none());
     }
