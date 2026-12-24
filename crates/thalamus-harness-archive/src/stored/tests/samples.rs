@@ -164,7 +164,12 @@ async fn a_folder_is_written_for_the_librarys_own_check() {
     let mut archives = Vec::new();
     for chat in chats() {
         let messages = messages_of(&chat);
-        let store = chat.file_name().unwrap().to_str().unwrap().to_owned();
+        let mut store = chat.file_name().unwrap().to_str().unwrap().to_owned();
+        if folder.join(&store).exists() {
+            // Two of the folders in [`SETS`] hold a chat of this name.
+            let set = chat.parent().unwrap().file_name().unwrap();
+            store = format!("{store}-{}", set.to_str().unwrap());
+        }
         let name = crate::PartName {
             project_root: "/sample/project".into(),
             harness: "sample".into(),
