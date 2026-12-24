@@ -351,7 +351,8 @@ fn started_after(child: &str, parent: &str) -> bool {
 
 /// Whether the process `recorded` names is proven gone: an identity read succeeded and found
 /// no process at its PID (a zombie reads as gone), or one whose start time differs, which is
-/// another process that reused the PID. A failed read is never proof, and neither is a live
+/// another process that reused the PID. On macOS a process of another user at the PID is one,
+/// too ([`belongs_to_another_user`]). Any other failed read is never proof, and neither is a live
 /// process with the same PID and start time whose other fields differ. On Windows an
 /// `OpenProcess` failure counts as absence; failing to inspect an opened handle does not.
 /// A reused PID grants no authority to stop a process.
@@ -375,8 +376,27 @@ pub fn proven_gone_with(
     match read(recorded.pid) {
         Ok(None) => true,
         Ok(Some(current)) => current.start != recorded.start,
+        #[cfg(target_os = "macos")]
+        Err(IdentityError::Io(error)) => belongs_to_another_user(recorded, &error),
         Err(_) => false,
     }
+}
+
+/// Whether `error`, from reading the identity at `recorded`'s PID, says that a process of
+/// another user has the PID now. macOS hides such a process's start time, but `recorded` was
+/// this user's, so it is another process. After a person logs out and in again, the system's
+/// own processes easily take the PIDs of hosts that ended with the logout.
+#[cfg(target_os = "macos")]
+fn belongs_to_another_user(recorded: &ProcessIdentity, error: &io::Error) -> bool {
+    let Ok(target) = positive_target(recorded.pid) else {
+        return false;
+    };
+    let denied = |error: &io::Error| error.raw_os_error() == Some(libc::EPERM);
+    // Signal 0 only asks. A process of this user never answers it with EPERM while it runs.
+    denied(error)
+        && current_uid().is_ok_and(|uid| uid == recorded.uid)
+        && unsafe { libc::kill(target, 0) } == -1
+        && denied(&io::Error::last_os_error())
 }
 
 /// The parent's live direct children that started after it and belong to this user, each
