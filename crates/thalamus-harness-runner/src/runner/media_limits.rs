@@ -398,22 +398,66 @@ fn replacements(facts: &MediaFacts, ask: &Ask, mut candidates: Vec<Candidate<'_>
             };
         }
     }
+    // The oldest go in steps of a quarter of the limit, so that the next items fit without
+    // another change. Taking out only what is over would cost the cache at every new one.
+    let (mut due_items, mut due_counted, mut due_bytes) = (0, 0, 0);
+    for over in &ask.media_over {
+        if within(over, &removed, request_bytes) {
+            continue;
+        }
+        let limit = over.value.unwrap_or(0);
+        let actual = over.actual.unwrap_or(0);
+        match over.limit {
+            MediaLimit::Count => {
+                let gone = removed.iter().filter(|&&index| counted(&candidates[index]));
+                let now = actual.saturating_sub(gone.count() as u64);
+                due_counted = in_steps(now, limit);
+            }
+            MediaLimit::RequestBytes => due_bytes = in_steps(request_bytes, limit),
+            MediaLimit::LongEdgeAbove => {
+                let rules = facts.request.as_ref();
+                let rules = rules.and_then(|rules| rules.long_edge_above.as_deref());
+                let broken = rules.unwrap_or_default().iter();
+                let broken = broken.filter(|rule| rule.px < actual);
+                due_items = broken
+                    .map(|rule| in_steps(left, rule.above))
+                    .max()
+                    .unwrap_or(0);
+            }
+            _ => {}
+        }
+    }
     for (index, candidate) in candidates.iter().enumerate() {
         if !candidate.answered || removed.contains(&index) {
             continue;
         }
         if let Some(row) = candidate.replacement(MediaNoteReason::RequestCap) {
-            request_bytes = update_bytes(request_bytes, candidate, &row);
+            let bytes = update_bytes(request_bytes, candidate, &row);
+            due_bytes = due_bytes.saturating_sub(request_bytes.saturating_sub(bytes));
+            due_items = due_items.saturating_sub(1);
+            due_counted = due_counted.saturating_sub(u64::from(counted(candidate)));
+            request_bytes = bytes;
             removed.insert(index);
             rows.push(row);
-            if holds(&removed, request_bytes) {
-                return Answer::Replace {
-                    media_replacements: rows,
-                };
+            let done = due_items == 0 && due_counted == 0 && due_bytes == 0;
+            if done && holds(&removed, request_bytes) {
+                break;
             }
         }
     }
+    // What the model hasn't answered stays, also when that leaves a step incomplete.
+    if !rows.is_empty() && holds(&removed, request_bytes) {
+        return Answer::Replace {
+            media_replacements: rows,
+        };
+    }
     refusal()
+}
+
+/// How much of `now` is over `limit`, rounded up to whole quarters of the limit.
+fn in_steps(now: u64, limit: u64) -> u64 {
+    let quarter = (limit / 4).max(1);
+    now.saturating_sub(limit).div_ceil(quarter) * quarter
 }
 
 /// The images that break the request's `long_edge_above` limits while `items` are left in it,
@@ -1041,7 +1085,7 @@ mod tests {
         let mut media_over = vec![over];
         media_over.extend(more.as_array().unwrap().clone());
         let inventory: Vec<Value> = (0..edges.len())
-            .map(|at| json!({"mid": at.to_string(), "part": "media:0", "wire_bytes": 100}))
+            .map(|at| json!({"mid": at.to_string(), "part": "media:0", "wire_bytes": 1000}))
             .collect();
         let ask = Ask::parse(&json!({"ask": REASON, "phase": "fallback",
             "request_bytes": 9000, "media_over": media_over, "inventory": inventory}))
@@ -1080,12 +1124,12 @@ mod tests {
         }
         assert_eq!(left_out(&edges, 1, none.clone()), [7, 9, 11, 12, 15]);
         edges[16] = 3001;
-        assert_eq!(left_out(&edges, 1, none.clone()), [0, 1]);
+        assert_eq!(left_out(&edges, 1, none.clone()), [0, 1, 2, 3, 4]);
         // Another broken limit counts the images whatever their size.
         let mut edges = vec![1000; 22];
         edges[7] = 4096;
         let count = json!([{"limit": "count", "value": 19, "actual": 22}]);
-        assert_eq!(left_out(&edges, 1, count), [0, 1, 2]);
+        assert_eq!(left_out(&edges, 1, count), [0, 1, 2, 3, 4]);
     }
 
     /// The order that costs the least: the model sees the new wide image once, and from then
@@ -1094,8 +1138,27 @@ mod tests {
     fn a_new_wide_image_is_seen_once_and_then_goes() {
         let mut edges = vec![1000; 21];
         edges.push(4096);
-        assert_eq!(left_out(&edges, 1, json!([])), [0, 1]);
+        assert_eq!(left_out(&edges, 1, json!([])), [0, 1, 2, 3, 4]);
         edges.push(1000);
         assert_eq!(left_out(&edges, 1, json!([])), [21]);
+    }
+
+    #[test]
+    fn the_oldest_items_go_in_quarters_of_the_limit() {
+        let small = |items: u64, limit: &str, value: u64, actual: u64| {
+            let more = json!([{"limit": limit, "value": value, "actual": actual}]);
+            left_out(&vec![1000; items as usize], 1, more).len()
+        };
+        for (items, gone) in [(101, 25), (125, 25), (126, 50)] {
+            assert_eq!(small(items, "count", 100, items), gone, "{items}");
+        }
+        // 9,000 bytes are 1,000 too many, a quarter of 8,000 is 2,000. A step that isn't
+        // complete is fine once the newest image, which must stay, is the only one left.
+        let note = json!({"type": "text", "text": render_media_note(
+            "image/png", 75, &[0; 32], MediaNoteReason::RequestCap)});
+        let saved = 1000 - note.to_string().len() as u64;
+        let gone = small(40, "request_bytes", 8000, 9000) as u64;
+        assert_eq!(gone, 2000_u64.div_ceil(saved));
+        assert_eq!(small(3, "request_bytes", 8000, 9000), 2);
     }
 }
