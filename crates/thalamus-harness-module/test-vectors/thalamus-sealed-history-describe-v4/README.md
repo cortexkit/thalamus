@@ -1,0 +1,28 @@
+# `role.describe` with and without sealed history
+
+The answers of `role.describe` for OpenCode 2 sessions, recorded from the module.
+
+| File | The deployment |
+|---|---|
+| `without-sealed-history.json` | doesn't keep sealed history. No chat goes to another runner or comes from one. |
+| `with-sealed-history.json` | keeps sealed history (`closed_history.enabled`). |
+
+What the second one adds:
+
+- `sealed_history`: the store that this module writes, and the two that it reads. `broca` is Model Runner's. Since v3: `formats`, every format name that this module can read in each of them. `session.head` names what a chat needs, as `sealed_formats`.
+- `harness_move.exports` and `harness_move.imports`: the harnesses whose chats go to another runner as a package, and those that take one.
+- the pairs to Pi in `harness_move.within`, which exist only with sealed files.
+- the operations of these moves, and the group `sealed_history`.
+
+Both answers name the hook `post_tool` in `step_hooks`, which is what is new since v3.
+
+## Record again on Linux
+
+```sh
+mkdir -p "$PWD/target/describe"
+THALAMUS_DESCRIBE_SAMPLE_DIR="$PWD/target/describe" \
+  cargo test --locked -p thalamus-harness-module --features test-support --lib \
+  without_sealed_history_a_move_id_is_an_unknown_member
+```
+
+Without the variable the test compares its answers with these files. Check the files with `sha256sum -c SHA256SUMS`.
