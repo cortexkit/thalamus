@@ -112,10 +112,8 @@ fn antigravity_describe_declares_its_reader_groups() {
     ] {
         assert!(describe.declares(group), "{group}");
     }
-    // Nothing on this host serves these yet.
-    for group in [groups::ATTACHMENTS] {
-        assert!(!describe.declares(group), "{group}");
-    }
+    // Nothing on this host serves pictures yet.
+    assert!(!describe.declares(groups::ATTACHMENTS));
     // A head moved here is started with `harness.host_start` and adopted under its plan.
     let text = value.to_string();
     assert!(
