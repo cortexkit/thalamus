@@ -456,10 +456,10 @@ impl Copy<'_> {
         Ok(())
     }
 
-    /// Create the store's ordinary tables or its indexes. A plugin of the person's can have
-    /// added to the store. Its virtual tables (which have no root page), views and triggers
-    /// stay out, and what SQLite can't create here is left out: OpenCode's own tables need
-    /// none of that, and copying a row into a missing one of those fails.
+    /// Create the store's ordinary tables or its indexes. OpenCode plugins can add to the
+    /// store. Virtual tables (which have no root page), views and triggers stay out, and what
+    /// SQLite can't create here is left out: OpenCode's own tables need none of that. If one of
+    /// those is missing nevertheless, copying a row into it fails.
     fn create(&self, kind: &str) -> Result<(), Stopped> {
         let mut statements = self.from.prepare(
             "SELECT name, sql FROM main.sqlite_schema

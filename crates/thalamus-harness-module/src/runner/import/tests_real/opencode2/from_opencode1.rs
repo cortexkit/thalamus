@@ -82,6 +82,33 @@ fn rows_of(store: &Path, chat: &str) -> BTreeMap<&'static str, Vec<Vec<(String, 
     .collect()
 }
 
+/// Leave out when the chat's project was made and last used, but only if the converter made it:
+/// a chat whose folder was in no project of OpenCode 1 gets one, with the time of the
+/// conversion, and as last used the time of the first chat that needed it. A project that the
+/// store had before is compared whole.
+fn without_conversion_times(
+    mut rows: BTreeMap<&'static str, Vec<Vec<(String, Sql)>>>,
+    source: &Path,
+) -> BTreeMap<&'static str, Vec<Vec<(String, Sql)>>> {
+    let source = Connection::open(source).unwrap();
+    for project in rows.get_mut("project").unwrap() {
+        let id = &project.iter().find(|(name, _)| name == "id").unwrap().1;
+        let had: bool = source
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM project WHERE id=?1)",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if !had {
+            project.retain(|(name, _)| {
+                !["time_created", "time_updated", "time_active"].contains(&name.as_str())
+            });
+        }
+    }
+    rows
+}
+
 fn converted(store: &Path) -> bool {
     Connection::open(store)
         .and_then(|conn| {
@@ -195,7 +222,12 @@ async fn scenario(source: &Path, writer: &Path, version: &str, target: &Path) {
             .unwrap();
         let rows = rows_of(&alone, chat);
         assert!(rows["session_message"].len() >= 2 && rows["project"].len() == 1);
-        assert_eq!(rows, rows_of(&whole, chat), "{version}: {chat}");
+        let written = written.join("opencode/opencode.db");
+        assert_eq!(
+            without_conversion_times(rows, &written),
+            without_conversion_times(rows_of(&whole, chat), &written),
+            "{version}: {chat}"
+        );
         let others: i64 = Connection::open(&alone)
             .unwrap()
             .query_row(
