@@ -1192,6 +1192,9 @@ async fn real_antigravity_records_chat_reader_pages() {
                 Some(json!(AGENT_MODEL)),
                 "model for raw entry {raw}"
             );
+            // None of these replies names an earlier output, which readers are told too.
+            let refs = projected.as_object_mut().unwrap().remove("output_refs");
+            assert_eq!(refs.unwrap()["count"], 0, "{raw}");
         } else {
             assert!(fact.get("completed_at").is_none());
         }

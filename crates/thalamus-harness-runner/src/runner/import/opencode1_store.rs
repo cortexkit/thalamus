@@ -5,6 +5,8 @@ use serde_json::json;
 use std::path::Path;
 
 pub const SCHEMA_1_19: &str = include_str!("testdata/opencode1-1.19.6.sql");
+/// The harness module's tests need only the newer one.
+#[allow(dead_code)]
 pub const SCHEMA_1_2: &str = include_str!("testdata/opencode1-1.2.21.sql");
 
 /// A new store with one project, `prj`. It keeps the write-ahead log, as OpenCode's does.

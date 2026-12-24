@@ -64,11 +64,7 @@ fn rows_of(store: &Path, chat: &str) -> BTreeMap<&'static str, Vec<Vec<(String, 
         let mut query = conn
             .prepare(&format!("SELECT * FROM {table} {filter}"))
             .unwrap();
-        let names: Vec<String> = query
-            .column_names()
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
+        let names: Vec<String> = query.column_names().map(str::to_owned).collect();
         let rows = query
             .query_map([chat], |row| {
                 names
