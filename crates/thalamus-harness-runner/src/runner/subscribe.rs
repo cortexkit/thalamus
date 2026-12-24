@@ -267,7 +267,15 @@ impl Runner {
             state
                 .parts
                 .values()
-                .filter_map(|part| part["mid"].as_str().map(str::to_owned))
+                .filter_map(|part| part["mid"].as_str())
+                .chain(
+                    state
+                        .withdrawn
+                        .iter()
+                        .filter(|(_, stored_id)| **stored_id)
+                        .map(|(mid, _)| mid.as_str()),
+                )
+                .map(str::to_owned)
                 .collect()
         })
     }
@@ -1121,6 +1129,12 @@ pub struct DisplayState {
     active: std::collections::BTreeSet<String>,
     /// The replies whose host finished them, and that aren't stored yet.
     unread: std::collections::BTreeSet<String>,
+    /// The replies whose blocks were withdrawn before anything of them was stored, while
+    /// readers that didn't ask for the order of blocks showed their words. Their parts are
+    /// already forgotten here. A restart that cut such a reply still has to take the words
+    /// back and leave the message out of the chat. `true` for one shown under the id the
+    /// host stores it with, `false` for one under a `live_id`.
+    withdrawn: BTreeMap<String, bool>,
     /// The last production order given to an ordered live frame or control. It starts
     /// from the clock in microseconds, so orders keep rising across a restart.
     pub(super) order: u64,
@@ -1142,6 +1156,7 @@ impl Default for DisplayState {
             clean_text: false,
             active: Default::default(),
             unread: Default::default(),
+            withdrawn: BTreeMap::new(),
             stamp_fence: None,
         }
     }
@@ -1348,6 +1363,15 @@ impl DisplayState {
         }
         self.ordered.forget(mid);
         self.finish_legacy(mid);
+    }
+
+    /// Keep in mind that the words of reply `mid`, which was never stored, are still shown.
+    fn note_withdrawn(&mut self, mid: &str) {
+        let shown = self.parts.iter().find(|((shown, _), _)| shown == mid);
+        if let Some((_, part)) = shown {
+            self.withdrawn
+                .insert(mid.to_owned(), part["mid"].is_string());
+        }
     }
 
     fn finish_legacy(&mut self, mid: &str) {
@@ -2874,7 +2898,15 @@ impl Runner {
         };
         let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(state) = states.get_mut(session) {
+            let withdrawn = !std::mem::take(&mut state.withdrawn).is_empty();
+            let shows_live = !state.parts.is_empty() || !state.active.is_empty();
             state.canonical_with_reset_blocks(&json!({"type": "display_reset"}), blocks);
+            if withdrawn && !shows_live {
+                let order = state.next_order();
+                let _ = state
+                    .sender
+                    .send(json!({"type":"display_reset","_order":order}));
+            }
         }
     }
 

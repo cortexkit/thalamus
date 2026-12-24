@@ -193,7 +193,9 @@ async fn caught_up(rig: &Rig, binding: &Binding) -> Option<String> {
     let file = super::media::session_file(rig, &reference);
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
-        let mut journal = crate::claude_code::journal::Journal::new(&file);
+        // Read as the runner reads it: without what a stop left behind.
+        let left_out = rig.runner.excluded_host_messages(&reference).unwrap();
+        let mut journal = crate::claude_code::journal::Journal::new(&file).leaving_out(left_out);
         journal.refresh().unwrap();
         let held: Vec<String> = journal
             .entries(true)

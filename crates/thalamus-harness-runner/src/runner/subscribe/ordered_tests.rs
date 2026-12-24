@@ -2338,3 +2338,60 @@ async fn block_order_a_thrown_away_reply_frees_its_id() {
     );
     assert_eq!(seen[3]["kind"], "text");
 }
+
+/// A restart cuts a reply that is being streamed. Its blocks are withdrawn before the cut is
+/// recorded, and every reader is still told, once, to drop its words before it hears that the
+/// run waits: also one that didn't ask for the order of blocks.
+#[tokio::test]
+async fn block_order_a_cut_reply_is_taken_back_from_every_reader() {
+    let (f, owner) = antigravity().await;
+    f.runner.set_resume_after_restart(true);
+    let mut opted = ordered(&f, &owner, json!({"block_order": true})).await;
+    let mut plain = ordered(&f, &owner, json!({})).await;
+    let words = vec![started(0, "text", "0"), piece("text_delta", "0", "Half")];
+    ingest(&f, &owner, words).await;
+    for reader in [&mut opted, &mut plain] {
+        let seen = events(&f, reader);
+        assert!(seen.iter().any(|event| event["type"] == "text_delta"));
+    }
+    f.runner
+        .seal_session_restart(&owner.session_ref().unwrap(), "host_exited")
+        .await
+        .unwrap();
+    for (reader, name) in [(&mut opted, "ordered"), (&mut plain, "plain")] {
+        let seen = events(&f, reader);
+        let types: Vec<_> = seen.iter().map(|event| &event["type"]).collect();
+        assert_eq!(types, ["display_reset", "run_status"], "{name}: {seen:?}");
+        assert_eq!(seen[1]["awaits"]["reason"], "restart", "{name}");
+    }
+}
+
+/// The reply a restart cut is left out of the chat by its id, also when its blocks were
+/// withdrawn first. Claude Code's host leaves out nothing of it by itself.
+#[tokio::test]
+async fn block_order_a_cut_reply_goes_on_the_list_of_left_out_messages() {
+    use crate::runner::host::{CLAUDE_CODE, OPENCODE2, PI};
+    for harness in [CLAUDE_CODE, OPENCODE2, PI] {
+        for block_order in [false, true] {
+            let (f, owner) = ready(harness).await;
+            let reference = owner.session_ref().unwrap();
+            f.runner.set_resume_after_restart(true);
+            set_block_order(&f, block_order);
+            activate_run(&f, &reference);
+            let words = vec![
+                block_started(BlockMessage::Mid(REPLY), 0, "text", None),
+                text(0, "Half"),
+            ];
+            ingest(&f, &owner, words).await;
+            f.runner
+                .seal_session_restart(&reference, "host_exited")
+                .await
+                .unwrap();
+            let left_out = f.runner.excluded_host_messages(&reference).unwrap();
+            assert!(
+                left_out.contains(REPLY),
+                "{harness}, block order {block_order}: {left_out:?}"
+            );
+        }
+    }
+}

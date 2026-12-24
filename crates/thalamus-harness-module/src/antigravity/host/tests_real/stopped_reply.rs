@@ -198,16 +198,19 @@ async fn real_antigravity_a_stopped_reply_is_neither_shown_nor_sent() {
 #[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_a_stopped_reply_found_after_a_restart_is_left_out() {
     let rig = Rig::new();
-    let mut module = rig.start().await;
     let binding = rig.binding();
-    let run = module.start_run(&binding, "stop", "ANTIGRAVITY_HOLD").await;
+    let life = restart::Life::start(&rig, None).await;
+    let run = life
+        .module
+        .start_run(&binding, "stop", "ANTIGRAVITY_HOLD")
+        .await;
     held(&rig).await;
-    // The stop is recorded, and the module goes before the agent hears of it.
-    module
+    // The stop is recorded, and the module dies before the agent hears of it.
+    life.module
         .runner
         .request_stop_for_test(&binding.session_ref().unwrap(), run.as_str().unwrap());
-    module.stop().await;
-    module = rig.start().await;
+    let life = life.cut(&rig, &binding, restart::How::Crash, None).await;
+    let module = &life.module;
     let from = rig.requests().len();
     let next = module
         .start_run(&binding, "next", "ANTIGRAVITY_another way")
@@ -227,7 +230,7 @@ async fn real_antigravity_a_stopped_reply_found_after_a_restart_is_left_out() {
     for request in planners_from(&rig, from) {
         assert_unmentioned(&request["contents"].to_string());
     }
-    module.stop().await;
+    life.stop().await;
 }
 
 /// A chat with a stopped reply that a version before the rule stored: it stays, and later

@@ -260,20 +260,27 @@ impl Runner {
                     .filter(|(mid, evidence)| select(mid, evidence))
                     .map(|(mid, _)| mid.clone())
                     .collect();
+                let mut unstored = BTreeSet::new();
                 for mid in &abandoned {
                     if let Some(evidence) = pending.remove(mid) {
+                        if !evidence.is_stored() {
+                            unstored.insert(mid.clone());
+                        }
                         evidence.abandon(tx, mid)?;
                     }
                 }
                 tx.put_pending_displays(pending)?;
                 let display = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
-                Ok((abandoned, display))
+                Ok((abandoned, unstored, display))
             },
-            |(abandoned, mut display)| {
+            |(abandoned, unstored, mut display)| {
                 if let Some(state) = display.get_mut(session) {
                     state.withdraw_ordered(&abandoned);
                     for mid in &abandoned {
                         state.ordered.pending.remove(mid);
+                        if unstored.contains(mid) {
+                            state.note_withdrawn(mid);
+                        }
                         state.finish_legacy(mid);
                     }
                 }

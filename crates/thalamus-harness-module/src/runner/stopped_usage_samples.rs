@@ -70,13 +70,14 @@ pub(crate) fn record_stopped_reply(
         return;
     };
     for (name, page) in pages {
+        // A harness also names its own folders after the path, with dashes.
+        let path = scratch.to_string_lossy();
         let text = page
             .to_string()
-            .replace(&*scratch.to_string_lossy(), "/scratch");
-        assert!(
-            crate::runner::tests::private(&text).is_none(),
-            "personal data in {harness}-{name}"
-        );
+            .replace(&*path, "/scratch")
+            .replace(&path.replace('/', "-"), "-scratch");
+        let found = crate::runner::tests::private(&text);
+        assert_eq!(found, None, "personal data in {harness}-{name}");
         let page: Value = serde_json::from_str(&text).unwrap();
         write_sample(&dir, &format!("{harness}-{name}.json"), &page);
     }

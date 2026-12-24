@@ -121,7 +121,7 @@ async fn a_stopped_reply_has_no_place_in_the_window() {
     assert_eq!(*last, gone, "read before the runner knew of it");
     assert!(early.iter().any(|(_, mid, _)| *mid == left));
     assert_eq!(numbers(&rig).await, early[..early.len() - 1]);
-    rig.notice_pass().await;
+    rig.runner.compaction_notify(&rig.key).await.unwrap();
     let changes = transcript_changes(&rig.mc);
     assert_eq!(
         changes,
@@ -177,6 +177,12 @@ async fn a_moved_chat_keeps_its_numbers() {
                 run.state = "cancelled".into();
                 run.ended_at = Some(1);
                 tx.put_run(&run.run_id.clone(), &run)?;
+                // The rig's send never reaches a host, and a chat with an open send stays.
+                tx.tx.execute(
+                    "UPDATE harness_runner_send SET record=json_set(record,'$.state','accepted',
+                        '$.delivered',json('{\"as\":\"unknown\"}')) WHERE session_ref=?1",
+                    [&rig.key],
+                )?;
                 Ok(runner_snapshot::snapshot(tx.tx, &rig.key).unwrap())
             })
             .unwrap();

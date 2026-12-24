@@ -21,8 +21,8 @@ use crate::bridge::shim_v4::{Message, StepFacts};
 /// name for it before 0.10.70.
 pub(crate) const GROUP: &str = "stopped_reply";
 
-/// The sessions, by reference, whose stopped replies a test has stored as versions before
-/// this rule did.
+/// The sessions, by reference, whose stopped replies, and Claude Code's sentences about the
+/// stops, a test has stored as versions before this rule did.
 #[cfg(any(test, feature = "test-seams"))]
 pub static KEEPS_STOPPED_REPLIES: std::sync::Mutex<std::collections::BTreeSet<String>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
@@ -240,6 +240,10 @@ impl Runner {
         session_ref: &str,
         id: &str,
     ) -> Result<bool, &'static str> {
+        #[cfg(any(test, feature = "test-seams"))]
+        if KEEPS_STOPPED_REPLIES.lock().unwrap().contains(session_ref) {
+            return Ok(false);
+        }
         let _guard = self.bridge_lock(session_ref).await?;
         let now = self.now();
         self.store

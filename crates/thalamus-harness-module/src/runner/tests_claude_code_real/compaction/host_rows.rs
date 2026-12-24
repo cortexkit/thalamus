@@ -20,6 +20,13 @@ async fn real_claude_code_interrupt_compaction_facts_and_model_request_bytes() {
         managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
         let first = rig.turn(&binding, json!({"prompt": "[[script:plain]] before the stop", "send_id": "before", "model": model(), "plan": managed})).await;
         assert_eq!(first["state"], "completed", "{first}");
+        // A chat that was stopped under a version that still stored Claude Code's sentence
+        // about the stop. It keeps the sentence.
+        let reference = binding.session_ref().unwrap();
+        crate::runner::KEEPS_STOPPED_REPLIES
+            .lock()
+            .unwrap()
+            .insert(reference.clone());
         let run = rig
             .start_run(
                 &binding,
@@ -40,6 +47,10 @@ async fn real_claude_code_interrupt_compaction_facts_and_model_request_bytes() {
             )
             .await;
         assert_eq!(after["state"], "completed", "{after}");
+        crate::runner::KEEPS_STOPPED_REPLIES
+            .lock()
+            .unwrap()
+            .remove(&reference);
         let read = rig
             .call(
                 &binding,
@@ -69,7 +80,6 @@ async fn real_claude_code_interrupt_compaction_facts_and_model_request_bytes() {
         if declares {
             assert_eq!(compact["host_parts"], marked["host_parts"]);
             record(&rig, "claude-code-entries.json", &page);
-            let reference = binding.session_ref().unwrap();
             rig.runner.compaction_notify(&reference).await.unwrap();
             let calls = mc.calls_to("compaction.notice");
             let notice = calls

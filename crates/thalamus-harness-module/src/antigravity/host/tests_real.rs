@@ -1468,6 +1468,12 @@ async fn real_antigravity_resume_reseals_the_rewritten_newest_step() {
         "completed"
     );
     let reference = binding.session_ref().unwrap();
+    // A stopped reply is left out of the chat now. One that an earlier version stored stays,
+    // and is the newest step here.
+    crate::runner::KEEPS_STOPPED_REPLIES
+        .lock()
+        .unwrap()
+        .insert(reference.clone());
     let cut = module
         .start_run(&binding, "crash-case", "ANTIGRAVITY_HOLD")
         .await;
@@ -1549,6 +1555,10 @@ async fn real_antigravity_resume_reseals_the_rewritten_newest_step() {
         .unwrap()
         .unwrap();
     assert_eq!(old.mid, "step-3");
+    crate::runner::KEEPS_STOPPED_REPLIES
+        .lock()
+        .unwrap()
+        .remove(&reference);
     let unfinished_row = session.journal.point(3).unwrap().unwrap();
     assert!(partial(&unfinished_row));
     assert_eq!(old.entry_digest, super::turns::digest(&unfinished_row));
