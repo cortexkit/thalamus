@@ -376,9 +376,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c"
 
 [[package]]
+name = "broca-memory-relief"
+version = "0.4.282"
+source = "git+https://github.com/cortexkit/broca.git?rev=cb2333032a42752566426ef00591c72e246f7546#cb2333032a42752566426ef00591c72e246f7546"
+
+[[package]]
 name = "broca-neutral"
-version = "0.4.280"
-source = "git+https://github.com/cortexkit/broca.git?rev=d3045fd4859a53ed8dade9d3ec09b2486cba9c1e#d3045fd4859a53ed8dade9d3ec09b2486cba9c1e"
+version = "0.4.282"
+source = "git+https://github.com/cortexkit/broca.git?rev=cb2333032a42752566426ef00591c72e246f7546#cb2333032a42752566426ef00591c72e246f7546"
 dependencies = [
  "base64",
  "broca-protocol",
@@ -395,8 +400,8 @@ dependencies = [
 
 [[package]]
 name = "broca-owner-only"
-version = "0.4.280"
-source = "git+https://github.com/cortexkit/broca.git?rev=d3045fd4859a53ed8dade9d3ec09b2486cba9c1e#d3045fd4859a53ed8dade9d3ec09b2486cba9c1e"
+version = "0.4.282"
+source = "git+https://github.com/cortexkit/broca.git?rev=cb2333032a42752566426ef00591c72e246f7546#cb2333032a42752566426ef00591c72e246f7546"
 dependencies = [
  "subc-os",
  "windows-sys 0.61.2",
@@ -404,8 +409,8 @@ dependencies = [
 
 [[package]]
 name = "broca-protocol"
-version = "0.4.280"
-source = "git+https://github.com/cortexkit/broca.git?rev=d3045fd4859a53ed8dade9d3ec09b2486cba9c1e#d3045fd4859a53ed8dade9d3ec09b2486cba9c1e"
+version = "0.4.282"
+source = "git+https://github.com/cortexkit/broca.git?rev=cb2333032a42752566426ef00591c72e246f7546#cb2333032a42752566426ef00591c72e246f7546"
 dependencies = [
  "cortexkit-anthropic-policy",
  "cortexkit-bus-naming",
@@ -424,8 +429,8 @@ dependencies = [
 
 [[package]]
 name = "broca-records"
-version = "0.4.280"
-source = "git+https://github.com/cortexkit/broca.git?rev=d3045fd4859a53ed8dade9d3ec09b2486cba9c1e#d3045fd4859a53ed8dade9d3ec09b2486cba9c1e"
+version = "0.4.282"
+source = "git+https://github.com/cortexkit/broca.git?rev=cb2333032a42752566426ef00591c72e246f7546#cb2333032a42752566426ef00591c72e246f7546"
 dependencies = [
  "broca-owner-only",
  "broca-protocol",
@@ -436,9 +441,10 @@ dependencies = [
 
 [[package]]
 name = "broca-session-store"
-version = "0.4.280"
-source = "git+https://github.com/cortexkit/broca.git?rev=d3045fd4859a53ed8dade9d3ec09b2486cba9c1e#d3045fd4859a53ed8dade9d3ec09b2486cba9c1e"
+version = "0.4.282"
+source = "git+https://github.com/cortexkit/broca.git?rev=cb2333032a42752566426ef00591c72e246f7546#cb2333032a42752566426ef00591c72e246f7546"
 dependencies = [
+ "broca-memory-relief",
  "broca-owner-only",
  "broca-protocol",
  "broca-records",
@@ -1279,7 +1285,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -2083,7 +2089,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -2645,7 +2651,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -2945,7 +2951,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "52d1cfed4120b4d927bf7c0f86d2087a4a7d6027c906d9f9d525a80573b9be51"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -3175,7 +3181,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -3742,7 +3748,7 @@ checksum = "f2f6fb2847f6742cd76af783a2a2c49e9375d0a111c7bef6f71cd9e738c72d6e"
 dependencies = [
  "memoffset",
  "tempfile",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]

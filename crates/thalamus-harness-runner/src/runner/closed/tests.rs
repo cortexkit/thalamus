@@ -1192,6 +1192,7 @@ fn digest_covers_the_message_envelope_and_media() {
             )
             .with_tag(9)],
         ),
+        left_out: Default::default(),
         tag_base: Some(7),
         facts: json!({"sender":"example-module", "extra":{"a":1, "b":2}})
             .as_object()
@@ -1226,6 +1227,9 @@ fn digest_covers_the_message_envelope_and_media() {
     type Change = fn(&mut ClosedMessage);
     let mutations: &[(&str, Change)] = &[
         ("entry", |m| m.entry.parts[0].tag = Some(8)),
+        ("left_out", |m| {
+            m.left_out.insert("0".into());
+        }),
         ("tag_base", |m| m.tag_base = Some(8)),
         ("facts", |m| {
             m.facts.remove("sender");

@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use broca_neutral::{carries_results, tag_through, NeutralMessage, Row, RowMedium};
+use broca_neutral::{carries_results, served_entry, tag_through, NeutralMessage, Row, RowMedium};
 use broca_protocol::content::{ContentBlock, MediaRef, ToolOutput, ToolOutputPart};
 use broca_records::session_storage::StorageClass;
 use broca_session_store::imported_display::Member;
@@ -24,6 +24,7 @@ use broca_session_store::session::{
     CallLookup, PageDirection, PartError, PartRef, PartThrough, SealedPart as StoredPart,
     StoredEntry,
 };
+use cortexkit_role_compaction::read::Entry;
 use serde_json::Value;
 
 use crate::store::Files;
@@ -98,6 +99,14 @@ type MediaPlaces = HashMap<String, (u64, usize, Option<usize>)>;
 pub struct ClosedRow {
     pub closed: NeutralMessage,
     pub message: Value,
+}
+
+impl ClosedRow {
+    /// The entry as a compaction provider got it while the message was in use: without the
+    /// thinking that its harness showed beside it.
+    pub fn provider_entry(self) -> Entry {
+        served_entry(self.closed.entry, &self.closed.left_out)
+    }
 }
 
 /// A picture or file of a closed message.

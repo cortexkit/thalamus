@@ -76,7 +76,7 @@ use crate::neutral::serve::{before_window, page_ends_within, Before};
 use crate::neutral::views::WindowBase;
 use crate::runner::closed::read::Named;
 use crate::runner::harness_move::border::Border;
-use thalamus_harness_archive::Numbered;
+use thalamus_harness_archive::{ClosedRow, Numbered};
 
 /// How many entries an `after` read takes at most from the index at a time: one more
 /// than the read's own count, so the page knows whether another entry follows it, but
@@ -592,7 +592,7 @@ impl Runner {
                     .closed_named(session_ref, &border, Named::Mid(&border.mid))
                     .await
                     .map_err(NotRead::Sealed)?;
-                sealed.extend(newest.map(|row| row.closed.entry));
+                sealed.extend(newest.map(ClosedRow::provider_entry));
             }
             sealed.sort_by_key(|entry| entry.ordinal);
             sealed.dedup_by_key(|entry| entry.ordinal);
@@ -714,7 +714,7 @@ impl Runner {
         let named = async |named| {
             self.closed_named(session_ref, border, named)
                 .await
-                .map(|row| row.map(|row| row.closed.entry))
+                .map(|row| row.map(ClosedRow::provider_entry))
                 .map_err(NotRead::Sealed)
         };
         let mut sealed = Vec::new();
@@ -737,7 +737,7 @@ impl Runner {
                 for tag in closed {
                     let found = self.closed_tag(session_ref, border, tag).await;
                     match found.map_err(NotRead::Sealed)? {
-                        Numbered::Row(row) => sealed.push(row.closed.entry),
+                        Numbered::Row(row) => sealed.push(row.provider_entry()),
                         Numbered::Unknown => unknown.push(tag),
                         Numbered::Nothing => {}
                     }

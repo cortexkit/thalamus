@@ -151,6 +151,7 @@ fn row(ordinal: u64) -> ClosedMessage {
     };
     NeutralMessage {
         entry: Entry::new(ordinal, mid(ordinal), role, 500 + ordinal, parts),
+        left_out: Default::default(),
         tag_base: Some(ordinal - 1),
         facts,
         results,

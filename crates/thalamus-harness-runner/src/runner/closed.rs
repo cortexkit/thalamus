@@ -795,6 +795,7 @@ fn result_forms(forms: &[ResultForm]) -> Vec<Value> {
 pub fn closed_message_digest(message: &ClosedMessage) -> Result<String, Refusal> {
     let NeutralMessage {
         entry,
+        left_out,
         tag_base,
         facts,
         results,
@@ -823,6 +824,7 @@ pub fn closed_message_digest(message: &ClosedMessage) -> Result<String, Refusal>
         .map_err(|_| Refusal::transient("a closed message entry cannot be encoded"))?;
     let mut record = json!({
         "entry": entry,
+        "left_out": left_out,
         "tag_base": tag_base,
         "facts": facts,
         "results": results,

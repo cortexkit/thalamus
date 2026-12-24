@@ -60,6 +60,7 @@ fn message(
     facts.insert("written_at".into(), json!(1_300));
     NeutralMessage {
         entry: Entry::new(ordinal, format!("extra-{ordinal}"), role, 1_300, parts),
+        left_out: Default::default(),
         tag_base: Some(tag_base),
         facts,
         results: Vec::new(),

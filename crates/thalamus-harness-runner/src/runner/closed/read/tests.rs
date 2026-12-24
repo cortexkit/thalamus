@@ -97,6 +97,7 @@ fn a_closed_row_names_its_files_beside_the_message() {
     let row = |parts| ClosedRow {
         closed: thalamus_harness_archive::NeutralMessage {
             entry: Entry::new(1, "m-1", Role::User, 5, parts),
+            left_out: Default::default(),
             tag_base: Some(0),
             facts: Default::default(),
             results: Vec::new(),

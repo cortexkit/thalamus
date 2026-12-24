@@ -56,6 +56,7 @@ impl From<Message> for ClosedMessage {
         let result_forms = forms.collect();
         Self {
             entry: message.entry,
+            left_out: Default::default(),
             tag_base: Some(message.tag_base),
             facts: message.facts,
             results: places

@@ -12,6 +12,7 @@ fn message(ordinal: u64, role: &str, parts: Value, facts: Value) -> ClosedMessag
         "digest":"d","parts":parts});
     ClosedMessage {
         entry: serde_json::from_value(entry).unwrap(),
+        left_out: Default::default(),
         tag_base: Some(0),
         facts: facts.as_object().unwrap().clone(),
         results: Vec::new(),

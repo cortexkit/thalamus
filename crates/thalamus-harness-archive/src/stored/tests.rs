@@ -14,6 +14,7 @@ use crate::{NeutralMessage, ResultForm, ResultPlace};
 fn row(ordinal: u64, base: u64, role: Role, parts: Vec<Part>) -> ClosedMessage {
     NeutralMessage {
         entry: Entry::new(ordinal, format!("m{ordinal}-x"), role, 500 + ordinal, parts),
+        left_out: Default::default(),
         tag_base: Some(base),
         facts: Map::new(),
         results: Vec::new(),

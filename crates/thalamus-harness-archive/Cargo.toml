@@ -7,10 +7,10 @@ publish = false
 description = "A chat's closed messages, kept in Model Runner's sealed session format."
 
 [dependencies]
-broca-neutral = { git = "https://github.com/cortexkit/broca.git", rev = "d3045fd4859a53ed8dade9d3ec09b2486cba9c1e" }
-broca-protocol = { git = "https://github.com/cortexkit/broca.git", rev = "d3045fd4859a53ed8dade9d3ec09b2486cba9c1e" }
-broca-records = { git = "https://github.com/cortexkit/broca.git", rev = "d3045fd4859a53ed8dade9d3ec09b2486cba9c1e" }
-broca-session-store = { git = "https://github.com/cortexkit/broca.git", rev = "d3045fd4859a53ed8dade9d3ec09b2486cba9c1e" }
+broca-neutral = { git = "https://github.com/cortexkit/broca.git", rev = "cb2333032a42752566426ef00591c72e246f7546" }
+broca-protocol = { git = "https://github.com/cortexkit/broca.git", rev = "cb2333032a42752566426ef00591c72e246f7546" }
+broca-records = { git = "https://github.com/cortexkit/broca.git", rev = "cb2333032a42752566426ef00591c72e246f7546" }
+broca-session-store = { git = "https://github.com/cortexkit/broca.git", rev = "cb2333032a42752566426ef00591c72e246f7546" }
 cortexkit-compaction-view = { workspace = true }
 cortexkit-lease = "0.1.8"
 cortexkit-role-compaction = { workspace = true }

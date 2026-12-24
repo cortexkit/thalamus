@@ -101,6 +101,7 @@ pub(crate) fn decode(
     Ok(ClosedRow {
         closed: NeutralMessage {
             entry,
+            left_out: Default::default(),
             tag_base: Some(facts.tag_base),
             facts: served,
             results: Vec::new(),

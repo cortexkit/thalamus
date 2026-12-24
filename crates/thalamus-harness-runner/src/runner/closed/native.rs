@@ -387,6 +387,7 @@ impl<'a> Rows<'a> {
             }
             let message = NeutralMessage {
                 entry,
+                left_out: Default::default(),
                 tag_base: Some(tag_base),
                 facts,
                 results: places,
@@ -412,6 +413,7 @@ impl<'a> Rows<'a> {
         let forms = result_forms(&entry, &cuts);
         let mut message = NeutralMessage {
             entry,
+            left_out: Default::default(),
             tag_base: Some(tag_base),
             facts,
             results: places,
@@ -556,10 +558,14 @@ fn reasoning_beside(
 
 /// Put `reasoning` among the parts of `message`, as ordinary reasoning without a signature. The
 /// sealed form and the move package both have a place for it, and no request is made from either.
+/// The message names these parts as left out of it, so a compaction provider gets the entry
+/// that it got while the message was in use.
 fn stand_in_place(message: &mut ClosedMessage, reasoning: Vec<DisplayReasoning>, purpose: Purpose) {
     if reasoning.is_empty() {
         return;
     }
+    let shown = reasoning.iter().map(|block| block.part.to_string());
+    message.left_out.extend(shown);
     let entry = &mut message.entry;
     entry.parts = DisplayReasoning::merge(&entry.parts, &reasoning, |block| {
         let body = PartBody::Reasoning {

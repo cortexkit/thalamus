@@ -369,7 +369,7 @@ impl Runner {
                     border,
                     Span::From(from),
                     (limit, usize::MAX),
-                    |row| Ok(Some((0, row.closed.entry))),
+                    |row| Ok(Some((0, row.provider_entry()))),
                 )
                 .await?;
             entries.extend(read);

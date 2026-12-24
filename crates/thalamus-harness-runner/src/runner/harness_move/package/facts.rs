@@ -323,6 +323,7 @@ fn without_media(source: &ClosedMessage) -> ClosedMessage {
     }
     NeutralMessage {
         entry,
+        left_out: Default::default(),
         tag_base: source.tag_base,
         facts,
         results,
@@ -428,6 +429,7 @@ mod tests {
             "parts":parts});
         let message = NeutralMessage {
             entry: serde_json::from_value(entry).unwrap(),
+            left_out: Default::default(),
             tag_base: Some(0),
             facts: facts.as_object().unwrap().clone(),
             results: Vec::new(),

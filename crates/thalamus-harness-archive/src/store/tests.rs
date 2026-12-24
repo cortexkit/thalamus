@@ -75,6 +75,7 @@ fn message(ordinal: u64) -> ClosedMessage {
     NeutralMessage {
         entry,
         // Numbers that are lost can have been any of the turn's.
+        left_out: Default::default(),
         tag_base: Some(if lost { before + 4 } else { tag_base }),
         facts,
         results,

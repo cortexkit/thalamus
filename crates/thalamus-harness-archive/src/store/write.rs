@@ -268,6 +268,7 @@ impl Writer {
             imported_messages: manifest.len() as u64,
             dropped_system_messages: 0,
             sealed_move: None,
+            move_id: None,
         };
         let new_ids: Vec<_> = rows.iter().map(|row| row.facts.mid.clone()).collect();
         // The map names what is written and nothing else, so a stop between two pages never
