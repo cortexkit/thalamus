@@ -546,6 +546,6 @@ fn a_run_that_fails_logs_why() {
     let line = log
         .lines()
         .find(|line| line.contains("module_run_failed"))
-        .unwrap_or_else(|| panic!("{log}"));
+        .unwrap_or_else(|| panic!("{log}\n{output:?}"));
     assert!(line.contains("error="), "{line}");
 }

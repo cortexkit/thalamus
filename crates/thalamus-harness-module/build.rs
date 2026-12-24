@@ -38,6 +38,11 @@ fn main() {
         .unwrap_or(&manifest_dir);
     let dot_git = root.join(".git");
     println!("cargo:rerun-if-changed=build.rs");
+    // Windows gives a program's first thread 1 MiB of stack where macOS and Linux give 8. The
+    // module's start runs on that thread and needs more than 1 MiB without optimization.
+    if std::env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|env| env == "msvc") {
+        println!("cargo:rustc-link-arg-bins=/STACK:{}", 8 << 20);
+    }
     // Editing a tracked file does not rerun a build script by itself, so every path
     // that can turn a clean tree dirty is declared: the whole crates directory (an
     // edit in a sibling crate changes the workspace tree state) and the workspace manifests.
