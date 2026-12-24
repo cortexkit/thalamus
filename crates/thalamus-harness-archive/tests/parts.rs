@@ -512,6 +512,15 @@ async fn model_runners_part_is_read_from_a_folder_that_cant_be_written() {
     assert_eq!(question.facts["client_message_id"], "from-the-app");
     assert_eq!(question.facts["run"]["final"], false);
     assert_eq!(turn[3].closed.facts["run"]["final"], true);
+    // Only the chat's next message says whether the part's last one ended its run.
+    let last = rows.last().unwrap();
+    let run = last.open_run().expect("the last message's run").to_owned();
+    for (next, ended) in [(None, true), (Some("another"), true), (Some(&*run), false)] {
+        let mut last = last.clone();
+        last.set_next_run(next);
+        assert_eq!(last.closed.facts["run"]["final"], ended, "{next:?}");
+        assert_eq!(last.open_run(), None);
+    }
     assert_eq!(calling.facts["completed_at"], 1_006);
     assert_eq!(calling.facts["tool_calls"][0]["call_carrier"], "broca");
     let tags: Vec<_> = calling.entry.parts.iter().map(|part| part.tag).collect();

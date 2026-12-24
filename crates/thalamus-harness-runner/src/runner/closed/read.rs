@@ -274,8 +274,12 @@ impl Runner {
             if !forward {
                 rows.reverse();
             }
-            for row in rows {
+            for mut row in rows {
                 let ordinal = row.closed.entry.ordinal;
+                if row.open_run().is_some() {
+                    let next = self.run_after(session_ref, border, ordinal).await?;
+                    row.set_next_run(next.as_deref());
+                }
                 let row = match keep(row) {
                     // The page ends before a message that no page can hold. Only a read that starts
                     // at that message is refused.
@@ -303,6 +307,36 @@ impl Runner {
             kept.reverse();
         }
         Ok((kept, first, next))
+    }
+
+    /// The run of the message after closed message `ordinal`: from the next part, or after the
+    /// border from what the change of harness brought along. A message that the chat got
+    /// after the change belongs to a later run in any case.
+    async fn run_after(
+        &self,
+        session_ref: &str,
+        border: &SealedThrough,
+        ordinal: u64,
+    ) -> Result<Option<String>, Refusal> {
+        let next = ordinal + 1;
+        if next <= border.ordinal {
+            let (reader, _, through) = self.closed_reader(session_ref, border, next).await?;
+            let rows = blocking(move || async move { reader.rows(next, 1).await })
+                .await
+                .map_err(|error| unreadable(through, &error))?;
+            let run = rows.first().and_then(|row| row.closed.facts.get("run"));
+            return Ok(run
+                .and_then(|run| run["run_id"].as_str())
+                .map(str::to_owned));
+        }
+        let Some(session) = self.session(session_ref)? else {
+            return Ok(None);
+        };
+        let moved = self.store.read(session_ref, |tx| {
+            tx.moved_messages_at(&session.lineage, &[next])
+        })?;
+        let beside = moved.into_values().next().and_then(|moved| moved.beside);
+        Ok(beside.and_then(|beside| Some(beside.facts.run?.run_id)))
     }
 
     /// A page of closed rows. Messages that were never listed are left out, so it can

@@ -286,12 +286,14 @@ fn display_facts(
     add(&mut served, "completed_at", completed_at(stored, facts));
     let run_of = |entry: &StoredEntry| entry.state.facts.as_ref()?.run_id.clone();
     if let Some(run) = facts.run_id.as_deref() {
+        let mut attributed = json!({"run_id": run, "episode": run});
         // A run's messages stand together, so its last one is the one the next doesn't share.
-        let last = next.is_some_and(|next| run_of(next).as_deref() != Some(run));
-        served.insert(
-            "run".into(),
-            json!({"run_id": run, "episode": run, "final": last}),
-        );
+        // The part's last message has no next one here: `final` stays out, and whoever knows
+        // the chat's next message adds it ([`super::ClosedRow::set_next_run`]).
+        if let Some(next) = next {
+            attributed["final"] = json!(run_of(next).as_deref() != Some(run));
+        }
+        served.insert("run".into(), attributed);
     }
     if let Some(mode) = facts.delivery_mode.as_deref() {
         served.insert("delivered_as".into(), json!({"mode": mode}));

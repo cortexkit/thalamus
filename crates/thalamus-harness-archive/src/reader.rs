@@ -102,6 +102,22 @@ pub struct ClosedRow {
 }
 
 impl ClosedRow {
+    /// The run of this message, when it isn't known here whether the message is the run's last
+    /// one: it stands at the end of a part that Model Runner wrote.
+    pub fn open_run(&self) -> Option<&str> {
+        let run = self.closed.facts.get("run")?;
+        run.get("final").map_or(run["run_id"].as_str(), |_| None)
+    }
+
+    /// Say whether the message is the last one of its run, by the run of the chat's next
+    /// message. `None` when there is no next message, or one outside any run.
+    pub fn set_next_run(&mut self, next: Option<&str>) {
+        let Some(last) = self.open_run().map(|run| Some(run) != next) else {
+            return;
+        };
+        self.closed.facts["run"]["final"] = Value::Bool(last);
+    }
+
     /// The entry as a compaction provider got it while the message was in use: without the
     /// thinking that its harness showed beside it.
     pub fn provider_entry(self) -> Entry {
