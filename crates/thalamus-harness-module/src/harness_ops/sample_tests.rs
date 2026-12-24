@@ -16,17 +16,18 @@ const INSTALL: &str = "harness.install";
 const REMOVE: &str = "harness.remove";
 
 #[derive(Default)]
-struct Capture(BTreeMap<String, String>);
+pub(super) struct Capture(BTreeMap<String, String>);
 
 impl Capture {
-    fn body(&mut self, case: &str, kind: &str, body: &Value) {
+    pub(super) fn body(&mut self, case: &str, kind: &str, body: &Value) {
         let name = format!("{case}.{kind}.json");
         let bytes = serde_json::to_string_pretty(body).unwrap() + "\n";
         assert!(self.0.insert(name, bytes).is_none(), "duplicate {case}");
     }
 
-    fn finish(self) {
-        if let Some(output) = std::env::var_os(OUTPUT) {
+    /// Compare with the pinned set `vectors`, or write a new one where `output` says.
+    pub(super) fn finish(self, vectors: &str, output: &str) {
+        if let Some(output) = std::env::var_os(output) {
             let output = Path::new(&output);
             // Write only to a new directory, never over a pinned sample set.
             fs::create_dir(output).unwrap();
@@ -36,7 +37,7 @@ impl Capture {
             return;
         }
 
-        let pinned = Path::new(env!("CARGO_MANIFEST_DIR")).join(VECTORS);
+        let pinned = Path::new(env!("CARGO_MANIFEST_DIR")).join(vectors);
         for (name, body) in &self.0 {
             let recorded = fs::read_to_string(pinned.join(name))
                 .unwrap_or_else(|why| panic!("cannot read sample {name}: {why}"));
@@ -126,7 +127,7 @@ fn remap_paths(value: &mut Value, from: &str) {
     }
 }
 
-fn list(url: &str) -> Value {
+pub(super) fn list(url: &str) -> Value {
     let document: Value = serde_json::from_str(include_str!(
         "../../tests/fixtures/harness-versions/document.json"
     ))
@@ -633,5 +634,5 @@ async fn harness_management_install_vectors_match_recorded_wire_bodies() {
     record_remove(&mut capture, &daemon).await;
     record_opencode_failure(&mut capture, &daemon).await;
     record_opencode(&mut capture, &daemon).await;
-    capture.finish();
+    capture.finish(VECTORS, OUTPUT);
 }

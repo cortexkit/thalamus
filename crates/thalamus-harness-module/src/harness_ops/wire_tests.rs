@@ -9,6 +9,8 @@ use subc_protocol::{
 };
 use tokio::net::TcpListener;
 
+#[path = "phone_tests.rs"]
+mod phones;
 #[path = "sample_tests.rs"]
 mod samples;
 
@@ -23,17 +25,16 @@ fn running<'a>(daemon: &'a Daemon, rig: &Rig) -> (Control<'a>, DuplexStream) {
 }
 
 async fn bind(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), principal: Principal) {
-    send(
-        stream,
-        FrameType::Request,
-        1,
-        json!({
-            "op":"route.bind", "route_channel":CHANNEL, "epoch":EPOCH, "principal":principal,
-            "identity":{"harness":"claude-code","session":""},
-            "target":{"kind":"management_surface","module_id":MODULE_ID},
-        }),
-    )
-    .await;
+    let body = json!({
+        "op":"route.bind", "route_channel":CHANNEL, "epoch":EPOCH, "principal":principal,
+        "identity":{"harness":"claude-code","session":""},
+        "target":{"kind":"management_surface","module_id":MODULE_ID},
+    });
+    bind_as(stream, body).await;
+}
+
+async fn bind_as(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), body: Value) {
+    send(stream, FrameType::Request, 1, body).await;
     let reply = receive(stream).await;
     assert_eq!(
         (reply.header.ty, reply.header.corr),

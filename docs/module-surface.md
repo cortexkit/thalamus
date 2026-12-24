@@ -680,6 +680,13 @@ request before doing any work. From a terminal or other plain connection:
 | `harness.install`, `harness.remove` | Ask: from a terminal the person must approve the prompt each time, at every level. CortexKit's own desktop and phone apps, which the daemon recognizes, may confirm it themselves. At Locked, the daemon refuses these operations from a terminal without prompting. |
 | `harness_move.translate`, `scenario.copy` | Routine: the daemon can approve without a prompt at Open. At Balanced and Locked, the person must approve the prompt. |
 
+`harness.status` and `harness.install` also answer a paired phone that proved, on its
+connection, that it runs the released app. Subconscious stamps who opened a route and that
+proof (`peer-build/v1`), so nothing a phone sends counts for it. The person confirms an
+install on the phone, as the computer's safety level says: with a tap, or with "Verify it's
+you". `harness.remove` stays with the computer, and every other paired device or app gets
+`caller_forbidden`.
+
 At most one question for each operation, and four in all, wait for the person at a time. A
 further request is refused `busy`, and its message says which question to answer first.
 

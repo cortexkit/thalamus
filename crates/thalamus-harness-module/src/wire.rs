@@ -33,6 +33,7 @@ mod diagnostics_findings;
 #[cfg(test)]
 pub(crate) mod move_samples;
 mod operator_confirm;
+mod paired_phone;
 #[cfg(test)]
 mod retention_apply_tests;
 mod upgrade;
@@ -103,6 +104,9 @@ pub(crate) fn manifest_with_harnesses(
                 cortexkit_role_compaction::COMPACTION_RUNNER_PROVIDES.into(),
                 cortexkit_role_agent_data::PROVIDES.into(),
                 crate::doctor::PROVIDES.into(),
+                // Asks the daemon to say on a phone's route whether that phone proved that it
+                // runs the released app (`paired_phone`).
+                subc_protocol::peer::PEER_BUILD_CAPABILITY.into(),
             ],
             requires: vec![],
             must_never_reach: vec![],
@@ -268,9 +272,9 @@ pub(crate) fn manifest_with_harnesses(
         .expect("harness move reset has a declared operation and a valid title")
         .operation_title(crate::scenario_copy::OPERATION, "Copy an OpenCode chat")
         .expect("scenario copying has a declared operation and a valid title")
-        .operation_title(harness_ops::STATUS, "Read harness status")
+        .operation_title(harness_ops::STATUS, "See which agent programs are installed")
         .expect("harness status has a declared operation and a valid title")
-        .operation_title(harness_ops::INSTALL, "Install a harness")
+        .operation_title(harness_ops::INSTALL, "Install an agent program")
         .expect("harness install has a declared operation and a valid title")
         .operation_title(harness_ops::REMOVE, "Remove a private harness")
         .expect("harness removal has a declared operation and a valid title")
@@ -2612,6 +2616,8 @@ async fn serve_control<R: AsyncRead + Unpin>(
     let mut runner_jobs = tokio::task::JoinSet::new();
     let confirmations = Arc::new(operator_confirm::Confirmations::default());
     let mut routes = std::collections::BTreeMap::<(u16, u32), RouteBinding>::new();
+    // The routes of paired phones; an entry counts only while `routes` still has its route.
+    let mut phones = std::collections::BTreeSet::<(u16, u32)>::new();
     // The role versions each route's consumer declared at route.bind, kept beside
     // `routes` under the same key.
     let mut role_versions =
@@ -2789,6 +2795,10 @@ async fn serve_control<R: AsyncRead + Unpin>(
                                             role_versions.retain(|(bound_channel, _), _| {
                                                 *bound_channel != channel
                                             });
+                                            phones.retain(|(bound_channel, _)| *bound_channel != channel);
+                                            if paired_phone::proven(&body) {
+                                                phones.insert((channel, epoch));
+                                            }
                                             if let Ok(versions) = serde_json::from_value(
                                                 body["role_versions"].clone(),
                                             ) {
@@ -3300,7 +3310,12 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         .flatten()
                     {
                         let op = request.op.name();
-                        if let Err((code, message)) = admit_operator_management(op, binding.as_ref()) {
+                        let phone = binding.is_some()
+                            && phones.contains(&(frame.header.channel, frame.header.epoch))
+                            && paired_phone::may_ask(op);
+                        if let Err((code, message)) = admit_operator_management(op, binding.as_ref()).or_else(|refused| {
+                            phone.then_some(()).ok_or(refused)
+                        }) {
                             send(tx, error(&frame, code, &message)?).await?;
                             continue;
                         }

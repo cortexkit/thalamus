@@ -18,6 +18,7 @@ fn the_manifest_is_the_union_of_every_hosted_harness() {
         cortexkit_role_compaction::COMPACTION_RUNNER_PROVIDES,
         cortexkit_role_agent_data::PROVIDES,
         "doctor/v1",
+        subc_protocol::peer::PEER_BUILD_CAPABILITY,
     ];
     assert_eq!(
         manifest["capabilities"]["provides"],
