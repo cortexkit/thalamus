@@ -71,6 +71,7 @@ LOCAL_HOST_BINARY = {
     # program, then replaced by the person's own copy and removed.
     "thalamus-harness-module antigravity::host::tests_real::installed::real_antigravity_chat_goes_on_once_it_is_installed_updated_and_removed",
     "thalamus-harness-module antigravity::host::tests_real::plain_feed::real_antigravity_takes_an_automatic_message_as_a_notice",
+    "thalamus-harness-module antigravity::host::tests_real::process_tree::real_antigravity_leaves_no_process_behind",
     "thalamus-harness-module antigravity::host::tests_real::cancelled_call::real_antigravity_goes_on_after_a_turn_stopped_during_a_call",
     "thalamus-harness-module antigravity::host::tests_real::steers::real_antigravity_a_steered_reminder_reads_as_its_modules_notice",
     "thalamus-harness-module antigravity::host::tests_real::steers::real_antigravity_a_steer_that_expired_during_the_tool_call_never_goes_in",

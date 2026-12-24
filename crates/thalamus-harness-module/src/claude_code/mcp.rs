@@ -544,13 +544,13 @@ impl Server {
     }
 
     /// For tests: while `held`, every `tools/list` answer waits; releasing answers them.
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", windows)))]
     pub(crate) fn hold_tool_lists(&self, held: bool) {
         self.list_hold.held.send_replace(held);
     }
 
     /// For tests: how many `tools/list` requests were held so far.
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", windows)))]
     pub(crate) fn held_tool_lists(&self) -> u64 {
         self.list_hold.waiting.load(Ordering::Acquire)
     }

@@ -34,7 +34,9 @@ const GONE_POLL: Duration = Duration::from_secs(1);
 pub(crate) struct Program {
     pub path: PathBuf,
     pub version: String,
-    /// The sign-in plugins installed with OpenCode; empty for every other harness.
+    /// The sign-in plugins installed with OpenCode; empty for every other harness. No host
+    /// starts an installed OpenCode yet.
+    #[allow(dead_code)]
     pub sign_ins: Vec<SignInPlugin>,
     /// Keeps Thalamus's own copy from being removed. Hold it until the process is proven
     /// gone; the person's copy has none.

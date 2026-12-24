@@ -1,4 +1,4 @@
-//! End-to-end tests for the pinned Linux agent. The only upstream is a local
+//! End-to-end tests for the pinned agent on Linux and Windows. The only upstream is a local
 //! Cloud Code stand-in; the process never receives a Google credential.
 
 use super::*;
@@ -19,7 +19,7 @@ mod call_identity;
 mod cancelled_call;
 mod compaction_resume;
 mod early_checkpoint;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod installed;
 mod kept_steps;
 mod made_up_turn;
@@ -30,6 +30,7 @@ mod pictures;
 mod plain_feed;
 mod plan_changes;
 mod pre_tool;
+mod process_tree;
 mod release_change;
 mod restart;
 mod side_questions;
@@ -160,7 +161,7 @@ impl Rig {
         let root = temp.path().canonicalize().unwrap();
         let out = root.join("upstream");
         std::fs::create_dir(&out).unwrap();
-        let child = Command::new("python3")
+        let child = Command::new(if cfg!(windows) { "python" } else { "python3" })
             .arg(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/../../probes/antigravity-linux/stand-in.py"

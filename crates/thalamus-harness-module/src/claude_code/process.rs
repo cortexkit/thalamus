@@ -152,7 +152,7 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 pub fn session_file(folder: &Path, project: &Path, session: uuid::Uuid) -> PathBuf {
     let project = project.to_string_lossy();
     #[cfg(windows)]
-    let project = windows_project_for_journal(&project);
+    let project = ordinary_windows_path(&project);
     config_dir(folder)
         .join("projects")
         .join(project_slug(&project))
@@ -160,19 +160,19 @@ pub fn session_file(folder: &Path, project: &Path, session: uuid::Uuid) -> PathB
 }
 
 #[cfg(any(test, windows))]
-fn windows_project_for_journal(project: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn ordinary_windows_path(path: &str) -> std::borrow::Cow<'_, str> {
     // Rust canonicalizes Windows paths to the verbatim spelling. Claude Code
     // names its journal from the ordinary drive or UNC spelling of the working directory.
-    if let Some(unc) = project.strip_prefix(r"\\?\UNC\") {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
         return format!(r"\\{unc}").into();
     }
-    let ordinary = project.strip_prefix(r"\\?\").filter(|path| {
+    let ordinary = path.strip_prefix(r"\\?\").filter(|path| {
         matches!(
             path.as_bytes(),
             [b'A'..=b'Z' | b'a'..=b'z', b':', b'\\', ..]
         )
     });
-    ordinary.unwrap_or(project).into()
+    ordinary.unwrap_or(path).into()
 }
 
 fn project_slug(project: &str) -> String {
@@ -1204,12 +1204,12 @@ pub(crate) mod tests {
             (r"C:\Work Folder\repo", "C--Work-Folder-repo"),
             (r"\\?\UNC\host\share\repo", "--host-share-repo"),
         ] {
-            assert_eq!(project_slug(&windows_project_for_journal(project)), slug);
+            assert_eq!(project_slug(&ordinary_windows_path(project)), slug);
         }
         let project = format!(r"C:\{}repo", "deep\\".repeat(45));
         let verbatim = format!(r"\\?\{project}");
         assert_eq!(
-            project_slug(&windows_project_for_journal(&verbatim)),
+            project_slug(&ordinary_windows_path(&verbatim)),
             project_slug(&project),
             "the prefix is removed before truncating and hashing long project names"
         );

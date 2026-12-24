@@ -384,9 +384,13 @@ fn check_planner_tool_parts(rig: &Rig) {
 
 /// Write `samples` as request and reply files with `readme` and their checksums.
 pub(super) fn write_samples(dir: &Path, readme: &str, samples: &[(&str, &Value, Value)]) {
-    let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+    let hostname = if cfg!(windows) {
+        std::env::var("COMPUTERNAME").unwrap()
+    } else {
+        std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap()
+    };
     let hostname = hostname.trim().to_ascii_lowercase();
-    assert!(!hostname.is_empty(), "the Linux recording host has no name");
+    assert!(!hostname.is_empty(), "the recording host has no name");
     std::fs::create_dir(dir).unwrap();
     let mut sums = String::new();
     let mut write = |name: &str, text: &str| {

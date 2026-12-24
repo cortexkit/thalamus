@@ -18,7 +18,7 @@ mod result_limits_tests;
 mod resume;
 mod run_start;
 mod steers;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", windows)))]
 mod tests_real;
 mod turns;
 

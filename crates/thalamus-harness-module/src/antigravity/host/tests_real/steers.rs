@@ -856,7 +856,11 @@ async fn real_antigravity_stop_between_cancel_and_prompt_ends_the_run() {
 async fn real_antigravity_a_left_steer_no_agent_takes_reads_not_delivered() {
     let mut rig = Rig::new();
     let agent = rig.root.join("agent");
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&rig.config.executable, &agent).unwrap();
+    // A link needs a privilege on Windows that a test may not have.
+    #[cfg(windows)]
+    std::fs::copy(&rig.config.executable, &agent).unwrap();
     rig.config.executable = agent.clone();
     let tools = hold_tools(&rig);
     let module = rig.start().await;
@@ -868,7 +872,8 @@ async fn real_antigravity_a_left_steer_no_agent_takes_reads_not_delivered() {
     steer(&module, &binding, "steer", FIRST).await;
     tools.add_permits(1);
     reached(&gate).await;
-    std::fs::remove_file(agent).unwrap();
+    // Windows moves a running program, but doesn't remove it.
+    std::fs::rename(&agent, rig.root.join("removed-agent")).unwrap();
     module
         .call(&binding, "run.cancel", json!({"run_id":run}))
         .await;

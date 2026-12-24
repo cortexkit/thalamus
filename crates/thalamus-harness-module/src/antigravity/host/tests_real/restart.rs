@@ -26,6 +26,26 @@ pub(super) enum How {
     Agent,
 }
 
+/// A running agent, to be ended from outside.
+struct Agent(
+    #[cfg(unix)] thalamus_harness::process_identity::OwnedProcess,
+    #[cfg(windows)] crate::claude_code::process::Child,
+);
+
+impl Agent {
+    /// Whether there was an agent left to end.
+    fn kill(&self) -> bool {
+        #[cfg(unix)]
+        return self.0.signal(9).unwrap_or(false);
+        // Closing the job's only handle ends its processes, as the module's own end does.
+        #[cfg(windows)]
+        {
+            self.0.clone().discard();
+            true
+        }
+    }
+}
+
 /// One life of the module, on a runtime of its own so that it can end without a word.
 pub(super) struct Life {
     pub module: Module,
@@ -69,29 +89,30 @@ impl Life {
         self.runtime.shutdown_background();
     }
 
-    async fn crash(self, binding: &Binding) {
+    pub async fn crash(self, binding: &Binding) {
         let agent = self.agent(binding).await;
         self.module.watcher.abort();
         drop(self.entered);
         self.runtime.shutdown_background();
         drop(self.module);
         // The dead module's process would have taken its children along.
-        let _ = agent.signal(9);
-        tokio::task::spawn_blocking(move || agent.reap())
+        let _ = agent.kill();
+        #[cfg(unix)]
+        tokio::task::spawn_blocking(move || agent.0.reap())
             .await
             .unwrap()
             .unwrap();
     }
 
-    async fn agent(&self, binding: &Binding) -> thalamus_harness::process_identity::OwnedProcess {
+    async fn agent(&self, binding: &Binding) -> Agent {
         let session = session_of(&self.module, binding);
         let live = session.live.lock().await.clone().expect("the agent runs");
         let process = live.process.lock().await;
-        process.as_ref().unwrap().outside()
+        Agent(process.as_ref().unwrap().outside())
     }
 
     async fn kill_agent(&self, binding: &Binding) {
-        assert!(self.agent(binding).await.signal(9).unwrap());
+        assert!(self.agent(binding).await.kill());
     }
 
     /// Cut the running turn, and answer the life of the module after it.

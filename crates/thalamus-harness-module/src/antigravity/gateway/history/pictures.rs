@@ -83,13 +83,13 @@ pub(super) async fn name(
 }
 
 fn name_uploads(item: &mut Value, idx: i64, mid: &str, ids: &[Option<String>], marks: &[Mark]) {
-    let mut place = 0;
-    for (part, id) in item["parts"]
+    for (place, (part, id)) in item["parts"]
         .as_array_mut()
         .into_iter()
         .flatten()
         .zip(ids)
         .filter(|(part, _)| part.get("inlineData").is_some())
+        .enumerate()
     {
         part[NAME] = json!({
             "mid": mid,
@@ -99,7 +99,6 @@ fn name_uploads(item: &mut Value, idx: i64, mid: &str, ids: &[Option<String>], m
             "place": place,
             "file": marks.get(place).and_then(|mark| mark.file.as_deref()),
         });
-        place += 1;
     }
 }
 

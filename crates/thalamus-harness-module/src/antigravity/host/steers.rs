@@ -179,7 +179,7 @@ impl Steers {
     }
 
     /// For tests: whether the turn keeps a steer that says `text`.
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", windows)))]
     pub fn keeps(&self, text: &str) -> bool {
         self.state().waiting.iter().any(|kept| kept.text == text)
     }
