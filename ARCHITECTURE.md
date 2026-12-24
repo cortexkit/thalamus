@@ -344,7 +344,8 @@ each such session the runner:
   the provider's child sessions (its summarizers) run on the session's own harness.
   Pi's summarizers run off the Pi host when they can: its Setup names another hosted
   harness that can start sessions, OpenCode 2 first, then any other in name order, or
-  else Pi itself when Pi can start sessions (`pi.hosted_heads` configured). If
+  else Pi itself when Pi can start sessions (`pi.hosted_heads` configured). Antigravity's
+  do the same, because each of its sessions is an agent process of its own. If
   no harness can, Setup names none and the runner logs a warning without refusing the
   session;
 - sends a **notice** after each durable change to the transcript, one at a time, with

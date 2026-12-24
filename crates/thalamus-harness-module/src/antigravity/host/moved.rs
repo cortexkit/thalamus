@@ -71,6 +71,7 @@ impl AntigravityHost {
         let surface = Surface {
             system: Self::moved_marker(id),
             tools: Vec::new(),
+            no_tools: false,
         };
         let reference = format!("antigravity-move:{id}");
         let (created, _, live) = self

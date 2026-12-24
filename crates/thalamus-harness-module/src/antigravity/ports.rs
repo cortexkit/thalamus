@@ -522,6 +522,36 @@ impl Compaction for HistoryPort {
             .await
     }
 
+    async fn output_limit(&self, session: &Session) -> Result<Option<u64>, String> {
+        let runner = self.runner.upgrade().ok_or("the runner isn't attached")?;
+        let limits = || {
+            let asked = runner.run_limits(&session.session_ref)?.max_output_tokens;
+            // `None` unless routing named a limit for the run.
+            let routed = runner.exact_output_limit(&session.session_ref, &session.run.run_id)?;
+            Ok(asked.into_iter().chain(routed).min())
+        };
+        limits().map_err(|refusal: crate::runner::Refusal| refusal.message)
+    }
+
+    async fn only_tools(&self, session: &Session) -> Result<Option<Vec<String>>, String> {
+        let runner = self.runner.upgrade().ok_or("the runner isn't attached")?;
+        let reference = &session.session_ref;
+        let limits = runner.run_limits(reference);
+        if !limits.map_err(|refusal| refusal.message)?.no_tools {
+            return Ok(None);
+        }
+        // The runner leaves the plan's tools out of this surface. What stays is the tool the
+        // running run hands in its structured output with, if it asked for one.
+        let surface = runner.surface_in_effect(reference).await;
+        let surface = surface.map_err(|refusal| refusal.message)?;
+        let names = surface["tools"].as_array().into_iter().flatten();
+        Ok(Some(
+            names
+                .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+                .collect(),
+        ))
+    }
+
     async fn left_out(
         &self,
         session: &Session,
@@ -794,3 +824,7 @@ impl Compaction for HistoryPort {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "ports/limits_tests.rs"]
+mod limits_tests;

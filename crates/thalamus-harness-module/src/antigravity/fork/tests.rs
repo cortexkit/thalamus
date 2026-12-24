@@ -231,14 +231,15 @@ async fn a_base_stays_where_it_was_taken_also_after_a_restart() {
     assert_eq!(refused.code, errors::FORK_BASE_UNAVAILABLE);
 }
 
-/// Only an answer that was whole and ended the turn joins the base.
+/// Only an answer that ended the turn joins the base. One that Google cut before its first
+/// word did not: the agent throws it away and asks again.
 #[tokio::test]
 async fn an_answer_that_is_unfinished_or_asks_for_a_tool_stays_out_of_the_base() {
     for (case, reply) in [
         ("a call", calls("mcp_thalamus_echo", json!({"text": "a"}))),
         (
-            "the output limit",
-            answer(&[json!({"text": "Half"})], "MAX_TOKENS"),
+            "the output limit while thinking",
+            answer(&[json!({"text": "Hm.", "thought": true})], "MAX_TOKENS"),
         ),
         ("a broken stream", cut("Half")),
     ] {
@@ -250,6 +251,21 @@ async fn an_answer_that_is_unfinished_or_asks_for_a_tool_stays_out_of_the_base()
         let sent = rig.google.requests().pop().unwrap();
         assert_eq!(appended(&base, &sent), json!([user("Q?")]), "{case}");
     }
+}
+
+/// The agent keeps an answer cut at Google's output limit once it has words, and repeats it in
+/// its next request. So does a side question.
+#[tokio::test]
+async fn an_answer_cut_at_the_output_limit_joins_the_base() {
+    let rig = Rig::new().await;
+    let base = rig
+        .turn(answer(&[json!({"text": "Half"})], "MAX_TOKENS"))
+        .await;
+    let fork = rig.prepare().await.unwrap();
+    rig.google.will([says("Yes.")]);
+    rig.ask(&fork, "ask-1", "Q?").await.unwrap();
+    let sent = rig.google.requests().pop().unwrap();
+    assert_eq!(appended(&base, &sent), json!([model("Half"), user("Q?")]));
 }
 
 /// A fork prepared while the chat's answer is still coming goes without it, also when the

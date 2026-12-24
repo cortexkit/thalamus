@@ -53,6 +53,8 @@ struct AnswerText {
     held: String,
     /// Whether nothing of the reply's text was let through yet.
     from_start: bool,
+    /// Whether what was let through says or calls anything. Thinking doesn't count.
+    says: bool,
 }
 
 impl AnswerText {
@@ -60,6 +62,7 @@ impl AnswerText {
         Self {
             held: String::new(),
             from_start: true,
+            says: false,
         }
     }
 
@@ -133,6 +136,10 @@ impl AnswerText {
             }
             candidate["finishReason"] = "STOP".into();
         }
+        self.says |= parts.iter().any(|part| {
+            let text = part["text"].as_str().filter(|_| part["thought"] != true);
+            part["functionCall"].is_object() || text.is_some_and(|text| !text.trim().is_empty())
+        });
         let sends = finish || cut || had == 0 || !parts.is_empty();
         candidate["content"]["parts"] = parts.into();
         (sends, cut)
@@ -149,9 +156,15 @@ fn is_answer_text(part: &Value) -> bool {
 /// `prompt_cap`, the usage the agent reads reports at most that many prompt tokens; the
 /// observer sees the upstream's own counts. A reply ends where the model makes up the next
 /// message ([`AnswerText`]), and `cut` is told so.
+///
+/// The agent throws away a reply that Google ended at its output limit, and asks again. With
+/// `keeps_cut`, a reply that says something reaches it as one that ended normally, so it keeps
+/// the words and runs a call that came whole. The observer sees Google's own reason. A reply
+/// cut before its first word is the agent's to deal with.
 pub(super) fn relay(
     body: Body,
     prompt_cap: Option<u64>,
+    keeps_cut: bool,
     observe: impl FnMut(&Value, bool) + Send + 'static,
     on_cut: impl Fn() + Send + 'static,
 ) -> Body {
@@ -177,6 +190,9 @@ pub(super) fn relay(
             if !sends {
                 continue;
             }
+            if keeps_cut && text.says {
+                end_normally(&mut response);
+            }
             if let Some(cap) = prompt_cap {
                 capped(&mut response, cap);
             }
@@ -196,6 +212,15 @@ fn finishes(response: &Value) -> bool {
             .iter()
             .any(|candidate| candidate["finishReason"].is_string())
     })
+}
+
+/// Name the output limit as no reason for the end of the reply.
+fn end_normally(response: &mut Value) {
+    if let Some(reason) = response.pointer_mut("/candidates/0/finishReason") {
+        if reason == "MAX_TOKENS" {
+            *reason = "STOP".into();
+        }
+    }
 }
 
 /// Read a reply to its end here instead of relaying it, showing `observe` each event.
@@ -308,6 +333,7 @@ mod answer_tests {
         let body = relay(
             body,
             None,
+            true,
             move |_, finish| *done.lock().unwrap() |= finish,
             move || *told.lock().unwrap() += 1,
         );
@@ -319,7 +345,8 @@ mod answer_tests {
             };
             let event: Value = serde_json::from_str(event).unwrap();
             let candidate = &event["candidates"][0];
-            for part in candidate["content"]["parts"].as_array().unwrap() {
+            let sent = candidate["content"]["parts"].as_array();
+            for part in sent.into_iter().flatten() {
                 match parts.last_mut() {
                     Some(last) if is_answer_text(last) && is_answer_text(part) => {
                         let text = [last, part].map(|p| p["text"].as_str().unwrap().to_owned());
@@ -385,6 +412,54 @@ mod answer_tests {
         let (parts, reason, cuts) = read(&[event(together, Some("STOP"))]).await;
         assert_eq!(parts, [json!({"text": "§45833§ sent"})]);
         assert_eq!((reason, cuts), (json!("STOP"), 1));
+    }
+
+    /// The agent throws away a reply that ends for Google's output limit. One that says or
+    /// calls something reaches it as ended, in whichever event its words came; one of
+    /// thinking alone, and one that ended for another reason, as Google sent it.
+    #[tokio::test]
+    async fn a_reply_cut_at_the_output_limit_ends_normally_once_it_says_something() {
+        let text = |text: &str| json!([{ "text": text }]);
+        let call = json!([{"functionCall": {"name": "bash", "args": {}}}]);
+        let thought = json!([{"thought": true, "text": "Hm."}]);
+        let end = |reason: &str| json!({"candidates": [{"finishReason": reason}]});
+        for (events, reason) in [
+            (vec![event(text("Half"), None), end("MAX_TOKENS")], "STOP"),
+            (vec![event(text("Half"), Some("MAX_TOKENS"))], "STOP"),
+            // Held back until the end, since it could have opened a made-up message.
+            (vec![event(text("user"), None), end("MAX_TOKENS")], "STOP"),
+            (vec![event(call, None), end("MAX_TOKENS")], "STOP"),
+            (
+                vec![event(thought.clone(), None), end("MAX_TOKENS")],
+                "MAX_TOKENS",
+            ),
+            (
+                vec![event(text("\n"), None), end("MAX_TOKENS")],
+                "MAX_TOKENS",
+            ),
+            (vec![end("MAX_TOKENS")], "MAX_TOKENS"),
+            (vec![event(text("Half"), None), end("SAFETY")], "SAFETY"),
+        ] {
+            let (_, read, cuts) = read(&events).await;
+            assert_eq!((read, cuts), (json!(reason), 0), "{events:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_observer_sees_google_s_own_reason_for_a_cut_reply() {
+        let sent = event(json!([{"text": "Half"}]), Some("MAX_TOKENS"));
+        let body = http_body_util::Full::new(Bytes::from(format!(
+            "data: {}\n\n",
+            json!({ "response": sent })
+        )))
+        .map_err(|never| match never {})
+        .boxed_unsync();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let told = seen.clone();
+        let observe = move |event: &Value, _| told.lock().unwrap().push(event.clone());
+        let relayed = relay(body, None, true, observe, || ());
+        relayed.collect().await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), [sent]);
     }
 
     #[test]

@@ -1260,6 +1260,22 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     // The tool server refuses the calls of the run's last allowed step unrun, and the
     // gateway keeps the request that would follow them, so the run ends `max_steps`.
     groups::MAX_STEPS,
+    // The gateway lowers each planner request's output limit to the run's, or to routing's for
+    // the run's account, never above the agent's own. A reply Google ends at the limit reaches
+    // the agent as one that ended normally, since the agent throws away any other; the run
+    // says `finish: "length"` from Google's reason (`antigravity::gateway::stream`).
+    groups::MAX_OUTPUT_TOKENS,
+    // The agent declares three tools of its own in every request. The gateway takes them out
+    // of every request of a session started with `tools: []`, its tool server lists none to
+    // the agent, and a call the model makes anyway is refused unrun. A run that asks for
+    // `submit_tool` output is offered `submit_result` alone, as on OpenCode 2 and Claude Code.
+    groups::NO_TOOLS,
+    // The runner reads the tag from the run's final step as the agent stored it: the model's
+    // own words, without the numbers and notes the gateway and the tool server add.
+    groups::TURN_DIRECTIVES,
+    // The runner relays a command from the session's owner to its provider and keeps the
+    // replies itself, so the agent never hears of one. It gets no menu entries.
+    groups::USER_COMMANDS,
     // The gateway numbers a request only for a session with a compaction provider, and
     // records every number before the request goes out. A step the agent has emptied since
     // is read from the module's saved copy.
@@ -1311,6 +1327,8 @@ pub const OPS_ANTIGRAVITY: &[&str] = &[
     ops::SESSION_FORK_PREPARE,
     ops::SESSION_FORK_ASK,
     ops::SESSION_FORK_END,
+    ops::SESSION_USER_COMMAND,
+    ops::SESSION_USER_COMMAND_STATUS,
 ];
 
 /// The capability groups a session on `harness` is checked against: Pi's for Pi heads,

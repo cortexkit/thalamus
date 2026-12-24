@@ -1,6 +1,8 @@
-//! Antigravity: replies the agent stores and never sends again. It throws a reply away that
-//! ran past the output limit, tells the model so in an item of its own and asks once more; a
-//! reply cut by a stop stays behind in the same way.
+//! Antigravity: replies the agent stores and never sends again. It throws a reply away whose
+//! end it doesn't accept, tells the model so in an item of its own and asks once more; a
+//! reply cut by a stop stays behind in the same way. A reply past the output limit with words
+//! in it was such a one until the gateway let the agent keep it (`parity/send_limits.rs`), and
+//! older chats still hold some.
 use super::*;
 
 /// The turns after such replies run, before and after a view and a module restart.
@@ -19,7 +21,7 @@ async fn real_antigravity_goes_on_after_a_reply_it_threw_away() {
 
     for (id, prompt) in [
         ("first", "ANTIGRAVITY_TOOL_CASE one"),
-        ("long", "ANTIGRAVITY_TOO_LONG"),
+        ("long", "ANTIGRAVITY_THROWN_AWAY"),
         ("after-long", "ANTIGRAVITY_AFTER_LONG"),
     ] {
         let run = module
@@ -153,7 +155,7 @@ async fn real_antigravity_takes_back_a_reply_it_threw_away() {
     let mut live = std::collections::BTreeMap::new();
     let all = json!({"from_ordinal": 1, "limit": 50});
     for (id, prompt) in [
-        ("long", "ANTIGRAVITY_TOO_LONG"),
+        ("long", "ANTIGRAVITY_THROWN_AWAY"),
         ("after", "ANTIGRAVITY_TOOL_CASE after"),
     ] {
         let run = module
@@ -219,7 +221,7 @@ async fn real_antigravity_takes_back_a_reply_it_threw_away() {
             .await;
         for (name, page) in [("session.read", read), ("session.entries", entries)] {
             let text = page.to_string();
-            assert!(text.contains("ANTIGRAVITY_TOO_LONG"), "{name}: {text}");
+            assert!(text.contains("ANTIGRAVITY_THROWN_AWAY"), "{name}: {text}");
             assert!(!text.contains("An endless answer"), "{name}: {text}");
             assert!(!text.contains(&format!("{mid}")), "{name}: {text}");
             reads.push((name, restarted, numbered(&page)));

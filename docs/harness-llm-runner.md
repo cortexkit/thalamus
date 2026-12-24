@@ -89,7 +89,8 @@ Antigravity sessions declare less. Their ops are `role.describe`,
 `session.subscribe`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`,
 `run.result`, `run.status`, `run.cancel`, `session.adopt`, `session.retract`,
 `session.promote`, `session.stop_all`, `session.release`, `run.tool_calls`,
-`session.fork_prepare`, `session.fork_ask` and `session.fork_end`. Their
+`session.fork_prepare`, `session.fork_ask`, `session.fork_end`, `session.user_command`
+and `session.user_command_status`. Their
 capabilities are `tool_routes`, `plans`, `adopt`, `structured_output`,
 `submit_streamed_siblings`, `queue`, `steer`, `send_status`, `run_status`,
 `run_ops`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`,
@@ -101,7 +102,8 @@ capabilities are `tool_routes`, `plans`, `adopt`, `structured_output`,
 `client_message_id`, `retract`, `retract_own_send`, `send_promote`, `interrupt`, `interrupt_reason`, `stop_all`,
 `send_ids`, `head_sender`, `sender_succession`, `template_datetime`,
 `system_text_default`, `rich_ui_stamp`, `streaming`, `live_events`, `message_senders`,
-`run_tool_calls`, `finish_reason`, `max_steps`, `tag_read`, `tag_read_history`,
+`run_tool_calls`, `finish_reason`, `max_steps`, `max_output_tokens`, `no_tools`,
+`turn_directives`, `user_commands`, `tag_read`, `tag_read_history`,
 `admission_reports`, `retention`, `session_retention`, `fork_answer`, `reply_method`,
 `serves`, `agent-data/v1` and `harness_move`. With `app_readers`, the modules a plan
 names in `readers` (Chat Views, say) may read the session's head, its raw and display pages, a
@@ -143,8 +145,22 @@ These work as on the other hosts, with what is particular to Antigravity:
   `session.entries` and the model's requests stay as they are.
 - **`finish`** is Google's reason, which the gateway reads from the response each step stores.
   A step whose request another module instance forwarded has none. When Google cuts a reply at
-  its output limit, the agent asks again up to four times; if every reply is cut, the run ends
-  `error` with `finish: "length"`.
+  its output limit, the gateway tells the agent that the reply ended, since the agent would
+  throw it away otherwise. Its words stay, a call that came whole before the cut runs, and a
+  run that ends with such a reply is `completed` with `finish: "length"`. A reply cut before
+  its first word, while the model still thinks, is thrown away: the agent asks again up to
+  four times, and if every reply is cut, the run ends `error` with `finish: "length"`.
+- **`generation.max_output_tokens`.** The gateway lowers the output limit of each request of a
+  run to the send's, or to the one routing names with the run's account if that is lower. It
+  never raises the agent's own. The requests that the agent makes for itself, for a title or a
+  summary, keep theirs.
+- **`tools: []`.** The agent declares three tools of its own in every request. In a session
+  without tools the gateway takes them out, so no request has `tools` or `toolConfig`. A call
+  that the model makes anyway is answered with an error and runs nothing. A run that asks for
+  structured output in `submit_tool` mode is offered `submit_result` and nothing else, as on
+  OpenCode 2 and Claude Code.
+- **"/" commands** (`user_commands`) are relayed from the session's owner alone. The agent
+  shows no menu of them and never hears of one.
 - **`stop_when.max_steps`** counts the model steps the agent stored for the run, before and
   after a restart that cut it. The tool
   server refuses the calls of the last allowed step unrun, and the gateway keeps the request
@@ -699,7 +715,7 @@ there is one, and otherwise places the note according to the provider's message-
   surface and reuse it on unasked steps. When admission changes the exact cap, the
   next step asks for it; a routed cap alone does not make every step ask. Claude Code
   applies the cap after choosing the account for the request.
-- **Host output bounds** (all three hosts). Without a routed output cap or
+- **Host output bounds** (all four hosts). Without a routed output cap or
   `generation.max_output_tokens`, each step uses the model's output maximum as
   known to the host, or 32,000 tokens where the runner must supply a bound and the
   host knows none. The provider enforces the limit; Thalamus does not count tokens
@@ -712,6 +728,7 @@ there is one, and otherwise places the note according to the provider's message-
   | OpenCode 2: Google Antigravity | The model's native maximum set by antigravity-auth |
   | Pi: Anthropic through anthropic-auth | The model's `maxTokens` |
   | Claude Code | Claude Code's model default |
+  | Antigravity | The agent's own limit, 65,536 tokens |
   | OpenCode 2: ChatGPT through openai-auth | Unbounded by the runner until openai-auth passes `max_output_tokens` through, even when the run supplies a cap |
 
   When the output limit cuts a tool call's arguments, the runner records it as
@@ -1047,9 +1064,9 @@ agent's notice, as after any message that follows a restart. A tool call the age
 result for ends the run `interrupted`, and `indeterminate_tool_calls` names it.
 
 An Antigravity agent can also throw a reply away by itself, for example one past the output
-limit, and ask again. Its words reach a live reader as they stream and are taken back with a
-`display_reset`. The reply is in no message read and takes no ordinal. A reply that a
-person's Stop ended keeps the words it had.
+limit before its first word, and ask again. If it has words, they reach a live reader as they
+stream and are taken back with a `display_reset`. The reply is in no message read and takes
+no ordinal. A reply that a person's Stop ended keeps the words it had.
 
 ### Runs paused at a spending limit
 
@@ -1771,9 +1788,9 @@ view of the session (its Setup was refused or went unanswered, and no view is ap
 ends `error` with `compaction_unavailable` before any model call.
 
 An OpenCode 2 or Claude Code session's Setup names no `child_harness`: the provider's
-child sessions (its summarizers) run on the session's own harness. Pi prefers an
-off-host summarizer: Setup names OpenCode 2 if it can start sessions, then another
-harness that can in name order, then Pi itself if it can. If no harness can start
+child sessions (its summarizers) run on the session's own harness. Pi and Antigravity prefer
+an off-host summarizer: Setup names OpenCode 2 if it can start sessions, then another
+harness that can in name order, then the session's own if it can. If no harness can start
 sessions, Setup names none and the runner logs a warning without refusing the session.
 
 Every Setup sends `view_anchor: true`, which tells

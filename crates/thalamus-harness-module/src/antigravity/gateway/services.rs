@@ -171,6 +171,18 @@ pub trait Compaction: Send + Sync {
         false
     }
 
+    /// See [`super::Render::output_limit`].
+    async fn output_limit(&self, _session: &Session) -> Result<Option<u64>, String> {
+        Ok(None)
+    }
+
+    /// The only tools a model request of the session may offer, by their names in the plan,
+    /// when the session was started without tools (`tools: []`): none, or the one a run hands
+    /// in its structured output with. `None` for any other session.
+    async fn only_tools(&self, _session: &Session) -> Result<Option<Vec<String>>, String> {
+        Ok(None)
+    }
+
     /// See [`super::Render::left_out`].
     async fn left_out(
         &self,

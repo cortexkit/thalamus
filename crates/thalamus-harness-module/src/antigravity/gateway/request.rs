@@ -71,6 +71,13 @@ pub trait Render: Send + Sync {
         false
     }
 
+    /// The most output tokens a reply to a planner request of the session's run may take:
+    /// what its send asked for, or what routing named for its account if that is lower.
+    /// `None` leaves the agent's own limit. Asked once the run has its account.
+    async fn output_limit(&self, _session: &Session) -> Result<Option<u64>, String> {
+        Ok(None)
+    }
+
     /// What a restart left behind in the session, by the ids of its triggers: the prompts
     /// that made the agent go on with a cut turn, which no request may carry.
     async fn left_out(

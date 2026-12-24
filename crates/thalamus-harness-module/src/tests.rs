@@ -570,10 +570,7 @@ fn manifest_declares_this_runner_to_routing() {
             "harness_limits": {
                 "opencode2": starts_sessions,
                 "claude-code": starts_sessions,
-                "antigravity": {
-                    "starts_sessions": true,
-                    "capabilities": ["plans", "fork_answer", "submit_tool", "final_text"],
-                },
+                "antigravity": starts_sessions,
                 "pi": {
                     "starts_sessions": cfg!(any(unix, windows)),
                     "capabilities": pi_routing_capabilities(),

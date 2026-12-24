@@ -115,6 +115,13 @@ class StandIn(BaseHTTPRequestHandler):
         self.prompt_tokens = (300_000 if 'ANTIGRAVITY_REPORTS_300K' in prompt else
                               200_000 if 'ANTIGRAVITY_REPORTS_200K' in prompt else 23)
         submit = 'mcp_thalamus_submit_result'
+        # `ANTIGRAVITY_ENDS:<Google's reason>:<what the reply holds>` ends the turn's first
+        # reply that way, and with `:always` every one: `thought`, `text`, `call` in any mix.
+        ends = re.search(r'ANTIGRAVITY_ENDS:([A-Z_]+):([a-z,]*)(:always)?', prompt)
+        # `ANTIGRAVITY_CALLS:<tool>` calls that tool once, whether or not it is offered.
+        calls = re.search(r'ANTIGRAVITY_CALLS:(\w+)', prompt)
+        # `ANTIGRAVITY_SAYS:<words>` answers with the rest of the prompt's line.
+        says = re.search(r'ANTIGRAVITY_SAYS:(.*)', prompt)
         try:
             # Keep a request without any answer until the test releases it: the run's first
             # one, or the one that follows its tool call.
@@ -126,6 +133,15 @@ class StandIn(BaseHTTPRequestHandler):
             elif is_side:
                 self.send_part({'text': 'A side '}, False)
                 self.send_part({'text': 'answer.', 'thoughtSignature': 'YWd5U2lnU2lkZQ=='}, True)
+            elif ends and echo not in answers and (ends[3] or self.first_time(f'ends-{uuid.uuid5(uuid.NAMESPACE_OID, prompt)}')):
+                self.end_reply(ends[1], ends[2].split(','))
+            elif calls and self.first_time(f'calls-{uuid.uuid5(uuid.NAMESPACE_OID, prompt)}'):
+                args = {'manage_task': {'Action': 'list'}, 'list_resources': {'ServerName': 'thalamus'},
+                        'read_resource': {'ServerName': 'thalamus', 'Uri': 'file:///notes'}}
+                self.send_part({'functionCall': {'name': calls[1], 'args': args.get(calls[1], {'text': 'unoffered', 'toolSummary': 'Echo text'})},
+                                'thoughtSignature': 'YWd5U2lnRWNobw=='}, True)
+            elif says:
+                self.send_part({'text': says[1]}, True)
             elif 'ANTIGRAVITY_PIECES_PLAIN' in prompt:
                 self.send_part({'text': 'One '}, False)
                 self.send_part({'text': 'two.'}, True)
@@ -225,12 +241,13 @@ class StandIn(BaseHTTPRequestHandler):
                 for n in range(1, 1500):
                     self.send_part({'text': f'word {n}, '}, False)
                 self.send_part({'text': 'word 1500.', 'thoughtSignature': 'YWd5U2lnRmluYWw='}, True)
-            elif 'ANTIGRAVITY_TOO_LONG' in prompt and self.first_time('too-long'):
+            elif 'ANTIGRAVITY_THROWN_AWAY' in prompt and self.first_time('thrown-away'):
                 # The agent throws this reply away and asks again. Its first words reach
-                # readers before it ends.
+                # readers before it ends. The agent does the same with one that ran past the
+                # output limit, but the gateway lets it keep such a reply.
                 self.send_part({'text': 'An endless answer, '}, False)
                 time.sleep(.5)
-                self.send_part({'text': 'said again and again.'}, True, 'MAX_TOKENS')
+                self.send_part({'text': 'said again and again.'}, True, 'MALFORMED_FUNCTION_CALL')
             elif 'ANTIGRAVITY_GOES_ON' in prompt:
                 # The model doesn't stop after its answer: it makes up the next message of
                 # the other side, and then acts on it.
@@ -274,8 +291,25 @@ class StandIn(BaseHTTPRequestHandler):
             marker.touch()
         return new
 
+    def end_reply(self, reason, holds):
+        """A reply of the parts that `holds` names, ended by Google with `reason`."""
+        parts = []
+        if 'thought' in holds:
+            parts.append({'text': 'Thinking takes long.', 'thought': True})
+        if 'text' in holds:
+            parts += [{'text': 'The first words '}, {'text': 'of a long ans'}]
+        if 'call' in holds:
+            parts.append({'functionCall': {'name': 'mcp_thalamus_echo', 'args': {'text': 'cut', 'toolSummary': 'Echo text'}},
+                          'thoughtSignature': 'YWd5U2lnRWNobw=='})
+        for part in parts:
+            self.send_part(part, False)
+            time.sleep(.1)
+        self.send_part(None, True, reason)
+
     def send_part(self, part, finished, reason='STOP'):
-        candidate = {'content': {'role': 'model', 'parts': [part]}, 'index': 0}
+        candidate = {'index': 0}
+        if part is not None:
+            candidate['content'] = {'role': 'model', 'parts': [part]}
         response = {'candidates': [candidate], 'responseId': self.response_id}
         if finished:
             candidate['finishReason'] = reason

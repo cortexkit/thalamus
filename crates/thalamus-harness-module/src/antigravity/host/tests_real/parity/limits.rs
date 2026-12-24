@@ -137,6 +137,7 @@ async fn real_antigravity_a_run_says_why_its_answer_ended() {
     ] {
         let run = module.start_run(&owner, id, prompt).await;
         let status = settle(&module.runner, &owner, &run, 45).await;
+        assert_eq!(status["state"], "completed", "{id}: {status}");
         runs.push((run, status["state"].clone(), finish));
     }
     for restarted in [false, true] {

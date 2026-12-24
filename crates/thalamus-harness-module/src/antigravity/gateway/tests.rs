@@ -10,6 +10,7 @@ use thalamus_harness_runner::payer::report::Row;
 
 use super::*;
 
+mod limits;
 pub(in crate::antigravity) mod module_vault;
 
 const KEY: &str = "synthetic-session-key";

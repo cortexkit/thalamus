@@ -12,6 +12,8 @@ mod facts;
 mod limits;
 mod numbers;
 mod samples;
+mod send_limits;
+mod wake_and_commands;
 mod words;
 
 const PROMPT: &str = "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text.";

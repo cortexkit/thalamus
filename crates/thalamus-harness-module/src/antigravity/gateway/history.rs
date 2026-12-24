@@ -1059,6 +1059,10 @@ impl super::Render for HistoryRender {
         self.compaction.hold_at_step_limit(session).await
     }
 
+    async fn output_limit(&self, session: &super::Session) -> Result<Option<u64>, String> {
+        self.compaction.output_limit(session).await
+    }
+
     async fn left_out(
         &self,
         session: &super::Session,
@@ -1084,6 +1088,11 @@ impl super::Render for HistoryRender {
         if class != super::RequestClass::Title {
             self.render_system(&mut request.body, session).await?;
             self.describe_tools(&mut request.body, class, session).await;
+            let only = self.compaction.only_tools(session).await;
+            let only = only.map_err(|why| super::generate::record_unread(session, &why))?;
+            if let Some(names) = only {
+                super::run_limits::keep_only_tools(&mut request.body, &names);
+            }
         }
         if class != super::RequestClass::Planner {
             return Ok(request);

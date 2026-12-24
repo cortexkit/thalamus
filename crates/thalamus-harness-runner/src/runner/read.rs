@@ -3508,7 +3508,8 @@ impl Runner {
             })
             .await?
             .ok_or_else(|| Refusal::transient("a transcript entry cannot be read right now"))?;
-        let raw = RawValue::from_string(stored.raw)
+        let raw = as_messages_show(stored.raw, stored.tag_rendered)
+            .and_then(RawValue::from_string)
             .map_err(|_| Refusal::transient("invalid ingested history"))?;
         parse_indexed(vec![(stored.mid, raw)])
             .pop()
@@ -3768,6 +3769,20 @@ impl Runner {
     }
 }
 
+/// The stored message `raw` as `session.read` serves it. Only an Antigravity reply is stored
+/// with the message numbers its model repeated (`tag_rendered`); other hosts' replies are
+/// cleaned before they get here.
+fn as_messages_show(raw: String, tag_rendered: bool) -> Result<String, serde_json::Error> {
+    if !tag_rendered {
+        return Ok(raw);
+    }
+    let mut message: Value = serde_json::from_str(&raw)?;
+    if gemini_body(&message) && store::entry_codec::clean_gemini_answer(&mut message) {
+        return Ok(message.to_string());
+    }
+    Ok(raw)
+}
+
 /// The normalized reason the run's last model step finished with (llm-runner §6.6):
 /// the newest assistant entry's recorded reason, read through the session harness's
 /// source. Absent when no model step ran, the step recorded no reason, or the harness
@@ -3788,6 +3803,20 @@ pub(super) fn normalized_finish(
 #[cfg(test)]
 mod loop_tests {
     use super::*;
+
+    /// A run's final text and wake tag are read from the reply as every other read shows it:
+    /// without the number the model repeated, unless the reply was never shown numbers.
+    #[test]
+    fn an_antigravity_reply_is_read_without_the_number_its_model_repeated() {
+        let reply = |text: &str| json!({"id": "step-1", "kind": "model", "role": "model", "stepDigest": "d", "parts": [{"text": text}]});
+        let numbered = reply("\u{a7}2\u{a7} Later. <wake off/>").to_string();
+        let shown = as_messages_show(numbered.clone(), true).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&shown).unwrap(),
+            reply("Later. <wake off/>")
+        );
+        assert_eq!(as_messages_show(numbered.clone(), false).unwrap(), numbered);
+    }
 
     /// An OpenCode 2 tool's display facts come from its stored item: `ran` and
     /// `completed` as its times. No call key or schema pin: OpenCode 2 sessions don't

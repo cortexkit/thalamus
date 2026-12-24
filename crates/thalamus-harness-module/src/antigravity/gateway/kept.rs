@@ -83,13 +83,11 @@ impl KeptRequest {
 
     /// The chat's answer to this request as the agent writes it into its next one, when the whole
     /// answer had come by `at_ms`, ended its turn and asks for no tool. Google refuses a
-    /// call without its result, and an answer cut at its limit is one the agent throws away.
+    /// call without its result.
     pub(super) fn answer_by(&self, at_ms: u64) -> Option<Value> {
         let reply = self.reply.lock().unwrap_or_else(|p| p.into_inner());
         let (reply, _) = reply.as_ref().filter(|(_, ended)| *ended <= at_ms)?;
-        (reply.finish() == crate::runner::fork::ReplyFinish::EndTurn)
-            .then(|| reply.item())
-            .flatten()
+        reply.ends_turn().then(|| reply.item()).flatten()
     }
 }
 

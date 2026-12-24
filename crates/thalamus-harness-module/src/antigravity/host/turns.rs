@@ -19,7 +19,7 @@ const RUN_START_WAIT: Duration = Duration::from_secs(5);
 /// that calls a tool a moment before it sends the reply's last piece.
 const LAST_WORDS_WAIT: Duration = Duration::from_secs(1);
 /// The reason a run ends with when its prompt was kept from the agent because the agent
-/// didn't list the tools of the plan change due at the run's start.
+/// didn't list the tools the run is offered.
 const PLAN_TOOLS_UNLISTED: &str = "plan_tools_unlisted";
 
 type TerminalRefusal = Option<watch::Receiver<Option<RunError>>>;
@@ -109,8 +109,8 @@ pub(super) struct Turn {
     landed: AtomicBool,
     hold_final_row: AtomicBool,
     tool_mids: Mutex<HashMap<String, String>>,
-    /// Why the turn's prompt was never written to the agent: the plan change due at the
-    /// run's start couldn't be put on it ([`AntigravityHost::install_due_change`]).
+    /// Why the turn's prompt was never written to the agent: the tools the run is offered, or
+    /// the plan change due at its start, couldn't be put on it ([`AntigravityHost::install_due_change`]).
     unsent: Mutex<Option<RunError>>,
     outcome: Mutex<Option<TurnOutcome>>,
     /// The messages that go in while the turn runs, each a native prompt of its own.
@@ -647,9 +647,10 @@ impl AntigravityHost {
         self.sync(session)
             .await
             .map_err(|error| error.to_string())?;
-        // A plan change due at this run's start goes on the agent before its prompt.
-        // One the agent doesn't take keeps the prompt from it: the run ends with why. A
-        // turn that goes on after a cut keeps the plan its run started with.
+        // The tools this run is offered, and a plan change due at its start, go on the agent
+        // before its prompt. If the agent doesn't list the tools, the prompt isn't sent and the
+        // run ends with the reason. A turn that goes on after a cut keeps the plan its run
+        // started with.
         if let Some(runner) = self.runner().filter(|_| turn.trigger.is_none()) {
             if let Err(why) = self
                 .install_due_change(&runner, &session.reference, &turn.live)
@@ -976,7 +977,8 @@ impl AntigravityHost {
                         });
                     }
                 }
-                // The agent marks a reply Google cut at its output limit as failed and asks again.
+                // The agent marks a reply that Google cut before its first word as failed and
+                // asks again.
                 // Its request was answered all the same, and says why the reply ended.
                 let answered =
                     [history::STEP_DONE, history::STEP_ERROR].map(|status| json!(status));

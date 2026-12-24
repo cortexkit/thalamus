@@ -469,6 +469,62 @@ async fn real_antigravity_structured_submit_reports_schema_failure() {
     check_submit("ANTIGRAVITY_SUBMIT_INVALID", "failed").await;
 }
 
+/// Each run is offered `submit_result` exactly when it asks for `submit_tool` output, also
+/// when it isn't the chat's first. The running agent takes the changed list; only a run that
+/// did hand in its output ends its process, as it always has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the pinned Antigravity agent and holder image"]
+async fn real_antigravity_offers_submit_result_to_the_runs_that_ask_for_it() {
+    let rig = Rig::new();
+    let module = rig.start().await;
+    let binding = rig.binding();
+    let mut lives = Vec::new();
+    for (id, prompt, submits) in [
+        ("before", "Hello.", false),
+        ("words", "Answer in words.", true),
+        ("between", "Go on.", false),
+        ("submit", "ANTIGRAVITY_SUBMIT", true),
+        ("after", "And on.", false),
+    ] {
+        let from = rig.requests().len();
+        let mut send = json!({"send_id": id, "prompt": prompt, "plan": plan(),
+            "model": {"provider": "google", "model": AGENT_MODEL}});
+        if submits {
+            send["structured_output"] = structured("submit_tool");
+        }
+        let run = module.start_run_with(&binding, send).await;
+        let status = settle(&module.runner, &binding, &run, 45).await;
+        assert_eq!(status["state"], "completed", "{id}: {status}");
+        let output = &status["structured_output"];
+        if id == "words" {
+            assert_eq!(output["validation"], "absent", "{status}");
+        } else if submits {
+            assert_eq!(output["validation"], "passed", "{status}");
+            assert_eq!(output["value"], json!({"n": 42}), "{status}");
+        } else {
+            assert!(output.is_null(), "{id}: {status}");
+        }
+        let sent = planners_from(&rig, from);
+        assert!(!sent.is_empty(), "{id}");
+        for request in sent {
+            let tools = request["tools"].to_string();
+            assert!(tools.contains("mcp_thalamus_echo"), "{id}: {tools}");
+            assert_eq!(
+                tools.contains("mcp_thalamus_submit_result"),
+                submits,
+                "{id}: {tools}"
+            );
+        }
+        let session = module.host.open_session(&binding.session_ref().unwrap());
+        lives.push(session.unwrap().live.lock().await.clone().unwrap());
+    }
+    assert!(
+        lives[..4].iter().all(|live| Arc::ptr_eq(live, &lives[0])),
+        "the agent was started again"
+    );
+    module.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs the pinned Antigravity agent and holder image"]
 async fn real_antigravity_structured_final_text_uses_the_stored_reply() {

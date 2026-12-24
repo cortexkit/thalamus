@@ -16,8 +16,8 @@ use super::payer::Attempt;
 use super::provider_error::{self, Outcome};
 use super::services::{AttemptTimes, CREDENTIAL_ROTATED};
 use super::{
-    request, stream, Account, AccountReport, Body, ForwardCall, ModelRequest, Receipt, ReceiptRead,
-    Refusal, Registration, RequestClass, State, VaultReport,
+    request, run_limits, stream, Account, AccountReport, Body, ForwardCall, ModelRequest, Receipt,
+    ReceiptRead, Refusal, Registration, RequestClass, State, VaultReport,
 };
 
 const PROVIDER: &str = "google";
@@ -99,11 +99,7 @@ pub(super) async fn serve(
         let left_out = deps.render.left_out(session).await.map_err(|why| {
             tracing::warn!(target: "antigravity", session = %session.session_ref, reason = %why,
                 "a request was refused: what a restart left behind in it can't be told");
-            Refusal::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "UNAVAILABLE",
-                "the session's record can't be read right now",
-            )
+            unread()
         })?;
         resume::strip(&mut request.body, &left_out);
     }
@@ -178,7 +174,7 @@ pub(super) async fn serve(
     }
     let prompt_cap = rendered.reported_prompt_cap;
     // Shared, not copied: the request is kept for forks as it is sent.
-    let body = Arc::new(rendered.body);
+    let mut body = Arc::new(rendered.body);
     let generation = if class == RequestClass::Planner {
         deps.render.forwarding(session).await
     } else {
@@ -193,6 +189,9 @@ pub(super) async fn serve(
         return Err(refusal.clone());
     }
     let mut account = choose(state, registration, &mut run).await?;
+    if class == RequestClass::Planner {
+        limit_output(state, session, &mut body).await?;
+    }
     let mut receipt = receipt(state, &account, ReceiptRead::Current).await?;
     let mut refreshed = false;
     let mut backed_off = 0;
@@ -308,7 +307,8 @@ pub(super) async fn serve(
                     kept.observe(value, finish);
                 }
             };
-            let body = stream::relay(response.into_body(), prompt_cap, observe, cut);
+            let keeps_cut = class == RequestClass::Planner;
+            let body = stream::relay(response.into_body(), prompt_cap, keeps_cut, observe, cut);
             return Ok(Response::builder()
                 .header(CONTENT_TYPE, "text/event-stream")
                 .body(body)
@@ -318,10 +318,10 @@ pub(super) async fn serve(
         let named = retry_after(&response);
         let retry = named.unwrap_or(RETRY_UNNAMED);
         drop(attempt);
-        let body = super::native_forward::collect(response, MAX_ERROR_BYTES)
+        let answer = super::native_forward::collect(response, MAX_ERROR_BYTES)
             .await
             .unwrap_or_default();
-        match provider_error::classify(status, &body) {
+        match provider_error::classify(status, &answer) {
             Outcome::Exhausted { resets_at_ms } => {
                 deps.routing
                     .report(
@@ -336,6 +336,9 @@ pub(super) async fn serve(
                 // again on the account routing continues the run with.
                 run.limited(status, resets_at_ms);
                 account = choose(state, registration, &mut run).await?;
+                if class == RequestClass::Planner {
+                    limit_output(state, session, &mut body).await?;
+                }
                 receipt = self::receipt(state, &account, ReceiptRead::Current).await?;
                 refreshed = false;
                 backed_off = 0;
@@ -433,6 +436,37 @@ pub(super) async fn serve(
             }
         }
     }
+}
+
+/// The answer to a request whose session can't be looked up. The agent asks again.
+fn unread() -> Refusal {
+    Refusal::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "UNAVAILABLE",
+        "the session's record can't be read right now",
+    )
+}
+
+/// Refuse a request because what its session is allowed can't be told (`why`).
+pub(super) fn record_unread(session: &super::Session, why: &str) -> Refusal {
+    tracing::warn!(target: "antigravity", session = %session.session_ref, reason = %why,
+        "a request was refused: what the session's run is allowed can't be told");
+    unread()
+}
+
+/// Hold the reply to `body` to the run's output limit. Routing can name one with the account
+/// it answers, so this waits for the account.
+async fn limit_output(
+    state: &State,
+    session: &super::Session,
+    body: &mut Arc<Value>,
+) -> Result<(), Refusal> {
+    let limit = state.deps.render.output_limit(session).await;
+    let limit = limit.map_err(|why| record_unread(session, &why))?;
+    if let Some(limit) = limit.and_then(|limit| run_limits::lowered(body, limit)) {
+        run_limits::set_output_limit(Arc::make_mut(body), limit);
+    }
+    Ok(())
 }
 
 /// The account the run's next model request goes out on. The question to routing is held

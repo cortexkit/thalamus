@@ -199,6 +199,14 @@ async fn answers_are_repeated_alike(has_provider: bool) {
                 json!({"text": "the call."}),
             ],
         ),
+        (
+            "ANTIGRAVITY_ENDS:MAX_TOKENS:thought,text",
+            vec![
+                thinks("Thinking takes long."),
+                json!({"text": "The first words "}),
+                json!({"text": "of a long ans"}),
+            ],
+        ),
     ];
     let rig = Rig::new();
     let module = rig.start().await;
@@ -235,6 +243,7 @@ async fn answers_are_repeated_alike(has_provider: bool) {
         "ANTIGRAVITY_PIECES_UNSIGNED",
         "ANTIGRAVITY_PIECES_BOTH",
         "ANTIGRAVITY_PIECES_CALL",
+        "ANTIGRAVITY_ENDS",
         "ANTIGRAVITY_LAST",
     ];
     for (at, (prompt, pieces)) in cases.iter().enumerate() {

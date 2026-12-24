@@ -144,6 +144,17 @@ impl Reply {
         self.calls.push(Value::Object(repeated));
     }
 
+    /// Whether the reply ended its turn and the agent repeats it from then on: whole, or cut
+    /// at Google's output limit after its first words. The agent throws away one cut before
+    /// them (`stream::relay`).
+    pub fn ends_turn(&self) -> bool {
+        match self.finish() {
+            ReplyFinish::EndTurn => true,
+            ReplyFinish::MaxTokens => !self.text.trim().is_empty(),
+            _ => false,
+        }
+    }
+
     pub fn complete(&self) -> bool {
         self.finish_reason.is_some()
     }

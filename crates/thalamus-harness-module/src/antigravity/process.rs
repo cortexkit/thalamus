@@ -84,6 +84,8 @@ pub(super) struct Spec<'a> {
     pub id: uuid::Uuid,
     pub system: &'a str,
     pub tools: &'a [Value],
+    /// The session was started without tools (`tools: []`).
+    pub no_tools: bool,
     pub mcp_url: &'a str,
     pub mcp_token: &'a str,
     pub module: &'a Path,
@@ -144,6 +146,7 @@ impl Spec<'_> {
         let mcp_config = write_tool_config(
             self.folder,
             self.tools,
+            self.no_tools,
             self.mcp_url,
             self.mcp_token,
             self.module,
@@ -227,13 +230,15 @@ impl Spec<'_> {
 }
 
 /// Write the tool files a launch's agent reads for `tools`, served at `mcp_url` under
-/// `mcp_token`: the PreToolUse hook and the plan's tool names it reads, and the MCP
+/// `mcp_token`: the PreToolUse hook, which runs none of the agent's own tools in a session
+/// without tools (`no_tools`), the plan's tool names it reads, and the MCP
 /// config, which marks each plan tool eager so the model is offered it by its own name.
 /// Answers the MCP config's path. Written again when a plan change puts other tools on a
 /// running agent, before it is told they changed.
 pub(super) fn write_tool_config(
     folder: &Path,
     tools: &[Value],
+    no_tools: bool,
     mcp_url: &str,
     mcp_token: &str,
     module: &Path,
@@ -243,7 +248,7 @@ pub(super) fn write_tool_config(
         .iter()
         .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
         .collect();
-    hook::install(&config, module, &names)?;
+    hook::install(&config, module, &names, no_tools)?;
 
     let eager: Map<_, _> = names
         .into_iter()
@@ -340,6 +345,7 @@ mod tests {
             id: uuid::Uuid::nil(),
             system: "Test plan\n\nDo not read project customizations.",
             tools: &[json!({"name": "submit_answer"})],
+            no_tools: false,
             mcp_url: "http://127.0.0.1:99/mcp",
             mcp_token: "test-only-token",
             module: Path::new("ck-thalamus-harness"),
@@ -385,6 +391,7 @@ mod tests {
                 json!({"name": "long", "reply": {"max_ms": 650_001,
                     "hold_argument": {"name": "wait_ms", "default_ms": 120_000, "grace_ms": 1_000}}}),
             ],
+            no_tools: false,
             mcp_url: "http://127.0.0.1:99/mcp",
             mcp_token: "test-only-token",
             module: Path::new("ck-thalamus-harness"),
@@ -433,6 +440,7 @@ mod tests {
             id: uuid::Uuid::nil(),
             system,
             tools,
+            no_tools: false,
             mcp_url: "http://127.0.0.1:99/mcp",
             mcp_token: "test-only-token",
             module: Path::new("ck-thalamus-harness"),

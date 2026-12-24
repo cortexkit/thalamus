@@ -1,0 +1,97 @@
+use super::*;
+use crate::antigravity::gateway::RunBinding;
+use crate::runner::{stand_in, tests::send, HOST_TOOLS};
+
+fn session(reference: &str, run: &str) -> Session {
+    Session {
+        session_ref: reference.into(),
+        run: RunBinding {
+            run_id: run.into(),
+            turn_id: String::new(),
+            model: "claude-opus-5".into(),
+            route_id: "route".into(),
+            input_token_limit: 0,
+            output_token_limit: 0,
+            spend_admission_id: None,
+        },
+    }
+}
+
+/// A chat with a run that has no account yet, and the gateway's port to it.
+async fn chat() -> (stand_in::Fixture, HistoryPort, Session) {
+    let f = stand_in::fixture();
+    let owner = stand_in::owner();
+    let reference = owner.session_ref().unwrap();
+    f.call(&owner, "session.send", send("first", "first"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    let run = f.runner.admitted_run(&reference).unwrap().unwrap().run_id;
+    let port = HistoryPort {
+        runner: Arc::downgrade(&f.runner),
+        host: Weak::new(),
+        rendered: Default::default(),
+    };
+    (f, port, session(&reference, &run))
+}
+
+#[tokio::test]
+async fn a_reply_is_held_to_the_lower_of_the_sends_limit_and_routings() {
+    for (asked, routed, held) in [
+        (None, None, None),
+        (Some(300), None, Some(300)),
+        (None, Some(4_000), Some(4_000)),
+        (Some(300), Some(4_000), Some(300)),
+        (Some(9_000), Some(4_000), Some(4_000)),
+    ] {
+        let (f, port, session) = chat().await;
+        let reference = &session.session_ref;
+        if asked.is_some() {
+            f.runner.freeze_run_limits(reference, asked, None);
+        }
+        let routes = crate::routing::tests::Fake::new();
+        let mut answer = json!({"account": {"account_id": "a", "credential_id": "c"}});
+        if let Some(limit) = routed {
+            answer["limits"] =
+                json!({"output_tokens": limit, "source": {"output_tokens": {"from": "catalog"}}});
+        }
+        *routes.answer.lock().unwrap() = Ok(answer);
+        f.runner
+            .set_routing(crate::routing::Relay::new(routes.clone()));
+        let admitted = f
+            .runner
+            .admit_gateway_request(
+                reference,
+                "anthropic",
+                "claude-opus-5",
+                None,
+                None,
+                Some("request"),
+                std::future::pending::<()>(),
+            )
+            .await;
+        assert!(matches!(admitted, crate::routing::Admission::Chosen(_)));
+        assert_eq!(
+            port.output_limit(&session).await,
+            Ok(held),
+            "asked {asked:?}, routed {routed:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_a_session_started_without_tools_names_the_tools_it_may_offer() {
+    let (f, port, session) = chat().await;
+    assert_eq!(port.only_tools(&session).await, Ok(None));
+    let mut record = f.runner.session(&session.session_ref).unwrap().unwrap();
+    record.launch.no_tools = true;
+    record
+        .frozen
+        .make_mut()
+        .insert(HOST_TOOLS.into(), json!([{"name": "echo"}]));
+    f.runner
+        .fork_store()
+        .write(&session.session_ref, |tx| tx.put_session(&record, 1))
+        .unwrap();
+    assert_eq!(port.only_tools(&session).await, Ok(Some(Vec::new())));
+}

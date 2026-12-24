@@ -7,6 +7,8 @@
     target_arch = "x86_64"
 ))]
 mod installed_tests;
+#[cfg(all(test, unix))]
+mod listing_tests;
 mod moved;
 mod notes;
 mod program;
@@ -116,6 +118,9 @@ const ANSWERS_KEPT: usize = 16;
 struct Surface {
     system: String,
     tools: Vec<Value>,
+    /// The session was started without tools (`tools: []`), so `tools` is empty but for the
+    /// tool a run hands in its structured output with.
+    no_tools: bool,
 }
 
 struct Live {
@@ -138,6 +143,8 @@ struct Live {
     folder: PathBuf,
     mcp_url: String,
     module: PathBuf,
+    /// The session was started without tools (`tools: []`).
+    no_tools: bool,
     model: RunModel,
 }
 
@@ -486,6 +493,7 @@ impl AntigravityHost {
             id: launch_id,
             system: &surface.system,
             tools: &surface.tools,
+            no_tools: surface.no_tools,
             mcp_url: &url,
             mcp_token: &mcp.token,
             module: &module,
@@ -573,6 +581,7 @@ impl AntigravityHost {
                 folder,
                 mcp_url: url,
                 module,
+                no_tools: surface.no_tools,
                 model: model.clone(),
             }),
         ))
@@ -632,16 +641,19 @@ impl AntigravityHost {
         Ok(live)
     }
 
-    /// Put the plan change due at this run's start on the running agent, before its
-    /// prompt: the runner offers it when the run's first request reaches the change's point
+    /// Put what this run is offered on the running agent, before its prompt: a plan change
+    /// whose point the run reaches, and the tool the run hands in its structured output with
+    /// when it asks for one (or takes away the one an earlier run had).
+    ///
+    /// The runner offers a change when the run's first request reaches its point
     /// ([`run_start::surface`]), and it goes in effect once confirmed (`confirm_surface`). A
-    /// compatible new tool version comes the same way. Without a point nothing changes on
-    /// the agent, and the change goes on waiting. Neither the process nor the
+    /// compatible new tool version comes the same way. Without a point the change goes on
+    /// waiting. Neither the process nor the
     /// conversation is started again. Runs once the run's prompt is handed over, before
     /// it is written to the agent (`turns::watch_turn`).
     ///
-    /// - Tools: when the change's tools differ from those the agent listed, the plan-tool
-    ///   server lists the change's from now on, the tool files name them, and the agent is
+    /// - Tools: when the run's tools differ from those the agent listed, the plan-tool
+    ///   server lists the run's from now on, the tool files name them, and the agent is
     ///   told on each of its MCP connections that its tools changed. The prompt waits
     ///   until every connection has listed them again and [`TOOLS_SETTLE`] after that: the
     ///   agent takes a new list from its next prompt on. One that doesn't list them
@@ -660,23 +672,24 @@ impl AntigravityHost {
         let offer = run_start::surface(runner, reference, &live.model)
             .await
             .map_err(|refusal| refusal.message)?;
-        if offer["install"] != true {
-            return Ok(());
-        }
+        let change = offer["install"] == true;
         let generation = offer["generation"].as_u64().unwrap_or_default();
         let tools = offer["tools"].as_array().cloned().unwrap_or_default();
         let previous = live.gate.listing();
-        if tools != previous {
-            if let Err(why) = self.relist(live, tools).await {
-                if let Err(error) = self.relist(live, previous).await {
-                    tracing::warn!(target: "antigravity", session = %reference, %error,
-                        "Antigravity did not list its earlier tools again either");
-                }
+        if let Err(why) = self.list(live, tools).await {
+            if let Err(error) = self.list(live, previous).await {
+                tracing::warn!(target: "antigravity", session = %reference, %error,
+                    "Antigravity did not list its earlier tools again either");
+            }
+            if change {
                 let _ = runner
                     .confirm_surface(reference, generation, false, &why)
                     .await;
-                return Err(why);
             }
+            return Err(why);
+        }
+        if !change {
+            return Ok(());
         }
         let applied = runner
             .confirm_surface(reference, generation, true, "")
@@ -685,9 +698,7 @@ impl AntigravityHost {
         // A newer change can replace the one offered while it was put on the agent; the
         // runner then answers the surface in effect, whose tools the agent must list.
         let applied = applied["tools"].as_array().cloned().unwrap_or_default();
-        if applied != live.gate.listing() {
-            self.relist(live, applied).await?;
-        }
+        self.list(live, applied).await?;
         tracing::info!(target: "antigravity", session = %reference, generation,
             "a plan change is in effect from this run's start, on the running agent");
         Ok(())
@@ -695,11 +706,15 @@ impl AntigravityHost {
 
     /// Have the running agent list `tools`: served from now on, named in its tool files,
     /// and announced on each MCP connection, waiting for every connection to list them
-    /// again and then [`TOOLS_SETTLE`].
-    async fn relist(&self, live: &Live, tools: Vec<Value>) -> Result<(), String> {
+    /// again and then [`TOOLS_SETTLE`]. An agent that lists them already is told nothing.
+    async fn list(&self, live: &Live, tools: Vec<Value>) -> Result<(), String> {
+        if tools == live.gate.listing() {
+            return Ok(());
+        }
         process::write_tool_config(
             &live.folder,
             &tools,
+            live.no_tools,
             &live.mcp_url,
             &live.mcp.token,
             &live.module,
@@ -723,7 +738,7 @@ impl AntigravityHost {
             .await
             .ok_or_else(|| {
                 format!(
-                    "Antigravity did not list the plan change's tools again on each of its connections within {} s; the prompt was not sent",
+                    "Antigravity did not list the run's tools again on each of its connections within {} s; the prompt was not sent",
                     TOOLS_RELISTED_WAIT.as_secs()
                 )
             })?;
@@ -811,9 +826,11 @@ impl Surface {
         let surface = runner
             .surface_on_record(reference)
             .map_err(|error| error.message)?;
+        let limits = runner.run_limits(reference);
         Ok(Self {
             system: surface["system_text"].as_str().unwrap_or_default().into(),
             tools: surface["tools"].as_array().cloned().unwrap_or_default(),
+            no_tools: limits.map_err(|error| error.message)?.no_tools,
         })
     }
 }
@@ -1222,11 +1239,14 @@ impl Host for AntigravityHost {
     /// The model steps of a run are counted here, from the steps the agent stores: the
     /// module's tool server refuses the calls of the run's last allowed step unrun
     /// ([`tools::Keys::step_of`]), and the gateway keeps the request that would follow them
-    /// ([`AntigravityHost::hold_at_step_limit`]).
+    /// ([`AntigravityHost::hold_at_step_limit`]). The gateway also lowers each planner
+    /// request's output limit, and takes the agent's own tools out of every request of a
+    /// session started without tools (`gateway/run_limits.rs`).
     fn run_limit_support(&self) -> crate::runner::host::RunLimitSupport {
         crate::runner::host::RunLimitSupport {
             max_steps: true,
-            ..Default::default()
+            max_output_tokens: true,
+            no_tools: true,
         }
     }
     /// The agent stores the refusals of the last allowed step's calls after the reply and
@@ -1319,6 +1339,7 @@ impl Host for AntigravityHost {
                 Surface {
                     system: surface.system_text.clone().unwrap_or_default(),
                     tools: surface.tools.clone(),
+                    no_tools: launch.no_tools,
                 }
             } else if let Some(runner) = self.runner().filter(|_| native.is_some()) {
                 Surface::from_record(&runner, reference).map_err(refused)?
@@ -1326,6 +1347,7 @@ impl Host for AntigravityHost {
                 Surface {
                     system: launch.bootstrap.system.clone().unwrap_or_default(),
                     tools: Vec::new(),
+                    no_tools: launch.no_tools,
                 }
             };
             let (path, version) = (program.path.clone(), program.version.clone());

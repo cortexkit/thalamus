@@ -100,9 +100,12 @@ fn lowered(config: &str, limit: u64) -> Result<Option<Box<RawValue>>, serde_json
     let Some(written) = members.get(LIMIT).map(|value| value.get()) else {
         return Ok(None);
     };
-    if serde_json::from_str::<u64>(written).map_or(true, |written| written <= limit) {
+    let lower = serde_json::from_str::<u64>(written)
+        .ok()
+        .and_then(|written| super::super::run_limits::lower(written, limit));
+    let Some(limit) = lower else {
         return Ok(None);
-    }
+    };
     // `written` borrows from `config`, so its place there is the distance between the two.
     let at = written.as_ptr() as usize - config.as_ptr() as usize;
     let text = format!("{}{limit}{}", &config[..at], &config[at + written.len()..]);

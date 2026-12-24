@@ -35,15 +35,12 @@ const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
     ("attachments", "A", TO_BUILD),
     ("block_order", "A", TO_BUILD),
     ("fork_effort", "A", TO_BUILD),
-    ("max_output_tokens", "A", TO_BUILD),
     ("media_only_send", "PA", TO_BUILD),
     ("media_refs", "A", TO_BUILD),
-    ("no_tools", "PA", TO_BUILD),
+    ("no_tools", "P", TO_BUILD),
     ("output_refs", "PCA", TO_BUILD),
     ("session_retention", "P", TO_BUILD),
     ("tool_media_refs", "A", TO_BUILD),
-    ("turn_directives", "A", TO_BUILD),
-    ("user_commands", "A", TO_BUILD),
     // Served in part. A declaration promises every rule of the group.
     (
         "held_calls",
