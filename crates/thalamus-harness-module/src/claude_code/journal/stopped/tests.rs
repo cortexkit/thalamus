@@ -444,6 +444,13 @@ async fn a_moved_chat_leaves_out_what_its_stop_left() {
             ended.state = "cancelled".into();
             ended.ended_at = Some(1);
             tx.put_run(&run, &ended)?;
+            // The stand-in never says that it has the prompt, and a chat with an open send
+            // isn't moved.
+            tx.tx.execute(
+                "UPDATE harness_runner_send SET record=json_set(record,'$.state','accepted',
+                    '$.delivered',json('{\"as\":\"unknown\"}')) WHERE session_ref=?1",
+                [&key],
+            )?;
             Ok(runner_snapshot::snapshot(tx.tx, &key).unwrap())
         })
         .unwrap();

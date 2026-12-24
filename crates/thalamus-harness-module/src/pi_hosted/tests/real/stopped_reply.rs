@@ -219,7 +219,9 @@ async fn real_pi_a_stopped_reply_is_neither_shown_nor_sent() {
         for (_, page) in &pages {
             let text = page.to_string();
             assert_unmentioned(&text);
-            assert!(!text.contains(&mid), "{text}");
+            // Pi's next entry still names the stopped one as its parent, as Pi wrote it.
+            let parent = format!("\"parentId\":\"{mid}\"");
+            assert!(!text.replace(&parent, "").contains(&mid), "{text}");
         }
         crate::runner::stopped_usage_samples::assert_numbers_agree(&text, &pages[3].1);
         if at == 0 {
