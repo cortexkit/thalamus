@@ -261,6 +261,10 @@ pub const MAX_BYTES_MAXIMUM: u64 = 3 * 1024 * 1024;
 /// A loaded host may persist an asynchronous prompt long after the confirming read
 /// timed out. Keep that uncertainty bounded without declaring the prompt never sent.
 pub const DELIVERY_RECONCILE_WAIT_MS: u64 = 120_000;
+/// How long after that a message can still turn up in the harness's history and be recorded as
+/// landed late. Then the send is over: while its deadline is open it counts as a waiting send,
+/// and a chat with one can't be moved and never rests.
+pub const LATE_LANDING_WAIT_MS: u64 = 600_000;
 /// The retention limits this runner states in its `role.describe` answer: the longest
 /// retention a send may ask for, and how soon after expiry deletion completes.
 pub const RETENTION_MAX_SECONDS: u64 = 365 * 24 * 60 * 60;

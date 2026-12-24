@@ -1,6 +1,6 @@
 //! Dispatch recordings for readers that distinguish a run's state from delivery.
 use super::{fixture, owner, send, Fixture};
-use crate::runner::{SendRecord, DELIVERY_RECONCILE_WAIT_MS};
+use crate::runner::{SendRecord, DELIVERY_RECONCILE_WAIT_MS, LATE_LANDING_WAIT_MS};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{path::Path, sync::atomic::Ordering};
@@ -63,6 +63,42 @@ async fn replay_without_handoff(f: &Fixture, params: Value, expected: &str) -> S
     );
     assert_eq!(*f.host.parked.lock().unwrap(), parked);
     reply
+}
+
+/// A send that nobody can settle doesn't keep its chat from being moved for good, nor from
+/// resting. For a while it does, because the message can still turn up.
+#[tokio::test]
+async fn a_send_whose_outcome_stays_unknown_stops_counting_as_waiting() {
+    let f = fixture();
+    let reference = owner().session_ref().unwrap();
+    *f.host.park_next_delivery.lock().unwrap() = true;
+    dispatch(
+        &f,
+        "session.send",
+        send("Synthetic head prompt", "head-unknown"),
+    )
+    .await;
+    f.handover_finished(&reference).await;
+    exhaust_reconciliation(&f).await;
+    let waits = || {
+        let store = &f.runner.store;
+        store
+            .read(&reference, |tx| {
+                Ok((
+                    tx.has_unsettled_sends()?,
+                    tx.live_sends::<SendRecord>()?.len(),
+                ))
+            })
+            .unwrap()
+    };
+    assert_eq!(waits(), (true, 1));
+    let status = json!({"send_id": "head-unknown"});
+    let settled = dispatch(&f, "session.send_status", status.clone()).await;
+
+    f.clock.fetch_add(LATE_LANDING_WAIT_MS, Ordering::SeqCst);
+    f.observe(&reference).await;
+    assert_eq!(waits(), (false, 0));
+    assert_eq!(dispatch(&f, "session.send_status", status).await, settled);
 }
 
 fn pin_recordings(recordings: &[(&str, String)]) {

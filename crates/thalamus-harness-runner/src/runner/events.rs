@@ -2341,6 +2341,14 @@ impl Runner {
                             events.push(json!({"event":"run_ended", "run_id":run.run_id, "state":run.state, "reason":run.reason}));
                         }
                     }
+                    if send.delivered.as_ref().is_some_and(|d| d.r#as == "unknown")
+                        && send.reconcile_deadline_ms.is_some_and(|deadline| {
+                            now >= deadline.saturating_add(LATE_LANDING_WAIT_MS)
+                        })
+                    {
+                        send.reconcile_deadline_ms = None;
+                        changed_sends.push(index);
+                    }
                     continue;
                 }
             }
