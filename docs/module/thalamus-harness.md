@@ -6,7 +6,8 @@ Third-Party Harnesses lets the chats of your Fonsos and Projects run in Claude C
 
 - **A Claude plan runs in Claude Code.** The program has to be on the computer where CortexKit runs.
 - **An Antigravity plan runs in Antigravity.** The same goes for this program.
-- **OpenCode and Pi** run only if CortexKit was set up with them on your computer. CortexKit doesn't pick up a copy you installed yourself, and `ck harness install` doesn't install them.
+- **Chats that you bring over from OpenCode go on in OpenCode.** CortexKit installs a copy of its own for them and doesn't use one that you installed yourself.
+- **Pi** runs only if CortexKit was set up with it on your computer. CortexKit doesn't pick up a copy you installed yourself, and `ck harness install` doesn't install it.
 
 If you use none of these, you need nothing from this page. Chats that run in Model Runner work without these programs.
 
@@ -29,16 +30,18 @@ It prints one line for each program, for example:
 ```text
 Claude Code 2.1.358: found on this computer
 Antigravity: not installed. To install it, run `ck harness install antigravity`.
+OpenCode: not installed. To install it, run `ck harness install opencode`.
 ```
 
-**Install Claude Code or Antigravity:**
+**Install a program:**
 
 ```sh
 ck harness install claude-code
 ck harness install antigravity
+ck harness install opencode
 ```
 
-CortexKit asks you to confirm that it's you, then downloads the program and shows how far it is. Claude Code comes from npm and is about 160 MB; Antigravity comes from Google's release on GitHub and is about 100 to 130 MB. CortexKit installs only a version on a list it has signed, and throws a download away if it isn't exactly the listed file. A copy of your own that works is left as it is, and nothing is downloaded.
+CortexKit asks you to confirm that it's you, then downloads the program and shows how far it is. Claude Code comes from npm and is about 160 MB; Antigravity comes from Google's release on GitHub and is about 100 to 130 MB; OpenCode comes from npm with the parts that use your sign-ins, about 130 to 150 MB together. CortexKit installs only a version on a list it has signed, and throws a download away if it isn't exactly the listed file. A Claude Code or Antigravity of your own that works is left as it is, and nothing is downloaded.
 
 If you press Ctrl-C, only the command ends. The install goes on, and `ck harness status` shows how far it is.
 
@@ -47,6 +50,7 @@ If you press Ctrl-C, only the command ends. The install goes on, and `ck harness
 ```sh
 ck harness remove claude-code
 ck harness remove antigravity
+ck harness remove opencode
 ```
 
 A copy you installed yourself stays. If chats are still using CortexKit's copy, end them first. You can still read old chats after the program is gone.
@@ -103,7 +107,7 @@ Whether a side question about an Antigravity chat may look things up with tools 
 
 ### `/opencode2`
 
-Settings for chats in OpenCode. They matter only if CortexKit was set up with OpenCode. While OpenCode is switched off, the app hides the others and keeps their values.
+Settings for chats in OpenCode. They matter only if CortexKit has an OpenCode. While OpenCode is switched off, the app hides the others and keeps their values.
 
 ### `/opencode2/enabled`
 
@@ -175,7 +179,7 @@ The programs whose chats are announced to the usage count. It doesn't switch a p
 
 **Your sign-in.** It is kept in Credential Vault. Claude Code and Antigravity never get it: CortexKit adds it to each request on its way to the provider. OpenCode and Pi have a part of CortexKit inside them that asks Credential Vault for access while they work. CortexKit writes no password or key into their settings.
 
-**Backup.** If CortexKit's backup is on, it covers your Fonsos' chats in Claude Code, OpenCode and Pi, so they can be restored or moved to another computer. It doesn't cover the messages of Antigravity chats, the chats of a Fonso's helpers, or the programs themselves, which you install again.
+**Backup.** If CortexKit's backup is on, it covers your Fonsos' chats in all four programs, so they can be restored or moved to another computer. It doesn't cover quick sessions, the chats of a Fonso's helpers, or the programs themselves, which you install again.
 
 **What the programs may do.** The tools of a chat run with the rights of your user account. CortexKit gives a chat only the tools meant for it, but it doesn't lock the programs away from the rest of your computer.
 
@@ -221,9 +225,9 @@ CortexKit decides what each session sees (its system text, tools, model and cont
 
 ### Where the programs come from
 
-A harness runs only if its `enabled` setting is `true` and there is a program for it. For OpenCode 2 and Pi, that is the program named in the deployment file, `config.json` in the module's data folder. For Claude Code and Antigravity, a section in that file is optional. A section that is there wins, and has to name a supported version.
+A harness runs only if its `enabled` setting is `true` and there is a program for it. For Pi, that is the program named in the deployment file, `config.json` in the module's data folder. For the others, a section in that file is optional. A section that is there wins, and has to name a supported version.
 
-Without a section, each start of a process takes the first usable copy: the person's own, on `PATH`, then in `~/.local/bin`, then in `/opt/homebrew/bin` and `/usr/local/bin` (on Windows `%LOCALAPPDATA%\Programs\claude-code` or `\antigravity`), then the one that `ck harness install` put into the module's data folder. A copy that the signed version list calls broken is skipped. With no usable copy, a message is refused with `harness_not_installed` or `harness_broken`, before anything is recorded.
+Without a section, OpenCode 2 is the copy that `ck harness install` put into the module's data folder. For Claude Code and Antigravity, each start of a process takes the first usable copy: the person's own, on `PATH`, then in `~/.local/bin`, then in `/opt/homebrew/bin` and `/usr/local/bin` (on Windows `%LOCALAPPDATA%\Programs\claude-code` or `\antigravity`), then the one that `ck harness install` put into the module's data folder. A copy that the signed version list calls broken is skipped. With no usable copy, a message is refused with `harness_not_installed` or `harness_broken`, before anything is recorded.
 
 ### Supported versions
 
