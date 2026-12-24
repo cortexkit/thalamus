@@ -261,11 +261,26 @@ matching login stays in the list and is reported as a warning.
 Without an `opencode2` section in the deployment file, the module looks for OpenCode for each
 server it starts, and runs it with four sign-in plugins that CortexKit brings. It takes the
 person's own first: `opencode` or `opencode2` in the folders of `PATH`, then in those that
-OpenCode's installers use. An entry that is a script or a launcher is followed to its program
+OpenCode's installers use, then in those of the [person's terminal](#programs-that-only-the-persons-terminal-finds). An entry that is a script or a launcher is followed to its program
 and never run. OpenCode 2.3.2 and every later 2.x runs. One this build wasn't checked with is
 labelled `not_verified_yet`. A version that can't run doesn't end the search. With none of
 the person's that can run, the module takes the one that `ck harness install opencode`
 installed.
+
+##### Programs that only the person's terminal finds
+
+Version managers such as nvm and fnm, and npm with a prefix of its own, put programs into
+folders that only the `PATH` of a terminal has, and a background service doesn't get that
+`PATH`. When one of the four harnesses isn't found, the module asks the person's shell for
+it: `$SHELL`, else zsh, else bash, started as a login shell and interactive, because their
+files differ, and ended after 3 seconds. It gets the usual names of the environment, none of
+the module's own. The folders are kept in `login-path.json` and searched last, so an answer
+changes nothing that is found without it. The module asks once per start, and again, at
+most every five minutes, when somebody reads `harness.status` while a harness is missing. On
+Windows nothing is asked: there a service has the person's `PATH` as it was when they signed
+in.
+
+##### A person's own OpenCode
 
 A person's own OpenCode is found and reported (`not_installed` with `source: "person"`), but
 nothing is started or downloaded until somebody needs it: a send or an import in it, or
@@ -375,6 +390,7 @@ The store's folder, which the daemon's storage descriptor names; by default
 | `closed-history/` | The encrypted old messages of chats that changed their harness, copied after `store.db` into every backup, all but its `leases/`, which belong to this computer. `restore-install --from-backup` places it together with the store. A backup of an older version doesn't have it: the store is placed alone, and a chat whose sealed part is missing refuses those messages with `sealed_part_unreadable`. The key is in the vault and comes back with the vault's own backup. |
 | `engram-catalog.json` | What Engram backs up: `store.db`, `payer/payer.db`, `removals/` and `closed-history/`. |
 | `harness-sign-ins.json` | For `ck doctor`: whether the vault holds a login that Claude Code, Antigravity or OpenCode would run on; see [data model](data-model.md#7-which-programs-the-sign-ins-need). |
+| `login-path.json` | The folders of the `PATH` that the person has in their terminal; see [programs that only the terminal finds](#programs-that-only-the-persons-terminal-finds). |
 | `hosts/opencode/` | `own.json` says whether a person's own OpenCode is needed, and which program was copied. `own-<version>-<digest>/` is that copy. |
 | `harnesses/` | The programs that `harness.install` installed, and in `opencode-sign-ins/` the sign-in plugins for a person's own OpenCode. |
 | `provider-auth/` | Owner-only state of the sign-in plugins of an OpenCode or a Pi without a section in the deployment file. |
@@ -689,7 +705,9 @@ running it on the live store.
 Without a `pi` section in the deployment file, Pi runs from the copy a person installed.
 The module looks for `pi` (`pi.cmd` and `pi.exe` on Windows) in the folders of `PATH`, then
 in `~/.local/bin`, `~/.pi/agent/bin`, `~/.bun/bin`, `/opt/homebrew/bin`, `/usr/local/bin`,
-`~/.npm-global/bin` and, on Windows, `%APPDATA%\npm`. It never runs the file it finds, but
+`~/.npm-global/bin`, Volta's folder for Pi's package and, on Windows, `%APPDATA%\npm`, and last
+in those of the [person's terminal](#programs-that-only-the-persons-terminal-finds). It never
+runs the file it finds, but
 the npm package `@earendil-works/pi-coding-agent` behind it: an npm link or `.cmd`, or the
 release that Pi's own installer names in `~/.pi/agent/install/current-version`. The Node is
 the one that belongs to that copy, else the one beside it, else the first in the same

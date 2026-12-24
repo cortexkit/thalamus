@@ -77,7 +77,7 @@ impl Watermark {
     }
 }
 
-pub(super) fn read_file(data_dir: &Path, name: &str, limit: usize) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_file(data_dir: &Path, name: &str, limit: usize) -> io::Result<Option<Vec<u8>>> {
     let path = data_dir.join(name);
     if !private_fs::regular_file_at(&path)? {
         return Ok(None);
@@ -92,7 +92,7 @@ pub(super) fn read_file(data_dir: &Path, name: &str, limit: usize) -> io::Result
     Ok(Some(bytes))
 }
 
-pub(super) fn replace_file(data_dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn replace_file(data_dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let path = data_dir.join(name);
     private_fs::regular_file_at(&path)?;
     let mut temp = private_fs::temp_file_in(data_dir)?;

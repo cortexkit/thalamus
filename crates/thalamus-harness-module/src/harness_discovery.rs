@@ -63,6 +63,9 @@ pub struct SearchPaths<'a> {
     pub program_files: Option<&'a Path>,
     /// XDG_DATA_HOME, when it is set.
     pub data_home: Option<&'a Path>,
+    /// The folders of the PATH that the person has in their terminal, once their shell was
+    /// asked. They come last, so that asking changes nothing that is found without them.
+    pub login_dirs: &'a [PathBuf],
 }
 
 impl SearchPaths<'_> {
@@ -119,15 +122,17 @@ impl SearchPaths<'_> {
             .filter(|dir| dir.is_absolute())
             .cloned()
             .chain(usual)
+            .chain(self.login_dirs.iter().cloned())
             .flat_map(move |dir| names.iter().map(move |name| dir.join(name)))
     }
 
-    /// The folders of PATH and then those in which Pi's installers put it and its Node, in
-    /// this order and each once.
+    /// The folders of PATH, those in which Pi's installers put it and its Node, and then those
+    /// of the person's terminal, in this order and each once.
     pub(crate) fn pi_and_path_folders(&self) -> Vec<PathBuf> {
         let mut folders = Vec::new();
         let path_dirs = self.path_dirs.iter().filter(|dir| dir.is_absolute());
-        for folder in path_dirs.cloned().chain(self.pi_folders()) {
+        let last = self.login_dirs.iter().cloned();
+        for folder in path_dirs.cloned().chain(self.pi_folders()).chain(last) {
             if !folders.contains(&folder) {
                 folders.push(folder);
             }
@@ -155,6 +160,7 @@ impl SearchPaths<'_> {
             on_unix("/opt/homebrew/bin"),
             on_unix("/usr/local/bin"),
             below(self.home, ".npm-global/bin").filter(|_| !windows),
+            volta(self.home, find::PACKAGE).filter(|_| !windows),
             below(self.app_data, "npm").filter(|_| windows),
         ]
         .into_iter()
@@ -186,6 +192,7 @@ impl SearchPaths<'_> {
         }
         // The usual prefix for a global npm folder that needs no administrator.
         in_home(&[".npm-global", "bin"]);
+        folders.extend(volta(home, "@opencode/cli"));
         folders.extend(
             [
                 // Homebrew on Apple computers with their own processors.
@@ -212,6 +219,14 @@ impl SearchPaths<'_> {
             _ => path.is_file(),
         })
     }
+}
+
+/// Where Volta puts the commands of npm's `package`. What it has in PATH under their names is
+/// a program of its own, which starts them.
+fn volta(home: Option<&Path>, package: &str) -> Option<PathBuf> {
+    let home = home.filter(|home| home.is_absolute())?;
+    let packages = home.join(".volta/tools/image/packages");
+    Some(packages.join(package).join("bin"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -690,6 +705,7 @@ mod tests {
                 app_data: None,
                 program_files: None,
                 data_home: None,
+                login_dirs: &[],
             },
             data_root: root,
             explicit: None,
@@ -742,6 +758,7 @@ mod tests {
                 app_data: None,
                 program_files: None,
                 data_home: None,
+                login_dirs: &[],
             };
             for (harness, key, unix_names, win_names) in [
                 (
@@ -795,6 +812,7 @@ mod tests {
         let app_data = temp.path().join("roaming");
         // A folder that is in PATH as well is looked at once, at its place in PATH.
         let path_dirs = [temp.path().join("first"), home.join(".bun/bin")];
+        let login_dirs = [home.join(".nvm/versions/node/v24.1.0/bin")];
         let search = |platform| {
             SearchPaths {
                 platform,
@@ -804,6 +822,7 @@ mod tests {
                 app_data: Some(&app_data),
                 program_files: None,
                 data_home: None,
+                login_dirs: &login_dirs,
             }
             .candidates(DiscoverableHarness::Pi)
             .collect::<Vec<_>>()
@@ -819,6 +838,8 @@ mod tests {
                 "/opt/homebrew/bin/pi".into(),
                 "/usr/local/bin/pi".into(),
                 home.join(".npm-global/bin/pi"),
+                home.join(".volta/tools/image/packages/@earendil-works/pi-coding-agent/bin/pi"),
+                login_dirs[0].join("pi"),
             ]
         );
         let folders = [
@@ -827,6 +848,7 @@ mod tests {
             home.join(".local/bin"),
             home.join(".pi/agent/bin"),
             app_data.join("npm"),
+            login_dirs[0].clone(),
         ];
         let expected: Vec<_> = folders
             .iter()
@@ -841,6 +863,7 @@ mod tests {
         let path_dirs = [temp.path().join("path"), "relative".into()];
         let home = temp.path().join("home");
         let app_data = temp.path().join("roaming");
+        let login_dirs = [temp.path().join("terminal")];
         let paths = |platform| SearchPaths {
             platform,
             path_dirs: &path_dirs,
@@ -849,6 +872,7 @@ mod tests {
             app_data: Some(&app_data),
             program_files: None,
             data_home: None,
+            login_dirs: &login_dirs,
         };
         for (platform, folders, names) in [
             (
@@ -859,6 +883,7 @@ mod tests {
                     home.join(".local/bin"),
                     home.join(".bun/bin"),
                     home.join(".npm-global/bin"),
+                    home.join(".volta/tools/image/packages/@opencode/cli/bin"),
                     "/opt/homebrew/bin".into(),
                     "/usr/local/bin".into(),
                     "/home/linuxbrew/.linuxbrew/bin".into(),
@@ -920,6 +945,7 @@ mod tests {
                     app_data: None,
                     program_files: None,
                     data_home: None,
+                    login_dirs: &[],
                 },
                 ..request(temp.path(), &dirs)
             },

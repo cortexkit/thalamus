@@ -93,7 +93,9 @@ fn the_backup_catalog_is_the_modules_own() {
             "thalamus-harness/store",
             "thalamus-harness/payer",
             "thalamus-harness/store-high-water",
-            "thalamus-harness/removals"
+            "thalamus-harness/removals",
+            "thalamus-harness/closed-history",
+            "thalamus-harness/closed-history-leases"
         ]
     );
 }

@@ -88,6 +88,7 @@ impl Rig {
             app_data: None,
             program_files: None,
             data_home: None,
+            login_dirs: Vec::new(),
         });
         self.config(json!({"format": 2}));
         self
@@ -106,6 +107,7 @@ impl Rig {
             app_data: None,
             program_files: None,
             data_home: None,
+            login_dirs: Vec::new(),
         });
         rig.config(json!({"format": 2}));
         rig
@@ -155,6 +157,7 @@ impl Rig {
             app_data: None,
             program_files: None,
             data_home: None,
+            login_dirs: &[],
         };
         let status = self.reader.rows(config, &paths).await.unwrap();
         status
@@ -702,4 +705,44 @@ async fn a_data_folder_behind_a_link_is_read_like_any_other() {
             .unwrap(),
         None
     );
+}
+
+/// A person's program that only the PATH of their terminal leads to.
+#[tokio::test]
+async fn a_program_from_the_persons_terminal_is_found_and_stays_found() {
+    let mut rig = Rig::searching(decisions::listed("2.1.10", 1, json!({})), &["bin"]);
+    let claude = rig.script("versions/v24/bin/claude", "echo '2.1.10 (Claude Code)'");
+    let terminal = claude.parent().unwrap().canonicalize().unwrap();
+    let shell = rig.script(
+        "shell",
+        &format!("export PATH='{}'\neval \"$4\"", terminal.display()),
+    );
+    Arc::get_mut(&mut rig.reader).unwrap().login.shells = Some(vec![shell]);
+
+    // Without asking, as the doctor looks.
+    assert!(!rig.reader.any_copy(DiscoverableHarness::ClaudeCode));
+    let row = serde_json::to_value(rig.reader.read().await.unwrap()).unwrap();
+    let row = &row["harnesses"][0];
+    let claude = terminal.join("claude");
+    assert_eq!(row["path"], claude.to_str().unwrap(), "{row}");
+    assert_eq!(
+        (&row["state"], &row["source"]),
+        (&json!("ready"), &json!("person"))
+    );
+
+    // After a restart a launch and the doctor find it, whatever a shell would say.
+    rig.relist(2, decisions::listed("2.1.10", 1, json!({})));
+    assert!(rig.reader.any_copy(DiscoverableHarness::ClaudeCode));
+    let found = rig
+        .reader
+        .find(
+            DiscoverableHarness::ClaudeCode,
+            SelectionMode::Launch,
+            |found| match found {
+                Selection::Ready(copy) => Some(copy.path),
+                _ => None,
+            },
+        )
+        .await;
+    assert_eq!(found, Some(claude));
 }

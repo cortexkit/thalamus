@@ -16,6 +16,7 @@ pub(crate) use document::accepted_artifacts;
 pub use document::{
     Artifact, DefaultRefusal, Document, EligibleDefault, ListedSignIns, HARNESS_LIST_LEVEL,
 };
+pub(crate) use high_water::{read_file, replace_file};
 pub use list::{ListError, ListState};
 pub use pi::{pi_refusal, OLDEST_PI};
 pub use range::in_range;

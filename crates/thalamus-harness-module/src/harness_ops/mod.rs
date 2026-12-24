@@ -1,6 +1,7 @@
 //! Harness management operations, and the search for a copy that both they and session
 //! launches (`crate::harness_programs`) use.
 
+mod login_shell;
 mod operations;
 mod probes;
 #[cfg(test)]
@@ -16,6 +17,7 @@ use std::{
 };
 
 use jiff::Timestamp;
+use login_shell::{Ask, LoginShell};
 use serde::Serialize;
 use tokio::sync::watch;
 
@@ -139,6 +141,11 @@ impl StatusRow {
         self.reason_code = Some(why.cause);
     }
 
+    /// Whether some copy can be used, or could once it's set up.
+    fn is_found(&self) -> bool {
+        matches!(self.state, State::Ready | State::Installing) || self.is_not_set_up()
+    }
+
     /// Whether this is the person's own OpenCode, which can run but isn't set up yet.
     fn is_not_set_up(&self) -> bool {
         self.source == Some(PERSON) && self.state == State::NotInstalled
@@ -178,6 +185,7 @@ pub struct StatusReader {
     list: Arc<ListClient>,
     probes: probes::Probes,
     nodes: probes::Nodes,
+    login: LoginShell,
     /// The person's own OpenCode.
     own_opencode: Arc<Own>,
     looked: watch::Sender<()>,
@@ -199,6 +207,7 @@ struct SearchEnvironment {
     app_data: Option<PathBuf>,
     program_files: Option<PathBuf>,
     data_home: Option<PathBuf>,
+    login_dirs: Vec<PathBuf>,
 }
 
 impl SearchEnvironment {
@@ -219,6 +228,7 @@ impl SearchEnvironment {
             data_home: std::env::var_os("XDG_DATA_HOME")
                 .filter(|folder| !folder.is_empty())
                 .map(PathBuf::from),
+            login_dirs: Vec::new(),
         }
     }
 
@@ -231,6 +241,7 @@ impl SearchEnvironment {
             app_data: self.app_data.as_deref(),
             program_files: self.program_files.as_deref(),
             data_home: self.data_home.as_deref(),
+            login_dirs: &self.login_dirs,
         }
     }
 }
@@ -258,6 +269,7 @@ impl StatusReader {
             app_data: None,
             program_files: None,
             data_home: None,
+            login_dirs: Vec::new(),
         });
         reader
     }
@@ -289,6 +301,7 @@ impl StatusReader {
 
     pub fn new(root: PathBuf, store: InstallStore, list: Arc<ListClient>) -> Self {
         Self {
+            login: LoginShell::new(root.clone()),
             own_opencode: Own::new(root.clone()),
             root,
             store,
@@ -305,7 +318,14 @@ impl StatusReader {
 
     pub async fn read(&self) -> Result<StatusRows, String> {
         let config = self.config_paths()?;
-        let rows = self.rows(&config, &self.search_environment().paths()).await;
+        let mut search = self.search_environment();
+        let mut rows = self.rows(&config, &search.paths()).await;
+        let found = |rows: &StatusRows| rows.harnesses.iter().all(StatusRow::is_found);
+        if rows.as_ref().is_ok_and(|rows| !found(rows))
+            && self.ask_shell(&mut search, Ask::Again).await
+        {
+            rows = self.rows(&config, &search.paths()).await;
+        }
         self.looked.send_replace(());
         rows
     }
@@ -412,7 +432,7 @@ impl StatusReader {
         mode: SelectionMode,
         took: impl FnOnce(Selection<'_, VersionPin>) -> T,
     ) -> T {
-        let search = self.search_environment();
+        let mut search = self.search_environment();
         loop {
             let (document, now) = self.snapshot();
             let list = CurrentList {
@@ -424,6 +444,10 @@ impl StatusReader {
                     self.store.selected(harness, mode).map_err(Unusable::from)
                 })
                 .await;
+            let ready = matches!(selection, Selection::Ready(_));
+            if !ready && self.ask_shell(&mut search, Ask::Once).await {
+                continue;
+            }
             // The list can be replaced while a probe runs, and its labels decide.
             if self.revalidate().ok().flatten() == document.as_ref().map(Document::seq) {
                 return took(selection);
@@ -432,11 +456,20 @@ impl StatusReader {
     }
 
     fn search_environment(&self) -> SearchEnvironment {
+        let environment = SearchEnvironment::read();
         #[cfg(test)]
-        if let Some(search) = &self.search {
-            return search.clone();
+        let environment = self.search.clone().unwrap_or(environment);
+        SearchEnvironment {
+            login_dirs: self.login.folders(),
+            ..environment
         }
-        SearchEnvironment::read()
+    }
+
+    /// Whether the person's shell now names other folders than `search` has, which then has
+    /// them.
+    async fn ask_shell(&self, search: &mut SearchEnvironment, ask: Ask) -> bool {
+        let answer = self.login.ask(&search.login_dirs, ask).await;
+        answer.map(|folders| search.login_dirs = folders).is_some()
     }
 
     fn config_paths(&self) -> Result<HarnessPaths, String> {
@@ -550,6 +583,7 @@ impl StatusReader {
             app_data: None,
             program_files: None,
             data_home: None,
+            login_dirs: &[],
         };
         #[cfg(test)]
         let paths = match harness {

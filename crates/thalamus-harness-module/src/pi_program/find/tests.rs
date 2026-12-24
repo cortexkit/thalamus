@@ -56,6 +56,7 @@ impl Home {
             app_data: None,
             program_files: None,
             data_home: None,
+            login_dirs: &[],
         }
     }
 }

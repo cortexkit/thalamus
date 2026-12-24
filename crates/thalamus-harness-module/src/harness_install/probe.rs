@@ -132,7 +132,6 @@ async fn run(
     harness: ListedHarness,
     entry: Option<&Path>,
 ) -> Result<(ExitStatus, Vec<u8>)> {
-    use rustix::process::{kill_process_group, Pid, Signal};
     use std::process::Stdio;
 
     let deadline = Instant::now() + limit;
@@ -154,32 +153,41 @@ async fn run(
     let mut stdout = child.stdout.take().expect("piped stdout");
     let result = collect(deadline, &mut stdout, child.wait()).await;
     if result.is_err() {
-        if let Some(group) = child
-            .id()
-            .and_then(|pid| i32::try_from(pid).ok())
-            .filter(|&pid| pid > 1)
-            .and_then(Pid::from_raw)
-        {
-            // We created a new group at the child's PID and still hold that unreaped
-            // child. Its group number cannot belong to a recycled process.
-            match kill_process_group(group, Signal::KILL) {
-                Ok(()) => {
-                    child.wait().await.map_err(process_error)?;
-                }
-                Err(why) => {
-                    child.kill().await.map_err(process_error)?;
-                    if why != rustix::io::Errno::SRCH {
-                        return Err(failed(format!(
-                            "cannot stop --version process group: {why}"
-                        )));
-                    }
-                }
-            }
-        } else {
-            child.kill().await.map_err(process_error)?;
-        }
+        end_group(&mut child).await?;
     }
     result
+}
+
+/// End a child that was started with a process group of its own, and what it started.
+#[cfg(unix)]
+pub(crate) async fn end_group(child: &mut tokio::process::Child) -> Result<()> {
+    use rustix::process::{kill_process_group, Pid, Signal};
+
+    if let Some(group) = child
+        .id()
+        .and_then(|pid| i32::try_from(pid).ok())
+        .filter(|&pid| pid > 1)
+        .and_then(Pid::from_raw)
+    {
+        // We created a new group at the child's PID and still hold that unreaped
+        // child. Its group number cannot belong to a recycled process.
+        match kill_process_group(group, Signal::KILL) {
+            Ok(()) => {
+                child.wait().await.map_err(process_error)?;
+            }
+            Err(why) => {
+                child.kill().await.map_err(process_error)?;
+                if why != rustix::io::Errno::SRCH {
+                    return Err(failed(format!(
+                        "cannot stop --version process group: {why}"
+                    )));
+                }
+            }
+        }
+    } else {
+        child.kill().await.map_err(process_error)?;
+    }
+    Ok(())
 }
 
 #[cfg(windows)]

@@ -48,6 +48,7 @@ impl Rig {
             app_data: None,
             program_files: None,
             data_home: None,
+            login_dirs: &[],
         };
         let config = self.config(json!({"format": 2}));
         let status = self.reader.rows(&config, &paths).await.unwrap();
