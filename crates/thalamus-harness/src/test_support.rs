@@ -1,10 +1,20 @@
-//! Harness test counters and Unix executable fixtures.
+//! Harness test counters and executable fixtures.
 
 #[cfg(unix)]
 #[path = "../../../tests/support/executable.rs"]
 mod executable;
 #[cfg(unix)]
 pub use executable::write_executable;
+
+/// Write a program that a test starts. A Windows process started meanwhile inherits no open
+/// file of this one, so nothing else can hold the new program open.
+#[cfg(windows)]
+pub fn write_executable(
+    path: &std::path::Path,
+    mut source: impl std::io::Read,
+) -> std::io::Result<()> {
+    std::io::copy(&mut source, &mut std::fs::File::create(path)?).map(drop)
+}
 
 #[cfg(all(unix, test))]
 mod executable_tests;

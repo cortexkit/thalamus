@@ -3,8 +3,6 @@
 
 use serde_json::{json, Value};
 use std::{
-    fs::File,
-    io::Seek,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{mpsc, Arc, Mutex},
@@ -302,6 +300,7 @@ fn a_refused_confirmation_is_a_sentence_and_one() {
 #[cfg(target_os = "linux")]
 #[test]
 fn while_the_question_is_open_the_program_itself_waits_and_touches_no_terminal() {
+    use std::{fs::File, io::Seek};
     for args in [
         &["install", "claude-code"][..],
         &["remove", "claude-code", "--json"],
