@@ -152,7 +152,7 @@ pub(super) fn align(items: &[Value], steps: &[Step], cut: i64) -> Result<Option<
     if between
         .clone()
         .any(|s| sent(s) && !history::thrown_away(&s.body))
-        || (!reaches_cut && gap > between.count())
+        || (!reaches_cut && gap > between.clone().count())
     {
         return Err("the agent left out steps after the applied cut".into());
     }
@@ -162,6 +162,11 @@ pub(super) fn align(items: &[Value], steps: &[Step], cut: i64) -> Result<Option<
     if found.known.iter().rev().find_map(Known::last_idx) != Some(newest) {
         return Err("the request does not end at the newest stored step".into());
     }
+    // A view that cuts right before a reply the agent threw away keeps that reply. The request
+    // carries it as little as the ones further on.
+    found
+        .unsent
+        .extend(between.map(|step| history::mid(step.idx)));
     if padding {
         found.known.insert(0, Known::Padding);
     }

@@ -755,8 +755,21 @@ fn a_reply_the_agent_threw_away_is_passed_over() {
     assert_eq!(out.len(), 3, "{out:#?}");
     assert_eq!(out[1]["parts"][0]["text"], "§10§ done");
 
-    // A cut right before the thrown away reply leaves nothing of the chat out.
-    assert!(tail::align(&later[6..], &steps, 5).unwrap().is_some());
+    // A cut right before the thrown away reply leaves nothing of the chat out, and the view
+    // that keeps the reply is served without it.
+    let paired = tail::align(&later[6..], &steps, 5).unwrap().unwrap();
+    let unsent = paired.unsent.into_iter().collect();
+    let out = render(
+        &later[6..],
+        &paired.known,
+        &unsent,
+        &kept,
+        EPOCH,
+        &Notes::new(),
+    )
+    .unwrap();
+    assert_eq!(out.len(), 3, "{out:#?}");
+    assert_eq!(out[1]["parts"][0]["text"], "§10§ done");
     assert!(tail::align(&later[6..], &steps, 4).is_err());
 }
 
