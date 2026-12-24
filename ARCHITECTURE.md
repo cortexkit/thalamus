@@ -451,8 +451,7 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
 - **Start.** Handshake with the daemon and read the deployment file and the user
   settings: through the daemon's config gate when it offers one (a stamped computer with
   no approved settings starts on the built-in defaults with `Degraded` health), otherwise
-  from the user settings file. Invalid settings leave the module answering with
-  `Degraded` health, refusing runner requests and starting no hosts. With valid settings, open the store (replaying
+  from the user settings file. With valid settings, read the hosts' keys from the vault, open the store (replaying
   the removals journal, checking high-water, then opening the ledger); pin the executable
   for host launches; write the backup catalog; open the runner, session events, routing and compaction
   (sessions a restore affected start a new history line, so no cursor or number handed
@@ -480,8 +479,15 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   background, and a session on a held host resumes on it, never launched again. A holder
   that doesn't answer within 10 s leaves its host Unknown: named degraded on health,
   never signalled, no second host, and asked again every 30 s. If Claude Code's
-  servers can't start, only Claude Code sessions are refused. A store that can't open
-  leaves the module answering with `Degraded` health and no runner.
+  servers can't start, only Claude Code sessions are refused.
+- **A start that can't go on** (`wire/start_hold.rs`): settings that are invalid or can't
+  be fetched, a vault that hasn't answered for 3 s or refuses a key, a store that doesn't
+  open, or a file error while the runner opens. The process stays up, because the daemon
+  restarts a module that ends only a few times. Health is `Degraded` with a sentence that
+  names the cause, and a runner request is refused at once as `transient` with the same
+  sentence. The failed step is tried again every 30 s, and within a second or so of a
+  change to a settings file; the vault is asked all the time. An error after the hosts
+  have started still ends the process, with the reason in the module's log.
 - **Hosts.** A host disabled since the last start is stopped through its holder if
   it was carried across the restart; its runs end `interrupted`/`runner_shutdown`.
    When changed launch settings require a replacement, the carried host drains its current

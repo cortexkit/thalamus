@@ -38,14 +38,42 @@ use thalamus_holder::{
 
 /// Why a start was refused: everything it found that this build can't serve.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Refusal(pub Vec<String>);
+pub struct Refusal {
+    pub problems: Vec<String>,
+    /// What the store has to do with it, which decides what a person is told.
+    pub store: Option<StoreProblem>,
+}
+
+/// Why this build can't serve the store it found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreProblem {
+    /// A newer build wrote it.
+    Newer,
+    /// A build from before the oldest store this one migrates wrote it.
+    Older,
+    /// Its versions couldn't be read.
+    Unreadable,
+}
+
+impl Refusal {
+    /// The sentence a person reads on health, and in the refusal of a message.
+    pub(crate) fn sentence(&self) -> String {
+        use crate::wire::start_hold as say;
+        match self.store {
+            Some(StoreProblem::Newer) => say::NEWER_STORE.into(),
+            Some(StoreProblem::Older) => say::OLDER_STORE.into(),
+            Some(StoreProblem::Unreadable) => say::start_sentence(&self.problems.join("; ").into()),
+            None => say::RUNNING_HOSTS.into(),
+        }
+    }
+}
 
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
             "start refused by its compatibility preflight: {}",
-            self.0.join("; ")
+            self.problems.join("; ")
         )
     }
 }
@@ -79,13 +107,21 @@ pub async fn check(
     let descriptor = descriptor.clone();
     let store = tokio::task::spawn_blocking(move || check_store(&descriptor))
         .await
-        .unwrap_or_else(|error| Err(vec![format!("the store check didn't finish: {error}")]));
+        .unwrap_or_else(|error| {
+            Err(Refusal {
+                problems: vec![format!("the store check didn't finish: {error}")],
+                store: Some(StoreProblem::Unreadable),
+            })
+        });
     match store {
         Ok(versions) if problems.is_empty() => Ok(versions),
-        Ok(_) => Err(Refusal(problems)),
+        Ok(_) => Err(Refusal {
+            problems,
+            store: None,
+        }),
         Err(store) => {
-            problems.extend(store);
-            Err(Refusal(problems))
+            problems.extend(store.problems);
+            Err(Refusal { problems, ..store })
         }
     }
 }
@@ -194,16 +230,12 @@ fn note_verdict(record: &HolderRecord, compat: &Compat, secrets: &crate::module_
 
 /// The store's recorded chain versions, read without the lease, or why this build can't
 /// serve them: a chain recorded above the version this build knows.
-pub fn check_store(descriptor: &StorageDescriptor) -> Result<StoreVersions, Vec<String>> {
+pub fn check_store(descriptor: &StorageDescriptor) -> Result<StoreVersions, Refusal> {
     match cortexkit_store::read_schema_versions(descriptor) {
         Ok(None) => Ok(StoreVersions::Missing),
         Ok(Some(versions)) => {
-            let problems = store_problems(&versions);
-            if problems.is_empty() {
-                Ok(StoreVersions::Read(versions))
-            } else {
-                Err(problems)
-            }
+            check_versions(&versions)?;
+            Ok(StoreVersions::Read(versions))
         }
         Err(error) => Ok(StoreVersions::Unavailable(error.to_string())),
     }
@@ -241,21 +273,21 @@ pub fn recheck_store(store: &cortexkit_store::SqliteStore) -> Result<(), Refusal
         }
         Ok(versions)
     });
-    let versions =
-        read.map_err(|err| Refusal(vec![format!("cannot read store chain versions: {err}")]))?;
-    let problems = store_problems(&versions);
-    if problems.is_empty() {
-        Ok(())
-    } else {
-        Err(Refusal(problems))
-    }
+    let versions = read.map_err(|err| Refusal {
+        problems: vec![format!("cannot read store chain versions: {err}")],
+        store: Some(StoreProblem::Unreadable),
+    })?;
+    check_versions(&versions)
 }
 
-fn store_problems(versions: &BTreeMap<String, u64>) -> Vec<String> {
+fn check_versions(versions: &BTreeMap<String, u64>) -> Result<(), Refusal> {
     if let Err(detail) = crate::store_schema::check_floor(|name| versions.get(name).copied()) {
-        return vec![format!("store_before_squash_point: {detail}")];
+        return Err(Refusal {
+            problems: vec![format!("store_before_squash_point: {detail}")],
+            store: Some(StoreProblem::Older),
+        });
     }
-    crate::cli::chain_versions()
+    let problems: Vec<_> = crate::cli::chain_versions()
         .into_iter()
         .filter_map(|(namespace, ours)| {
             let recorded = *versions.get(namespace)?;
@@ -265,7 +297,15 @@ fn store_problems(versions: &BTreeMap<String, u64>) -> Vec<String> {
                 )
             })
         })
-        .collect()
+        .collect();
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(Refusal {
+            problems,
+            store: Some(StoreProblem::Newer),
+        })
+    }
 }
 
 #[cfg(test)]

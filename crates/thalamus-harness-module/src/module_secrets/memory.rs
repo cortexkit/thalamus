@@ -15,6 +15,9 @@ pub(crate) struct Memory {
     values: Mutex<Values>,
     pub(crate) away: AtomicBool,
     pub(crate) lose_next_put_reply: AtomicBool,
+    /// A stored secret the vault refuses to give, for good.
+    #[cfg(test)]
+    pub(crate) damaged: Mutex<Option<String>>,
 }
 
 fn absent_error() -> ModuleSecretError {
@@ -34,8 +37,7 @@ impl Memory {
                     .map(|(name, value)| (name, (value.version, value.value)))
                     .collect(),
             ),
-            away: AtomicBool::new(false),
-            lose_next_put_reply: AtomicBool::new(false),
+            ..Self::default()
         }
     }
     fn available(&self) -> Result<(), ModuleSecretError> {
@@ -68,6 +70,13 @@ impl Vault for Memory {
 
     async fn get(&self, name: &str) -> Result<ModuleSecret, ModuleSecretError> {
         self.available()?;
+        #[cfg(test)]
+        if self.damaged.lock().unwrap().as_deref() == Some(name) {
+            return Err(ModuleSecretError::Other(CredentialResolverError::new(
+                CredentialErrorClass::Permanent,
+                "corrupt",
+            )));
+        }
         let values = self.values.lock().unwrap();
         let (version, value) = values.get(name).ok_or_else(absent_error)?;
         Ok(ModuleSecret {

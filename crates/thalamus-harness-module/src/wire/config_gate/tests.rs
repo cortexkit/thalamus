@@ -1,4 +1,5 @@
 use super::*;
+use crate::wire::startup_compat_tests::{health, refusal, serves, vault};
 use serde_json::{json, Value};
 use subc_protocol::config::{ConfigChanged, ConfigReviewReply, ConfigReviewRequest};
 
@@ -400,4 +401,124 @@ async fn config_gate_pending_ack_follows_runner_readiness_and_uses_only_the_deli
         send_body(&mut daemon.control, FrameType::Response, applied.header.corr, &ConfigAppliedReply::new()).await;
         daemon.stop().await;
     }).await.unwrap();
+}
+
+/// Settings that the daemon refuses, and then settings that only this module's rules refuse,
+/// are named on health, and the start asks again on the same connection once the file has
+/// changed. The daemon takes one declaration for each connection, so only `config.get` is
+/// sent again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settings_refused_through_the_gate_are_named_and_asked_for_again() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut daemon = Daemon::start().await;
+        let user = daemon.root.path().join("user.jsonc");
+        // In one step, so the module never sees a half-written file and asks once for each.
+        let replace = |text: &str| {
+            let new = user.with_extension("new");
+            std::fs::write(&new, text).unwrap();
+            std::fs::rename(new, &user).unwrap();
+        };
+        let mut corr = daemon.get().await;
+        replace(r#"{"pi":{"enabeld":false}}"#);
+        for last in [false, true] {
+            send_body(
+                &mut daemon.control,
+                FrameType::Error,
+                corr,
+                &ErrorBody::new("value_invalid", "thalamus-harness: /pi/enabeld"),
+            )
+            .await;
+            // The file changed after the first attempt began, so the module asks again.
+            if !last {
+                corr = daemon.get().await;
+            }
+        }
+        let sentence = "Third-Party Harnesses can't use its settings: /pi/enabeld in user.jsonc: unknown field or invalid variable name. It starts by itself once this is corrected.";
+        assert_eq!(refusal(&mut daemon.control, sentence).await["code"], "transient");
+        let report = health(&mut daemon.control).await;
+        assert_eq!(report["summary"], sentence);
+        let detail = report["detail"].as_str().unwrap();
+        assert!(
+            detail.contains("(value_invalid): thalamus-harness: /pi/enabeld;")
+                && detail.contains("user.jsonc at \"/pi/enabeld\": unknown field"),
+            "{detail}"
+        );
+
+        replace(r#"{"pi":{"env":{"MY_TOKEN":"sentinel"}}}"#);
+        let corr = daemon.get().await;
+        let mut refused = view(ConfigStatus::Unstamped, 0, false);
+        refused.effective["pi"]["env"] = json!({"MY_TOKEN": "sentinel"});
+        send_body(
+            &mut daemon.control,
+            FrameType::Response,
+            corr,
+            &ConfigGetReply::new(Some(refused), None),
+        )
+        .await;
+        refusal(
+            &mut daemon.control,
+            "/pi/env/MY_TOKEN in user.jsonc: variable name looks like a credential",
+        )
+        .await;
+        let report = health(&mut daemon.control).await;
+        assert!(!report.to_string().contains("sentinel"), "{report}");
+
+        let vault = vault(daemon.listener, KEY.into(), DAEMON_ID, DAEMON_VERSION);
+        replace("{}");
+        let corr = {
+            let frame = read_frame(&mut daemon.control).await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_slice::<ConfigGetRequest>(&frame.body).unwrap(),
+                ConfigGetRequest::new()
+            );
+            frame.header.corr
+        };
+        send_body(
+            &mut daemon.control,
+            FrameType::Response,
+            corr,
+            &ConfigGetReply::new(Some(view(ConfigStatus::Unstamped, 0, false)), None),
+        )
+        .await;
+        serves(&mut daemon.control, Duration::from_secs(30)).await;
+        drop(daemon.control);
+        daemon.child.await.unwrap().unwrap();
+        vault.abort();
+    })
+    .await
+    .unwrap();
+}
+
+/// The declaration's reply was lost: the daemon has the declaration, refuses a second one,
+/// and still delivers the settings.
+#[tokio::test]
+async fn a_declaration_the_daemon_already_has_goes_on_to_the_settings() {
+    let (tx, mut rx) = mpsc::channel(4);
+    let replies = Replies::default();
+    let root = tempfile::tempdir().unwrap();
+    let user = root.path().join("user.jsonc");
+    let daemon = async {
+        let mut answer = async |ty, body: Vec<u8>| {
+            let asked: Frame = rx.recv().await.unwrap();
+            let frame = Frame::build(ty, flags(), 0, 0, asked.header.corr, body).unwrap();
+            assert!(replies.receive(&frame));
+        };
+        let error = ErrorBody::new(ALREADY_DECLARED, "declared once per connection");
+        answer(FrameType::Error, serde_json::to_vec(&error).unwrap()).await;
+        let view = view(ConfigStatus::Unstamped, 0, false);
+        let reply = serde_json::to_vec(&ConfigGetReply::new(Some(view), None)).unwrap();
+        answer(FrameType::Response, reply).await;
+    };
+    let deployment = root.path().join("config.json");
+    let (loaded, ()) = tokio::join!(replies.load(&tx, &deployment, &user), daemon);
+    assert!(!loaded.unwrap().config.settings.carry_containment);
+}
+
+#[test]
+fn approved_settings_this_module_refuses_keep_the_reason() {
+    let mut active = view(ConfigStatus::Active, 4, true);
+    active.effective["pi"]["env"] = json!({"NODE_OPTIONS": "not safe"});
+    let chosen = select(ConfigGetReply::new(Some(active), None));
+    assert!(chosen.settings.is_none() && !chosen.unstamped);
+    assert!(chosen.refused.unwrap().contains("/pi/env/NODE_OPTIONS"));
 }

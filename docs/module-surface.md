@@ -355,7 +355,8 @@ same entry stays published until the returned session is admitted again. All
 three roots documents remain version 1.
 
 Deployment across the vault-only secret boundary is terminal: stop and replace every
-holder before placing the build. The module waits for Claustrum before preflight and
+holder before placing the build. The module waits for Claustrum before preflight (after
+3 s, runner requests are refused `transient` until it answers) and
 removes legacy secret files at startup. A rollback to a file-reading build must also
 be terminal; older builds cannot recover secrets from the vault.
 The daemon's module entry must enable `registration_channel` so its vault consumer
@@ -1065,8 +1066,16 @@ do not degrade health.
 `components.settings` reports `{ready, reason, warnings}`. An invalid user file,
 an invalid deployment file or a stopped conversion gives `Degraded`. The reason
 names the file, JSON pointer and problem without including a setting's value. The
-module completes HELLO, starts no host and refuses runner requests rather than
-holding them. Non-fatal warnings, such as a provider without a matching login or
+module completes HELLO, starts no host and refuses runner requests as `transient`
+rather than holding them. It reads the settings again when one of the files changes, and
+every 30 s, and starts once they are valid. Through the config gate the reason has the
+daemon's code and message, and what this module's own check of the user file finds.
+
+`components.preflight` names every other reason why a start can't go on yet: hosts of
+another version still running, a store that a newer version wrote or that doesn't open, a
+vault that is away or refuses a key, or a file error while the runner opens. The report's
+`summary` says it in a sentence for the person, runner requests are refused `transient`
+with the same sentence, and the start tries again every 30 s. Non-fatal warnings, such as a provider without a matching login or
 an unused user variable, are logged at start and name the affected setting by
 pointer (for example, `/pi/env/SHARED_DIR`). Warnings alone do not degrade health.
 

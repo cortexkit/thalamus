@@ -911,10 +911,9 @@ fn a_store_before_the_squash_point_is_refused_before_migrating() {
         tx.execute("DELETE FROM cortexkit_schema_version WHERE namespace='harness_ledger' AND version=5", [])
     }).unwrap();
     let expected = writer.with_read(|conn| Ok(versions(conn))).unwrap();
-    assert_eq!(
-        preflight::check_store(&descriptor).unwrap_err(),
-        std::slice::from_ref(&problem)
-    );
+    let refusal = preflight::check_store(&descriptor).unwrap_err();
+    assert_eq!(refusal.problems, std::slice::from_ref(&problem));
+    assert_eq!(refusal.sentence(), wire::start_hold::OLDER_STORE);
     drop(writer);
     let error = wire::open_ledger(&hello)
         .err()

@@ -29,7 +29,7 @@ struct Readiness {
     catalog: Option<String>,
     lease: Option<String>,
     settings: Option<String>,
-    settings_summary: &'static str,
+    settings_summary: String,
     settings_warnings: Vec<String>,
     missing_daemon_ops: Vec<&'static str>,
     vault_relay: Option<String>,
@@ -37,8 +37,11 @@ struct Readiness {
     host: Option<String>,
     host_summary: &'static str,
     observation: Option<String>,
-    /// Why the start's compatibility preflight refused (`crate::preflight`), while it does.
+    /// Why the start can't go on yet, while it can't: its compatibility preflight refused
+    /// (`crate::preflight`), the vault is away, or a step failed (`crate::wire::start_hold`).
     preflight: Option<String>,
+    /// The sentence a person reads for `preflight`, one for each kind of reason.
+    preflight_summary: String,
     restore_retention: Option<String>,
     /// Why the routing outbox is degraded: how many account observations it has parked
     /// because routing's answer couldn't be read, and the oldest one's event id. Cleared
@@ -83,7 +86,7 @@ impl Default for Health {
                 catalog: None,
                 lease: Some("writer lease not acquired".into()),
                 settings: None,
-                settings_summary: "",
+                settings_summary: String::new(),
                 settings_warnings: Vec::new(),
                 missing_daemon_ops: Vec::new(),
                 vault_relay: None,
@@ -92,6 +95,7 @@ impl Default for Health {
                 host_summary: HOST_NOT_READY,
                 observation: None,
                 preflight: None,
+                preflight_summary: String::new(),
                 restore_retention: None,
                 routing_outbox: None,
                 held_settings: None,
@@ -295,20 +299,29 @@ impl Health {
             r.observation = error;
         }
     }
-    /// Record why the start's compatibility preflight refused, or `None` once it passes.
-    /// A refused instance serves nothing, so the refusal leads the reported reasons.
-    pub fn preflight(&self, refusal: Option<String>) {
+    /// Record why the start can't go on, `reason` for operators and `summary` for a person.
+    /// A held start serves nothing, so this leads the reported reasons.
+    pub(crate) fn held(&self, reason: String, summary: String) {
+        self.set_preflight(Some(reason), summary);
+    }
+    /// The start goes on: its preflight passed, or the step that failed worked.
+    pub(crate) fn preflight_passed(&self) {
+        self.set_preflight(None, String::new());
+    }
+    fn set_preflight(&self, reason: Option<String>, summary: String) {
         let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
-        log_error_change("preflight", &r.preflight, &refusal);
-        r.preflight = refusal;
+        log_error_change("preflight", &r.preflight, &reason);
+        r.preflight = reason;
+        r.preflight_summary = summary;
     }
     /// Hold the start's preflight until its module secrets are read. Every start passes
     /// through this for a few milliseconds, so it changes readiness without the failure
     /// warning; the secrets reader warns on its own when the wait lasts.
-    pub fn preflight_waiting(&self, reason: &str) {
+    pub(crate) fn preflight_waiting(&self, sentence: &str) {
         let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
         crate::logging::transition("preflight", r.preflight.is_none(), false);
-        r.preflight = Some(reason.to_owned());
+        r.preflight = Some(sentence.to_owned());
+        r.preflight_summary = sentence.to_owned();
     }
     pub fn restore_retention(&self, reason: Option<String>) {
         let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
@@ -325,13 +338,13 @@ impl Health {
     pub(crate) fn settings(
         &self,
         error: Option<String>,
-        summary: &'static str,
+        summary: impl Into<String>,
         warnings: Vec<String>,
     ) {
         let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
         log_error_change("settings", &r.settings, &error);
         r.settings = error;
-        r.settings_summary = summary;
+        r.settings_summary = summary.into();
         r.settings_warnings = warnings;
     }
 
@@ -435,11 +448,8 @@ impl Health {
             .map(|_| "bus_unreachable".to_owned());
         let (detail, summary) = [
             // The store and lease stay unopened when settings are refused.
-            (&r.settings, r.settings_summary),
-            (
-                &r.preflight,
-                "The runner couldn't start with the hosts already running",
-            ),
+            (&r.settings, r.settings_summary.as_str()),
+            (&r.preflight, r.preflight_summary.as_str()),
             (
                 &r.restore_retention,
                 "The runner couldn't check what to keep after restoring its data",

@@ -310,7 +310,7 @@ async fn daemon_handshake(#[cfg_attr(not(unix), allow(unused_variables))] shutdo
         corr += 1;
         if health["detail"]
             .as_str()
-            .is_some_and(|detail| detail.contains("waiting for claustrum module secrets"))
+            .is_some_and(|detail| detail.contains("Waiting for the Credential Vault"))
         {
             assert!(health["status"]
                 .as_str()

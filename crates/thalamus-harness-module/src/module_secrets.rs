@@ -2,6 +2,7 @@
 
 use crate::runner::daemon_upgrade::Upgrade;
 use crate::vault_relay::{capability, share::Plugin, HostVault, HostedRelay};
+use crate::wire::start_hold::VaultWait;
 use cortexkit_claustrum_client::{
     ClaustrumCredentialResolver, CredentialErrorClass, CredentialResolver, CredentialResolverError,
     CredentialResolverFuture, ModuleSecret, ModuleSecretError, ModuleSecretSummary,
@@ -13,6 +14,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
+use thalamus_holder::record::{absence, Absence};
 
 const BACKOFF: Duration = Duration::from_millis(250);
 
@@ -441,26 +443,28 @@ impl Secrets {
     }
 
     /// Read before compatibility checks or opening the store: holders must remain
-    /// untouched while the vault is unavailable.
+    /// untouched while the vault is unavailable. The keys of a host proven gone aren't
+    /// asked for: nothing reads them again, and a damaged one must not hold up the start.
     pub(crate) async fn snapshot(
         &self,
         root: &Path,
-        health: &crate::health::Health,
+        wait: &mut VaultWait<'_>,
     ) -> Result<Snapshot, crate::Error> {
-        health.preflight_waiting("waiting for claustrum module secrets");
-        let started = std::time::Instant::now();
-        let mut logged = false;
         let mut names = Vec::new();
         let dir = thalamus_holder::holders_dir(root);
-        match std::fs::read_dir(dir) {
+        let unreadable = |error| format!("the folder {} can't be read: {error}", dir.display());
+        match std::fs::read_dir(&dir) {
             Ok(entries) => {
                 for entry in entries {
-                    let path = entry?.path();
+                    let path = entry.map_err(unreadable)?.path();
                     if path
                         .extension()
                         .is_some_and(|extension| extension == "json")
                     {
                         if let Ok(Some(record)) = thalamus_holder::record::read_record(&path) {
+                            if absence(&record) == Absence::Gone {
+                                continue;
+                            }
                             names.push(holder_name(&record.host_id));
                             if record.relay_provisioned {
                                 names.push(relay_name(&record.host_id));
@@ -470,28 +474,33 @@ impl Secrets {
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(unreadable(error).into()),
         }
-        loop {
-            match self.read_snapshot(&names).await {
-                Ok(snapshot) => {
-                    health.preflight(None);
-                    return Ok(snapshot);
+        let asking = async {
+            loop {
+                match self.read_snapshot(&names).await {
+                    Err((_, error)) if retryable(&error) => tokio::time::sleep(BACKOFF).await,
+                    answered => return answered,
                 }
-                Err(error) if retryable(&error) => {
-                    if !logged && started.elapsed() >= Duration::from_secs(3) {
-                        tracing::warn!(target: "lifecycle", "waiting for claustrum module secrets");
-                        logged = true;
-                    }
-                    tokio::time::sleep(BACKOFF).await;
-                }
-                Err(_) => return Err("claustrum module secrets refused startup".into()),
             }
-        }
+        };
+        let snapshot = wait
+            .during(asking)
+            .await
+            .map_err(|(what, error)| format!("the Credential Vault can't give {what}: {error}"))?;
+        wait.answered();
+        Ok(snapshot)
     }
 
-    async fn read_snapshot(&self, names: &[String]) -> Result<Snapshot, ModuleSecretError> {
-        self.0.list().await?;
+    /// The secrets in `names` that the vault has, or what it didn't give and its answer.
+    async fn read_snapshot(
+        &self,
+        names: &[String],
+    ) -> Result<Snapshot, (String, ModuleSecretError)> {
+        self.0
+            .list()
+            .await
+            .map_err(|error| ("its list of keys".into(), error))?;
         let mut snapshot = Snapshot::new();
         for name in names {
             match self.0.get(name).await {
@@ -499,7 +508,7 @@ impl Secrets {
                     snapshot.insert(name.clone(), secret);
                 }
                 Err(error) if absent(&error) => {}
-                Err(error) => return Err(error),
+                Err(error) => return Err((format!("the key {name}"), error)),
             }
         }
         Ok(snapshot)
@@ -556,27 +565,43 @@ impl Secrets {
         Ok(())
     }
 
-    /// After preflight passes, discard secrets of recorded processes proven gone.
-    pub(crate) async fn prune_gone(&self, root: &Path) -> Result<(), crate::Error> {
-        let entries = match std::fs::read_dir(thalamus_holder::holders_dir(root)) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error.into()),
+    /// After preflight passes, discard secrets of recorded processes proven gone. They are
+    /// deleted unread, since a damaged one can't be read. One that can't be deleted now
+    /// harms nothing and waits for the next start.
+    pub(crate) async fn prune_gone(&self, root: &Path) {
+        let Ok(entries) = std::fs::read_dir(thalamus_holder::holders_dir(root)) else {
+            return;
         };
-        for entry in entries {
-            let path = entry?.path();
+        let mut gone = std::collections::BTreeSet::new();
+        for path in entries.flatten().map(|entry| entry.path()) {
             if path.extension().is_none_or(|extension| extension != "json") {
                 continue;
             }
             if let Ok(Some(found)) = thalamus_holder::record::read_record(&path) {
-                if thalamus_holder::record::absence(&found)
-                    == thalamus_holder::record::Absence::Gone
-                {
-                    self.delete_holder(&found.host_id).await?;
+                if absence(&found) == Absence::Gone {
+                    self.revoke_relay(&found.host_id);
+                    gone.extend([relay_name(&found.host_id), holder_name(&found.host_id)]);
                 }
             }
         }
-        Ok(())
+        if gone.is_empty() {
+            return;
+        }
+        let deleted = async {
+            for secret in self.0.list().await? {
+                if gone.contains(&secret.name) {
+                    match self.0.delete(&secret.name, Some(secret.version)).await {
+                        Err(error) if !absent(&error) => return Err(error),
+                        _ => {}
+                    }
+                }
+            }
+            Ok::<_, ModuleSecretError>(())
+        };
+        if let Err(error) = deleted.await {
+            tracing::warn!(target: "lifecycle", %error,
+                "the vault kept the keys of hosts that are gone; the next start deletes them");
+        }
     }
 }
 
@@ -609,28 +634,26 @@ pub(crate) fn has_saved_relay(
 
 pub(crate) async fn connect(
     connection_file: &Path,
-    health: &crate::health::Health,
+    wait: &mut VaultWait<'_>,
     upgrade: Arc<Upgrade>,
 ) -> (Secrets, Arc<dyn CredentialResolver>) {
-    health.preflight_waiting("waiting for claustrum module secrets");
-    let started = std::time::Instant::now();
-    let mut logged = false;
-    loop {
-        if let Ok(consumer) =
-            subc_client_rs::SubcConsumer::connect(connection_file, Default::default()).await
-        {
-            let resolver = Arc::new(LiveVault {
-                resolver: ClaustrumCredentialResolver::with_consumer(Arc::new(consumer)),
-                upgrade,
-            });
-            return (Secrets::new(resolver.clone()), resolver);
+    let connecting = async {
+        loop {
+            if let Ok(consumer) =
+                subc_client_rs::SubcConsumer::connect(connection_file, Default::default()).await
+            {
+                return consumer;
+            }
+            tokio::time::sleep(BACKOFF).await;
         }
-        if !logged && started.elapsed() >= Duration::from_secs(3) {
-            tracing::warn!(target: "lifecycle", "waiting for claustrum module secrets");
-            logged = true;
-        }
-        tokio::time::sleep(BACKOFF).await;
-    }
+    };
+    let resolver = Arc::new(LiveVault {
+        resolver: ClaustrumCredentialResolver::with_consumer(Arc::new(
+            wait.during(connecting).await,
+        )),
+        upgrade,
+    });
+    (Secrets::new(resolver.clone()), resolver)
 }
 
 pub(crate) fn holder_name(host_id: &str) -> String {
@@ -671,12 +694,13 @@ fn retryable(error: &ModuleSecretError) -> bool {
 }
 
 /// Remove the old secret files; older builds must not recover their contents on rollback.
-pub(crate) fn remove_legacy_files(root: &Path) -> std::io::Result<()> {
+pub(crate) fn remove_legacy_files(root: &Path) -> Result<(), crate::Error> {
     let dir = thalamus_holder::holders_dir(root);
-    match std::fs::read_dir(dir) {
+    let unreadable = |error| format!("the folder {} can't be read: {error}", dir.display());
+    match std::fs::read_dir(&dir) {
         Ok(entries) => {
             for entry in entries {
-                let path = entry?.path();
+                let path = entry.map_err(unreadable)?.path();
                 if path
                     .extension()
                     .is_some_and(|extension| extension == "secret")
@@ -686,16 +710,18 @@ pub(crate) fn remove_legacy_files(root: &Path) -> std::io::Result<()> {
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+        Err(error) => return Err(unreadable(error).into()),
     }
     remove_if_present(&root.join("vault-relay/token"))?;
     remove_if_present(&root.join("pi-heads.json"))
 }
 
-fn remove_if_present(path: &Path) -> std::io::Result<()> {
+fn remove_if_present(path: &Path) -> Result<(), crate::Error> {
     match std::fs::remove_file(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        result => result,
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("the old file {} can't be deleted: {error}", path.display()).into())
+        }
+        _ => Ok(()),
     }
 }
 #[async_trait::async_trait]

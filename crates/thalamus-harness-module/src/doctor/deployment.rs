@@ -1,6 +1,9 @@
 mod cards;
 
-use super::{code, count, evidence, finding, open_regular, path_value, within, Paths, Targets};
+use super::{
+    code, count, evidence, finding, finding_saying, open_regular, path_value, within, Paths,
+    Targets,
+};
 use crate::config::{Deployment, LaunchConfig};
 use crate::harness_discovery::DiscoverableHarness;
 use crate::harness_programs;
@@ -23,13 +26,20 @@ pub(super) fn settings(paths: &Paths, out: &mut Vec<Finding>) -> Option<Settings
     match settings::check(&settings) {
         Ok(()) => Some(settings),
         Err(problem) => {
-            finding(
+            let field = field_code(&problem.pointer);
+            // The reasons are the module's own fixed texts, so no value from the file shows.
+            let summary = format!(
+                "Third-Party Harnesses can't run its agents: the setting {field} isn't allowed ({}). Correct it in Alfonso Desktop's Settings.",
+                problem.reason
+            );
+            finding_saying(
                 out,
                 "settings.invalid",
+                Some(&summary),
                 evidence([
                     ("count", count(1)),
                     ("path", path_value(&paths.settings, PathCategory::Config)),
-                    ("field", code(field_code(&problem.pointer))),
+                    ("field", code(field)),
                 ]),
             );
             None

@@ -516,3 +516,30 @@ fn help_census_covers_every_command_path() {
         assert!(output.stdout.is_empty());
     }
 }
+
+/// A run that ends with an error leaves the reason in the module's own log, where a report
+/// finds it: its standard error goes to the service that started it.
+#[test]
+fn a_run_that_fails_logs_why() {
+    let home = tempfile::tempdir().unwrap();
+    let missing = home.path().join("no-connection.json");
+    let output = Command::new(staged_harness())
+        .env("XDG_DATA_HOME", home.path().join("data"))
+        .env("XDG_CONFIG_HOME", home.path().join("config"))
+        .arg("--subc")
+        .arg(&missing)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let logs = home.path().join("data/cortexkit/thalamus-harness/logs");
+    let log: String = std::fs::read_dir(logs)
+        .unwrap()
+        .map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap())
+        .collect();
+    let line = log
+        .lines()
+        .find(|line| line.contains("module_run_failed"))
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(line.contains("error="), "{line}");
+}

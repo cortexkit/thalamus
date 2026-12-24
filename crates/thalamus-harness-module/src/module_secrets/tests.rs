@@ -42,6 +42,10 @@ fn old_or_not_yet_started_vaults_are_waits_but_not_found_is_absent() {
     assert!(!retryable(&error));
 }
 
+fn serving() -> tokio::sync::watch::Sender<crate::wire::Serving> {
+    tokio::sync::watch::Sender::new(crate::wire::Serving::Starting)
+}
+
 fn spec() -> thalamus_holder::LaunchSpec {
     thalamus_holder::LaunchSpec {
         host_id: "vault-proof".into(),
@@ -129,7 +133,10 @@ async fn a_holder_launched_with_a_vault_secret_attaches_without_secret_files() {
     .unwrap();
     assert_eq!(attached.generation, 1);
     let snapshot = secrets
-        .snapshot(root.path(), &crate::health::Health::default())
+        .snapshot(
+            root.path(),
+            &mut VaultWait::new(&Default::default(), &serving()),
+        )
         .await
         .unwrap();
     assert!(snapshot.contains_key("holder.vault-proof"));
@@ -228,7 +235,11 @@ async fn an_away_vault_degrades_startup_until_it_can_adopt_the_existing_holder()
     let health = Arc::new(crate::health::Health::default());
     let start = {
         let (secrets, health, root) = (secrets.clone(), health.clone(), root.path().to_owned());
-        tokio::spawn(async move { secrets.snapshot(&root, &health).await })
+        tokio::spawn(async move {
+            secrets
+                .snapshot(&root, &mut VaultWait::new(&health, &serving()))
+                .await
+        })
     };
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert!(
@@ -237,9 +248,7 @@ async fn an_away_vault_degrades_startup_until_it_can_adopt_the_existing_holder()
     );
     let (status, reason, _) = health.report();
     assert_eq!(status, subc_protocol::session::HealthStatus::Degraded);
-    assert!(reason
-        .unwrap()
-        .contains("waiting for claustrum module secrets"));
+    assert!(reason.unwrap().contains("Waiting for the Credential Vault"));
     assert_eq!(
         record::read_record(&record::record_path(&launched.dir, "vault-proof"))
             .unwrap()
@@ -277,6 +286,85 @@ async fn an_away_vault_degrades_startup_until_it_can_adopt_the_existing_holder()
     no_secret_files(root.path());
     drop(attached);
     stop(&mut launched).await;
+}
+
+/// A key the vault refuses for good holds the start only while its host may still run: a
+/// host proven gone needs no key, and its damaged one is deleted unread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_key_is_named_for_a_running_host_and_not_asked_for_once_it_is_gone() {
+    let root = tempfile::tempdir().unwrap();
+    let vault = Arc::new(memory::Memory::default());
+    let secrets = Secrets::new(vault.clone());
+    let mut launched = secrets
+        .launch(
+            root.path(),
+            &crate::holder_launch::image().unwrap(),
+            &spec(),
+        )
+        .await
+        .unwrap();
+    holder_record(root.path()).await;
+    *vault.damaged.lock().unwrap() = Some("holder.vault-proof".into());
+    let (health, serving) = (Default::default(), serving());
+    let mut wait = VaultWait::new(&health, &serving);
+    let refused = secrets.snapshot(root.path(), &mut wait).await.unwrap_err();
+    let refused = refused.to_string();
+    assert!(
+        refused.contains("the key holder.vault-proof") && refused.contains("corrupt"),
+        "{refused}"
+    );
+    stop(&mut launched).await;
+    assert!(secrets
+        .snapshot(root.path(), &mut wait)
+        .await
+        .unwrap()
+        .is_empty());
+    secrets.prune_gone(root.path()).await;
+    assert!(vault.list().await.unwrap().is_empty());
+}
+
+/// For the first seconds messages wait for the vault; after them they are told why, also
+/// while one request still hangs, and the start goes on once the vault answers.
+#[tokio::test(start_paused = true)]
+async fn a_wait_for_the_vault_is_told_after_three_seconds_and_ends_with_its_answer() {
+    use crate::wire::{start_hold::WAITING_FOR_VAULT, Serving};
+    let health = crate::health::Health::default();
+    let (serving, watched) = tokio::sync::watch::channel(Serving::Starting);
+    let mut wait = VaultWait::new(&health, &serving);
+    let summary = || health.health_report().summary;
+    assert_eq!(summary().as_deref(), Some(WAITING_FOR_VAULT));
+    let (answer, answered) = tokio::sync::oneshot::channel::<()>();
+    let look = async {
+        tokio::time::sleep(Duration::from_millis(2_900)).await;
+        assert!(matches!(&*watched.borrow(), Serving::Starting));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(matches!(&*watched.borrow(), Serving::Refused(why) if why == WAITING_FOR_VAULT));
+        answer.send(()).unwrap();
+    };
+    let (told, _) = tokio::join!(wait.during(answered), look);
+    told.unwrap();
+    wait.answered();
+    assert!(matches!(&*watched.borrow(), Serving::Starting));
+    assert_eq!(health.report().2["components"]["preflight"]["ready"], true);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unreadable_holders_folder_is_named() {
+    let root = tempfile::tempdir().unwrap();
+    let holders = thalamus_holder::holders_dir(root.path());
+    std::fs::write(&holders, "not a folder").unwrap();
+    let named = format!("the folder {} can't be read", holders.display());
+    let refused = Secrets::stand_in()
+        .snapshot(
+            root.path(),
+            &mut VaultWait::new(&Default::default(), &serving()),
+        )
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().starts_with(&named), "{refused}");
+    let refused = remove_legacy_files(root.path()).unwrap_err();
+    assert!(refused.to_string().starts_with(&named), "{refused}");
 }
 
 #[test]

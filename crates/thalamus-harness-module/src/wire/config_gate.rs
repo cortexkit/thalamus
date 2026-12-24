@@ -3,7 +3,9 @@
 use super::*;
 use crate::{config::LaunchConfig, settings};
 use serde::{de::DeserializeOwned, Serialize};
+use start_hold::SettingsRefused;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use subc_protocol::config::{
     ConfigAppliedReply, ConfigAppliedRequest, ConfigApplyResult, ConfigDeclareReply,
     ConfigDeclareRequest, ConfigGetReply, ConfigGetRequest, ConfigLayer, ConfigStatus, ConfigView,
@@ -20,8 +22,9 @@ pub(super) struct Loaded {
     /// acknowledgement becomes a negative acknowledgement if hosts did not become ready.
     pub report: Option<ConfigAppliedRequest>,
     /// Why the start runs on the built-in defaults instead of approved settings, if it
-    /// does. Health shows it as a degraded reason while the hosts run.
-    pub unapproved: Option<String>,
+    /// does, and the sentence a person reads for it. Health shows it as a degraded reason
+    /// while the hosts run.
+    pub unapproved: Option<(String, String)>,
 }
 
 pub(super) fn enabled(ack: &ModuleHelloAckBody) -> bool {
@@ -51,7 +54,16 @@ pub(super) fn schema_reply() -> Result<serde_json::Value, Error> {
 type Pending = Option<(u64, oneshot::Sender<Frame>)>;
 
 #[derive(Default)]
-pub(crate) struct Replies(Mutex<Pending>);
+pub(crate) struct Replies {
+    pending: Mutex<Pending>,
+    /// The daemon has this connection's declaration. It takes one for each connection, and
+    /// reads the person's file again at every `config.get`.
+    declared: AtomicBool,
+}
+
+/// The daemon's answer to a second declaration on one connection, which a start sends when
+/// the reply to its first one was lost.
+const ALREADY_DECLARED: &str = "declaration_order";
 
 impl Replies {
     pub(super) fn receive(&self, frame: &Frame) -> bool {
@@ -61,7 +73,7 @@ impl Replies {
         {
             return false;
         }
-        let mut pending = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
         if pending
             .as_ref()
             .is_some_and(|(corr, _)| *corr == frame.header.corr)
@@ -75,7 +87,10 @@ impl Replies {
     }
 
     fn clear(&self) {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).take();
+        self.pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
     }
 
     async fn call<T: DeserializeOwned>(
@@ -86,7 +101,7 @@ impl Replies {
     ) -> Result<T, Error> {
         self.request(tx, corr, request)
             .await?
-            .map_err(|error| format!("daemon config request refused: {}", error.code).into())
+            .map_err(|error| refused(&error).into())
     }
 
     /// `request`'s reply, or the daemon's refusal of it as the inner error.
@@ -97,7 +112,7 @@ impl Replies {
         request: &impl Serialize,
     ) -> Result<Result<T, ErrorBody>, Error> {
         let (reply, received) = oneshot::channel();
-        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some((corr, reply));
+        *self.pending.lock().unwrap_or_else(|p| p.into_inner()) = Some((corr, reply));
         let _waiter = Waiter(self);
         let frame = Frame::build(
             FrameType::Request,
@@ -112,7 +127,9 @@ impl Replies {
             Ok::<_, Error>(received.await?)
         })
         .await
-        .map_err(|_| "daemon config request timed out")??;
+        .map_err(|_| {
+            "the CortexKit service didn't answer the request for the settings in time"
+        })??;
         if reply.header.ty == FrameType::Error {
             return Ok(Err(serde_json::from_slice(&reply.body)?));
         }
@@ -126,7 +143,26 @@ impl Replies {
         user_path: &Path,
     ) -> Result<Loaded, Error> {
         // HELLO spends correlation 1. Claims spend the high half of the space.
-        let _: ConfigDeclareReply = self.call(tx, 2, &declaration(user_path)?).await?;
+        // What a refusal leaves out: the file as this module reads it. It is read only to say
+        // what is wrong, never to start on.
+        let not_usable = |said: String| -> Error {
+            SettingsRefused {
+                said,
+                file: settings::read(user_path).err(),
+            }
+            .into()
+        };
+        if !self.declared.load(Ordering::Relaxed) {
+            match self
+                .request::<ConfigDeclareReply>(tx, 2, &declaration(user_path)?)
+                .await?
+            {
+                Err(error) if error.code != ALREADY_DECLARED => {
+                    return Err(not_usable(refused(&error)))
+                }
+                _ => self.declared.store(true, Ordering::Relaxed),
+            }
+        }
         let selected = match self.request(tx, 3, &ConfigGetRequest::new()).await? {
             Ok(reply) => select(reply),
             // A stamped computer that has approved no view for this module. The SDK's
@@ -135,10 +171,9 @@ impl Replies {
                 settings: None,
                 report: None,
                 unstamped: false,
+                refused: None,
             },
-            Err(error) => {
-                return Err(format!("daemon config request refused: {}", error.code).into())
-            }
+            Err(error) => return Err(not_usable(refused(&error))),
         };
         let deployment = crate::config::Deployment::read(deployment)?;
         let Some(settings) = selected.settings else {
@@ -149,7 +184,9 @@ impl Replies {
                 // With no stamp the person's file is the only authority. Defaults would
                 // start hosts it may switch off, so an unusable file starts nothing, as
                 // it does without the gate.
-                return Err("NoApprovedConfig: daemon delivered no usable configuration".into());
+                return Err(not_usable(selected.refused.unwrap_or_else(|| {
+                    "the CortexKit service delivered no usable settings".into()
+                })));
             }
             // A stamped computer with no approved settings yet still runs its agents,
             // on the built-in defaults and never on the unapproved file, until the
@@ -157,10 +194,16 @@ impl Replies {
             return Ok(Loaded {
                 config: LaunchConfig::resolve(deployment, settings::Settings::default()),
                 report: None,
-                unapproved: Some(
-                    "NoApprovedConfig: no approved settings on this computer; running on the built-in defaults until they are approved"
-                        .into(),
-                ),
+                unapproved: Some(match selected.refused {
+                    Some(reason) => (
+                        format!("NoApprovedConfig: the approved settings can't be used: {reason}; running on the built-in defaults"),
+                        start_hold::approved_sentence(&reason),
+                    ),
+                    None => (
+                        "NoApprovedConfig: no approved settings on this computer; running on the built-in defaults until they are approved".into(),
+                        "Settings aren't approved; the runner is using defaults".into(),
+                    ),
+                }),
             });
         };
         Ok(Loaded {
@@ -178,6 +221,13 @@ impl Replies {
         let _: ConfigAppliedReply = self.call(tx, 4, report).await?;
         Ok(())
     }
+}
+
+fn refused(error: &ErrorBody) -> String {
+    format!(
+        "the CortexKit service refused the settings ({}): {}",
+        error.code, error.message
+    )
 }
 
 struct Waiter<'a>(&'a Replies);
@@ -204,6 +254,8 @@ struct Selection {
     report: Option<ConfigAppliedRequest>,
     /// The daemon's active view says this computer carries no approval stamp.
     unstamped: bool,
+    /// What this module's own rules refuse in the active view.
+    refused: Option<String>,
 }
 
 fn select(reply: ConfigGetReply) -> Selection {
@@ -226,6 +278,7 @@ fn select(reply: ConfigGetReply) -> Selection {
                             vec![],
                         )),
                         unstamped: false,
+                        refused: None,
                     }
                 }
                 Err(reason) => {
@@ -243,6 +296,7 @@ fn select(reply: ConfigGetReply) -> Selection {
         .active
         .as_ref()
         .is_some_and(|view| view.status == ConfigStatus::Unstamped);
+    let mut refused = None;
     let settings = reply.active.and_then(|view| {
         let last_view = match view.status {
             ConfigStatus::Unstamped => view.generation == 0 && view.attempt.is_none(),
@@ -251,7 +305,12 @@ fn select(reply: ConfigGetReply) -> Selection {
             }
             _ => false,
         };
-        let settings = last_view.then(|| view_settings(&view).ok()).flatten()?;
+        if !last_view {
+            return None;
+        }
+        let settings = view_settings(&view)
+            .map_err(|reason| refused = Some(reason))
+            .ok()?;
         if report.is_none()
             && reply.declaration_pending.is_some()
             && view.status == ConfigStatus::Active
@@ -268,6 +327,7 @@ fn select(reply: ConfigGetReply) -> Selection {
         settings,
         report,
         unstamped,
+        refused,
     }
 }
 

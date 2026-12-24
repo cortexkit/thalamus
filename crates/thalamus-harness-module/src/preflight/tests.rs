@@ -93,7 +93,9 @@ fn a_store_ahead_of_this_build_is_refused_without_its_lease_or_a_write() {
     let namespace = record_ahead(&store);
     let epoch = store.epoch();
     let before = files(dir.path());
-    let problems = check_store(&descriptor(&path)).unwrap_err();
+    let refusal = check_store(&descriptor(&path)).unwrap_err();
+    assert_eq!(refusal.sentence(), crate::wire::start_hold::NEWER_STORE);
+    let problems = refusal.problems;
     assert!(
         problems.len() == 1 && problems[0].contains(namespace),
         "{problems:?}"
@@ -246,7 +248,6 @@ async fn preflight_drains_a_relay_host_without_its_own_saved_capability() {
     let holder_path = record::record_path(&launched.dir, id);
     let held = record::read_record(&holder_path).unwrap().unwrap();
     assert!(!held.relay_provisioned);
-    end(&mut launched);
 
     let new_compat = || {
         let mut compat = Compat::this_build();
@@ -297,7 +298,16 @@ async fn preflight_drains_a_relay_host_without_its_own_saved_capability() {
                 .await
                 .unwrap();
         }
-        let snapshot = secrets.snapshot(dir.path(), &health).await.unwrap();
+        let snapshot = secrets
+            .snapshot(
+                dir.path(),
+                &mut crate::wire::start_hold::VaultWait::new(
+                    &health,
+                    &tokio::sync::watch::Sender::new(crate::wire::Serving::Starting),
+                ),
+            )
+            .await
+            .unwrap();
         assert!(snapshot.contains_key(&holder_name(id)));
         let compat = new_compat();
         note_verdict(&held, &compat, &snapshot);
@@ -315,6 +325,8 @@ async fn preflight_drains_a_relay_host_without_its_own_saved_capability() {
             assert_eq!(compat.verdict(&held), Verdict::Adopt);
         }
     }
+    // Only now: a start doesn't read the keys of a host that is gone.
+    end(&mut launched);
 }
 
 /// Kill the holder `launched` started; its keeper then stops the host, and the record
@@ -509,7 +521,7 @@ async fn a_refused_start_opens_no_store_until_a_later_preflight_passes() {
                 Default::default(),
             )
             .await
-            .map(|opened| opened.map(|_| ()).map_err(|error| error.to_string()))
+            .is_some()
         })
     };
     tokio::time::timeout(
@@ -524,6 +536,10 @@ async fn a_refused_start_opens_no_store_until_a_later_preflight_passes() {
     assert!(
         reason.as_deref().is_some_and(|r| r.contains("pi-head/99")),
         "health doesn't name the refusal: {reason:?}"
+    );
+    assert_eq!(
+        health.health_report().summary.as_deref(),
+        Some(crate::wire::start_hold::RUNNING_HOSTS)
     );
     // A few re-asks, none of which opens the store, takes its lease or attaches the holder.
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -548,12 +564,79 @@ async fn a_refused_start_opens_no_store_until_a_later_preflight_passes() {
         .await
         .expect("the re-ask never passed once the record was Gone")
         .unwrap();
-    assert_eq!(opened, Some(Ok(())));
+    assert!(opened, "the start ended without a store");
     assert_ne!(
         store_files(),
         before,
         "the store didn't open once the preflight passed"
     );
+    assert_eq!(health.report().2["components"]["preflight"]["ready"], true);
+}
+
+/// A store that doesn't open holds the start, for whatever cause, and is opened by the next
+/// attempt after the cause has gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_that_did_not_open_is_opened_once_its_cause_is_gone() {
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path().join("store.db");
+    let writer = cortexkit_store::acquire_store_lease(&descriptor(&path)).unwrap();
+    // The second cause: something that isn't a database sits where the store belongs.
+    std::fs::create_dir(&path).unwrap();
+    let health = Arc::new(crate::health::Health::default());
+    let drain = Arc::new(crate::drain::Drain::default());
+    let (serving, mut watched) = tokio::sync::watch::channel(crate::wire::Serving::Starting);
+    let started = {
+        let (health, ack) = (health.clone(), ack(&path));
+        tokio::spawn(async move {
+            crate::wire::open_compatible_within(
+                &crate::wire::ModuleStorage::from_ack(&ack).unwrap(),
+                &health,
+                &drain,
+                &serving,
+                Duration::from_secs(2),
+                Duration::from_millis(300),
+                &Default::default(),
+                &Default::default(),
+                Default::default(),
+            )
+            .await
+            .is_some()
+        })
+    };
+    let mut refused_with = async |words: &str| {
+        let refused = tokio::time::timeout(
+            Duration::from_secs(10),
+            watched.wait_for(
+                |now| matches!(now, crate::wire::Serving::Refused(why) if why.contains(words)),
+            ),
+        );
+        drop(
+            refused
+                .await
+                .expect("messages aren't told the cause")
+                .unwrap(),
+        );
+        let report = health.health_report();
+        assert_eq!(
+            report.status,
+            subc_protocol::session::HealthStatus::Degraded
+        );
+        let summary = report.summary.unwrap();
+        assert!(summary.contains(words), "{summary}");
+        assert_eq!(
+            report.metrics.unwrap()["components"]["store"]["ready"],
+            false
+        );
+    };
+    refused_with("Another copy of Third-Party Harnesses is still using its data").await;
+    drop(writer);
+    refused_with("Third-Party Harnesses can't start: ").await;
+    std::fs::remove_dir(&path).unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(10), started)
+        .await
+        .expect("the store wasn't tried again")
+        .unwrap());
+    assert!(matches!(&*watched.borrow(), crate::wire::Serving::Starting));
     assert_eq!(health.report().2["components"]["preflight"]["ready"], true);
 }
 

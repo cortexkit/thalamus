@@ -780,7 +780,7 @@ impl Rig {
         .unwrap();
         // A new relay starts empty; attaching the held server restores its own grant.
         let secrets = secrets.new_instance();
-        secrets.prune_gone(&root).await.unwrap();
+        secrets.prune_gone(&root).await;
         let vault = vault.map(|(vault, accessor)| RigVault {
             relay: crate::vault_relay::Relay::start(&root, vault.clone())
                 .expect("the vault relay started again"),

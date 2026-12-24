@@ -85,6 +85,7 @@ fn settings_only_reports_rules_beyond_the_schema() {
     let findings = deployment_findings(&paths, Mode::Quick);
     assert_eq!(ids(&findings), ["settings.invalid"]);
     assert_eq!(value(&findings[0], "field"), &code("pi.env"));
+    assert_eq!(findings[0].summary(), "Third-Party Harnesses can't run its agents: the setting pi.env isn't allowed (variable selects executable code). Correct it in Alfonso Desktop's Settings.");
     assert_eq!(
         value(&findings[0], "path"),
         &path_value(&paths.settings, PathCategory::Config)
@@ -97,6 +98,22 @@ fn settings_only_reports_rules_beyond_the_schema() {
         r#"{"claude_code":{"enabled":false},"antigravity":{"enabled":false},"pi":{"env":{"A_TEST_SETTING":"allowed"}}}"#,
     );
     assert!(deployment_findings(&paths, Mode::Quick).is_empty());
+}
+
+/// The longest setting name with the longest reason still fits the wire: a longer summary
+/// would panic instead of being reported.
+#[test]
+fn the_longest_refused_setting_is_reported() {
+    let (_temp, paths) = rig();
+    write(
+        &paths.settings,
+        r#"{"opencode2":{"env":{"SUBC_CONNECTION_FILE":"x"}}}"#,
+    );
+    let mut findings = Vec::new();
+    assert!(deployment::settings(&paths, &mut findings).is_none());
+    assert!(findings[0]
+        .summary()
+        .contains("opencode2.env isn't allowed (variable names a vault connection or enrollment)"));
 }
 
 #[test]

@@ -98,8 +98,8 @@ fn run(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), Error> {
                     thalamus_harness_module::user_path(),
                     started.into(),
                 ));
-            if result.is_err() {
-                tracing::error!(target: "lifecycle", reason = "module_run_failed", "harness module stopped");
+            if let Err(error) = &result {
+                tracing::error!(target: "lifecycle", reason = "module_run_failed", %error, "harness module stopped");
             } else {
                 tracing::info!(target: "lifecycle", reason = "module_stop", "harness module stopped");
             }

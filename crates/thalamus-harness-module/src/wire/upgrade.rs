@@ -329,9 +329,10 @@ impl<'a> Control<'a> {
     }
 
     /// Keep polling the one process startup future after replacing the wire it ran beside.
+    /// `config` is `None` while the start has no settings yet.
     pub(super) async fn through_start<T>(
         &mut self,
-        config: &LaunchConfig,
+        config: Option<&LaunchConfig>,
         future: impl Future<Output = T>,
     ) -> Result<T, End> {
         tokio::pin!(future);
@@ -340,7 +341,8 @@ impl<'a> Control<'a> {
                 result = &mut self.wire.task => result,
                 started = &mut future => return Ok(started),
             };
-            self.after_end(ended, Some((config, None))).await?;
+            self.after_end(ended, config.map(|config| (config, None)))
+                .await?;
         }
     }
 

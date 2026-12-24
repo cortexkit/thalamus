@@ -476,9 +476,12 @@ async fn invalid_settings_refuse_runner_requests_after_hello_without_touching_st
             .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
         assert_eq!(body["status"], "degraded", "{body}");
-        assert_eq!(
-            body["summary"],
-            "The runner couldn't load its settings and isn't serving sessions"
+        let summary = body["summary"].as_str().unwrap().to_owned();
+        assert!(
+            summary.starts_with("Third-Party Harnesses can't use its settings: ")
+                && summary.contains(file)
+                && summary.contains(at.trim_matches('"')),
+            "{summary}"
         );
         let settings = &body["metrics"]["components"]["settings"];
         assert_eq!(settings["ready"], false, "{body}");
@@ -498,9 +501,9 @@ async fn invalid_settings_refuse_runner_requests_after_hello_without_touching_st
             .unwrap()
             .unwrap();
         assert_eq!(refused.header.ty, FrameType::Error);
-        assert!(
-            String::from_utf8_lossy(&refused.body).contains("llm-runner surface is not available")
-        );
+        let refused: serde_json::Value = serde_json::from_slice(&refused.body).unwrap();
+        assert_eq!(refused["code"], "transient");
+        assert_eq!(refused["message"], summary);
         drop(control);
         tokio::time::timeout(Duration::from_secs(5), task)
             .await
@@ -587,4 +590,161 @@ async fn windows_pi_starts_its_hosted_supervisor_without_a_listed_head() {
     assert_eq!(health.host_error("pi"), None);
     pi.hosted.shutdown().await;
     assert!(!root.join("holders").exists());
+}
+
+/// Send one request on `channel` and return its answer, passing over other frames.
+async fn ask(control: &mut TcpStream, channel: u16, body: serde_json::Value) -> serde_json::Value {
+    let corr = 900 + u64::from(channel);
+    let body = serde_json::to_vec(&body).unwrap();
+    let request = Frame::build(FrameType::Request, flags(), channel, 0, corr, body).unwrap();
+    write_frame(control, &request).await.unwrap();
+    loop {
+        let frame = read_frame(control).await.unwrap().unwrap();
+        if frame.header.corr == corr {
+            return serde_json::from_slice(&frame.body).unwrap();
+        }
+    }
+}
+
+pub(super) async fn health(control: &mut TcpStream) -> serde_json::Value {
+    ask(control, 0, serde_json::json!({"op":"health.check"})).await
+}
+
+/// Wait until a message is refused at once with a text that has `words`, and return the
+/// refusal. A message sent before the start is held gets its answer once it is.
+pub(super) async fn refusal(control: &mut TcpStream, words: &str) -> serde_json::Value {
+    let send = serde_json::json!({"method":"session.send","params":{}});
+    let refused = async {
+        loop {
+            let answer = ask(control, 1, send.clone()).await;
+            if answer["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(words))
+            {
+                return answer;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), refused)
+        .await
+        .unwrap_or_else(|_| panic!("no refusal names {words:?}"))
+}
+
+/// Wait until the module serves its runner.
+pub(super) async fn serves(control: &mut TcpStream, within: Duration) {
+    let deadline = tokio::time::Instant::now() + within;
+    loop {
+        let report = health(control).await;
+        if report["metrics"]["components"]["agent_streams"]["ready"] == true {
+            assert_eq!(report["metrics"]["components"]["settings"]["ready"], true);
+            assert_eq!(report["metrics"]["components"]["preflight"]["ready"], true);
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the module didn't start by itself: {report}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Answer the module's requests to the vault from now on.
+pub(super) fn vault(
+    listener: TcpListener,
+    key: Vec<u8>,
+    daemon_id: [u8; 16],
+    version: &'static str,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let state = crate::module_secrets::test_daemon::State::default();
+        let mut sdk = tokio::task::JoinSet::new();
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            sdk.spawn(crate::module_secrets::test_daemon::serve(
+                stream,
+                key.clone(),
+                daemon_id,
+                version.into(),
+                state.clone(),
+            ));
+        }
+    })
+}
+
+const NO_HOSTS: &str = r#"{"pi":{"enabled":false},"opencode2":{"enabled":false},"claude_code":{"enabled":false},"antigravity":{"enabled":false}}"#;
+
+/// The person corrects the file, and the module starts within seconds, without a restart.
+/// Until then, and while the vault is away afterwards, a message is told why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_goes_on_by_itself_once_the_settings_are_corrected_and_the_vault_answers() {
+    let data = crate::tests::module_data_dir();
+    let root = data.path();
+    std::fs::write(root.join("config.json"), r#"{"format":2,"unknown":1}"#).unwrap();
+    std::fs::write(root.join("user.jsonc"), r#"{"pi":{"enabeld":false}}"#).unwrap();
+    let (listener, task, mut control, key, daemon_id, version) = start_control(root).await;
+    refusal(&mut control, "/unknown in config.json").await;
+    std::fs::write(root.join("config.json"), r#"{"format":2}"#).unwrap();
+    refusal(&mut control, "/pi/enabeld in user.jsonc").await;
+    std::fs::write(root.join("user.jsonc"), NO_HOSTS).unwrap();
+    let waiting = crate::wire::start_hold::WAITING_FOR_VAULT;
+    let refused = refusal(&mut control, waiting).await;
+    assert_eq!(refused["code"], "transient");
+    assert_eq!(refused["message"], waiting);
+    assert_eq!(health(&mut control).await["summary"], waiting);
+    assert!(!root.join("store.db").exists());
+    let vault = vault(listener, key, daemon_id, version);
+    serves(&mut control, Duration::from_secs(20)).await;
+    drop(control);
+    task.await.unwrap().unwrap();
+    vault.abort();
+}
+
+/// An error after the store has opened keeps the process up, too, and the next attempt, on
+/// the same store, starts the runner. A second start that ends while it is held ends
+/// without an error of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runner_that_did_not_open_is_opened_again_on_the_same_store() {
+    let data = crate::tests::module_data_dir();
+    let root = data.path();
+    std::fs::write(root.join("config.json"), r#"{"format":2}"#).unwrap();
+    std::fs::write(root.join("user.jsonc"), NO_HOSTS).unwrap();
+    // The runner keeps a folder of this name.
+    std::fs::write(root.join("opencode-sessions"), "in the way").unwrap();
+    let start = async || {
+        let (listener, task, mut control, key, daemon_id, version) = start_control(root).await;
+        let vault = vault(listener, key, daemon_id, version);
+        let refused = refusal(&mut control, "can't start: the folder ").await;
+        assert_eq!(refused["code"], "transient");
+        let report = health(&mut control).await;
+        assert_eq!(report["summary"], refused["message"]);
+        assert!(
+            report["detail"]
+                .as_str()
+                .unwrap()
+                .contains("opencode-sessions"),
+            "{report}"
+        );
+        (task, control, vault)
+    };
+    let (task, control, vault) = start().await;
+    drop(control);
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("a held start outlived its connection")
+        .unwrap()
+        .unwrap();
+    vault.abort();
+    crate::tests::await_lease(&root.join("store.db"), Duration::from_secs(5));
+
+    let (task, mut control, vault) = start().await;
+    std::fs::remove_file(root.join("opencode-sessions")).unwrap();
+    serves(
+        &mut control,
+        thalamus_holder::reask_every() + Duration::from_secs(20),
+    )
+    .await;
+    drop(control);
+    task.await.unwrap().unwrap();
+    vault.abort();
 }

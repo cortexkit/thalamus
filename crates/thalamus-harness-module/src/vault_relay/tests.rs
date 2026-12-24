@@ -1587,7 +1587,7 @@ mod relay {
             hosted.temporary(vec![crate::vault_relay::share::Plugin::Anthropic]);
         let mut other = Client::connect(&other_launch, "anthropic-auth").await;
         record_as_gone(dir.path(), &mut record);
-        secrets.prune_gone(dir.path()).await.unwrap();
+        secrets.prune_gone(dir.path()).await;
         assert!(secrets
             .get(&crate::module_secrets::relay_name(&record.host_id))
             .await
@@ -1621,7 +1621,7 @@ mod relay {
         record_as_gone(dir.path(), &mut gone);
         drop(relay);
         let secrets = secrets.new_instance();
-        secrets.prune_gone(dir.path()).await.unwrap();
+        secrets.prune_gone(dir.path()).await;
         let relay = Relay::start(dir.path(), StandIn::new()).unwrap();
         secrets.set_relay(relay.hosted());
         refuses_bearer(&carried_launch).await;

@@ -380,9 +380,18 @@ The module reports its health as `Ok` or `Degraded`, and keeps answering either 
 
 ### The module starts no harness
 
-An invalid settings file or deployment file leaves the module degraded: it starts no host and refuses runner requests until the file is fixed. The health reason names the file and the setting, for example `/pi/env/SHARED_DIR`. Warnings, such as a provider with no matching sign-in or a variable your deployment overrides, are logged at start and don't degrade health.
+An invalid settings file or deployment file leaves the module degraded: it starts no host and refuses messages until the file is fixed, then starts by itself within a few seconds. You don't need to restart it. The health reason names the file and the setting, for example `/pi/env/SHARED_DIR`. Warnings, such as a provider with no matching sign-in or a variable your deployment overrides, are logged at start and don't degrade health.
 
 On a computer with an approval stamp that has no approved settings for the module yet, the module starts on the defaults, ignoring the file, and reports `NoApprovedConfig` until you approve the settings.
+
+### The module waits before it starts
+
+When something keeps the module from starting, it stays up, says why in its health report, and answers each message with the same sentence. It tries again by itself about every 30 seconds:
+
+- **Waiting for the Credential Vault:** unlock it.
+- **The disk is full, or your account can't open the module's data:** free some space, or give your account the rights to the folder.
+- **Another copy is still using the data:** wait until it has ended.
+- **A newer version last used this computer's chats:** update the module again.
 
 ### A session is refused for its harness
 
