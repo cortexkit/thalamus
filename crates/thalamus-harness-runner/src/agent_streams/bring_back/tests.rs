@@ -198,9 +198,16 @@ async fn a_missing_chat_leaves_its_stream_alone_and_comes_back_whole() {
     let before = rig.streams(&["a", "b"]);
     rig.lose(&["a"]);
     let admits = rig.door.calls("session.admit");
-    rig.producer(true).settle().await;
-    assert_eq!(rig.streams(&["a", "b"]), before);
-    assert_eq!(rig.door.calls("session.admit"), admits);
+    // Nothing of the chat is there, or an empty one, or half of one.
+    for held in [None, Some(""), Some("{\"half\":1}\n")] {
+        if let Some(held) = held {
+            std::fs::write(rig.file("a"), held).unwrap();
+        }
+        rig.producer(true).settle().await;
+        assert_eq!(rig.streams(&["a", "b"]), before, "{held:?}");
+        assert_eq!(rig.door.calls("session.admit"), admits, "{held:?}");
+    }
+    std::fs::remove_file(rig.file("a")).unwrap();
 
     // A read and a send are refused, and may be repeated. No chat starts meanwhile.
     let refused = rig.send("a").await.unwrap_err();
@@ -420,7 +427,7 @@ async fn a_waiting_chat_can_be_deleted_and_only_our_own_stream_goes() {
     let worker = rig.worker();
     assert!(rig.work(&worker).await.is_some());
     assert!(!rig.file("ours").exists() && !rig.file("theirs").exists());
-    // Their erasure waits for the harness.
+    // They are released, but their end waits for the harness.
     rig.f.host.retirement_reader_ready.store(false, SeqCst);
     for name in ["ours", "theirs"] {
         rig.f
@@ -431,8 +438,11 @@ async fn a_waiting_chat_can_be_deleted_and_only_our_own_stream_goes() {
     rig.f.clock.fetch_add(REST, SeqCst);
     assert_eq!(rig.work(&worker).await, None);
     assert!(!rig.file("ours").exists() && !rig.file("theirs").exists());
-    let owed = crate::agent_streams::discard::owed(&rig.f.store).unwrap();
-    assert_eq!(owed, [reference("ours")].into());
+    let owed = || crate::agent_streams::discard::owed(&rig.f.store).unwrap();
+    assert!(owed().is_empty());
+    rig.f.host.retirement_reader_ready.store(true, SeqCst);
+    rig.f.runner.sweep().await;
+    assert_eq!(owed(), [reference("ours")].into());
 }
 
 #[tokio::test]
