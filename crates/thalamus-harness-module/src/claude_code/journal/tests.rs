@@ -80,7 +80,7 @@ fn every_request_is_rebuilt_as_the_wire_carried_it() {
     let wire = wire();
     assert_eq!(journal.request_count(), wire.len());
     for (index, sent) in wire.iter().enumerate() {
-        let id = journal.requests[index].id.clone();
+        let id = journal.index.request(index).id.to_owned();
         let rebuilt = journal.request_messages(&id).unwrap().unwrap();
         let sent: Vec<Value> = sent.iter().map(block_form).collect();
         assert_eq!(rebuilt, sent, "request {index} ({id})");
@@ -157,7 +157,7 @@ fn an_unreferenced_main_thread_api_error_ends_only_the_latest_unanswered_request
             "stop_reason": "stop_sequence", "usage": {"input_tokens": 0, "output_tokens": 0}}});
     let journal = whole(&dir, &format!("{prefix}{error}\n"));
     assert!(journal.latest_answered());
-    assert!(!journal.replies.contains_key("r1"));
+    assert!(journal.index.reply("r1").is_none());
     let entries = journal.entries(true).unwrap();
     assert_eq!(entries.len(), 3);
     let error_body = json!({"role": "assistant", "content": [{"type": "text", "text": "API Error: 500 stand-in api_error"}]});
@@ -194,7 +194,7 @@ fn an_unreferenced_main_thread_api_error_ends_only_the_latest_unanswered_request
     let boundary = json!({"type": "system", "subtype": "compact_boundary", "uuid": "boundary"});
     let journal = whole(&dir, &format!("{prefix}{boundary}\n{error}\n"));
     assert!(
-        !journal.replies.contains_key("r2"),
+        journal.index.reply("r2").is_none(),
         "no request after the boundary"
     );
 }

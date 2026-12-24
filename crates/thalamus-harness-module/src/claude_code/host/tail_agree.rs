@@ -164,7 +164,8 @@ pub(super) fn agree(
         let stored = stored_from(runner, session_ref, from, first_page)?;
         let lo_now = stored.from;
         let hi = stored.host_count.min(len);
-        let mids: Vec<&str> = (lo_now..hi).map(|at| named.mid(history, at)).collect();
+        let mids: Vec<_> = (lo_now..hi).map(|at| named.mid(history, at)).collect();
+        let mids: Vec<&str> = mids.iter().map(AsRef::as_ref).collect();
         let bodies: HashMap<String, Value> = if mids.is_empty() {
             HashMap::new()
         } else {
@@ -172,7 +173,7 @@ pub(super) fn agree(
         };
         let agrees = |at: usize| {
             let held = stored.at(at);
-            held.mid == named.mid(history, at)
+            named.mid(history, at) == held.mid
                 && bodies
                     .get(&held.mid)
                     .is_some_and(|body| same_body(held, body, cleans_replies))
@@ -180,7 +181,7 @@ pub(super) fn agree(
         // A reply stored under its content hash: the whole stored history is compared.
         let hash_named = (lo_now..hi).any(|at| {
             let held = &stored.at(at).mid;
-            !named.hash_ids && held != history.mid(at) && held == history.hash_mid(at)
+            !named.hash_ids && history.mid(at) != *held && history.hash_mid(at) == *held
         });
         let common = (lo_now..hi).find(|&at| !agrees(at)).unwrap_or(hi);
         let enough = lo_now == 0

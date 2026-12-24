@@ -365,7 +365,7 @@ mod tests {
             reader.refresh().unwrap();
             let history = reader.history(false).unwrap();
             assert_eq!(history.len(), 1);
-            let mid = history.mid(0).to_owned();
+            let mid = history.mid(0).into_owned();
             let known = reader
                 .known(false, std::slice::from_ref(&merged_id))
                 .unwrap()

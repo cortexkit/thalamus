@@ -250,7 +250,7 @@ fn a_safety_stop_note_retains_its_origin_through_rows_blobs_and_trimmed_blobs() 
     let (read, mids) = journal(&dir, &lines, 0);
     let hash = unhex(&message_hash(&trimmed)).unwrap();
     assert!(matches!(
-        read.messages[&hash].source,
+        read.index.message(&hash).unwrap().source,
         Source::Trimmed { skip: 4, .. }
     ));
     assert_eq!(

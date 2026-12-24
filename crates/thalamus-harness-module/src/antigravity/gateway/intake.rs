@@ -15,8 +15,9 @@ use super::Refusal;
 const MIB: usize = 1024 * 1024;
 const KIB: usize = 1024;
 
-/// The most one request may hold. The agent sends its whole history in each, so this is how
-/// far a chat can grow should its agent never shorten it ([`bulky`]).
+/// The most one request may hold. The agent sends its whole history in each request, so this
+/// is as far as a chat grows if its agent never shortens it, which it is made to do much
+/// earlier ([`bulky`]).
 const MOST: usize = 128 * MIB;
 /// What the requests being read and worked on may hold together. One more waits.
 const TOGETHER: usize = 256 * MIB;
@@ -191,7 +192,7 @@ mod tests {
         let (held, mut worked_on) = mpsc::channel(8);
         let go_on = Arc::new(Semaphore::new(0));
         let url = serve(Budget::new(100 * KIB, 200 * KIB), held, go_on.clone()).await;
-        // Doesn't say its length, so it takes 100 KiB first and keeps 1.
+        // It doesn't say its length, so it takes 100 KiB first and then keeps the 1 KiB it needs.
         let first = post(&url, KIB, false);
         assert_eq!(worked_on.recv().await, Some(KIB));
         let second = post(&url, 100 * KIB, true);

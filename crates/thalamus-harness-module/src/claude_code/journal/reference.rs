@@ -69,25 +69,34 @@ impl Journal {
         self
     }
 
+    /// The settled history's messages; none while it can't be read.
+    fn settled_messages(&self) -> Vec<Hash> {
+        let settled = self.settled.as_ref().map_or(&[][..], Vec::as_slice);
+        settled
+            .iter()
+            .map(|kept| *self.index.hash(kept.message()))
+            .collect()
+    }
+
     pub(super) fn reference_segment_mids(
         &self,
         shown: &[Hash],
         exclude: Option<&str>,
     ) -> Vec<String> {
-        let settled = self.settled.as_ref().map_or(&[][..], Vec::as_slice);
+        let settled = self.settled_messages();
         if settled.is_empty() {
             return self.reference_mids(shown, exclude);
         }
-        let mut whole: Vec<Hash> = settled.iter().map(|kept| kept.hash).collect();
+        let kept = settled.len();
+        let mut whole = settled;
         whole.extend_from_slice(shown);
-        self.reference_mids(&whole, exclude)
-            .split_off(settled.len())
+        self.reference_mids(&whole, exclude).split_off(kept)
     }
 
     pub(super) fn reference_segment_refs(
         &self,
         with_reply: bool,
-    ) -> Result<Vec<Settled>, JournalError> {
+    ) -> Result<Vec<Kept>, JournalError> {
         let settled = self.settled.as_ref().map_err(Clone::clone)?;
         if !self.segment_open {
             return Ok(Vec::new());
@@ -97,21 +106,21 @@ impl Journal {
         if with_reply {
             if let Some(reply) = self
                 .latest_request()
-                .and_then(|request| self.replies.get(request))
+                .and_then(|request| self.index.reply(request))
             {
-                path.push(*reply);
+                path.push(*self.index.hash(reply));
             }
         }
-        let mut whole: Vec<Hash> = settled.iter().map(|kept| kept.hash).collect();
+        let mut whole = self.settled_messages();
         whole.extend_from_slice(&path);
         let mut mids = self.latest_mids.clone();
         if mids.len() < path.len() {
             mids.push(mid_at(&whole, whole.len() - 1));
         }
         if with_reply {
-            if let Some(mid) = self.latest_request().and_then(|id| self.reply_ids.get(id)) {
+            if let Some(mid) = self.latest_request().and_then(|id| self.index.reply_id(id)) {
                 if let Some(reply) = mids.last_mut() {
-                    *reply = mid.clone();
+                    *reply = mid.to_owned();
                 }
             }
         }
@@ -120,11 +129,7 @@ impl Journal {
             .into_iter()
             .zip(mids)
             .zip(hash_mids)
-            .map(|((hash, mid), hash_mid)| Settled {
-                hash,
-                mid,
-                hash_mid,
-            })
+            .map(|((hash, mid), hash_mid)| self.kept(&hash, &mid, &hash_mid))
             .collect())
     }
 
@@ -143,7 +148,7 @@ impl Journal {
         ) {
             (Some(boundary), Ok(settled)) => settled[..boundary.at.min(settled.len())]
                 .iter()
-                .filter(|kept| kept.hash == *hash)
+                .filter(|kept| self.index.hash(kept.message()) == hash)
                 .count(),
             _ => 0,
         };
@@ -161,7 +166,7 @@ impl Journal {
             *totals.entry(*hash).or_default() += 1;
         }
         let mut seen = HashMap::<Hash, usize>::new();
-        let mut candidates = HashMap::<Hash, Vec<&String>>::new();
+        let mut candidates = HashMap::<Hash, Vec<&str>>::new();
         path.iter()
             .zip(mids_of(path))
             .map(|(hash, fallback)| {
@@ -170,21 +175,16 @@ impl Journal {
                     fallback
                 } else {
                     let ids = candidates.entry(*hash).or_insert_with(|| {
-                        self.assistant_ids
-                            .get(hash)
-                            .map(|ids| {
-                                ids.ordered
-                                    .iter()
-                                    .filter(|mid| Some(mid.as_str()) != exclude)
-                                    .collect()
-                            })
-                            .unwrap_or_default()
+                        self.index
+                            .answers_of(hash)
+                            .filter(|mid| Some(*mid) != exclude)
+                            .collect()
                     });
                     if ids.len() > totals[hash] {
                         fallback
                     } else {
                         ids.get(*occurrence)
-                            .map(|mid| (*mid).clone())
+                            .map(|mid| (*mid).to_owned())
                             .unwrap_or(fallback)
                     }
                 };
@@ -204,19 +204,15 @@ impl Journal {
             .iter()
             .chain(&segment)
             .map(|entry| {
-                let Settled {
-                    hash,
-                    mid,
-                    hash_mid,
-                } = entry;
-                let indexed = self.messages.get(hash).ok_or_else(|| {
+                let hash = self.index.hash(entry.message());
+                let indexed = self.index.message(hash).ok_or_else(|| {
                     JournalError::Unresolved(format!("message {} isn't in the file", hex(hash)))
                 })?;
                 Ok(EntryRef {
-                    mid: mid.clone(),
-                    role: indexed.role.clone(),
+                    mid: self.index.mid_text(entry.mid).into_owned(),
+                    role: indexed.role.to_owned(),
                     body_hash: hex(hash),
-                    hash_mid: hash_mid.clone(),
+                    hash_mid: self.index.mid_text(entry.hash_mid()).into_owned(),
                 })
             })
             .collect()
@@ -353,7 +349,10 @@ impl Journal {
         let end = boundary.at.min(settled.len());
         let start = match cut {
             None => 0,
-            Some(cut) => match settled[..end].iter().position(|kept| kept.mid == cut) {
+            Some(cut) => match settled[..end]
+                .iter()
+                .position(|kept| self.index.mid_text(kept.mid) == cut)
+            {
                 Some(at) => at + 1,
                 None if self
                     .reference_entries(true)?
@@ -375,7 +374,7 @@ impl Journal {
         let mut file = self.open()?;
         settled[start..end]
             .iter()
-            .map(|kept| self.wire_bytes(&mut file, &kept.hash))
+            .map(|kept| self.wire_bytes(&mut file, self.index.hash(kept.message())))
             .collect::<Result<Vec<_>, _>>()
             .map(Some)
     }

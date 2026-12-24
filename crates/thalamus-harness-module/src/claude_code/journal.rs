@@ -35,11 +35,13 @@ pub(crate) const LINE_LIMIT: usize = file::LINE_LIMIT;
 pub mod held_continuation;
 pub mod host_parts;
 pub mod image_note;
+mod index;
 pub mod marker;
 mod move_verify;
 pub mod restart_continuation;
 pub(crate) use move_verify::verify as verify_move;
 
+use self::index::{Index, Kept, MessageKey, Mid, Places, RequestRef, Source};
 use crate::runner::harness_move::transcript::MOVED_PIECES;
 use crate::runner::DispatchMark;
 use serde_json::{json, Value};
@@ -90,27 +92,6 @@ struct Span {
     len: u32,
 }
 
-#[derive(Clone, Debug)]
-enum Source {
-    /// An `api-request-blob` line holding the message.
-    Blob(Span),
-    /// The conversation rows whose content blocks, in order, are the message's content.
-    Rows(Vec<Span>),
-    /// The first message Claude Code sent after a compaction marker, without the marker and
-    /// the command's records it merged in front ([`marker::split`]): the blocks of the
-    /// `api-request-blob` line at `span`, whose hash is `blob`, from block `skip` on.
-    Trimmed { blob: Hash, span: Span, skip: usize },
-    /// One of the chat's messages that a harness move wrote into one row with others
-    /// ([`Piece`]): blocks `from` to `to` of the message in the line at `span`, whose hash
-    /// is `whole`.
-    Piece {
-        whole: Hash,
-        span: Span,
-        from: usize,
-        to: usize,
-    },
-}
-
 /// A message that a harness move wrote into one user row with those next to it. Claude Code
 /// makes one message of user messages in a row whenever it sends them, so the move writes
 /// them as one. The chat still has each of them, with a number of its own, and so does the
@@ -121,29 +102,8 @@ struct Piece {
     blocks: usize,
 }
 
-#[derive(Clone, Debug)]
-struct Indexed {
-    role: String,
-    source: Source,
-}
-
-#[derive(Clone, Debug)]
-struct Request {
-    id: String,
-    base: Option<String>,
-    keep: usize,
-    tail: Vec<Hash>,
-    /// The request's line number in the file, counting from 0.
-    line: u64,
-    /// How many compaction boundaries came before it in the file: the stretch of the
-    /// session's history its messages belong to.
-    segment: usize,
-    started_at_ms: Option<u64>,
-    model: String,
-}
-
-/// A message of the session's history before its newest compaction boundary, as the
-/// journal named it when that boundary was read ([`Journal::settle`]).
+/// An entry's message and ids written out, for the tests that compare two readers.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Settled {
     hash: Hash,
@@ -151,125 +111,82 @@ struct Settled {
     hash_mid: String,
 }
 
-/// The role a message is sent in, for the three roles Claude Code's requests use.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Role {
-    User,
-    Assistant,
-    System,
-}
-
-impl Role {
-    fn of(role: &str) -> Option<Self> {
-        match role {
-            "user" => Some(Self::User),
-            "assistant" => Some(Self::Assistant),
-            "system" => Some(Self::System),
-            _ => None,
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::User => "user",
-            Self::Assistant => "assistant",
-            Self::System => "system",
-        }
-    }
-}
-
 /// What the journal keeps about the settled history ([`Journal::settled`]) so that a read
 /// never walks it whole: the settled history only grows, a boundary at a time, so each
 /// index grows with it ([`Journal::keep_settled`]) and is never rebuilt.
+///
+/// The positions of each message are with the message ([`Index::settled`]).
 #[derive(Debug, Default)]
 struct SettledIndex {
-    /// Every position of each message hash in the settled history, ascending. Its length
-    /// is how often the message occurs there, which the ids of later repeats count on.
-    positions: HashMap<Hash, Vec<usize>>,
     /// The position of each settled entry, by its id. Settled ids are unique.
-    at: HashMap<String, usize>,
-    /// The role of each settled entry's message, by position: `None` for a message the
-    /// file didn't hold yet when it was settled, or one in another role, whose role is
-    /// looked up when the history is read ([`Self::unroled`]).
-    roles: Vec<Option<Role>>,
-    /// The positions whose role is `None` in [`Self::roles`], ascending.
-    unroled: Vec<usize>,
+    at: HashMap<Mid, u32>,
+    /// The positions of the entries whose message the file didn't hold yet when they were
+    /// settled, ascending. A read of the history fails while it still doesn't.
+    unheld: Vec<u32>,
 }
 
 /// The newest request's displayed entries and their lookup indexes. All position lists
 /// are kept in request order, so replacing the tail only pops and appends positions.
 #[derive(Default)]
 struct OpenIndex {
-    entries: Vec<Settled>,
-    positions: HashMap<Hash, Vec<usize>>,
-    by_mid: HashMap<String, Vec<usize>>,
+    entries: Vec<Kept>,
+    positions: HashMap<MessageKey, Places>,
+    by_mid: HashMap<Mid, Places>,
     /// First position of each hash the file does not yet hold, for an ordered error.
     missing: std::collections::BTreeSet<usize>,
 }
 
+/// Add `at`, the newest position, to those of `key`.
+fn push_position<K: Eq + std::hash::Hash>(places: &mut HashMap<K, Places>, key: K, at: usize) {
+    let at = u32::try_from(at).expect("a session file holds fewer than 2^32 messages");
+    match places.entry(key) {
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            slot.insert(Places::One(at));
+        }
+        std::collections::hash_map::Entry::Occupied(mut slot) => {
+            slot.get_mut().change(|list| list.push(at));
+        }
+    }
+}
+
 impl OpenIndex {
-    fn count(&self, hash: &Hash) -> usize {
-        self.positions.get(hash).map_or(0, Vec::len)
+    fn positions(&self, key: MessageKey) -> &[u32] {
+        self.positions.get(&key).map_or(&[], Places::list)
     }
 
-    fn push(&mut self, entry: Settled, present: bool) {
+    fn push(&mut self, entry: Kept, present: bool) {
         let at = self.entries.len();
-        let positions = self.positions.entry(entry.hash).or_default();
-        if positions.is_empty() && !present {
+        if !present && !self.positions.contains_key(&entry.message()) {
             self.missing.insert(at);
         }
-        positions.push(at);
-        self.by_mid.entry(entry.mid.clone()).or_default().push(at);
+        push_position(&mut self.positions, entry.message(), at);
+        push_position(&mut self.by_mid, entry.mid, at);
         self.entries.push(entry);
     }
 
     fn truncate(&mut self, keep: usize) {
         while self.entries.len() > keep {
             let entry = self.entries.pop().unwrap();
-            if pop_position(&mut self.positions, &entry.hash) {
+            if pop_position(&mut self.positions, &entry.message()) {
                 self.missing.remove(&self.entries.len());
             }
             pop_position(&mut self.by_mid, &entry.mid);
         }
     }
 
-    fn found(&mut self, hash: &Hash) {
-        if let Some(at) = self
-            .positions
-            .get(hash)
-            .and_then(|positions| positions.first())
-        {
-            self.missing.remove(at);
+    fn found(&mut self, key: MessageKey) {
+        if let Some(at) = self.positions(key).first() {
+            self.missing.remove(&(*at as usize));
         }
     }
 }
 
 /// Returns whether the removed position was the only occurrence of the key.
-fn pop_position<K: Eq + std::hash::Hash>(index: &mut HashMap<K, Vec<usize>>, key: &K) -> bool {
-    let positions = index.get_mut(key).unwrap();
-    positions.pop();
-    positions.is_empty() && index.remove(key).is_some()
-}
-
-#[derive(Clone, Default)]
-struct AssistantIds {
-    ordered: Vec<String>,
-    position: HashMap<String, usize>,
-}
-
-impl AssistantIds {
-    fn len(&self) -> usize {
-        self.ordered.len()
-    }
-
-    fn insert(&mut self, mid: &str) {
-        if let std::collections::hash_map::Entry::Vacant(entry) =
-            self.position.entry(mid.to_owned())
-        {
-            entry.insert(self.ordered.len());
-            self.ordered.push(mid.to_owned());
-        }
-    }
+fn pop_position<K: Eq + std::hash::Hash>(places: &mut HashMap<K, Places>, key: &K) -> bool {
+    let left = places.get_mut(key).unwrap().change(|list| {
+        list.pop();
+    });
+    !left && places.remove(key).is_some()
 }
 
 /// A compaction boundary Claude Code wrote ([`marker`]).
@@ -467,27 +384,10 @@ pub struct Journal {
     /// offset each read through, and where the hand-outs stood just before it read
     /// ([`Self::unhanded_since`]).
     unhanded: Vec<(u64, DispatchMark)>,
-    messages: HashMap<Hash, Indexed>,
-    /// Provider identities remain distinct even when their bodies are identical.
-    assistant_ids: HashMap<Hash, AssistantIds>,
-    assistant_bodies: HashMap<String, Hash>,
-    assistant_rows: HashMap<String, Vec<Span>>,
-    /// How many content blocks the rows of each answer the file holds, by provider message
-    /// id: Claude Code writes an answer one row per block.
-    assistant_blocks: HashMap<String, usize>,
-    tool_messages: HashMap<String, std::collections::BTreeSet<String>>,
-    latest_tool_message: HashMap<String, String>,
-    /// The row holding each call's result, by the call's `tool_use` id: each answer that
-    /// made a call of that id (its provider message id) with the row holding its result.
-    /// Kept by call id so the results of given calls are found without walking every
-    /// result the file holds ([`Self::results_among`]).
-    tool_results: HashMap<String, Vec<(String, Span)>>,
-    visible_fingerprints: HashMap<String, Hash>,
-    assistants_by_fingerprint: HashMap<Hash, std::collections::BTreeSet<String>>,
+    /// The messages, answers, calls, requests and prompts of the file.
+    index: Index,
     unlinked_blobs: std::collections::HashSet<Hash>,
     logged_unlinked: std::sync::Mutex<std::collections::HashSet<(Hash, usize)>>,
-    requests: Vec<Request>,
-    by_id: HashMap<String, usize>,
     run: Option<OpenRun>,
     /// The user rows since the newest answer, kept open across request records. A request
     /// ends `run`, but Claude Code still sends adjacent user rows as one message: a turn
@@ -497,19 +397,8 @@ pub struct Journal {
     /// always holds more rows than `run`.
     carried: Option<OpenRun>,
     priming: Priming,
-    /// The line holding each delivered prompt: a `user` row by its uuid (the uuid the
-    /// stdin line carried), or a `queued_command` attachment by the uuid it came from.
-    deliveries: HashMap<String, (u64, Option<Span>)>,
-    /// For each `user` row by its uuid, how many `queue-operation` `dequeue` rows came
-    /// right before it (since the user row before). Claude Code 2.1.318 dequeues every
-    /// prompt it takes into a turn just before writing that turn's user row, one row for
-    /// all of them when it took several together ([`Self::dequeued_before`]).
-    dequeued: HashMap<String, usize>,
     /// The `dequeue` rows read since the newest `user` row.
     dequeues: usize,
-    /// The assistant run answering each request, by request id: its newest prefix.
-    replies: HashMap<String, Hash>,
-    reply_ids: HashMap<String, String>,
     /// Request ids that assistant rows name (`requestRef`) but no `api-request` entry has
     /// had yet, with when the reader first met each.
     unjournalled: HashMap<String, Instant>,
@@ -559,7 +448,7 @@ pub struct Journal {
     wrapped_cut_retry: Option<Hash>,
     /// The session's history before its newest compaction boundary, frozen as each
     /// boundary is read ([`Self::settle`]): what the requests after it no longer carry.
-    settled: Result<Vec<Settled>, JournalError>,
+    settled: Result<Vec<Kept>, JournalError>,
     /// The indexes over [`Self::settled`] while it can be read; empty once it can't.
     settled_index: SettledIndex,
     /// For the tests that check the indexed reads against the whole-history computation
@@ -587,13 +476,11 @@ pub struct Journal {
     /// The messages of the chat that a moved user row holds, by the hash of the one message
     /// Claude Code makes of them, for each row that holds more than one.
     moved_pieces: HashMap<Hash, Vec<Piece>>,
-    /// When a request first carried each message, in Unix milliseconds.
-    carried_at: HashMap<Hash, u64>,
     /// When a request first carried each repeat of an identical earlier message, by the
-    /// repeat's own id ([`repeat_id`]): [`Self::carried_at`] has only the first one's time.
-    repeat_carried_at: HashMap<String, u64>,
+    /// repeat's own id ([`repeat_id`]): [`Index::carried`] has only the first one's time.
+    repeat_carried_at: HashMap<Mid, u64>,
     /// The part id of each block of a message as served, by the message's hash, kept once
-    /// read ([`Self::known`]).
+    /// read ([`Self::known`]) until the next compaction: requests after it carry others.
     part_ids: HashMap<Hash, Vec<Option<String>>>,
     /// The messages [`Self::marker_messages`] last answered, with what they were read
     /// from. Every request after a compaction marker asks for the same messages (those
@@ -982,7 +869,6 @@ impl Journal {
             translated_effort: HashSet::new(),
             moved_after_border: false,
             moved_pieces: HashMap::new(),
-            carried_at: HashMap::new(),
             repeat_carried_at: HashMap::new(),
             part_ids: HashMap::new(),
             marker_read: Default::default(),
@@ -998,28 +884,13 @@ impl Journal {
             grown: false,
             marks: None,
             unhanded: Vec::new(),
-            messages: HashMap::new(),
-            assistant_ids: HashMap::new(),
-            assistant_bodies: HashMap::new(),
-            assistant_rows: HashMap::new(),
-            assistant_blocks: HashMap::new(),
-            tool_messages: HashMap::new(),
-            tool_results: HashMap::new(),
-            latest_tool_message: HashMap::new(),
-            visible_fingerprints: HashMap::new(),
-            assistants_by_fingerprint: HashMap::new(),
+            index: Index::default(),
             unlinked_blobs: Default::default(),
             logged_unlinked: Default::default(),
-            requests: Vec::new(),
-            by_id: HashMap::new(),
             run: None,
             carried: None,
             priming: Priming::Off,
-            deliveries: HashMap::new(),
-            dequeued: HashMap::new(),
             dequeues: 0,
-            replies: HashMap::new(),
-            reply_ids: HashMap::new(),
             unjournalled: HashMap::new(),
             latest: Ok(Vec::new()),
             open_index: OpenIndex::default(),
@@ -1133,17 +1004,13 @@ impl Journal {
                     let role = entry["message"]["role"].as_str().unwrap_or_default();
                     if role == "user"
                         && self
-                            .messages
-                            .get(&hash)
-                            .is_some_and(|indexed| matches!(indexed.source, Source::Rows(_)))
+                            .index
+                            .message(&hash)
+                            .is_some_and(|message| matches!(message.source, Source::Rows(_)))
                     {
                         self.ambiguous.insert(hash);
                     }
-                    self.messages.entry(hash).or_insert(Indexed {
-                        role: role.to_owned(),
-                        source: Source::Blob(span),
-                    });
-                    self.open_index.found(&hash);
+                    self.add_message(hash, role, Source::Blob(span));
                     self.take_pieces(&entry, hash, span);
                     if (self.translated_segment || self.moved_after_border)
                         && is_effort_frame(&entry["message"])
@@ -1169,21 +1036,17 @@ impl Journal {
                                 .iter()
                                 .filter(|block| block["type"] == "tool_use")
                                 .filter_map(|block| block["id"].as_str())
-                                .filter_map(|id| self.tool_messages.get(id))
-                                .flatten();
+                                .flat_map(|id| self.index.callers(id));
                             ids.next().filter(|first| ids.all(|id| id == *first))
                         } else {
                             let fingerprint: Hash =
                                 Sha256::digest(serde_json::to_vec(&blocks).expect("JSON blocks"))
                                     .into();
-                            self.assistants_by_fingerprint
-                                .get(&fingerprint)
-                                .filter(|ids| ids.len() == 1)
-                                .and_then(|ids| ids.first())
+                            self.index.only_answer_showing(&fingerprint)
                         };
-                        if let Some(mid) = unique.cloned() {
+                        if let Some(mid) = unique.map(str::to_owned) {
                             self.unlinked_blobs.remove(&hash);
-                            self.name_assistant(hash, mid);
+                            self.index.name_answer(&hash, &mid);
                         } else {
                             // Equal body hashes can already name distinct responses. An
                             // unlinked blob must not inherit one of those identities.
@@ -1197,9 +1060,7 @@ impl Journal {
                 let attachment = &entry["attachment"];
                 if attachment["type"] == "queued_command" {
                     if let Some(source) = attachment["source_uuid"].as_str() {
-                        self.deliveries
-                            .entry(source.to_owned())
-                            .or_insert((line, Some(span)));
+                        self.index.attached_prompt(source, line, span);
                     }
                 }
                 if attachment["type"] == PROMPT_SNAPSHOT {
@@ -1231,10 +1092,7 @@ impl Journal {
                 if kind == "user" {
                     let dequeues = std::mem::take(&mut self.dequeues);
                     if let Some(uuid) = entry["uuid"].as_str() {
-                        self.deliveries
-                            .entry(uuid.to_owned())
-                            .or_insert((line, None));
-                        self.dequeued.entry(uuid.to_owned()).or_insert(dequeues);
+                        self.index.prompt_row(uuid, line, dequeues);
                     }
                     self.take_marker_row(&entry);
                 }
@@ -1262,10 +1120,7 @@ impl Journal {
                     .collect()
             })
             .unwrap_or(Some(Vec::new()));
-        let base = entry["base"]
-            .as_str()
-            .filter(|base| !base.is_empty())
-            .map(str::to_owned);
+        let base = entry["base"].as_str().filter(|base| !base.is_empty());
         let keep = entry["keep"].as_u64().unwrap_or(0) as usize;
         let valid_tail = tail.is_some();
         if entry["querySource"] == MOVE_IN_REQUEST_SOURCE
@@ -1280,22 +1135,10 @@ impl Journal {
         if entry["querySource"] == MOVE_IN_REQUEST_SOURCE && entry["movedAfterBorder"] == true {
             self.moved_after_border = true;
         }
-        let request = Request {
-            id: id.to_owned(),
-            base,
-            keep,
-            tail: tail.unwrap_or_default(),
-            line,
-            segment: self.boundaries.len(),
-            started_at_ms: timestamp_ms(entry),
-            model: entry["params"]["model"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
-        };
+        let tail = tail.unwrap_or_default();
         if let Some(at) = timestamp_ms(entry) {
-            for hash in &request.tail {
-                self.carried_at.entry(*hash).or_insert(at);
+            for hash in &tail {
+                self.index.carry(hash, at);
             }
         }
         // A request after a boundary starts the history after it: it never extends one
@@ -1303,13 +1146,22 @@ impl Journal {
         let open = std::mem::replace(&mut self.segment_open, true);
         self.unjournalled.remove(id);
         let extends = open
-            && request
-                .base
-                .as_deref()
-                .is_some_and(|base| self.requests.last().is_some_and(|last| last.id == base));
-        self.by_id.insert(request.id.clone(), self.requests.len());
-        self.requests.push(request);
-        let latest_index = self.requests.len() - 1;
+            && base.is_some_and(|base| {
+                self.index
+                    .last_request()
+                    .is_some_and(|last| last.id == base)
+            });
+        let latest_index = self.index.request_count();
+        let request = RequestRef {
+            id,
+            base,
+            keep,
+            line,
+            segment: self.boundaries.len(),
+            started_at_ms: timestamp_ms(entry),
+            model: entry["params"]["model"].as_str().unwrap_or_default(),
+        };
+        self.index.add_request(request, &tail);
         if !valid_tail {
             self.latest = Err(JournalError::Unresolved(format!(
                 "request {id} names a hash that isn't one"
@@ -1321,7 +1173,6 @@ impl Journal {
         }
         // Keep the entries and indexes for the copied prefix: these are the same entries,
         // even if new assistant rows would give the same bodies different names now.
-        let request = &self.requests[latest_index];
         let previous = self
             .latest
             .as_ref()
@@ -1331,9 +1182,9 @@ impl Journal {
         let kept = match (&mut self.latest, extends) {
             (Ok(path), true) if keep <= path.len() => {
                 #[cfg(test)]
-                self.work.copy_hashes(request.tail.len());
+                self.work.copy_hashes(tail.len());
                 path.truncate(keep);
-                path.extend_from_slice(&request.tail);
+                path.extend_from_slice(&tail);
                 keep
             }
             _ => {
@@ -1348,14 +1199,17 @@ impl Journal {
             let previous = std::mem::take(&mut self.latest_mids);
             if let Ok(path) = &self.latest {
                 let shown = self.shown(path, self.boundaries.len());
-                self.latest_mids =
-                    self.segment_mids(&shown, self.reply_ids.get(id).map(String::as_str));
+                self.latest_mids = self.segment_mids(&shown, self.index.reply_id(id));
                 let kept = self.shown_before(path, self.boundaries.len(), kept);
                 self.latest_mids[..kept].clone_from_slice(&previous[..kept]);
-                let carried = self.requests.last().and_then(|last| last.started_at_ms);
+                let carried = self
+                    .index
+                    .last_request()
+                    .and_then(|last| last.started_at_ms);
                 for at in kept..shown.len() {
                     let hash_mid = self.history_mid(self.boundaries.len(), &shown, at);
                     if let (true, Some(at)) = (hash_mid.contains('.'), carried) {
+                        let hash_mid = self.index.mid(&hash_mid);
                         self.repeat_carried_at.entry(hash_mid).or_insert(at);
                     }
                 }
@@ -1407,38 +1261,34 @@ impl Journal {
         };
         // New names need the total multiplicity of their body in the new request, not
         // just the count up to their own position. Count only the portion being replaced.
-        let mut remaining = HashMap::<Hash, usize>::new();
-        for hash in suffix() {
-            *remaining.entry(hash).or_default() += 1;
+        let mut remaining = HashMap::<MessageKey, usize>::new();
+        let suffix: Vec<MessageKey> = suffix().map(|hash| self.index.key(&hash)).collect();
+        for key in &suffix {
+            *remaining.entry(*key).or_default() += 1;
         }
-        let exclude = self.reply_ids.get(id).map(String::as_str);
-        let carried = self.requests.last().and_then(|last| last.started_at_ms);
-        for hash in suffix() {
-            let occurrence = self.settled_count(&hash) + self.open_index.count(&hash);
-            let unseen = remaining.get_mut(&hash).unwrap();
+        let exclude = self.index.reply_id(id);
+        let carried = self
+            .index
+            .last_request()
+            .and_then(|last| last.started_at_ms);
+        for key in suffix {
+            let occurrence = self.settled_count(key) + self.open_index.positions(key).len();
+            let unseen = remaining.get_mut(&key).unwrap();
             let total = occurrence + *unseen;
             *unseen -= 1;
-            let hash_mid = repeat_id(&hash, occurrence);
+            let mid = self.assistant_mid(key, occurrence, total, exclude);
+            let entry = Index::kept(key, occurrence, mid);
             if let (true, Some(at)) = (occurrence > 0, carried) {
-                self.repeat_carried_at.entry(hash_mid.clone()).or_insert(at);
+                self.repeat_carried_at.entry(entry.hash_mid()).or_insert(at);
             }
-            let mid = self
-                .assistant_mid(&hash, occurrence, total, exclude)
-                .unwrap_or(&hash_mid)
-                .to_owned();
             #[cfg(test)]
             {
                 self.work.named(1);
-                self.latest_mids.push(mid.clone());
+                let mid = self.index.mid_text(entry.mid).into_owned();
+                self.latest_mids.push(mid);
             }
-            self.open_index.push(
-                Settled {
-                    hash,
-                    mid,
-                    hash_mid,
-                },
-                self.messages.contains_key(&hash),
-            );
+            self.open_index
+                .push(entry, self.index.message_at(key).is_some());
         }
     }
 
@@ -1449,7 +1299,7 @@ impl Journal {
         let Some(&hash) = self.latest.as_ref().ok().and_then(|path| path.last()) else {
             return;
         };
-        if self.messages.contains_key(&hash) {
+        if self.index.holds(&hash) {
             return;
         }
         let Some((&last, before)) = self.user_stretch.split_last() else {
@@ -1476,14 +1326,7 @@ impl Journal {
             content = blocks;
             if message_hash(&json!({"role":"user", "content": &content})) == hex(&hash) {
                 rows.reverse();
-                self.messages.insert(
-                    hash,
-                    Indexed {
-                        role: "user".into(),
-                        source: Source::Rows(rows),
-                    },
-                );
-                self.open_index.found(&hash);
+                self.add_message(hash, "user", Source::Rows(&rows));
                 return;
             }
         }
@@ -1511,21 +1354,18 @@ impl Journal {
             let to = from + count;
             let message = json!({"role": "user", "content": &blocks[from..to]});
             let hash = unhex(&message_hash(&message)).expect("a message's hash is one");
-            if self.messages.get(&hash).is_some_and(
+            if self.index.message(&hash).is_some_and(
                 |known| !matches!(known.source, Source::Piece { whole: from, .. } if from == whole),
             ) {
                 self.ambiguous.insert(hash);
             }
-            self.messages.entry(hash).or_insert(Indexed {
-                role: "user".to_owned(),
-                source: Source::Piece {
-                    whole,
-                    span,
-                    from,
-                    to,
-                },
-            });
-            self.open_index.found(&hash);
+            let source = Source::Piece {
+                whole,
+                span,
+                from,
+                to,
+            };
+            self.add_message(hash, "user", source);
             pieces.push(Piece {
                 hash,
                 blocks: count,
@@ -1558,6 +1398,13 @@ impl Journal {
                 Some(pieces.iter().map(|piece| piece.blocks).collect())
             })
             .collect()
+    }
+
+    /// The file holds message `hash`.
+    fn add_message(&mut self, hash: Hash, role: &str, source: Source<'_>) {
+        self.index.add(hash, role, source);
+        let key = self.index.key(&hash);
+        self.open_index.found(key);
     }
 
     fn take_row(&mut self, entry: &Value, span: Span) {
@@ -1600,13 +1447,7 @@ impl Journal {
         for block in as_blocks(&message["content"]) {
             if block["type"] == "tool_result" {
                 if let Some(id) = block["tool_use_id"].as_str() {
-                    if let Some(mid) = self.latest_tool_message.get(id) {
-                        let rows = self.tool_results.entry(id.to_owned()).or_default();
-                        match rows.iter_mut().find(|(answer, _)| answer == mid) {
-                            Some((_, row)) => *row = span,
-                            None => rows.push((mid.clone(), span)),
-                        }
-                    }
+                    self.index.call_result(id, span);
                 }
             }
         }
@@ -1698,52 +1539,43 @@ impl Journal {
         let run = self.run.as_mut().expect("a run was opened above");
         let hash = run.take(message, span);
         let starts = run.rows.len() == 1;
-        if role == "user" && self.messages.contains_key(&hash) {
+        if role == "user" && self.index.holds(&hash) {
             self.ambiguous.insert(hash);
         }
-        self.messages.entry(hash).or_insert(Indexed {
-            role: role.to_owned(),
-            source: Source::Rows(run.rows.clone()),
-        });
-        self.open_index.found(&hash);
+        self.index.add(hash, role, Source::Rows(&run.rows));
+        let key = self.index.key(&hash);
+        self.open_index.found(key);
         // The same row as part of the stretch merged across a request, when one is open.
         if let Some(carried) = &mut self.carried {
             let merged = carried.take(message, span);
             if merged != hash {
-                if self.messages.contains_key(&merged) {
+                if self.index.holds(&merged) {
                     self.ambiguous.insert(merged);
                 }
-                self.messages.entry(merged).or_insert(Indexed {
-                    role: role.to_owned(),
-                    source: Source::Rows(carried.rows.clone()),
-                });
-                self.open_index.found(&merged);
+                self.index.add(merged, role, Source::Rows(&carried.rows));
+                let key = self.index.key(&merged);
+                self.open_index.found(key);
             }
         }
         if role == "assistant" {
             if message["model"] != "<synthetic>" {
                 if let Some(mid) = message_id.filter(|id| id.starts_with("msg_")) {
                     if let Some(request) = entry["requestRef"].as_str() {
-                        self.reply_ids.insert(request.to_owned(), mid.clone());
+                        self.index.set_reply_id(request, &mid);
                     }
-                    self.assistant_rows.insert(mid.clone(), run.rows.clone());
-                    self.assistant_blocks.insert(mid.clone(), run.blocks);
                     let mut visible = run.visible_hasher.clone();
                     visible.update(b"]");
                     let fingerprint: Hash = visible.finalize().into();
                     for block in as_blocks(&message["content"]) {
                         if block["type"] == "tool_use" {
                             if let Some(id) = block["id"].as_str() {
-                                self.latest_tool_message.insert(id.to_owned(), mid.clone());
-                                self.tool_messages
-                                    .entry(id.to_owned())
-                                    .or_default()
-                                    .insert(mid.clone());
+                                self.index.call(id, &mid);
                             }
                         }
                     }
-                    self.index_fingerprint(&mid, fingerprint);
-                    self.name_assistant(hash, mid);
+                    self.index
+                        .answer_rows(&mid, &run.rows, run.blocks, &fingerprint);
+                    self.index.name_answer(&hash, &mid);
                 }
             }
             // Claude Code 2.1.318 omits requestRef on a main-thread API error. Its
@@ -1755,19 +1587,19 @@ impl Journal {
                     && entry["isSidechain"] == false
                     && self.segment_open)
                     .then(|| {
-                        self.requests
-                            .last()
+                        self.index
+                            .last_request()
                             .filter(|request| {
                                 request.segment == self.boundaries.len()
-                                    && !self.replies.contains_key(&request.id)
+                                    && self.index.reply(request.id).is_none()
                             })
-                            .map(|request| request.id.clone())
+                            .map(|request| request.id.to_owned())
                     })
                     .flatten()
             });
             if let Some(request) = request {
-                self.replies.insert(request.clone(), hash);
-                if !self.by_id.contains_key(&request) {
+                self.index.set_reply(&request, &hash);
+                if self.index.request_at(&request).is_none() {
                     self.unjournalled
                         .entry(request)
                         .or_insert_with(Instant::now);
@@ -1809,52 +1641,17 @@ impl Journal {
             })
     }
 
-    fn name_assistant(&mut self, hash: Hash, mid: String) {
-        self.assistant_ids.entry(hash).or_default().insert(&mid);
-        self.assistant_bodies.insert(mid, hash);
-    }
-
-    fn index_fingerprint(&mut self, mid: &str, fingerprint: Hash) {
-        if let Some(old) = self
-            .visible_fingerprints
-            .insert(mid.to_owned(), fingerprint)
-        {
-            if old == fingerprint {
-                return;
-            }
-            // Each provider id is a candidate only under its newest visible body. A
-            // response can grow by more rows after its first fingerprint is indexed.
-            let ids = self.assistants_by_fingerprint.get_mut(&old).unwrap();
-            ids.remove(mid);
-            if ids.is_empty() {
-                self.assistants_by_fingerprint.remove(&old);
-            }
-        }
-        self.assistants_by_fingerprint
-            .entry(fingerprint)
-            .or_default()
-            .insert(mid.to_owned());
-    }
-
     fn assistant_mid(
         &self,
-        hash: &Hash,
+        key: MessageKey,
         occurrence: usize,
         total: usize,
         exclude: Option<&str>,
-    ) -> Option<&str> {
-        if self.unlinked_blobs.contains(hash) {
+    ) -> Option<Mid> {
+        if !self.unlinked_blobs.is_empty() && self.unlinked_blobs.contains(self.index.hash(key)) {
             return None;
         }
-        let ids = self.assistant_ids.get(hash)?;
-        let excluded = exclude.and_then(|mid| ids.position.get(mid));
-        if ids.len() - usize::from(excluded.is_some()) > total {
-            return None;
-        }
-        let skipped = excluded.is_some_and(|&at| at <= occurrence);
-        ids.ordered
-            .get(occurrence + usize::from(skipped))
-            .map(String::as_str)
+        self.index.answer_at(key, occurrence, total, exclude)
     }
 
     /// A compaction boundary was read: the history the journal names so far (the newest
@@ -1877,6 +1674,7 @@ impl Journal {
         self.segment_open = false;
         self.latest = Ok(Vec::new());
         self.open_index = OpenIndex::default();
+        self.part_ids = HashMap::new();
         #[cfg(test)]
         {
             self.latest_mids.clear();
@@ -1888,24 +1686,28 @@ impl Journal {
     /// settled history, and to its indexes ([`SettledIndex`]). An id the settled history
     /// already holds can't be told apart from the earlier one by any read after it, so the
     /// history can't be read from then on.
-    fn keep_settled(&mut self, segment: Vec<Settled>) {
+    fn keep_settled(&mut self, segment: Vec<Kept>) {
         let Ok(settled) = &mut self.settled else {
             return;
         };
         let index = &mut self.settled_index;
-        let newest = self.requests.last().and_then(|last| last.started_at_ms);
+        let newest = self
+            .index
+            .last_request()
+            .and_then(|last| last.started_at_ms);
+        // Stays for good, so with little room to spare.
+        settled.reserve_exact(segment.len());
         for entry in segment {
             // A reply that no request carried before the boundary answered the newest one.
-            if let (true, Some(at)) = (entry.hash_mid.contains('.'), newest) {
-                self.repeat_carried_at
-                    .entry(entry.hash_mid.clone())
-                    .or_insert(at);
+            if let (true, Some(at)) = (entry.repeats() > 0, newest) {
+                self.repeat_carried_at.entry(entry.hash_mid()).or_insert(at);
             }
             let at = settled.len();
-            let repeated = match index.at.entry(entry.mid.clone()) {
+            let place = u32::try_from(at).expect("a session file holds fewer than 2^32 messages");
+            let repeated = match index.at.entry(entry.mid) {
                 std::collections::hash_map::Entry::Occupied(_) => true,
                 std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(at);
+                    slot.insert(place);
                     false
                 }
             };
@@ -1915,31 +1717,29 @@ impl Journal {
             if repeated {
                 self.settled = Err(JournalError::Unresolved(format!(
                     "the history names two messages {}",
-                    entry.mid
+                    self.index.mid_text(entry.mid)
                 )));
                 self.settled_index = SettledIndex::default();
                 return;
             }
-            index.positions.entry(entry.hash).or_default().push(at);
-            let role = self
-                .messages
-                .get(&entry.hash)
-                .and_then(|indexed| Role::of(&indexed.role));
-            if role.is_none() {
-                index.unroled.push(at);
+            self.index.settle(entry.message(), at);
+            if self.index.message_at(entry.message()).is_none() {
+                index.unheld.push(place);
             }
-            index.roles.push(role);
             settled.push(entry);
         }
     }
 
-    /// How many times message `hash` occurs in the settled history: none while that can't
-    /// be read.
-    fn settled_count(&self, hash: &Hash) -> usize {
+    /// Where the settled history holds message `key`: nowhere while it can't be read.
+    fn settled_places(&self, key: MessageKey) -> &[u32] {
         if self.settled.is_err() {
-            return 0;
+            return &[];
         }
-        self.settled_index.positions.get(hash).map_or(0, Vec::len)
+        self.index.settled(key)
+    }
+
+    fn settled_count(&self, key: MessageKey) -> usize {
+        self.settled_places(key).len()
     }
 
     /// A user message blob holding `content`, whose hash is `hash`: when it is the first
@@ -1967,21 +1767,19 @@ impl Journal {
         // this one and no second message of the same content.
         let moved = self.translated_segment
             && self
-                .requests
-                .last()
-                .is_some_and(|request| request.tail.first() == Some(&unmerged));
-        if self.messages.contains_key(&unmerged) && !moved {
+                .index
+                .request_count()
+                .checked_sub(1)
+                .is_some_and(|last| self.index.tail(last).next() == Some(&unmerged));
+        if self.index.holds(&unmerged) && !moved {
             self.ambiguous.insert(unmerged);
         }
-        self.messages.entry(unmerged).or_insert(Indexed {
-            role: "user".to_owned(),
-            source: Source::Trimmed {
-                blob: hash,
-                span,
-                skip,
-            },
-        });
-        self.open_index.found(&unmerged);
+        let source = Source::Trimmed {
+            blob: hash,
+            span,
+            skip,
+        };
+        self.add_message(unmerged, "user", source);
         self.unmerged.insert(hash, unmerged);
         // A blob may arrive after a request that already named it. Its first entry's
         // displayed hash changes then, but the assigned ids still belong to those entries.
@@ -2013,40 +1811,47 @@ impl Journal {
 
     /// Index the newest request's messages anew, from the first on.
     fn reindex_open(&mut self) {
-        if let Some(id) = self.requests.last().map(|request| request.id.clone()) {
+        if let Some(id) = self.index.last_request().map(|last| last.id.to_owned()) {
             self.update_open_index(0, &id);
         }
     }
 
     fn update_first_hash(&mut self, hash: Hash) {
-        let Some(old) = self.open_index.entries.first().map(|entry| entry.hash) else {
+        let Some(first) = self.open_index.entries.first().copied() else {
             return;
         };
-        if old == hash {
+        let (old, new) = (first.message(), self.index.key(&hash));
+        if old == new {
             return;
         }
-        self.open_index.entries[0].hash = hash;
+        self.open_index.entries[0] = first.renumbered(new, 0);
         // Both hashes are in the file, so changing the positions cannot leave missing
         // entries in the index.
-        let old_positions = self.open_index.positions.get_mut(&old).unwrap();
-        old_positions.remove(0);
-        if old_positions.is_empty() {
-            self.open_index.positions.remove(&old);
+        let positions = &mut self.open_index.positions;
+        let left = positions.get_mut(&old).unwrap().change(|list| {
+            list.remove(0);
+        });
+        if !left {
+            positions.remove(&old);
         }
-        self.open_index
-            .positions
-            .entry(hash)
-            .or_default()
-            .insert(0, 0);
-        for changed in [old, hash] {
-            let before = self.settled_count(&changed);
-            let Some(positions) = self.open_index.positions.get(&changed) else {
+        match positions.entry(new) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(Places::One(0));
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                slot.get_mut().change(|list| list.insert(0, 0));
+            }
+        }
+        for changed in [old, new] {
+            let before = self.settled_count(changed);
+            let Some(places) = self.open_index.positions.get(&changed) else {
                 continue;
             };
             #[cfg(test)]
-            self.work.named(positions.len());
-            for (repeat, &at) in positions.iter().enumerate() {
-                self.open_index.entries[at].hash_mid = repeat_id(&changed, before + repeat);
+            self.work.named(places.list().len());
+            for (repeat, &at) in places.list().iter().enumerate() {
+                let entry = &mut self.open_index.entries[at as usize];
+                *entry = entry.renumbered(changed, before + repeat);
             }
         }
     }
@@ -2160,23 +1965,29 @@ impl Journal {
         // How often each message occurs in the kept history and `shown` together.
         #[cfg(test)]
         self.work.named(shown.len());
+        let count = |hash: &Hash| {
+            self.index
+                .find(hash)
+                .map_or(0, |key| self.settled_count(key))
+        };
         let mut totals = HashMap::<Hash, usize>::new();
         for hash in shown {
-            *totals
-                .entry(*hash)
-                .or_insert_with(|| self.settled_count(hash)) += 1;
+            *totals.entry(*hash).or_insert_with(|| count(hash)) += 1;
         }
         // How many of each came before the message being named, kept ones included.
         let mut seen = HashMap::<Hash, usize>::new();
         shown
             .iter()
             .map(|hash| {
-                let occurrence = seen
-                    .entry(*hash)
-                    .or_insert_with(|| self.settled_count(hash));
+                let occurrence = seen.entry(*hash).or_insert_with(|| count(hash));
                 let mid = self
-                    .assistant_mid(hash, *occurrence, totals[hash], exclude)
-                    .map_or_else(|| repeat_id(hash, *occurrence), str::to_owned);
+                    .index
+                    .find(hash)
+                    .and_then(|key| self.assistant_mid(key, *occurrence, totals[hash], exclude))
+                    .map_or_else(
+                        || repeat_id(hash, *occurrence),
+                        |mid| self.index.mid_text(mid).into_owned(),
+                    );
                 *occurrence += 1;
                 mid
             })
@@ -2186,7 +1997,7 @@ impl Journal {
     /// The history since the newest boundary: the newest request's messages and, with
     /// `with_reply`, its answer when the file holds one, each with its id and hash id.
     /// Empty when no request was journalled since that boundary.
-    fn segment_refs(&self, with_reply: bool) -> Result<Vec<Settled>, JournalError> {
+    fn segment_refs(&self, with_reply: bool) -> Result<Vec<Kept>, JournalError> {
         let (segment, reply) = self.open_entries(with_reply)?;
         let mut entries = segment.into_owned();
         entries.extend(reply);
@@ -2196,7 +2007,7 @@ impl Journal {
     fn open_entries(
         &self,
         with_reply: bool,
-    ) -> Result<(std::borrow::Cow<'_, [Settled]>, Option<Settled>), JournalError> {
+    ) -> Result<(std::borrow::Cow<'_, [Kept]>, Option<Kept>), JournalError> {
         if let Err(error) = &self.settled {
             return Err(error.clone());
         }
@@ -2213,24 +2024,18 @@ impl Journal {
         let reply = with_reply
             .then(|| {
                 let request = self.latest_request()?;
-                let hash = *self.replies.get(request)?;
-                let n = self.settled_count(&hash) + self.open_index.count(&hash);
-                let hash_mid = repeat_id(&hash, n);
+                let key = self.index.reply(request)?;
+                let n = self.settled_count(key) + self.open_index.positions(key).len();
                 #[cfg(test)]
                 self.work.named(1);
-                let mid = self.reply_ids.get(request).unwrap_or(&hash_mid).clone();
-                Some(Settled {
-                    hash,
-                    mid,
-                    hash_mid,
-                })
+                Some(Index::kept(key, n, self.index.reply_mid(request)))
             })
             .flatten();
         Ok((std::borrow::Cow::Borrowed(&self.open_index.entries), reply))
     }
 
     #[cfg(test)]
-    fn unindexed_segment_refs(&self, with_reply: bool) -> Result<Vec<Settled>, JournalError> {
+    fn unindexed_segment_refs(&self, with_reply: bool) -> Result<Vec<Kept>, JournalError> {
         if self.whole_path {
             return self.reference_segment_refs(with_reply);
         }
@@ -2239,9 +2044,9 @@ impl Journal {
         if with_reply {
             if let Some(reply) = self
                 .latest_request()
-                .and_then(|request| self.replies.get(request))
+                .and_then(|request| self.index.reply(request))
             {
-                path.push(*reply);
+                path.push(*self.index.hash(reply));
             }
         }
         // Each message's hash id: its hash, numbered on from its repeats in the kept
@@ -2251,9 +2056,10 @@ impl Journal {
         let hash_mids: Vec<String> = path
             .iter()
             .map(|hash| {
-                let repeats = seen
-                    .entry(*hash)
-                    .or_insert_with(|| self.settled_count(hash));
+                let repeats = seen.entry(*hash).or_insert_with(|| {
+                    let key = self.index.find(hash);
+                    key.map_or(0, |key| self.settled_count(key))
+                });
                 let mid = repeat_id(hash, *repeats);
                 *repeats += 1;
                 mid
@@ -2268,9 +2074,9 @@ impl Journal {
         if with_reply {
             // The appended reply has explicit requestRef ownership, even if its
             // body equals an older response no longer present in this request.
-            if let Some(mid) = self.latest_request().and_then(|id| self.reply_ids.get(id)) {
+            if let Some(mid) = self.latest_request().and_then(|id| self.index.reply_id(id)) {
                 if let Some(reply) = mids.last_mut() {
-                    *reply = mid.clone();
+                    *reply = mid.to_owned();
                 }
             }
         }
@@ -2278,12 +2084,29 @@ impl Journal {
             .into_iter()
             .zip(mids)
             .zip(hash_mids)
-            .map(|((hash, mid), hash_mid)| Settled {
-                hash,
-                mid,
-                hash_mid,
-            })
+            .map(|((hash, mid), hash_mid)| self.kept(&hash, &mid, &hash_mid))
             .collect())
+    }
+
+    /// The entry with these ids, which the index has met.
+    #[cfg(test)]
+    fn kept(&self, hash: &Hash, mid: &str, hash_mid: &str) -> Kept {
+        let key = self.index.find(hash).expect("the message was read");
+        let repeats = hash_mid
+            .split_once('.')
+            .map_or(0, |(_, n)| n.parse().unwrap());
+        Index::kept(key, repeats, self.index.find_mid(mid))
+    }
+
+    /// `entries` with their ids written out.
+    #[cfg(test)]
+    fn written(&self, entries: &[Kept]) -> Vec<Settled> {
+        let written = |entry: &Kept| Settled {
+            hash: *self.index.hash(entry.message()),
+            mid: self.index.mid_text(entry.mid).into_owned(),
+            hash_mid: self.index.mid_text(entry.hash_mid()).into_owned(),
+        };
+        entries.iter().map(written).collect()
     }
 
     /// The id the message at `at` of `shown`, a request's messages as the history holds
@@ -2305,10 +2128,10 @@ impl Journal {
             (Some(boundary), Ok(settled)) => {
                 // The kept history before that boundary: its first `end` messages.
                 let end = boundary.at.min(settled.len());
-                self.settled_index
-                    .positions
-                    .get(hash)
-                    .map_or(0, |positions| positions.partition_point(|kept| *kept < end))
+                self.index.find(hash).map_or(0, |key| {
+                    let places = self.index.settled(key);
+                    places.partition_point(|kept| (*kept as usize) < end)
+                })
             }
             _ => 0,
         };
@@ -2317,28 +2140,21 @@ impl Journal {
     }
 
     fn hash_for_mid(&self, mid: &str) -> Option<Hash> {
-        self.assistant_bodies
-            .get(mid)
+        self.index
+            .answer_body(mid)
             .copied()
             .or_else(|| hash_of_mid(mid))
     }
 
     fn row_spans(&self, mid: &str) -> Option<&[Span]> {
-        if let Some(spans) = self.assistant_rows.get(mid) {
+        if let Some(spans) = self.index.rows_of_answer(mid) {
             return Some(spans);
         }
         let hash = hash_of_mid(mid)?;
-        if self.unlinked_blobs.contains(&hash) {
+        if self.unlinked_blobs.contains(&hash) || self.index.answers_of(&hash).len() > 1 {
             return None;
         }
-        if self
-            .assistant_ids
-            .get(&hash)
-            .is_some_and(|ids| ids.len() > 1)
-        {
-            return None;
-        }
-        match &self.messages.get(&hash)?.source {
+        match self.index.message(&hash)?.source {
             Source::Rows(spans) => Some(spans),
             Source::Blob(_) | Source::Trimmed { .. } | Source::Piece { .. } => None,
         }
@@ -2348,17 +2164,17 @@ impl Journal {
     fn path_of(&self, index: usize) -> Result<Vec<Hash>, JournalError> {
         let mut chain = vec![index];
         loop {
-            let request = &self.requests[*chain.last().expect("never empty")];
+            let request = self.index.request(*chain.last().expect("never empty"));
             if request.keep == 0 {
                 break;
             }
-            let base = request.base.as_deref().ok_or_else(|| {
+            let base = request.base.ok_or_else(|| {
                 JournalError::Unresolved(format!(
                     "request {} keeps {} messages of no base",
                     request.id, request.keep
                 ))
             })?;
-            let at = *self.by_id.get(base).ok_or_else(|| {
+            let at = self.index.request_at(base).ok_or_else(|| {
                 JournalError::Unresolved(format!(
                     "request {} names base {base}, which the file doesn't hold",
                     request.id
@@ -2374,7 +2190,7 @@ impl Journal {
         }
         let mut path: Vec<Hash> = Vec::new();
         for &at in chain.iter().rev() {
-            let request = &self.requests[at];
+            let request = self.index.request(at);
             if request.keep > path.len() {
                 return Err(JournalError::Unresolved(format!(
                     "request {} keeps {} messages of a base that sent {}",
@@ -2385,8 +2201,8 @@ impl Journal {
             }
             path.truncate(request.keep);
             #[cfg(test)]
-            self.work.copy_hashes(request.tail.len());
-            path.extend_from_slice(&request.tail);
+            self.work.copy_hashes(self.index.tail(at).len());
+            path.extend(self.index.tail(at));
         }
         Ok(path)
     }
@@ -2394,23 +2210,23 @@ impl Journal {
     /// How many model requests the journal holds.
     #[cfg(test)]
     pub fn request_count(&self) -> usize {
-        self.requests.len()
+        self.index.request_count()
     }
 
     /// The newest request's id.
     pub fn latest_request(&self) -> Option<&str> {
-        self.requests.last().map(|request| request.id.as_str())
+        self.index.last_request().map(|request| request.id)
     }
 
     /// Whether the file holds the newest request's answer.
     pub fn latest_answered(&self) -> bool {
         self.latest_request()
-            .is_some_and(|request| self.replies.contains_key(request))
+            .is_some_and(|request| self.index.reply(request).is_some())
     }
 
     /// A reply from the model, not an API error written locally by the host.
     pub(crate) fn has_model_reply(&self) -> bool {
-        !self.assistant_rows.is_empty()
+        self.index.has_answers()
     }
 
     /// Whether Claude Code wrote any compaction boundary in this session. Only after one
@@ -2424,24 +2240,24 @@ impl Journal {
     /// no answer to that request under a provider message id.
     pub fn latest_reply(&self) -> Option<(&str, usize)> {
         let request = self.latest_request()?;
-        let mid = self.reply_ids.get(request)?;
+        let mid = self.index.reply_id(request)?;
         // The request's answer is the provider message whose rows end with the reply the
         // request names; a row written after it (one of Claude Code's own `<synthetic>`
         // rows, say) is a different body, and then no answer is named.
-        if self.assistant_bodies.get(mid) != self.replies.get(request) {
+        let reply = self.index.reply(request).map(|key| self.index.hash(key));
+        if self.index.answer_body(mid) != reply {
             return None;
         }
-        Some((mid, *self.assistant_blocks.get(mid)?))
+        Some((mid, self.index.blocks_of_answer(mid)?))
     }
 
     /// The provider message ids of the answers the file holds that carry a `tool_use`
     /// block with id `tool_use`, in id order: more than one when two responses used the
     /// same id.
     pub fn tool_use_holders(&self, tool_use: &str) -> Vec<String> {
-        self.tool_messages
-            .get(tool_use)
-            .map(|mids| mids.iter().cloned().collect())
-            .unwrap_or_default()
+        let mut mids: Vec<_> = self.index.callers(tool_use).map(str::to_owned).collect();
+        mids.sort();
+        mids
     }
 
     pub(super) fn tool_position(
@@ -2449,7 +2265,7 @@ impl Journal {
         mid: &str,
         call: &str,
     ) -> Result<Option<crate::runner::host::ToolPosition>, JournalError> {
-        let Some(hash) = self.assistant_bodies.get(mid) else {
+        let Some(hash) = self.index.answer_body(mid) else {
             return Ok(None);
         };
         let body = self.read_message(&mut self.open()?, hash)?;
@@ -2462,9 +2278,7 @@ impl Journal {
     }
 
     pub fn has_tool_use_holder(&self, tool_use: &str, message: &str) -> bool {
-        self.tool_messages
-            .get(tool_use)
-            .is_some_and(|mids| mids.contains(message))
+        self.index.called(tool_use, message)
     }
 
     /// The provider message ids of the answers whose rows, as the file holds them, make
@@ -2473,7 +2287,7 @@ impl Journal {
     /// sends it as it was written.
     pub fn answer_ids_of(&self, message: &Value) -> Vec<String> {
         unhex(&message_hash(message))
-            .and_then(|hash| self.assistant_ids.get(&hash).map(|ids| ids.ordered.clone()))
+            .map(|hash| self.index.answers_of(&hash).map(str::to_owned).collect())
             .unwrap_or_default()
     }
 
@@ -2534,11 +2348,10 @@ impl Journal {
     /// The row holding the result of call `tool_use` of answer `mid`, once the file holds
     /// one.
     fn result_span(&self, mid: &str, tool_use: &str) -> Option<Span> {
-        self.tool_results
-            .get(tool_use)?
-            .iter()
-            .find(|(answer, _)| answer == mid)
-            .map(|(_, row)| *row)
+        self.index
+            .results(tool_use)
+            .find(|(answer, _)| *answer == mid)
+            .map(|(_, row)| row)
     }
 
     /// The answer whose call `tool_use` has its result in the user entry whose message
@@ -2552,16 +2365,15 @@ impl Journal {
         if self.ambiguous.contains(&hash) {
             return None;
         }
-        let Source::Rows(rows) = &self.messages.get(&hash)?.source else {
+        let Source::Rows(rows) = self.index.message(&hash)?.source else {
             return None;
         };
         let mut found = self
-            .tool_results
-            .get(tool_use)?
-            .iter()
+            .index
+            .results(tool_use)
             .filter(|(_, span)| rows.contains(span));
         let (answer, _) = found.next()?;
-        found.next().is_none().then(|| answer.clone())
+        found.next().is_none().then(|| answer.to_owned())
     }
 
     /// The calls whose results the file holds, as `(answer id, tool_use id)`, among the
@@ -2570,11 +2382,9 @@ impl Journal {
         let mut found: Vec<(String, String)> = ids
             .iter()
             .flat_map(|id| {
-                self.tool_results
-                    .get(id)
-                    .into_iter()
-                    .flatten()
-                    .map(|(answer, _)| (answer.clone(), id.clone()))
+                self.index
+                    .results(id)
+                    .map(|(answer, _)| (answer.to_owned(), id.clone()))
             })
             .collect();
         found.sort();
@@ -2603,52 +2413,50 @@ impl Journal {
     pub fn history(&self, with_reply: bool) -> Result<HistoryView<'_>, JournalError> {
         let settled = self.settled.as_ref().map_err(Clone::clone)?;
         let (segment, reply) = self.open_entries(with_reply)?;
-        let late_roles = self
-            .settled_index
-            .unroled
-            .iter()
-            .map(|&at| Ok((at, self.message_role(&settled[at].hash)?)))
-            .collect::<Result<_, JournalError>>()?;
+        for &at in &self.settled_index.unheld {
+            self.held(&settled[at as usize])?;
+        }
         match &segment {
             std::borrow::Cow::Borrowed(_) => {
                 if let Some(&at) = self.open_index.missing.first() {
-                    self.message_role(&segment[at].hash)?;
+                    self.held(&segment[at])?;
                 }
             }
             #[cfg(test)]
             std::borrow::Cow::Owned(entries) => {
                 for entry in entries {
-                    self.message_role(&entry.hash)?;
+                    self.held(entry)?;
                 }
             }
             #[cfg(not(test))]
             std::borrow::Cow::Owned(_) => unreachable!(),
         }
         if let Some(entry) = &reply {
-            self.message_role(&entry.hash)?;
+            self.held(entry)?;
         }
         Ok(HistoryView {
             journal: self,
             settled,
             segment,
             reply,
-            late_roles,
         })
     }
 
-    fn message_role(&self, hash: &Hash) -> Result<&str, JournalError> {
-        self.messages
-            .get(hash)
-            .map(|indexed| indexed.role.as_str())
-            .ok_or_else(|| {
-                JournalError::Unresolved(format!("message {} isn't in the file", hex(hash)))
-            })
+    /// Fails unless the file holds `entry`'s message.
+    fn held(&self, entry: &Kept) -> Result<(), JournalError> {
+        match self.index.message_at(entry.message()) {
+            Some(_) => Ok(()),
+            None => Err(JournalError::Unresolved(format!(
+                "message {} isn't in the file",
+                hex(self.index.hash(entry.message()))
+            ))),
+        }
     }
 
     /// The messages of the request `id` as Claude Code sent them, cache markers aside,
     /// each in its block form; `None` for a request the journal doesn't hold.
     pub fn request_messages(&self, id: &str) -> Result<Option<Vec<Value>>, JournalError> {
-        let Some(&index) = self.by_id.get(id) else {
+        let Some(index) = self.index.request_at(id) else {
             return Ok(None);
         };
         let path = self.path_of(index)?;
@@ -2670,7 +2478,7 @@ impl Journal {
             let Some(hash) = self.hash_for_mid(mid) else {
                 continue;
             };
-            if !self.messages.contains_key(&hash) {
+            if !self.index.holds(&hash) {
                 continue;
             }
             let message = self.read_message(&mut file, &hash)?;
@@ -2792,17 +2600,11 @@ impl Journal {
         if budget != usize::MAX {
             for at in &positions {
                 let entry = history.entry(*at);
-                let source = unhex(&entry.body_hash).and_then(|hash| self.messages.get(&hash));
-                let Some(source) = source else {
+                let message = unhex(&entry.body_hash).and_then(|hash| self.index.message(&hash));
+                let Some(message) = message else {
                     continue;
                 };
-                let spans = match &source.source {
-                    Source::Blob(span)
-                    | Source::Trimmed { span, .. }
-                    | Source::Piece { span, .. } => std::slice::from_ref(span),
-                    Source::Rows(spans) => spans.as_slice(),
-                };
-                for span in spans {
+                for span in message.source.spans().iter() {
                     budget = budget.checked_sub(span.len as usize).ok_or_else(|| {
                         JournalError::Unreadable(
                             "the Claude Code move source page exceeds its byte limit".into(),
@@ -2847,8 +2649,11 @@ impl Journal {
         let created = created.or_else(|| {
             if entry.hash_mid.contains('.') {
                 // A repeat that no request carried yet answers the newest request.
-                let newest = || self.requests.last()?.started_at_ms;
-                let own = self.repeat_carried_at.get(&entry.hash_mid).copied();
+                let newest = || self.index.last_request()?.started_at_ms;
+                let own = self
+                    .index
+                    .find_mid(&entry.hash_mid)
+                    .and_then(|mid| self.repeat_carried_at.get(&mid).copied());
                 own.or_else(newest)
             } else {
                 self.carried(&hash)
@@ -2865,12 +2670,11 @@ impl Journal {
     /// When a request first carried message `hash`: for the first message after a marker,
     /// when one first carried the blob it was read from.
     fn carried(&self, hash: &Hash) -> Option<u64> {
-        self.carried_at
-            .get(hash)
-            .copied()
-            .or_else(|| match &self.messages.get(hash)?.source {
+        self.index
+            .carried(hash)
+            .or_else(|| match self.index.message(hash)?.source {
                 Source::Trimmed { blob: carrier, .. } | Source::Piece { whole: carrier, .. } => {
-                    self.carried_at.get(carrier).copied()
+                    self.index.carried(&carrier)
                 }
                 _ => None,
             })
@@ -2935,7 +2739,7 @@ impl Journal {
             let history = self.history(with_reply)?;
             let (start, matched) = history.align(hashes);
             let stretch: Vec<(String, Hash)> = (start..start + matched)
-                .map(|at| (history.mid(at).to_owned(), *history.hash(at)))
+                .map(|at| (history.mid(at).into_owned(), *history.hash(at)))
                 .collect();
             (start, stretch)
         };
@@ -2999,7 +2803,7 @@ impl Journal {
         let end = boundary.at.min(settled.len());
         let start = match cut {
             None => 0,
-            Some(cut) => match self.settled_index.at.get(cut).filter(|at| **at < end) {
+            Some(cut) => match self.settled_at(cut).filter(|at| *at < end) {
                 Some(at) => at + 1,
                 None if self.history(true)?.position_of_mid(cut).is_some() => end,
                 None => {
@@ -3015,16 +2819,10 @@ impl Journal {
         let from = settled[start..end]
             .iter()
             .map(|kept| {
-                let offset = self
-                    .messages
-                    .get(&kept.hash)
-                    .map(|indexed| match &indexed.source {
-                        Source::Blob(span)
-                        | Source::Trimmed { span, .. }
-                        | Source::Piece { span, .. } => span.offset,
-                        Source::Rows(spans) => spans.first().map_or(u64::MAX, |span| span.offset),
-                    });
-                (kept.hash, offset.unwrap_or(u64::MAX))
+                let message = self.index.message_at(kept.message());
+                let first = message.and_then(|message| message.source.spans().first().copied());
+                let offset = first.map_or(u64::MAX, |span| span.offset);
+                (*self.index.hash(kept.message()), offset)
             })
             .collect::<Vec<_>>();
         let mut kept = self
@@ -3040,7 +2838,7 @@ impl Journal {
         let mut file = self.open()?;
         let messages = settled[start..end]
             .iter()
-            .map(|kept| self.wire_bytes(&mut file, &kept.hash))
+            .map(|kept| self.wire_bytes(&mut file, self.index.hash(kept.message())))
             .collect::<Result<Vec<_>, _>>()?;
         *kept = Some(MarkerRead {
             marker: marker.to_owned(),
@@ -3048,6 +2846,12 @@ impl Journal {
             messages: messages.clone(),
         });
         Ok(Some(messages))
+    }
+
+    /// The position of the settled entry named `mid`.
+    fn settled_at(&self, mid: &str) -> Option<usize> {
+        let at = self.settled_index.at.get(&self.index.find_mid(mid)?)?;
+        Some(*at as usize)
     }
 
     /// Message `hash` in the bytes Claude Code 2.1.318 sends it in when it isn't a
@@ -3059,13 +2863,13 @@ impl Journal {
         #[cfg(test)]
         self.wire_reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let indexed = self.messages.get(hash).ok_or_else(|| {
+        let indexed = self.index.message(hash).ok_or_else(|| {
             JournalError::Unresolved(format!("message {} isn't in the file", hex(hash)))
         })?;
         let changed = |offset: u64| {
             JournalError::Changed(format!("the line at byte {offset} no longer parses"))
         };
-        let role = Value::String(indexed.role.clone()).to_string();
+        let role = Value::String(indexed.role.to_owned()).to_string();
         let (members, blocks) = match &indexed.source {
             Source::Blob(span) | Source::Trimmed { span, .. } | Source::Piece { span, .. } => {
                 let line = Self::read_text(file, *span)?;
@@ -3091,7 +2895,7 @@ impl Journal {
             }
             Source::Rows(spans) => {
                 let mut blocks = Vec::new();
-                for span in spans {
+                for span in *spans {
                     let line = Self::read_text(file, *span)?;
                     let line: RawLine =
                         serde_json::from_str(&line).map_err(|_| changed(span.offset))?;
@@ -3169,20 +2973,19 @@ impl Journal {
         text: &str,
         media: &[&str],
     ) -> Result<Option<String>, JournalError> {
-        let Some(&(line, attachment)) = self.deliveries.get(uuid) else {
+        let Some((line, attachment)) = self.index.delivery(uuid) else {
             return Ok(None);
         };
-        let index = self
-            .requests
-            .partition_point(|request| request.line <= line);
-        if index == self.requests.len() {
+        let index = self.index.request_after(line);
+        if index == self.index.request_count() {
             return Ok(None);
         }
-        let segment = self.requests[index].segment;
+        let request = self.index.request(index);
+        let segment = request.segment;
         let sent = self.path_of(index)?;
         let path = self.shown(&sent, segment);
         // `keep` counts the messages as they were sent, hidden ones included.
-        let keep = self.requests[index].keep.min(sent.len());
+        let keep = request.keep.min(sent.len());
         let first_new = self.shown_before(&sent, segment, keep).min(path.len());
         let mut file = self.open()?;
         if text.is_empty() {
@@ -3242,7 +3045,7 @@ impl Journal {
     /// (`queue-operation` `dequeue` rows since the user row before): the prompts that row
     /// holds. `None` while the file holds no user row under `uuid`.
     pub fn dequeued_before(&self, uuid: &str) -> Option<usize> {
-        self.dequeued.get(uuid).copied()
+        self.index.dequeued(uuid)
     }
 
     /// Requests that answers in the file came from but that the journal hasn't recorded
@@ -3268,7 +3071,7 @@ impl Journal {
     pub fn response(&self, mid: &str) -> Result<Option<Response>, JournalError> {
         let Some(indexed) = self
             .hash_for_mid(mid)
-            .and_then(|hash| self.messages.get(&hash))
+            .and_then(|hash| self.index.message(&hash))
         else {
             return Ok(None);
         };
@@ -3292,15 +3095,9 @@ impl Journal {
         let mut facts = self.row_facts(mid, spans)?;
         let request = line["requestRef"]
             .as_str()
-            .and_then(|id| self.by_id.get(id))
-            .and_then(|at| self.requests.get(*at))
-            .or_else(|| {
-                let hash = self.hash_for_mid(mid)?;
-                self.requests
-                    .iter()
-                    .rev()
-                    .find(|request| self.replies.get(&request.id) == Some(&hash))
-            });
+            .and_then(|id| self.index.request_at(id))
+            .or_else(|| self.index.request_answered_by(&self.hash_for_mid(mid)?))
+            .map(|at| self.index.request(at));
         // A finished normal answer proves a model step even after a restart. Claude Code
         // also writes API-error rows for requests the gateway never forwarded, so only
         // a gateway observation can supply timing for an API error or a partial answer.
@@ -3325,7 +3122,7 @@ impl Journal {
             .filter(|model| !model.is_empty() && *model != "<synthetic>")
             .or_else(|| {
                 request
-                    .map(|request| request.model.as_str())
+                    .map(|request| request.model)
                     .filter(|model| !model.is_empty())
             })
             .unwrap_or_else(|| message["model"].as_str().unwrap_or_default());
@@ -3524,7 +3321,7 @@ impl Journal {
         hash: &Hash,
         traced: bool,
     ) -> Result<(Value, Vec<Option<&'static str>>), JournalError> {
-        let indexed = self.messages.get(hash).ok_or_else(|| {
+        let indexed = self.index.message(hash).ok_or_else(|| {
             JournalError::Unresolved(format!("message {} isn't in the file", hex(hash)))
         })?;
         let mut origins = Vec::new();
@@ -3542,7 +3339,7 @@ impl Journal {
             }
             Source::Rows(spans) => {
                 let mut blocks = Vec::new();
-                for span in spans {
+                for span in *spans {
                     let line = self.read_line(file, *span)?;
                     let row = as_blocks(&line["message"]["content"]);
                     if traced {
@@ -3663,8 +3460,8 @@ impl Journal {
             return Ok(Vec::new());
         };
         if self
-            .messages
-            .get(&hash)
+            .index
+            .message(&hash)
             .is_none_or(|indexed| indexed.role != "user")
         {
             return Ok(Vec::new());
@@ -3704,12 +3501,9 @@ impl Journal {
 /// indexes. The newest request's answer is separate because its rows can still grow.
 pub struct HistoryView<'a> {
     journal: &'a Journal,
-    settled: &'a [Settled],
-    segment: std::borrow::Cow<'a, [Settled]>,
-    reply: Option<Settled>,
-    /// The role of each settled entry whose role the index doesn't hold
-    /// ([`SettledIndex::unroled`]), by position.
-    late_roles: HashMap<usize, &'a str>,
+    settled: &'a [Kept],
+    segment: std::borrow::Cow<'a, [Kept]>,
+    reply: Option<Kept>,
 }
 
 impl HistoryView<'_> {
@@ -3727,7 +3521,7 @@ impl HistoryView<'_> {
         self.settled.len()
     }
 
-    fn at(&self, at: usize) -> &Settled {
+    fn at(&self, at: usize) -> &Kept {
         match at.checked_sub(self.settled.len()) {
             None => &self.settled[at],
             Some(after) if after == self.segment.len() => self.reply.as_ref().unwrap(),
@@ -3736,17 +3530,17 @@ impl HistoryView<'_> {
     }
 
     /// The id of the entry at position `at`.
-    pub fn mid(&self, at: usize) -> &str {
-        &self.at(at).mid
+    pub fn mid(&self, at: usize) -> std::borrow::Cow<'_, str> {
+        self.journal.index.mid_text(self.at(at).mid)
     }
 
     /// The hash id of the entry at position `at` ([`EntryRef::hash_mid`]).
-    pub fn hash_mid(&self, at: usize) -> &str {
-        &self.at(at).hash_mid
+    pub fn hash_mid(&self, at: usize) -> std::borrow::Cow<'_, str> {
+        self.journal.index.mid_text(self.at(at).hash_mid())
     }
 
     fn hash(&self, at: usize) -> &Hash {
-        &self.at(at).hash
+        self.journal.index.hash(self.at(at).message())
     }
 
     /// The content hash of the entry at position `at`'s message, as
@@ -3756,31 +3550,20 @@ impl HistoryView<'_> {
     }
 
     fn role(&self, at: usize) -> &str {
-        match at.checked_sub(self.settled.len()) {
-            None => match self.journal.settled_index.roles[at] {
-                Some(role) => role.as_str(),
-                None => self.late_roles[&at],
-            },
-            Some(_) => &self.journal.messages[self.hash(at)].role,
-        }
+        let message = self.journal.index.message_at(self.at(at).message());
+        message
+            .expect("the history holds only the file's messages")
+            .role
     }
 
     /// The entry at position `at`.
     pub fn entry(&self, at: usize) -> EntryRef {
-        let Settled {
-            hash,
-            mid,
-            hash_mid,
-        } = self.at(at);
+        let (hash, mid) = (self.hash(at), self.mid(at));
         let role = self.role(at);
         let journal = self.journal;
         if role == "assistant"
-            && (journal.unlinked_blobs.contains(hash)
-                || journal
-                    .assistant_ids
-                    .get(hash)
-                    .is_some_and(|ids| ids.len() > 1))
-            && !journal.assistant_rows.contains_key(mid)
+            && (journal.unlinked_blobs.contains(hash) || journal.index.answers_of(hash).len() > 1)
+            && journal.index.rows_of_answer(&mid).is_none()
             && journal
                 .logged_unlinked
                 .lock()
@@ -3790,18 +3573,19 @@ impl HistoryView<'_> {
             tracing::warn!(target: "claude_code", session = ?journal.path.file_stem(), slot = at + 1, "assistant blob has no unique provider identity");
         }
         EntryRef {
-            mid: mid.clone(),
+            mid: mid.into_owned(),
             role: role.to_owned(),
             body_hash: hex(hash),
-            hash_mid: hash_mid.clone(),
+            hash_mid: self.hash_mid(at).into_owned(),
         }
     }
 
     /// The position of the first entry named `mid`.
     pub fn position_of_mid(&self, mid: &str) -> Option<usize> {
-        if let Some(&at) = self.journal.settled_index.at.get(mid) {
+        if let Some(at) = self.journal.settled_at(mid) {
             return Some(at);
         }
+        let mid = self.journal.index.find_mid(mid)?;
         #[cfg(test)]
         if let std::borrow::Cow::Owned(entries) = &self.segment {
             return entries
@@ -3812,8 +3596,8 @@ impl HistoryView<'_> {
         self.journal
             .open_index
             .by_mid
-            .get(mid)
-            .map(|positions| self.settled.len() + positions[0])
+            .get(&mid)
+            .map(|places| self.settled.len() + places.list()[0] as usize)
             .or_else(|| {
                 self.reply
                     .as_ref()
@@ -3860,27 +3644,20 @@ impl HistoryView<'_> {
         let Some(Some(first)) = wanted.first() else {
             return (len, 0);
         };
+        // A message nobody met is nowhere in the history.
+        let Some(first) = self.journal.index.find(first) else {
+            return (len, 0);
+        };
         #[cfg(test)]
         let unindexed: Vec<_> = match &self.segment {
-            std::borrow::Cow::Owned(entries) => entries
-                .iter()
-                .enumerate()
-                .filter_map(|(at, entry)| (entry.hash == *first).then_some(at))
+            std::borrow::Cow::Owned(entries) => (0u32..)
+                .zip(entries)
+                .filter_map(|(at, entry)| (entry.message() == first).then_some(at))
                 .collect(),
             std::borrow::Cow::Borrowed(_) => Vec::new(),
         };
-        let settled = self
-            .journal
-            .settled_index
-            .positions
-            .get(first)
-            .map_or(&[][..], Vec::as_slice);
-        let segment = self
-            .journal
-            .open_index
-            .positions
-            .get(first)
-            .map_or(&[][..], Vec::as_slice);
+        let settled = self.journal.settled_places(first);
+        let segment = self.journal.open_index.positions(first);
         #[cfg(test)]
         let segment = if matches!(self.segment, std::borrow::Cow::Owned(_)) {
             &unindexed
@@ -3890,7 +3667,7 @@ impl HistoryView<'_> {
         let reply = self
             .reply
             .as_ref()
-            .filter(|reply| reply.hash == *first)
+            .filter(|reply| reply.message() == first)
             .map(|_| len - 1);
 
         let matches = |start, at: usize| {
@@ -3902,10 +3679,10 @@ impl HistoryView<'_> {
         // avoid retrying from occurrences that are too close to the end to match fully.
         let segment_start = self.settled.len();
         if let Some(last) = len.checked_sub(wanted.len()) {
-            let latest = |positions: &[usize], offset| {
+            let latest = |positions: &[u32], offset| {
                 let limit = last.checked_sub(offset)?;
-                let end = positions.partition_point(|&at| at <= limit);
-                end.checked_sub(1).map(|i| positions[i] + offset)
+                let end = positions.partition_point(|&at| at as usize <= limit);
+                end.checked_sub(1).map(|i| positions[i] as usize + offset)
             };
             if let Some(start) = reply
                 .filter(|&at| at <= last)
@@ -3923,8 +3700,8 @@ impl HistoryView<'_> {
         let mut prefix = None;
         for start in settled
             .iter()
-            .copied()
-            .chain(segment.iter().map(|at| segment_start + at))
+            .map(|at| *at as usize)
+            .chain(segment.iter().map(|at| segment_start + *at as usize))
             .chain(reply)
         {
             let (left, right) = overlap;
@@ -3989,7 +3766,11 @@ mod index_tests;
 #[cfg(test)]
 pub(crate) mod lockstep_tests;
 #[cfg(test)]
+mod memory_tests;
+#[cfg(test)]
 mod reference;
+#[cfg(test)]
+mod same_answers_tests;
 #[cfg(test)]
 mod tests;
 fn tool_position_in(

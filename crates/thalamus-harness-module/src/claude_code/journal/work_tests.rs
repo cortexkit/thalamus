@@ -79,7 +79,7 @@ fn journal_work_follows_new_entries_and_compares_the_repeated_window_linearly() 
             appended.push(work);
             let history = journal.history(false).unwrap();
             assert_eq!(history.len(), at + 1);
-            assert_eq!(history.position_of_mid(history.mid(0)), Some(0));
+            assert_eq!(history.position_of_mid(&history.mid(0)), Some(0));
             let work = journal.work.take();
             eprintln!(
                 "lookup at {} messages (compared, named, bytes copied): {work:?}",

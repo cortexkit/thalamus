@@ -52,7 +52,11 @@ fn repeats_an_id(settled: &[Settled]) -> bool {
 /// history names two settled messages alike, which the indexed reader refuses to read
 /// on (a repeated id can't be found by position), so nothing further compares.
 fn settled_alike(indexed: &Journal, whole: &Journal, label: &str) -> bool {
-    match (&indexed.settled, &whole.settled) {
+    let written = |journal: &Journal| {
+        let settled = journal.settled.as_ref().map_err(Clone::clone)?;
+        Ok::<_, JournalError>(journal.written(settled))
+    };
+    match (&written(indexed), &written(whole)) {
         (Ok(kept), Ok(reference)) => {
             assert_eq!(kept, reference, "{label}: the settled history");
             true
@@ -250,13 +254,13 @@ impl Lockstep {
 
     /// The id each message of some requests is named by when a prompt lands in it.
     fn check_landings(&mut self, label: &str, all: usize) {
-        let requests = self.whole.requests.len();
+        let requests = self.whole.request_count();
         for index in self.places(requests, all) {
             let (Ok(indexed), Ok(whole)) = (self.indexed.path_of(index), self.whole.path_of(index))
             else {
                 continue;
             };
-            let segment = self.whole.requests[index].segment;
+            let segment = self.whole.index.request(index).segment;
             let shown = self.whole.shown(&whole, segment);
             assert_eq!(self.indexed.shown(&indexed, segment), shown);
             for at in self.places(shown.len(), all) {
@@ -331,7 +335,7 @@ fn learn(gen: &mut Gen, ids: &mut Vec<String>, alphabet: usize, readers: [&mut J
     }
     for journal in readers {
         for (hash, id) in &named {
-            journal.name_assistant(*hash, id.clone());
+            journal.index.name_answer(hash, id);
         }
         for (hash, unlinked) in &unlinked {
             if *unlinked {
@@ -341,10 +345,8 @@ fn learn(gen: &mut Gen, ids: &mut Vec<String>, alphabet: usize, readers: [&mut J
             }
         }
         for (hash, role) in &roles {
-            journal.messages.entry(*hash).or_insert(Indexed {
-                role: (*role).to_owned(),
-                source: Source::Blob(Span { offset: 0, len: 0 }),
-            });
+            let span = Span { offset: 0, len: 0 };
+            journal.index.add(*hash, role, Source::Blob(span));
         }
     }
 }
@@ -392,24 +394,21 @@ fn ids_from_the_settled_counts_are_the_whole_historys_on_generated_paths() {
             let open = gen.chance(90);
             let unreadable = gen.chance(3);
             for journal in [&mut indexed, &mut whole] {
-                journal
-                    .by_id
-                    .insert(request.clone(), journal.requests.len());
-                journal.requests.push(Request {
-                    id: request.clone(),
+                let recorded = RequestRef {
+                    id: &request,
                     base: None,
                     keep: 0,
-                    tail: messages.clone(),
                     line: round as u64,
                     segment: journal.boundaries.len(),
                     started_at_ms: None,
-                    model: String::new(),
-                });
-                if let Some(reply) = reply {
-                    journal.replies.insert(request.clone(), reply);
+                    model: "",
+                };
+                journal.index.add_request(recorded, &messages);
+                if let Some(reply) = &reply {
+                    journal.index.set_reply(&request, reply);
                 }
                 if let Some(id) = &reply_id {
-                    journal.reply_ids.insert(request.clone(), id.clone());
+                    journal.index.set_reply_id(&request, id);
                 }
                 journal.segment_open = open;
                 if unreadable {
@@ -426,8 +425,10 @@ fn ids_from_the_settled_counts_are_the_whole_historys_on_generated_paths() {
             );
             for with_reply in [false, true] {
                 assert_eq!(
-                    indexed.segment_refs(with_reply),
-                    whole.segment_refs(with_reply),
+                    indexed
+                        .segment_refs(with_reply)
+                        .map(|it| indexed.written(&it)),
+                    whole.segment_refs(with_reply).map(|it| whole.written(&it)),
                     "{label}: the history since the boundary (with_reply {with_reply})"
                 );
                 assert_eq!(

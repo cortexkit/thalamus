@@ -94,13 +94,8 @@ fn alignment_agrees_with_exhaustive_search_across_the_boundary_and_on_ties() {
             for split in 0..=len {
                 let mut journal = Journal::new("unused.jsonl");
                 for &hash in &hashes {
-                    journal.messages.insert(
-                        hash,
-                        Indexed {
-                            role: "user".into(),
-                            source: Source::Blob(Span { offset: 0, len: 0 }),
-                        },
-                    );
+                    let span = Span { offset: 0, len: 0 };
+                    journal.index.add(hash, "user", Source::Blob(span));
                 }
                 journal.take_request(&json!({"id":"first", "tail":history_hashes[..split]}), 0);
                 journal.settle();

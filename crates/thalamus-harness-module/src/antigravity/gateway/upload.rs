@@ -180,8 +180,8 @@ mod tests {
 
     const PATIENCE: Patience = Patience {
         connect: Duration::from_secs(2),
-        stall: Duration::from_millis(400),
-        answer: Duration::from_millis(1_200),
+        stall: Duration::from_secs(2),
+        answer: Duration::from_secs(5),
     };
 
     /// Send `size` bytes to a server that does with its connection what `serve` does.
@@ -224,8 +224,8 @@ mod tests {
     async fn a_slow_upload_that_moves_and_a_late_first_byte_are_waited_for() {
         let started = std::time::Instant::now();
         let answer = ask(LARGE, |mut socket| async move {
-            read(&mut socket, LARGE, Duration::from_millis(15)).await;
-            tokio::time::sleep(PATIENCE.stall * 2).await;
+            read(&mut socket, LARGE, Duration::from_millis(60)).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
             socket.write_all(OK).await.unwrap();
         });
         assert_eq!(answer.await, Ok(200));

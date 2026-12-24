@@ -428,7 +428,7 @@ impl Handed {
                 .collect(),
             newest: len
                 .checked_sub(1)
-                .map(|last| named.mid(history, last).to_owned()),
+                .map(|last| named.mid(history, last).into_owned()),
         }
     }
 
@@ -460,7 +460,11 @@ struct Named {
 }
 
 impl Named {
-    fn mid<'a>(self, history: &'a super::journal::HistoryView, at: usize) -> &'a str {
+    fn mid<'a>(
+        self,
+        history: &'a super::journal::HistoryView,
+        at: usize,
+    ) -> std::borrow::Cow<'a, str> {
         if self.hash_ids {
             history.hash_mid(at)
         } else {
