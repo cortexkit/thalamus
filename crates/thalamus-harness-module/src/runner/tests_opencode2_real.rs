@@ -59,6 +59,7 @@ mod promote;
 mod provider;
 mod quick_session_direct;
 mod read_tool;
+mod saved_reset;
 mod say_live;
 mod sealed_launch;
 mod send_answers_early;

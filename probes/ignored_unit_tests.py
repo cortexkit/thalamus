@@ -515,6 +515,15 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::sign_in_plugins::real_hosted_pi_sends_nothing_after_its_model_catalog_is_withdrawn",
     "thalamus-harness-module pi_hosted::tests::real::sign_in_plugins::real_hosted_pi_sign_in_plugins_refuse_a_withdrawn_catalog_themselves",
     "thalamus-harness-module runner::tests_opencode2_real::catalog_withdrawn_sends::real_opencode2_sends_nothing_after_its_model_catalog_is_withdrawn",
+    # The real ChatGPT sign-in plugin meets the account's usage limit in the middle of a
+    # turn: the turn waits for a saved reset and goes on, or ends when routing has no
+    # account. Pi's WebSocket pair needs pi-openai-auth 1.32.1 or later.
+    "thalamus-harness-module runner::tests_opencode2_real::saved_reset::real_opencode2_chatgpt_turn_waits_for_a_saved_reset_and_goes_on",
+    "thalamus-harness-module runner::tests_opencode2_real::saved_reset::real_opencode2_chatgpt_turn_with_no_account_left_ends_on_its_limit",
+    "thalamus-harness-module pi_hosted::tests::real::sign_in_plugins::saved_reset::real_hosted_pi_chatgpt_turn_waits_for_a_saved_reset_and_goes_on",
+    "thalamus-harness-module pi_hosted::tests::real::sign_in_plugins::saved_reset::real_hosted_pi_chatgpt_turn_with_no_account_left_ends_on_its_limit",
+    "thalamus-harness-module pi_hosted::tests::real::sign_in_plugins::saved_reset::real_hosted_pi_chatgpt_turn_over_http_waits_for_a_saved_reset_and_goes_on",
+    "thalamus-harness-module pi_hosted::tests::real::sign_in_plugins::saved_reset::real_hosted_pi_chatgpt_turn_over_http_with_no_account_left_ends_on_its_limit",
     "thalamus-harness-module pi_hosted::supervise::catalog::tests::real_pi_catalog_lists_scoped_sign_in_models_and_recovers_after_timeout",
     "thalamus-harness-module pi_hosted::tests::real::sign_in_plugins::real_hosted_pi_catalog_probe_stops_while_models_are_pending",
     "thalamus-harness-module pi_hosted::supervise::catalog::tests::real_pi_catalog_ready_notices_refresh_the_serves_list",

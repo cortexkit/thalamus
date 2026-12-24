@@ -146,6 +146,23 @@ stand-in model. Each needs its pinned version:
   export THALAMUS_TEST_PI_AUTH_PACKAGES="$auth_dir/node_modules/@cortexkit"
   ```
 
+- **A ChatGPT turn that waits for a saved reset** (`cargo nextest` filter
+  `test(/chatgpt_turn/)`, OpenCode 2 and Pi): the real ChatGPT sign-in plugin meets the
+  account's usage limit in the middle of a turn. Use OpenCode 2.6.7. For Pi, stage the
+  packages as above with `@cortexkit/pi-openai-auth@1.32.1`; the two Pi tests over a
+  WebSocket fail with 1.32.0 and older. For OpenCode 2, stage its package too:
+
+  ```sh
+  oc_auth_dir=$(mktemp -d)
+  npm install --ignore-scripts --no-audit --no-fund --prefix "$oc_auth_dir/openai-auth" \
+    @cortexkit/opencode-openai-auth@1.32.1
+  export THALAMUS_TEST_OPENCODE_AUTH_PACKAGES="$oc_auth_dir"
+  ```
+
+  With `THALAMUS_SAVED_RESET_EVIDENCE_DIR` naming a folder, relative to the repository
+  root, each test writes there the plugin's log, the account questions and answers, and
+  the requests that ChatGPT's stand-in received.
+
 - **Claude Code 2.1.357:** `probes/claude-code-linux/fetch.sh <folder>`; set
   `THALAMUS_CLAUDE_CODE_BIN=<folder>/claude`. To run the two-binary resume tests,
   also run `probes/claude-code-linux/fetch.sh <rollback-folder> 2.1.356` and set

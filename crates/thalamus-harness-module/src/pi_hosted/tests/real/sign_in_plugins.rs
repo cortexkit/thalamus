@@ -5,6 +5,8 @@ use crate::vault_relay::{
     HostVault, Relay,
 };
 
+mod saved_reset;
+
 const ANTHROPIC: &str = "oauth:anthropic";
 const OPENAI: &str = "chatgpt:openai";
 const DEEPSEEK: &str = "apikey:deepseek";
