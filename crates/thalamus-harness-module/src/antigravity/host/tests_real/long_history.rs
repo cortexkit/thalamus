@@ -7,7 +7,7 @@ use crate::runner::store::harness_content::HarnessContent;
 
 const TURNS: usize = 20;
 /// The size of each answer in MiB. Under a view the agent is told to shorten its history past
-/// 12 MiB, and without one past 64 MiB. Both chats get there in their thirteenth or fourteenth turn.
+/// 12 MiB, and without one past 64 MiB. Both chats get there well before their last turn.
 const UNDER_A_VIEW: usize = 1;
 const WITHOUT_A_VIEW: usize = 5;
 

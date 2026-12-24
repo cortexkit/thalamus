@@ -163,7 +163,11 @@ class StandIn(BaseHTTPRequestHandler):
             elif last.startswith('You have been working on the task described above'):
                 self.send_part({'text': 'STAND_IN_SUMMARY of what came before.'}, True)
             elif long_answer:
-                self.send_part({'text': f'{long_answer[1]} ' + 'many words ' * (95_000 * int(long_answer[2]))}, True)
+                # In pieces, as Google sends it: the gateway takes no line over 4 MiB.
+                pieces = int(long_answer[2])
+                for piece in range(pieces):
+                    start = f'{long_answer[1]} ' if piece == 0 else ''
+                    self.send_part({'text': start + 'many words ' * 95_000}, piece == pieces - 1)
             elif is_side:
                 self.send_part({'text': 'A side '}, False)
                 self.send_part({'text': 'answer.', 'thoughtSignature': 'YWd5U2lnU2lkZQ=='}, True)
