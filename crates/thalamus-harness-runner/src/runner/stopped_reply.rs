@@ -276,6 +276,14 @@ impl Runner {
             .map_err(super::window::unreadable!())
     }
 
+    /// Whether a run that a caller stopped hasn't ended yet.
+    pub fn stop_is_open(&self, session_ref: &str) -> Result<bool, super::Error> {
+        self.store.snapshot(session_ref, |tx| {
+            let live = tx.live_runs::<RunRecord>()?;
+            Ok(live.iter().any(|run| run.cancel_requested))
+        })
+    }
+
     /// The newest prompt of the session's stopped run, while that run hasn't ended yet. A
     /// host that says which prompt a turn answered needs it once it reads the stopped reply
     /// without the entries before it, as after a restart.

@@ -742,8 +742,17 @@ impl Endpoint {
                             }
                             turn.take(&found.entry, found.last_edit.as_ref());
                             *reader.turn.lock().unwrap() = turn.clone();
-                            // The run ends now, before a later prompt is taken in.
-                            self.stored_by_pi(reference, true).await;
+                            // The run ends now, before a later prompt is taken in. When it
+                            // had ended before, the runner must not look yet: Pi can stand
+                            // idle after turns that this read still has to store, and the
+                            // next waiting message would go out ahead of them.
+                            if self
+                                .runner
+                                .stop_is_open(reference)
+                                .map_err(|_| "shim_unavailable")?
+                            {
+                                self.stored_by_pi(reference, true).await;
+                            }
                             continue;
                         }
                     }

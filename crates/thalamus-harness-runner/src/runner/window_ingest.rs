@@ -595,12 +595,14 @@ impl Runner {
                     )
                     .map_err(unreadable!())?]);
                 // No host's reply names the user turn it answers: a reply after this
-                // batch's newest turn answers it.
+                // batch's newest turn answers it. One before any turn of the batch answers
+                // a turn that is stored already, which nothing newer has followed.
+                let answers = latest_user.as_deref().unwrap_or("a stored turn");
                 for row in &mut rows {
-                    row.parent = latest_user.clone();
+                    row.parent = Some(answers.to_owned());
                 }
                 let rows: Vec<&super::read::Row> = rows.iter().collect();
-                if super::read::outcome(&rows, false, latest_user.as_deref()).is_some() {
+                if super::read::outcome(&rows, false, Some(answers)).is_some() {
                     loop_ended_at = entry.finished_at;
                 }
             }
