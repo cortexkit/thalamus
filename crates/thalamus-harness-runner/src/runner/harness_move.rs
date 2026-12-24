@@ -36,11 +36,7 @@ use super::{
     store::message_numbers::{Numbers, Stored},
     Refusal, Runner, SessionRecord,
 };
-use crate::{
-    agent_data::cuts,
-    neutral::{antigravity::StepNames, views::Moved},
-    runner_snapshot,
-};
+use crate::{agent_data::cuts, neutral::views::Moved, runner_snapshot};
 #[cfg(any(test, feature = "test-seams"))]
 pub use app::test_moved_view_receipt;
 pub use app::{admit, serve_route};
