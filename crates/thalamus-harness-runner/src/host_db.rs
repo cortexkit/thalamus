@@ -20,6 +20,15 @@ const BUSY_TIMEOUT: Duration = Duration::from_millis(1000);
 
 /// Open `path` read-only by the rules above.
 pub fn open_readonly(path: &Path) -> Result<Reader> {
+    open_readonly_with(path, |_| Ok(()))
+}
+
+/// [`open_readonly`], with temporary tables that `prepare` makes on the connection first:
+/// after it, not even those can be written.
+pub fn open_readonly_with(
+    path: &Path,
+    prepare: impl FnOnce(&Connection) -> rusqlite::Result<()>,
+) -> Result<Reader> {
     let guard = ReadGuard::capture(path)?;
     let mut uri = readonly_uri(guard.path())?;
     // The live log check and SQLite's open are not atomic: SQLite can recreate the
@@ -36,7 +45,9 @@ pub fn open_readonly(path: &Path) -> Result<Reader> {
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
-    conn.execute_batch("PRAGMA query_only=ON; PRAGMA cache_size=-2048; PRAGMA temp_store=FILE;")?;
+    conn.execute_batch("PRAGMA cache_size=-2048; PRAGMA temp_store=FILE;")?;
+    prepare(&conn)?;
+    conn.execute_batch("PRAGMA query_only=ON;")?;
     Reader::opened(conn, guard)
 }
 

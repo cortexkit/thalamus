@@ -375,8 +375,8 @@ program is one somebody needs. It is owner-only and replaced as a whole:
 ```
 
 Each answer says whether the vault holds an active login that the module may read and
-that the program would run on. For OpenCode only an OpenCode Zen key counts, since other
-programs run the other logins. The file has no account, credential id or address. The
+that the program would run on. OpenCode's answer is always `false`: other programs run every
+login as well. The file has no account, credential id or address. The
 module writes it from the vault listing it reads every five minutes for what Claude Code
 serves; without a Claude Code program that listing is read for this file alone, and the
 served list stays empty. It writes when an answer changes, and once a day while nothing

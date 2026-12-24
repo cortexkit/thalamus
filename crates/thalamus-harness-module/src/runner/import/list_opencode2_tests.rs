@@ -116,6 +116,7 @@ fn import_list_opencode_admits_converted_chat_without_reading_parts() {
     // Make any query of the parts table fail, but leave the first prompt available.
     conn.execute_batch(r#"
         DROP TABLE session_part;
+        CREATE VIEW session_part AS SELECT no_such_column FROM session_message;
         UPDATE session_v2 SET version = '1.2.21', title = NULL WHERE id = 'main_a';
         UPDATE session_message SET data = '{"text":"First prompt"}' WHERE id = 'u1';
         UPDATE session_message SET data = '{"content":[{"type":"text","state":{}}]}' WHERE id = 'a4';

@@ -1331,6 +1331,56 @@ async fn import_opencode_rechecks_converted_shape_after_listing() {
     assert!(rig.hosts.posted.lock().unwrap().is_empty());
 }
 
+/// npm's `@opencode-ai/cli` still installs a build from before OpenCode 2's first release.
+/// Its store has no table for parts and lacks some of a chat's columns.
+#[tokio::test]
+async fn import_opencode_takes_a_chat_from_a_store_of_an_early_build() {
+    let rig = Rig::new();
+    let conn = opencode_source(&rig.location);
+    conn.execute_batch(
+        "UPDATE session_v2 SET version = '1.19.6';
+         DROP TABLE session_part;
+         ALTER TABLE session_v2 DROP COLUMN time_busy;
+         ALTER TABLE session_v2 DROP COLUMN time_idle;
+         ALTER TABLE session_v2 DROP COLUMN time_viewed;
+         ALTER TABLE session_v2 DROP COLUMN idle_outcome;",
+    )
+    .unwrap();
+    add_oc_row(
+        &conn,
+        1,
+        "msg_ask",
+        "user",
+        json!({"text":"Water the plants"}),
+        false,
+    );
+    add_oc_row(
+        &conn,
+        2,
+        "msg_answer",
+        "assistant",
+        json!({"content":[{"type":"text","text":"Done."}], "time":{"created":100,"completed":100}}),
+        false,
+    );
+    let page = serde_json::to_value(list(&rig.location, None, None, 1)).unwrap();
+    assert_eq!(page["sessions"][0]["supported"], true);
+
+    rig.serve_prepared(OC_ID, "early").await.unwrap();
+    let posted = rig.hosts.posted.lock().unwrap();
+    let posted: Value = serde_json::from_str(&posted[0]).unwrap();
+    assert_eq!(posted["messages"][0]["text"], "Water the plants");
+    assert_eq!(posted["messages"][1]["content"][0]["text"], "Done.");
+    // The person's store is only read.
+    let parts: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name='session_part'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(parts, 0);
+}
+
 #[tokio::test]
 async fn import_opencode_260_refuses_blob_references_by_message() {
     let rig = Rig::new();

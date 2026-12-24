@@ -4,7 +4,6 @@ use super::{
 };
 use crate::{
     agent_streams::records::record,
-    host_db,
     neutral::opencode2::omitted,
     runner::import::list::opencode2::{self, Family},
 };
@@ -139,7 +138,7 @@ pub(super) fn snapshot(
     image: &Path,
 ) -> Result<Snapshot, Refusal> {
     let path = resolve(location, root)?;
-    let (folder, rows, expected, marker) = host_db::open_readonly(&path)
+    let (folder, rows, expected, marker) = opencode2::open_store(&path)
         .map_err(read_error)?
         .read(|conn| Ok(capture(conn, hosts, native, image)))
         .map_err(read_error)??;
@@ -148,7 +147,7 @@ pub(super) fn snapshot(
         if resolve(&location, &root).map_err(|_| source_changed())? != path {
             return Err(source_changed());
         }
-        let current = host_db::open_readonly(&path)
+        let current = opencode2::open_store(&path)
             .map_err(read_error)?
             .read(|conn| {
                 let tx = conn.unchecked_transaction()?;
@@ -762,6 +761,17 @@ fn audio_video(mime: &str) -> bool {
 // session_v2 stores typed columns, unlike the stored JSON of messages and parts.
 // The source chat's session information, rendered from its `session_v2` columns in the
 // public JSON shape OpenCode's session import route takes for the new chat.
+/// A column that a store from before OpenCode 2's first release may not have yet.
+fn optional<T: rusqlite::types::FromSql>(
+    row: &Row<'_>,
+    column: &str,
+) -> rusqlite::Result<Option<T>> {
+    match row.get(column) {
+        Err(rusqlite::Error::InvalidColumnName(_)) => Ok(None),
+        value => value,
+    }
+}
+
 fn info(row: &Row<'_>) -> rusqlite::Result<(String, Value)> {
     let folder = row
         .get::<_, Option<String>>("directory")?
@@ -784,7 +794,7 @@ fn info(row: &Row<'_>) -> rusqlite::Result<(String, Value)> {
         ("agent", "agent"),
         ("outcome", "idle_outcome"),
     ] {
-        if let Some(value) = row.get::<_, Option<String>>(column)? {
+        if let Some(value) = optional::<String>(row, column)? {
             info[field] = json!(value);
         }
     }
@@ -794,7 +804,7 @@ fn info(row: &Row<'_>) -> rusqlite::Result<(String, Value)> {
         ("revert", "revert"),
         ("permission", "permission"),
     ] {
-        if let Some(value) = row.get::<_, Option<String>>(column)? {
+        if let Some(value) = optional::<String>(row, column)? {
             info[field] = serde_json::from_str(&value).map_err(super::sql_error)?;
         }
     }
@@ -806,7 +816,7 @@ fn info(row: &Row<'_>) -> rusqlite::Result<(String, Value)> {
         ("archived", "time_archived"),
         ("suspended", "time_suspended"),
     ] {
-        if let Some(value) = row.get::<_, Option<i64>>(column)? {
+        if let Some(value) = optional::<i64>(row, column)? {
             info["time"][field] = json!(value);
         }
     }

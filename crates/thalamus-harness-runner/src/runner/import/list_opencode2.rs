@@ -29,8 +29,7 @@ pub fn list(location: &Path, own_root: Option<&Path>, after: Cursor<'_>, limit: 
     if own_root.is_some_and(|root| is_own_database(&path, root)) {
         return Page::empty(location, State::None);
     }
-    match host_db::open_readonly(&path).and_then(|db| db.read(|conn| sessions(conn, after, limit)))
-    {
+    match open_store(&path).and_then(|db| db.read(|conn| sessions(conn, after, limit))) {
         Ok(None) => Page::empty(location, State::None),
         Ok(Some(mut rows)) => {
             let limit = usize::from(limit);
@@ -40,6 +39,26 @@ pub fn list(location: &Path, own_root: Option<&Path>, after: Cursor<'_>, limit: 
         }
         Err(_) => Page::empty(location, State::Unreadable),
     }
+}
+
+/// Open a person's store. OpenCode 2 before its first release kept every part inside its
+/// message and had no table for parts. An empty one in its place reads the same: a release
+/// that opens such a store adds the table and leaves the messages as they are.
+pub(in crate::runner::import) fn open_store(path: &Path) -> host_db::Result<host_db::Reader> {
+    host_db::open_readonly_with(path, |conn| {
+        let has_parts: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='session_part')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_parts {
+            conn.execute_batch(
+                "CREATE TEMP TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER,
+                    type TEXT, time_created INTEGER, time_updated INTEGER, data TEXT)",
+            )?;
+        }
+        Ok(())
+    })
 }
 
 pub(in crate::runner::import) fn is_own_database(path: &Path, root: &Path) -> bool {

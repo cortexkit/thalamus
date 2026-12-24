@@ -193,6 +193,19 @@ enum Request {
     ListPage(ListPage),
 }
 
+impl Request {
+    fn method(&self) -> &'static str {
+        match self {
+            Self::ListSources(_) => LIST_SOURCES,
+            Self::Prepare(_) => PREPARE,
+            Self::Discard(_) => DISCARD,
+            Self::Install(_) => INSTALL,
+            Self::InstallView(_) => INSTALL_VIEW,
+            Self::ListPage(_) => harness_move::LIST_PAGE,
+        }
+    }
+}
+
 pub struct Validated(Request, Option<(u64, String)>);
 
 pub fn decode(bytes: &[u8]) -> Result<Validated, Refusal> {
@@ -257,6 +270,24 @@ fn required(value: &str, field: &str) -> Result<(), Refusal> {
 pub async fn serve(
     runner: &Runner,
     Validated(request, after): Validated,
+    bound: bool,
+) -> Result<Value, Refusal> {
+    let op = request.method();
+    let reply = answer(runner, request, after, bound).await;
+    // The caller shows the person its own words, so a fault on this side is only seen here.
+    if let Err(refusal) = &reply {
+        if ["host_unavailable", "internal", "unavailable"].contains(&refusal.code.as_str()) {
+            tracing::warn!(target: "import", op, code = %refusal.code,
+                refusal_message = %refusal.message, "an import call failed");
+        }
+    }
+    reply
+}
+
+async fn answer(
+    runner: &Runner,
+    request: Request,
+    after: Option<(u64, String)>,
     bound: bool,
 ) -> Result<Value, Refusal> {
     match request {

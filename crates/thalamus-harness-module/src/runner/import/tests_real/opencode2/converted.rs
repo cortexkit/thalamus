@@ -36,7 +36,7 @@ fn write_v1(writer: &Path, version: &str, data: &Path, folder: &Path) -> String 
     id
 }
 
-fn converted_rows(db: &Path, native: &str, version: &str) -> Vec<Value> {
+fn converted_rows(db: &Path, native: &str, version: &str, has_parts: bool) -> Vec<Value> {
     let db = crate::host_db::open_readonly(db).unwrap();
     db.read(|conn| {
         assert_eq!(
@@ -47,14 +47,18 @@ fn converted_rows(db: &Path, native: &str, version: &str) -> Vec<Value> {
             )?,
             version
         );
-        assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM session_part WHERE session_id=?1",
-                [native],
-                |row| row.get::<_, i64>(0)
-            )?,
-            0
-        );
+        if has_parts {
+            assert_eq!(
+                conn.query_row(
+                    "SELECT count(*) FROM session_part WHERE session_id=?1",
+                    [native],
+                    |row| row.get::<_, i64>(0)
+                )?,
+                0
+            );
+        } else {
+            assert!(conn.prepare("SELECT 1 FROM session_part").is_err());
+        }
         let mut stmt = conn
             .prepare("SELECT id,type,data FROM session_message WHERE session_id=?1 ORDER BY seq")?;
         let rows = stmt
@@ -217,7 +221,15 @@ fn post_compaction(messages: &[Value]) -> Vec<Value> {
     retained
 }
 
-async fn scenario(source: &Path, writer: &Path, version: &str, target: &Path) {
+/// `early` is a build from before OpenCode 2's first release that converts the chats in
+/// place of `target`, the release that takes them in.
+async fn scenario(
+    source: &Path,
+    writer: &Path,
+    version: &str,
+    target: &Path,
+    early: Option<&Path>,
+) {
     let rig = Rig::new(target.to_owned());
     let folder = rig.root.path().join("project");
     let v1_data = rig.root.path().join("writer");
@@ -231,8 +243,14 @@ async fn scenario(source: &Path, writer: &Path, version: &str, target: &Path) {
             fs::copy(origin, source.join("opencode").join(file)).unwrap();
         }
     }
-    let converter =
-        SourceServer::start(target, source, &folder, false, &rig.config.providers).await;
+    let converter = SourceServer::start(
+        early.unwrap_or(target),
+        source,
+        &folder,
+        false,
+        &rig.config.providers,
+    )
+    .await;
     tokio::time::timeout(Duration::from_secs(15), async {
         let session = format!("/api/session/{native}");
         loop {
@@ -247,7 +265,12 @@ async fn scenario(source: &Path, writer: &Path, version: &str, target: &Path) {
     })
     .await
     .expect("OpenCode 2 did not publish the converted session");
-    let messages = converted_rows(&source.join("opencode/opencode.db"), &native, version);
+    let messages = converted_rows(
+        &source.join("opencode/opencode.db"),
+        &native,
+        version,
+        early.is_none(),
+    );
     let rows = numbered(&messages);
     let (runner, running) = rig.open().await;
     let (chat, list) = Chat::install_with(
@@ -284,6 +307,11 @@ async fn scenario(source: &Path, writer: &Path, version: &str, target: &Path) {
     assert_tag(&hosted, CONTINUATION, 55);
     let mut hosted: Vec<Value> = serde_json::from_str(&hosted).unwrap();
     hosted.iter_mut().for_each(untag);
+    if early.is_some() {
+        // That build's own requests differ from the release's, so there is nothing to compare.
+        running.shutdown().await;
+        return;
+    }
 
     let before = rig.model.captures().len();
     let accepted = converter
@@ -330,12 +358,14 @@ async fn real_opencode2_imports_converted_open_code_1() {
         return;
     };
     let target = bin("THALAMUS_OPENCODE2_BIN");
+    let early = std::env::var_os("THALAMUS_OPENCODE2_EARLY_BIN")
+        .map(|early| fs::canonicalize(early).unwrap());
     for (variable, version) in [
         ("THALAMUS_OPENCODE1_BIN", "1.19.6"),
         ("THALAMUS_OPENCODE1_18_BIN", "1.18.35"),
         ("THALAMUS_OPENCODE1_2_BIN", "1.2.21"),
     ] {
-        scenario(&source, &bin(variable), version, &target).await;
+        scenario(&source, &bin(variable), version, &target, early.as_deref()).await;
         // Start with a new database for each writer so a prior migration cannot
         // make OpenCode skip conversion of the next fixture.
         for dir in ["opencode", "tmp", "cache", "config", "state"] {
