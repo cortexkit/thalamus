@@ -536,6 +536,7 @@ pub fn observations(state: &State, session: &str) -> Vec<ModelRequestObservation
             texts(&request["messages"], &mut rendered);
             let mut observation = ModelRequestObservation::new(tools).with_rendered(rendered);
             observation.tool_results = model_tool_results(request);
+            observation.temperature = request["temperature"].as_f64();
             // The texts the request carried with system authority: Anthropic's `system`,
             // and system or developer messages on the OpenAI-compatible protocol. A system
             // message carrying the provider's clearing marker (`clear_at:
