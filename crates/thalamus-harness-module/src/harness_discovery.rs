@@ -18,7 +18,7 @@ use crate::{
 };
 
 mod opencode_entry;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use opencode_entry::STAND_IN;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

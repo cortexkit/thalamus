@@ -585,6 +585,7 @@ async fn windows_pi_starts_its_hosted_supervisor_without_a_listed_head() {
         1,
         Arc::new(crate::holder_launch::compat::Compat::this_build()),
         crate::module_secrets::Secrets::stand_in(),
+        &crate::harness_programs::Programs::stand_in(root),
     )
     .await
     .unwrap();

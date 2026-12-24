@@ -22,7 +22,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs, io,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
 
@@ -160,7 +160,7 @@ impl Plan {
                 .strip_prefix(to)
                 .expect("the link is in the copy")
                 .components()
-                .map(|_| Component::ParentDir)
+                .map(|_| std::path::Component::ParentDir)
                 .collect();
             std::os::unix::fs::symlink(up.join(target), &place)
                 .map_err(|error| at(&place, error))?;

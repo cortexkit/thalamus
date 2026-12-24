@@ -26,7 +26,7 @@ pub(super) struct LoginShell {
     folders: Mutex<Option<Vec<PathBuf>>>,
     /// When a shell was last asked. Held while it answers, so that one is asked at a time.
     asked: tokio::sync::Mutex<Option<Instant>>,
-    #[cfg(test)]
+    #[cfg(all(unix, test))]
     pub(super) shells: Option<Vec<PathBuf>>,
 }
 
@@ -44,7 +44,7 @@ impl LoginShell {
             root,
             folders: Mutex::default(),
             asked: Default::default(),
-            #[cfg(test)]
+            #[cfg(all(unix, test))]
             shells: None,
         }
     }
@@ -90,7 +90,7 @@ impl LoginShell {
         Some(folders)
     }
 
-    #[cfg(test)]
+    #[cfg(all(unix, test))]
     async fn answer(&self) -> Option<Vec<PathBuf>> {
         // The shell of the person who runs the tests isn't asked.
         unix::answer(self.shells.clone()?).await
@@ -102,7 +102,7 @@ impl LoginShell {
     }
 
     /// On Windows a person's PATH isn't their shell's: a service has it since they signed in.
-    #[cfg(all(windows, not(test)))]
+    #[cfg(windows)]
     async fn answer(&self) -> Option<Vec<PathBuf>> {
         None
     }
