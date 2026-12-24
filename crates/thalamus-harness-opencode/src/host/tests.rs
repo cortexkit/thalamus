@@ -1170,17 +1170,20 @@ async fn kill_escalation_reports_detached_tool_groups_without_signalling_them() 
     assert_signals_precede_reap(&owned);
 }
 
-/// Wait up to a minute for the fake server to create `name` in its state folder.
-async fn state_file_appears(fixture: &Fixture, name: &str) -> PathBuf {
+/// What the fake server wrote to `name` in its state folder, waited for up to a minute. The file
+/// is there a moment before its text is.
+async fn written_state(fixture: &Fixture, name: &str) -> String {
     let path = fixture.config.state_dir.join(name);
     tokio::time::timeout(Duration::from_secs(60), async {
-        while !path.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        loop {
+            match fs::read_to_string(&path) {
+                Ok(text) if !text.is_empty() => return text,
+                _ => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("the fake server never wrote {name}"));
-    path
+    .unwrap_or_else(|_| panic!("the fake server never wrote {name}"))
 }
 
 /// Between being launched and binding its port, the server can't keep any other process
@@ -1194,10 +1197,7 @@ async fn a_port_taken_before_the_server_binds_never_stops_the_start() {
     let fixture = Fixture::new(serde_json::json!({"bind_gate": true}));
     let config = fixture.config.clone();
     let starting = tokio::spawn(async move { start(config).await });
-    let told: u16 = fs::read_to_string(state_file_appears(&fixture, "told_port").await)
-        .unwrap()
-        .parse()
-        .unwrap();
+    let told: u16 = written_state(&fixture, "told_port").await.parse().unwrap();
     let other = std::net::TcpListener::bind(("127.0.0.1", told)).unwrap();
     fs::write(fixture.config.state_dir.join("bind_gate"), b"").unwrap();
     let mut host = starting.await.unwrap().unwrap();
