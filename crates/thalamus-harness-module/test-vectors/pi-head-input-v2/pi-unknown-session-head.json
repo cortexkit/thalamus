@@ -9,6 +9,15 @@
     "model": "mystery-model",
     "provider": "test"
   },
+  "retention_policy": {
+    "archive_after_days": 0,
+    "backup": false,
+    "keep": "forever",
+    "request_dumps": false
+  },
+  "retention_state": {
+    "source": "runner"
+  },
   "sender": {
     "interrupt": true,
     "modes": [
@@ -19,5 +28,6 @@
     ],
     "owner": true
   },
+  "service_tier": "standard",
   "updated_at": 1000000
 }

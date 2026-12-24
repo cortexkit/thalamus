@@ -1,13 +1,7 @@
-# Pi head input samples, version 1
+# Pi head samples, version 2
 
-Recorded on Linux from Thalamus commit `f744f496e77d70be9566db791535ddd3ab7b111a`.
-Production code is unchanged from that commit: this change adds only the recorder
-(`runner::tests_pi_head_input`) and these vectors. Each file is one scratch Pi
-session's `session.head` reply body, pretty-printed from the exact dispatch bytes,
-with the three sessions on one runner driven by the RPC stand-in (`FakePi`). They
-use no installed session, real account, or live model service, and hold no personal
-data: fixed incarnations, a fixed clock, and scratch model names. `SHA256SUMS` covers
-the three bodies and this README.
+Three `session.head` reply bodies of scratch Pi sessions, one for each kind of input facts that Pi
+can give about a model.
 
 | File | Pi's input facts for the session's model | `input` member |
 |---|---|---|
@@ -15,27 +9,20 @@ the three bodies and this README.
 | `pi-text-session-head.json` | `["text"]` (`text-model`) | `attachments: no`, `modalities: ["text"]`, `mime_types: []` |
 | `pi-unknown-session-head.json` | unlisted (`mystery-model`) | `attachments: unknown`, with no `modalities` or `mime_types` |
 
-The `model` member names the session's model; the `sender` member is the owner's
-grant. Nothing else in the bodies varies with the input facts.
+New since version 1, on every Pi chat:
 
-What changed from before: commit `2b8536ac` ("respect Pi model input restrictions")
-made `session.head` take a Pi model's input facts from Pi itself. Before it, the
-head always served the five image MIME types and hardcoded the modalities, so the
-same text-only session's head read:
+- `retention_policy` and `retention_state`, as the other harnesses serve them: a Pi chat's owner can
+  now say how long the chat is kept, and end it.
+- `service_tier`, the speed the chat runs at.
 
-```json
-"input": {
-  "attachments": "no",
-  "mime_types": ["image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp"],
-  "modalities": ["text"]
-}
+The `model` member names the session's model; the `sender` member is the owner's grant. Nothing else
+in the bodies varies with the input facts.
+
+The sessions run on one runner whose Pi is a stand-in for its RPC, with fixed incarnations, a fixed
+clock and scratch model names, so a new recording has the same bytes. `SHA256SUMS` covers the bodies
+and this README. To record again, on Linux:
+
+```sh
+THALAMUS_RECORD_PI_HEAD_INPUT_DIR=target/pi-head-input \
+  cargo test --locked -p thalamus-harness-module --features test-support --lib pi_head_input
 ```
-
-claiming image types a text-only model cannot take. That shape is derived exactly
-from the pre-`2b8536ac` `PiHeadHost::model_input`, and the older
-`host-retry-waits-v1/pi-session-head.json`, recorded from a real hosted Pi before
-that commit, still shows it. A model Pi lists nothing for likewise read
-`attachments: unknown` with the same five MIME types and no `modalities`, where it
-now reads just `attachments: unknown`. The image case is byte-identical before and
-after when Pi lists exactly `["text", "image"]`, which the old code hardcoded for
-any image model; the new code serves whatever list Pi gives.

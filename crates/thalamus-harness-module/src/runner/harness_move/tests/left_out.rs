@@ -36,9 +36,10 @@ fn started(world: &mut World, source: &Rig, to: &'static str, moved: &Moved) -> 
         PI => Shape::Pi,
         _ => {
             let steps = world.moves.antigravity.lock().unwrap()[&moved.intent.id].clone();
+            let names = StepNames::after_border(moved.intent.id);
             let rows = steps.iter().enumerate().map(|(at, step)| {
                 let step = serde_json::from_value(step.clone()).unwrap();
-                let mut row = agy::body(&format!("step-{at}"), &step);
+                let mut row = agy::body(&names.mid(at as i64), &step);
                 // The agent's journal has these on every step.
                 row["stepDigest"] = json!(format!("moved-{at}"));
                 row["status"] = json!(3);
@@ -150,13 +151,13 @@ fn block(at: usize, before: u32, text: &str) -> Value {
 }
 
 /// A chat goes to each of the four harnesses, and on from there. Its apps see the reasoning that
-/// was left out in its place after both changes, and no request has it. The chats from Pi go back
-/// to it. A chat can't go back to Antigravity while closed messages have its steps' ids, which
-/// every session there counts from 0, so those go on to a third harness.
+/// was left out in its place after both changes, and no request has it. Some chats go back to the
+/// harness they began on.
 #[tokio::test]
 async fn reasoning_left_out_by_a_switch_is_only_for_apps_on_every_harness() {
     for (from, to, on) in [
         (ANTIGRAVITY, OPENCODE2, CLAUDE_CODE),
+        (ANTIGRAVITY, OPENCODE2, ANTIGRAVITY),
         (ANTIGRAVITY, CLAUDE_CODE, PI),
         (ANTIGRAVITY, PI, OPENCODE2),
         (PI, ANTIGRAVITY, PI),

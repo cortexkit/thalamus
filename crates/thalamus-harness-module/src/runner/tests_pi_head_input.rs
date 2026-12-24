@@ -3,8 +3,8 @@
 //! Three scratch Pi sessions on one runner with a real [`PiHeadHost`](crate::pi_head::PiHeadHost),
 //! driven by the RPC stand-in ([`FakePi`](crate::pi_hosted::rpc::tests::FakePi)): a model Pi
 //! lists with `image` input, one Pi lists as text-only, and one Pi lists no input facts for
-//! at all. Each `session.head` runs through the real dispatch path. The test checks the
-//! default speed separately and pins the rest byte for byte to `test-vectors/pi-head-input-v1`.
+//! at all. Each `session.head` runs through the real dispatch path. The test pins the bodies
+//! byte for byte to `test-vectors/pi-head-input-v2`.
 //! It also asserts each `input` member's facts outright so a semantic change fails by name,
 //! not just by bytes.
 //!
@@ -30,7 +30,7 @@ use thalamus_harness::contract::{HarnessIdentity, NativeSessionId, SessionId};
 /// The published vectors this test pins.
 const VECTORS: &str = concat!(
     concat!(env!("CARGO_MANIFEST_DIR"), "/../thalamus-harness-module"),
-    "/test-vectors/pi-head-input-v1"
+    "/test-vectors/pi-head-input-v2"
 );
 /// Opt into recording: names a directory, relative to the repository root, to write the
 /// bodies, README and SHA256SUMS to instead of comparing them.
@@ -224,7 +224,7 @@ async fn pi_head_input_bodies_are_pinned() {
             .dispatch(binding, request.as_bytes())
             .await
             .unwrap_or_else(|refusal| panic!("session.head refused: {refusal:?}"));
-        let mut head: Value = serde_json::from_str(&body).unwrap();
+        let head: Value = serde_json::from_str(&body).unwrap();
         // The body is a real head: it decodes through the wire type, and its `input`
         // member is the case's facts outright, not just bytes that happen to match.
         let _: HeadMeta = serde_json::from_value(head.clone()).unwrap();
@@ -233,16 +233,6 @@ async fn pi_head_input_bodies_are_pinned() {
             "{}: input facts changed",
             case.session
         );
-        assert_eq!(
-            head["service_tier"], "standard",
-            "{}: default speed changed",
-            case.session
-        );
-        // Speed declaration was switched on after v1 was published. Compare the rest
-        // to v1 without changing what the recording path captures.
-        if record_dir.is_none() {
-            head.as_object_mut().unwrap().remove("service_tier");
-        }
         let stem = case.session.strip_prefix("pi-head-").unwrap();
         let name = format!("pi-{stem}-session-head.json");
         let pretty = serde_json::to_string_pretty(&head).unwrap() + "\n";

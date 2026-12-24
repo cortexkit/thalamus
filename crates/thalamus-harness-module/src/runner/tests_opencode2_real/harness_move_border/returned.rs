@@ -12,6 +12,8 @@ use crate::runner::test_providers::{attach_with_moved_views, Mc};
 /// The stand-in model calls a tool in a turn whose prompt holds this.
 const TOOL_TURN: &str = "ANTIGRAVITY-AFTER-MOVE/NEWEST-SYNTHETIC-ANSWER";
 const TOOL_ANSWER: &str = "MOVED-TOOL-ANSWER";
+/// What another module says while that tool runs.
+const NOTE: &str = "A-NOTE-FOR-THE-RUNNING-TURN";
 
 /// One runner that serves both harnesses for real.
 struct Module {
@@ -183,6 +185,7 @@ async fn real_harness_move_after_a_border_back_to_antigravity() {
     source.set_folder(folder.to_str().unwrap());
     let mut plan = plan(&["prefrontal-core"]);
     plan["compaction_item"] = json!({"provider":"magic-context","preset":"head"});
+    plan["senders"] = json!([{"module":"aft","idle_start":true}]);
     plan.as_object_mut().unwrap().remove("model");
     let google = json!({"provider":"google","model":MODEL});
     // The agent names a conversation that begins with it, so the first message starts the chat.
@@ -243,12 +246,33 @@ async fn real_harness_move_after_a_border_back_to_antigravity() {
     assert_eq!(mids(&taken_in), own, "the module reads what the move wrote");
 
     turn(&both.runner, &back.binding, "SECOND-STAY-1").await;
-    turn(
-        &both.runner,
-        &back.binding,
-        &format!("{TOOL_TURN} SECOND-STAY-2"),
-    )
-    .await;
+    // The next step of this conversation has the number of one from the first stay.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let before = rig.provider.requests.lock().unwrap().len();
+    let held = format!("{TOOL_TURN} SECOND-STAY-2");
+    let turn_with_note = turn(&both.runner, &back.binding, &held);
+    let note = async {
+        let called = || {
+            let requests = rig.provider.requests.lock().unwrap();
+            let mut new = requests[before..].iter();
+            new.any(|(_, request)| request["name"] == "knowhow")
+        };
+        while !called() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let mut sender = back.binding.clone();
+        sender.principal = Some(subc_protocol::Principal::Reserved {
+            module_id: "aft".into(),
+        });
+        let note = json!({"send_id":"note","prompt":NOTE,"delivery":["tool_result","steer"]});
+        call(&both.runner, &sender, "session.send", note)
+            .await
+            .unwrap();
+        gate.add_permits(1);
+    };
+    tokio::join!(turn_with_note, note);
+    *rig.provider.tool_gate.lock().unwrap() = None;
     // Cut at the border, a view covers nothing of the new conversation.
     apply(&both.runner, &back.binding, view(2, &border.mid)).await;
     turn(&both.runner, &back.binding, "SECOND-STAY-3").await;
@@ -257,6 +281,7 @@ async fn real_harness_move_after_a_border_back_to_antigravity() {
         .lines()
         .find(|line| line.contains("SECOND-STAY-3"))
         .unwrap();
+    assert_eq!(request.matches(NOTE).count(), 1, "{request}");
     let moved = taken_in.iter().filter_map(words);
     for text in moved.filter(|text| text.starts_with("OPENCODE-TURN-")) {
         assert!(request.contains(text), "{text} is missing: {request}");
@@ -286,6 +311,10 @@ async fn real_harness_move_after_a_border_back_to_antigravity() {
         })
         .find(|(_, part)| part["kind"] == "tool")
         .unwrap();
+    assert_eq!(call["delivered"][0]["text"], NOTE, "{call}");
+    assert_eq!(call["output"], TOOL_ANSWER, "the tool's own words: {call}");
+    let noted = all.iter().filter(|entry| entry.to_string().contains(NOTE));
+    assert_eq!(noted.count(), 1, "no other call has the note");
     let key = call_key(&conversation, &names.mid(at), call["id"].as_str().unwrap());
     let record = both.runner.tool_call_record(&reference, &key).unwrap();
     assert!(record.is_some(), "the call was dispatched as {key}");
