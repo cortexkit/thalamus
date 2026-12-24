@@ -1,7 +1,7 @@
 //! Per-agent chat history streams to Engram's `session-door`, for backup and moves.
 //!
-//! Every runner session that is an agent's head streams its harness's own history into an
-//! Engram container of its own: OpenCode 2 as records (`record_put`, `record_remove`,
+//! Every runner session that is an agent's head, and every other one whose starter asked for
+//! a backup, streams its harness's own history into an Engram container of its own: OpenCode 2 as records (`record_put`, `record_remove`,
 //! `blob`, `session_info`, `record_snapshot`), Pi and Claude Code as their session file's
 //! bytes (`file_append`, `file_snapshot`), and Antigravity as the rows of the chat's own
 //! database (`record_put`, `record_remove`, `blob`, `session_info`; [`journal`]). Replaying
@@ -10,7 +10,7 @@
 //!
 //! One background task produces every stream ([`producer`]). It never runs on a step or
 //! turn path, never holds a session's lock across an Engram call, and reads harness data
-//! with its own read-only handles. The module starts it for every agent head; it backs
+//! with its own read-only handles. The module starts it once for all of them; it backs
 //! off when Engram's door is unavailable.
 pub mod cursor;
 pub mod discard;
@@ -121,10 +121,9 @@ impl ContainerNaming {
     }
 }
 
-/// Whether a runner session is an agent's head, the sessions this module streams: owned
-/// by core under a scope core stamped with an agent (`launch.agent`). Forks for side
-/// questions have no session record of their own, and Magic Context's summarizer
-/// children and other helpers belong to their own module, so none is streamed.
+/// Whether a runner session is an agent's head: owned by core under a scope core stamped
+/// with an agent (`launch.agent`). Forks for side questions have no session record of their
+/// own, and Magic Context's summarizer children and other helpers belong to their own module.
 pub fn is_agent_head(record: &crate::runner::SessionRecord) -> bool {
     record.expired_at.is_none()
         && agent_head_identity(&record.owner.principal, record.launch.agent.as_deref())
@@ -138,10 +137,26 @@ pub(crate) fn streams_harness(harness: &str) -> bool {
     [OPENCODE2, PI, CLAUDE_CODE, ANTIGRAVITY].contains(&harness)
 }
 
-/// Whether the messages of the session in `record` are backed up: it is an agent's head on a
-/// harness whose sessions are streamed.
+/// Whether a session on `harness` is streamed: an agent's `head` always, any other one if
+/// its starter `asked` for a backup. A start's policy is accepted by the same answer.
+pub(crate) fn streams(harness: &str, head: bool, asked: bool) -> bool {
+    streams_harness(harness) && (head || asked)
+}
+
+/// Whether the messages of the session in `record` are backed up.
 pub(crate) fn backs_up(record: &crate::runner::SessionRecord) -> bool {
-    streams_harness(&record.harness) && is_agent_head(record)
+    record.expired_at.is_none()
+        && streams(
+            &record.harness,
+            is_agent_head(record),
+            record.asks_for_backup(),
+        )
+}
+
+/// Whether the session is streamed only because its starter asked for it. No agent stands
+/// behind such a stream, so it ends with the session itself.
+pub(crate) fn ends_with_its_session(record: &crate::runner::SessionRecord) -> bool {
+    backs_up(record) && !is_agent_head(record)
 }
 
 /// The same coverage check for a candidate whose record has not been written yet.

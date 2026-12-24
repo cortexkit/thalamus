@@ -828,7 +828,7 @@ struct ServerHosts;
 
 #[async_trait::async_trait]
 impl producer::Hosts for ServerHosts {
-    async fn session_info(&self, native: &str) -> Result<Option<Vec<u8>>, String> {
+    async fn session_info(&self, _server: &str, native: &str) -> Result<Option<Vec<u8>>, String> {
         Ok(Some(json!({"id": native}).to_string().into_bytes()))
     }
 

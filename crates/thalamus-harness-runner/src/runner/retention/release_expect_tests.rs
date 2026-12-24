@@ -662,40 +662,57 @@ async fn release_expect_distinguishes_pending_steer_from_final_reconciliation() 
     );
 }
 
-/// An agent's head may ask for its messages to be backed up, which its stream does, on
-/// Antigravity too. A session that is no agent's head isn't streamed: the same policy is
-/// refused rather than accepted and never kept, and without one it says that it isn't
-/// backed up.
+/// A backup is accepted exactly where the session will be streamed: for an agent's head,
+/// and for any other session that asks, on every harness with streams. A session that is no
+/// agent's head and doesn't ask isn't streamed, and says so.
 #[tokio::test]
-async fn a_backup_is_promised_only_where_heads_are_streamed() {
-    for (profile, streamed) in [
-        (host::OPENCODE2, true),
-        (host::ANTIGRAVITY, true),
-        (host::ANTIGRAVITY, false),
+async fn a_backup_is_promised_exactly_where_the_session_is_streamed() {
+    let asking = RetentionPolicy::new(Keep::forever(), 0, true, false);
+    for profile in [
+        host::OPENCODE2,
+        host::PI,
+        host::CLAUDE_CODE,
+        host::ANTIGRAVITY,
     ] {
-        let f = fixture_for(profile);
-        let mut binding = owner();
-        binding.identity.harness = profile.to_owned();
-        let stamp = binding.stamp.as_mut().unwrap();
-        stamp.kind = subc_protocol::scope::ScopeKind::Head;
-        stamp.owner_authorized = true;
-        stamp.attributes.agent_id = streamed.then(|| "synthetic-agent".into());
-        let mut first = send("synthetic prompt", "first");
-        first["retention_policy"] = json!(RetentionPolicy::new(Keep::forever(), 0, true, false));
-        let answer = f.call(&binding, ops::SESSION_SEND, first).await;
-        if streamed {
-            answer.unwrap();
-        } else {
-            let refusal = answer.unwrap_err();
-            assert_eq!(refusal.code, "backup_unsupported", "{refusal:?}");
+        for (agent, asks) in [(true, true), (true, false), (false, true), (false, false)] {
+            let f = fixture_for(profile);
+            let mut binding = owner();
+            binding.identity.harness = profile.to_owned();
+            let stamp = binding.stamp.as_mut().unwrap();
+            if agent {
+                stamp.kind = subc_protocol::scope::ScopeKind::Head;
+            }
+            stamp.owner_authorized = true;
+            stamp.attributes.agent_id = agent.then(|| "synthetic-agent".into());
+            let mut first = send("synthetic prompt", "first");
+            if asks {
+                first["retention_policy"] = json!(asking);
+            }
+            f.call(&binding, ops::SESSION_SEND, first).await.unwrap();
+            let head = head(&f, &binding).await;
+            let streamed = agent || asks;
             assert_eq!(
-                refusal.detail,
-                Some(json!({"reason": "message_bodies_not_backed_up"}))
+                head["retention_policy"]["backup"], streamed,
+                "{profile} {agent} {asks}: {head}"
             );
-            let plain = send("synthetic prompt", "plain");
-            f.call(&binding, ops::SESSION_SEND, plain).await.unwrap();
+            let session = f.runner.session(&binding.session_ref().unwrap());
+            let mut session = session.unwrap().unwrap();
+            assert_eq!(crate::agent_streams::backs_up(&session), streamed);
+            assert_eq!(
+                crate::agent_streams::ends_with_its_session(&session),
+                asks && !agent
+            );
+            session.expired_at = Some(1);
+            assert!(!crate::agent_streams::backs_up(&session));
         }
-        let head = head(&f, &binding).await;
-        assert_eq!(head["retention_policy"]["backup"], streamed, "{head}");
+    }
+    // No source reads this harness's chats, so nobody is promised a backup of one.
+    for head in [true, false] {
+        let refusal = admit_policy(Some(&asking), None, None, "opencode", head).unwrap_err();
+        assert_eq!(refusal.code, "backup_unsupported", "{refusal:?}");
+        assert_eq!(
+            refusal.detail,
+            Some(json!({"reason": "message_bodies_not_backed_up"}))
+        );
     }
 }

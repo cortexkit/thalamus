@@ -38,6 +38,14 @@ ck-thalamus-harness restore-install --from-backup <restored-db> [--into <dir>]
 `--into` defaults to the module's data directory, `<data home>/cortexkit/thalamus-harness`
 (set `XDG_DATA_HOME` to point the default elsewhere). Use `--rollback-snapshot`
 instead if you are placing a snapshot taken on this machine before deployment.
+Engram restores each entry of the backup into a folder of its own. Give the command the
+file in `thalamus-harness_store/`: with `--from-backup` it also takes the folder
+`thalamus-harness_closed-history/` beside it, the encrypted old messages of chats that
+changed their harness, and puts it in place as `closed-history/` together with the store.
+Either both are placed or neither. A backup of an older version has no such folder; the
+command says so, places the store, and leaves the `closed-history/` that is there. The key
+of these files is in the vault and comes back with the vault's own backup.
+
 A copy with any starter policy set to `backup: false` requires one of these
 flags; the command will not guess whether to keep those sessions.
 
@@ -66,7 +74,7 @@ put its previous files back before checking the live store and verifying the new
 - this build cannot migrate and open the copy (`verify-failed`).
 
 On success the previous `store.db`, `store.db-wal`, `store.db-shm`,
-`store.db-journal` and any prior `restore-from-backup` marker are in
+`store.db-journal`, any prior `restore-from-backup` marker and a replaced `closed-history/` are in
 `<dir>/restore-undo/<UTC stamp>/` and the command
 prints where. A live store that cannot be read does not stop the install: a damaged
 store is what a restore is for. The command says it could not read it, and its

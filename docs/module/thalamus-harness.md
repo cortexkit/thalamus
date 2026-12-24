@@ -298,7 +298,7 @@ The other commands run through `ck-thalamus-harness`. In them, `<module data fol
 - `ck-thalamus-harness pi-head remove --data <module data folder> --name <head>` unlists a head; a running module stops it.
 - `ck-thalamus-harness pi-head list --data <module data folder>` prints each listed head.
 - `ck-thalamus-harness restore-agents --connection <connection file> [--session <session-ref>]... [--dry-run]` asks the running module to rebuild missing harness data from the agents' backups.
-- `ck-thalamus-harness restore-install <restored-db> [--into <dir>] [--from-backup or --rollback-snapshot]` places a restored copy over the stopped module's store.
+- `ck-thalamus-harness restore-install <restored-db> [--into <dir>] [--from-backup or --rollback-snapshot]` places a restored copy over the stopped module's store. With `--from-backup`, the encrypted old messages of chats that changed their program come back with it, if the backup has them.
 - `ck-thalamus-harness reclaim-lines --data <module data folder> [--dry-run]` deletes the history that live sessions no longer use from the stopped module's store and compacts the file. Try it with `--dry-run` on a copy first.
 - `ck-thalamus-harness launch-digests --data <module data folder>` prints the configured kept hosts' launch digests without launching or writing anything.
 - `ck-thalamus-harness stage-compatibility --holders <holder folder> --data <candidate configuration folder>` reports whether a build can keep the running hosts when it is placed, without contacting them. The holder folder is `holders/` in the module's data folder.

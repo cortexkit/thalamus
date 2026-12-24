@@ -26,7 +26,9 @@
 //!    the live journal records onto the copy;
 //! 5. moves `store.db`, `store.db-wal`, `store.db-shm` and `store.db-journal` into the
 //!    same undo folder, renames the verified copy to `store.db` and fsyncs the
-//!    directory on Unix. Windows flushes file contents but has no directory fsync;
+//!    directory on Unix. A folder of files that belongs to the copy ([`stage_tree`])
+//!    changes places in the same step, so the store and its files are both the
+//!    restored ones or both the old ones. Windows flushes file contents but has no directory fsync;
 //!    the undo copy and placing journal support recovery, not power-loss durability
 //!    of directory entries.
 //!
@@ -81,6 +83,15 @@ pub const MOVED_ASIDE: [&str; 5] = [
     "store.db-journal",
     RESTORE_FROM_BACKUP,
 ];
+
+/// The folder of sealed old messages that a store's rows name. A restore from a backup
+/// brings it along ([`stage_tree`]); every other placement leaves the live one alone.
+pub const CLOSED_HISTORY: &str = "closed-history";
+/// The restored folder's name inside its undo folder until it is in place.
+const INCOMING_TREE: &str = "incoming-closed-history";
+/// Present in an undo folder once a restored folder was staged there. With it, a missing
+/// [`INCOMING_TREE`] means that the folder in the live directory is the restored one.
+const TREE_STAGED: &str = "CLOSED-HISTORY-STAGED";
 
 /// The journal files SQLite may keep beside a database. A restored file with any of
 /// them beside it is not the plain file Engram produces, and its contents are not
@@ -179,6 +190,10 @@ pub enum Fault {
     FailAfterUndo,
     /// Stop as a killed process would: nothing is put back.
     CrashAfterUndo,
+    /// The same, once a restored folder is in place and before the copy is.
+    CrashAfterTree,
+    /// Fail as a rename error would at that point, so the moved files are put back.
+    FailAfterTree,
 }
 
 /// What a successful install did.
@@ -193,6 +208,8 @@ pub struct Placed {
     /// Why the live store could not be read, when it could not. Its files were moved
     /// into the undo folder like any other.
     pub live_unreadable: Option<String>,
+    /// Whether a restored [`CLOSED_HISTORY`] folder was placed with the store.
+    pub closed_history: bool,
 }
 
 /// Why the command refused or failed. Each has a stable code for the refusal line.
@@ -455,6 +472,12 @@ pub fn command_with_marker(
                 },
                 placed.undo.display(),
             );
+            if placed.closed_history {
+                println!(
+                    "{} {SUBCOMMAND}: the backup's {CLOSED_HISTORY} folder was placed with it",
+                    module.binary
+                );
+            }
             if let Some(detail) = &placed.live_unreadable {
                 println!(
                     "{} {SUBCOMMAND}: the live store could not be read ({detail}); its files are in {}",
@@ -547,6 +570,52 @@ pub fn install_with_marker(
     let mut placed = place(dir, &undo, &incoming, fault)?;
     placed.live_unreadable = live_unreadable;
     Ok(placed)
+}
+
+/// Copy the restored folder `from` beside the staged store copy `incoming`, so that it is
+/// placed together with it as [`CLOSED_HISTORY`]. `skip` names folders at its top that
+/// belong to the computer they were written on. Called by the module while it checks the
+/// staged copy, before anything in the live directory moves.
+///
+/// Modes are not taken over: a restored folder has the mode of whatever wrote it, and
+/// these files are the owner's alone.
+pub fn stage_tree(incoming: &Path, from: &Path, skip: &[&str]) -> Result<(), Refusal> {
+    let undo = incoming.parent().expect("the copy is in its undo folder");
+    let failed = |error: std::io::Error| Refusal::Io(format!("copy {}: {error}", from.display()));
+    write_marker(undo, TREE_STAGED, b"")?;
+    let root = undo.join(INCOMING_TREE);
+    let mut folders = vec![(from.to_path_buf(), root)];
+    while let Some((from_dir, to_dir)) = folders.pop() {
+        create_private_dir(&to_dir).map_err(failed)?;
+        for entry in fs::read_dir(&from_dir).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            let (name, kind) = (entry.file_name(), entry.file_type().map_err(failed)?);
+            if from_dir == from && skip.iter().any(|skipped| name == *skipped) {
+                continue;
+            }
+            let to = to_dir.join(&name);
+            if kind.is_dir() {
+                folders.push((entry.path(), to));
+            } else if kind.is_file() {
+                fs::copy(entry.path(), &to).map_err(failed)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&to, fs::Permissions::from_mode(0o600)).map_err(failed)?;
+                }
+                #[cfg(windows)]
+                broca_owner_only::repair(&to).map_err(failed)?;
+                sync_file(&to)?;
+            } else {
+                return Err(Refusal::Io(format!(
+                    "{} is neither a file nor a folder",
+                    entry.path().display()
+                )));
+            }
+        }
+        sync_dir(&to_dir).map_err(failed)?;
+    }
+    sync_dir(undo).map_err(failed)
 }
 
 fn write_marker(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
@@ -663,9 +732,13 @@ fn open_refusal(error: StoreError, dir: &Path) -> Refusal {
 /// Move the live files aside, rename the copy into place and fsync. Puts the moved
 /// files back if any step fails.
 fn place(dir: &Path, undo: &Path, incoming: &Path, fault: Fault) -> Result<Placed, Refusal> {
+    // The live folder is moved only for a restored one: a backup without any leaves the
+    // files that are here, which the restored rows may still name.
+    let staged_tree = undo.join(INCOMING_TREE).is_dir();
     let present: Vec<&str> = MOVED_ASIDE
         .iter()
         .copied()
+        .chain(staged_tree.then_some(CLOSED_HISTORY))
         .filter(|name| dir.join(name).symlink_metadata().is_ok())
         .collect();
     // Written before anything moves, so a crash in between is found by the next run.
@@ -673,6 +746,7 @@ fn place(dir: &Path, undo: &Path, incoming: &Path, fault: Fault) -> Result<Place
     let mut moved: Vec<&str> = Vec::new();
     let mut installed_marker = false;
     let mut installed_store = false;
+    let mut installed_tree = false;
     let result = (|| -> Result<(), String> {
         for name in &present {
             fs::rename(dir.join(name), undo.join(name))
@@ -682,9 +756,21 @@ fn place(dir: &Path, undo: &Path, incoming: &Path, fault: Fault) -> Result<Place
         sync_dir(dir).map_err(|e| e.to_string())?;
         sync_dir(undo).map_err(|e| e.to_string())?;
         match fault {
-            Fault::None => {}
             Fault::FailAfterUndo => return Err("injected failure after the undo move".into()),
             Fault::CrashAfterUndo => return Err(CRASHED.into()),
+            Fault::None | Fault::CrashAfterTree | Fault::FailAfterTree => {}
+        }
+        if staged_tree {
+            fs::rename(undo.join(INCOMING_TREE), dir.join(CLOSED_HISTORY))
+                .map_err(|e| format!("rename the restored {CLOSED_HISTORY}: {e}"))?;
+            installed_tree = true;
+            sync_dir(undo).map_err(|e| e.to_string())?;
+            sync_dir(dir).map_err(|e| e.to_string())?;
+        }
+        match fault {
+            Fault::CrashAfterTree => return Err(CRASHED.into()),
+            Fault::FailAfterTree => return Err("injected failure after the folder".into()),
+            _ => {}
         }
         let staged_marker = undo.join(INCOMING_MARKER);
         if staged_marker.exists() {
@@ -704,12 +790,14 @@ fn place(dir: &Path, undo: &Path, incoming: &Path, fault: Fault) -> Result<Place
         Ok(()) => {
             let _ = fs::remove_file(undo.join(PLACING_FILE));
             let _ = fs::remove_file(undo.join(INCOMING_MARKER));
+            let _ = fs::remove_file(undo.join(TREE_STAGED));
             let _ = sync_dir(undo);
             Ok(Placed {
                 store: dir.join(STORE_FILE),
                 undo: undo.to_path_buf(),
                 moved: present.iter().map(|name| name.to_string()).collect(),
                 live_unreadable: None,
+                closed_history: staged_tree,
             })
         }
         Err(detail) if detail == CRASHED => Err(Refusal::PlaceFailed {
@@ -718,6 +806,14 @@ fn place(dir: &Path, undo: &Path, incoming: &Path, fault: Fault) -> Result<Place
         }),
         Err(detail) => {
             if installed_store && fs::rename(dir.join(STORE_FILE), incoming).is_err() {
+                return Err(Refusal::PlaceFailed {
+                    detail,
+                    rolled_back: false,
+                });
+            }
+            if installed_tree
+                && fs::rename(dir.join(CLOSED_HISTORY), undo.join(INCOMING_TREE)).is_err()
+            {
                 return Err(Refusal::PlaceFailed {
                     detail,
                     rolled_back: false,
@@ -775,7 +871,10 @@ fn recover_interrupted(binary: &str, dir: &Path) -> Result<(), Refusal> {
     for undo in attempts {
         let listed = fs::read_to_string(undo.join(PLACING_FILE))?;
         let names: Vec<&str> = listed.lines().filter(|line| !line.is_empty()).collect();
-        if names.iter().any(|name| !MOVED_ASIDE.contains(name)) {
+        if names
+            .iter()
+            .any(|name| !MOVED_ASIDE.contains(name) && *name != CLOSED_HISTORY)
+        {
             return Err(Refusal::InterruptedInstall(format!(
                 "{} lists files this command never moves; inspect it by hand",
                 undo.join(PLACING_FILE).display()
@@ -784,6 +883,7 @@ fn recover_interrupted(binary: &str, dir: &Path) -> Result<(), Refusal> {
         let incoming = undo.join(INCOMING_FILE);
         if !incoming.exists() && dir.join(STORE_FILE).exists() {
             fs::remove_file(undo.join(PLACING_FILE))?;
+            let _ = fs::remove_file(undo.join(TREE_STAGED));
             sync_dir(&undo)?;
             continue;
         }
@@ -796,6 +896,13 @@ fn recover_interrupted(binary: &str, dir: &Path) -> Result<(), Refusal> {
                 fs::remove_file(&live_marker)?;
             }
             let _ = fs::remove_file(dir.join(format!(".{RESTORE_FROM_BACKUP}.tmp")));
+        }
+        // The restored folder was in place already: take it out before the old one returns.
+        let (live_tree, staged_tree) = (dir.join(CLOSED_HISTORY), undo.join(INCOMING_TREE));
+        if undo.join(TREE_STAGED).exists() && !staged_tree.exists() && live_tree.exists() {
+            fs::rename(&live_tree, &staged_tree)?;
+            sync_dir(dir)?;
+            sync_dir(&undo)?;
         }
         let back: Vec<&str> = names
             .iter()

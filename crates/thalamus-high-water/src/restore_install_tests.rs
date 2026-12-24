@@ -632,6 +632,122 @@ fn a_crash_after_the_undo_move_is_recovered_by_the_next_run() {
     assert!(allocate(&store, &handle, "s") > lost);
 }
 
+/// The restored files of closed messages, as Engram leaves them, and the live ones.
+fn closed_history(rig: &Rig) -> PathBuf {
+    let restored = rig.restored.with_file_name("restored-files");
+    std::fs::create_dir_all(restored.join("heads/one")).unwrap();
+    std::fs::create_dir_all(restored.join("leases")).unwrap();
+    std::fs::write(restored.join("heads/one/head"), b"from the backup").unwrap();
+    std::fs::write(restored.join("leases/old"), b"another computer").unwrap();
+    let live = rig.live.join(restore_install::CLOSED_HISTORY);
+    std::fs::create_dir_all(live.join("heads/two")).unwrap();
+    std::fs::write(live.join("heads/two/head"), b"live").unwrap();
+    restored
+}
+
+fn install_with_tree(
+    rig: &Rig,
+    from: &Path,
+    fault: Fault,
+) -> Result<restore_install::Placed, Refusal> {
+    restore_install::install_with_marker(&module(&rig.live), &request(rig), fault, |incoming| {
+        restore_install::stage_tree(incoming, from, &["leases"])?;
+        Ok(None)
+    })
+}
+
+#[test]
+fn a_restored_folder_replaces_the_live_one_together_with_the_store() {
+    let rig = rig();
+    let from = closed_history(&rig);
+    let placed = install_with_tree(&rig, &from, Fault::None).unwrap();
+    assert!(placed.closed_history);
+    let live = rig.live.join(restore_install::CLOSED_HISTORY);
+    assert_eq!(
+        std::fs::read(live.join("heads/one/head")).unwrap(),
+        b"from the backup"
+    );
+    assert!(!live.join("heads/two").exists());
+    assert!(
+        !live.join("leases").exists(),
+        "this belongs to the computer"
+    );
+    assert_eq!(
+        std::fs::read(placed.undo.join("closed-history/heads/two/head")).unwrap(),
+        b"live",
+        "the previous files are kept beside the previous store"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&live), 0o700);
+        assert_eq!(mode(&live.join("heads/one")), 0o700);
+        assert_eq!(mode(&live.join("heads/one/head")), 0o600);
+    }
+}
+
+#[test]
+fn a_restored_folder_is_never_in_place_without_its_store() {
+    let rig = rig();
+    let from = closed_history(&rig);
+    let before = snapshot(&rig.live);
+    let refusal = install_with_tree(&rig, &from, Fault::FailAfterTree).unwrap_err();
+    assert!(
+        matches!(
+            refusal,
+            Refusal::PlaceFailed {
+                rolled_back: true,
+                ..
+            }
+        ),
+        "{refusal:?}"
+    );
+    assert_same(&snapshot(&rig.live), &before, "both are the old ones again");
+
+    // Killed with the folder in place and no store: the next run, which here brings no
+    // folder and fails too, puts both back.
+    for had_live in [true, false] {
+        if !had_live {
+            std::fs::remove_dir_all(rig.live.join(restore_install::CLOSED_HISTORY)).unwrap();
+        }
+        let before = snapshot(&rig.live);
+        install_with_tree(&rig, &from, Fault::CrashAfterTree).unwrap_err();
+        assert!(rig.live.join("closed-history/heads/one/head").exists());
+        assert!(!rig.live.join("store.db").exists());
+        restore_install::install_with_marker(
+            &module(&rig.live),
+            &request(&rig),
+            Fault::FailAfterUndo,
+            |_| Ok(None),
+        )
+        .unwrap_err();
+        assert_same(
+            &snapshot(&rig.live),
+            &before,
+            "recovery must take the restored folder out again",
+        );
+    }
+}
+
+#[test]
+fn a_backup_without_the_folder_leaves_the_live_one() {
+    let rig = rig();
+    closed_history(&rig);
+    let placed = restore_install::install_with_marker(
+        &module(&rig.live),
+        &request(&rig),
+        Fault::None,
+        |_| Ok(None),
+    )
+    .unwrap();
+    assert!(!placed.closed_history);
+    assert_eq!(
+        std::fs::read(rig.live.join("closed-history/heads/two/head")).unwrap(),
+        b"live"
+    );
+}
+
 #[test]
 fn the_undo_stamp_is_utc() {
     let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_779_000_000);

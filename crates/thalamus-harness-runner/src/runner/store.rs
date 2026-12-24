@@ -552,7 +552,7 @@ pub struct Tx<'a> {
     launch_commits: Option<&'a LaunchCommits>,
     imported: bool,
     pub tx: &'a Transaction<'a>,
-    pub(super) session_ref: &'a str,
+    pub(in crate::runner) session_ref: &'a str,
     events: Vec<Value>,
     extra_control_appended: bool,
     notice_sends: std::cell::RefCell<std::collections::BTreeSet<String>>,

@@ -295,7 +295,7 @@ struct WithJournals(Arc<Agent>);
 
 #[async_trait::async_trait]
 impl Hosts for WithJournals {
-    async fn session_info(&self, _native: &str) -> Result<Option<Vec<u8>>, String> {
+    async fn session_info(&self, _server: &str, _native: &str) -> Result<Option<Vec<u8>>, String> {
         Ok(None)
     }
     async fn version(&self, _head: &Head) -> Option<String> {

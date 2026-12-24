@@ -39,7 +39,7 @@ struct FixedHosts(Mutex<Vec<u8>>, bool);
 
 #[async_trait::async_trait]
 impl Hosts for FixedHosts {
-    async fn session_info(&self, _native: &str) -> Result<Option<Vec<u8>>, String> {
+    async fn session_info(&self, _server: &str, _native: &str) -> Result<Option<Vec<u8>>, String> {
         Ok(Some(self.0.lock().unwrap().clone()))
     }
     async fn version(&self, head: &Head) -> Option<String> {

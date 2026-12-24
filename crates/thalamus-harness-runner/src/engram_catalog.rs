@@ -42,6 +42,26 @@ pub const FILE_NAME: &str = "engram-catalog.json";
 /// with `"capture": "after_databases"`, so Engram copies it only after `store.db`. A
 /// journal copied first could miss a removal the copied database already applied, and
 /// the store refuses to open a database that is ahead of its journal.
+///
+/// `closed-history/` holds the sealed old messages of chats that changed their harness,
+/// encrypted under a key that only the vault has. Its files are written before a row of
+/// the store names them, so a copy taken after `store.db` holds every part the copied
+/// rows name. A copied head can be newer than its row: a reader only wants the part to
+/// reach the row's last message. Engram lists the folder, then reads each file once, and
+/// a chat can be sealed meanwhile. What that does to each kind of file:
+///
+/// - `heads/`: renamed into place, always whole. A copied head can name files that the
+///   list didn't have. The files a seal step replaces, and every earlier head (`heads/*/v/`),
+///   stay for a day, longer than a capture takes, and a reader then takes the newest
+///   earlier head whose files are all there (`Store::open_reader_of_copy`).
+/// - `objects/`: written in place under a new name, before a head names them. A half
+///   copied one belongs to a step whose head is newer than the list, as above.
+/// - `logs/`: grow in place. A reader never opens one. A writer needs the log that the
+///   head names, and cuts off a last record that isn't whole.
+/// - `feature-floor` and `format-floor.json`: renamed into place. Their `.lock` file is
+///   empty, and temporary files of any of them are never read.
+/// - `leases/` is left out. It says who writes on this computer now, and a writer makes
+///   its lease file anew.
 pub const CATALOG_JSON: &str = concat!(
     r#"{"schema_version":1,"module_id":"thalamus-harness","entries":["#,
     r#"{"entry_id":"thalamus-harness/store","class":"portable","mechanism":"page-db","#,
@@ -49,7 +69,9 @@ pub const CATALOG_JSON: &str = concat!(
     r#"{"entry_id":"thalamus-harness/payer","class":"portable","mechanism":"page-db","#,
     r#""path":"payer/payer.db","writer_interaction":"read-transaction-live"},"#,
     r#"{"entry_id":"thalamus-harness/store-high-water","class":"excluded","path":"store.high-water","reason":"rewind detector; must describe the live store, never a restored one"},"#,
-    r#"{"entry_id":"thalamus-harness/removals","class":"portable","mechanism":"filetree","path":"removals","capture":"after_databases"}]}"#
+    r#"{"entry_id":"thalamus-harness/removals","class":"portable","mechanism":"filetree","path":"removals","capture":"after_databases"},"#,
+    r#"{"entry_id":"thalamus-harness/closed-history","class":"portable","mechanism":"filetree","path":"closed-history","capture":"after_databases"},"#,
+    r#"{"entry_id":"thalamus-harness/closed-history-leases","class":"device-local","mechanism":"filetree","path":"closed-history/leases"}]}"#
 );
 
 /// What [`write`] did to the data directory.
@@ -85,7 +107,14 @@ pub fn write(data_dir: &Path) -> Result<WriteOutcome, String> {
 /// The directory is the one the daemon reported beside `store.db`, which is where
 /// Engram reads the catalog from. It is passed in rather than derived from the
 /// environment so this behaviour can be tested against a directory the test chose.
+///
+/// It also makes an empty `closed-history/` where no chat has sealed messages yet. Engram
+/// reports a folder that the catalog names and that isn't there as missing data.
 pub fn write_at_start_in(data_dir: &Path) -> Option<String> {
+    let folder = data_dir.join(CLOSED_HISTORY);
+    if let Err(error) = private_folder(&folder) {
+        tracing::warn!(target: "engram", path = %folder.display(), %error, "the folder of closed messages wasn't made");
+    }
     match write(data_dir) {
         Ok(WriteOutcome::Written) => {
             tracing::info!(target: "engram", path = %data_dir.join(FILE_NAME).display(), reason = "catalog_written", "backup catalog written");
@@ -97,6 +126,21 @@ pub fn write_at_start_in(data_dir: &Path) -> Option<String> {
             Some(reason)
         }
     }
+}
+
+const CLOSED_HISTORY: &str = "closed-history";
+
+fn private_folder(path: &Path) -> std::io::Result<()> {
+    if path.is_dir() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(windows)]
+    broca_owner_only::create_dir(path)
 }
 
 /// Publish a fresh owner-only inode atomically, never opening an existing
@@ -171,14 +215,16 @@ mod tests {
                 r#"{"entry_id":"thalamus-harness/payer","class":"portable","mechanism":"page-db","#,
                 r#""path":"payer/payer.db","writer_interaction":"read-transaction-live"},"#,
                 r#"{"entry_id":"thalamus-harness/store-high-water","class":"excluded","path":"store.high-water","reason":"rewind detector; must describe the live store, never a restored one"},"#,
-                r#"{"entry_id":"thalamus-harness/removals","class":"portable","mechanism":"filetree","path":"removals","capture":"after_databases"}]}"#
+                r#"{"entry_id":"thalamus-harness/removals","class":"portable","mechanism":"filetree","path":"removals","capture":"after_databases"},"#,
+                r#"{"entry_id":"thalamus-harness/closed-history","class":"portable","mechanism":"filetree","path":"closed-history","capture":"after_databases"},"#,
+                r#"{"entry_id":"thalamus-harness/closed-history-leases","class":"device-local","mechanism":"filetree","path":"closed-history/leases"}]}"#
             )
         );
         let parsed: serde_json::Value = serde_json::from_slice(&written).unwrap();
         assert_eq!(parsed["schema_version"], 1);
         assert_eq!(parsed["module_id"], "thalamus-harness");
         println!("catalog bytes: {text}");
-        assert_eq!(parsed["entries"].as_array().unwrap().len(), 4);
+        assert_eq!(parsed["entries"].as_array().unwrap().len(), 6);
         assert_eq!(
             parsed["entries"][1],
             serde_json::json!({
@@ -209,6 +255,22 @@ mod tests {
         assert_eq!(parsed["entries"][0]["class"], "portable");
         assert_eq!(parsed["entries"][0]["mechanism"], "page-db");
         assert_eq!(parsed["entries"][0]["path"], "store.db");
+        assert_eq!(
+            parsed["entries"][4],
+            serde_json::json!({
+                "entry_id": "thalamus-harness/closed-history", "class": "portable",
+                "mechanism": "filetree", "path": "closed-history",
+                "capture": "after_databases"
+            })
+        );
+        // Engram leaves the path of an entry that isn't portable out of the tree around it.
+        assert_eq!(
+            parsed["entries"][5],
+            serde_json::json!({
+                "entry_id": "thalamus-harness/closed-history-leases", "class": "device-local",
+                "mechanism": "filetree", "path": "closed-history/leases"
+            })
+        );
         // Portable entries need a capture mechanism. Excluded entries deliberately
         // omit one because Engram must never capture or install their bytes.
         for entry in parsed["entries"]
@@ -223,13 +285,13 @@ mod tests {
             );
         }
         // Nothing this machine keeps only for itself may be declared as backed up:
-        // the operator's config.json, the logs, the backups directory and the writer
-        // lease.
+        // the operator's config.json, the logs, the backups directory and the store's
+        // writer lease.
         for absent in [
             "config.json",
             "logs",
             "backups",
-            "lease",
+            "store.db.lease",
             "payer/store.high-water",
         ] {
             assert!(!text.contains(absent), "{absent} must not be declared");
@@ -272,6 +334,19 @@ mod tests {
         let dir = scratch("mode");
         assert_eq!(write(&dir).unwrap(), WriteOutcome::Written);
         assert_eq!(mode(&dir.join(FILE_NAME)), 0o600);
+    }
+
+    #[test]
+    fn the_folder_of_closed_messages_is_there_from_the_first_start() {
+        let dir = scratch("folder");
+        assert_eq!(write_at_start_in(&dir), None);
+        assert_eq!(mode(&dir.join("closed-history")), 0o700);
+        std::fs::write(dir.join("closed-history/part"), b"kept").unwrap();
+        assert_eq!(write_at_start_in(&dir), None);
+        assert_eq!(
+            std::fs::read(dir.join("closed-history/part")).unwrap(),
+            b"kept"
+        );
     }
 
     /// A catalog that cannot be written is reported, not fatal: the module keeps

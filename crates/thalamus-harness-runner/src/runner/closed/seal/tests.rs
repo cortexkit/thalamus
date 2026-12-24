@@ -172,6 +172,99 @@ async fn closed_messages_are_sealed_up_to_each_new_cut() {
     assert_eq!(chat.part().part, part, "the same part grows");
 }
 
+/// The files as a backup brings them back: without the lease files of the computer that
+/// wrote them. The part is read and grows; a new lease file is made. `logs` can't be left
+/// out the same way: a reader doesn't need them, a writer does.
+#[tokio::test]
+async fn a_part_without_its_lease_files_is_read_and_grows() {
+    let mut chat = Sealed::new(12).await;
+    let first = chat.cut(20).await;
+    chat.seal().await;
+    chat.holds(first).await;
+    let root = part_folders(chat.folder.path(), HARNESSES)[0].clone();
+    std::fs::remove_dir_all(root.join("leases")).unwrap();
+    let named = chat.part().reference.unwrap();
+    let reader = chat.store().open_reader(&named).await.unwrap();
+    assert_eq!(reader.page(1, 100).await.unwrap().len() as u64, first);
+    let second = chat.cut(10).await;
+    assert!(second > first);
+    chat.seal().await;
+    chat.holds(second).await;
+
+    std::fs::remove_dir_all(root.join("logs")).unwrap();
+    let named = chat.part().reference.unwrap();
+    let reader = chat.store().open_reader(&named).await.unwrap();
+    assert_eq!(reader.page(1, 100).await.unwrap().len() as u64, second);
+    assert!(chat.store().reopen_writer(chat.name()).await.is_err());
+}
+
+fn files_under(folder: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files_under(&path));
+        } else {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// A log grows in place, so a backup can copy half of its last record.
+#[tokio::test]
+async fn half_a_record_at_the_end_of_a_copied_log_harms_no_part() {
+    let mut chat = Sealed::new(12).await;
+    let first = chat.cut(20).await;
+    chat.seal().await;
+    let logs = files_under(&part_folders(chat.folder.path(), HARNESSES)[0].join("logs"));
+    assert!(!logs.is_empty());
+    for log in logs {
+        let mut bytes = std::fs::read(&log).unwrap();
+        bytes.extend_from_within(..12);
+        std::fs::write(&log, bytes).unwrap();
+    }
+    chat.holds(first).await;
+    let second = chat.cut(10).await;
+    assert!(second > first);
+    chat.seal().await;
+    chat.holds(second).await;
+}
+
+/// A backup lists the files, a seal step ends, and only then are the files read. The copied
+/// head names files that aren't in the copy; the head before it leads to all that the copied
+/// row of the store names.
+#[tokio::test]
+async fn a_copied_head_newer_than_the_copied_files_gives_way_to_the_one_before() {
+    let mut chat = Sealed::new(12).await;
+    let first = chat.cut(20).await;
+    chat.seal().await;
+    let named = chat.part().reference.unwrap();
+    let root = part_folders(chat.folder.path(), HARNESSES)[0].clone();
+    let listed = files_under(&root);
+    assert!(chat.cut(10).await > first);
+    chat.seal().await;
+
+    let copy = tempfile::tempdir().unwrap();
+    let copied = part_folders(copy.path(), HARNESSES)[0].clone();
+    for file in listed {
+        let to = copied.join(file.strip_prefix(&root).unwrap());
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::copy(&file, to).unwrap();
+    }
+    let keys = no_keys();
+    add_key(&keys, 1, &KEY, true);
+    let store = Store::open(&copied, keys);
+    assert!(store.open_reader(&named).await.is_err());
+
+    let files = ClosedFiles::new(copy.path(), Arc::new(chat.vault.clone()));
+    let read = files.reader(&named).await.unwrap().page(1, 100).await;
+    let native = chat.native(first as usize).await.into_iter();
+    let native: Vec<_> = native.map(|message| normalize(message).unwrap()).collect();
+    assert_eq!(read.unwrap(), native);
+    drop(store.reopen_writer(chat.name()).await.unwrap());
+}
+
 /// A change of harness gives a chat another name, and it still has to be able to go back.
 #[tokio::test]
 async fn files_that_a_later_step_replaced_go_after_a_day_also_when_the_chat_rests() {

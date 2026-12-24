@@ -152,7 +152,15 @@ impl ClosedFiles {
     async fn open(&self, part: &SealedPart) -> Result<Arc<Reader>, ArchiveError> {
         let (data, part, store) = (self.data.clone(), part.clone(), self.store.clone());
         blocking(move || async move {
-            let reader = open_part(&data, store.keys(), &part).await?;
+            let reader = match open_part(&data, store.keys(), &part).await {
+                Err(ArchiveError::Part(_)) if part.store == HARNESSES => {
+                    let reader = store.open_reader_of_copy(&part).await?;
+                    tracing::warn!(target: "closed", locator = %part.locator,
+                        "the last step of a sealed part wasn't in the backup; the step before it is used");
+                    reader
+                }
+                opened => opened?,
+            };
             Ok(Arc::new(reader))
         })
         .await

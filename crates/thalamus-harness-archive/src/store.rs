@@ -2,6 +2,7 @@
 //! need no Tokio reactor, but can block on filesystem I/O and should run off an async worker's
 //! latency-sensitive threads.
 
+mod copied;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

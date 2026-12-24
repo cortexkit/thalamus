@@ -1,5 +1,9 @@
-//! A release is not proof of retirement: a merge also releases the old session.
-//! Journal the check with the release, and persist the proof before fencing the writer.
+//! The end of a stream: `session.discard` for a chat that is gone.
+//!
+//! A release of an agent's head is not proof of retirement: a merge also releases the old
+//! session. Journal the check with the release, and persist the proof before fencing the
+//! writer. A session that is streamed because its starter asked for it has no agent to ask
+//! about ([`owe`]). Its stream goes once the session is erased here.
 
 use super::{
     door::{Door, DoorError, Transport},
@@ -72,6 +76,49 @@ pub(crate) fn enqueue_closed(
         ContainerNaming::SessionRef,
         now.saturating_add(jitter),
     )
+}
+
+/// Owe the discard of a stream that ends with its session. Called in the transaction that
+/// retires the session, also when a removals journal is replayed onto an older copy of the
+/// store: a copy from before this table existed has no such stream.
+///
+/// The row names no agent. It is confirmed from the start, so nobody is asked, and it is
+/// deleted with the stream's cursor once the container is empty: a session of the same
+/// name can be started again and is then streamed from its beginning.
+pub(crate) fn owe(tx: &Connection, session: &str, now: u64) -> rusqlite::Result<()> {
+    let known: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='harness_runner_stream_discard')",
+        [],
+        |row| row.get(0),
+    )?;
+    if known {
+        tx.execute(
+            "INSERT INTO harness_runner_stream_discard
+                 (session_ref, agent_id, active_container, confirmed, due_at_ms)
+             VALUES (?1, '', ?2, 1, ?3)
+             ON CONFLICT(session_ref) DO UPDATE SET
+                 agent_id='', active_container=excluded.active_container, confirmed=1,
+                 due_at_ms=excluded.due_at_ms, failures=0, warning=NULL",
+            params![
+                session,
+                ContainerNaming::SessionRef.container(session),
+                sql_time(now)
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// The sessions whose container is still to be emptied.
+pub(super) fn owed(store: &SqliteStore) -> Result<BTreeSet<String>, crate::Error> {
+    Ok(store.with_read(|conn| {
+        conn.prepare(
+            "SELECT session_ref FROM harness_runner_stream_discard
+             WHERE due_at_ms IS NOT NULL AND confirmed = 1",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect()
+    })?)
 }
 
 fn sql_time(ms: u64) -> i64 {
@@ -150,6 +197,11 @@ struct Pending {
 }
 
 impl Pending {
+    /// The stream ends with its session: no agent is behind it.
+    fn ends_with_session(&self) -> bool {
+        self.agent.is_empty()
+    }
+
     fn next(store: &SqliteStore) -> Result<Option<Self>, crate::Error> {
         Ok(store.with_read(|conn| {
             conn.query_row(
@@ -212,7 +264,12 @@ impl Pending {
 
     fn refused(&mut self, now: u64, op: &str, error: &DoorError, stop: bool) {
         self.failures += 1;
-        if let Some(delay) = retry_delay(self.failures, stop) {
+        let mut delay = retry_delay(self.failures, stop);
+        if delay.is_none() && !stop && self.ends_with_session() {
+            // Nobody else would ever remove what the person deleted here.
+            delay = Some(MAX_BACKOFF_MS);
+        }
+        if let Some(delay) = delay {
             self.due = Some(now.saturating_add(delay));
             tracing::info!(target: "agent_streams", session = %self.session, op, code = %error.code, delay, "stream discard will retry");
         } else {
@@ -354,6 +411,12 @@ impl Worker {
         }
 
         if pending.confirmed {
+            if pending.ends_with_session() && !self.erased(&pending.session)? {
+                // The harness's copy goes first; its removal wakes this worker.
+                pending.due = Some(now.saturating_add(CONFIRM_MS));
+                pending.save(&self.store)?;
+                return Ok(Some(0));
+            }
             if pending.closed {
                 if let Some(runner) = self.runner.as_ref().and_then(std::sync::Weak::upgrade) {
                     match runner.erase_closed_move(&pending.session).await {
@@ -373,6 +436,12 @@ impl Worker {
                 }
             }
             self.discard(&mut pending).await?;
+            if pending.ends_with_session() && pending.active.is_none() && pending.warning.is_none()
+            {
+                self.forget(&pending.session)?;
+                self.cover.resume(&pending.session).await;
+                return Ok(Some(0));
+            }
         } else {
             match self.resolver.resolve(&pending.agent).await {
                 Ok(Resolution::Deleted) => {
@@ -428,6 +497,38 @@ impl Worker {
             }
         }
         Ok(Some(0))
+    }
+
+    /// Whether nothing of the retired session is left on this computer. A record that isn't
+    /// expired is a later session of the same name.
+    fn erased(&self, session: &str) -> Result<bool, crate::Error> {
+        let Some(runner) = self.runner.as_ref().and_then(std::sync::Weak::upgrade) else {
+            return Ok(true);
+        };
+        match runner.session(session).map_err(|why| why.message)? {
+            Some(record) if record.expired_at.is_some() => {
+                runner.cleanup_complete(session, &record.lineage)
+            }
+            _ => Ok(true),
+        }
+    }
+
+    /// Forget a stream that ended with its session, now that its container is empty.
+    fn forget(&self, session: &str) -> Result<(), crate::Error> {
+        Ok(self.store.with_conn_fenced(|tx| {
+            for table in [
+                "harness_runner_stream_discard",
+                "harness_runner_move_stream",
+                "harness_runner_move_stream_id",
+                "harness_runner_journal_position",
+            ] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE session_ref=?1"),
+                    [session],
+                )?;
+            }
+            Ok(())
+        })?)
     }
 
     async fn discard(&self, pending: &mut Pending) -> Result<(), crate::Error> {

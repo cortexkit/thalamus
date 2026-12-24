@@ -182,7 +182,8 @@ pub(super) fn admit_policy(
     requested: Option<&RetentionPolicy>,
     record: Option<&SessionRecord>,
     caller: Option<&Principal>,
-    backed_up: bool,
+    harness: &str,
+    head: bool,
 ) -> Result<(), Refusal> {
     let Some(requested) = requested else {
         return Ok(());
@@ -198,6 +199,7 @@ pub(super) fn admit_policy(
             return Err(Refusal::not_owner(Some(&record.owner)));
         }
     }
+    let backed_up = crate::agent_streams::streams(harness, head, requested.backup);
     check_policy(
         Some(requested),
         false,
@@ -226,11 +228,10 @@ pub(super) fn admit_start_policy(
         project_id: stamp.project_id.clone(),
     });
     let agent = crate::session_events::session_agent(scope.as_ref(), binding.stamp.as_ref());
-    let backed_up = crate::agent_streams::streams_harness(binding.harness())
-        && binding.attested().is_some_and(|caller| {
-            crate::agent_streams::agent_head_identity(caller, agent.as_deref())
-        });
-    admit_policy(policy, None, binding.attested(), backed_up)
+    let head = binding
+        .attested()
+        .is_some_and(|caller| crate::agent_streams::agent_head_identity(caller, agent.as_deref()));
+    admit_policy(policy, None, binding.attested(), binding.harness(), head)
 }
 
 impl SessionRecord {
@@ -241,6 +242,14 @@ impl SessionRecord {
         self.retention_policy.clone().or_else(|| {
             (self.head || self.retention.is_none()).then(|| FrozenPolicy::runner_default(self))
         })
+    }
+
+    /// Whether the session's starter asked for a backup. A policy that the runner filled in
+    /// says only what is so.
+    pub(crate) fn asks_for_backup(&self) -> bool {
+        self.retention_policy
+            .as_ref()
+            .is_some_and(|frozen| frozen.source == RetentionSource::Starter && frozen.policy.backup)
     }
 
     pub(super) fn has_session_retention(&self) -> bool {
@@ -961,6 +970,8 @@ impl Runner {
                     tx.cleanup_done(&session.lineage, "host")
                 })?;
                 self.publish_billing(None)?;
+                // The chat is gone from this computer, so its stream can go too.
+                self.stream_discard_wake.notify_one();
             }
         }
         Ok(())
@@ -1054,6 +1065,8 @@ pub(crate) fn retire_lifetime(
     reason: &str,
     now: u64,
 ) -> rusqlite::Result<()> {
+    let owes_discard = crate::agent_streams::ends_with_its_session(session)
+        && !lives_elsewhere(tx.tx, tx.session_ref)?;
     // A tombstone written before cleanup receipts existed may already record that the
     // host's copy is gone.
     let host_deleted = tx.tombstone_host_deleted(&session.lineage)?;
@@ -1119,7 +1132,20 @@ pub(crate) fn retire_lifetime(
         tx.cleanup_done(&session.lineage, "host")?;
     }
     tx.start_content_erase()?;
+    if owes_discard {
+        crate::agent_streams::discard::owe(tx.tx, tx.session_ref, now)?;
+    }
     Ok(())
+}
+
+/// Whether the session went on on another computer, which now writes its stream.
+fn lives_elsewhere(conn: &rusqlite::Connection, session_ref: &str) -> rusqlite::Result<bool> {
+    let moves: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='runner_move_freeze')",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(moves && crate::agent_data::cuts::is_closed(conn, session_ref)?)
 }
 
 /// Replay one journaled retirement onto `tx`'s database: the same [`retire_lifetime`]

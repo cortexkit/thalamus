@@ -263,6 +263,38 @@ fn the_subcommand_refuses_an_unknown_flag() {
     assert_eq!(snapshot(&rig.live), before);
 }
 
+/// Engram restores each entry of the catalog into a folder named after it. The command
+/// is given the store's file only, and finds the closed messages' files beside it.
+#[test]
+fn the_command_places_the_closed_messages_of_a_backup_and_only_of_a_backup() {
+    let rig = rig();
+    let target = rig.restored.with_file_name("target");
+    let store = target.join("thalamus-harness_store/store.db");
+    std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+    std::fs::copy(&rig.restored, &store).unwrap();
+    let files = target.join("thalamus-harness_closed-history");
+    std::fs::create_dir_all(files.join("heads")).unwrap();
+    std::fs::write(files.join("heads/part"), b"sealed").unwrap();
+    let placed = rig.live.join("closed-history/heads/part");
+    let run = |source: &str| {
+        let args = [
+            source.as_ref(),
+            store.as_os_str(),
+            "--into".as_ref(),
+            rig.live.as_os_str(),
+        ];
+        super::run(args.map(OsString::from))
+    };
+    assert_eq!(run("--rollback-snapshot"), 0);
+    assert!(!placed.exists());
+    assert_eq!(run("--from-backup"), 0);
+    assert_eq!(std::fs::read(&placed).unwrap(), b"sealed");
+    // A backup of an older version has none: the store is placed all the same.
+    std::fs::remove_dir_all(&files).unwrap();
+    assert_eq!(run("--from-backup"), 0);
+    assert_eq!(std::fs::read(&placed).unwrap(), b"sealed");
+}
+
 /// Every chain the copy is migrated with is one `--migration-chains` reports, at the
 /// same version, so the deploy check and the restore check agree.
 #[test]

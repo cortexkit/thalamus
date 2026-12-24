@@ -106,14 +106,12 @@ pub(crate) struct LiveHosts {
 
 #[async_trait::async_trait]
 impl Hosts for LiveHosts {
-    async fn session_info(&self, native: &str) -> Result<Option<Vec<u8>>, String> {
-        let Some(host) = &self.opencode2 else {
+    async fn session_info(&self, server: &str, native: &str) -> Result<Option<Vec<u8>>, String> {
+        if self.opencode2.is_none() {
             return Ok(None);
-        };
-        let Some(client) = host.running_client().await else {
-            return Ok(None);
-        };
-        let info = client
+        }
+        // A chat without an agent can live on the workers server.
+        let info = client(server)?
             .session(native)
             .await
             .map_err(|error| error.to_string())?;
@@ -142,12 +140,8 @@ impl Hosts for LiveHosts {
 
 #[async_trait::async_trait]
 impl ImportHost for Opencode2Host {
-    async fn holds(&self, native: &str) -> Result<bool, String> {
-        let client = self
-            .running_client()
-            .await
-            .ok_or("the OpenCode 2 server isn't running")?;
-        Ok(client
+    async fn holds(&self, server: &str, native: &str) -> Result<bool, String> {
+        Ok(client(server)?
             .session(native)
             .await
             .map_err(|error| error.to_string())?

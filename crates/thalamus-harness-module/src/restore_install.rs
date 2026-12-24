@@ -129,9 +129,50 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
             return 1;
         }
     }
+    let restored = match restore_install::parse(shared.iter().cloned(), &module.default_dir) {
+        Ok(restore_install::Parsed::Install(request)) => Some(request.scratch),
+        _ => None,
+    };
     restore_install::command_with_marker(&module, shared, |incoming| {
+        if let (Source::Backup, Some(restored)) = (source, &restored) {
+            stage_closed_history(restored, incoming)?;
+        }
         backup_marker(incoming, source)
     })
+}
+
+/// Engram restores each entry of the backup catalog into a folder of its own, named after
+/// the entry: the store's copy is somewhere below the first, the files of closed messages
+/// are the second's content.
+const RESTORED_STORE: &str = "thalamus-harness_store";
+const RESTORED_CLOSED_HISTORY: &str = "thalamus-harness_closed-history";
+
+/// The restored files of closed messages that belong to the restored store `restored`.
+/// `None` for a backup from before they were in it, and for a copy that was taken out of
+/// the folder Engram restored it to.
+fn restored_closed_history(restored: &Path) -> Option<PathBuf> {
+    let restored = std::path::absolute(restored).ok()?;
+    let entry = restored.ancestors().skip(1).find(|folder| {
+        folder
+            .file_name()
+            .is_some_and(|name| name == RESTORED_STORE)
+    })?;
+    Some(entry.with_file_name(RESTORED_CLOSED_HISTORY)).filter(|folder| folder.is_dir())
+}
+
+/// Stage the restored files of closed messages, so that they are placed together with the
+/// store whose rows name them.
+fn stage_closed_history(restored: &Path, incoming: &Path) -> Result<(), restore_install::Refusal> {
+    match restored_closed_history(restored) {
+        Some(from) => restore_install::stage_tree(incoming, &from, &["leases"]),
+        None => {
+            println!(
+                "{BINARY} restore-install: no {RESTORED_CLOSED_HISTORY} folder beside {RESTORED_STORE}, so the {} folder in the data directory stays as it is",
+                restore_install::CLOSED_HISTORY
+            );
+            Ok(())
+        }
+    }
 }
 
 fn backup_marker(

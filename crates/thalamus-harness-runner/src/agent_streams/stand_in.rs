@@ -316,6 +316,11 @@ impl StandInDoor {
         self.lock().calls.iter().filter(|m| *m == method).count()
     }
 
+    /// How many calls came in at all.
+    pub fn all_calls(&self) -> usize {
+        self.lock().calls.len()
+    }
+
     #[cfg(any(test, feature = "test-seams"))]
     pub fn cut_payload_reads(&self) -> usize {
         self.lock().cut_payload_reads

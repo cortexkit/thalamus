@@ -766,8 +766,9 @@ fn held_prefix(
 /// The OpenCode 2 server a restore imports into.
 #[async_trait::async_trait]
 pub trait ImportHost: Send + Sync {
-    /// Whether the server holds session `native`; `Err` when the server can't answer.
-    async fn holds(&self, native: &str) -> Result<bool, String>;
+    /// Whether the server whose state folder is `server` holds session `native`; `Err` when
+    /// it can't answer.
+    async fn holds(&self, server: &str, native: &str) -> Result<bool, String>;
     /// The version of the server whose state folder is `server`.
     async fn version(&self, server: &str) -> Result<String, String>;
     /// `POST /api/experimental/session/import` with `body`, the request's JSON text, to
@@ -958,9 +959,9 @@ impl Restorer {
         })?;
         let present = match &head.source {
             Source::File { path } => path.exists(),
-            Source::Records { native, .. } => self
+            Source::Records { native, server, .. } => self
                 .import_host()?
-                .holds(native)
+                .holds(server, native)
                 .await
                 .map_err(|why| refuse("opencode2_unavailable", why))?,
             Source::Journal { file, .. } => {

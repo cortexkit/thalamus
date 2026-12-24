@@ -33,7 +33,7 @@ struct Hosts;
 
 #[async_trait::async_trait]
 impl producer::Hosts for Hosts {
-    async fn session_info(&self, _: &str) -> Result<Option<Vec<u8>>, String> {
+    async fn session_info(&self, _server: &str, _: &str) -> Result<Option<Vec<u8>>, String> {
         unreachable!("these heads stream files")
     }
 
@@ -180,6 +180,16 @@ impl Rig {
         replies: impl IntoIterator<Item = Result<Resolution, DoorError>>,
         stall_cover: bool,
     ) -> Self {
+        Self::asking(head, false, replies, stall_cover).await
+    }
+
+    /// A session whose starter's policy says `backup`.
+    async fn asking(
+        head: bool,
+        backup: bool,
+        replies: impl IntoIterator<Item = Result<Resolution, DoorError>>,
+        stall_cover: bool,
+    ) -> Self {
         let runner = stand_in::fixture();
         let mut binding = stand_in::owner();
         if head {
@@ -194,7 +204,7 @@ impl Rig {
         .unwrap();
         runner.call(&binding, "session.send", json!({
             "prompt":"hello", "send_id":"first", "plan":plan,
-            "retention_policy": {"keep":"forever", "archive_after_days":0, "backup":false, "request_dumps":false},
+            "retention_policy": {"keep":"forever", "archive_after_days":0, "backup":backup, "request_dumps":false},
         })).await.unwrap();
         let session = binding.session_ref().unwrap();
         runner.handover_finished(&session).await;
@@ -293,6 +303,95 @@ impl Rig {
             .await
             .unwrap();
     }
+}
+
+/// Wait until the session's stream ends with `bytes`.
+async fn streamed(rig: &Rig, bytes: &[u8]) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !rig.door.door.stream(&rig.container()).1.ends_with(bytes) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the session is streamed");
+}
+
+/// A session without an agent is streamed because its starter asked. Once it is erased
+/// here its container is discarded, without asking about an agent.
+#[tokio::test(start_paused = true)]
+async fn a_backup_that_was_asked_for_ends_with_its_session() {
+    let mut rig = Rig::asking(false, true, [], false).await;
+    let naming = crate::agent_data::STREAM_NAMING;
+    let producer = rig.producer(naming, Some(rig.head()));
+    streamed(&rig, FIRST_CHAT).await;
+    let worker = rig.worker(&producer);
+    rig.runner.host.retirement_reader_ready.store(false, SeqCst);
+    rig.release().await;
+    assert_eq!(worker.one().await.unwrap(), None, "it isn't erased yet");
+    rig.runner.host.retirement_reader_ready.store(true, SeqCst);
+    rig.runner.runner.sweep().await;
+    assert!(rig
+        .runner
+        .runner
+        .session(&rig.session)
+        .unwrap()
+        .unwrap()
+        .expired_at
+        .is_some());
+
+    // The discard is owed durably: refusals that may pass and a restart only delay it.
+    for code in ["lease_acquiring", "trim_cut_reserved"] {
+        rig.door
+            .door
+            .refuse_next("session.discard", code, Value::Null);
+    }
+    assert_eq!(worker.one().await.unwrap(), Some(0));
+    assert_eq!(worker.one().await.unwrap(), Some(5_000));
+    drop((worker, producer));
+    rig.runner.restart();
+    let producer = rig.producer(naming, Some(rig.head()));
+    let worker = rig.worker(&producer);
+    rig.advance(5_000);
+    assert_eq!(worker.one().await.unwrap(), Some(0));
+    rig.advance(10_000);
+    assert_eq!(worker.one().await.unwrap(), Some(0));
+    assert_eq!(rig.discards(), vec![rig.container(); 3]);
+    let (floor, bytes) = rig.door.door.stream(&rig.container());
+    assert!(floor > 0 && bytes.is_empty());
+    assert_eq!(
+        worker.one().await.unwrap(),
+        None,
+        "nothing is owed any more"
+    );
+    assert!(rig.calls().is_empty(), "there is no agent to ask about");
+
+    // The name can be used again. The new session is streamed whole, behind the empty part.
+    streamed(&rig, FIRST_CHAT).await;
+    assert_eq!(rig.discards().len(), 3);
+    drop((worker, producer));
+    rig.runner.restart();
+    let producer = rig.producer(naming, None);
+    assert_eq!(rig.worker(&producer).one().await.unwrap(), None);
+}
+
+/// A refusal that passes only after hours doesn't end the attempts: nobody else would
+/// remove what the person deleted.
+#[tokio::test(start_paused = true)]
+async fn an_owed_discard_outlives_a_long_outage() {
+    let rig = Rig::asking(false, true, [], false).await;
+    let producer = rig.producer(crate::agent_data::STREAM_NAMING, None);
+    let worker = rig.worker(&producer);
+    rig.release().await;
+    for _ in 0..30 {
+        rig.door
+            .door
+            .refuse_next("session.discard", "unavailable", Value::Null);
+        assert_eq!(worker.one().await.unwrap(), Some(0));
+        rig.advance(MAX_BACKOFF_MS);
+    }
+    assert_eq!(worker.one().await.unwrap(), Some(0));
+    assert_eq!(rig.discards().len(), 31);
+    assert_eq!(worker.one().await.unwrap(), None);
 }
 
 async fn confirm(rig: &Rig, worker: &Worker) {

@@ -950,17 +950,6 @@ async fn session_retention_release_waits_for_run_and_reader_and_survives_a_resta
         errors::UNKNOWN_SESSION
     );
 
-    let mut backup_request = send("not an agent head", "backup");
-    backup_request["retention_policy"] = session_policy(json!("forever"), 0, true, false);
-    let backup_unsupported = f
-        .call(&binding, ops::SESSION_SEND, backup_request)
-        .await
-        .unwrap_err();
-    assert_eq!(backup_unsupported.code, errors::BACKUP_UNSUPPORTED);
-    assert_eq!(
-        backup_unsupported.detail.as_ref().unwrap()["reason"],
-        "message_bodies_not_backed_up"
-    );
     f.call(&binding, ops::SESSION_SEND, send("new incarnation", "new"))
         .await
         .unwrap();
@@ -1019,7 +1008,6 @@ async fn session_retention_release_waits_for_run_and_reader_and_survives_a_resta
             ("retention-conflict", json!(conflict)),
             ("session-released", json!(rejected)),
             ("scope-owner-mismatch", json!(not_owner)),
-            ("backup-unsupported", json!(backup_unsupported)),
         ] {
             record(name, &value);
         }
@@ -1075,7 +1063,7 @@ async fn session_retention_runner_policy_is_replaced_once_by_the_owner() {
 }
 
 #[tokio::test]
-async fn session_retention_backup_true_is_accepted_only_for_the_streamed_agent_head() {
+async fn session_retention_backup_true_is_accepted_for_a_streamed_agent_head() {
     let f = fixture();
     let mut binding = owner();
     let mut first = send("agent prompt", "first");

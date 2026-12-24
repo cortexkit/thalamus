@@ -56,7 +56,8 @@ pub struct Head {
     pub last_activity: u64,
 }
 
-/// The sessions to stream: every agent head the runner holds a record for.
+/// The sessions to stream: every one the runner holds a record for whose messages are
+/// backed up.
 #[async_trait::async_trait]
 pub trait Heads: Send + Sync {
     async fn heads(&self) -> Result<Vec<Head>, crate::Error>;
@@ -66,9 +67,9 @@ pub trait Heads: Send + Sync {
 /// the host a stream's header names.
 #[async_trait::async_trait]
 pub trait Hosts: Send + Sync {
-    /// The session's public `Session.Info`, encoded; `None` when the server holds no such
-    /// session or isn't running.
-    async fn session_info(&self, native: &str) -> Result<Option<Vec<u8>>, String>;
+    /// The session's public `Session.Info`, encoded, from the server whose state folder is
+    /// `server`; `None` when the server holds no such session or isn't running.
+    async fn session_info(&self, server: &str, native: &str) -> Result<Option<Vec<u8>>, String>;
     /// The version of the host `head` runs on, for the stream's header; `None` while an
     /// OpenCode 2 server's can't be read, since a restore compares it with the receiving
     /// server's. A file host whose version isn't known answers `unknown`.
@@ -212,6 +213,7 @@ struct MoveRequest {
 enum Request {
     Move(Box<MoveRequest>),
     Quiesce(String, tokio::sync::oneshot::Sender<bool>),
+    Resume(String),
 }
 
 struct MoveStream<'a> {
@@ -288,6 +290,12 @@ impl Cover {
             .await
             .map_err(|_| producer_gone())?;
         result.await.map_err(|_| producer_gone())
+    }
+
+    /// A session of the same name may be streamed again: the container is empty and the
+    /// earlier session's cursor is gone.
+    pub(super) async fn resume(&self, session: &str) {
+        let _ = self.0.send(Request::Resume(session.to_owned())).await;
     }
 }
 
@@ -699,6 +707,12 @@ impl Task {
                 }
                 let _ = reply.send(drained);
             }
+            Request::Resume(key) => {
+                self.fenced.remove(&key);
+                self.streams.remove(&key);
+                self.cursors.forget_message_bytes(&key);
+                self.swept = None;
+            }
         }
     }
 
@@ -952,7 +966,7 @@ impl Task {
         Ok(())
     }
 
-    /// Find new agent heads, and streams whose harness data grew.
+    /// Find new sessions to stream, and streams whose harness data grew.
     async fn sweep(&mut self) {
         let heads = match self.heads.heads().await {
             Ok(heads) => heads,
@@ -971,8 +985,19 @@ impl Task {
                 return;
             }
         };
+        // The container still holds an earlier session of the same name.
+        let owed = match super::discard::owed(&self.export_journal.0) {
+            Ok(keys) => keys,
+            Err(error) => {
+                tracing::warn!(target: "agent_streams", %error, "couldn't read the owed stream discards");
+                return;
+            }
+        };
         for head in heads {
-            if self.fenced.contains(&head.session_ref) || moving.contains(&head.session_ref) {
+            if self.fenced.contains(&head.session_ref)
+                || moving.contains(&head.session_ref)
+                || owed.contains(&head.session_ref)
+            {
                 continue;
             }
             match self.streams.get_mut(&head.session_ref) {
@@ -1457,11 +1482,13 @@ impl Task {
                 .map_err(|error| SourceError::Busy(error.to_string()))?
             }
             Source::Records {
-                database, native, ..
+                database,
+                native,
+                server,
             } => {
                 let info = self
                     .hosts
-                    .session_info(&native)
+                    .session_info(&server, &native)
                     .await
                     .map_err(SourceError::Busy)?
                     .ok_or_else(|| SourceError::Busy("the server holds no such session".into()))?;
@@ -1853,7 +1880,7 @@ impl Task {
     }
 }
 
-/// The runner's agent heads, read from its store. A session record is decoded again only
+/// The runner's backed-up sessions, read from its store. A session record is decoded again only
 /// when its row changed.
 pub(crate) struct RunnerHeads {
     store: Arc<SqliteStore>,
@@ -1866,6 +1893,8 @@ struct HeadCache {
     seen: HashMap<String, (i64, Option<Head>)>,
     #[cfg(any(test, feature = "test-seams"))]
     decode_thread: Option<std::thread::ThreadId>,
+    #[cfg(any(test, feature = "test-seams"))]
+    decodes: usize,
     #[cfg(any(test, feature = "test-seams"))]
     eviction_checks: usize,
 }
@@ -1918,7 +1947,10 @@ impl Heads for RunnerHeads {
                     }
                 }
                 #[cfg(any(test, feature = "test-seams"))]
-                cache.decode_thread.replace(std::thread::current().id());
+                {
+                    cache.decode_thread.replace(std::thread::current().id());
+                    cache.decodes += 1;
+                }
                 let head = match runner.session(&session_ref) {
                     Ok(Some(record)) => head_of(&session_ref, &record),
                     _ => None,
@@ -1933,7 +1965,7 @@ impl Heads for RunnerHeads {
 }
 
 pub fn head_of(session_ref: &str, record: &crate::runner::SessionRecord) -> Option<Head> {
-    if !super::is_agent_head(record) {
+    if !super::backs_up(record) {
         return None;
     }
     let (source, native) = Source::of(record.content.as_ref()?)?;
@@ -1954,7 +1986,7 @@ pub struct FileHosts(pub String);
 #[cfg(any(test, feature = "test-seams"))]
 #[async_trait::async_trait]
 impl Hosts for FileHosts {
-    async fn session_info(&self, _native: &str) -> Result<Option<Vec<u8>>, String> {
+    async fn session_info(&self, _server: &str, _native: &str) -> Result<Option<Vec<u8>>, String> {
         Ok(None)
     }
     async fn version(&self, _head: &Head) -> Option<String> {
@@ -1991,6 +2023,66 @@ mod head_discovery_tests {
             heads.cache.lock().unwrap().decode_thread.unwrap(),
             std::thread::current().id()
         );
+    }
+
+    /// Some hundred chats that ask for a backup and rest: a sweep decodes no record and asks
+    /// Engram nothing.
+    #[tokio::test]
+    async fn idle_chats_cost_a_sweep_no_decoding_and_no_door_call() {
+        use crate::agent_streams::stand_in::StandInDoor;
+        use crate::runner::{host::PI, stand_in, store::harness_content::ContentLocator};
+        use crate::test_assembly::StoreAssembly as _;
+        const CHATS: usize = 300;
+        let fixture = stand_in::fixture_for(PI);
+        let mut owner = stand_in::owner();
+        owner.identity = subc_protocol::BindIdentity::new(PI, "s1");
+        let start = serde_json::json!({"prompt":"hello", "send_id":"first",
+            "retention_policy":{"keep":"forever","archive_after_days":0,"backup":true,"request_dumps":false}});
+        fixture.call(&owner, "session.send", start).await.unwrap();
+        let reference = owner.session_ref().unwrap();
+        fixture.handover_finished(&reference).await;
+        let mut record = fixture.runner.session(&reference).unwrap().unwrap();
+        let store = crate::runner::store::Store::open(fixture.store.clone()).unwrap();
+        for chat in 0..CHATS {
+            let file = fixture._dir.path().join(format!("chat-{chat}.jsonl"));
+            std::fs::write(&file, format!("{{\"chat\":{chat}}}\n")).unwrap();
+            record.content = Some(ContentLocator::Pi {
+                file,
+                session: format!("native-{chat}"),
+            });
+            store
+                .write(&format!("{chat:032x}"), |tx| tx.put_session(&record, 1))
+                .unwrap();
+        }
+        let door = Arc::new(StandInDoor::uploading());
+        let heads = Arc::new(RunnerHeads::new(fixture.store.clone(), &fixture.runner));
+        let mut driver = Driver::new(Parts {
+            store: fixture.store.clone(),
+            door: door.clone(),
+            heads: heads.clone(),
+            hosts: Arc::new(FileHosts("1".into())),
+            // Every round sweeps.
+            pacing: Pacing {
+                sweep: Duration::ZERO,
+                ..Pacing::default()
+            },
+            naming: ContainerNaming::SessionRef,
+            restored: false,
+            stops: Arc::new(|_| {}),
+        })
+        .unwrap();
+        driver.settle().await;
+        for chat in 0..CHATS {
+            assert!(!door.stream(&format!("{chat:032x}")).1.is_empty());
+        }
+        let decoded = heads.cache.lock().unwrap().decodes;
+        assert!(decoded >= CHATS);
+        let asked = door.all_calls();
+        for _ in 0..5 {
+            assert!(!driver.round().await);
+        }
+        assert_eq!(heads.cache.lock().unwrap().decodes, decoded);
+        assert_eq!(door.all_calls(), asked);
     }
 
     #[tokio::test]
