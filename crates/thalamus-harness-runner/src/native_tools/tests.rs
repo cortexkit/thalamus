@@ -497,6 +497,19 @@ fn catalog_failure_log_lines_carry_no_provider_text() {
         detail: json!({"path": "/private/path"}),
     };
     assert_eq!(logged_outcome(&error), "provider_error code=refused");
+    let refused = |field: &str| Outcome::ProviderError {
+        code: "invalid_request".into(),
+        message: "free text".into(),
+        detail: json!({"field": field, "value": "anything"}),
+    };
+    assert_eq!(
+        logged_outcome(&refused("project_root")),
+        "provider_error code=invalid_request field=project_root"
+    );
+    assert_eq!(
+        logged_outcome(&refused("/Users/ada: not a name")),
+        "provider_error code=invalid_request"
+    );
     let unknown = Outcome::unknown(
         "provider_route_closed",
         json!({"cause": "route_closed", "extra": "private"}),

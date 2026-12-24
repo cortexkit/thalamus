@@ -112,16 +112,22 @@ impl Outcome {
 }
 
 /// What a catalog failure's log line says about an outcome: its kind, its code where it
-/// has one, the module an unavailable provider names, and for an unknown outcome the
-/// cause the route recorded, when that is a short identifier. Never a provider's
-/// message or the rest of its detail, which can carry anything the provider put there.
+/// has one, the module an unavailable provider names, the field a refusal names, and for an
+/// unknown outcome the cause the route recorded. A field and a cause only when they are
+/// short identifiers. Never a provider's message or the rest of its detail, which can carry
+/// anything the provider put there.
 fn logged_outcome(outcome: &Outcome) -> String {
     match outcome {
         Outcome::Completed { .. } => "completed".into(),
         Outcome::ProviderUnavailable { provider, .. } => {
             format!("provider_unavailable provider={provider}")
         }
-        Outcome::ProviderError { code, .. } => format!("provider_error code={code}"),
+        Outcome::ProviderError { code, detail, .. } => {
+            match detail["field"].as_str().filter(|field| identifier(field)) {
+                Some(field) => format!("provider_error code={code} field={field}"),
+                None => format!("provider_error code={code}"),
+            }
+        }
         Outcome::DeadlineExceeded => "deadline_exceeded".into(),
         Outcome::Cancelled => "cancelled".into(),
         Outcome::OutcomeUnknown { code, detail, .. } => {
@@ -1325,7 +1331,12 @@ async fn fetch_catalog_answer<T: serde::de::DeserializeOwned>(
                 preset: request.preset.clone().unwrap(),
             }
         }
-        Outcome::ProviderError { code, .. } if preserve_refusal => {
+        outcome @ Outcome::ProviderError { .. } if preserve_refusal => {
+            tracing::warn!(target: "runner", module = module_id, preset = request.preset.as_deref().unwrap_or("-"),
+                outcome = %logged_outcome(&outcome), "a tool catalog was refused");
+            let Outcome::ProviderError { code, .. } = outcome else {
+                unreachable!("matched above")
+            };
             OpenSessionError::NativeCatalogRefused {
                 module_id: module_id.into(),
                 code,
