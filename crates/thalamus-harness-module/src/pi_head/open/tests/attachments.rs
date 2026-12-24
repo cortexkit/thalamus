@@ -602,8 +602,7 @@ async fn real_pi_uploads_a_photo_to_the_model_and_reads_it_back() {
     );
     replies.insert("history-display".into(), history);
 
-    // Pi accepts empty text over RPC, but journals an empty text block. That does
-    // not meet media_only_send's requirement to store only the media parts.
+    // Pi alone would journal an empty text block for a photo without words.
     let before = captures(pi.port).len();
     let mark = pi.events.len();
     pi.rpc
@@ -643,10 +642,9 @@ async fn real_pi_uploads_a_photo_to_the_model_and_reads_it_back() {
         .rev()
         .find(|row| row["role"] == "user")
         .unwrap();
-    assert_eq!(
-        user["message"]["message"]["content"][0],
-        json!({"type":"text","text":""})
-    );
+    let content = user["message"]["message"]["content"].as_array().unwrap();
+    let kinds: Vec<_> = content.iter().map(|part| &part["type"]).collect();
+    assert_eq!(kinds, ["image"], "{user}");
     if let Some(out) = std::env::var_os("THALAMUS_PI_ATTACHMENTS_OUT") {
         std::fs::create_dir_all(&out).unwrap();
         for (name, reply) in replies {

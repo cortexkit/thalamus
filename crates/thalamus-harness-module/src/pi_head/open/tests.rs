@@ -594,6 +594,10 @@ pub(crate) fn runner(f: &Fixture) -> Arc<Runner> {
     f.endpoint.runner.clone()
 }
 
+pub(crate) fn store(f: &Fixture) -> Arc<cortexkit_store::SqliteStore> {
+    f.store.clone()
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) async fn journal_updated(f: &Fixture, session: &str) {
     head_request(&f.endpoint, session, shim_v4::PI_WROTE, json!({}))

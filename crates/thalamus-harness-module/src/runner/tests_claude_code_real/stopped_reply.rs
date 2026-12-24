@@ -76,9 +76,14 @@ async fn real_claude_code_leaves_a_stopped_answer_out_of_the_chat() {
         hold.notify_one();
         let usage = &status["usage"];
         if status["state"] != "cancelled"
-            || (&usage["steps"], &usage["stopped_steps"]) != (&json!(1), &json!(1))
+            || (&usage["steps"], &usage["stopped_steps"]) != (&json!(0), &json!(1))
         {
             failures.push(format!("{point}: the stopped run says {status}"));
+        }
+        // What the provider had sent is billed, so it is counted, also when Claude Code wrote
+        // nothing of it.
+        if usage["output_tokens"].is_u64() != (point != "started") {
+            failures.push(format!("{point}: the stopped run's words count as {usage}"));
         }
         // The second time in a chat of a new process, with the file read from its start.
         for (n, prompt) in [(3, "third question"), (4, "fourth question")] {

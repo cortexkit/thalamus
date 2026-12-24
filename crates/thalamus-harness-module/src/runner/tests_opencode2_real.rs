@@ -2725,7 +2725,12 @@ async fn real_opencode2_head_starts_without_a_turn_and_takes_its_first_send() {
     let binding = rig.binding("ses_corechosenhead0001");
     // The module serving OpenCode 2 describes what OpenCode 2 sessions get.
     let described = rig.call(&binding, "role.describe", json!({})).await;
-    assert_eq!(described, super::describe_opencode2());
+    let mut expected = super::describe_opencode2();
+    let version = binary_versions::executable_version(&rig.config.executable);
+    if thalamus_harness_opencode::host::sends_persistent_reasoning(&version) {
+        expected = super::with_persistent_reasoning(expected);
+    }
+    assert_eq!(described, expected);
     let head_plan = plan(&["prefrontal-core"]);
     let started = rig
         .call(
@@ -19071,6 +19076,11 @@ async fn real_opencode2_the_index_numbers_each_message_as_the_whole_read() {
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_pages_below_a_cut_are_the_whole_reads_after_the_fill() {
     let rig = Rig::start("real-opencode2-number-fill").await;
+    super::test_providers::attach_to_runner(
+        &rig.runner,
+        &rig.store,
+        &Arc::new(super::test_providers::Mc::default()),
+    );
     let binding = rig.binding("ses_numberfill0001");
     let prompts = [
         "First turn.",

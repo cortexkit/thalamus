@@ -151,7 +151,7 @@ type Answer = (
 
 /// The newest request's answer, for a stop that came before its first part was complete.
 /// Claude Code writes nothing of such an answer, but the provider bills it: what it reported
-/// is known from the gateway alone.
+/// and what streamed is known from the gateway alone.
 fn unwritten_answer(
     runner: &Runner,
     session: &Session,
@@ -182,7 +182,21 @@ fn unwritten_answer(
         stopped_gateway_usage: step.stopped_usage,
         ..Default::default()
     };
-    let message = as_message(&mid, json!({"role": "assistant", "content": []}));
+    let streamed: Vec<Value> = runner
+        .live_parts(&session.reference, &mid)
+        .into_iter()
+        .filter_map(|part| {
+            let text = &part["delta"];
+            Some(match part["type"].as_str()? {
+                "reasoning_delta" => json!({"type": "thinking", "thinking": text}),
+                "text_delta" => json!({"type": "text", "text": text}),
+                "tool_input_delta" => json!({"type": "tool_use", "id": part["tool_call_id"],
+                    "name": part["tool_name"], "input": text}),
+                _ => return None,
+            })
+        })
+        .collect();
+    let message = as_message(&mid, json!({"role": "assistant", "content": streamed}));
     Ok(Some((message, Some(facts), runner.dispatch_mark())))
 }
 

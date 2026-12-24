@@ -17,7 +17,6 @@ const HARNESSES: [(char, &str); 4] = [
     ('A', "antigravity"),
 ];
 
-const TO_BUILD: &str = "to be built";
 const WITH_THE_HOST: &str =
     "declared for a session or by a setting, so the module's own answer doesn't have it";
 const NOBODY_ASKS: &str = "nothing sends or reads it yet";

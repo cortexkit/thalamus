@@ -4664,6 +4664,11 @@ async fn real_claude_code_the_index_numbers_each_message_as_the_whole_read() {
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_pages_below_a_cut_are_the_whole_reads_after_the_fill() {
     let rig = Rig::start("real-claude-code-number-fill").await;
+    super::test_providers::attach_to_runner(
+        &rig.runner,
+        &rig.store,
+        &Arc::new(super::test_providers::Mc::default()),
+    );
     let binding = rig.binding("cc-number-fill");
     for (n, prompt) in ["call echo please", "call echo again"].iter().enumerate() {
         let mut send = json!({"prompt": format!("[[script:cc-echo]] {prompt}"),

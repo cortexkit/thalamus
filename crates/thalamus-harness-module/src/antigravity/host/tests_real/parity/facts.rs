@@ -228,7 +228,7 @@ fn shown(frames: &[Value], mid: &Value) -> String {
 }
 
 /// A reply streamed in far more pieces than any queue holds reaches a reader whole, and
-/// words of a reply that was stopped halfway are either stored or taken back.
+/// words of a reply that was stopped halfway stay with the reader without being stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_live_words_are_the_stored_words() {
@@ -342,10 +342,9 @@ async fn real_antigravity_live_words_are_the_stored_words() {
         json!({"form": "display"}),
     )
     .await;
-    let stored = rows
-        .iter()
-        .find(|row| row["mid"] == mid)
-        .map_or("", |row| row["row"]["text"].as_str().unwrap_or_default());
-    assert_eq!(shown(&frames[from..], &mid), stored);
+    // The unfinished answer of a stopped run is no message of the chat. A reader that watched
+    // it keeps its words and is told nothing.
+    assert!(rows.iter().all(|row| row["mid"] != mid), "{rows:?}");
+    assert_eq!(shown(&frames[from..], &mid), "Held partial response.");
     module.stop().await;
 }

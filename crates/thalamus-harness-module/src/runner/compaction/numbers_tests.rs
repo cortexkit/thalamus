@@ -711,6 +711,11 @@ async fn real_pi_pages_below_a_cut_are_the_whole_reads_after_the_fill() {
     let real = pi::start_real_pi(&f).await;
     let core = pi::head_binding(&real.session, "prefrontal-core");
     let runner = pi::runner(&f);
+    crate::runner::test_providers::attach_to_runner(
+        &runner,
+        &pi::store(&f),
+        &std::sync::Arc::new(crate::runner::test_providers::Mc::default()),
+    );
     let plan = pi::head_plan(false, false, false);
     let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
     pi::call_as(

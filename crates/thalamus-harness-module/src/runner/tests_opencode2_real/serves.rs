@@ -29,7 +29,7 @@ async fn real_opencode2_serves_uses_the_catalog_and_excludes_an_unsupported_driv
                     "wide": {"name": "Wide", "limit": {"context": 1_000_000, "output": 32_000}},
                     "unsupported": {
                         "name": "Unsupported", "limit": {"context": 32768, "output": 1024},
-                        "provider": {"npm": "@ai-sdk/anthropic"}
+                        "provider": {"npm": "@ai-sdk/google"}
                     }
                 }
             }}
@@ -86,7 +86,7 @@ async fn real_opencode2_serves_uses_the_catalog_and_excludes_an_unsupported_driv
     assert!(
         rows.iter().any(|row| row["providerID"] == "opencode-go"
             && row["id"] == "unsupported"
-            && row["package"] == "@opencode/ai/providers/anthropic"),
+            && row["package"] == "@opencode/ai/providers/google"),
         "{rows:?}"
     );
     // OpenCode merges its bundled catalog into the stand-in provider. Check the
@@ -99,7 +99,7 @@ async fn real_opencode2_serves_uses_the_catalog_and_excludes_an_unsupported_driv
                 return None;
             }
             let (_, driver) = row["package"].as_str().unwrap().rsplit_once('/').unwrap();
-            if matches!(driver, "anthropic" | "google" | "google-vertex") {
+            if matches!(driver, "google" | "google-vertex") {
                 return None;
             }
             Some(row["id"].as_str().unwrap())

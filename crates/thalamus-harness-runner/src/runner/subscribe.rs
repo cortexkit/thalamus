@@ -3135,6 +3135,20 @@ impl Runner {
         }
     }
 
+    /// The parts of message `mid` that streamed and aren't stored: for each, the last frame's
+    /// members with the whole text so far as `delta`, in the order of their positions.
+    pub fn live_parts(&self, session: &str, mid: &str) -> Vec<Value> {
+        let states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+        let parts = states.get(session).map(|state| &state.parts);
+        let mut parts: Vec<_> = parts
+            .into_iter()
+            .flatten()
+            .filter(|((message, _), _)| message == mid)
+            .collect();
+        parts.sort_by_key(|((_, key), _)| &key.1);
+        parts.into_iter().map(|(_, part)| part.clone()).collect()
+    }
+
     /// Forget the live words of message `mid`, or of the `live_id` it streams under, which
     /// never gets a stored copy. Subscribers hear nothing of it.
     pub(super) fn drop_display(&self, session: &str, mid: &str) {
