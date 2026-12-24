@@ -35,7 +35,7 @@ async fn a_chat_says_which_formats_it_needs_before_and_after_a_move() {
         for part in sealed["parts"].as_array().unwrap() {
             assert!(needed.contains_key(part["store"].as_str().unwrap()));
         }
-        let there = chat_at(&mut world, &rig, there, &moved.intent, &moved.view);
+        let there = chat_at(&world, &rig, there, &moved.intent, &moved.view);
         assert_eq!(head(&there).await["sealed_formats"], sealed["formats"]);
     }
 }

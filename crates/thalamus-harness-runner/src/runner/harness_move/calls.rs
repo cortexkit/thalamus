@@ -537,9 +537,15 @@ impl Runner {
                 )),
             },
         };
-        let sealed = match (sealed, self.sealed_formats(reference).await) {
-            (Some(sealed), Some(formats)) => Some(sealed.with_formats(formats)),
-            (sealed, _) => sealed,
+        let sealed = match sealed {
+            None => None,
+            // Without the names the coordinator couldn't tell whether the destination can read the
+            // chat, and would give the move up.
+            Some(sealed) => Some(sealed.with_formats(
+                self.sealed_formats(reference).await.ok_or_else(|| {
+                    Refusal::transient("the chat's sealed messages can't be read right now")
+                })?,
+            )),
         };
         let mut answer = FreezeAnswer::new(true, 0);
         answer.through = self.newest(reference).await?;

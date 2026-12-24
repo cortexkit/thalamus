@@ -1238,6 +1238,7 @@ async fn resume_cut_step(name: &str, with_compaction: bool) {
             | "2.1.355"
             | "2.1.356"
             | "2.1.357"
+            | "2.1.358"
     ) {
         use crate::claude_code::journal::{restart_continuation::CONTINUE, Journal};
         use crate::runner::store::harness_content::ContentLocator;

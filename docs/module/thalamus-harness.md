@@ -27,7 +27,7 @@ ck harness status
 It prints one line for each program, for example:
 
 ```text
-Claude Code 2.1.357: found on this computer
+Claude Code 2.1.358: found on this computer
 Antigravity: not installed. To install it, run `ck harness install antigravity`.
 ```
 
@@ -229,7 +229,7 @@ Without a section, each start of a process takes the first usable copy: the pers
 
 - **OpenCode 2:** 2.5.1 for new Linux deployments and rollback. 2.6.0 to 2.6.7 can be staged explicitly.
 - **Pi:** 1.11.0, with 1.10.0 for rollback. 1.9.1, 1.9.0, 1.8.0, 1.7.0, 1.6.1 and 1.6.0 are still accepted. Pi 1.11.0 needs Node 22.19 or newer.
-- **Claude Code:** the pin is 2.1.357, with 2.1.356 for rollback. A deployment can also name one of the older releases that this build lists, back to 2.1.330.
+- **Claude Code:** the pin is 2.1.358, with 2.1.357 for rollback. A deployment can also name one of the older releases that this build lists, back to 2.1.330.
 - **Antigravity:** a deployment names 1.6.1, or 1.5.32 or 1.5.29 for rollback.
 
 ### OpenCode 2

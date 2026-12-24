@@ -2718,7 +2718,7 @@ async fn model_limits_come_from_the_pinned_claude_codes_table_alone() {
         assert_eq!(limits(m.clone()).await, None);
         assert_eq!(host.model_route(&m, "/work").await.unwrap(), None);
     }
-    for version in ["2.1.354", "2.1.355", "2.1.356", "2.1.357"] {
+    for version in ["2.1.354", "2.1.355", "2.1.356", "2.1.357", "2.1.358"] {
         let (_dir, new) = self::host();
         new.version_checked.set(version).unwrap();
         for id in crate::claude_code::EFFORT_56_MODELS {

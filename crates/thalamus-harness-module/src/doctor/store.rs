@@ -128,11 +128,13 @@ pub(super) fn opencode_chats(path: &Path) -> bool {
         _ => {}
     }
     let read = || -> Result<bool, crate::Error> {
-        if sidecars(path)? {
+        // The data folder can lie behind a link, which SQLite is told not to follow.
+        let path = path.canonicalize()?;
+        if sidecars(&path)? {
             return Ok(true);
         }
         let connection = Connection::open_with_flags(
-            immutable_uri(path)?,
+            immutable_uri(&path)?,
             OpenFlags::SQLITE_OPEN_READ_ONLY
                 | OpenFlags::SQLITE_OPEN_URI
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,

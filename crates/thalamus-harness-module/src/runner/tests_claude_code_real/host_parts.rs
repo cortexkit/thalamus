@@ -342,7 +342,7 @@ async fn real_claude_code_marks_its_ask_for_visible_output_as_host_text() {
         "2.1.330" => NO_VISIBLE_OUTPUT.to_owned(),
         "2.1.331" | "2.1.332" | "2.1.335" | "2.1.336" | "2.1.337" | "2.1.341" | "2.1.346"
         | "2.1.347" | "2.1.348" | "2.1.349" | "2.1.350" | "2.1.351" | "2.1.352" | "2.1.353"
-        | "2.1.354" | "2.1.355" | "2.1.356" | "2.1.357" => {
+        | "2.1.354" | "2.1.355" | "2.1.356" | "2.1.357" | "2.1.358" => {
             format!("<system-reminder>\n{NO_VISIBLE_OUTPUT}\n</system-reminder>")
         }
         version => panic!("no visible-output wire expectation for {version}"),

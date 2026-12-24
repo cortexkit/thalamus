@@ -177,15 +177,15 @@ stand-in model. Each needs its pinned version:
   root, each test writes there the plugin's log, the account questions and answers, and
   the requests that ChatGPT's stand-in received.
 
-- **Claude Code 2.1.357:** `probes/claude-code-linux/fetch.sh <folder>`; set
+- **Claude Code 2.1.358:** `probes/claude-code-linux/fetch.sh <folder>`; set
   `THALAMUS_CLAUDE_CODE_BIN=<folder>/claude`. To run the two-binary resume tests,
-  also run `probes/claude-code-linux/fetch.sh <rollback-folder> 2.1.356` and set
+  also run `probes/claude-code-linux/fetch.sh <rollback-folder> 2.1.357` and set
   `THALAMUS_CC_MID_TURN_RESUME_BIN=<rollback-folder>/claude`. Tests that start on an
   earlier release resume on the release before it.
   For Windows x64, run `probes/claude-code-windows/fetch.sh download <bundle>`
   on a networked machine, then `probes/claude-code-windows/fetch.sh stage <bundle> <folder>`
   in Git Bash on Windows and set `THALAMUS_CLAUDE_CODE_BIN` to the absolute path of
-  `<folder>/claude.exe`. Pass `2.1.356` to both steps for rollback. Both steps verify
+  `<folder>/claude.exe`. Pass `2.1.357` to both steps for rollback. Both steps verify
   the archive's checksum; do not commit it.
 
 Run the ones covering a change to a host, its plugin or its extension. For example,

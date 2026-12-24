@@ -193,7 +193,7 @@ fn loading(received: u64) -> Value {
 }
 
 fn ready() -> Value {
-    json!({"state": "ready", "source": "thalamus", "version": "2.1.357"})
+    json!({"state": "ready", "source": "thalamus", "version": "2.1.358"})
 }
 
 fn nobody_to_ask() -> Value {
@@ -265,7 +265,7 @@ fn an_install_ends_with_the_version_and_zero() {
         text(&output.stdout),
         "Downloading Claude Code: 0 of 210 MB\n\
          Downloading Claude Code: 120 of 210 MB\n\
-         Claude Code 2.1.357 is installed.\n"
+         Claude Code 2.1.358 is installed.\n"
     );
     assert!(output.stderr.is_empty());
     assert_eq!(

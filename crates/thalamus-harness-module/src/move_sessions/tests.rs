@@ -917,6 +917,7 @@ async fn every_session_keyed_table_is_classified() {
                     | "harness_runner_stopped_step"
                     | "harness_runner_move_stream"
                     | "harness_runner_move_stream_id"
+                    | "harness_runner_journal_position"
                     | "harness_runner_stream_discard"
                     | "thalamus_block_order"
             ) {

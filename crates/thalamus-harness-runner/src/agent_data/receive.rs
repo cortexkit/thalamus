@@ -1357,7 +1357,7 @@ const PI_MOVE_VERSIONS: &[&str] = &["1.7.0", "1.8.0", "1.9.0", "1.9.1", "1.10.0"
 const CLAUDE_MOVE_VERSIONS: &[&str] = &[
     "2.1.332", "2.1.335", "2.1.336", "2.1.337", "2.1.341", "2.1.346", "2.1.347", "2.1.348",
     "2.1.349", "2.1.350", "2.1.351", "2.1.352", "2.1.353", "2.1.354", "2.1.355", "2.1.356",
-    "2.1.357",
+    "2.1.357", "2.1.358",
 ];
 
 /// The Antigravity releases this build knows the steps of, oldest first. A chat of an older
@@ -1474,7 +1474,7 @@ pub(crate) fn check_format(
 #[test]
 fn claude_default_and_rollback_journal_formats_require_exact_matches() {
     let fallbacks = crate::test_assembly::TEST_MOVE_FALLBACKS;
-    for (running, other) in [("2.1.357", "2.1.356"), ("2.1.356", "2.1.357")] {
+    for (running, other) in [("2.1.358", "2.1.357"), ("2.1.357", "2.1.358")] {
         let local = format!("claude-code/{running}/1");
         let foreign = format!("claude-code/{other}/1");
         assert_eq!(

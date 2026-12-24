@@ -91,7 +91,7 @@ fn loading(received: u64) -> Value {
 }
 
 fn ready(source: &str) -> Value {
-    json!({"state": "ready", "source": source, "version": "2.1.357", "path": "/p/claude"})
+    json!({"state": "ready", "source": source, "version": "2.1.358", "path": "/p/claude"})
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -223,7 +223,7 @@ async fn status_says_where_each_program_comes_from_and_how_to_get_a_missing_one(
     assert_eq!(shown.code, 0);
     assert_eq!(
         shown.out,
-        "Claude Code 2.1.357: found on this computer\n\
+        "Claude Code 2.1.358: found on this computer\n\
          Antigravity: not installed. To install it, run `ck harness install antigravity`.\n\
          OpenCode: not installed. To install it, run `ck harness install opencode`.\n\
          Pi: found on this computer, named in CortexKit's settings\n"
@@ -232,7 +232,7 @@ async fn status_says_where_each_program_comes_from_and_how_to_get_a_missing_one(
     for (row, expected) in [
         (
             ready("thalamus"),
-            "Claude Code 2.1.357: installed by CortexKit",
+            "Claude Code 2.1.358: installed by CortexKit",
         ),
         (
             loading(34_000_000),
@@ -264,7 +264,7 @@ async fn an_install_shows_its_progress_and_ends_with_the_version() {
          Downloading Claude Code: 60 of 210 MB\n\
          Downloading Claude Code: 160 of 210 MB\n\
          Unpacking and checking Claude Code\n\
-         Claude Code 2.1.357 is installed.\n"
+         Claude Code 2.1.358 is installed.\n"
     );
     assert_eq!(plain.err, "");
 
@@ -276,7 +276,7 @@ async fn an_install_shows_its_progress_and_ends_with_the_version() {
         .starts_with("\rDownloading Claude Code: 0 of 210 MB\rDownloading Claude Code: 34 of"));
     assert!(terminal
         .out
-        .ends_with("\rClaude Code 2.1.357 is installed.\n"));
+        .ends_with("\rClaude Code 2.1.358 is installed.\n"));
 }
 
 /// The daemon may ask for a password in this terminal until the module answers.
@@ -300,7 +300,7 @@ async fn a_program_that_is_there_is_not_installed_again() {
     let there = ran(INSTALL_CLAUDE, How::Plain, [reply(ready("person"))], None).await;
     assert_eq!(
         (there.code, &*there.out),
-        (0, "Claude Code 2.1.357 is already installed.\n")
+        (0, "Claude Code 2.1.358 is already installed.\n")
     );
     assert_eq!(there.methods(), [INSTALL]);
 }
@@ -439,12 +439,12 @@ async fn remove_tells_the_copy_of_cortexkit_from_the_persons_own() {
         (
             "thalamus",
             ready("person"),
-            "CortexKit's own copy was removed. Claude Code 2.1.357 stays: CortexKit didn't install that copy.\n",
+            "CortexKit's own copy was removed. Claude Code 2.1.358 stays: CortexKit didn't install that copy.\n",
         ),
         (
             "person",
             ready("person"),
-            "Claude Code 2.1.357 stays: CortexKit didn't install that copy. CortexKit has no copy of its own now.\n",
+            "Claude Code 2.1.358 stays: CortexKit didn't install that copy. CortexKit has no copy of its own now.\n",
         ),
     ] {
         let removed = ran(
