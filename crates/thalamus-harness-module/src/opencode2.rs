@@ -1388,7 +1388,7 @@ impl Opencode2Host {
             .unwrap_or_else(|p| p.into_inner());
         let mut failures: Vec<_> = outcomes
             .iter()
-            .filter(|outcome| !outcome.signed_in)
+            .filter(|outcome| !outcome.signed_in())
             .map(|outcome| {
                 format!(
                     "auth plugin {} failed to sign in ({}, {}) on the OpenCode 2 server",
@@ -2935,7 +2935,7 @@ impl Opencode2Host {
         let families = vault
             .and_then(crate::vault_relay::HostVault::relay)
             .map(|relay| (relay, auth_plugins::relay_plugins(&base)));
-        // The standalone logins run before the holder exists. Their token stops working
+        // The logins run on a server of their own before the holder exists. Its token stops working
         // when preparation ends, and is never passed on to the held server.
         let login_grant = if !host.logins.is_empty() {
             families.as_ref().map(|(relay, plugins)| {

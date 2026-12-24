@@ -31,7 +31,13 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod convert;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod logins;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod private_server;
 mod session_dir;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+use logins::login;
 pub use session_dir::session_directory;
 #[cfg(all(test, target_os = "linux"))]
 mod logging;
@@ -164,9 +170,10 @@ pub struct HostConfig {
     /// Entries written into a fresh host's own `auth.json` (OpenCode's login file), so
     /// a provider an auth plugin serves counts as logged in. An existing file is kept.
     pub auth: serde_json::Map<String, serde_json::Value>,
-    /// Logins run once, before a fresh host first starts, with OpenCode's own
-    /// `auth login <provider> --method <method>`: an auth plugin's login method that needs
-    /// no browser or prompt stores the provider's login in OpenCode's own format.
+    /// Logins run once, before a fresh host first starts, on an OpenCode server of their own:
+    /// an auth plugin's login method that needs no browser or prompt stores the provider's
+    /// login in OpenCode's own format, as `opencode auth login <provider> --method <method>`
+    /// does.
     pub logins: Vec<Login>,
 }
 
@@ -180,20 +187,66 @@ pub struct Login {
     pub plugin: Option<String>,
 }
 
-/// A finished unattended login. Failure codes never contain the command's output.
+/// A finished unattended login.
 #[derive(Clone, Debug)]
 pub struct LoginOutcome {
     pub provider: String,
     pub method: String,
     pub plugin: Option<String>,
-    pub signed_in: bool,
-    pub reason: Option<&'static str>,
-    pub exit_status: Option<i32>,
+    /// Why it didn't sign in, or `None` when it did.
+    pub failure: Option<LoginFailure>,
 }
 
-/// How long one unattended login may take before the launch is refused.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-const LOGIN_DEADLINE: Duration = Duration::from_secs(60);
+impl LoginOutcome {
+    pub fn signed_in(&self) -> bool {
+        self.failure.is_none()
+    }
+}
+
+/// Why a login failed. The plugin's own words are never told: they can quote a credential.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginFailure {
+    /// The server for the logins couldn't be started, or ended before it was ready.
+    ServerStartFailed,
+    /// The server, or a plugin in it, wasn't ready in time.
+    ServerStartTimedOut,
+    /// The server ended by itself during this login or an earlier one.
+    ServerEnded,
+    /// The server runs, but gave no usable answer.
+    ServerNoAnswer,
+    /// No plugin offers a sign-in to this provider.
+    ProviderMissing,
+    /// The provider has no such method.
+    MethodMissing,
+    /// The method asks a person for a key or a code, or runs a command that does.
+    NeedsPerson,
+    /// The plugin refused to begin the login.
+    Refused,
+    /// The plugin began the login, and it failed.
+    Failed,
+    /// OpenCode gave the login up as too old.
+    Expired,
+    TimedOut,
+}
+
+impl LoginFailure {
+    /// The name in the log.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::ServerStartFailed => "server_start_failed",
+            Self::ServerStartTimedOut => "server_start_timed_out",
+            Self::ServerEnded => "server_ended",
+            Self::ServerNoAnswer => "server_no_answer",
+            Self::ProviderMissing => "provider_missing",
+            Self::MethodMissing => "method_missing",
+            Self::NeedsPerson => "login_needs_person",
+            Self::Refused => "login_refused",
+            Self::Failed => "login_failed",
+            Self::Expired => "login_expired",
+            Self::TimedOut => "login_timed_out",
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct BridgeLaunch {
@@ -920,176 +973,8 @@ where
 /// when the host next launches. Only recorded successes are skipped.
 const LOGINS_DONE: &str = "logins-done.json";
 
-/// Run the `config.logins` that haven't succeeded in this host's folder yet, with
-/// OpenCode's `auth login` under the host's private roots. The command loads only the
-/// host's own plugins ([`host_plugin_entries`]: the vault accessor, when the host has one,
-/// then the auth plugins), so the login method comes from the auth plugin and nothing
-/// else; each login must exit 0 within [`LOGIN_DEADLINE`], and is recorded once it has.
-///
-/// A nonzero exit or timeout is recorded and does not stop the remaining logins.
-/// An error preparing or running a command, or reading or persisting the login
-/// files, can still refuse the launch.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn login(
-    executable: &Path,
-    state_dir: &Path,
-    config: &HostConfig,
-    version: &str,
-    outcomes: &mut Vec<LoginOutcome>,
-    stop: Option<&tokio::sync::watch::Receiver<()>>,
-) -> Result<(), HostError> {
-    check_preparation_stop(stop)?;
-    // Earlier launchers wrote unredacted child output here, including on interrupted starts.
-    match fs::remove_file(state_dir.join("login-output.txt")) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    if config.logins.is_empty() {
-        return Ok(());
-    }
-    let done_file = state_dir.join(LOGINS_DONE);
-    let mut done: Vec<(String, String)> = match fs::read(&done_file) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|e| HostError::Health(format!("{LOGINS_DONE} is unreadable: {e}")))?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(error.into()),
-    };
-    for each in &config.logins {
-        if done
-            .iter()
-            .any(|(provider, method)| provider == &each.provider && method == &each.method)
-        {
-            outcomes.push(LoginOutcome {
-                provider: each.provider.clone(),
-                method: each.method.clone(),
-                plugin: each.plugin.clone(),
-                signed_in: true,
-                reason: None,
-                exit_status: None,
-            });
-        }
-    }
-    let pending: Vec<&Login> = config
-        .logins
-        .iter()
-        .filter(|each| {
-            !done
-                .iter()
-                .any(|(provider, method)| *provider == each.provider && *method == each.method)
-        })
-        .collect();
-    if pending.is_empty() {
-        return Ok(());
-    }
-    let plugins = host_plugin_entries(config)?;
-    let login_config = state_dir.join("login-opencode.json");
-    // Files these logins write are new each time: one an interrupted start left behind
-    // is removed first, since they are created only if absent.
-    let _ = fs::remove_file(&login_config);
-    let mut file = private_file(&login_config)?;
-    let mut settings = serde_json::json!({"plugin": plugins});
-    disable_automations(&mut settings, version);
-    serde_json::to_writer(&mut file, &settings).map_err(|e| HostError::Health(e.to_string()))?;
-    file.sync_all()?;
-    drop(file);
-    for each in pending {
-        check_preparation_stop(stop)?;
-        // `--standalone`: the login runs on a private server that ends with the command.
-        // Without it, OpenCode 2 runs the login through its background service, starting
-        // one on a fixed port if none answers: that service outlives the login, keeps
-        // the database open, and keeps serving the plugins it started with, so a plugin
-        // added later can never log in.
-        let mut command = std::process::Command::new(executable);
-        command
-            .args([
-                "auth",
-                "login",
-                &each.provider,
-                "--method",
-                &each.method,
-                "--standalone",
-            ])
-            .current_dir(state_dir)
-            .env_clear()
-            .env("HOME", state_dir.join("home"))
-            .env("XDG_CONFIG_HOME", state_dir.join("config"))
-            .env("XDG_DATA_HOME", state_dir.join("data"))
-            .env("XDG_STATE_HOME", state_dir.join("state"))
-            .env("XDG_CACHE_HOME", state_dir.join("cache"))
-            .env("TMPDIR", state_dir.join("tmp"))
-            .env("OPENCODE_CONFIG", &login_config)
-            .env("OPENCODE_DISABLE_AUTOUPDATE", "true")
-            .env("OPENCODE_DISABLE_MODELS_FETCH", "true")
-            .stdin(Stdio::null())
-            // A plugin can print credentials, including ones fetched during login. We
-            // don't need command output to report the outcome, so never retain it.
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        seal_project_config(&mut command);
-        #[cfg(unix)]
-        command.env("PATH", "/usr/bin:/bin");
-        #[cfg(windows)]
-        {
-            command.envs(windows_private_environment(state_dir));
-            if let Some(root) = std::env::var_os("SystemRoot") {
-                command
-                    .env("SystemRoot", &root)
-                    .env("PATH", Path::new(&root).join("System32"));
-            }
-        }
-        plugin_environment(&mut command, config, version);
-        let mut child = command.spawn()?;
-        let started = std::time::Instant::now();
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break Some(status);
-            }
-            let cancelled = check_preparation_stop(stop);
-            if cancelled.is_err() || started.elapsed() > LOGIN_DEADLINE {
-                let _ = child.kill();
-                let _ = child.wait();
-                cancelled?;
-                break None;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
-        let outcome = LoginOutcome {
-            provider: each.provider.clone(),
-            method: each.method.clone(),
-            plugin: each.plugin.clone(),
-            signed_in: status.is_some_and(|status| status.success()),
-            reason: match status {
-                Some(status) if status.success() => None,
-                Some(_) => Some("login_exited"),
-                None => Some("login_timed_out"),
-            },
-            exit_status: status.and_then(|status| status.code()),
-        };
-        let reason = outcome.reason;
-        let exit_status = outcome.exit_status;
-        outcomes.push(outcome);
-        if let Some(reason) = reason {
-            tracing::warn!(target: "opencode-host", plugin = ?each.plugin,
-                provider = %each.provider, method = %each.method, reason, ?exit_status,
-                "auth plugin failed to sign in on the OpenCode 2 server");
-            continue;
-        }
-        done.push((each.provider.clone(), each.method.clone()));
-        let staged = state_dir.join(format!("{LOGINS_DONE}.new"));
-        let _ = fs::remove_file(&staged);
-        let mut file = private_file(&staged)?;
-        serde_json::to_writer(&mut file, &done).map_err(|e| HostError::Health(e.to_string()))?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&staged, &done_file)?;
-    }
-    fs::remove_file(&login_config)?;
-    Ok(())
-}
-
-/// Successful logins from an earlier start, without running a login command. An adopted
-/// server already used these credentials; unsuccessful attempts are deliberately not cached.
+/// Successful logins from an earlier start, without running a login. An adopted server
+/// already used these credentials; unsuccessful attempts are deliberately not cached.
 pub fn recorded_login_outcomes(state_dir: &Path) -> Vec<LoginOutcome> {
     let done: Vec<(String, String)> = fs::read(state_dir.join(LOGINS_DONE))
         .ok()
@@ -1102,9 +987,7 @@ pub fn recorded_login_outcomes(state_dir: &Path) -> Vec<LoginOutcome> {
             provider,
             method,
             plugin: None,
-            signed_in: true,
-            reason: None,
-            exit_status: None,
+            failure: None,
         })
         .collect()
 }

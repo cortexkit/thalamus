@@ -1,4 +1,5 @@
 use super::*;
+use crate::host::PASSWORD_VARIABLE;
 use std::sync::atomic::{AtomicBool, Ordering};
 use thalamus_harness::{
     process_identity::{read_identity, ProcessIdentity},
@@ -235,15 +236,4 @@ async fn a_conversion_ends_with_the_module() {
     });
     let process = fixture.process().await;
     owner_death::publish_and_park(&ready, &[process]);
-}
-
-#[test]
-fn the_port_is_read_from_a_complete_line_of_the_servers_own() {
-    let line = "server listening on http://127.0.0.1:";
-    assert_eq!(announced_port(format!("{line}40").as_bytes()), None);
-    assert_eq!(announced_port(format!("a {line}4000\n").as_bytes()), None);
-    assert_eq!(
-        announced_port(format!("noise\n{line}4000\nmore").as_bytes()),
-        Some(4000)
-    );
 }
