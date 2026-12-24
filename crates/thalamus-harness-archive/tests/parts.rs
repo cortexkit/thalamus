@@ -629,7 +629,9 @@ async fn model_runners_part_is_read_from_a_folder_that_cant_be_written() {
     assert_eq!(called.status, ToolStatus::Completed);
     assert_eq!(called.output.as_ref().unwrap().as_str(), "result 1");
     assert_eq!(called.attachments().len(), 1);
-    assert!(turn[2].closed.entry.parts.is_empty());
+    let results = &turn[2].closed.entry;
+    assert!(results.parts.is_empty());
+    assert_eq!(results.role, Role::User);
 
     assert_eq!(number_of(&reader, 7).await, (6, "1".into()));
     let found = reader.row_by_id("m9").await.unwrap().unwrap();

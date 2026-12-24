@@ -54,9 +54,11 @@ pub(crate) fn decode(
         ordinal,
         &facts.mid,
         match stored.message.role {
-            // The results stand on the calling message, so nothing of this one is served.
-            StoredRole::Assistant | StoredRole::Tool => Role::Assistant,
-            StoredRole::User => Role::User,
+            StoredRole::Assistant => Role::Assistant,
+            // The results stand on the calling message, so an entry that only holds results has
+            // no parts. Its role is the one that `broca_neutral::read_closed` gives it. The
+            // digest covers it, and a chat's prompt cache hangs on that: it must never change.
+            StoredRole::User | StoredRole::Tool => Role::User,
             StoredRole::System => Role::System,
         },
         written_at,
