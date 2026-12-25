@@ -110,6 +110,19 @@ pub(super) fn fact(
     fact
 }
 
+/// The `delivered` control event of a send that just landed on a tool result, as its receipt
+/// has it: it names the message holding the result only when that is stored already.
+pub(super) fn receipt_event(send: &SendRecord) -> Value {
+    let mut event = json!({"event": "delivered", "send_id": send.send_id});
+    if let Some(delivered) = &send.delivered {
+        event["as"] = json!(delivered.r#as);
+        if let Some(mid) = &delivered.r#ref {
+            event["ref"] = json!(mid);
+        }
+    }
+    event
+}
+
 /// The `notice_delivered` control event of a ride that just landed, as the event table
 /// stores typed events: the message and part holding its carrying result, never an entry
 /// of its own.

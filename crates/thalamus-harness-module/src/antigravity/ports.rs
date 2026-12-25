@@ -32,6 +32,10 @@ pub(crate) enum Upstream {
         addr: std::net::SocketAddr,
         synthetic_account: bool,
     },
+    /// Google's own addresses with a synthetic account, for a test whose proxy leads them to
+    /// the stand-in.
+    #[cfg(test)]
+    GoogleStandIn,
 }
 
 impl Upstream {
@@ -42,6 +46,8 @@ impl Upstream {
             Self::Loopback {
                 synthetic_account, ..
             } => *synthetic_account,
+            #[cfg(test)]
+            Self::GoogleStandIn => true,
         }
     }
 }
@@ -56,6 +62,8 @@ pub(crate) fn deps(
     let (tokens, vault) = vault_ports(synthetic_account, resolver)?;
     let forward: Arc<dyn Forward> = match upstream {
         Upstream::Google => Arc::new(NativeForward::new(tokens)?),
+        #[cfg(test)]
+        Upstream::GoogleStandIn => Arc::new(NativeForward::new(tokens)?),
         #[cfg(any(test, feature = "test-support"))]
         Upstream::Loopback { addr, .. } => Arc::new(NativeForward::loopback(tokens, addr)?),
     };

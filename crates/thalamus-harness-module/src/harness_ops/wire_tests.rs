@@ -129,6 +129,39 @@ fn claude() -> Value {
     json!({"harness":"claude-code"})
 }
 
+/// The desktop app opens every route under a name of its own. That name isn't a chat's.
+#[tokio::test]
+async fn an_app_of_the_person_that_names_itself_may_ask_and_a_chat_may_not() {
+    let daemon = Daemon::new();
+    let rig = Rig::for_wire(None);
+    let (_control, mut wire) = running(&daemon, &rig);
+    let app = json!({
+        "op":"route.bind", "route_channel":CHANNEL, "epoch":EPOCH, "principal":Principal::Direct,
+        "identity":{"harness":"alfonso-desktop","session":"alfonso-desktop-4711"},
+        "target":{"kind":"management_surface","module_id":MODULE_ID},
+    });
+    bind_as(&mut wire, app.clone()).await;
+    call(&mut wire, CALL, "harness.status", json!({})).await;
+    let status = answer(&mut wire, CALL, FrameType::Response).await;
+    assert!(status["result"]["harnesses"].is_array(), "{status}");
+    call(&mut wire, CALL, "harness.install", claude()).await;
+    question(&mut wire, "harness.install").await;
+
+    let scope = subc_protocol::scope::ScopeStamp::new(
+        Principal::Direct,
+        "a-chat",
+        1,
+        subc_protocol::scope::ScopeKind::Head,
+    );
+    let mut chat = app;
+    chat["scope"] = json!(scope);
+    bind_as(&mut wire, chat).await;
+    for operation in ["harness.status", "harness.install", "harness.remove"] {
+        call(&mut wire, CALL, operation, claude()).await;
+        refusal(&mut wire, CALL, "caller_forbidden").await;
+    }
+}
+
 #[test]
 fn harness_management_manifest_declares_queries_and_mutations() {
     let hello = json!(manifest(None));

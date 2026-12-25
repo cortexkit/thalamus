@@ -1,47 +1,33 @@
 //! The `post_tool` hooks of one tool call: the providers a plan names see the call's result
 //! before the model and before anything of it is written, and add to its text or, with the
-//! user's grant, replace it.
+//! user's grant, replace it. A hook that asked for it also sees the result's structured data,
+//! which is for programs and never reaches the model.
 //!
 //! A hook sees the result's whole text; the runner cuts what the hooks left to the model's
 //! limits (`native_tools::result_intake`). While a hook is asked, the result is held in memory
 //! only, and the caller holds no session lock and no store transaction.
 //!
-//! The hooks are those of the plan the call was sent under. They are written down with the
-//! call ([`CallHooks`]), so a result that comes after a restart passes the same ones.
+//! The hooks are those that the call's run started with. They are written down with the call
+//! ([`CallHooks`]), so a result that comes after a restart passes the same ones. Right before
+//! each of them is asked, the runner looks whether the latest accepted plan still has it.
+use super::in_force::{HookSet, RunHooks};
 use super::{covers, hook, StepItem, HOOK_CAP_MS};
 use crate::head_tools::CheckTime;
-use crate::native_tools::result_intake::hooked::HookedText;
+use crate::native_tools::result_intake::hooked::HookedReply;
 use crate::neutral::provider::Route;
 use crate::runner::daemon_upgrade::Upgrade;
 use crate::runner::store::post_tool::{Change, PostTool, Unavailable};
-use crate::runner::{Runner, SessionRecord};
-use cortexkit_role_llm_runner::errors::tool_result_reasons::POST_TOOL_UNAVAILABLE;
-use cortexkit_role_llm_runner::tool_result_limit::ResultCut;
+use crate::runner::Runner;
+use cortexkit_role_llm_runner::{capabilities, errors::tool_result_reasons::POST_TOOL_UNAVAILABLE};
 use cortexkit_role_step_transform_provider::{
     answer::{check_answer, check_post_tool_grant, HookAnswer},
     grant::UserGrant,
     hook::{HookCall, Subject},
-    subscription::{Hook, OnUnavailable, Op},
+    subscription::{hook_order, Hook, OnUnavailable, Op, Subscription},
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
-
-/// The most bytes that the `blocks` of one hook call may take as compact JSON (llm-runner
-/// §11.3.1, "The hook bound"): a request has to fit into a frame of the service.
-pub(crate) const HOOK_BLOCKS_MAX_BYTES: usize = 1_048_576;
-
-/// The `transform.hook` request of a `post_tool` hook. The role crate has no member for `cut`
-/// yet; once it does, its own [`HookCall`] replaces this type.
-#[derive(Serialize)]
-struct ResultHookCall<'a> {
-    #[serde(flatten)]
-    call: &'a HookCall,
-    /// What is missing from the end of `blocks`, only when the text was over
-    /// [`HOOK_BLOCKS_MAX_BYTES`].
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cut: Option<ResultCut>,
-}
 
 /// The hooks that a call's result passes, and what they are told about the call.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -52,6 +38,10 @@ pub struct CallHooks {
     /// The model's id for the call.
     tool_call_id: String,
     call_key: String,
+    /// The identity of the plan that the call was made under. Absent on a call recorded by a
+    /// build that didn't send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan_id: Option<String>,
     /// The plan's items with only their `post_tool` subscriptions for this tool.
     items: Vec<StepItem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -71,11 +61,11 @@ pub(crate) struct Called<'a> {
 }
 
 impl CallHooks {
-    /// The hooks that `session`'s plan names for the result of `call`, or `None` when it
-    /// names none.
-    pub(crate) fn of(session: &SessionRecord, call: Called<'_>) -> Option<Self> {
-        let items: Vec<StepItem> = session
-            .step_items
+    /// The hooks that `run` started with for the result of `call`, or `None` when it has none.
+    pub(crate) fn of(run: &RunHooks, call: Called<'_>) -> Option<Self> {
+        let set = &run.set;
+        let items: Vec<StepItem> = set
+            .items
             .iter()
             .filter_map(|item| {
                 let subscriptions = item.subscriptions.iter();
@@ -94,8 +84,9 @@ impl CallHooks {
             tool: call.tool.to_owned(),
             tool_call_id: call.tool_call_id.to_owned(),
             call_key: call.call_key.to_owned(),
-            grants: session
-                .user_grants
+            plan_id: run.plan_id.clone(),
+            grants: set
+                .grants
                 .iter()
                 .filter(|grant| {
                     items
@@ -111,101 +102,123 @@ impl CallHooks {
         })
     }
 
-    /// The same hooks for one call of the tool.
-    pub(crate) fn for_call(self, step_id: &str, tool_call_id: &str, call_key: &str) -> Self {
-        Self {
-            step_id: step_id.to_owned(),
-            tool_call_id: tool_call_id.to_owned(),
-            call_key: call_key.to_owned(),
-            ..self
-        }
-    }
-
     /// How long the hooks may take together, in milliseconds.
     pub(crate) fn budget_ms(&self) -> u64 {
         super::budget_ms(&self.items, &self.tool)
     }
 
-    /// Ask every hook about `text`, in plan order, each about what the one before left.
+    /// The subscriptions in the order in which they are asked: the plan's, with the providers
+    /// that may replace this tool's results last, so that nothing is added behind them unseen.
+    fn in_order(&self) -> impl Iterator<Item = (&StepItem, &Subscription)> {
+        let providers: Vec<&str> = self.items.iter().map(|item| &*item.provider).collect();
+        let order = hook_order(&providers, &Hook::PostTool, Some(&self.tool), &self.grants);
+        let items = order.into_iter().map(|index| &self.items[index]);
+        items.flat_map(|item| item.subscriptions.iter().map(move |asked| (item, asked)))
+    }
+
+    /// Ask every hook about `reply`, each about what the one before left. `sends_data` says
+    /// whether the session's harness declares `hook_structured`: only then does a hook that
+    /// reads structured data get it. `accepted` reads the hooks of the session's latest
+    /// accepted plan.
     /// Never returns once `stopping` says why a hook could not be asked.
     #[allow(clippy::too_many_arguments)]
     async fn run(
         &self,
-        text: &mut HookedText,
+        reply: &mut HookedReply,
         failed: bool,
         kind: ResultKind,
+        sends_data: bool,
         session: &str,
         route: impl Fn(&str) -> Option<Box<dyn Route>>,
         upgrade: &Upgrade,
+        accepted: impl Fn() -> Option<HookSet>,
         stopping: impl Fn() -> bool,
     ) -> (Verdict, PostTool) {
         let mut done = PostTool::default();
-        for item in &self.items {
-            for subscription in &item.subscriptions {
-                let started = std::time::Instant::now();
-                let mut answer = None;
-                let mut subject = None;
-                if text.fit(HOOK_BLOCKS_MAX_BYTES) {
-                    let asked = subject.insert(Subject::PostTool {
-                        step_id: self.step_id.clone(),
-                        tool: self.tool.clone(),
-                        tool_call_id: self.tool_call_id.clone(),
-                        call_key: Some(self.call_key.clone()),
-                        blocks: text.blocks(),
-                        is_error: failed,
-                    });
-                    let call = HookCall::new(asked.clone())
-                        .with_item(item.preset.clone(), item.params.clone());
-                    let request = ResultHookCall {
-                        call: &call,
-                        cut: text.left_out(),
-                    };
-                    let budget = Duration::from_millis(subscription.budget_ms.min(HOOK_CAP_MS));
-                    if let Some(route) = route(&item.provider) {
-                        answer = hook(&*route, &request, budget, upgrade).await;
+        for (item, subscription) in self.in_order() {
+            let tool = Some(&*self.tool);
+            let left = match accepted() {
+                Some(accepted) => {
+                    match accepted.leaves(&item.provider, subscription, &self.grants, tool) {
+                        Some(left) => Some(left),
+                        // Taken away since the run started.
+                        None => continue,
                     }
                 }
+                // Nobody can say whether the module may still see the result.
+                None => None,
+            };
+            let started = std::time::Instant::now();
+            let mut answer = None;
+            let sent = left.as_ref().map(|left| {
+                let reads_data = sends_data && left.reads_structured;
+                reply.request(reads_data)
+            });
+            // Nothing of the result is for this hook.
+            if let Some(Ok(None)) = sent {
+                continue;
+            }
+            let sent = sent.and_then(Result::ok).flatten();
+            if let Some((left, sent)) = left.zip(sent) {
+                let subject = Subject::post_tool(
+                    &self.step_id,
+                    &self.tool,
+                    &self.tool_call_id,
+                    sent.blocks,
+                    failed,
+                )
+                .with_call_key(&self.call_key)
+                .with_cut(sent.cut)
+                .with_structured(sent.structured, sent.structured_omitted);
+                let mut request = HookCall::new(subject.clone())
+                    .with_item(item.preset.clone(), item.params.clone());
+                request.plan_id.clone_from(&self.plan_id);
+                let budget = Duration::from_millis(subscription.budget_ms.min(HOOK_CAP_MS));
+                if let Some(route) = route(&item.provider) {
+                    answer = hook(&*route, &request, budget, upgrade).await;
+                }
                 // An answer that isn't allowed counts as none.
-                let answer = answer.filter(|answer| {
-                    subject.as_ref().is_some_and(|subject| {
-                        let ops = self.result_ops.as_deref();
-                        check_answer(subject, &subscription.ops, ops, answer).is_ok()
-                            && check_post_tool_grant(subject, &item.provider, &self.grants, answer)
-                                .is_ok()
-                    })
-                });
-                tracing::info!(target: "runner", provider = %item.provider, session,
-                    call_key = %self.call_key,
-                    answered = answer.as_ref().map_or("unavailable", |answer| answer.name()),
-                    elapsed_ms = started.elapsed().as_millis() as u64, "post_tool hook called");
-                match answer {
-                    Some(HookAnswer::Ops { ops }) => {
-                        text.apply(&ops);
-                        done.changes.extend(ops.iter().map(|op| Change {
-                            module: item.provider.clone(),
-                            op: String::from(op.op()),
-                            note: note(op),
-                        }));
-                    }
-                    Some(_) => {}
-                    None if stopping() => {
-                        // Nobody refused or missed anything: this module goes away. The result
-                        // counts as not come, so nothing of it is written, and the next module
-                        // asks the provider for it again, or ends the call as one whose reply
-                        // was lost.
-                        tracing::info!(target: "runner", session, call_key = %self.call_key,
-                            "a result's hooks could not be asked because the module is stopping");
-                        std::future::pending::<()>().await;
-                    }
-                    None => {
-                        let withheld = subscription.on_unavailable == OnUnavailable::Refuse;
-                        done.unavailable.push(Unavailable {
-                            module: item.provider.clone(),
-                            withheld,
-                        });
-                        if withheld {
-                            return (Verdict::Withheld(kind.withheld_by(&item.provider)), done);
+                answer = answer.filter(|answer| {
+                    let ops = self.result_ops.as_deref();
+                    check_answer(&subject, &left.ops, ops, answer).is_ok()
+                        && check_post_tool_grant(&subject, &item.provider, &left.grants, answer)
+                            .is_ok()
+                        && match answer {
+                            HookAnswer::Ops { ops } => reply.apply(ops).is_ok(),
+                            _ => true,
                         }
+                });
+            }
+            tracing::info!(target: "runner", provider = %item.provider, session,
+                call_key = %self.call_key,
+                answered = answer.as_ref().map_or("unavailable", |answer| answer.name()),
+                elapsed_ms = started.elapsed().as_millis() as u64, "post_tool hook called");
+            match answer {
+                Some(HookAnswer::Ops { ops }) => {
+                    done.changes.extend(ops.iter().map(|op| Change {
+                        module: item.provider.clone(),
+                        op: String::from(op.op()),
+                        note: note(op),
+                    }));
+                }
+                Some(_) => {}
+                None if stopping() => {
+                    // Nobody refused or missed anything: this module goes away. The result
+                    // counts as not come, so nothing of it is written, and the next module
+                    // asks the provider for it again, or ends the call as one whose reply
+                    // was lost.
+                    tracing::info!(target: "runner", session, call_key = %self.call_key,
+                        "a result's hooks could not be asked because the module is stopping");
+                    std::future::pending::<()>().await;
+                }
+                None => {
+                    let withheld = subscription.on_unavailable == OnUnavailable::Refuse;
+                    done.unavailable.push(Unavailable {
+                        module: item.provider.clone(),
+                        withheld,
+                    });
+                    if withheld {
+                        return (Verdict::Withheld(kind.withheld_by(&item.provider)), done);
                     }
                 }
             }
@@ -219,7 +232,8 @@ fn note(operation: &cortexkit_role_step_transform_provider::answer::Operation) -
     match operation {
         Operation::Prepend { note, .. }
         | Operation::Append { note, .. }
-        | Operation::Replace { note, .. } => note.clone(),
+        | Operation::Replace { note, .. }
+        | Operation::ReplaceStructured { note, .. } => note.clone(),
         _ => None,
     }
 }
@@ -321,11 +335,11 @@ impl ResultHooks {
         }
     }
 
-    /// Ask the hooks about `text`. Answers what they decided and what the call's record says
+    /// Ask the hooks about `reply`. Answers what they decided and what the call's record says
     /// about them.
     pub(crate) async fn ask(
         &self,
-        text: &mut HookedText,
+        reply: &mut HookedReply,
         failed: bool,
         kind: ResultKind,
     ) -> (Verdict, Option<PostTool>) {
@@ -340,6 +354,9 @@ impl ResultHooks {
         };
         let _out = bound.clock.as_ref().map(CheckTime::begin);
         let session = runner.session(&bound.reference).ok().flatten();
+        let sends_data = session.as_ref().is_some_and(|session| {
+            crate::runner::declares_group(&session.harness, capabilities::HOOK_STRUCTURED)
+        });
         let routes = session.as_ref().map(|session| {
             runner.hook_routes(
                 &session.harness,
@@ -350,12 +367,14 @@ impl ResultHooks {
         let (verdict, done) = bound
             .hooks
             .run(
-                text,
+                reply,
                 failed,
                 kind,
+                sends_data,
                 &bound.reference,
                 |provider| routes.as_ref()?(provider),
                 &runner.daemon_upgrade,
+                || runner.accepted_hooks(&bound.reference),
                 || {
                     runner.daemon_upgrade.stopping()
                         || runner.daemon_shutdown_fenced()

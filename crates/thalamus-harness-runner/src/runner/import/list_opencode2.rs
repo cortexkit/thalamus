@@ -2,7 +2,10 @@ use super::{
     clean_title, nonnegative_integer, opencode1, source_root, text_content, Code, Cursor, Page,
     Session, State, Subagent, Unsupported,
 };
-use crate::{host_db, runner::host::ServerRole};
+use crate::{
+    host_db,
+    runner::{host::ServerRole, import::marked_message},
+};
 use rusqlite::OptionalExtension;
 use serde_json::Value;
 use std::io::ErrorKind;
@@ -104,24 +107,53 @@ pub const PAGE_QUERY: &str = "
     ) AS page ORDER BY time_updated DESC, id";
 
 const FIRST_USER_QUERY: &str = "
-    SELECT id, data FROM session_message INDEXED BY session_message_session_type_seq_idx
+    SELECT id, data, seq FROM session_message INDEXED BY session_message_session_type_seq_idx
     WHERE session_id = ?1 AND type = 'user' ORDER BY seq LIMIT 1";
 
 pub const USER_TEXT_PARTS_QUERY: &str = "
     SELECT data FROM session_part
     WHERE session_id = ?1 AND message_id = ?2 AND type = 'text' ORDER BY ordinal";
 
+const COMPACTIONS_QUERY: &str = "
+    SELECT id, data, seq FROM session_message INDEXED BY session_message_session_type_seq_idx
+    WHERE session_id = ?1 AND type = 'compaction' ORDER BY seq";
+
+/// The person's messages that the store has as compactions, because the Magic Context plugin
+/// had marked them: `data` and place of each. An import takes them in as the person's again.
+fn marked_messages(
+    conn: &rusqlite::Connection,
+    session: &str,
+) -> rusqlite::Result<Vec<(String, i64)>> {
+    let mut query = conn.prepare_cached(COMPACTIONS_QUERY)?;
+    let mut rows = query.query([session])?;
+    let mut found = Vec::new();
+    while let Some(row) = rows.next()? {
+        let (id, data): (String, String) = (row.get(0)?, row.get(1)?);
+        if let Some(original) = marked_message::original(conn, session, &id, &data)? {
+            found.push((original, row.get(2)?));
+        }
+    }
+    Ok(found)
+}
+
+/// `marked` is the first of the chat's [`marked_messages`].
 pub(super) fn first_user_text(
     conn: &rusqlite::Connection,
     session: &str,
+    marked: Option<(String, i64)>,
 ) -> rusqlite::Result<Option<String>> {
     let first = conn
         .prepare_cached(FIRST_USER_QUERY)?
         .query_row([session], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                (row.get::<_, String>(1)?, row.get::<_, i64>(2)?),
+            ))
         })
         .optional()?;
-    let Some((id, data)) = first else {
+    let marked = marked.map(|marked| (String::new(), marked));
+    let first = first.into_iter().chain(marked).min_by_key(|row| row.1 .1);
+    let Some((id, (data, _))) = first else {
         return Ok(None);
     };
     // User prompts normally store text directly; content arrays can also be split into parts.
@@ -184,6 +216,7 @@ fn sessions(
         [],
         |r| r.get(0),
     )?;
+    let has_old_tables = marked_message::has_old_tables(&tx)?;
     // The extra row only signals another page; it does not need a title or classification.
     for row in rows.iter_mut().take(usize::from(limit)) {
         if candidate_family(row.writer_version.as_deref()).is_none() {
@@ -193,8 +226,14 @@ fn sessions(
                 row.refuse(reason);
             }
         }
+        let marked = if has_old_tables {
+            marked_messages(&tx, &row.session)?
+        } else {
+            Vec::new()
+        };
+        row.message_count += marked.len() as u64;
         if row.title.is_empty() {
-            row.title = first_user_text(&tx, &row.session)?
+            row.title = first_user_text(&tx, &row.session, marked.into_iter().next())?
                 .as_deref()
                 .and_then(clean_title)
                 .unwrap_or_default();

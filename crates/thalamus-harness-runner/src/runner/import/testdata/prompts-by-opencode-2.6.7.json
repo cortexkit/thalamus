@@ -1,0 +1,21 @@
+{
+  "a file of a server": "{\"text\":\"On @today\",\"files\":[{\"data\":\"VG9kYXk=\",\"mime\":\"text/plain\",\"source\":{\"type\":\"uri\",\"uri\":\"notes://today\"},\"name\":\"today.txt\",\"mention\":{\"text\":\"@today\",\"start\":2,\"end\":8}}],\"time\":{\"created\":1790000000601}}",
+  "a file without contents": "{\"text\":\"Nothing here\",\"time\":{\"created\":1790000001401}}",
+  "a picture alone": "{\"text\":\"\",\"files\":[{\"data\":\"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jA1sAAAAASUVORK5CYII=\",\"mime\":\"image/png\",\"source\":{\"type\":\"inline\"}}],\"time\":{\"created\":1790000000301}}",
+  "a picture and its place": "{\"text\":\"See [Image 1]\",\"files\":[{\"data\":\"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jA1sAAAAASUVORK5CYII=\",\"mime\":\"image/png\",\"source\":{\"type\":\"inline\"},\"name\":\"pixel.png\",\"mention\":{\"text\":\"[Image 1]\",\"start\":4,\"end\":13}}],\"time\":{\"created\":1790000000201}}",
+  "agents": "{\"text\":\"@review and plan\",\"agents\":[{\"name\":\"review\",\"mention\":{\"text\":\"@review\",\"start\":0,\"end\":7}},{\"name\":\"plan\"}],\"time\":{\"created\":1790000000701}}",
+  "an agent alone": "{\"text\":\"\",\"agents\":[{\"name\":\"review\"}],\"time\":{\"created\":1790000000801}}",
+  "blanks": "{\"text\":\" \\n\",\"time\":{\"created\":1790000001601}}",
+  "files that lie elsewhere": "{\"text\":\"Before\\n\\n[Attachment unavailable after migration: notes.md (text/markdown)]\\n\\n[Attachment unavailable after migration: https://example.com/a.pdf (application/pdf)]\\n\\n[Attachment unavailable after migration: notes://today (text/plain)]\\n\\n[Attachment unavailable after migration:  (text/plain)]\\n\\n[Attachment unavailable after migration: lib.rs (text/x-rust)]\\n\\n[Attachment unavailable after migration: DATA:image/png;base64,AAAA (image/png)]\\n\\nAfter\",\"time\":{\"created\":1790000000501}}",
+  "files written in their address": "{\"text\":\"\",\"files\":[{\"data\":\"YSBiw6ksYyU=\",\"mime\":\"text/plain\",\"source\":{\"type\":\"inline\"}},{\"data\":\"aGk=\",\"mime\":\"text/plain\",\"source\":{\"type\":\"inline\"},\"name\":\"hi.txt\"},{\"data\":\"\",\"mime\":\"text/plain\",\"source\":{\"type\":\"inline\"}}],\"time\":{\"created\":1790000000401}}",
+  "letters that JSON writes in several ways": "{\"text\":\"\\\"q\\\" \\\\ / \\u0001 \\b\\f\\t   é 😀 </b>\",\"time\":{\"created\":1790000001201}}",
+  "nothing": "{\"text\":\"\",\"time\":{\"created\":1790000001901}}",
+  "nothing that is sent": "{\"text\":\"\",\"time\":{\"created\":1790000001701}}",
+  "one text": "{\"text\":\"Which roses need water?\",\"time\":{\"created\":1790000000001}}",
+  "only a file without contents": "{\"text\":\"\",\"time\":{\"created\":1790000001501}}",
+  "other forms of base64": "{\"text\":\"\",\"files\":[{\"data\":\"+/+/\",\"mime\":\"image/png\",\"source\":{\"type\":\"inline\"}},{\"data\":\"aGk=\",\"mime\":\"image/png\",\"source\":{\"type\":\"inline\"}},{\"data\":\"aGk=\",\"mime\":\"image/png\",\"source\":{\"type\":\"inline\"}},{\"data\":\"aGk=\",\"mime\":\"image/png\",\"source\":{\"type\":\"inline\"}},{\"data\":\"aGka\",\"mime\":\"image/png\",\"source\":{\"type\":\"inline\"}},{\"data\":\"aGk=\",\"mime\":\"image/png\",\"source\":{\"type\":\"inline\"}},{\"data\":\"\",\"mime\":\"image/png\",\"source\":{\"type\":\"inline\"}}],\"time\":{\"created\":1790000001001}}",
+  "parts by the order of their ids": "{\"text\":\"9\\n\\na\\n\\na_1\\n\\na-1\\n\\na10\\n\\nA2\\n\\na9\\n\\naa\\n\\naA\\n\\nAa\\n\\nab\\n\\nb\\n\\nB\\n\\nz\\n\\nZ\",\"time\":{\"created\":1790000000901}}",
+  "parts that can't be read": "{\"text\":\"Readable\",\"time\":{\"created\":1790000001101}}",
+  "texts of the person's and of OpenCode's": "{\"text\":\"First\\n\\n\\n\\nLast\\n\",\"time\":{\"created\":1790000000101}}",
+  "work for another agent": "{\"text\":\"Look into it\",\"time\":{\"created\":1790000001301}}"
+}
