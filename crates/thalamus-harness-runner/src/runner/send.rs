@@ -4069,10 +4069,11 @@ impl Runner {
         Ok(())
     }
 
-    /// The stop key of an interrupting send whose prompt hasn't been offered. The
-    /// tool and step routes already know the session's harness. Only hosts that both
-    /// wait on calls and declare interrupt delivery need a store read. The intent is
-    /// durable so a recovered call or step sees the same fence.
+    /// The stop key of an interrupting send whose stop isn't settled yet: its prompt hasn't
+    /// been offered. The tool and step routes already know the session's harness. Only
+    /// hosts that both fence the interrupted turn and declare interrupt delivery need a
+    /// store read. The intent is durable, so a call or step that comes after a module
+    /// restart is refused too.
     pub fn pending_interrupt(
         &self,
         reference: &str,
@@ -4081,7 +4082,7 @@ impl Runner {
         if !self
             .hosts
             .get(harness)
-            .is_some_and(|host| host.interrupt_waits_for_calls())
+            .is_some_and(|host| host.fences_interrupted_turn())
             || !super::declares_group(harness, groups::INTERRUPT)
         {
             return Ok(None);

@@ -648,7 +648,7 @@ impl HeadTools {
                 return Ok(self.answer_of_wait(&map_key, already, until).await);
             }
         };
-        if let Some(reply) = self.interrupt_tool_answer(reference) {
+        if let Some(reply) = self.stopped_before_sent(reference) {
             self.unclaim_keyed(&map_key, settled, &answer, Some(reply.clone()));
             return Ok(Some(reply));
         }
@@ -1097,16 +1097,6 @@ impl HeadTools {
             },
         );
         Ok((settled, answer, cancelled))
-    }
-
-    pub(super) fn keyed_answers_of(&self, reference: &str) -> Vec<watch::Receiver<Option<Value>>> {
-        self.keyed
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|((found, _), _)| found == reference)
-            .map(|(_, call)| call.answer.clone())
-            .collect()
     }
 
     /// Stop waiting on `answer` for the call `map_key` names.

@@ -461,7 +461,8 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_user_command_replies_are_private_to_the_owner_relay",
     "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_stream_resumes_strictly_after_a_read_head",
     "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_retention_expires_a_worker_and_does_not_expire_a_listed_head",
-    "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_interrupt_waits_for_a_running_tool_and_starts_its_own_turn",
+    "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_interrupt_takes_back_a_running_batch_and_starts_its_own_turn",
+    "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_stop_takes_back_a_running_batch",
     "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_interrupt_reconciles_a_waiting_steer",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_with_closed_stdin_retries_once_then_reads_not_delivered",
     # The same setup, with the module controlling the hosted Pi over Pi's RPC mode: a turn's

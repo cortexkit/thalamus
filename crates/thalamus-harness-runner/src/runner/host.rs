@@ -772,10 +772,11 @@ pub trait Host: std::any::Any + Send + Sync {
     fn interrupts_before_delivery(&self) -> bool {
         false
     }
-    /// Whether interrupt delivery waits for the session's running module calls before
-    /// stopping its turn. While the stop is pending, the module fences new calls and
-    /// the turn's next model request so neither can start ahead of the stop.
-    fn interrupt_waits_for_calls(&self) -> bool {
+    /// Whether the turn that an interrupting send stops can still ask the module for tool
+    /// calls and model requests until the host reports that it ended. The module refuses
+    /// both from when the send is recorded until its stop is settled, also across a module
+    /// restart in between, so nothing new of the stopped turn starts.
+    fn fences_interrupted_turn(&self) -> bool {
         false
     }
     /// Whether the session the runner keeps under `content` runs on a host a holder keeps

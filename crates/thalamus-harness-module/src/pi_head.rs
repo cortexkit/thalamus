@@ -490,7 +490,6 @@ pub struct PiHeadHost {
     /// again: a run starts, ends or is cancelled from what it sees.
     listener: std::sync::RwLock<Option<StateListener>>,
     retry_runner: std::sync::RwLock<std::sync::Weak<crate::runner::Runner>>,
-    interrupt_tools: std::sync::OnceLock<std::sync::Weak<crate::head_tools::HeadTools>>,
     /// The models the Pi of a head in each folder last listed, by folder: a send's model
     /// is checked against them while that Pi is starting again.
     models: Arc<Mutex<BTreeMap<String, ModelRoster>>>,
@@ -648,7 +647,6 @@ impl PiHeadHost {
             liveness: std::sync::RwLock::new(None),
             listener: std::sync::RwLock::new(None),
             retry_runner: Default::default(),
-            interrupt_tools: std::sync::OnceLock::new(),
             models: Arc::new(Mutex::new(BTreeMap::new())),
             catalog: Default::default(),
             replays_closed: Arc::default(),
@@ -721,10 +719,6 @@ impl PiHeadHost {
 
     pub fn set_liveness(&self, liveness: Arc<dyn open::Liveness>) {
         *self.liveness.write().unwrap() = Some(liveness);
-    }
-
-    pub(crate) fn set_interrupt_tools(&self, tools: &Arc<crate::head_tools::HeadTools>) {
-        let _ = self.interrupt_tools.set(Arc::downgrade(tools));
     }
 
     /// Let Pi's context hook unwind once the holder has written the abort. Pi 1.6.0's
@@ -2857,7 +2851,7 @@ impl Host for PiHeadHost {
         self.holder_managed(content) && self.held_identity(content).is_some()
     }
 
-    fn interrupt_waits_for_calls(&self) -> bool {
+    fn fences_interrupted_turn(&self) -> bool {
         true
     }
 
@@ -2910,15 +2904,6 @@ impl Host for PiHeadHost {
         let stops = self
             .stops_of(key, &rpc)
             .ok_or(InterruptError::TransportUnavailable)?;
-        if op_id.starts_with("interrupt-send:") {
-            if let Some(tools) = self
-                .interrupt_tools
-                .get()
-                .and_then(std::sync::Weak::upgrade)
-            {
-                tools.wait_before_interrupt(&reference, &session.0).await;
-            }
-        }
         let mut handled = stops.lock().await;
         rpc.stop_turn_keyed(op_id, &session.0, || {
             abort_written.send_replace(Some(op_id.to_owned()));

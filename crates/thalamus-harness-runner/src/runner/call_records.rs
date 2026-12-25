@@ -542,6 +542,14 @@ impl Runner {
             .is_some_and(|run| run.terminal() || run.cancel_requested)
     }
 
+    /// Whether the run that the session's host runs now was asked to stop
+    /// ([`store::Tx::current_run_stopping`]). An unreadable store says no.
+    pub(crate) fn current_run_stopping(&self, session_ref: &str) -> bool {
+        self.store
+            .snapshot(session_ref, |tx| tx.current_run_stopping())
+            .unwrap_or_default()
+    }
+
     /// The provider holds call `key` ([`store::Tx::tool_call_held`]).
     pub fn tool_call_held(
         &self,

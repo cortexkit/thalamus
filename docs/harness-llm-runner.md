@@ -727,20 +727,28 @@ there is one, and otherwise places the note according to the provider's message-
   Antigravity run no OpenAI model.
 - **Delivery modes.** `queue` (the default) waits in the module until the running turn
   ends. `steer` joins the running turn as the host's own steer, or starts a turn when
-  none is running. On OpenCode 2, `interrupt` stops the running turn and starts the
-  message. A delivery list may put `tool_result` first: the send then rides the next tool
-  result a model request carries and is served as a notice on the message holding that
-  result, with no transcript entry of its own. A list may put `turn_system_cleared`
-  first: at that same request, a send rendered from a plan template goes out as a turn
-  note, a turn-scoped system message the session's Anthropic auth plugin places after
-  that tool result and the provider clears at the next user message, once the plugin has
-  reported that the request's model takes notes; otherwise the list falls through to its
-  next mode. A note is also served as a notice on that message, with
-  `delivered_as: "turn_system_cleared"`, and its live `notice_delivered` event carries
-  the same `delivered_as`; a ride's event leaves the member out, which means
-  `tool_result`. The plugins list every live note through the routing accessor's
-  `turn_notes()`, except on a request to a model the auth plugin reported takes no
-  notes, which leaves the note out.
+  none is running. `interrupt` stops the running turn as `run.cancel` does and starts the
+  message as a run of its own. A tool call that runs at that moment is cancelled at once,
+  without waiting for its provider to finish. On Pi, a call of the stopped turn that
+  hadn't reached its provider yet is refused, and so is the turn's next model request,
+  until Pi reports that the turn ended. A module restart in between doesn't lift that. A
+  delivery list may put `tool_result` first: the send then rides the next tool result a
+  model request carries and is served as a notice on the message holding that result, with
+  no transcript entry of its own. A list may put `turn_system_cleared` first: at that same
+  request, a send rendered from a plan template goes out as a turn note, a turn-scoped
+  system message the session's Anthropic auth plugin places after that tool result and the
+  provider clears at the next user message, once the plugin has reported that the
+  request's model takes notes; otherwise the list falls through to its next mode. A note
+  is also served as a notice on that message, with `delivered_as: "turn_system_cleared"`,
+  and its live `notice_delivered` event carries the same `delivered_as`; a ride's event
+  leaves the member out, which means `tool_result`. The plugins list every live note
+  through the routing accessor's `turn_notes()`, except on a request to a model the auth
+  plugin reported takes no notes, which leaves the note out.
+- **A stopped run starts no tool call.** Once a stop of the running run is recorded
+  (`run.cancel`, `session.stop_all` or an interrupting send), a plan tool call that hasn't
+  gone to its provider is refused on every host with "The turn was stopped before the call
+  ran.", for as long as the host still ends that turn. A call that its provider already has
+  is cancelled.
 - **Datetime templates (llm-runner §9.7).** OpenCode 2, Pi and Claude Code declare
   `template_datetime` in `role.describe`. Composers send plans with these slots
   only to runners declaring the group. A slot declared as
