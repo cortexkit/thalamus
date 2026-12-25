@@ -210,6 +210,8 @@ Some company networks let programs reach the internet only through a proxy. The 
 
 **On your computer.** Chats are kept on the computer where CortexKit runs, in files that only your user account can open. What you write goes to the provider of the model that answers, as in every chat. CortexKit gives these programs folders and settings of their own, so your own Claude Code or Antigravity chats and settings stay as they are.
 
+**Long answers of tools.** When a tool's answer is too long for the model, CortexKit keeps the whole text in a file on this computer for up to seven days, so that the agent can look up the rest. Only your user account can open the file. It isn't encrypted, and it isn't in the backup. A chat that keeps nothing has no such files.
+
 **Your sign-in.** It is kept in Credential Vault. Claude Code and Antigravity never get it: CortexKit adds it to each request on its way to the provider. OpenCode and Pi have a part of CortexKit inside them that asks Credential Vault for access while they work. CortexKit writes no password or key into their settings.
 
 **Backup.** If CortexKit's backup is on, it covers your Fonsos' chats in all four programs, and every quick session whose starter asked for a backup. It doesn't cover the chats of a Fonso's helpers unless their starter asked for it, or the programs themselves, which you install again. When you delete a quick session, its backup goes too.
@@ -337,6 +339,7 @@ The other commands run through `ck-thalamus-harness`. In them, `<module data fol
 - `ck-thalamus-harness pi-head remove --data <module data folder> --name <head>` unlists a head; a running module stops it.
 - `ck-thalamus-harness pi-head list --data <module data folder>` prints each listed head.
 - `ck-thalamus-harness restore-agents --connection <connection file> [--session <session-ref>]... [--dry-run]` asks the running module to rebuild missing harness data from the agents' backups.
+- `ck-thalamus-harness restore <folder> [--check] [--json] [--replace]` takes the chats of a backup into use, with the module stopped. Chats that are on this computer already are never mixed with them: the command refuses, or with `--replace` sets them aside. `ck-thalamus-harness restore --undo <undo folder>` goes back. Messages that still waited in the backup are not sent by themselves.
 - `ck-thalamus-harness restore-install <restored-db> [--into <dir>] [--from-backup or --rollback-snapshot]` places a restored copy over the stopped module's store. With `--from-backup`, the encrypted old messages of chats that changed their program come back with it, if the backup has them.
 - `ck-thalamus-harness reclaim-lines --data <module data folder> [--dry-run]` deletes the history that live sessions no longer use from the stopped module's store and compacts the file. Try it with `--dry-run` on a copy first.
 - `ck-thalamus-harness launch-digests --data <module data folder>` prints the configured kept hosts' launch digests without launching or writing anything.
@@ -350,11 +353,12 @@ Only one command is accepted at a time, and an unknown argument is refused befor
 
 ### What is stored where
 
-Everything except the settings is in the module's data folder. The stores are owner-only.
+Everything except the settings and the saved tool outputs is in the module's data folder. The stores are owner-only.
 
 - Conversation content lives in the harnesses' own stores: the OpenCode 2 databases under `opencode2-server/` and `opencode2-worker-server/`, each Pi session's journal under `pi-sessions/`, each Claude Code session's journal under `claude-code/sessions/`, and each Antigravity chat's folder under `antigravity/`, with the agent's database and the module's copy of the steps the agent later empties.
 - `antigravity/step-layouts/` holds one file for each Antigravity executable that wrote a chat, so that the chat can still be read after that executable is updated or removed.
 - The module's own store keeps message indexes and digests, uploads, compaction views (which include summaries of the conversation), published event bodies, and message bodies Pi reported before its journal held them. A separate payer store records who paid for each model request.
+- `tool-outputs/thalamus-harness/`, beside the module's data folder, holds the whole text of tool results that were too long for the model, unencrypted, for up to seven days. [Saved tool outputs](../module-surface.md#saved-tool-outputs) has the details.
 - `harnesses/` holds the copies of Claude Code and Antigravity that CortexKit installed.
 - Host logs in `holders/` have the module's launch secrets masked, but other credentials and conversation content that a harness prints can remain in them.
 

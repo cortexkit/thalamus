@@ -773,6 +773,44 @@ fn a_reply_the_agent_threw_away_is_passed_over() {
     assert!(tail::align(&later[6..], &steps, 4).is_err());
 }
 
+/// The stream breaks off after the reply has asked for its tools, and the next try asks for the
+/// same ones. The request carries only the reply whose tools ran.
+#[test]
+fn a_broken_off_reply_is_not_taken_for_the_one_that_asks_for_the_same_tools() {
+    let mut steps = steps();
+    let mut broken = steps[3].clone();
+    broken.body["status"] = json!(7);
+    let error = step(
+        0,
+        "other",
+        "model",
+        json!([{"text": "stream reading error"}]),
+    );
+    for _ in 0..2 {
+        steps.splice(3..3, [broken.clone(), error.clone()]);
+    }
+    for (at, step) in steps.iter_mut().enumerate() {
+        step.idx = at as i64;
+        step.body["id"] = json!(format!("step-{at}"));
+    }
+    let whole = items();
+    let mut told = items();
+    told.insert(3, discard_note());
+    for (request, at) in [(&whole, 3), (&told, 4)] {
+        let paired = tail::align(request, &steps, -1).unwrap().unwrap();
+        assert_eq!(paired.known[at].last_idx(), Some(7));
+        assert_eq!(paired.known[at + 1], results(&[(8, "c2"), (9, "c3")]));
+        assert_eq!(paired.known.len(), request.len());
+        assert_eq!(
+            paired.unsent[..4],
+            ["step-3", "step-4", "step-5", "step-6"].map(str::to_owned)
+        );
+        assert_eq!(pair(request, &steps).unwrap().unwrap().known, paired.known);
+    }
+    // The newest reply isn't stored yet: the request waits for it.
+    assert!(pair(&whole[..5], &steps[..7]).unwrap().is_none());
+}
+
 /// Google wants a reply to follow words of the user. A view that drops every call of a reply
 /// and keeps its text leaves it next to the following reply, so both go as one.
 #[test]

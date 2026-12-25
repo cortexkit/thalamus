@@ -2,7 +2,7 @@
 //! out of a message; afterwards the word is in none of the files of the module and the host,
 //! and nobody can read it. Each host's own test starts its host and hands the chat over; what
 //! must hold is the same for all four.
-use crate::pi_head::open::tests::{call_as, run_end, went_out};
+use crate::pi_head::open::tests::{call_as, run_end, went_out, REFUSED_FOR_NOW};
 use crate::runner::closed::files::{ClosedFiles, ClosedKeys};
 use crate::runner::harness_move::{app, calls};
 use crate::runner::test_providers::{attach_to_runner, Mc};
@@ -420,9 +420,13 @@ pub(crate) async fn a_word_that_a_module_took_out_is_nowhere(
     }
     let requests = json!((talk.chat.requests)()).to_string();
     assert!(!holds_a_piece(requests.as_bytes()), "the model got it");
-    assert_eq!(talk.seen(GUARD, "pre_user").len(), 4);
+    // A send that was refused because its host changed meanwhile left nothing behind, so the
+    // next try asks the hooks anew.
+    let most = 4 + REFUSED_FOR_NOW.load(std::sync::atomic::Ordering::SeqCst);
+    let guard = talk.seen(GUARD, "pre_user").len();
+    assert!((4..=most).contains(&guard), "{guard} of at most {most}");
     let reader = talk.seen(READER, "pre_user");
-    assert_eq!(reader.len(), 4, "{reader:?}");
+    assert_eq!(reader.len(), guard, "{reader:?}");
     assert!(reader.iter().all(|blocks| blocks.contains(HIDDEN)));
 
     tokio::time::sleep(Duration::from_secs(1)).await;

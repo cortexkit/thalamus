@@ -2,6 +2,7 @@
 //! need no Tokio reactor, but can block on filesystem I/O and should run off an async worker's
 //! latency-sensitive threads.
 
+mod carried;
 mod copied;
 #[cfg(test)]
 mod tests;
@@ -17,6 +18,7 @@ use broca_session_store::session::{collect_stored, Session, SessionError, GRACE_
 use cortexkit_lease::{FileLeaseStore, LeaseError, LeaseHandle, LeaseKey, LeaseStore};
 
 use crate::{ArchiveError, DeploymentKey, Reader, SealedPart};
+pub use carried::{locator_address, part_address, Contents, PartFile, Standing};
 pub use write::{Writer, MAX_STEP_MESSAGES};
 
 /// The files of a store. This crate's own tests count what is read, and stop the process at a

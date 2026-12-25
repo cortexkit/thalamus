@@ -726,3 +726,53 @@ async fn invalid_resolve_request_stops_without_a_second_lookup() {
     assert_eq!(rig.calls(), [AGENT]);
     assert!(rig.discards().is_empty());
 }
+
+/// The container of a sealed part is filled for one cut. It is emptied when that cut is over,
+/// and not while another cut has begun to fill it again.
+#[tokio::test(start_paused = true)]
+async fn a_parts_container_is_emptied_only_when_no_cut_fills_it() {
+    use crate::agent_data::parts;
+    let rig = Rig::asking(false, false, [], false).await;
+    let producer = rig.producer(crate::agent_data::STREAM_NAMING, None);
+    let worker = rig.worker(&producer);
+    let container = parts::container("p1.00000000000000aa.identity");
+    let door = Door::new(rig.door.clone() as Arc<dyn Transport>);
+    let end = door.admit(&container, 0, b"files").await.unwrap();
+    let step = |cut: &str, step: &str| {
+        rig.runner
+            .store
+            .with_conn_fenced(|tx| {
+                tx.execute(
+                    "INSERT INTO runner_move_cut VALUES (?1,'[]',?2)
+                     ON CONFLICT(cut_id) DO UPDATE SET step=excluded.step",
+                    params![cut, step],
+                )?;
+                match step {
+                    "none" => parts::sending(tx, cut, &container),
+                    _ => parts::discard_sent(tx, cut, 0).map(drop),
+                }
+            })
+            .unwrap();
+    };
+    step("first", "none");
+    step("first", "aborted");
+    // The next move begins before the discard of the last one did.
+    step("second", "none");
+    assert_eq!(worker.one().await.unwrap(), Some(0));
+    assert!(rig.discards().is_empty(), "a cut fills the container");
+    assert_eq!(worker.one().await.unwrap(), Some(CONFIRM_MS));
+
+    step("second", "released");
+    rig.door
+        .door
+        .refuse_next("session.discard", "trim_cut_reserved", Value::Null);
+    assert_eq!(worker.one().await.unwrap(), Some(0));
+    let again = worker.one().await.unwrap().unwrap();
+    assert!(again > 0, "Engram still needs the bytes for the cut");
+    rig.advance(again);
+    assert_eq!(worker.one().await.unwrap(), Some(0));
+    assert_eq!(rig.discards(), vec![container.clone(); 2]);
+    let (floor, bytes) = rig.door.door.stream(&container);
+    assert_eq!((floor, bytes.len()), (end.durable_offset, 0));
+    assert_eq!(worker.one().await.unwrap(), None);
+}

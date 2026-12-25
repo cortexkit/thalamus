@@ -335,7 +335,14 @@ async fn roots_bytes_are_pinned_in_both_session_orders() {
         assert_eq!(
             billing
                 .publish(
-                    || Ok((sessions, forks, copies, BTreeMap::new(), BTreeMap::new())),
+                    || Ok((
+                        sessions,
+                        forks,
+                        copies,
+                        BTreeMap::new(),
+                        BTreeMap::new(),
+                        Default::default()
+                    )),
                     |temporary| {
                         std::fs::rename(temporary, billing.directory.join("roots.json"))?;
                         Ok(())
@@ -388,7 +395,14 @@ async fn two_shared_stores_match_the_astrocyte_sample() {
     assert_eq!(
         billing
             .publish(
-                || Ok((sessions, vec![], vec![], BTreeMap::new(), BTreeMap::new())),
+                || Ok((
+                    sessions,
+                    vec![],
+                    vec![],
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    Default::default()
+                )),
                 |temporary| {
                     std::fs::rename(temporary, billing.directory.join("roots.json"))?;
                     Ok(())

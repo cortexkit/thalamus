@@ -127,6 +127,21 @@ KIT_CASES_MAX=25 KIT_CASES=pre_user_replace_everywhere,pre_user_replace_queued,p
   probes/harness-llm-runner-conformance/filtered-kit.sh
 ```
 
+## The whole text of cut tool results
+
+The `saved_output_` cases look into the module's folder below `data/cortexkit/tool-outputs` of
+the run's own root. The scripted provider's catalog has a second tool with the tag
+`output.read/v1` only in the sessions of these cases, so every other case gets the short note.
+`saved_output_text_after_hooks`, `saved_output_same_call_replaces` and
+`saved_output_none_after_hook_bound` are N/A, because the adapter installs no `post_tool` hook
+for the kit; the runner's own tests check the same rules.
+Run them with:
+
+```sh
+KIT_CASES=saved_output_whole_text,saved_output_text_after_hooks,saved_output_same_call_replaces,saved_output_none_when_uncut,saved_output_none_without_reader,saved_output_none_for_unkept_session,saved_output_none_after_hook_bound \
+  probes/harness-llm-runner-conformance/filtered-kit.sh
+```
+
 ## Output bounds and cut tool arguments
 
 To check that cut tool arguments never run and output caps end the step
