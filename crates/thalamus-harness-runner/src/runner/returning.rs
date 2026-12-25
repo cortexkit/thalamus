@@ -123,8 +123,9 @@ impl Runner {
     /// these that is a directory here.
     /// 1. The folder of its scope, which its owner registered with the daemon for this
     ///    computer. The scope's epoch may be any: it rises when the folder is chosen anew.
-    /// 2. An agent's chat: the one folder of the agent's project, as for a chat that a move
-    ///    brings. Of several, nobody but the person can say which it is.
+    /// 2. The one folder of its project, as for a chat that a move brings: the agent's project
+    ///    for an agent's chat, and the one its scope names for any other. Of several folders,
+    ///    nobody but the person can say which it is.
     /// 3. The recorded folder, which is this computer's when only its data were lost.
     async fn returning_folder(
         &self,
@@ -156,14 +157,20 @@ impl Runner {
                 return Ok(folder);
             }
         }
-        if let Some((agent, receiver)) = session
-            .launch
-            .agent
-            .as_deref()
-            .filter(|_| crate::agent_streams::is_agent_head(session))
-            .zip(self.move_receiver.get())
+        let agent = session.launch.agent.as_deref();
+        let agent = agent.filter(|_| crate::agent_streams::is_agent_head(session));
+        let scope = session.launch.scope.as_ref();
+        let project = scope.and_then(|scope| scope.project_id.as_deref());
+        if let Some(receiver) = self
+            .move_receiver
+            .get()
+            .filter(|_| agent.or(project).is_some())
         {
-            match receiver.agent_folder(agent).await {
+            let found = match (agent, project) {
+                (Some(agent), _) => receiver.agent_folder(agent).await,
+                (None, project) => receiver.project_folder(project.unwrap_or_default()).await,
+            };
+            match found {
                 Ok(found) => {
                     let folder = here(&found.path);
                     if folder.is_some() {
@@ -172,8 +179,8 @@ impl Runner {
                 }
                 Err(error) if error.code == RefusalCode::Unavailable => return Err(named(error)),
                 Err(error) => {
-                    tracing::debug!(target: "runner", agent, why = %error.message,
-                        "an agent's project names no folder for a chat that is brought back");
+                    tracing::debug!(target: "runner", agent, project, why = %error.message,
+                        "the project names no folder for a chat that is brought back");
                 }
             }
         }

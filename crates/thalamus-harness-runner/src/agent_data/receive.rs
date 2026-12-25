@@ -214,6 +214,10 @@ impl Receiver {
         folder::find(self.registry.as_ref(), agent).await
     }
 
+    pub(crate) async fn project_folder(&self, project: &str) -> Result<folder::Folder, ErrorBody> {
+        folder::of_project(self.registry.as_ref(), project).await
+    }
+
     pub(crate) fn pi_paths(
         &self,
         key: &str,

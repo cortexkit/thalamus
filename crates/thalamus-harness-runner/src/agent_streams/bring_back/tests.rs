@@ -626,6 +626,33 @@ async fn a_chat_that_a_move_restores_is_left_to_it() {
     assert!(!rig.f.runner.is_returning(&reference("a")));
 }
 
+/// The old computer runs on after its backup was taken into use here. The chat goes on there, so
+/// it waits, and says what for.
+#[tokio::test]
+async fn a_chat_that_the_old_computer_still_uses_waits_and_says_so() {
+    let mut rig = Rig::streaming(&["a"]).await;
+    rig.lose(&["a"]);
+    let used = |used: bool| json!({"place":"free", "inUse":used});
+    rig.door.set_status(&reference("a"), used(true));
+    let worker = rig.worker();
+    assert_eq!(rig.work(&worker).await, Some(CLAIMED));
+    let refused = rig.send("a").await.unwrap_err();
+    assert_eq!(refused.code, "session_restoring");
+    assert!(
+        refused.message.contains("still uses this chat"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(refused.detail.unwrap()["reason"], "still_used");
+    assert_eq!(rig.health(&worker).failed, None);
+    assert_eq!(rig.door.calls("session.read"), 0);
+
+    rig.door.set_status(&reference("a"), used(false));
+    rig.f.clock.fetch_add(CLAIMED, SeqCst);
+    assert_eq!(rig.work(&worker).await, None);
+    assert!(rig.whole("a"));
+}
+
 /// A chat without an agent doesn't wait for a module that has nothing to say about it.
 #[tokio::test]
 async fn a_quick_chat_comes_back_without_agents_and_projects() {

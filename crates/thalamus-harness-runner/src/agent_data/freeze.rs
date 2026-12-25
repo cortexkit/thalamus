@@ -35,6 +35,8 @@ pub enum Returning {
     /// No folder on this computer is known for it. It was in this one, on the computer that
     /// the backup is from.
     NeedsFolder(String),
+    /// The computer that the backup is from still uses it, so it can't go on here yet.
+    StillUsed,
     /// The last try failed for a reason that doesn't pass by itself. It is tried again.
     Failing,
     /// It is in use on another computer, with that computer's name if it is known.
@@ -49,6 +51,7 @@ impl Returning {
         match self {
             Self::Restoring => Some("restoring"),
             Self::NeedsFolder(_) => Some("needs_folder"),
+            Self::StillUsed => Some("still_used"),
             Self::Failing => Some("failing"),
             Self::Elsewhere(_) | Self::NotBackedUp => None,
         }
@@ -61,7 +64,10 @@ impl Frozen {
             Self::Moving(_) => CODE,
             Self::Closed(_) | Self::Returning(Returning::Elsewhere(_)) => SESSION_HELD_ELSEWHERE,
             Self::Returning(
-                Returning::Restoring | Returning::NeedsFolder(_) | Returning::Failing,
+                Returning::Restoring
+                | Returning::NeedsFolder(_)
+                | Returning::StillUsed
+                | Returning::Failing,
             ) => RESTORING,
             Self::Returning(Returning::NotBackedUp) => NOT_BACKED_UP,
         }
@@ -89,6 +95,9 @@ impl std::fmt::Display for Frozen {
             }
             Self::Returning(Returning::NeedsFolder(folder)) => {
                 write!(f, "This chat comes back once its folder is chosen on this computer. It was {folder}.")
+            }
+            Self::Returning(Returning::StillUsed) => {
+                write!(f, "The computer that the backup is from still uses this chat. It comes back here a few minutes after CortexKit stops there.")
             }
             Self::Returning(Returning::Failing) => {
                 write!(f, "This chat couldn't be brought back from the backup yet. CortexKit keeps trying.")

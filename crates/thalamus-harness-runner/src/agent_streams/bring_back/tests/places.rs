@@ -2,6 +2,7 @@
 use super::*;
 use crate::agent_data::receive::{test_root, Receiver, TestInventory};
 use crate::scope_epochs::{Describe, Described, NoAnswer};
+use std::path::Path;
 use subc_protocol::{scope::ScopeStamp, Principal};
 
 /// The agent whose project the test registry knows.
@@ -111,8 +112,8 @@ impl Elsewhere {
             .is_ok_and(|text| text == format!("{{\"chat\":\"{name}\"}}\n"))
     }
 
-    /// Where the store's index of chats' files says that the chat is.
-    fn locator(&self, name: &str) -> String {
+    /// Whether the store's index of chats' files says that the chat is at or below `path`.
+    fn is_listed_at(&self, name: &str, path: &Path) -> bool {
         let find = |conn: &Connection| {
             conn.query_row(
                 "SELECT locator FROM harness_runner_content_source WHERE session_ref=?1",
@@ -120,7 +121,9 @@ impl Elsewhere {
                 |row| row.get(0),
             )
         };
-        self.rig.f.store.with_read(find).unwrap()
+        let locator: String = self.rig.f.store.with_read(find).unwrap();
+        // As JSON writes it: on Windows each `\` is doubled.
+        locator.contains(json!(path).to_string().trim_matches('"'))
     }
 }
 
@@ -144,8 +147,7 @@ async fn a_chat_of_another_computer_comes_back_in_this_ones_places() {
                 session: format!("native-{name}")
             })
         );
-        let locator = there.locator(name);
-        assert!(locator.contains(file.to_str().unwrap()), "{locator}");
+        assert!(there.is_listed_at(name, &file));
         assert!(!there.rig.f.runner.is_returning(&reference(name)));
     }
     assert!(!there.old_home.exists());
@@ -298,9 +300,18 @@ async fn the_scopes_folder_comes_before_the_projects_and_that_before_the_recorde
 impl Elsewhere {
     /// Chat `a` is the one of an agent that lives here by now.
     fn agents_chat(&self) {
+        self.change_waiting(|record| {
+            record.launch.agent = Some(OLD_AGENT.into());
+            record.retention_policy = None;
+        });
+        let here = json!({"state":"here", "epoch":4, "agent_id":OLD_AGENT});
+        self.rig.residence("a", Ok(here));
+    }
+
+    /// Change the record of chat `a`, which nobody may write to while the chat waits.
+    fn change_waiting(&self, change: impl FnOnce(&mut SessionRecord)) {
         let mut record = self.record("a");
-        record.launch.agent = Some(OLD_AGENT.into());
-        record.retention_policy = None;
+        change(&mut record);
         let record = serde_json::to_string(&record).unwrap();
         self.rig
             .f
@@ -313,17 +324,32 @@ impl Elsewhere {
                 )
             })
             .unwrap();
-        let here = json!({"state":"here", "epoch":4, "agent_id":OLD_AGENT});
-        self.rig.residence("a", Ok(here));
     }
 }
 
-/// A quick chat has no project, whatever the agents' module knows of others.
+/// A quick session belongs to no agent. Its scope names the project, whose one folder here it
+/// takes. Without a project it waits, whatever folders others have.
 #[tokio::test]
-async fn a_quick_chat_takes_no_projects_folder() {
-    let there = Elsewhere::new(&["a"]).await;
-    there.project(&[&there.rig.folder("project-a")]);
-    assert_eq!(there.rig.work(&there.rig.worker()).await, Some(FOLDER));
+async fn a_quick_session_takes_the_one_folder_of_the_project_that_its_scope_names() {
+    for (project, folders, comes) in [
+        (Some("the-project"), &["project-a"][..], true),
+        (Some("the-project"), &["project-a", "project-b"], false),
+        (Some("one-without-a-folder"), &["project-a"], false),
+        (None, &["project-a"], false),
+    ] {
+        let there = Elsewhere::new(&["a"]).await;
+        there.change_waiting(|record| {
+            record.launch.scope.as_mut().unwrap().project_id = project.map(str::to_owned);
+        });
+        let folders: Vec<_> = folders.iter().map(|name| there.rig.folder(name)).collect();
+        there.project(&folders.iter().map(String::as_str).collect::<Vec<_>>());
+        let left = there.rig.work(&there.rig.worker()).await;
+        assert_eq!(left, (!comes).then_some(FOLDER), "{project:?} {folders:?}");
+        if comes {
+            assert_eq!(there.record("a").project_root, folders[0]);
+            assert!(there.whole("a"));
+        }
+    }
 }
 
 #[tokio::test]
@@ -338,7 +364,7 @@ async fn a_stop_between_the_new_places_and_the_data_is_made_good() {
     assert_eq!(there.rig.work(&there.rig.worker()).await, Some(AWAY));
     let placed = there.record("a");
     assert_eq!(placed.project_root, folder, "the record comes first");
-    assert!(there.locator("a").contains(there.files().to_str().unwrap()));
+    assert!(there.is_listed_at("a", &there.files()));
     assert!(!there.whole("a"));
 
     // The folder is chosen anew before the data are there.

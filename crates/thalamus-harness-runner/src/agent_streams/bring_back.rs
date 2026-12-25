@@ -47,7 +47,9 @@ const LONGEST_PAUSE: u64 = 6 * 60 * 60 * SECOND;
 /// The pause while something is away that comes back by itself: the network, a server.
 const AWAY: u64 = 30 * SECOND;
 /// The pause while the last holder's claim on the chat still runs, or a move goes on.
-const CLAIMED: u64 = 5 * 60 * SECOND;
+const CLAIMED: u64 = 2 * 60 * SECOND;
+/// The code of a chat whose last holder still has it.
+const STREAM_CLAIMED: &str = "stream_claimed";
 /// How often a chat that is in use elsewhere, or isn't backed up, is looked at again.
 const REST: u64 = 60 * 60 * SECOND;
 /// How often a chat without a folder is looked at again.
@@ -356,6 +358,7 @@ impl Row {
                 Returning::NeedsFolder(self.reason.clone().unwrap_or_default())
             }
             _ if self.failing() => Returning::Failing,
+            _ if self.code.as_deref() == Some(STREAM_CLAIMED) => Returning::StillUsed,
             _ => Returning::Restoring,
         }
     }
@@ -428,7 +431,7 @@ fn passes(code: &str) -> bool {
             "busy",
             "lease_acquiring",
             "lease_unavailable",
-            "stream_claimed",
+            STREAM_CLAIMED,
             "opencode2_unavailable",
             crate::agent_data::freeze::CODE,
         ]
@@ -671,6 +674,10 @@ impl Worker {
                     next.code = Some(code);
                     return self.save(runner, &next).map(drop);
                 }
+                if row.code.as_ref() != Some(&code) {
+                    tracing::info!(target: "agent_streams", %session, %code, why = %reason,
+                        "a chat from the backup has to wait");
+                }
                 (next.code, next.reason) = (Some(code), Some(reason));
                 if next.state == ELSEWHERE {
                     next.state = WAITING.into();
@@ -872,7 +879,7 @@ impl Worker {
             };
             return match status.place {
                 Place::Free if status.in_use => later(
-                    "stream_claimed",
+                    STREAM_CLAIMED,
                     "the computer that had the chat last still holds it",
                     CLAIMED,
                 ),
