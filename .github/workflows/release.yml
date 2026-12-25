@@ -23,7 +23,7 @@ env:
   # suite takes the longest.
   THALAMUS_PUBLISH_WINDOWS: ${{ github.event_name == 'push' || inputs.windows == true }}
   # The oldest CortexKit core whose settings and update steps this module works with.
-  THALAMUS_REQUIRES_CORE: '0.25.19'
+  THALAMUS_REQUIRES_CORE: '0.25.36'
 
 jobs:
   verify:
@@ -190,19 +190,41 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
           rm -f "$CERTIFICATE_PATH"
 
-      - name: Sign, package and notarize the macOS archive
+      - name: Write the App Store Connect key
         if: runner.os == 'macOS'
         env:
           APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
-          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
-          APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
         run: |
           : "${APP_STORE_CONNECT_API_KEY:?missing App Store Connect API key}"
-          export APP_STORE_CONNECT_API_KEY_PATH="$RUNNER_TEMP/notary-key.p8"
           umask 077
-          printf '%s' "$APP_STORE_CONNECT_API_KEY" > "$APP_STORE_CONNECT_API_KEY_PATH"
+          printf '%s' "$APP_STORE_CONNECT_API_KEY" > "$RUNNER_TEMP/notary-key.p8"
           unset APP_STORE_CONNECT_API_KEY
-          bash scripts/release/macos-sign-notarize.sh target/release target/release-assets "$RELEASE_TARGET" "$RELEASE_REVISION" target/THIRD-PARTY-NOTICES.md
+
+      - name: Build, sign and notarize the macOS app
+        if: runner.os == 'macOS'
+        id: macos-app
+        uses: &macos-module-app cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0
+        with:
+          mode: build
+          module-id: thalamus-harness
+          program: ${{ steps.shipping.outputs.directory }}/ck-thalamus-harness
+          version: ${{ needs.verify.outputs.version }}
+          notices: target/THIRD-PARTY-NOTICES.md
+          output: target/release-assets
+          api-key-path: ${{ runner.temp }}/notary-key.p8
+          api-key-id: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          api-issuer-id: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+
+      - name: Check the signed and notarized macOS ZIP
+        if: runner.os == 'macOS'
+        uses: *macos-module-app
+        with:
+          mode: check
+          module-id: thalamus-harness
+          archive: ${{ steps.macos-app.outputs.archive }}
+          version: ${{ needs.verify.outputs.version }}
+          notices: target/THIRD-PARTY-NOTICES.md
+          team-id: 5R5846NBPW
 
       - name: Remove signing credentials
         if: always() && runner.os == 'macOS'
@@ -230,13 +252,15 @@ jobs:
           program-name: Third-Party Harnesses
           archive: target/release-assets/ck-thalamus-harness-${{ matrix.target }}.zip
 
-      - name: Verify the extracted binary and host files, then checksum the ZIP
+      - name: Verify the extracted version, ZIP contents and checksum
         run: python scripts/release/assets.py verify-target target/release-assets "$RELEASE_TARGET" "$RELEASE_VERSION" "$RELEASE_REVISION"
 
       - uses: actions/upload-artifact@v4
         with:
           name: build-${{ matrix.target }}
-          path: target/release-assets/
+          path: |
+            target/release-assets/ck-thalamus-harness-${{ matrix.target }}.zip
+            target/release-assets/ck-thalamus-harness-${{ matrix.target }}.zip.sha256
           if-no-files-found: error
 
   assemble:
