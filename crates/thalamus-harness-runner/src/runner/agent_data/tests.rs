@@ -2,6 +2,7 @@ use crate::runner::agent_data::*;
 use crate::{
     agent_streams::{door::Door, producer::FileHosts, stand_in::StandInDoor, Pacing},
     runner::{
+        host::Host as _,
         stand_in::{fixture, owner, Fixture},
         store::harness_content::ContentLocator,
         tests::send,
