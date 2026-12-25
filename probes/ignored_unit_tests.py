@@ -291,6 +291,8 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::message_hooks::real_opencode2_a_hook_taken_away_during_a_run_is_not_asked_after_a_restart",
     "thalamus-harness-module runner::tests_opencode2_real::post_tool::real_opencode2_a_secret_across_the_cut_is_hidden",
     # A real server killed during streamed output leaves a partial reply for live intake.
+    "thalamus-harness-module runner::tests_opencode2_real::abandoned_reply::unwoken::real_opencode2_resumes_a_cut_turn_whose_prompt_waits_unwoken",
+    "thalamus-harness-module runner::tests_opencode2_real::abandoned_reply::unwoken::real_opencode2_a_stop_takes_back_a_resume_prompt_that_waits",
     "thalamus-harness-module runner::tests_opencode2_real::abandoned_reply::real_opencode2_takes_a_killed_servers_abandoned_reply_before_the_next_prompt",
     "thalamus-harness-module runner::tests_opencode2_real::abandoned_reply::real_opencode2_resumes_a_cut_step_under_the_same_run",
     "thalamus-harness-module pi_hosted::tests::real::real_pi_resumes_a_cut_step_under_the_same_run",

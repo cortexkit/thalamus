@@ -75,8 +75,7 @@ impl Unresolveds {
 }
 
 impl Opencode2Host {
-    /// Map the holder's message subject only when exactly one receipt in this session
-    /// names it. A missing or ambiguous match cannot release a blocked delivery.
+    /// The delivery that handed over message `subject` to `session`, when exactly one did.
     pub(super) fn delivery_for_subject(
         &self,
         session: &str,
@@ -91,6 +90,19 @@ impl Opencode2Host {
             )
             .ok()?
     }
+
+    /// The name under which a receipt records that input `subject` held its delivery back.
+    /// It is the input's delivery, or the message id itself for an input that isn't one: the
+    /// prompt that resumes a cut turn, or a compaction marker.
+    pub(super) fn blocker_name(
+        &self,
+        session: &str,
+        subject: &str,
+    ) -> thalamus_harness::contract::DeliveryId {
+        self.delivery_for_subject(session, subject)
+            .unwrap_or_else(|| thalamus_harness::contract::DeliveryId(subject.into()))
+    }
+
     /// Note input op `op_id`, sent to `session` as message `subject`, as one to read from
     /// the server and resolve. An op noted already keeps what was read of it: each input
     /// refused behind it names it again, which must not restart its wait.
@@ -267,22 +279,19 @@ impl Opencode2Host {
                             && op.op_id == op_id
                             && op.subject.as_deref() == Some(input.subject.as_str())
                     }) {
-                        if let Some(delivery) =
-                            self.delivery_for_subject(&input.session, &input.subject)
+                        let blocker = self.blocker_name(&input.session, &input.subject);
+                        self.unresolved
+                            .resolved
+                            .lock()
+                            .unwrap()
+                            .insert(blocker.0.clone());
+                        if let Err(error) = self
+                            .ledger
+                            .lock()
+                            .unwrap()
+                            .resolve_blocked_by(&blocker, crate::now())
                         {
-                            self.unresolved
-                                .resolved
-                                .lock()
-                                .unwrap()
-                                .insert(delivery.0.clone());
-                            if let Err(error) = self
-                                .ledger
-                                .lock()
-                                .unwrap()
-                                .resolve_blocked_by(&delivery, crate::now())
-                            {
-                                tracing::warn!(target: "opencode2", %error, delivery = %delivery.0, "a checked input resolution could not release its blocked deliveries");
-                            }
+                            tracing::warn!(target: "opencode2", %error, blocker = %blocker.0, "a checked input resolution could not release its blocked deliveries");
                         }
                     }
                     if found.is_some() {
