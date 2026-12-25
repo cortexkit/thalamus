@@ -36,6 +36,7 @@ mod host_update_drain;
 pub(crate) mod installed;
 mod length_refusal;
 pub(crate) mod live_join;
+mod live_models;
 mod load;
 mod long_session_cost;
 mod marker_after_cut_reply;

@@ -218,7 +218,11 @@ impl Source {
                 None
             };
             let dir = cache::prepare(&dir)?;
-            cache::publish(&dir, &snapshot, models.as_ref(), old.as_ref())
+            let paths = cache::publish(&dir, &snapshot, models.as_ref(), old.as_ref())?;
+            if let Err(error) = super::server::follow_pi_facts(&paths.facts) {
+                tracing::warn!(target: "model_facts", %error, "running Pis keep the model facts they have");
+            }
+            Ok(paths)
         })
         .await;
         match result {

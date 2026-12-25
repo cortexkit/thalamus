@@ -76,6 +76,7 @@ mod fork;
 pub(crate) mod held;
 mod idle;
 pub(crate) mod installed;
+mod live_models;
 #[cfg(all(test, unix))]
 mod proxy_tests;
 pub(crate) mod runner_hosts;
@@ -789,6 +790,7 @@ async fn watch(host: std::sync::Weak<Opencode2Host>) {
         );
         let now = tokio::time::Instant::now();
         next_probe = now + watch.probe_every;
+        host.follow_models().await;
         // A probe can finish after a different server attached. Check under the same
         // lock that publishes the replacement, so an old answer can't change its health.
         let server = host.server.lock().await;
@@ -990,6 +992,10 @@ pub struct Opencode2Host {
     /// Every model the server listed in a folder, under the provider it listed it by:
     /// which name a fleet model runs under ([`Self::native_model`]).
     listed: Mutex<std::collections::BTreeSet<ModelInFolder>>,
+    /// The catalog's files that this server's own were last written from, and the digest of
+    /// the models it listed last ([`live_models`]).
+    own_models: Mutex<Option<crate::model_facts::Paths>>,
+    listed_digest: Mutex<Option<[u8; 32]>>,
     /// The configured executable and the version it reported, asked for while no server
     /// ran to say its own ([`Self::serving_version`]).
     probed: Mutex<Option<(PathBuf, String)>>,
@@ -1559,6 +1565,8 @@ impl Opencode2Host {
             limits: Mutex::new(BTreeMap::new()),
             inputs: Mutex::new(BTreeMap::new()),
             listed: Mutex::new(std::collections::BTreeSet::new()),
+            own_models: Default::default(),
+            listed_digest: Default::default(),
             probed: Mutex::new(None),
             runner: OnceLock::new(),
             ended_turns: Mutex::new(HashMap::new()),
@@ -2890,6 +2898,9 @@ impl Opencode2Host {
             prepared.env.remove(crate::vault_relay::ADDRESS_ENV);
             prepared.env.remove(crate::vault_relay::TOKEN_ENV);
         }
+        let paths = catalog.paths.as_ref();
+        let (env, version) = (&mut prepared.env, &prepared.version);
+        let model_list = self.give_own_models(env, version, paths).await;
         // What a later build compares before it keeps this server across a restart.
         let mut digests = launch_digests(&config, self.module.vault_relay.get().is_some())
             .map_err(|error| unavailable(&format!("the server's digests: {error}")))?;
@@ -2917,6 +2928,7 @@ impl Opencode2Host {
                 token_variable: String::new(),
                 token_fd_variable: Some(launcher::BRIDGE_TOKEN_FD_VARIABLE.into()),
                 withhold_token: false,
+                model_list,
             }),
             control: Some(thalamus_holder::host_calls::ControlSpec {
                 username: launcher::SERVER_USERNAME.into(),

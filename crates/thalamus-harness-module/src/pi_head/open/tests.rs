@@ -2051,6 +2051,7 @@ async fn start_real_pi_binary(
             token_variable: String::new(),
             token_fd_variable: Some("THALAMUS_HOLDER_TOKEN_FD".into()),
             withhold_token: false,
+            model_list: None,
         }),
         rpc: true,
         ..Default::default()

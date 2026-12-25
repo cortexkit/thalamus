@@ -1463,6 +1463,7 @@ fn plugin_link() -> thalamus_holder::plugin::PluginLink {
         token_variable: String::new(),
         token_fd_variable: Some(HOLDER_TOKEN_FD_ENV.into()),
         withhold_token: false,
+        model_list: None,
     }
 }
 
@@ -1536,6 +1537,21 @@ async fn spawn_holder_at(
     let asked = proxy_asked(&mut spec.env, agent_dir.as_deref());
     let proxy = settings.host.proxy.variables(asked).await;
     spec.env.extend(proxy.clone());
+    if let Some(latest) = model_paths.as_ref().map(|paths| paths.facts.clone()) {
+        let written = tokio::task::spawn_blocking(move || {
+            crate::model_facts::server::write_pi_facts(&latest)
+        });
+        match written.await.map_err(std::io::Error::other) {
+            Ok(Ok(file)) => {
+                let file = file.to_string_lossy().into_owned();
+                spec.env.insert(crate::model_facts::MARKER.into(), file);
+            }
+            // It keeps the file that `spec` names, which never changes.
+            Ok(Err(error)) | Err(error) => {
+                tracing::warn!(target: "pi_hosted", %error, "a Pi starts with model facts that stay as they are");
+            }
+        }
+    }
     let launched = secrets
         .launch_with_relay(
             data,
