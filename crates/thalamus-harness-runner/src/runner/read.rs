@@ -1953,9 +1953,11 @@ impl Runner {
                 return Ok(*found);
             }
             let found = self.store.snapshot(session_ref, |tx| {
+                // A chat from another computer brought its messages, but no record of the runs
+                // that wrote them. Only a chat at rest moves, so all of those runs are over.
                 let ended = tx
                     .run_summary::<RunMeta>(run_id)?
-                    .is_some_and(|r| r.terminal() && r.lineage == session.lineage);
+                    .is_none_or(|r| r.terminal() && r.lineage == session.lineage);
                 if !ended {
                     return Ok(None);
                 }
