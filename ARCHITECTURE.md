@@ -129,9 +129,10 @@ The module:
   way. Which version is installed, and from where, comes from a signed list that the module
   fetches about once an hour from `models.cortexkit.io` (`src/harness_versions/`). The build
   carries the one key that may sign it. Once the computer has accepted the fleet's own
-  signed list of keys, that key counts for nothing, for good. Programs come only from their
-  publishers' own places (Claude Code's, OpenCode's and CortexKit's npm packages, npm's
-  `jsonc-parser`, `xdg-basedir`, `xxhash-wasm` and `zod`, and Google's releases of its
+  signed list of keys, that list alone says who may sign, for good. Programs come only
+  from their publishers' own places (Claude Code's, OpenCode's and CortexKit's npm
+  packages, npm's `jsonc-parser`, `xdg-basedir`, `xxhash-wasm` and `zod`, and Google's
+  releases of its
   agent) and are checked against the size and SHA-256 in the list before anything is
   unpacked.
 
