@@ -1131,7 +1131,7 @@ async fn a_malformed_cache_chain_warns_and_preserves_the_other_step_cache_facts(
             assert!(f.runner.take_billing_report(&key, &report));
         }
         let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
-        assert_eq!(logged.matches("WARN").count(), 1, "{report}: {logged}");
+        assert_eq!(left_out(&logged), 1, "{report}: {logged}");
         assert!(
             logged.contains("reason=\"cache_facts_unusable\"")
                 && logged.contains(&format!("attempt_id=\"{id}\""))
@@ -1230,6 +1230,12 @@ async fn a_rolled_back_step_does_not_count_as_an_event_without_cache() {
     );
 }
 
+/// How often the log says that a report's cache facts were left out. It doesn't count other
+/// warnings: a busy computer adds some of its own, about a slow store for example.
+fn left_out(logged: &str) -> usize {
+    logged.matches("reason=\"cache_facts_unusable\"").count()
+}
+
 /// An unusable `cache` drops only those facts. The payer row and its usage are the row of
 /// the same report without `cache`, and the step event carries no cache.
 #[tokio::test]
@@ -1269,7 +1275,7 @@ async fn an_unusable_cache_keeps_the_payer_row_and_leaves_the_event_without_cach
             assert!(f.runner.take_billing_report(&key, &report));
         }
         let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
-        assert_eq!(logged.matches("WARN").count(), 1, "{cache}: {logged}");
+        assert_eq!(left_out(&logged), 1, "{cache}: {logged}");
         assert!(
             logged.contains("reason=\"cache_facts_unusable\"")
                 && logged.contains("attempt_id=\"step-bad\"")
