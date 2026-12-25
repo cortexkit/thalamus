@@ -536,6 +536,7 @@ impl Runner {
             if harness_release || session.has_session_retention() {
                 if !harness_release
                     && !session.parked
+                    && !self.names_nothing_here(&session)
                     && self
                         .host_for(&session)?
                         .parks_before_retirement(&session.launch)
@@ -826,6 +827,9 @@ impl Runner {
         let Some(id) = recorded_host_id(session) else {
             return Ok(true);
         };
+        if self.names_nothing_here(session) {
+            return Ok(true);
+        }
         self.session_io(
             session_ref,
             guard,
@@ -833,6 +837,14 @@ impl Runner {
                 .retirement_reader_ready(self, session_ref, &session.key, &id),
         )
         .await?
+    }
+
+    /// Whether the chat's host has nothing of it, because its record came with the backup of
+    /// another computer ([`super::host::Host::names_nothing_here`]).
+    fn names_nothing_here(&self, session: &SessionRecord) -> bool {
+        self.hosts
+            .get(&session.harness)
+            .is_some_and(|host| host.names_nothing_here(session))
     }
 
     pub fn cleanup_complete(&self, session_ref: &str, lineage: &str) -> Result<bool, Error> {
@@ -949,7 +961,8 @@ impl Runner {
         let exempt = !closed && session.exempts_host_from_retirement();
         // Stop native writers before removing external copies. A failed stop leaves
         // those cleanup receipts pending; the watcher will try again.
-        if pending[2] && !exempt {
+        let elsewhere = self.names_nothing_here(session);
+        if pending[2] && !exempt && !elsewhere {
             if let Some(host) = &session.host {
                 self.session_io(
                     session_ref,
@@ -989,7 +1002,9 @@ impl Runner {
             // The session can no longer write: a private server has exited, and a shared
             // one no longer takes its prompts. Publish its final state before asking
             // whether Astrocyte committed a read covering that publication.
-            let permitted = if closed
+            let permitted = if elsewhere {
+                true
+            } else if closed
                 || session.has_session_retention()
                 || (session.released.is_some() && self.is_releasable_harness_source(session_ref)?)
             {
@@ -1011,6 +1026,7 @@ impl Runner {
                 return Ok(());
             }
             let deleted = match recorded_host_id(session).as_ref() {
+                Some(_) if elsewhere => true,
                 Some(id) => {
                     self.session_io(
                         session_ref,

@@ -40,6 +40,9 @@ fn run(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), Error> {
         Command::RestoreInstall(args) => {
             std::process::exit(thalamus_harness_module::restore_install::run(args))
         }
+        Command::Restore(args) => {
+            std::process::exit(thalamus_harness_module::restore_install::run_restore(args))
+        }
         Command::SessionRows(args) => {
             std::process::exit(thalamus_harness_module::session_rows::run(args))
         }

@@ -556,8 +556,10 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   doesn't know the session yet starts the 120 s once it is read again.
 - **Retention.** An idle session expires at its last activity plus its retention or its
   retention policy, or when its owner releases it (`session.release`). The removal is
-  journaled before its rows are erased. `restore-install --from-backup` also marks for
-  removal, at the next start, every restored session whose policy says `backup: false`.
+  journaled before its rows are erased. A restore from the backup (`restore`, or
+  `restore-install --from-backup`) also marks for removal, at the next start, every
+  restored session whose policy says `backup: false`. That start also ends every message,
+  run and call the copy still had open (`runner::from_backup`).
   The harness's own copy of a finished session (its rows on the OpenCode 2 server, its
   Claude Code folder, or a send-started Pi session's folder) normally waits for Astrocyte
   to read it for billing. If the daemon's watched module catalog confirms Astrocyte is

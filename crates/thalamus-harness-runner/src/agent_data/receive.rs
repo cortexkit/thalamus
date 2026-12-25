@@ -209,6 +209,11 @@ impl Receiver {
         &self.door
     }
 
+    /// The one approved, bound folder on this computer of the project that `agent` works in.
+    pub(crate) async fn agent_folder(&self, agent: &str) -> Result<folder::Folder, ErrorBody> {
+        folder::find(self.registry.as_ref(), agent).await
+    }
+
     pub(crate) fn pi_paths(
         &self,
         key: &str,
@@ -1375,6 +1380,70 @@ fn receipt(conn: &Connection, key: &str) -> rusqlite::Result<Option<Receipt>> {
     .optional()
 }
 
+/// The chat `key` works in `folder` from now on. If a move once brought it here, the receipt
+/// says so too: a start of the chat compares its launch with the receipt before it trusts what
+/// the receipt says of the history that arrived.
+pub(crate) fn replace_folder(
+    conn: &Connection,
+    key: &str,
+    folder: &str,
+    paths: Option<&crate::runner::host::PrivateHostPaths>,
+) -> rusqlite::Result<()> {
+    let Some(receipt) = receipt(conn, key)? else {
+        return Ok(());
+    };
+    let unreadable =
+        |error: serde_json::Error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
+    let mut metadata: Value = serde_json::from_str(&receipt.metadata).map_err(unreadable)?;
+    // The first line of a journal that names its folder grows or shrinks with the folder's
+    // name, and everything behind it moves by as much.
+    if metadata["pi_header"].is_object() {
+        let bytes = |folder: &str| value(folder).to_string().len() as i64;
+        let moved = bytes(folder) - bytes(metadata["folder"]["path"].as_str().unwrap_or(folder));
+        for at in ["/pi_header/receiver_bytes", "/billing_cut/bytes"] {
+            if let Some(length) = metadata.pointer_mut(at) {
+                if let Some(old) = length.as_u64() {
+                    *length = value(old.saturating_add_signed(moved));
+                }
+            }
+        }
+    }
+    metadata["folder"]["path"] = value(folder);
+    if let Some(paths) = paths {
+        metadata["pi_paths"] = value(paths);
+    }
+    conn.execute(
+        "UPDATE runner_move_receive SET metadata=?2 WHERE session_ref=?1",
+        params![key, metadata.to_string()],
+    )?;
+    Ok(())
+}
+
+/// Where the stream of chat `key` ended when a move brought the chat to a server whose usage
+/// is read by sequence numbers, for the chat's conversation `native`. What lies before it was
+/// counted where it was written.
+pub(crate) fn counted_end(
+    conn: &Connection,
+    key: &str,
+    native: &str,
+) -> rusqlite::Result<Option<u64>> {
+    Ok(admission(conn, key)?
+        .filter(|(activated, receipt)| *activated && receipt.native == native)
+        .filter(|(_, receipt)| matches!(receipt.billing_cut, Some(BillingCut::Seq(_))))
+        .map(|(_, receipt)| receipt.digest.end))
+}
+
+/// The server numbered the messages of chat `key` anew. The last one that was counted
+/// elsewhere has the number `seq` now.
+pub(crate) fn recount(conn: &Connection, key: &str, seq: u64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE runner_move_receive SET metadata=json_set(metadata,'$.billing_cut.seq',?2)
+         WHERE session_ref=?1",
+        params![key, i64::try_from(seq).unwrap_or(i64::MAX)],
+    )?;
+    Ok(())
+}
+
 /// Forget what cut `id` staged, and put back the receipts that it had replaced.
 pub(super) fn unstage(conn: &Connection, id: &str) -> rusqlite::Result<()> {
     let staged: Vec<(String, Pending)> = conn
@@ -1811,6 +1880,20 @@ fn snapshot_error(error: runner_snapshot::Error) -> ErrorBody {
         runner_snapshot::Error::Sql(error) => cuts::store_error(error),
         other => failed(other.code(), other.to_string()),
     }
+}
+
+/// The name and the text of a refusal, for a caller outside a move.
+pub fn named(error: ErrorBody) -> (String, String) {
+    let reason = error
+        .detail
+        .as_ref()
+        .and_then(|detail| detail["reason"].as_str());
+    let code = match reason {
+        Some(reason) => reason.to_owned(),
+        None if error.code == RefusalCode::Unavailable => "unavailable".to_owned(),
+        None => "receiver_refused".to_owned(),
+    };
+    (code, error.message)
 }
 
 pub fn failed(code: &str, message: impl Into<String>) -> ErrorBody {

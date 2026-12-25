@@ -167,6 +167,29 @@ impl ScopeEpochs {
             .unwrap_or_else(PoisonError::into_inner) = Some(sessions);
     }
 
+    /// The stamp of the scope that `owner` and `scope_ref` name at its live epoch, whichever
+    /// that is, `None` while none is live or the daemon doesn't serve the question.
+    pub(crate) async fn live(
+        &self,
+        owner: &Principal,
+        scope_ref: &str,
+    ) -> Result<Option<ScopeStamp>, NoAnswer> {
+        let describe = self
+            .describe
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(describe) = describe else {
+            return Ok(None);
+        };
+        let answer = timeout(QUESTION_WAIT, describe.describe(owner, scope_ref)).await;
+        match answer.unwrap_or(Err(NoAnswer::Failed)) {
+            Ok(described) => Ok(described.live),
+            Err(NoAnswer::NotServed) => Ok(None),
+            Err(failed) => Err(failed),
+        }
+    }
+
     /// Follow whatever `describe` names, without a runner: for tests of the routes themselves.
     #[cfg(any(test, feature = "test-seams"))]
     pub fn follow_for_test(&self, describe: Arc<dyn Describe>) -> Arc<FollowedEpochs> {
