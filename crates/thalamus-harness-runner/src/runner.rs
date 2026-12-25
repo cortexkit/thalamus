@@ -16,7 +16,7 @@ pub mod billing;
 pub mod cache_policy;
 pub use cache_policy::claude_code_marker_ttl_ms;
 pub mod catalog_trust;
-pub mod certificate;
+pub mod connection;
 pub mod effort_catalog;
 pub mod key_providers;
 pub use crate::neutral::rides::ThinkingMode;
@@ -55,10 +55,13 @@ pub mod fork;
 mod head_selection;
 pub mod held_ends;
 mod history;
+mod hook_groups;
 mod hook_times;
 pub mod host;
 pub(crate) mod host_drain;
 pub use host_drain::CALLS_SETTLE_WITHIN;
+mod ended_scope;
+pub(crate) use send::newer_scope;
 pub mod host_journal;
 pub mod host_parts;
 pub mod host_retry;
@@ -134,6 +137,7 @@ pub mod step_pictures;
 pub mod test_queue;
 pub use step_events::causes::Facts as StepCauseFacts;
 mod step_transform;
+pub(crate) use step_transform::in_force;
 pub(crate) use step_transform::post_tool;
 pub use step_transform::pre_tool;
 mod persistent;
@@ -191,6 +195,8 @@ mod tests_fill_reading;
 #[cfg(test)]
 mod tests_head_tools;
 #[cfg(test)]
+mod tests_hooks_at_acceptance;
+#[cfg(test)]
 mod tests_live_waits;
 #[cfg(test)]
 mod tests_message_marks;
@@ -203,11 +209,15 @@ mod tests_post_tool;
 #[cfg(test)]
 mod tests_pre_tool;
 #[cfg(test)]
+mod tests_pre_user_replace;
+#[cfg(test)]
 mod tests_protocol_gaps;
 #[cfg(all(test, feature = "test-support"))]
 mod tests_reply_method;
 #[cfg(test)]
 mod tests_result_cut;
+#[cfg(test)]
+mod tests_ride_refs;
 #[cfg(test)]
 mod tests_steer_before_start;
 #[cfg(test)]
@@ -1485,7 +1495,7 @@ pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
     if group == stopped_reply::GROUP {
         return stopped_reply::declared(harness);
     }
-    groups_for_harness(harness).contains(&group)
+    groups_for_harness(harness).contains(&group) || hook_groups::declared(harness).contains(&group)
 }
 
 /// Copy a host's declared operations or capability groups for `role.describe` or a
@@ -1547,6 +1557,7 @@ fn declared_host_groups_with_block_order(harness: &str, enabled: bool) -> Vec<&'
     if stopped_reply::declared(harness) {
         capabilities.push(stopped_reply::GROUP);
     }
+    capabilities.extend(hook_groups::declared(harness));
     capabilities
 }
 
@@ -1756,7 +1767,7 @@ fn describe_antigravity_contract(
     .with_session_retention(retention::describe_limits(release_expect))
     .with_fork_idle_s(fork::FORK_IDLE_S)
     .with_extensions(vec![HOST_START_EXTENSION.to_owned()])
-    .with_step_hooks(ANTIGRAVITY_STEP_HOOKS.iter().copied())
+    .with_step_hooks(STEP_HOOKS.iter().copied())
 }
 
 /// The description send admission checks a delivery list against for a session on
@@ -1810,9 +1821,6 @@ pub fn serves(method: &str, _params: Option<&Value>) -> bool {
 
 /// The step-transform hooks this runner calls (`role.describe.step_hooks`).
 pub const STEP_HOOKS: &[&str] = &["pre_user", "pre_tool", "post_tool"];
-/// Those that Antigravity's `role.describe` lists. A planner doesn't add an item with a
-/// `pre_user` hook to a plan for it.
-const ANTIGRAVITY_STEP_HOOKS: &[&str] = &["pre_tool", "post_tool"];
 
 /// The `role.describe` answer: a build-level description, the same for every session.
 pub fn describe() -> Value {
@@ -2308,7 +2316,11 @@ pub struct SessionRecord {
     /// step-transform provider may replace the results of which tools. Without its grant
     /// here a `replace` is refused, so a record that lost them takes nothing away from the
     /// user's protection.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "step_transform::stored_grants"
+    )]
     pub(crate) user_grants: Vec<cortexkit_role_step_transform_provider::grant::UserGrant>,
     /// The calls whose keys another runner minted, imported with the session by
     /// `ck-thalamus-harness move-sessions` ([`call_identity::ImportedCalls`]). Empty for a
@@ -2327,6 +2339,11 @@ pub struct SessionRecord {
     /// raises the version once more.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) serves_server_fallback: bool,
+    /// Whether a module ever replaced text of a message of this session. Until one does, a read
+    /// that asks for no display facts and the live stream look nobody up. A build from before
+    /// it may drop it: those two then name nobody until the next message is changed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) changed_messages: bool,
 }
 
 struct RequestRoute {
@@ -2377,6 +2394,11 @@ pub struct SendRecord {
     /// between this record and the handoff can still hand it over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// The modules that the user allowed to replace text of the message and that did, in that
+    /// order (llm-runner `changed_by`): served with the message this send wrote. The runner
+    /// keeps nothing of the text from before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_by: Vec<String>,
     /// The caller's own id for the user message this send writes, shown on that
     /// message's display row (the `client_message_id` group).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2579,6 +2601,10 @@ pub struct RunRecord {
     /// next run and never this one. Absent when the run started without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<cortexkit_role_llm_runner::cache::Cache>,
+    /// The plan generation whose hooks the run started with: the latest accepted one as the run
+    /// starts (`step_transform::in_force`). Absent on a run of a build that didn't record it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_generation: Option<u64>,
     /// The model-catalog trust period the run was admitted in, on a host whose requests
     /// the module checks one by one. Its requests go out only while that period lasts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3103,7 +3129,8 @@ impl Runner {
         };
         let commands_started = clock();
         let lifecycle = lifecycle::Lifecycle::from_env()?;
-        Ok(Arc::new_cyclic(|weak| Self {
+        let scopes = daemon_upgrade.scopes.clone();
+        let runner = Arc::new_cyclic(|weak| Self {
             self_ref: weak.clone(),
             store: store.with_discovery_runner(weak.clone()),
             ledger,
@@ -3219,7 +3246,10 @@ impl Runner {
             transcript_reads_from_start: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(test, feature = "test-seams"))]
             legacy_host_frames: std::sync::atomic::AtomicBool::new(false),
-        }))
+        });
+        let sessions: Arc<dyn crate::scope_epochs::Sessions> = runner.clone();
+        scopes.attach_sessions(Arc::downgrade(&sessions));
+        Ok(runner)
     }
 
     /// Whether this runner's OpenCode 2 and Pi sessions name their turn notes
@@ -3682,6 +3712,15 @@ impl Runner {
         Ok(registered
             .for_content(session.content.as_ref())?
             .unwrap_or(registered))
+    }
+
+    /// Tell the host of session `reference` that a run ended without a connection.
+    fn note_failed_connection(&self, reference: &str) {
+        if let Ok(Some(session)) = self.session(reference) {
+            if let Ok(host) = self.host_for(&session) {
+                host.connection_failed(&session.key, session.content.as_ref());
+            }
+        }
     }
 
     /// Waits until nothing holds `reference`'s send gate. A send is answered once it is
@@ -4313,6 +4352,11 @@ impl Runner {
                         "a plan change was accepted");
                     })
                     .inspect_err(|refusal| {
+                        if refusal.message == session_change::NOTE_WANTED {
+                            tracing::info!(target: "runner", session = ?binding.session_ref().ok(),
+                                "a plan change waits for its owner's note on the new system text");
+                            return;
+                        }
                         // A refused plan change otherwise leaves no trace here: the owner
                         // sees only the reply.
                         tracing::warn!(target: "runner", session = ?binding.session_ref().ok(),

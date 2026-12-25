@@ -20,7 +20,7 @@ uuid = { version = "1", features = ["v4"] }
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "cb2333032a42752566426ef00591c72e246f7546" }
+broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "6909d6ea35af8fe1bc9afa6f2148c37898540ccb" }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

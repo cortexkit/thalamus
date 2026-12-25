@@ -31,6 +31,9 @@ struct State {
 pub struct Upgrade {
     state: watch::Sender<State>,
     held: Mutex<HeldByDispatch>,
+    /// The scopes whose epoch the daemon refused. They are kept here because everything that
+    /// opens a session's route already holds this value, to wait out an announced reconnect.
+    pub scopes: std::sync::Arc<crate::scope_epochs::ScopeEpochs>,
 }
 
 impl Upgrade {

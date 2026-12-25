@@ -209,6 +209,18 @@ impl EntryCodec for Gemini {
         }
     }
 
+    /// The agent stores a result as a tool step after the reply making the call.
+    fn held_results<'a>(&self, value: &'a Value) -> super::HeldResults<'a> {
+        super::HeldResults {
+            calls: value["toolCallId"]
+                .as_str()
+                .filter(|_| value["kind"] == "tool")
+                .into_iter()
+                .collect(),
+            own: false,
+        }
+    }
+
     fn answer_stored_before_its_results(&self) -> bool {
         true
     }

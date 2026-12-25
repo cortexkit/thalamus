@@ -6,8 +6,8 @@
 //
 // When the auth plugins reach the vault through the module's relay, the module lists this
 // folder before them:
-// - in each unattended login (`opencode auth login`), which loads only the auth plugins:
-//   the Thalamus plugin needs the module's link, which a login doesn't get;
+// - in the server for the unattended logins, which loads only the auth plugins: the
+//   Thalamus plugin needs the module's link, which that server doesn't get;
 // - in the shared server, where the Thalamus plugin loads after the auth plugins so that
 //   its hooks run after theirs. An auth plugin that reaches the vault while it loads then
 //   finds the accessor already installed.

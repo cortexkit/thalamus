@@ -1,5 +1,5 @@
 use super::{fences, freeze::Gate, unavailable, value};
-use crate::agent_streams::door::Digest;
+use crate::agent_streams::{bring_back, door::Digest};
 use cortexkit_role_agent_data::{
     errors::{Detail, ErrorBody, InvalidStateDetail, RefusalCode},
     idempotency::{compare, Repeat},
@@ -14,7 +14,7 @@ use cortexkit_store::SqliteStore;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, Weak},
 };
 
@@ -173,7 +173,85 @@ fn erase_export_proof(conn: &Connection, cut: &str, key: &str) -> rusqlite::Resu
     Ok(())
 }
 
+/// The saved answer that marks a waiting chat as brought by a cut, before the chat's name.
+const ARRIVING: &str = "internal.arriving:";
+
+/// The waiting chats that an open move brings here, each with its cuts.
+pub(super) fn arriving(
+    db: &SqliteStore,
+) -> Result<BTreeMap<String, BTreeSet<String>>, crate::Error> {
+    let rows: Vec<(String, String)> = db.with_read(|conn| {
+        conn.prepare(
+            "SELECT substr(r.op, length(?1)+1), r.cut_id FROM runner_move_reply r
+             JOIN runner_move_cut c USING(cut_id)
+             WHERE r.op GLOB ?1||'*' AND c.step IN ('none','imported')",
+        )?
+        .query_map([ARRIVING], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect()
+    })?;
+    let mut arriving = BTreeMap::<_, BTreeSet<_>>::new();
+    for (session, cut) in rows {
+        arriving.entry(session).or_default().insert(cut);
+    }
+    Ok(arriving)
+}
+
+/// Drop the marks of every cut, or of one.
+pub(crate) fn forget_arrivals(conn: &Connection, cut: Option<&str>) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM runner_move_reply WHERE op GLOB ?1||'*' AND (?2 IS NULL OR cut_id=?2)",
+        params![ARRIVING, cut],
+    )?;
+    Ok(())
+}
+
 impl Cuts {
+    /// Those of `keys` that wait here while another computer has them come with cut `id` now:
+    /// the bring-back task leaves them alone until the cut is activated or aborted, also after
+    /// a restart and also when this import fails.
+    pub(super) fn begin_arrival(
+        &self,
+        id: &str,
+        refs: &Refs,
+        keys: &[&str],
+    ) -> Result<(), ErrorBody> {
+        let mut added = Vec::new();
+        let begun = self.db.with_conn_fenced(|tx| {
+            for &key in keys {
+                if !bring_back::waits_elsewhere(tx, key)? {
+                    continue;
+                }
+                match self.gate.arrive(id, key) {
+                    Some(true) => added.push(key),
+                    Some(false) => {}
+                    None => {
+                        return Ok(Err(unavailable(
+                            "the chat's data are being written back from the backup",
+                        )))
+                    }
+                }
+                tx.execute(
+                    "INSERT INTO runner_move_cut VALUES (?1,?2,'none')
+                     ON CONFLICT(cut_id) DO UPDATE SET refs=excluded.refs WHERE step='none'",
+                    params![id, value(refs).to_string()],
+                )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO runner_move_reply VALUES (?1,?2,'null','null')",
+                    params![id, format!("{ARRIVING}{key}")],
+                )?;
+            }
+            Ok(Ok(()))
+        });
+        // The refusal above commits what was written for an earlier key, so only a failed
+        // transaction takes the marks back.
+        if begun.is_err() {
+            for key in added {
+                self.gate.arrival_ended(id, Some(key));
+            }
+        }
+        begun.map_err(store_error)?
+    }
+
     pub(crate) fn open(db: Arc<SqliteStore>) -> Result<Self, crate::Error> {
         let gate = Gate::load(&db)?;
         if gate.has_freezes() {
@@ -342,14 +420,17 @@ impl Cuts {
         self.finish_thaw(id, |tx, keys| {
             let outcome = finish_after_export(tx, request, Step::Aborted, reply)?;
             if matches!(outcome, Finish::Done) {
-                tx.execute("DELETE FROM runner_move_receive WHERE cut_id=?1", [id])?;
+                super::receive::unstage(tx, id)?;
+                forget_arrivals(tx, Some(id))?;
                 for key in keys {
                     erase_export_proof(tx, id, key)?;
                 }
             }
             Ok(outcome)
         })?
-        .require_finished()
+        .require_finished()?;
+        self.gate.arrival_ended(id, None);
+        Ok(())
     }
 
     /// Undo a refused prepare. A runner-state frame that prepare started but did not

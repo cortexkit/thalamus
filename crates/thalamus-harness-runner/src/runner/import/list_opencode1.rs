@@ -104,7 +104,7 @@ pub(super) fn sessions(
         }
         if row.title.is_empty() {
             row.title = if api {
-                opencode2::first_user_text(conn, &row.session)?
+                opencode2::first_user_text(conn, &row.session, None)?
             } else {
                 first_prompt(conn, &index, &row.session)?
             }
