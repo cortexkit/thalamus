@@ -1,0 +1,162 @@
+[
+ {
+  "name": "control",
+  "file": "crates/thalamus-harness-runner/src/agent_data/parts/hold.rs",
+  "from": "//! Who may change a part's files now.",
+  "to": "//! Who may change the files of a part now.",
+  "pkgs": [
+   "thalamus-harness-archive",
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": {
+   "thalamus-harness-archive": "",
+   "thalamus-harness-runner": "agent_data closed runner_snapshot parts harness_move retention",
+   "thalamus-harness-module": "sealed_carried sealed_calls agent_data"
+  }
+ },
+ {
+  "name": "head-goes-first",
+  "file": "crates/thalamus-harness-archive/src/store/carried.rs",
+  "from": "waiting.sort_by_key(|(_, file)| (file.name.ends_with(\"/head\"), file.name.clone()));",
+  "to": "waiting.sort_by_key(|(_, file)| (!file.name.ends_with(\"/head\"), file.name.clone()));",
+  "pkgs": [
+   "thalamus-harness-archive",
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": {
+   "thalamus-harness-archive": "",
+   "thalamus-harness-runner": "agent_data closed runner_snapshot parts harness_move retention",
+   "thalamus-harness-module": "sealed_carried sealed_calls agent_data"
+  }
+ },
+ {
+  "name": "newer-part-here-replaced",
+  "file": "crates/thalamus-harness-archive/src/store/carried.rs",
+  "from": "if versions.map_err(backend)?.last() > Some(&version) || here.1 > version {",
+  "to": "if versions.map_err(backend)?.is_empty() {",
+  "pkgs": [
+   "thalamus-harness-archive",
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": {
+   "thalamus-harness-archive": "",
+   "thalamus-harness-runner": "agent_data closed runner_snapshot parts harness_move retention",
+   "thalamus-harness-module": "sealed_carried sealed_calls agent_data"
+  }
+ },
+ {
+  "name": "recorded-part-not-asked",
+  "file": "crates/thalamus-harness-archive/src/store/carried.rs",
+  "from": "if let Some(known) = known {\n            match",
+  "to": "if let Some(known) = known.filter(|_| false) {\n            match",
+  "pkgs": [
+   "thalamus-harness-archive",
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": {
+   "thalamus-harness-archive": "",
+   "thalamus-harness-runner": "agent_data closed runner_snapshot parts harness_move retention",
+   "thalamus-harness-module": "sealed_carried sealed_calls agent_data"
+  }
+ },
+ {
+  "name": "deletion-mark-stays",
+  "file": "crates/thalamus-harness-archive/src/store/carried.rs",
+  "from": "        others.push(format!(\"heads/{}/{DELETING}\", address.0));\n",
+  "to": "        let _ = DELETING;\n",
+  "pkgs": [
+   "thalamus-harness-archive",
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": {
+   "thalamus-harness-archive": "",
+   "thalamus-harness-runner": "agent_data closed runner_snapshot parts harness_move retention",
+   "thalamus-harness-module": "sealed_carried sealed_calls agent_data"
+  }
+ },
+ {
+  "name": "part-free-before-its-chat",
+  "file": "crates/thalamus-harness-runner/src/runner/harness_move/left.rs",
+  "from": "used |= arrived.awaits_writer;",
+  "to": "used |= false;",
+  "pkgs": [
+   "thalamus-harness-archive",
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": {
+   "thalamus-harness-archive": "",
+   "thalamus-harness-runner": "agent_data closed runner_snapshot parts harness_move retention",
+   "thalamus-harness-module": "sealed_carried sealed_calls agent_data"
+  }
+ },
+ {
+  "name": "holds-forgotten-at-start",
+  "file": "crates/thalamus-harness-runner/src/agent_data/parts/hold.rs",
+  "from": "            holds.add(&cut, &locator);\n        }\n        Ok(holds)",
+  "to": "            let _ = (&cut, &locator);\n        }\n        Ok(holds)",
+  "pkgs": [
+   "thalamus-harness-archive",
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": {
+   "thalamus-harness-archive": "",
+   "thalamus-harness-runner": "agent_data closed runner_snapshot parts harness_move retention",
+   "thalamus-harness-module": "sealed_carried sealed_calls agent_data"
+  }
+ },
+ {
+  "name": "older-build-takes-it",
+  "file": "crates/thalamus-harness-runner/src/runner_snapshot/validate.rs",
+  "from": "Some(_) => SEALED_HISTORY_VERSION,",
+  "to": "Some(_) => version,",
+  "pkgs": [
+   "thalamus-harness-archive",
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": {
+   "thalamus-harness-archive": "",
+   "thalamus-harness-runner": "agent_data closed runner_snapshot parts harness_move retention",
+   "thalamus-harness-module": "sealed_carried sealed_calls agent_data"
+  }
+ },
+ {
+  "name": "sealing-stops-after-refusal",
+  "file": "crates/thalamus-harness-runner/src/runner/agent_data.rs",
+  "from": "        self.stream_discard_wake.notify_one();\n        self.seal_again(&req.refs);\n        Ok(())\n",
+  "to": "        self.stream_discard_wake.notify_one();\n        Ok(())\n",
+  "pkgs": [
+   "thalamus-harness-archive",
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": {
+   "thalamus-harness-archive": "",
+   "thalamus-harness-runner": "agent_data closed runner_snapshot parts harness_move retention",
+   "thalamus-harness-module": "sealed_carried sealed_calls agent_data"
+  }
+ },
+ {
+  "name": "files-of-another-chat-kept",
+  "file": "crates/thalamus-harness-runner/src/agent_data/parts/receive.rs",
+  "from": "            files.changed(locator);\n",
+  "to": "",
+  "pkgs": [
+   "thalamus-harness-archive",
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": {
+   "thalamus-harness-archive": "",
+   "thalamus-harness-runner": "agent_data closed runner_snapshot parts harness_move retention",
+   "thalamus-harness-module": "sealed_carried sealed_calls agent_data"
+  }
+ }
+]

@@ -1,0 +1,47 @@
+name: Planted faults
+
+# Not for main.
+on:
+  push:
+    branches: ['faults-*']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_TERM_COLOR: never
+
+jobs:
+  fault:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix: { name: ["control", "head-goes-first", "newer-part-here-replaced", "recorded-part-not-asked", "deletion-mark-stays", "part-free-before-its-chat", "holds-forgotten-at-start", "older-build-takes-it", "sealing-stops-after-refusal", "files-of-another-chat-kept"] }
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: Tests
+        shell: bash {0}
+        run: |
+          python3 - "${{ matrix.name }}" <<'P'
+          import json,sys
+          f=next(f for f in json.load(open('docs/faults.json')) if f['name']==sys.argv[1])
+          s=open(f['file']).read(); assert s.count(f['from'])==1; open(f['file'],'w').write(s.replace(f['from'],f['to']))
+          open('plan','w').write(''.join(f"{p} {f['tests'][p]}\n" for p in f['pkgs']))
+          P
+          git diff --stat; bad=0; : > failed
+          while read -r p F <&3; do
+            X=; [ $p = thalamus-harness-module ] && X="--features thalamus-harness-module/test-support"
+            cargo test --locked -p $p $X --lib --tests --no-run < /dev/null || { echo "DOESN'T COMPILE"; exit 1; }
+            K=--lib; [ $p = thalamus-harness-archive ] && K="--lib --tests"
+            cargo test --locked -p $p $X $K --no-fail-fast -- $F --skip a_move_to_a_restored_computer_replaces_the_record_that_waits > out 2>&1 < /dev/null || bad=1
+            grep -aE "^test .*FAILED|^test result" out | sort -u | head -30
+          done 3< plan
+          W=0; [ "${{ matrix.name }}" = control ] && W=1
+          if [ $bad -ne 0 ]; then echo "SOME TEST FAILED"; exit $W; else echo "NO TEST FAILED"; exit $((1-W)); fi
