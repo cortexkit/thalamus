@@ -3957,6 +3957,64 @@ impl Host for Opencode2Host {
         true
     }
 
+    async fn place_here(
+        &self,
+        _reference: &str,
+        session: &crate::runner::SessionRecord,
+        _project: &std::path::Path,
+    ) -> Result<crate::runner::host::ChatPlace, (String, String)> {
+        let Some(ContentLocator::Opencode2 {
+            session: native,
+            server,
+        }) = &session.content
+        else {
+            return Err((
+                "agent_stream_no_session_record".into(),
+                "the record names no OpenCode session".into(),
+            ));
+        };
+        Ok(crate::runner::host::ChatPlace {
+            content: ContentLocator::Opencode2 {
+                session: native.clone(),
+                server: self.same_server_here(server)?,
+            },
+            private_host_paths: session.launch.private_host_paths.clone(),
+        })
+    }
+
+    async fn take_in_stored(
+        &self,
+        _runner: &crate::runner::Runner,
+        reference: &str,
+        session: &crate::runner::SessionRecord,
+    ) -> Result<(), crate::Error> {
+        let Some(ContentLocator::Opencode2 {
+            session: native, ..
+        }) = &session.content
+        else {
+            return Err("the record names no OpenCode session".into());
+        };
+        self.server_for_content(session.content.as_ref())?
+            .take_in_history(reference, session, native)
+            .await
+    }
+
+    async fn declare_returned(
+        &self,
+        runner: &crate::runner::Runner,
+        _reference: &str,
+        _session: &crate::runner::SessionRecord,
+    ) -> Result<(), crate::Error> {
+        runner.publish_billing(None).map(drop)
+    }
+
+    fn names_nothing_here(&self, session: &crate::runner::SessionRecord) -> bool {
+        match &session.content {
+            Some(ContentLocator::Opencode2 { server, .. }) => !self.names_our_server(server),
+            _ => false,
+        }
+    }
+
     /// The driver learns of the server's changes from its event stream, which can trail
     /// an operation: an operation first reads the session's newest messages itself, so it
     /// never serves a message a person already undid.

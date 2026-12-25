@@ -14,10 +14,11 @@ use crate::{
     runner::{
         export::ExportFile,
         host::{
-            ExportCount, ExportError, Host, HostExport, HostState, Launch, Launched, ModelsUnknown,
-            TurnEnding,
+            ChatPlace, ExportCount, ExportError, Host, HostExport, HostState, Launch, Launched,
+            ModelsUnknown, TurnEnding,
         },
         store::{harness_content::ContentLocator, Store},
+        SessionRecord,
     },
 };
 use async_trait::async_trait;
@@ -3264,6 +3265,109 @@ impl Host for PiHeadHost {
         true
     }
 
+    /// Every chat gets a folder of the module's own, also one that ran on a session file of
+    /// the person's: that file was on the other computer.
+    #[cfg(any(unix, windows))]
+    async fn place_here(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        project: &Path,
+    ) -> Result<ChatPlace, (String, String)> {
+        use crate::agent_data::receive::{journal, named, JournalHost, Kind};
+        let Some(ContentLocator::Pi {
+            file,
+            session: native,
+        }) = &session.content
+        else {
+            return Err((
+                "agent_stream_no_session_record".into(),
+                "the record names no Pi session file".into(),
+            ));
+        };
+        let supervisor = self.session_supervisor().ok_or_else(|| {
+            (
+                "agent_stream_host_unavailable".to_owned(),
+                "Pi can't be started on this computer".to_owned(),
+            )
+        })?;
+        let place = journal::returned(
+            supervisor.as_ref(),
+            Kind::Pi,
+            (reference, native),
+            file,
+            (&session.project_root, project),
+        )
+        .map_err(named)?;
+        let private_host_paths = if place == *file {
+            session.launch.private_host_paths.clone()
+        } else {
+            Some(JournalHost::pi_paths(supervisor.as_ref(), reference).map_err(named)?)
+        };
+        Ok(ChatPlace {
+            content: ContentLocator::Pi {
+                file: place,
+                session: native.clone(),
+            },
+            private_host_paths,
+        })
+    }
+
+    /// Pi works in the folder that the first line of its session file names.
+    fn fit_to_folder(&self, data: &mut Vec<u8>, folder: &str) {
+        let Some(end) = data.iter().position(|byte| *byte == b'\n') else {
+            return;
+        };
+        let mut header = data[..=end].to_vec();
+        match crate::agent_data::receive::journal::pi_header(&header, folder) {
+            Ok(edit) => {
+                edit.apply(&mut header);
+                data.splice(..=end, header);
+            }
+            Err(error) => {
+                tracing::warn!(target: "pi_head", why = %error.message, "a Pi session file's folder stays as it is");
+            }
+        }
+    }
+
+    /// The endpoint reads the journal that the record names, whether a Pi is attached or not.
+    #[cfg(any(unix, windows))]
+    async fn take_in_stored(
+        &self,
+        _runner: &crate::runner::Runner,
+        reference: &str,
+        _session: &SessionRecord,
+    ) -> Result<(), crate::Error> {
+        let endpoint = self
+            .session_supervisor()
+            .and_then(|supervisor| supervisor.endpoint()?.upgrade())
+            .ok_or("the Pi attach endpoint doesn't run")?;
+        Ok(endpoint.take_in(reference, false).await?)
+    }
+
+    #[cfg(any(unix, windows))]
+    async fn declare_returned(
+        &self,
+        _runner: &crate::runner::Runner,
+        _reference: &str,
+        session: &SessionRecord,
+    ) -> Result<(), crate::Error> {
+        let supervisor = self
+            .session_supervisor()
+            .ok_or("no Pi supervisor runs to declare the chat's session folder")?;
+        Ok(supervisor.declare_returned(&session.launch)?)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn names_nothing_here(&self, session: &SessionRecord) -> bool {
+        session
+            .launch
+            .private_host_paths
+            .as_ref()
+            .zip(self.session_supervisor())
+            .is_some_and(|(paths, supervisor)| !supervisor.keeps(&paths.session_dir))
+    }
+
     async fn prepare_ids(
         &self,
         key: &str,
@@ -3390,7 +3494,9 @@ impl Host for PiHeadHost {
     /// last list answers if Pi did not invalidate it, so a send isn't refused for the
     /// moments no Pi is attached. If an attached Pi can't give a valid list, the module
     /// reports [`ModelsUnknown`] rather than reviving a detached Pi's list or permanently
-    /// refusing a model it can't check yet. Each head has its own list, and this check
+    /// refusing a model it can't check yet. Where no Pi has listed its models since the module
+    /// started, a model in the list that the module publishes for Pi can be selected, so that a
+    /// chat whose Pi has stopped can change its model. Each head has its own list, and this check
     /// names only a folder. If two heads in one folder differ, Pi can still refuse a
     /// model the other head listed when the run starts.
     async fn model_route(
@@ -3441,12 +3547,17 @@ impl Host for PiHeadHost {
             .filter(runs_there)
             .filter_map(Attached::rpc)
             .peekable();
-        self.models
-            .lock()
-            .unwrap()
-            .get(directory)
-            .filter(|roster| sources.peek().is_none() || sources.any(|rpc| roster.belongs_to(&rpc)))
-            .and_then(|roster| roster.while_current(named))
+        let rosters = self.models.lock().unwrap();
+        let Some(roster) = rosters.get(directory) else {
+            let published = sources.peek().is_none().then(|| self.catalog_route(model));
+            return published
+                .flatten()
+                .map(Some)
+                .ok_or(ModelsUnknown::Unavailable);
+        };
+        (sources.peek().is_none() || sources.any(|rpc| roster.belongs_to(&rpc)))
+            .then(|| roster.while_current(named))
+            .flatten()
             .ok_or(ModelsUnknown::Unavailable)
     }
 

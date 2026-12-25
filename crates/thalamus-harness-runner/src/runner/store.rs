@@ -682,6 +682,12 @@ impl<'a> Tx<'a> {
             payer: None,
         }
     }
+
+    /// Append the events queued on a [`Self::detached`] handle, and the notices for the
+    /// senders of the sends it wrote. Nobody listens yet while the store is being opened.
+    pub(super) fn finish_detached(self) -> rusqlite::Result<()> {
+        self.flush().map(drop)
+    }
 }
 
 impl Tx<'_> {

@@ -102,6 +102,13 @@ pub async fn pause_admission(id: &str) {
     }
 }
 
+/// Where a host keeps a chat on this computer.
+pub struct ChatPlace {
+    pub content: super::store::harness_content::ContentLocator,
+    /// The chat's [`Launch::private_host_paths`] there.
+    pub private_host_paths: Option<PrivateHostPaths>,
+}
+
 /// Everything one host launch needs. It is stored with the session so a module restart
 /// can relaunch the same native session with the same frozen settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -516,6 +523,78 @@ pub trait Host: std::any::Any + Send + Sync {
         _content: Option<&super::store::harness_content::ContentLocator>,
     ) -> Result<Option<&Arc<dyn Host>>, crate::Error> {
         Ok(None)
+    }
+
+    /// Where this host keeps the chat `session` on this computer, for a chat that comes back
+    /// from a backup without its data. Its record may name folders of the computer that the
+    /// backup is from, and nothing may be written there. `project` is the folder on this
+    /// computer that the chat works in from now on. Asked anew at each try, so the same
+    /// chat and folder always give the same place, and nothing is made or written. A place
+    /// that something else than this chat has taken is refused, with a code and why.
+    ///
+    /// By default the chat stays where its record says: the host's records name no folder.
+    async fn place_here(
+        &self,
+        _reference: &str,
+        session: &super::SessionRecord,
+        _project: &std::path::Path,
+    ) -> Result<ChatPlace, (String, String)> {
+        Ok(ChatPlace {
+            content: session.content.clone().ok_or_else(|| {
+                (
+                    "agent_stream_no_session_record".to_owned(),
+                    "the chat's record doesn't say where its data live".to_owned(),
+                )
+            })?,
+            private_host_paths: session.launch.private_host_paths.clone(),
+        })
+    }
+
+    /// Make `data`, a chat's stored data about to be written to the place that
+    /// [`Self::place_here`] gave, name `folder`, the folder the chat works in now.
+    ///
+    /// By default the data name no folder that the host goes by.
+    fn fit_to_folder(&self, _data: &mut Vec<u8>, _folder: &str) {}
+
+    /// Hand the runner the messages that this host's store holds of the chat `session` and
+    /// the runner's index doesn't, as [`Self::catch_up`] does for one that runs. The chat
+    /// isn't open: no process or turn is started for it, and it stays closed afterwards. It
+    /// returns once every stored message is taken in. A host whose store is reached through
+    /// a server that all its chats share may start that server.
+    ///
+    /// By default there is nothing to take in: the host's store holds no more than the runner.
+    async fn take_in_stored(
+        &self,
+        _runner: &super::Runner,
+        _reference: &str,
+        _session: &super::SessionRecord,
+    ) -> Result<(), crate::Error> {
+        Ok(())
+    }
+
+    /// Put the chat `session`, whose data came back, on the list by which the usage in this
+    /// host's store is read, as a start of the chat does. The list is no part of a backup. Its
+    /// reader knows a reply it has counted by the reply's own id, so all of the chat may lie
+    /// before it again, except what an earlier move of the chat put behind a limit: that was
+    /// never counted on the computer the backup is from. A chat on the list keeps its entry.
+    ///
+    /// By default there is no such list.
+    async fn declare_returned(
+        &self,
+        _runner: &super::Runner,
+        _reference: &str,
+        _session: &super::SessionRecord,
+    ) -> Result<(), crate::Error> {
+        Ok(())
+    }
+
+    /// Whether the place that the record `session` names isn't one of this host's: the record
+    /// came with the backup of another computer, and the chat was never brought back here. Its
+    /// clean-up then has nothing to stop, to wait for or to delete on this host.
+    ///
+    /// By default false: the host finds a chat's data by its id in its own folder.
+    fn names_nothing_here(&self, _session: &super::SessionRecord) -> bool {
+        false
     }
 
     /// Bind a dormant session or report readiness using local state only. By default,

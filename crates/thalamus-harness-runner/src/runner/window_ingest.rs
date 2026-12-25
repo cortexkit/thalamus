@@ -247,7 +247,11 @@ impl Runner {
         if session.expired_at.is_some() {
             return Err("session_expired");
         }
-        if session.parked {
+        // A chat that is being brought back from the backup takes in what its host's store
+        // holds beyond this index. All of it was written on the computer that the backup is
+        // from, so it is over: it belongs to no run here and starts none.
+        let history = self.store.cuts.gate.settling(session_ref);
+        if session.parked && !history {
             return Err("host_parked");
         }
         if !session.excluded_message_ids.is_empty() {
@@ -639,6 +643,7 @@ impl Runner {
                 if earlier_run.is_none()
                     && owner.is_none()
                     && session.head
+                    && !history
                     && fresh_users.contains(&m.mid)
                     && session
                         .hosted_since
@@ -1038,7 +1043,8 @@ impl Runner {
                     let Some(run) = tx.run_state::<super::RunRecord>(owner)? else {
                         continue;
                     };
-                    if run.calls_lineage_changed {
+                    // No call of a finished history is still to be answered here.
+                    if run.calls_lineage_changed || history {
                         continue;
                     }
                     for call in super::tool_calls::calls(

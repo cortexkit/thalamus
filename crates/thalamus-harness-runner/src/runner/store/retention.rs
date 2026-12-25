@@ -259,7 +259,11 @@ impl Store {
                      let pending_returns = query.query_map([], |row| {
                          Ok((row.get(0)?, (row.get(1)?, super::read_u64(row, 2)?)))
                      })?.collect::<rusqlite::Result<_>>()?;
-                     Ok((sessions, forks, copies, received, pending_returns))
+                     let awaited = crate::agent_streams::bring_back::awaited(tx)?
+                         .into_iter()
+                         .filter(|session| !self.cuts.gate.settling(session))
+                         .collect();
+                     Ok((sessions, forks, copies, received, pending_returns, awaited))
                 })?)
             },
             |temporary| {

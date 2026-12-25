@@ -26,11 +26,11 @@
 //!    the live journal records onto the copy;
 //! 5. moves `store.db`, `store.db-wal`, `store.db-shm` and `store.db-journal` into the
 //!    same undo folder, renames the verified copy to `store.db` and fsyncs the
-//!    directory on Unix. A folder of files that belongs to the copy ([`stage_tree`])
-//!    changes places in the same step, so the store and its files are both the
-//!    restored ones or both the old ones. Windows flushes file contents but has no directory fsync;
-//!    the undo copy and placing journal support recovery, not power-loss durability
-//!    of directory entries.
+//!    directory on Unix. What belongs to the copy (its files of closed messages, say)
+//!    changes places in the same exchange ([`placing`]), so the store and its files are
+//!    all the restored ones or all the old ones. Windows flushes file contents but has no
+//!    directory fsync; the undo copy and placing journal support recovery, not power-loss
+//!    durability of directory entries.
 //!
 //! Taking the lease raises its epoch and creates the directory and lease file if
 //! needed. The command can also repair an interrupted install before refusing the
@@ -39,15 +39,22 @@
 //! undo folder. After checking the restored file and taking the lease, the next run
 //! uses that file to recover before comparing the new copy with the live store.
 //!
+//! [`restore`] takes a whole [`Backup`] into use, also on a computer whose store is another
+//! one, and [`undo`] goes back to what an undo folder holds. `restore <folder>` and
+//! `restore --undo <folder>` are their command line ([`command`]).
+//!
 //! The restore detection itself does not run here. It writes the sidecar, which this
 //! command must not touch, so it runs on the module's next start.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+pub mod command;
+mod placing;
 
 use cortexkit_store::{
     acquire_store_lease, Isolation, Migration, RemovalsHandler, SqliteOpenOptions, SqliteStore,
@@ -64,13 +71,10 @@ pub const SUBCOMMAND: &str = "restore-install";
 pub const STORE_FILE: &str = "store.db";
 /// The folder, beside the live store, that holds each install's previous files.
 pub const UNDO_DIR: &str = "restore-undo";
-/// The verified copy's name inside its undo folder until it is renamed to `store.db`.
-pub const INCOMING_FILE: &str = "incoming.db";
 /// A module's explicit obligation to finish a backup restore before it serves.
 pub const RESTORE_FROM_BACKUP: &str = "restore-from-backup";
-const INCOMING_MARKER: &str = "incoming-restore-from-backup";
-/// Present in an undo folder from just before the live files move until the copy is
-/// in place. Finding it means an earlier install stopped part-way.
+/// Present in an undo folder from just before the live files move until the new ones are
+/// in place. Finding it means an earlier exchange stopped part-way.
 pub const PLACING_FILE: &str = "PLACING";
 
 /// The live store's files that leave the directory with it. The `-wal`, `-shm` and
@@ -87,11 +91,12 @@ pub const MOVED_ASIDE: [&str; 5] = [
 /// The folder of sealed old messages that a store's rows name. A restore from a backup
 /// brings it along ([`stage_tree`]); every other placement leaves the live one alone.
 pub const CLOSED_HISTORY: &str = "closed-history";
-/// The restored folder's name inside its undo folder until it is in place.
-const INCOMING_TREE: &str = "incoming-closed-history";
-/// Present in an undo folder once a restored folder was staged there. With it, a missing
-/// [`INCOMING_TREE`] means that the folder in the live directory is the restored one.
-const TREE_STAGED: &str = "CLOSED-HISTORY-STAGED";
+/// The folder of the removals journal, which cortexkit-store keeps beside the store.
+pub const REMOVALS_DIR: &str = "removals";
+/// The folder of the module's payer store.
+pub const PAYER_DIR: &str = "payer";
+/// The payer store's file inside [`PAYER_DIR`].
+pub const PAYER_FILE: &str = "payer.db";
 
 /// The journal files SQLite may keep beside a database. A restored file with any of
 /// them beside it is not the plain file Engram produces, and its contents are not
@@ -141,6 +146,29 @@ pub struct Module<'a> {
     /// `None` for a module that keeps no journal; its copy is opened with
     /// [`StoreLease::open_scratch`], which refuses a live store that has one.
     pub removals: Option<&'a dyn RemovalsHandler>,
+    /// How many chats a store holds that aren't over. A store is never replaced by another
+    /// one's backup without the person's word while it has any. `None` for a module that
+    /// never takes a whole [`Backup`].
+    pub chats: Option<CountChats>,
+    /// The module's payer store, when it has one: a backup's copy is checked like the store.
+    pub payer: Option<Companion<'a>>,
+    /// The folders at the top of [`CLOSED_HISTORY`] that belong to the computer they were
+    /// written on, and are never taken from a backup.
+    pub closed_history_local: &'a [&'a str],
+}
+
+/// Counts the chats in a store opened read-only, also one of an older schema. The second
+/// argument says that the store is a backup's copy, whose chats don't all come back.
+pub type CountChats = fn(&Connection, bool) -> rusqlite::Result<u64>;
+
+/// Another SQLite store of the module, which travels with its main one.
+pub struct Companion<'a> {
+    /// The namespace its owner row names, under the module's own id.
+    pub namespace: &'a str,
+    /// As [`Module::identifying_namespaces`].
+    pub identifying_namespaces: &'a [&'a str],
+    /// As [`Module::chains`].
+    pub chains: Vec<(String, u32)>,
 }
 
 /// Why the module's migrations refused the copy.
@@ -180,20 +208,21 @@ pub struct Request {
     pub into: PathBuf,
 }
 
-/// A test-only failure point between moving the live files aside and renaming the
-/// copy into place. Production always passes [`Fault::None`].
+/// A test-only failure point. Production always passes [`Fault::None`].
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
     None,
-    /// Fail as a rename error would, so the moved files are put back.
+    /// Once the live files moved aside, fail as a rename error would, so they are put back.
     FailAfterUndo,
-    /// Stop as a killed process would: nothing is put back.
+    /// Stop there as a killed process would: nothing is put back.
     CrashAfterUndo,
-    /// The same, once a restored folder is in place and before the copy is.
-    CrashAfterTree,
-    /// Fail as a rename error would at that point, so the moved files are put back.
-    FailAfterTree,
+    /// Stop once everything but the store itself is in place.
+    CrashBeforeStore,
+    /// Fail there as a rename error would.
+    FailBeforeStore,
+    /// Stop right after so many renames.
+    CrashAfterRename(usize),
 }
 
 /// What a successful install did.
@@ -210,6 +239,31 @@ pub struct Placed {
     pub live_unreadable: Option<String>,
     /// Whether a restored [`CLOSED_HISTORY`] folder was placed with the store.
     pub closed_history: bool,
+}
+
+/// What else of a backup is taken into use together with its store ([`restore`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Backup {
+    pub removals: Option<PathBuf>,
+    pub closed_history: Option<PathBuf>,
+    /// The payer store's file.
+    pub payer: Option<PathBuf>,
+    /// Set the chats of another store aside, if this computer has any.
+    pub replace: bool,
+    /// Do everything but the placement, and leave no trace of it.
+    pub check: bool,
+}
+
+/// What a run learned on its way, also one that is then refused.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Seen {
+    /// The chats in the files that are, or would be, taken into use.
+    pub comes_back: Option<u64>,
+    /// The chats in the live store. `None` also when it can't be read.
+    pub here_now: Option<u64>,
+    /// The room that the placement takes beside the backup's own files, which it copies. The
+    /// disk may need less, where a copy shares its blocks. `None` until it is known.
+    pub needs_bytes: Option<u64>,
 }
 
 /// Why the command refused or failed. Each has a stable code for the refusal line.
@@ -253,6 +307,22 @@ pub enum Refusal {
     RemovalsHandlerRequired,
     ModuleRunning(String),
     HostsMayBeAlive(String),
+    /// The live store is another one than the backup's and has chats, which would be set
+    /// aside. `None` when it can't be read, so that nobody knows how many.
+    LiveStoreHasChats(Option<u64>),
+    /// The folder doesn't hold this module's store as the backup service restores it.
+    BackupWithoutStore(String),
+    /// The backup's own description can't be read, or describes another module's.
+    BackupDescriptionUnreadable(String),
+    /// The folder isn't the undo folder of a finished placement in this directory.
+    UndoFolderUnknown(PathBuf),
+    /// The folder's files went back before.
+    UndoFolderUsed(PathBuf),
+    /// Something took a file out of the undo folder.
+    UndoFolderIncomplete {
+        folder: PathBuf,
+        missing: String,
+    },
     StoreIdMismatch {
         restored: String,
         /// The store id the comparison was made against.
@@ -293,6 +363,12 @@ impl Refusal {
             Self::RemovalsHandlerRequired => "removals-handler-required",
             Self::ModuleRunning(_) => "module-running",
             Self::HostsMayBeAlive(_) => "hosts-may-be-alive",
+            Self::LiveStoreHasChats(_) => "live-store-has-chats",
+            Self::BackupWithoutStore(_) => "backup-without-store",
+            Self::BackupDescriptionUnreadable(_) => "backup-description-unreadable",
+            Self::UndoFolderUnknown(_) => "undo-folder-unknown",
+            Self::UndoFolderUsed(_) => "undo-folder-used",
+            Self::UndoFolderIncomplete { .. } => "undo-folder-incomplete",
             Self::StoreIdMismatch { .. } => "store-id-mismatch",
             Self::InterruptedInstall(_) => "interrupted-install",
             Self::VerifyFailed(_) => "verify-failed",
@@ -339,6 +415,28 @@ impl fmt::Display for Refusal {
             ),
             Self::ModuleRunning(detail) => write!(f, "the module holds its store; stop it first ({detail})"),
             Self::HostsMayBeAlive(detail) => f.write_str(detail),
+            Self::LiveStoreHasChats(Some(count)) => write!(
+                f,
+                "the live store is another one than the backup's and has {count} chats; --replace moves them into the undo folder"
+            ),
+            Self::LiveStoreHasChats(None) => write!(
+                f,
+                "the live store can't be read, so it may be another one than the backup's and have chats; --replace moves it into the undo folder"
+            ),
+            Self::BackupWithoutStore(detail) | Self::BackupDescriptionUnreadable(detail) => {
+                f.write_str(detail)
+            }
+            Self::UndoFolderUnknown(folder) => write!(
+                f,
+                "{} isn't the undo folder of a finished placement in this data directory",
+                folder.display()
+            ),
+            Self::UndoFolderUsed(folder) => {
+                write!(f, "the files of {} went back before", folder.display())
+            }
+            Self::UndoFolderIncomplete { folder, missing } => {
+                write!(f, "{} no longer holds {missing}", folder.display())
+            }
             Self::StoreIdMismatch {
                 restored,
                 live,
@@ -348,7 +446,8 @@ impl fmt::Display for Refusal {
                 f,
                 "the restored file is store {restored}, but {source} names store {live}. \
                  If the live store is a fresh one this machine created after the loss, move \
-                 {STORE_FILE} and {SIDECAR_FILE} out of {} and rerun",
+                 {STORE_FILE} and {SIDECAR_FILE} out of {} and rerun. The restore command, given the \
+                 folder of a whole backup, does that by itself",
                 dir.display()
             ),
             Self::InterruptedInstall(detail) => write!(f, "{detail}"),
@@ -519,72 +618,352 @@ pub fn install_with_marker(
     fault: Fault,
     marker: impl FnOnce(&Path) -> Result<Option<Vec<u8>>, Refusal>,
 ) -> Result<Placed, Refusal> {
+    let placed = run(module, request, None, &mut Seen::default(), fault, marker)?;
+    Ok(placed.expect("only a trial run places nothing"))
+}
+
+/// Take a whole backup into use: the store `request.scratch` with everything in `backup`.
+///
+/// | The live directory | What happens |
+/// |---|---|
+/// | The backup's own store, or none | The store is replaced, and what the directory lacks comes from the backup |
+/// | Another store without chats | Everything of it goes to the undo folder, `store.high-water` too |
+/// | Another store with chats | Refused, unless `backup.replace` |
+///
+/// The restored set never brings a `store.high-water`. Without one the next start knows that
+/// nothing says how far the copy is behind, and raises every number that must not come twice.
+///
+/// `None` for a trial run (`backup.check`) that found nothing against it.
+pub fn restore(
+    module: &Module<'_>,
+    request: &Request,
+    backup: &Backup,
+    seen: &mut Seen,
+    fault: Fault,
+    marker: impl FnOnce(&Path) -> Result<Option<Vec<u8>>, Refusal>,
+) -> Result<Option<Placed>, Refusal> {
+    run(module, request, Some(backup), seen, fault, marker)
+}
+
+fn run(
+    module: &Module<'_>,
+    request: &Request,
+    backup: Option<&Backup>,
+    seen: &mut Seen,
+    fault: Fault,
+    marker: impl FnOnce(&Path) -> Result<Option<Vec<u8>>, Refusal>,
+) -> Result<Option<Placed>, Refusal> {
     let dir = &request.into;
     let live = dir.join(STORE_FILE);
 
-    // The restored file on its own. Nothing here touches the live directory, so a
+    // The restored files on their own. Nothing here touches the live directory, so a
     // refusal leaves it exactly as it was, the lease file included.
     let restored = check_restored(module, &request.scratch, &live)?;
+    if let Some(backup) = backup {
+        if let (Some(payer), Some(companion)) = (&backup.payer, &module.payer) {
+            check_companion(
+                module,
+                companion,
+                payer,
+                &dir.join(PAYER_DIR).join(PAYER_FILE),
+            )?;
+        }
+        seen.comes_back = count_chats(module, open_read_only(&request.scratch), true);
+    }
 
     // The lease key must be the one the module's own opener uses, and that is the
     // owner the store recorded: the daemon's descriptor names it. A store too old to
     // record one is leased the way the daemon would deliver it.
-    let (module_id, namespace) = restored
-        .owner
-        .clone()
-        .unwrap_or_else(|| (module.module_id.into(), module.default_namespace.into()));
-    let descriptor = StorageDescriptor {
-        module_id,
-        storage_namespace: namespace,
-        isolation: Isolation::Module,
-        backend: StorageBackend::Sqlite {
-            path: live.to_string_lossy().into_owned(),
-        },
-    };
+    let descriptor = descriptor(module, restored.owner.clone(), &live);
     // Held until this function returns, so the daemon cannot start the module on a
     // half-placed directory.
-    let lease = match acquire_store_lease(&descriptor) {
-        Ok(lease) => lease,
-        Err(StoreError::Lease(error)) => return Err(Refusal::ModuleRunning(error.to_string())),
-        Err(error) => return Err(Refusal::Io(format!("take the store lease: {error}"))),
-    };
+    let lease = take_lease(&descriptor)?;
 
     if let Some(check_placement) = module.check_placement {
         check_placement(dir)?;
     }
-    recover_interrupted(module.binary, dir)?;
-    let live_unreadable = check_live(module, &descriptor, &restored, dir)?;
+    if backup.is_some_and(|backup| backup.check) {
+        placing::refuse_interrupted(dir)?;
+    } else {
+        placing::recover(module.binary, dir)?;
+    }
+    let found = look_at_live(module, &descriptor, dir)?;
+    let scope = match backup {
+        None => {
+            refuse_another_store(&restored, &found, dir)?;
+            Scope::default()
+        }
+        Some(backup) => {
+            if live.exists() {
+                seen.here_now = count_chats(module, open_live(&live), false);
+            } else {
+                seen.here_now = Some(0);
+            }
+            let scope = scope(&restored, &found, backup, seen.here_now, dir)?;
+            seen.needs_bytes = Some(needs_bytes(module, request, backup, &scope)?);
+            scope
+        }
+    };
 
     let undo = create_undo_dir(dir)?;
-    let incoming = undo.join(INCOMING_FILE);
-    let staged = stage(module, &lease, &request.scratch, &incoming, dir).and_then(|()| {
-        if let Some(bytes) = marker(&incoming)? {
-            write_marker(&undo, INCOMING_MARKER, &bytes)?;
+    let staged = (|| {
+        let incoming = undo.join(placing::INCOMING_DIR);
+        create_private_dir(&incoming)?;
+        // The journal that the copy is checked against is the one it will be placed with.
+        let journal = if scope.removals || scope.whole {
+            if let Some(from) = backup.and_then(|backup| backup.removals.as_ref()) {
+                copy_tree(from, &incoming.join(REMOVALS_DIR), &[])?;
+            }
+            let beside = descriptor_at(&descriptor, &incoming.join("lease-of-the-check.db"));
+            Some(take_lease(&beside)?)
+        } else {
+            None
+        };
+        let store = incoming.join(STORE_FILE);
+        let journal = journal.as_ref().unwrap_or(&lease);
+        stage(module, journal, &request.scratch, &store, dir)?;
+        if let Some(backup) = backup {
+            // Counted again: the removals journal may have taken chats out of the copy.
+            seen.comes_back = count_chats(module, open_read_only(&store), true);
+            if let Some(from) = &backup.closed_history {
+                stage_tree(&store, from, module.closed_history_local)?;
+            }
+            if let Some(from) = backup.payer.as_ref().filter(|_| scope.payer || scope.whole) {
+                create_private_dir(&incoming.join(PAYER_DIR))?;
+                copy_file(from, &incoming.join(PAYER_DIR).join(PAYER_FILE))?;
+                sync_dir(&incoming.join(PAYER_DIR))?;
+            }
         }
-        Ok(())
-    });
-    if let Err(refusal) = staged {
-        discard_undo_dir(dir, &undo);
-        return Err(refusal);
+        if let Some(bytes) = marker(&store)? {
+            write_marker(&incoming, RESTORE_FROM_BACKUP, &bytes)?;
+        }
+        sync_dir(&incoming)?;
+        Ok(incoming)
+    })();
+    let incoming = match staged {
+        Ok(incoming) if !backup.is_some_and(|backup| backup.check) => incoming,
+        done => {
+            discard_undo_dir(dir, &undo);
+            return done.map(|_| None);
+        }
+    };
+    // The live folders move only for restored ones: a backup without any leaves the files
+    // that are here, which the restored rows may still name. Another store's all move.
+    let leaving: Vec<&str> = placing::exchangeable()
+        .filter(|name| {
+            MOVED_ASIDE.contains(name)
+                || scope.whole
+                || (*name != SIDECAR_FILE && placing::present(&incoming.join(name)))
+        })
+        .collect();
+    let plan = placing::Plan::new(dir, &leaving, &incoming, None);
+    placing::place(dir, &undo, &plan, fault)?;
+    Ok(Some(placed(dir, undo, plan, found.unreadable)))
+}
+
+/// The size of everything that `run` copies for `scope`.
+fn needs_bytes(
+    module: &Module<'_>,
+    request: &Request,
+    backup: &Backup,
+    scope: &Scope,
+) -> std::io::Result<u64> {
+    let size = |path: Option<&PathBuf>, leave: &[&str]| path.map_or(Ok(0), |p| tree_size(p, leave));
+    Ok(fs::metadata(&request.scratch)?.len()
+        + size(backup.closed_history.as_ref(), module.closed_history_local)?
+        + size(
+            backup
+                .removals
+                .as_ref()
+                .filter(|_| scope.removals || scope.whole),
+            &[],
+        )?
+        + size(
+            backup.payer.as_ref().filter(|_| scope.payer || scope.whole),
+            &[],
+        )?)
+}
+
+/// The bytes in the files of `path`, a file or a folder, without the entries named in `leave`
+/// at its top.
+pub(crate) fn tree_size(path: &Path, leave: &[&str]) -> std::io::Result<u64> {
+    let found = path.symlink_metadata()?;
+    if !found.is_dir() {
+        return Ok(found.len());
     }
-    let mut placed = place(dir, &undo, &incoming, fault)?;
-    placed.live_unreadable = live_unreadable;
-    Ok(placed)
+    let mut bytes = 0;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if !leave.iter().any(|name| entry.file_name() == *name) {
+            bytes += tree_size(&entry.path(), &[])?;
+        }
+    }
+    Ok(bytes)
+}
+
+fn placed(dir: &Path, undo: PathBuf, plan: placing::Plan, unreadable: Option<String>) -> Placed {
+    Placed {
+        store: dir.join(STORE_FILE),
+        undo,
+        closed_history: plan.placed.iter().any(|name| name == CLOSED_HISTORY),
+        moved: plan.moved,
+        live_unreadable: unreadable,
+    }
+}
+
+/// Go back to the files that the undo folder `folder` of an earlier placement holds: they
+/// change places with what is there now, which gets an undo folder of its own. For a module
+/// that isn't well after a restore, so the copies themselves are not judged here.
+pub fn undo(
+    module: &Module<'_>,
+    dir: &Path,
+    folder: &Path,
+    seen: &mut Seen,
+    fault: Fault,
+) -> Result<Placed, Refusal> {
+    let live = dir.join(STORE_FILE);
+    if !dir.is_dir() {
+        return Err(Refusal::UndoFolderUnknown(folder.into()));
+    }
+    let owner = [&live, &folder.join(STORE_FILE)]
+        .into_iter()
+        .filter(|path| path.is_file())
+        .find_map(|path| read_live(path).ok().and_then(|(owner, _)| owner));
+    let _lease = take_lease(&descriptor(module, owner, &live))?;
+    if let Some(check_placement) = module.check_placement {
+        check_placement(dir)?;
+    }
+    let completed = placing::recover(module.binary, dir)?;
+    let count = |path: &Path| match path.exists() {
+        true => count_chats(module, open_live(path), false),
+        false => Some(0),
+    };
+    // The run before this one was cut off right after its last rename: it is done.
+    let done = completed.into_iter().find(|(_, plan)| {
+        plan.takes_back.is_some()
+            && plan.takes_back.as_deref().map(OsStr::new) == folder.file_name()
+    });
+    if let Some((own, plan)) = done {
+        seen.comes_back = count(&live);
+        seen.here_now = count(&own.join(STORE_FILE));
+        seen.needs_bytes = Some(0);
+        return Ok(placed(dir, own, plan, None));
+    }
+    let earlier = placing::finished(dir, folder)?;
+    seen.comes_back = count(&folder.join(STORE_FILE));
+    seen.here_now = count(&live);
+    // The way back only moves files.
+    seen.needs_bytes = Some(0);
+    let undo = create_undo_dir(dir)?;
+    let leaving: Vec<&str> = earlier.names.iter().map(String::as_str).collect();
+    let name = folder.file_name().expect("checked above").to_string_lossy();
+    let plan = placing::Plan::new(dir, &leaving, folder, Some(name.into_owned()));
+    placing::place(dir, &undo, &plan, fault)?;
+    Ok(placed(dir, undo, plan, None))
+}
+
+fn descriptor(
+    module: &Module<'_>,
+    owner: Option<(String, String)>,
+    store: &Path,
+) -> StorageDescriptor {
+    let (module_id, storage_namespace) =
+        owner.unwrap_or_else(|| (module.module_id.into(), module.default_namespace.into()));
+    StorageDescriptor {
+        module_id,
+        storage_namespace,
+        isolation: Isolation::Module,
+        backend: StorageBackend::Sqlite {
+            path: store.to_string_lossy().into_owned(),
+        },
+    }
+}
+
+fn descriptor_at(descriptor: &StorageDescriptor, store: &Path) -> StorageDescriptor {
+    StorageDescriptor {
+        backend: StorageBackend::Sqlite {
+            path: store.to_string_lossy().into_owned(),
+        },
+        ..descriptor.clone()
+    }
+}
+
+fn take_lease(descriptor: &StorageDescriptor) -> Result<StoreLease, Refusal> {
+    match acquire_store_lease(descriptor) {
+        Ok(lease) => Ok(lease),
+        Err(StoreError::Lease(error)) => Err(Refusal::ModuleRunning(error.to_string())),
+        Err(error) => Err(Refusal::Io(format!("take the store lease: {error}"))),
+    }
+}
+
+/// The chats of a store, `None` when it can't be read or the module doesn't count them.
+fn count_chats(
+    module: &Module<'_>,
+    conn: rusqlite::Result<Connection>,
+    from_backup: bool,
+) -> Option<u64> {
+    let count = module.chats?;
+    count(&conn.ok()?, from_backup).ok()
+}
+
+/// How much of the live directory a backup takes the place of.
+#[derive(Debug, Default)]
+struct Scope {
+    /// Everything of another store.
+    whole: bool,
+    /// The removals journal comes from the backup, since there is none.
+    removals: bool,
+    /// So does the payer store, since there is no store at all.
+    payer: bool,
+}
+
+/// Decide by the table of [`restore`].
+fn scope(
+    restored: &Restored,
+    found: &Found,
+    backup: &Backup,
+    chats: Option<u64>,
+    dir: &Path,
+) -> Result<Scope, Refusal> {
+    let another = match (&restored.store_id, &found.id) {
+        (Some(restored), Some((live, _))) => restored != live,
+        (None, Some(_)) => true,
+        // A store that never recorded an id, or that can't be read, isn't known to be the
+        // backup's own.
+        (_, None) => found.store,
+    };
+    if another {
+        if chats != Some(0) && !backup.replace {
+            return Err(Refusal::LiveStoreHasChats(chats));
+        }
+        return Ok(Scope {
+            whole: true,
+            ..Scope::default()
+        });
+    }
+    let journal = dir.join(REMOVALS_DIR).join("journal");
+    Ok(Scope {
+        whole: false,
+        removals: backup.removals.is_some() && !placing::present(&journal),
+        payer: !found.store,
+    })
 }
 
 /// Copy the restored folder `from` beside the staged store copy `incoming`, so that it is
 /// placed together with it as [`CLOSED_HISTORY`]. `skip` names folders at its top that
 /// belong to the computer they were written on. Called by the module while it checks the
 /// staged copy, before anything in the live directory moves.
+pub fn stage_tree(incoming: &Path, from: &Path, skip: &[&str]) -> Result<(), Refusal> {
+    copy_tree(from, &incoming.with_file_name(CLOSED_HISTORY), skip)
+}
+
+/// Copy the folder `from` to `root`, durably.
 ///
 /// Modes are not taken over: a restored folder has the mode of whatever wrote it, and
 /// these files are the owner's alone.
-pub fn stage_tree(incoming: &Path, from: &Path, skip: &[&str]) -> Result<(), Refusal> {
-    let undo = incoming.parent().expect("the copy is in its undo folder");
+fn copy_tree(from: &Path, root: &Path, skip: &[&str]) -> Result<(), Refusal> {
     let failed = |error: std::io::Error| Refusal::Io(format!("copy {}: {error}", from.display()));
-    write_marker(undo, TREE_STAGED, b"")?;
-    let root = undo.join(INCOMING_TREE);
-    let mut folders = vec![(from.to_path_buf(), root)];
+    let mut folders = vec![(from.to_path_buf(), root.to_path_buf())];
     while let Some((from_dir, to_dir)) = folders.pop() {
         create_private_dir(&to_dir).map_err(failed)?;
         for entry in fs::read_dir(&from_dir).map_err(failed)? {
@@ -597,15 +976,7 @@ pub fn stage_tree(incoming: &Path, from: &Path, skip: &[&str]) -> Result<(), Ref
             if kind.is_dir() {
                 folders.push((entry.path(), to));
             } else if kind.is_file() {
-                fs::copy(entry.path(), &to).map_err(failed)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&to, fs::Permissions::from_mode(0o600)).map_err(failed)?;
-                }
-                #[cfg(windows)]
-                broca_owner_only::repair(&to).map_err(failed)?;
-                sync_file(&to)?;
+                copy_file(&entry.path(), &to)?;
             } else {
                 return Err(Refusal::Io(format!(
                     "{} is neither a file nor a folder",
@@ -615,15 +986,30 @@ pub fn stage_tree(incoming: &Path, from: &Path, skip: &[&str]) -> Result<(), Ref
         }
         sync_dir(&to_dir).map_err(failed)?;
     }
-    sync_dir(undo).map_err(failed)
+    Ok(())
+}
+
+/// Copy a restored file, for its owner alone, and flush it.
+fn copy_file(from: &Path, to: &Path) -> Result<(), Refusal> {
+    let failed = |error: std::io::Error| Refusal::Io(format!("copy {}: {error}", from.display()));
+    fs::copy(from, to).map_err(failed)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(to, fs::Permissions::from_mode(0o600)).map_err(failed)?;
+    }
+    #[cfg(windows)]
+    broca_owner_only::repair(to).map_err(failed)?;
+    sync_file(to)
 }
 
 fn write_marker(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
     let temporary = dir.join(format!(".{name}.tmp"));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)?;
+    #[cfg(unix)]
+    let mut options = fs::OpenOptions::new();
+    #[cfg(windows)]
+    let mut options = broca_owner_only::OpenOptions::new();
+    let mut file = options.write(true).create_new(true).open(&temporary)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
@@ -631,9 +1017,9 @@ fn write_marker(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
     sync_dir(dir)
 }
 
-/// Copy the restored file to `incoming`, replay the live removals journal onto it when
-/// the module keeps one, then migrate and verify the copy. It is closed and fsynced
-/// when this returns successfully. Nothing in the live directory has moved yet, so a
+/// Copy the restored file to `incoming`, replay the removals journal beside `lease`'s store
+/// onto it when the module keeps one, then migrate and verify the copy. It is closed and
+/// fsynced when this returns successfully. Nothing in the live directory has moved yet, so a
 /// refusal here (a failed replay included) leaves the live store in place.
 fn stage(
     module: &Module<'_>,
@@ -727,234 +1113,6 @@ fn open_refusal(error: StoreError, dir: &Path) -> Refusal {
         // later cortexkit-store adds, refuses: the copy is never placed.
         other => Refusal::VerifyFailed(format!("open the copy: {other}")),
     }
-}
-
-/// Move the live files aside, rename the copy into place and fsync. Puts the moved
-/// files back if any step fails.
-fn place(dir: &Path, undo: &Path, incoming: &Path, fault: Fault) -> Result<Placed, Refusal> {
-    // The live folder is moved only for a restored one: a backup without any leaves the
-    // files that are here, which the restored rows may still name.
-    let staged_tree = undo.join(INCOMING_TREE).is_dir();
-    let present: Vec<&str> = MOVED_ASIDE
-        .iter()
-        .copied()
-        .chain(staged_tree.then_some(CLOSED_HISTORY))
-        .filter(|name| dir.join(name).symlink_metadata().is_ok())
-        .collect();
-    // Written before anything moves, so a crash in between is found by the next run.
-    write_placing(undo, &present)?;
-    let mut moved: Vec<&str> = Vec::new();
-    let mut installed_marker = false;
-    let mut installed_store = false;
-    let mut installed_tree = false;
-    let result = (|| -> Result<(), String> {
-        for name in &present {
-            fs::rename(dir.join(name), undo.join(name))
-                .map_err(|e| format!("move {name} into {}: {e}", undo.display()))?;
-            moved.push(name);
-        }
-        sync_dir(dir).map_err(|e| e.to_string())?;
-        sync_dir(undo).map_err(|e| e.to_string())?;
-        match fault {
-            Fault::FailAfterUndo => return Err("injected failure after the undo move".into()),
-            Fault::CrashAfterUndo => return Err(CRASHED.into()),
-            Fault::None | Fault::CrashAfterTree | Fault::FailAfterTree => {}
-        }
-        if staged_tree {
-            fs::rename(undo.join(INCOMING_TREE), dir.join(CLOSED_HISTORY))
-                .map_err(|e| format!("rename the restored {CLOSED_HISTORY}: {e}"))?;
-            installed_tree = true;
-            sync_dir(undo).map_err(|e| e.to_string())?;
-            sync_dir(dir).map_err(|e| e.to_string())?;
-        }
-        match fault {
-            Fault::CrashAfterTree => return Err(CRASHED.into()),
-            Fault::FailAfterTree => return Err("injected failure after the folder".into()),
-            _ => {}
-        }
-        let staged_marker = undo.join(INCOMING_MARKER);
-        if staged_marker.exists() {
-            let bytes = fs::read(staged_marker).map_err(|e| e.to_string())?;
-            installed_marker = true;
-            // The new store's inode is already known on the staged file. Publish its
-            // marker before the rename, so a visible new store never lacks its marker.
-            write_marker(dir, RESTORE_FROM_BACKUP, &bytes).map_err(|e| e.to_string())?;
-        }
-        fs::rename(incoming, dir.join(STORE_FILE))
-            .map_err(|e| format!("rename the copy to {STORE_FILE}: {e}"))?;
-        installed_store = true;
-        sync_dir(dir).map_err(|e| e.to_string())?;
-        Ok(())
-    })();
-    match result {
-        Ok(()) => {
-            let _ = fs::remove_file(undo.join(PLACING_FILE));
-            let _ = fs::remove_file(undo.join(INCOMING_MARKER));
-            let _ = fs::remove_file(undo.join(TREE_STAGED));
-            let _ = sync_dir(undo);
-            Ok(Placed {
-                store: dir.join(STORE_FILE),
-                undo: undo.to_path_buf(),
-                moved: present.iter().map(|name| name.to_string()).collect(),
-                live_unreadable: None,
-                closed_history: staged_tree,
-            })
-        }
-        Err(detail) if detail == CRASHED => Err(Refusal::PlaceFailed {
-            detail,
-            rolled_back: false,
-        }),
-        Err(detail) => {
-            if installed_store && fs::rename(dir.join(STORE_FILE), incoming).is_err() {
-                return Err(Refusal::PlaceFailed {
-                    detail,
-                    rolled_back: false,
-                });
-            }
-            if installed_tree
-                && fs::rename(dir.join(CLOSED_HISTORY), undo.join(INCOMING_TREE)).is_err()
-            {
-                return Err(Refusal::PlaceFailed {
-                    detail,
-                    rolled_back: false,
-                });
-            }
-            if installed_marker {
-                let _ = fs::remove_file(dir.join(RESTORE_FROM_BACKUP));
-                let _ = fs::remove_file(dir.join(format!(".{RESTORE_FROM_BACKUP}.tmp")));
-            }
-            let rolled_back = roll_back(dir, undo, &moved).is_ok();
-            if rolled_back {
-                discard_undo_dir(dir, undo);
-            }
-            Err(Refusal::PlaceFailed {
-                detail,
-                rolled_back,
-            })
-        }
-    }
-}
-
-/// The detail of [`Fault::CrashAfterUndo`], which skips the rollback a real failure
-/// would run.
-const CRASHED: &str = "injected crash after the undo move";
-
-/// Put the moved files back, last moved first.
-fn roll_back(dir: &Path, undo: &Path, moved: &[&str]) -> std::io::Result<()> {
-    for name in moved.iter().rev() {
-        fs::rename(undo.join(name), dir.join(name))?;
-    }
-    sync_dir(dir)?;
-    let _ = fs::remove_file(undo.join(INCOMING_FILE));
-    fs::remove_file(undo.join(PLACING_FILE))?;
-    sync_dir(undo)
-}
-
-/// Find an install that stopped between moving the live files and renaming the copy,
-/// and finish putting the directory back. Runs under the lease.
-///
-/// The `PLACING` file lists the names that were going to move. A name still in the
-/// undo folder and missing from the directory moved before the stop and is put back.
-/// When the copy is gone and `store.db` exists, the rename happened and only the
-/// `PLACING` file was left; the install completed.
-fn recover_interrupted(binary: &str, dir: &Path) -> Result<(), Refusal> {
-    let root = dir.join(UNDO_DIR);
-    let Ok(entries) = fs::read_dir(&root) else {
-        return Ok(());
-    };
-    let mut attempts: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.join(PLACING_FILE).exists())
-        .collect();
-    attempts.sort();
-    for undo in attempts {
-        let listed = fs::read_to_string(undo.join(PLACING_FILE))?;
-        let names: Vec<&str> = listed.lines().filter(|line| !line.is_empty()).collect();
-        if names
-            .iter()
-            .any(|name| !MOVED_ASIDE.contains(name) && *name != CLOSED_HISTORY)
-        {
-            return Err(Refusal::InterruptedInstall(format!(
-                "{} lists files this command never moves; inspect it by hand",
-                undo.join(PLACING_FILE).display()
-            )));
-        }
-        let incoming = undo.join(INCOMING_FILE);
-        if !incoming.exists() && dir.join(STORE_FILE).exists() {
-            fs::remove_file(undo.join(PLACING_FILE))?;
-            let _ = fs::remove_file(undo.join(TREE_STAGED));
-            sync_dir(&undo)?;
-            continue;
-        }
-        // A crash could have published the marker but not yet installed its file.
-        // Remove only this attempt's marker, not an old one that had not moved yet.
-        let staged_marker = undo.join(INCOMING_MARKER);
-        let live_marker = dir.join(RESTORE_FROM_BACKUP);
-        if let Ok(bytes) = fs::read(staged_marker) {
-            if fs::read(&live_marker).ok().as_ref() == Some(&bytes) {
-                fs::remove_file(&live_marker)?;
-            }
-            let _ = fs::remove_file(dir.join(format!(".{RESTORE_FROM_BACKUP}.tmp")));
-        }
-        // The restored folder was in place already: take it out before the old one returns.
-        let (live_tree, staged_tree) = (dir.join(CLOSED_HISTORY), undo.join(INCOMING_TREE));
-        if undo.join(TREE_STAGED).exists() && !staged_tree.exists() && live_tree.exists() {
-            fs::rename(&live_tree, &staged_tree)?;
-            sync_dir(dir)?;
-            sync_dir(&undo)?;
-        }
-        let back: Vec<&str> = names
-            .iter()
-            .copied()
-            .filter(|name| undo.join(name).symlink_metadata().is_ok())
-            .collect();
-        if let Some(clash) = back
-            .iter()
-            .find(|name| dir.join(name).symlink_metadata().is_ok())
-        {
-            return Err(Refusal::InterruptedInstall(format!(
-                "an earlier install stopped part-way and {clash} now exists both in {} and in {}; \
-                 something recreated it, so decide by hand which one to keep",
-                dir.display(),
-                undo.display()
-            )));
-        }
-        for name in &back {
-            fs::rename(undo.join(name), dir.join(name))?;
-        }
-        sync_dir(dir)?;
-        let _ = fs::remove_file(&incoming);
-        fs::remove_file(undo.join(PLACING_FILE))?;
-        discard_undo_dir(dir, &undo);
-        eprintln!(
-            "{binary} {SUBCOMMAND}: an earlier install stopped part-way; put {} back from {}",
-            if back.is_empty() {
-                "nothing".to_string()
-            } else {
-                back.join(", ")
-            },
-            undo.display()
-        );
-    }
-    Ok(())
-}
-
-fn write_placing(undo: &Path, names: &[&str]) -> Result<(), Refusal> {
-    #[cfg(unix)]
-    let mut file = fs::File::create(undo.join(PLACING_FILE))?;
-    #[cfg(windows)]
-    let mut file = broca_owner_only::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(undo.join(PLACING_FILE))?;
-    for name in names {
-        writeln!(file, "{name}")?;
-    }
-    file.sync_all()?;
-    sync_dir(undo)?;
-    Ok(())
 }
 
 /// Create `restore-undo/<UTC stamp>/`, owner-only, with a numeric suffix if two
@@ -1070,6 +1228,51 @@ pub fn sync_dir(_dir: &Path) -> std::io::Result<()> {
 /// read-only and immutable: no journal exists beside it (that is checked first), so the
 /// main file is all there is, and SQLite creates nothing next to it.
 fn check_restored(module: &Module<'_>, scratch: &Path, live: &Path) -> Result<Restored, Refusal> {
+    let (conn, versions) = open_restored(scratch, live)?;
+    check_identity(module.identifying_namespaces, &versions)?;
+    let unreadable = |e: rusqlite::Error| Refusal::ScratchUnreadable(e.to_string());
+    let owner = read_owner(&conn).map_err(unreadable)?;
+    if let Some((module_id, namespace)) = &owner {
+        if module_id != module.module_id {
+            return Err(Refusal::ForeignStore(format!(
+                "the file's owner row names module {module_id:?} (namespace {namespace:?}), not {:?}",
+                module.module_id
+            )));
+        }
+    }
+    if let Some(check) = module.check_versions {
+        check(&versions)?;
+    }
+    check_chains(&module.chains, &versions)?;
+    Ok(Restored {
+        owner,
+        store_id: read_store_id(&conn).map_err(unreadable)?,
+    })
+}
+
+/// The same checks for another store of the module, which its next start would otherwise
+/// refuse to open.
+fn check_companion(
+    module: &Module<'_>,
+    companion: &Companion<'_>,
+    restored: &Path,
+    live: &Path,
+) -> Result<(), Refusal> {
+    let (conn, versions) = open_restored(restored, live)?;
+    check_identity(companion.identifying_namespaces, &versions)?;
+    let owner = read_owner(&conn).map_err(|error| Refusal::ScratchUnreadable(error.to_string()))?;
+    let expected = (module.module_id.to_owned(), companion.namespace.to_owned());
+    if let Some(owner) = owner.filter(|owner| *owner != expected) {
+        return Err(Refusal::ForeignStore(format!(
+            "{} belongs to {owner:?}, not to {expected:?}",
+            restored.display()
+        )));
+    }
+    check_chains(&companion.chains, &versions)
+}
+
+/// Open a restored file and read which migrations it records.
+fn open_restored(scratch: &Path, live: &Path) -> Result<(Connection, Vec<(String, u32)>), Refusal> {
     let meta = fs::metadata(scratch).map_err(|_| Refusal::ScratchMissing(scratch.into()))?;
     if !meta.is_file() {
         return Err(Refusal::ScratchMissing(scratch.into()));
@@ -1104,35 +1307,30 @@ fn check_restored(module: &Module<'_>, scratch: &Path, live: &Path) -> Result<Re
             "the file records no migrations, so it is not a module store".into(),
         ));
     }
-    if !module
-        .identifying_namespaces
+    Ok((conn, versions))
+}
+
+fn check_identity(identifying: &[&str], versions: &[(String, u32)]) -> Result<(), Refusal> {
+    if identifying
         .iter()
         .any(|ns| versions.iter().any(|(recorded, _)| recorded == ns))
     {
-        return Err(Refusal::ForeignStore(format!(
-            "the file has none of this module's migration namespaces ({}); it records {}",
-            module.identifying_namespaces.join(", "),
-            versions
-                .iter()
-                .map(|(ns, _)| ns.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        )));
+        return Ok(());
     }
-    let owner = read_owner(&conn).map_err(unreadable)?;
-    if let Some((module_id, namespace)) = &owner {
-        if module_id != module.module_id {
-            return Err(Refusal::ForeignStore(format!(
-                "the file's owner row names module {module_id:?} (namespace {namespace:?}), not {:?}",
-                module.module_id
-            )));
-        }
-    }
-    if let Some(check) = module.check_versions {
-        check(&versions)?;
-    }
-    for (namespace, recorded) in &versions {
-        if let Some((_, chain)) = module.chains.iter().find(|(known, _)| known == namespace) {
+    Err(Refusal::ForeignStore(format!(
+        "the file has none of this module's migration namespaces ({}); it records {}",
+        identifying.join(", "),
+        versions
+            .iter()
+            .map(|(ns, _)| ns.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    )))
+}
+
+fn check_chains(chains: &[(String, u32)], versions: &[(String, u32)]) -> Result<(), Refusal> {
+    for (namespace, recorded) in versions {
+        if let Some((_, chain)) = chains.iter().find(|(known, _)| known == namespace) {
             if recorded > chain {
                 return Err(Refusal::NamespaceAhead {
                     namespace: namespace.clone(),
@@ -1142,31 +1340,36 @@ fn check_restored(module: &Module<'_>, scratch: &Path, live: &Path) -> Result<Re
             }
         }
     }
-    Ok(Restored {
-        owner,
-        store_id: read_store_id(&conn).map_err(unreadable)?,
-    })
+    Ok(())
 }
 
-/// The checks against the live directory, under the lease. Returns why the live store
-/// could not be read, when it could not; that is not a refusal.
+/// What the live directory holds.
+struct Found {
+    /// Whether there is a `store.db`, readable or not.
+    store: bool,
+    /// Why it couldn't be read, when it couldn't.
+    unreadable: Option<String>,
+    /// The live store's id, and where it was read.
+    id: Option<(String, String)>,
+}
+
+/// Look at the live directory, under the lease.
 ///
-/// The store id is compared with `store.high-water`'s, read without changing it: that
-/// is the value the module's next open compares the placed copy with. Only when there
-/// is no usable sidecar is it compared with the live store's own marker. A copy too
-/// old to carry a store id is not compared.
+/// The store id is `store.high-water`'s, read without changing it: that is the value the
+/// module's next open compares the placed copy with. Only when there is no usable sidecar
+/// is it the live store's own marker.
 ///
 /// A live store that cannot be read does not stop the install. A damaged store is
 /// what a restore is for, and its files are kept in the undo folder like any other.
-fn check_live(
+fn look_at_live(
     module: &Module<'_>,
     descriptor: &StorageDescriptor,
-    restored: &Restored,
     dir: &Path,
-) -> Result<Option<String>, Refusal> {
+) -> Result<Found, Refusal> {
     let live_path = dir.join(STORE_FILE);
+    let store = placing::present(&live_path);
     let mut unreadable = None;
-    let live = if live_path.symlink_metadata().is_ok() {
+    let live = if store {
         match read_live(&live_path) {
             Ok(live) => Some(live),
             Err(error) => {
@@ -1185,24 +1388,33 @@ fn check_live(
             )));
         }
     }
-    let expected = match crate::sidecar::read(&dir.join(SIDECAR_FILE), module.high_water_module_id)
-    {
+    let id = match crate::sidecar::read(&dir.join(SIDECAR_FILE), module.high_water_module_id) {
         crate::sidecar::Found::Usable(body) => Some((body.store_uuid, SIDECAR_FILE.to_string())),
         _ => live
             .and_then(|(_, id)| id)
             .map(|id| (id, "the live store".to_string())),
     };
-    if let (Some(restored), Some((expected, source))) = (&restored.store_id, expected) {
-        if *restored != expected {
-            return Err(Refusal::StoreIdMismatch {
+    Ok(Found {
+        store,
+        unreadable,
+        id,
+    })
+}
+
+/// Refuse a single file that is a copy of another store than the live one. A copy too old to
+/// carry a store id is not compared.
+fn refuse_another_store(restored: &Restored, found: &Found, dir: &Path) -> Result<(), Refusal> {
+    match (&restored.store_id, &found.id) {
+        (Some(restored), Some((live, source))) if restored != live => {
+            Err(Refusal::StoreIdMismatch {
                 restored: restored.clone(),
-                live: expected,
-                source,
+                live: live.clone(),
+                source: source.clone(),
                 dir: dir.to_path_buf(),
-            });
+            })
         }
+        _ => Ok(()),
     }
-    Ok(unreadable)
 }
 
 /// The live store's owner row and store id.
@@ -1224,6 +1436,22 @@ fn open_read_only(path: &Path) -> rusqlite::Result<Connection> {
     let uri = format!("file:{}?mode=ro&immutable=1", uri_path(path));
     Connection::open_with_flags(
         uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+}
+
+/// Open the live store at `path` read-only with everything committed to it, also what a stop
+/// without a clean close left in its `-wal`. Only under the lease: SQLite may then make a
+/// `-shm` beside it, which goes wherever the store goes.
+fn open_live(path: &Path) -> rusqlite::Result<Connection> {
+    let wal = with_suffix(path, "-wal");
+    if !fs::metadata(wal).is_ok_and(|wal| wal.len() > 0) {
+        return open_read_only(path);
+    }
+    Connection::open_with_flags(
+        format!("file:{}?mode=ro", uri_path(path)),
         OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_URI
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -1376,7 +1604,7 @@ mod platform_tests {
     fn undo_directories_and_placing_journal_have_owner_only_acls() {
         let root = tempfile::tempdir().unwrap();
         let undo = create_undo_dir(root.path()).unwrap();
-        write_placing(&undo, &[STORE_FILE]).unwrap();
+        write_marker(&undo, PLACING_FILE, b"{}").unwrap();
         broca_owner_only::validate_inheritable_directory(root.path().join(UNDO_DIR)).unwrap();
         broca_owner_only::validate_inheritable_directory(&undo).unwrap();
         broca_owner_only::validate(undo.join(PLACING_FILE)).unwrap();

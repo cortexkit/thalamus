@@ -218,7 +218,11 @@ At start the module compares the store with that file. When the store was replac
 an older copy, it moves every counter past what was handed out before, moves the
 affected sessions onto new history lines and records a `store_restored` event, before
 anything is served. [The module README](../crates/thalamus-harness-module/README.md#operator-placing-a-restored-store)
-describes placing a restored store with `restore-install`.
+describes placing a whole backup with `restore` and a single store with
+`restore-install`. On a new computer `restore` leaves no `store.high-water` beside the
+backup's store: nothing says how much was handed out since, so every counter jumps past
+what it can have reached. The payer store has a file of its own for this, and gets a new
+incarnation the same way.
 
 The same repair runs after the computer stopped without a clean stop of the module and
 then started again, because the last numbers may not have reached the disk. In both cases
@@ -227,8 +231,8 @@ host for the others: each is marked, and the first operation that needs its host
 message, a history read, a side question, a move) first takes in what the host holds beyond
 the store.
 
-`restore-install` checks holder records before taking the store lease and again after
-taking it, before placing the copy. It refuses with `hosts-may-be-alive` (exit `1`) if a
+`restore` and `restore-install` check holder records before taking the store lease and again after
+taking it, before placing the copy. They refuse with `hosts-may-be-alive` (exit `1`) if a
 record cannot be read or names processes not proven gone. A refusal on the second check
 can leave the lease epoch advanced, but the store is not replaced. Kept hosts can outlive
 the module and carry runs and messages newer than the restored store. Stop the module
