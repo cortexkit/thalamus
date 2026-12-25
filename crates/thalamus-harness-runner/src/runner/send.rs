@@ -3213,8 +3213,7 @@ impl Runner {
             let current = self
                 .session(session_ref)?
                 .ok_or_else(|| Refusal::transient("session record missing"))?;
-            if (current.parked && current.relaunch_failure.is_none())
-                || current.parked_recovery
+            if ((current.parked || current.parked_recovery) && current.relaunch_failure.is_none())
                 || current.ended_reason.is_some()
                 || current.expired_at.is_some()
                 || current.lineage != session.lineage
@@ -3502,11 +3501,7 @@ impl Runner {
                 tx.put_run(&run_id, &run)?;
             } else if let Some(error) = relaunch_failed
                 .as_ref()
-                .map(|reason| {
-                    let class =
-                        cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED;
-                    cortexkit_role_llm_runner::run::RunError::new(class, reason.clone(), class)
-                })
+                .map(|reason| super::recovery::relaunch_error(reason, &session.launch.project_root))
                 .or_else(|| unmanaged.clone())
             {
                 tx.put_run(
