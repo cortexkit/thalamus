@@ -9,7 +9,13 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub fn digest(value: &Value) -> String {
-    format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
+    digest_and_len(value).0
+}
+
+/// [`digest`] and the length of the JSON it is taken over.
+pub fn digest_and_len(value: &Value) -> (String, usize) {
+    let text = value.to_string();
+    (format!("{:x}", Sha256::digest(text.as_bytes())), text.len())
 }
 
 /// One entry for [`Tx::append_transcript`] or [`Tx::put_transcript`] to store.
@@ -51,7 +57,7 @@ impl Tx<'_> {
         lineage: &str,
         run: &str,
     ) -> rusqlite::Result<Option<u64>> {
-        self.tx.query_row("SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND run_id=?3 ORDER BY ordinal DESC LIMIT 1", params![self.session_ref,lineage,run], |r| read_u64(r, 0)).optional()
+        self.tx.prepare_cached("SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND run_id=?3 ORDER BY ordinal DESC LIMIT 1")?.query_row(params![self.session_ref,lineage,run], |r| read_u64(r, 0)).optional()
     }
 
     /// An append writes only the new entries. A replacement moves the session to a new
@@ -248,6 +254,15 @@ impl Tx<'_> {
         Ok(start)
     }
 
+    /// Whether the history already holds the answer of completed `run`, so
+    /// [`Self::record_final_assistant`] has nothing to add. It spares reading the session's
+    /// record, hundreds of kilobytes on a main session, for each run that ends.
+    pub(super) fn names_final_assistant(&self, run: &RunRecord) -> rusqlite::Result<bool> {
+        Ok(self
+            .run_facts(&run.lineage, &run.run_id)?
+            .is_some_and(|facts| facts.final_assistant.is_some()))
+    }
+
     /// Record the last step's empty answer when a host completed a turn without storing
     /// an assistant row. This entry exists only in the runner index: native transcript
     /// reads drive model rendering and compaction, so it adds no model-visible part, tag
@@ -369,7 +384,7 @@ impl Tx<'_> {
                 continue;
             }
             let native_position = part.wire as u32;
-            self.tx.execute("INSERT INTO harness_runner_entry_part(session_ref,lineage,mid,wire_part,native_id,native_position,content_digest) VALUES (?1,?2,?3,?4,?5,?6,?7)", params![self.session_ref,session.lineage,mid,sql_i64(part.wire)?,part.id,native_position,part.digest])?;
+            self.tx.prepare_cached("INSERT INTO harness_runner_entry_part(session_ref,lineage,mid,wire_part,native_id,native_position,content_digest) VALUES (?1,?2,?3,?4,?5,?6,?7)")?.execute(params![self.session_ref,session.lineage,mid,sql_i64(part.wire)?,part.id,native_position,part.digest])?;
         }
         Ok(())
     }

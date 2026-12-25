@@ -122,6 +122,17 @@ pub fn compact(conn: &Connection, chat: &str, id: &str, at: i64, summary: &str) 
     .unwrap();
 }
 
+/// Take the time of completion out of the summary of the message `id`, which older releases of
+/// the plugin didn't write. OpenCode 2 then stores nothing of the message.
+#[allow(dead_code)]
+pub fn uncompleted(conn: &Connection, id: &str) {
+    let changed = conn.execute(
+        "UPDATE message SET data=json_remove(data, '$.time.completed') WHERE id=?1",
+        [format!("{id}_summary")],
+    );
+    assert_eq!(changed.unwrap(), 1);
+}
+
 /// A message of the person's.
 pub struct Prompt {
     pub name: &'static str,

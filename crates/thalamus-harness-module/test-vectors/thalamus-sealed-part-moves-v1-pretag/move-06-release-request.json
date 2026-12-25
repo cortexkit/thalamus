@@ -1,0 +1,17 @@
+{
+  "method": "agent_data.release",
+  "params": {
+    "cutId": "00000000000000000000000000000001",
+    "holder": "the-other-computer",
+    "refs": [
+      {
+        "ref": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "ref_kind": "pi-session"
+      },
+      {
+        "ref": "p1.00000000000000c0.dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "ref_kind": "thalamus-sealed-part"
+      }
+    ]
+  }
+}

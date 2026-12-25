@@ -9,7 +9,7 @@ import type { OpenBody, OpenState, ReportedModel } from "../wire.ts";
 // The Pi versions tested on real Pi: their session journal, extension events and exported
 // helpers. The module keeps the same list (`SUPPORTED_PI_VERSIONS`), and a module test keeps
 // the two equal. A newer 1.x attaches too (`versionRefusal`).
-export const SUPPORTED_VERSIONS = new Set(["1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.0", "1.9.1", "1.10.0", "1.11.0"]);
+export const SUPPORTED_VERSIONS = new Set(["1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.0", "1.9.1", "1.10.0", "1.11.0", "1.12.0"]);
 const OLDEST_VERSION = "1.6.0";
 
 // Why a head doesn't attach from Pi `version`, in the words the module uses too
