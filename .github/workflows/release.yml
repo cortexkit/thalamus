@@ -23,7 +23,7 @@ env:
   # suite takes the longest.
   THALAMUS_PUBLISH_WINDOWS: ${{ github.event_name == 'push' || inputs.windows == true }}
   # The oldest CortexKit core whose settings and update steps this module works with.
-  THALAMUS_REQUIRES_CORE: '0.25.36'
+  THALAMUS_REQUIRES_CORE: '0.25.37'
 
 jobs:
   verify:
