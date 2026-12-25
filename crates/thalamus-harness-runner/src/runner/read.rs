@@ -55,6 +55,34 @@ fn described_batch(sizes: &[(u64, Option<usize>)]) -> Vec<u64> {
     batch
 }
 
+/// The ordinals of the next batch of a page that serves bodies, from `sizes` (as in
+/// [`described_batch`]): as many entries as fit `room` stored bytes together, one at least. An
+/// entry too large for a frame ends the batch, or makes it empty: it is read alone.
+fn body_batch(sizes: &[(u64, Option<usize>)], room: usize) -> Vec<u64> {
+    let mut batch = Vec::new();
+    let mut total = 0usize;
+    for &(ordinal, size) in sizes {
+        let Some(size) = size else { break };
+        if size as u64 + FRAME_HEADER > FRAME_LIMIT || (!batch.is_empty() && total + size > room) {
+            break;
+        }
+        batch.push(ordinal);
+        total += size;
+    }
+    batch
+}
+
+/// How many stored bytes to read next for a page with room for `left` more served bytes, when
+/// its entries so far had `stored` bytes and are served in `served`. A message with pictures is
+/// served far smaller than it is stored, so a chat full of them needs many more stored bytes
+/// than the page holds.
+fn batch_room(left: usize, stored: usize, served: usize) -> usize {
+    let shrunk = (stored / served.max(1)).max(1);
+    left.saturating_mul(shrunk)
+        .min(DESCRIBED_BATCH_BYTES)
+        .max(left)
+}
+
 /// What the runner reads from one host row; the row's bytes are kept beside it.
 #[derive(Clone)]
 pub struct Row {
@@ -2332,48 +2360,11 @@ impl Runner {
                 .map(|&ordinal| Ok((ordinal, tx.entry_size(&session.lineage, ordinal)?)))
                 .collect::<rusqlite::Result<Vec<_>>>()
         })?;
-        // The bodies of the page's entries, read from the harness in one batch before the
-        // loop below; an entry the batch didn't cover is read when the loop reaches it.
+        // The bodies of the page's entries come from the harness in batches, and only an entry
+        // that no batch covers is read on its own.
         let mut prefetched: std::collections::HashMap<usize, super::store::entries::Entry> =
             Default::default();
-        if media != MediaMode::Descriptors {
-            // The entries this page can take, by their stored sizes: up to the limit, and
-            // while their sizes fit the byte cap (the first always counts, as below). An
-            // entry's served form is a little larger than its stored body, so the loop
-            // may stop before the batch's end; it reads an entry past the batch on its
-            // own. An entry too large for a frame ends the batch: the loop handles it.
-            let mut planned = Vec::new();
-            let mut total = 0usize;
-            for &(ordinal, size) in &sizes {
-                let Some(size) = size else { break };
-                if size as u64 + FRAME_HEADER > FRAME_LIMIT
-                    || (!planned.is_empty() && total + size > cap)
-                {
-                    break;
-                }
-                planned.push(ordinal);
-                total += size;
-            }
-            if let (Some(&low), Some(&high)) = (planned.iter().min(), planned.iter().max()) {
-                let asked = std::time::Instant::now();
-                let page = self
-                    .store
-                    .entry_page_later(
-                        session_ref,
-                        &session.lineage,
-                        low,
-                        (high - low + 1) as usize,
-                        super::store::entries::MAX_ENTRY_BYTES,
-                    )
-                    .await?;
-                bodies += asked.elapsed();
-                prefetched.extend(
-                    page.entries
-                        .into_iter()
-                        .map(|entry| (entry.ordinal as usize, entry)),
-                );
-            }
-        }
+        let mut stored_bytes = 0;
         for (position, &index) in ordinals.iter().enumerate() {
             let index = index as usize;
             if picked.len() == limit {
@@ -2409,20 +2400,40 @@ impl Runner {
                         None => Err(unreadable(index, "entry_missing")),
                     }
                 }
-                _ => match self
-                    .fetch(
-                        session_ref,
-                        session,
-                        media,
-                        index,
-                        sizes.get(position).and_then(|(_, size)| *size),
-                        &mut prefetched,
-                    )
-                    .await
-                {
-                    Ok(stored) => encode(&stored, true),
-                    Err(error) => Err(error),
-                },
+                _ => {
+                    if !prefetched.contains_key(&index) {
+                        let room = batch_room(cap.saturating_sub(bytes), stored_bytes, bytes);
+                        let batch = body_batch(sizes.get(position..).unwrap_or_default(), room);
+                        if let (Some(&low), Some(&high)) = (batch.iter().min(), batch.iter().max())
+                        {
+                            #[cfg(any(test, feature = "test-seams"))]
+                            super::tests_sweep_cost::count("a batch of bodies", 1);
+                            let asked = std::time::Instant::now();
+                            let page = self
+                                .store
+                                .entry_page_later(
+                                    session_ref,
+                                    &session.lineage,
+                                    low,
+                                    (high - low + 1) as usize,
+                                    super::store::entries::MAX_ENTRY_BYTES,
+                                )
+                                .await?;
+                            bodies += asked.elapsed();
+                            let entries = page.entries.into_iter();
+                            prefetched.extend(entries.map(|entry| (entry.ordinal as usize, entry)));
+                        }
+                    }
+                    let size = sizes.get(position).and_then(|(_, size)| *size);
+                    stored_bytes += size.unwrap_or(0);
+                    match self
+                        .fetch(session_ref, session, media, index, size, &mut prefetched)
+                        .await
+                    {
+                        Ok(stored) => encode(&stored, true),
+                        Err(error) => Err(error),
+                    }
+                }
             };
             let entry = match produced {
                 Ok(entry) => entry,
@@ -2618,6 +2629,8 @@ impl Runner {
         session: &SessionRecord,
         index: usize,
     ) -> Result<Option<super::store::entries::Entry>, Refusal> {
+        #[cfg(any(test, feature = "test-seams"))]
+        super::tests_sweep_cost::count("one message's body", 1);
         Ok(self
             .store
             .entry_page_later(
