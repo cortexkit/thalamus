@@ -71,11 +71,6 @@ pub fn shown(request: &Value) -> Vec<Shown> {
 /// (a tool item by its call id, a text item by its text), a user row's `text`, or a user
 /// row's text file `file:<i>`, by the file's own text. `None` when no request showed it.
 pub fn number(requests: &[Value], message: &Value, part: &str) -> Option<u64> {
-    enum Target<'a> {
-        Call(&'a str),
-        Text(&'a str),
-        Attached(String),
-    }
     let target = if message["type"] == "assistant" {
         let item = &message["content"][part.parse::<usize>().ok()?];
         match item["type"].as_str()? {
@@ -99,10 +94,22 @@ pub fn number(requests: &[Value], message: &Value, part: &str) -> Option<u64> {
             .ok()?;
         Target::Attached(String::from_utf8(data).ok()?)
     };
+    latest(requests, &target)
+}
+
+/// What a request shows a part's number on.
+enum Target<'a> {
+    Call(&'a str),
+    Text(&'a str),
+    Attached(String),
+}
+
+/// The number the latest of `requests` (oldest first) showed on `target`.
+fn latest(requests: &[Value], target: &Target) -> Option<u64> {
     requests.iter().rev().find_map(|request| {
         shown(request)
             .into_iter()
-            .find(|shown| match &target {
+            .find(|shown| match target {
                 Target::Call(id) => shown.call.as_deref() == Some(*id),
                 Target::Text(text) => {
                     shown.call.is_none() && shown.text.trim_end() == text.trim_end()
@@ -115,6 +122,47 @@ pub fn number(requests: &[Value], message: &Value, part: &str) -> Option<u64> {
             })
             .map(|shown| shown.number)
     })
+}
+
+/// [`number`] for a message of a Claude Code session, an Anthropic message
+/// (`{role, content}`): its text blocks are found by their text and a `tool_result` block by
+/// its call's id, each part named by its position as the kit reads it. `None` also for a
+/// `tool_use` block, whose number the request shows on the call's result.
+pub fn anthropic_number(requests: &[Value], message: &Value, part: &str) -> Option<u64> {
+    let index = part.parse::<usize>().ok()?;
+    let target = match &message["content"] {
+        Value::String(text) if index == 0 => Target::Text(text),
+        Value::Array(blocks) => {
+            let block = blocks.get(index)?;
+            match block["type"].as_str()? {
+                "text" => Target::Text(block["text"].as_str()?),
+                "tool_result" => Target::Call(block["tool_use_id"].as_str()?),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    latest(requests, &target)
+}
+
+/// [`number`] for an entry of a Pi journal: a user's or the model's text by its text, and a
+/// `toolResult` entry by its call's id. Pi's requests show a result's number at the start of
+/// its first part.
+pub fn pi_number(requests: &[Value], entry: &Value, part: &str) -> Option<u64> {
+    let index = part.parse::<usize>().ok()?;
+    let message = &entry["message"];
+    let target = match (&message["role"], &message["content"]) {
+        (Value::String(role), _) if role == "toolResult" => {
+            if index > 0 {
+                return None;
+            }
+            Target::Call(message["toolCallId"].as_str()?)
+        }
+        (_, Value::String(text)) if index == 0 => Target::Text(text),
+        (_, Value::Array(blocks)) => Target::Text(blocks.get(index)?["text"].as_str()?),
+        _ => return None,
+    };
+    latest(requests, &target)
 }
 
 /// Whether no request of `requests` showed any part of stored OpenCode 2 message
@@ -184,6 +232,54 @@ mod tests {
             "content": [{"type": "text", "text": "final words"}]});
         assert!(unshown(&requests, &reply));
         assert!(!unshown(&requests, &assistant));
+    }
+
+    /// Claude Code keeps a call's result in a message of its own, after the call's.
+    #[test]
+    fn a_claude_code_messages_numbers_are_found_by_block() {
+        let requests = vec![json!({"messages": [
+            {"role": "user", "content": "§1§ user-marker"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "call-a", "input": {}}]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "call-a",
+                    "content": [{"type": "text", "text": "§3§ tool-marker"}]},
+                {"type": "text", "text": "§4§ a steer"}]},
+        ]})];
+        let number = |message: Value, part| anthropic_number(&requests, &message, part);
+        let prompt = json!({"role": "user", "content": "user-marker"});
+        assert_eq!(number(prompt.clone(), "0"), Some(1));
+        assert_eq!(number(prompt, "1"), None);
+        let results = json!({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "call-a", "content": "tool-marker"},
+            {"type": "text", "text": "a steer"}]});
+        assert_eq!(number(results.clone(), "0"), Some(3));
+        assert_eq!(number(results, "1"), Some(4));
+        let call = json!({"role": "assistant", "content": [
+            {"type": "tool_use", "id": "call-a", "input": {}}]});
+        assert_eq!(number(call, "0"), None);
+    }
+
+    #[test]
+    fn a_pi_entrys_numbers_are_found_by_call_and_text() {
+        let requests = vec![json!({"messages": [
+            {"role": "user", "content": [{"type": "text", "text": "§1§ user-marker"}]},
+            {"role": "assistant", "content": "§2§ thinking aloud",
+                "tool_calls": [{"id": "call-a", "function": {"arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "call-a", "content": "§3§ tool-marker"},
+        ]})];
+        let entry = |message: Value| json!({"type": "message", "id": "e", "message": message});
+        let number = |message: Value, part| pi_number(&requests, &entry(message), part);
+        let user = json!({"role": "user", "content": [{"type": "text", "text": "user-marker"}]});
+        assert_eq!(number(user, "0"), Some(1));
+        let reply = json!({"role": "assistant", "content": [
+            {"type": "text", "text": "thinking aloud"},
+            {"type": "toolCall", "id": "call-a", "arguments": {}}]});
+        assert_eq!(number(reply.clone(), "0"), Some(2));
+        assert_eq!(number(reply, "1"), None);
+        let result = json!({"role": "toolResult", "toolCallId": "call-a",
+            "content": [{"type": "text", "text": "tool-marker"}]});
+        assert_eq!(number(result.clone(), "0"), Some(3));
+        assert_eq!(number(result, "1"), None);
     }
 
     /// A user row's text file is shown as text of its own, after the row's text: a line

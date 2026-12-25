@@ -45,6 +45,7 @@ mod length_refusal;
 mod limits;
 mod live;
 mod media;
+mod message_hooks;
 mod mid_run_apply;
 mod mid_turn;
 mod mid_turn_samples;
@@ -74,6 +75,7 @@ mod stop_all;
 mod stopped_reply;
 mod structured_output;
 mod structured_output_probe;
+mod through_a_proxy;
 mod tool_input_delta;
 mod tool_versions;
 mod tools;
@@ -1234,6 +1236,17 @@ impl Rig {
         Arc<crate::routing::tests::Fake>,
         crate::claude_code::gateway::Gateway,
     ) {
+        let upstream = crate::claude_code::gateway::Upstream::plain_http(authority).unwrap();
+        self.route_gateway_upstream(upstream).await
+    }
+
+    async fn route_gateway_upstream(
+        &self,
+        upstream: crate::claude_code::gateway::Upstream,
+    ) -> (
+        Arc<crate::routing::tests::Fake>,
+        crate::claude_code::gateway::Gateway,
+    ) {
         use crate::claude_code::gateway::{self, tests as stand_in};
         let fake = crate::routing::tests::Fake::new();
         *fake.answer.lock().unwrap() =
@@ -1241,7 +1254,7 @@ impl Rig {
         self.runner
             .set_routing(crate::routing::Relay::new(fake.clone()));
         let gateway = gateway::Gateway::start(gateway::GatewayConfig {
-            upstream: gateway::Upstream::plain_http(authority).unwrap(),
+            upstream,
             sessions: self.host.clone(),
             vault: gateway::Vault::new(Arc::new(stand_in::FakeVault::new())),
         })

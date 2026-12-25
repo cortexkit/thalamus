@@ -81,6 +81,9 @@ pub(super) fn of(
             .iter()
             .partition(|at| divided && !has_parts(**at) && !results[**at].is_empty());
         let mut left_out = left_out(rows, &own, &pieces, told).into_iter();
+        let changed = (pieces.len() > 1)
+            .then(|| changed_rows(sends, pieces.iter().map(|at| mid(&rows.rows[*at]))))
+            .flatten();
         for (nth, &at) in pieces.iter().enumerate() {
             let share = own[at].expect("the row has this source");
             let mut facts = piece(rows.harness, &rows.rows[at], share, told);
@@ -95,9 +98,14 @@ pub(super) fn of(
             }
             let of_piece = |id: &&String| facts.tool_calls.iter().any(|c| c.tool_call_id == **id);
             let incomplete_calls = told.incomplete_calls.iter().filter(of_piece).cloned();
+            let mut changed_by = std::mem::take(&mut facts.changed_by);
+            if let Some(changed) = &changed {
+                changed_by.clone_from(&changed[mid(&rows.rows[at])]);
+            }
             beside[at] = Some(Beside {
                 incomplete_calls: incomplete_calls.collect(),
                 facts,
+                changed_by,
                 results_at: rows.shares[at]
                     .iter()
                     .filter_map(|share| share.source.ordinal)
@@ -160,6 +168,20 @@ fn sent_by(facts: &mut EntryFacts, send: &Delivery) {
     facts.speaks_for.clone_from(&send.marks.speaks_for);
     facts.notice = send.marks.notice;
     facts.keep = send.marks.keep;
+}
+
+/// The modules that changed the words of the rows `ids`, where the sends behind them say which:
+/// a message of several sends can have been changed in one of them alone.
+fn changed_rows<'a>(
+    sends: &'a BTreeMap<String, Vec<Delivery>>,
+    ids: impl Iterator<Item = &'a str>,
+) -> Option<BTreeMap<&'a str, Vec<String>>> {
+    let changed = |id: &str| -> Vec<String> {
+        let sends = sends.get(id).cloned().unwrap_or_default();
+        Delivery::stored(sends).1
+    };
+    let rows: BTreeMap<&str, Vec<String>> = ids.map(|id| (id, changed(id))).collect();
+    rows.values().any(|by| !by.is_empty()).then_some(rows)
 }
 
 /// The facts of the piece that `row` is of the message `told` tells about.
