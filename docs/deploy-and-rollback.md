@@ -29,6 +29,14 @@ The workflow also attaches the module's page for the documentation site,
 `docs/module/thalamus-harness.md` as committed, under the
 name `module-thalamus-harness.md` with its own SHA-256 sidecar.
 
+A version is built once. Push its commit to the branch `release/v<version>`: the workflow
+builds, signs and tests the final files of all five targets and keeps them for 30 days as
+the run's `release-assets`. Install and try exactly those files. Then land the commit on
+`main` and push the tag `v<version>` on it. The tag builds nothing. It takes the files of
+the newest green run of that branch for the same commit, checks them against their
+checksums and publishes them. Without such a run, or without a green push CI run for the
+commit on `main`, it publishes nothing.
+
 The release's title and text come from the `release-text` action that all CortexKit
 modules share: the name and first sentence of that page, the oldest CortexKit version
 from the manifest and a link to the documentation. From the second version on, write
@@ -513,8 +521,9 @@ ends (§3.2): the copy is another image, so the check runs the copy's
 
 Placing an older `store.db` is a separate operation from rolling back a build; use
 [`restore-install`](../crates/thalamus-harness-module/README.md#operator-placing-a-restored-store).
-For an Engram capture, use `ck-thalamus-harness restore-install --from-backup <restored-db>`.
-The next start completes the journaled removal of sessions with a frozen `backup: false`
+For an Engram capture, use `ck-thalamus-harness restore <folder>`, or
+`restore-install --from-backup <restored-db>` for its store alone. The next start ends what
+the copy still had open, so that nothing runs a second time, and completes the journaled removal of sessions with a frozen `backup: false`
 policy before serving anything; any host copy still present is cleaned up after its log
 reader permits it. For a local pre-deploy snapshot, use `--rollback-snapshot` instead:
 those sessions are kept. A plain local snapshot copy-back also keeps them; opening an

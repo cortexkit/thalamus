@@ -99,7 +99,7 @@ pub(crate) struct Listing {
     generation: u64,
     view: Option<String>,
     /// `None` when the vault refused the listing.
-    rows: Option<Vec<Row>>,
+    pub(super) rows: Option<Vec<Row>>,
 }
 
 impl Listing {
@@ -166,6 +166,11 @@ impl Shared {
         self.usage.close();
     }
 
+    /// One more watcher of the vault's notices on credentials, beside the plugins'.
+    pub(super) fn watch_logins(&self) -> super::fanout::Subscription {
+        self.auth.subscribe()
+    }
+
     fn cached(&self) -> Option<Arc<Listing>> {
         self.shares().listing.clone()
     }
@@ -217,7 +222,7 @@ impl Shared {
     }
 
     /// A listing read now, or by a read that started after this call did.
-    async fn read_listing(&self) -> Result<Arc<Listing>, Failure> {
+    pub(super) async fn read_listing(&self) -> Result<Arc<Listing>, Failure> {
         let asked = Instant::now();
         let _reading = self.listing_read.lock().await;
         if let Some(listing) = self.cached().filter(|listing| listing.at >= asked) {
