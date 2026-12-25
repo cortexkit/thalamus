@@ -4744,7 +4744,7 @@ const MEDIA_BACKFILL_RETRY: std::time::Duration = std::time::Duration::from_secs
 /// ([`Runner::sweep`]): the longest a duty only that pass finds waits.
 const SWEEP_PASS: std::time::Duration = std::time::Duration::from_secs(60);
 /// How long an idle session's window is kept in memory after its last read.
-const WINDOW_KEPT_IDLE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const WINDOW_KEPT_IDLE: std::time::Duration = std::time::Duration::from_secs(2 * 60 * 60);
 /// When a visit can't tell when a session next has something to do, it is visited again
 /// this many milliseconds on, a backstop pass's length.
 const UNTIMED_MS: u64 = 60_000;
