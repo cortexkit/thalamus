@@ -1,4 +1,7 @@
 #![forbid(unsafe_code)]
+// The futures of the longest real-program tests nest deeper than the compiler follows by itself.
+// On Windows the test build ends with "queries overflow the depth limit" without this.
+#![cfg_attr(test, recursion_limit = "256")]
 
 // The named crash points (`runner::crash_hook`) stop the module with SIGSTOP or park it
 // forever when a test rig arms them through an environment variable, and the same feature
