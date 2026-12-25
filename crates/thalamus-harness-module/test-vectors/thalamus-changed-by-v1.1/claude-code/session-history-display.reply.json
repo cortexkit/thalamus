@@ -1,0 +1,112 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_fbb37690c2be4a2cb1c97f14a027222d",
+  "messages": [
+    {
+      "mid": "e44b85b41b1f4f88d61b227f2921213d5dc33443cc0a0382143a30fc3ca5bde8",
+      "ordinal": 1,
+      "row": {
+        "changed_by": [
+          "key-guard"
+        ],
+        "parts": [
+          {
+            "part": "0",
+            "text": "[[script:hooked-call]] Please echo the sample text. The key is [taken-out-by-key-guard].",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": "[[script:hooked-call]] Please echo the sample text. The key is [taken-out-by-key-guard]."
+      },
+      "written_at": 1798190108640
+    },
+    {
+      "mid": "d43ab0e0b8ec9db790a6459cb2f4bc4ffce02825ca05063162023be60912ced9",
+      "ordinal": 2,
+      "row": {
+        "parts": [],
+        "role": "system",
+        "text": ""
+      },
+      "written_at": 1798190108640
+    },
+    {
+      "mid": "msg_standin_0001",
+      "ordinal": 3,
+      "row": {
+        "model": "claude-haiku-5-5",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "msg_standin_0001",
+          "set_id": "empty-reply:msg_standin_0001"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "Calling echo",
+            "type": "text"
+          },
+          {
+            "arguments": "{\"text\":\"sample text\"}",
+            "call_key": "msg_standin_0001/toolu_standin_0001_0",
+            "finished_at": 1798190108800,
+            "name": "echo",
+            "part": "1",
+            "schema_pin": "tp1:echo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+            "started_at": 1798190108799,
+            "tool_call_id": "toolu_standin_0001_0",
+            "type": "tool_call"
+          }
+        ],
+        "role": "assistant",
+        "text": "Calling echo"
+      },
+      "written_at": 1798190108819
+    },
+    {
+      "mid": "90b271220979026fd76172dd832200a2de4eef8f023e50ab2646a78ba3f262fb",
+      "ordinal": 4,
+      "row": {
+        "parts": [
+          {
+            "content": "The tool answered.",
+            "part": "0",
+            "tool_call_id": "toolu_standin_0001_0",
+            "type": "tool_result"
+          }
+        ],
+        "role": "user",
+        "text": ""
+      },
+      "written_at": 1798190108866
+    },
+    {
+      "mid": "msg_standin_0002",
+      "ordinal": 5,
+      "row": {
+        "model": "claude-haiku-5-5",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "msg_standin_0002",
+          "set_id": "empty-reply:msg_standin_0002"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "Done.",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "Done."
+      },
+      "written_at": 1798190108866
+    }
+  ]
+}

@@ -126,6 +126,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "turn_end_word",
         "tool_media_refs",
         "output_refs",
+        "saved_output",
     ];
     assert_eq!(GROUPS_PI, declared);
     let mut capabilities: Vec<String> =
@@ -143,6 +144,10 @@ fn pi_describe_lists_exactly_the_head_groups() {
     // The same-runner moves this module makes, declared on every harness's describe.
     expected.push(groups::HARNESS_MOVE.to_owned());
     expected.push(groups::ORDERED_HOOK_PHASES.to_owned());
+    expected.push(groups::HOOK_PLAN_ID.to_owned());
+    expected.push(groups::HOOK_STRUCTURED.to_owned());
+    expected.push(groups::HOOKS_AT_ACCEPTANCE.to_owned());
+    expected.push(groups::PRE_USER_REPLACE.to_owned());
     expected.sort();
     assert_eq!(capabilities, expected);
     // Every op a declared group requires is served, and nothing else beyond the

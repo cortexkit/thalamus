@@ -369,6 +369,16 @@ impl Tx<'_> {
     }
 }
 
+/// Drop the parts with `digests` from memory, as if this process had just started.
+#[cfg(test)]
+pub(crate) fn forget_in_memory(digests: &BTreeSet<String>) {
+    let mut cache = cache().lock().unwrap_or_else(|p| p.into_inner());
+    cache.json.retain(|digest, _| !digests.contains(digest));
+    cache
+        .decoded
+        .retain(|(digest, _), _| !digests.contains(digest));
+}
+
 /// A session record row decoded on `c`, the read or transaction that read the row. Each
 /// part the row names is taken from memory, or else from `c`'s own view of the store: a
 /// snapshot can still hold a record whose parts a retirement committed after it removed

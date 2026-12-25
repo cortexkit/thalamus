@@ -36,7 +36,7 @@ impl Runner {
             return Ok(json!("not_pending"));
         };
         // Stopping the old run is the interrupting send's first act. It is already
-        // underway while a running tool finishes, even though the new run is pending.
+        // underway, even though the new run is pending.
         if send.interrupt_started || send.interrupt_target.is_some() {
             return Ok(json!("already_started"));
         }
@@ -230,7 +230,11 @@ impl Runner {
     /// not yet settled. `run.status` reads such a run as `active`, and `run.cancel` stops
     /// it as it does a started run. A send still queued, not handed to the host, is
     /// withdrawn with `session.retract` instead.
-    fn pending_run_handed_over(&self, session_ref: &str, run: &RunRecord) -> Result<bool, Error> {
+    pub(in crate::runner) fn pending_run_handed_over(
+        &self,
+        session_ref: &str,
+        run: &RunRecord,
+    ) -> Result<bool, Error> {
         let send: Option<SendRecord> = self.store.read(session_ref, |tx| tx.send(&run.send_id))?;
         let Some(send) = send.filter(|send| !send.delivery_id.is_empty()) else {
             return Ok(false);

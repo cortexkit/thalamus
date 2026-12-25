@@ -7,7 +7,12 @@
 //! hooks first and then cuts what they left ([`UncutResult::settle`],
 //! [`ToolFailure::settle`], [`TerminalReply::settle`]). So a new path that forgets either
 //! step does not compile.
+//!
+//! When the session may have saved outputs, a cut result is cut a second time with a note
+//! that names the file with its whole text ([`Saving`]). The first cut stands whenever that
+//! doesn't work out.
 
+use super::saved_outputs::{Save, Saving};
 use super::{bounded, bounded_as, tool_result, Outcome, Route};
 use crate::runner::post_tool::{ResultHooks, ResultKind, Verdict};
 use crate::runner::store::post_tool::PostTool;
@@ -19,7 +24,9 @@ use cortexkit_role_tool_provider::result::{
     self, ContentPart, ImageContent, ResultFormat, ToolResult,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::cell::RefCell;
+use subc_protocol::BindIdentity;
 
 pub(crate) mod hooked;
 
@@ -36,13 +43,15 @@ pub struct HostFailedResults {
 
 /// How the runner's cut applies to one session's calls: whether it is on, and the
 /// session host's own limits for text-only results, when declared.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct CutSettings {
     pub(crate) cut: bool,
     pub(crate) failed: Option<HostFailedResults>,
     pub(crate) succeeded: Option<&'static HostErrorLimit>,
     /// Bytes of a host's own limit held back for text the runner adds after the cut.
     pub(crate) reserve: usize,
+    /// Where the whole text of a cut result goes, when the session may have saved outputs.
+    pub(crate) saving: Option<Saving>,
 }
 
 impl CutSettings {
@@ -54,6 +63,7 @@ impl CutSettings {
             failed: None,
             succeeded: None,
             reserve: 0,
+            saving: None,
         }
     }
 
@@ -67,6 +77,15 @@ impl CutSettings {
         Self {
             reserve: line.len(),
             ..self
+        }
+    }
+
+    /// The settings for a call sent on a route bound to `bind`.
+    pub(crate) fn on_route(&self, bind: &BindIdentity) -> Self {
+        let saving = self.saving.clone().map(|saving| saving.on_route(bind));
+        Self {
+            saving,
+            ..self.clone()
         }
     }
 
@@ -148,13 +167,14 @@ impl Format {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Policy {
     pub(crate) cut: bool,
     pub(crate) format: Format,
     pub(crate) failed: Option<HostFailedResults>,
     pub(crate) succeeded: Option<&'static HostErrorLimit>,
     pub(crate) reserve: usize,
+    pub(crate) saving: Option<Saving>,
 }
 
 impl Policy {
@@ -169,26 +189,27 @@ impl Policy {
             failed: settings.failed,
             succeeded: settings.succeeded,
             reserve: settings.reserve,
+            saving: settings.saving,
         }
     }
 
-    fn failed_limit(self) -> Option<HostErrorLimit> {
+    fn failed_limit(&self) -> Option<HostErrorLimit> {
         self.failed
             .map(|host| holding_back(host.limit, self.reserve))
     }
 
-    fn succeeded_limit(self) -> Option<HostErrorLimit> {
+    fn succeeded_limit(&self) -> Option<HostErrorLimit> {
         self.succeeded
             .map(|limit| holding_back(limit, self.reserve))
     }
 
     /// The cut of a result the runner made itself, such as the error of a call that a
     /// `pre_tool` hook refused. No tool's output is in it, so no `post_tool` hook sees it.
-    pub(crate) fn runner_made(self, result: Value) -> Intake {
+    pub(crate) fn runner_made(&self, result: Value) -> Intake {
         self.payload(result)
     }
 
-    fn validate(self, body: &Value) -> Result<Option<ToolResult>, Outcome> {
+    fn validate(&self, body: &Value) -> Result<Option<ToolResult>, Outcome> {
         if !self.content_only() {
             return Ok(None);
         }
@@ -212,18 +233,61 @@ impl Policy {
         Ok(Some(decoded))
     }
 
-    fn content_only(self) -> bool {
+    fn content_only(&self) -> bool {
         self.cut && self.format == Format::V1
     }
 
-    fn payload(self, body: Value) -> Intake {
+    fn payload(&self, body: Value) -> Intake {
         match self.validate(&body) {
             Ok(decoded) => self.validated(body, decoded),
             Err(outcome) => outcome.into(),
         }
     }
 
-    fn validated(self, mut result: Value, decoded: Option<ToolResult>) -> Intake {
+    /// [`Self::validated`] for a tool's result, whose whole text is saved when it is cut and
+    /// the session may have it.
+    async fn validated_saving(&self, body: Value, decoded: Option<ToolResult>) -> Intake {
+        let mut whole = None;
+        let short = self.cut_validated(body, decoded, self.saving.is_some().then_some(&mut whole));
+        let Some((saving, whole)) = self.saving.clone().zip(whole) else {
+            return short;
+        };
+        let policy = self.clone();
+        let named = saving.finish(move |save| {
+            let decoded = policy.validate(&whole).ok()?;
+            let reply = hooked::HookedReply::of_result(&whole, decoded.as_ref())?;
+            policy.finish_named(reply, whole, save)
+        });
+        match named.await {
+            Some((result, cut)) => self
+                .completed(Outcome::Completed { result }, cut)
+                .in_place_of(&short),
+            None => short,
+        }
+    }
+
+    /// `reply`, which came as `body`, cut with a note that names the file from `save`.
+    fn finish_named(
+        &self,
+        reply: hooked::HookedReply,
+        body: Value,
+        save: Save<'_>,
+    ) -> Option<(Value, Option<ResultCut>)> {
+        let (failed, succeeded) = (self.failed_limit(), self.succeeded_limit());
+        reply.finish_named(body, failed.as_ref(), succeeded.as_ref(), save)
+    }
+
+    fn validated(&self, result: Value, decoded: Option<ToolResult>) -> Intake {
+        self.cut_validated(result, decoded, None)
+    }
+
+    /// Cut `result`. A cut leaves the result as it was before in `whole`, when it is given.
+    fn cut_validated(
+        &self,
+        mut result: Value,
+        decoded: Option<ToolResult>,
+        whole: Option<&mut Option<Value>>,
+    ) -> Intake {
         // Only a legacy response can supply an output string instead of content.
         if self.format == Format::V1 && result["output"].is_string() {
             result.as_object_mut().unwrap().remove("output");
@@ -238,16 +302,19 @@ impl Policy {
                 self.succeeded_limit().as_ref(),
             );
             if cut.is_some() {
+                if let Some(whole) = whole {
+                    *whole = Some(result.clone());
+                }
                 result["content"] = json!(typed.content);
             }
             cut
         } else {
-            self.cut_legacy(&mut result)
+            self.cut_legacy(&mut result, whole)
         };
         self.completed(Outcome::Completed { result }, cut)
     }
 
-    fn completed(self, outcome: Outcome, cut: Option<ResultCut>) -> Intake {
+    fn completed(&self, outcome: Outcome, cut: Option<ResultCut>) -> Intake {
         let negotiated = self.format == Format::V1
             && matches!(&outcome, Outcome::Completed { result } if tool_result::needs_format(result));
         Intake {
@@ -255,10 +322,15 @@ impl Policy {
             cut,
             negotiated,
             hooked: None,
+            unnamed: None,
         }
     }
 
-    fn cut_legacy(self, result: &mut Value) -> Option<ResultCut> {
+    fn cut_legacy(
+        &self,
+        result: &mut Value,
+        whole: Option<&mut Option<Value>>,
+    ) -> Option<ResultCut> {
         // The cutter returns text, not the original error state. Choose the limit
         // from the original body and keep that state in the stored envelope.
         let host = if tool_result::failed(result) {
@@ -275,6 +347,9 @@ impl Policy {
         }
         .map(|(shortened, cut)| (json!(shortened.content), cut))
         .or_else(|| cut_beside_unmeasured_images(result))?;
+        if let Some(whole) = whole {
+            *whole = Some(result.clone());
+        }
         if let Some(envelope) = result.as_object_mut() {
             envelope.insert("content".into(), content);
             // Adapters prefer a legacy output string to content. Don't let it hide the cut.
@@ -288,7 +363,7 @@ impl Policy {
     }
 
     /// `call` names the call in a warning when a refusal can't be fitted to the host.
-    fn failure(self, mut outcome: Outcome, provider_refusal: bool, call: &str) -> Intake {
+    fn failure(&self, mut outcome: Outcome, provider_refusal: bool, call: &str) -> Intake {
         if !self.cut {
             return bounded(outcome).into();
         }
@@ -305,6 +380,47 @@ impl Policy {
             cut,
             ..outcome.into()
         }
+    }
+
+    /// [`Self::failure`] for a refusal of the tool's own provider, whose message is saved like
+    /// a result.
+    async fn refused(&self, outcome: Outcome, call: &str) -> Intake {
+        let message = match &outcome {
+            Outcome::ProviderError { message, .. } if self.saving.is_some() => {
+                Some(message.clone())
+            }
+            _ => None,
+        };
+        let short = self.failure(outcome, true, call);
+        match message.filter(|_| short.cut.is_some()) {
+            Some(message) => {
+                let reply = hooked::HookedReply::of_message(message);
+                self.refused_named(reply, short).await
+            }
+            None => short,
+        }
+    }
+
+    /// The refusal `short`, which was cut from `reply`, with a note that names the file with
+    /// its whole message, when it can be saved.
+    async fn refused_named(&self, reply: hooked::HookedReply, short: Intake) -> Intake {
+        let (Some(saving), Outcome::ProviderError { code, detail, .. }) =
+            (self.saving.clone(), &short.outcome)
+        else {
+            return short;
+        };
+        let host = self.failed.zip(self.failed_limit());
+        // `detail` is what the first cut left of it.
+        let (code, detail) = (code.clone(), detail.clone());
+        let named = saving.finish(move |save| reply.finish_refusal_named(code, detail, host, save));
+        let Some((outcome, cut)) = named.await else {
+            return short;
+        };
+        let named = Intake {
+            cut,
+            ..outcome.into()
+        };
+        named.in_place_of(&short)
     }
 }
 
@@ -417,6 +533,14 @@ pub struct Intake {
     pub(crate) negotiated: bool,
     /// What the result's `post_tool` hooks did, for the call's record. Never any text.
     pub(crate) hooked: Option<PostTool>,
+    /// The digest of [`Self::recorded`] without the name of a file, when the note names one.
+    /// Each call has a file of its own, so only this tells that two calls gave the same result.
+    unnamed: Option<[u8; 32]>,
+}
+
+/// The digest that tells whether two calls were answered the same.
+pub(crate) fn answer_digest(recorded: &Value) -> [u8; 32] {
+    Sha256::digest(serde_json::to_vec(recorded).expect("a tool answer is JSON")).into()
 }
 
 impl From<Outcome> for Intake {
@@ -426,11 +550,26 @@ impl From<Outcome> for Intake {
             cut: None,
             negotiated: false,
             hooked: None,
+            unnamed: None,
         }
     }
 }
 
 impl Intake {
+    /// This intake, whose note names a file, instead of `short`, whose note doesn't.
+    fn in_place_of(self, short: &Self) -> Self {
+        Self {
+            unnamed: Some(answer_digest(&short.recorded())),
+            ..self
+        }
+    }
+
+    /// What to compare instead of [`Self::recorded`] to tell whether two calls gave the same
+    /// result, when the answer names a file.
+    pub(crate) fn unnamed_digest(&self) -> Option<[u8; 32]> {
+        self.unnamed
+    }
+
     /// The outcome as the call's record keeps it: the provider's whole reply, with its
     /// format when the reply can't be read without it.
     pub(crate) fn recorded(&self) -> Value {
@@ -467,7 +606,7 @@ impl ProviderReply {
 
     /// The reply taken out of the `result` a relay may have wrapped it in, for a fork's call
     /// while a test has the cut turned off.
-    pub(crate) fn unwrapped(self, policy: Policy) -> Self {
+    pub(crate) fn unwrapped(self, policy: &Policy) -> Self {
         match self.0 {
             Value::Object(mut body) if !policy.cut && body.contains_key("result") => {
                 Self(body.remove("result").unwrap_or_default())
@@ -551,7 +690,7 @@ impl UncutResult {
             mut policy,
         } = self;
         if !hooks.any() {
-            return policy.validated(body, decoded);
+            return policy.validated_saving(body, decoded).await;
         }
         if !policy.cut {
             // Only a test turns the cut off. A hooked result is cut anyway: there is one way
@@ -568,15 +707,15 @@ impl UncutResult {
         if policy.format == Format::V1 && body["output"].is_string() {
             body.as_object_mut().unwrap().remove("output");
         }
-        // A result without any text gives a hook nothing to see or change.
-        let Some(mut text) = hooked::HookedText::of_result(&body, decoded.as_ref()) else {
-            return policy.validated(body, decoded);
+        // A result with neither text nor data gives a hook nothing to see or change.
+        let Some(mut reply) = hooked::HookedReply::of_result(&body, decoded.as_ref()) else {
+            return policy.validated_saving(body, decoded).await;
         };
         let failed = match &decoded {
             Some(typed) => typed.is_error == Some(true),
             None => tool_result::failed(&body),
         };
-        let (verdict, record) = hooks.ask(&mut text, failed, kind).await;
+        let (verdict, record) = hooks.ask(&mut reply, failed, kind).await;
         let mut intake = match verdict {
             Verdict::Withheld(text) => {
                 // Its own reason, so that readers of the record don't have to parse the text.
@@ -591,17 +730,38 @@ impl UncutResult {
                     None,
                 )
             }
-            Verdict::Answered if !text.changed() => policy.validated(body, decoded),
+            Verdict::Answered if !reply.changed() => policy.validated_saving(body, decoded).await,
+            Verdict::Answered if !reply.has_text() => {
+                // Only the data went through the hooks. What the model gets is made from the
+                // reply as for any other result without text.
+                let (body, _) = reply.finish(body, None, None);
+                if let Some(typed) = &mut decoded {
+                    typed.structured_content = body["structuredContent"].as_object().cloned();
+                }
+                policy.validated_saving(body, decoded).await
+            }
             Verdict::Answered => {
-                let host = if failed {
-                    policy.failed_limit()
-                } else {
-                    policy.succeeded_limit()
-                };
-                let replaced = text.replaced();
-                let (content, cut) = text.finish(host.as_ref());
-                let result = hooked::rebuilt(body, content, failed, replaced);
-                policy.completed(Outcome::Completed { result }, cut)
+                let (failed, succeeded) = (policy.failed_limit(), policy.succeeded_limit());
+                let again = policy
+                    .saving
+                    .clone()
+                    .map(|saving| (saving, reply.clone(), body.clone()));
+                let (result, cut) = reply.finish(body, failed.as_ref(), succeeded.as_ref());
+                let short = policy.completed(Outcome::Completed { result }, cut);
+                match again.filter(|_| cut.is_some()) {
+                    Some((saving, reply, body)) => {
+                        let cutter = policy.clone();
+                        let named =
+                            saving.finish(move |save| cutter.finish_named(reply, body, save));
+                        match named.await {
+                            Some((result, cut)) => policy
+                                .completed(Outcome::Completed { result }, cut)
+                                .in_place_of(&short),
+                            None => short,
+                        }
+                    }
+                    None => short,
+                }
             }
         };
         intake.hooked = record;
@@ -692,8 +852,11 @@ impl ToolFailure {
     /// Ask the hooks about a provider's refusal, then cut its message. `call` names the call
     /// in a warning.
     pub(crate) async fn settle(self, policy: Policy, hooks: &ResultHooks, call: &str) -> Intake {
-        if !hooks.any() || !self.tools_own() {
+        if !self.tools_own() {
             return policy.failure(self.outcome, self.provider_refusal, call);
+        }
+        if !hooks.any() {
+            return policy.refused(self.outcome, call).await;
         }
         let Outcome::ProviderError {
             code,
@@ -707,8 +870,8 @@ impl ToolFailure {
             cut: true,
             ..policy
         };
-        let mut text = hooked::HookedText::of_message(message.clone());
-        let (verdict, record) = hooks.ask(&mut text, true, ResultKind::Refusal).await;
+        let mut reply = hooked::HookedReply::of_message(message.clone());
+        let (verdict, record) = hooks.ask(&mut reply, true, ResultKind::Refusal).await;
         let refusal = |code, message, detail| Outcome::ProviderError {
             code,
             message,
@@ -718,21 +881,20 @@ impl ToolFailure {
             Verdict::Withheld(text) => {
                 refusal(POST_TOOL_UNAVAILABLE.to_owned(), text, Value::Null).into()
             }
-            Verdict::Answered if !text.changed() => {
-                policy.failure(refusal(code, message, detail), true, call)
+            Verdict::Answered if !reply.changed() => {
+                policy.refused(refusal(code, message, detail), call).await
             }
             Verdict::Answered => {
-                // The detail can repeat the message a hook replaced.
-                let detail = if text.replaced() { Value::Null } else { detail };
-                if let Some(message) = text.plain_message() {
-                    policy.failure(refusal(code, message.to_owned(), detail), true, call)
-                } else {
-                    let host = policy.failed.zip(policy.failed_limit());
-                    let (outcome, cut) = text.finish_refusal(code, detail, host, call);
-                    Intake {
-                        cut,
-                        ..outcome.into()
-                    }
+                let host = policy.failed.zip(policy.failed_limit());
+                let again = policy.saving.is_some().then(|| reply.clone());
+                let (outcome, cut) = reply.finish_refusal(&code, detail, host, call);
+                let short = Intake {
+                    cut,
+                    ..outcome.into()
+                };
+                match again.filter(|_| cut.is_some()) {
+                    Some(reply) => policy.refused_named(reply, short).await,
+                    None => short,
                 }
             }
         };
@@ -767,7 +929,7 @@ impl TerminalReply {
         kind: ResultKind,
     ) -> Intake {
         match self.0 {
-            Terminal::Payload(result) => match ProviderReply(result).read(policy) {
+            Terminal::Payload(result) => match ProviderReply(result).read(policy.clone()) {
                 Ok(result) => result.settle(hooks, kind).await,
                 Err(outcome) => outcome.into(),
             },

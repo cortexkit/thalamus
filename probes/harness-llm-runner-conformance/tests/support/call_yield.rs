@@ -22,7 +22,12 @@ pub struct Fixture {
     pub withdrawals: Vec<Value>,
     /// The log position of the first yield answer the provider sent.
     pub answered_at: Option<u64>,
+    /// The interim text the call is handed back with ([`interim`]).
+    pub interim: String,
 }
+
+/// The interim text of a handed-back call whose case names none of its own.
+const INTERIM: &str = "Handed back: the scripted work goes on, and its result follows as a notice.";
 
 /// The adapter's one observation log: positions handed out in the order events were seen.
 #[derive(Default)]
@@ -42,9 +47,13 @@ impl Log {
 
 /// The yielded held reply a handed-back call ends on: interim content, marked as work
 /// that goes on at the provider. The provider answers it verbatim ([`MCP_RESULT`]).
-pub fn interim() -> Value {
+pub fn interim(state: &State, key: &str) -> Value {
+    let text = state
+        .call_yields
+        .get(key)
+        .map_or(INTERIM, |fixture| &fixture.interim);
     json!({(MCP_RESULT): {
-        "content": [{"type": "text", "text": "Handed back: the scripted work goes on, and its result follows as a notice."}],
+        "content": [{"type": "text", "text": text}],
         "held": {"reason": "running", "yielded": true},
     }})
 }
@@ -65,6 +74,7 @@ pub fn install(shared: &Shared, session: &str, root: PathBuf, arguments: &Value,
             yields: Vec::new(),
             withdrawals: Vec::new(),
             answered_at: None,
+            interim: INTERIM.to_owned(),
         },
     );
 }

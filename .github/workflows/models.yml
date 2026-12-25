@@ -1,0 +1,20 @@
+name: Live models
+# Not for main.
+on:
+  push:
+    branches: ['live-models-*']
+permissions:
+  contents: read
+jobs:
+  measure:
+    name: ${{ matrix.kind }}
+    strategy: { fail-fast: false, matrix: { kind: [full, trimmed] } }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - shell: bash {0}
+        run: |
+          B=$RUNNER_TEMP/oc; bash probes/opencode-linux/fetch.sh "$B" 2.6.7 >/dev/null 2>&1
+          cd docs/live-models && python3 source.py "$B/opencode" ${{ matrix.kind }} 2>&1 | grep -vE '^(  |---|Exception|Connection)'

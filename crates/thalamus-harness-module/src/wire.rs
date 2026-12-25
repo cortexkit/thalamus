@@ -620,6 +620,23 @@ impl ModuleStorage {
         let root = module_data_root(&descriptor)?;
         Ok(Self { descriptor, root })
     }
+
+    /// The CortexKit data folder, which holds each module's own folder. Taken from the path
+    /// that the daemon gave, because this module's folder can be a link to another place.
+    fn data_folder(&self) -> Option<PathBuf> {
+        let cortexkit_store_types::StorageBackend::Sqlite { path } = &self.descriptor.backend
+        else {
+            return None;
+        };
+        // Models and other programs read paths below this folder, so they get the spelling
+        // that every Windows program understands, with one kind of separator.
+        #[cfg(windows)]
+        let path = crate::claude_code::process::ordinary_windows_path(path);
+        #[cfg(windows)]
+        let path: &str = &path;
+        let folder = Path::new(path).parent()?.parent()?;
+        Some(folder.components().collect())
+    }
 }
 
 pub fn open_ledger(
@@ -1333,6 +1350,7 @@ mod daemon_features;
 pub(crate) mod disabled_hosts;
 mod gateway_hosts;
 mod registration;
+mod scope_describe;
 pub(crate) mod start_hold;
 mod stream_services;
 #[cfg(feature = "test-support")]
@@ -1490,6 +1508,7 @@ async fn run_inner(
         management.clone(),
         drain.clone(),
         serving.clone(),
+        &signal.scopes,
         #[cfg(not(windows))]
         signal.clone(),
         registered_channel,
@@ -1696,6 +1715,9 @@ async fn run_inner(
             hold.over();
             runner.set_carry_containment(carry_containment);
             runner.wait_for_steady_clock();
+            if let Some(folder) = storage.data_folder() {
+                runner.save_outputs_below(folder);
+            }
             if config.closed_history.enabled {
                 let keys = crate::archive_key::ArchiveKeys::new(resolver.clone());
                 let files = crate::runner::closed::files::ClosedFiles::new(&root, Arc::new(keys));
@@ -2388,19 +2410,38 @@ type RouteBinding = (
     Option<subc_protocol::BindIdentity>,
 );
 
+/// Admit the operator to an operation of the management surface that only `ck` calls: on a
+/// route that names no session.
 fn admit_operator_management(
     operation: &str,
     binding: Option<&RouteBinding>,
 ) -> Result<(), (&'static str, String)> {
-    let principal = binding.and_then(|(principal, target, stamp, identity)| match target {
-        subc_protocol::RouteTarget::ManagementSurface { .. }
-            if stamp.is_none() && identity.as_ref().is_none_or(|id| id.session.is_empty()) =>
-        {
-            principal.as_ref()
-        }
-        _ => None,
-    });
-    crate::agent_streams::admit_operator(operation, principal, false)
+    if binding
+        .is_some_and(|(.., identity)| identity.as_ref().is_some_and(|id| !id.session.is_empty()))
+    {
+        return Err((
+            "caller_forbidden",
+            format!("{operation} is the operator's: call it on a route that names no session"),
+        ));
+    }
+    admit_person(operation, binding)
+}
+
+/// Admit any program of the person, such as `ck` or the desktop app. An app names itself in its
+/// route's identity (`session` holds a name of the app's own), so that name isn't a chat's and
+/// refuses nobody. A chat's own route has a scope, and the daemon stamps it.
+fn admit_person(
+    operation: &str,
+    binding: Option<&RouteBinding>,
+) -> Result<(), (&'static str, String)> {
+    let Some((principal, subc_protocol::RouteTarget::ManagementSurface { .. }, stamp, _)) = binding
+    else {
+        return Err((
+            "caller_forbidden",
+            format!("{operation} is served on the management surface"),
+        ));
+    };
+    crate::agent_streams::admit_operator(operation, principal.as_ref(), stamp.is_some())
 }
 
 /// Serve the control channel, `events_get`, `diagnostics.findings`, and the `llm-runner/v1`
@@ -2641,10 +2682,15 @@ async fn serve_control<R: AsyncRead + Unpin>(
                     }
                     if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&frame.body) {
                         if body["op"] == subc_protocol::config::CONFIG_CHANGED_OP {
-                            // Every field needs a replacement process. A hint never
-                            // authorizes a new view in the running process.
-                            if serde_json::from_value::<subc_protocol::config::ConfigChanged>(body).is_err() {
-                                tracing::warn!(target: "settings", "ignoring malformed config.changed");
+                            match serde_json::from_value::<subc_protocol::config::ConfigChanged>(body) {
+                                // A project has no settings of this module.
+                                Ok(hint) if hint.project_id.is_some() => {}
+                                Ok(_) => {
+                                    if let Some(replies) = config_replies {
+                                        replies.hint();
+                                    }
+                                }
+                                Err(_) => tracing::warn!(target: "settings", "ignoring malformed config.changed"),
                             }
                             continue;
                         }
@@ -3248,9 +3294,12 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         let phone = binding.is_some()
                             && phones.contains(&(frame.header.channel, frame.header.epoch))
                             && paired_phone::may_ask(op);
-                        if let Err((code, message)) = admit_operator_management(op, binding.as_ref()).or_else(|refused| {
+                        if let Err((code, message)) = admit_person(op, binding.as_ref()).or_else(|refused| {
                             phone.then_some(()).ok_or(refused)
                         }) {
+                            let caller = binding.as_ref().and_then(|(principal, ..)| principal.as_ref());
+                            let scoped = binding.as_ref().is_some_and(|(_, _, stamp, _)| stamp.is_some());
+                            tracing::warn!(target: "harness_ops", operation = op, ?caller, scoped, "refused a request about the agent programs");
                             send(tx, error(&frame, code, &message)?).await?;
                             continue;
                         }
