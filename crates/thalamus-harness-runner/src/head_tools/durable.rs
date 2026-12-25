@@ -19,6 +19,7 @@ use crate::native_tools::{
     withdraw_once, withdraw_result, CallLog, HandedBack, LateSource, NoticeDone, OpenedRoute,
     Provider, RouteOpenError, RouteSource, RELAY_MARGIN_MS, WITHDRAW_BUDGET, WITHDRAW_GRACE,
 };
+use crate::runner::in_force::RunHooks;
 use crate::runner::post_tool::{CallHooks, Called, ResultHooks, ResultKind};
 use crate::runner::store::pre_tool::PreTool;
 use crate::runner::store::tool_call_records::{AwaitedCall, CallState, ToolCallRecord};
@@ -667,15 +668,13 @@ impl HeadTools {
                 return Err("shim_unavailable");
             }
         }
-        let (lane, tool, handle, hooks, record) = match self.admit(reference, session, value).await
-        {
+        let (lane, tool, handle, hooks) = match self.admit(reference, session, value).await {
             Ok(Admitted::Run {
                 lane,
                 tool,
                 handle,
                 hooks,
-                record,
-            }) => (lane, tool, handle, hooks, record),
+            }) => (lane, tool, handle, hooks),
             Ok(Admitted::Answer(reply)) => {
                 self.unclaim_keyed(&map_key, settled, &answer, Some(reply.clone()));
                 return Ok(Some(reply));
@@ -711,8 +710,11 @@ impl HeadTools {
             activity,
         };
         // A call of a step that a restart cut is refused below, so no provider is asked.
-        let hooks = hooks.filter(|_| !self.runner.cut_step(reference, starting.reply()));
-        if let Some(hooks) = hooks {
+        // So is one of a tool that the lane doesn't offer.
+        let check = hooks.check(&tool)
+            && lane.offers(&tool)
+            && !self.runner.cut_step(reference, starting.reply());
+        if check {
             // The hooks may change the arguments, so a repetition is told by those the model
             // wrote. A call that ends its run for repeating is refused before any hook.
             let loop_ticket =
@@ -731,7 +733,7 @@ impl HeadTools {
             self.check_keyed(starting, lane, tool, hooks, loop_ticket);
             return Ok(self.answer_of_new(&map_key, answer, until, holds).await);
         }
-        let sent = self.send_new(starting, lane, tool, handle, &record, None);
+        let sent = self.send_new(starting, lane, tool, handle, &hooks, None);
         match sent.await? {
             Sent::Out => Ok(self.answer_of_new(&map_key, answer, until, holds).await),
             Sent::Not(reply) => Ok(reply),
@@ -739,7 +741,7 @@ impl HeadTools {
     }
 
     /// Record a claimed call and send it, with the arguments the model wrote or those its
-    /// hooks left (`checked`). `session` holds the plan the call is sent under, whose
+    /// hooks left (`checked`). `run_hooks` are those of the run that makes the call, whose
     /// `post_tool` hooks its result will pass.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn send_new(
@@ -748,7 +750,7 @@ impl HeadTools {
         lane: Arc<Lane>,
         tool: String,
         handle: thalamus_harness::contract::SessionHandle,
-        session: &SessionRecord,
+        run_hooks: &RunHooks,
         checked: Option<CheckedCall>,
     ) -> Result<Sent, &'static str> {
         let map_key = starting.map_key();
@@ -794,7 +796,7 @@ impl HeadTools {
             },
         };
         let hooks = CallHooks::of(
-            session,
+            run_hooks,
             Called {
                 step_id: starting.reply().unwrap_or(&starting.call),
                 tool: &tool,

@@ -192,7 +192,29 @@ async fn each_server_prepares_its_own_holder_and_credentials() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let executable = root.join("opencode");
-    thalamus_harness::test_support::write_executable(&executable, b"#!/bin/sh\ncase \"$1\" in\n--version) echo 'opencode v2.4.2';;\nauth) echo \"$*\" >> \"$XDG_DATA_HOME/login-args\";;\n*) exit 1;;\nesac\n".as_slice()).unwrap();
+    thalamus_harness::test_support::write_executable(
+        &executable,
+        include_bytes!("../../../../thalamus-harness-opencode/src/host/fake_opencode.py")
+            .as_slice(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("options.json"),
+        json!({"version": "2.4.2",
+            "logins": {"fixture": {"unattended": "complete", "updated": "complete"}}})
+        .to_string(),
+    )
+    .unwrap();
+    // The methods of the logins that ran in a server's folder.
+    let methods = |state: &Path| -> Vec<Value> {
+        let requests = fs::read_to_string(state.join("login_requests")).unwrap();
+        requests
+            .lines()
+            .map(|request| serde_json::from_str::<Value>(request).unwrap())
+            .filter(|request| request["method"] == "POST")
+            .map(|request| request["body"]["methodID"].clone())
+            .collect()
+    };
     let plugin = root.join("plugin");
     fs::create_dir(&plugin).unwrap();
     fs::write(plugin.join("index.ts"), b"export {}\n").unwrap();
@@ -257,10 +279,7 @@ async fn each_server_prepares_its_own_holder_and_credentials() {
             serde_json::from_slice(&fs::read(state.join("data/opencode/auth.json")).unwrap())
                 .unwrap();
         assert_eq!(auth["fixture"], json!({"type":"api", "key":"fixture-key"}));
-        assert_eq!(
-            fs::read_to_string(state.join("data/login-args")).unwrap(),
-            "auth login fixture --method unattended --standalone\n"
-        );
+        assert_eq!(methods(&state), ["unattended"]);
     }
     assert_eq!(digests[0], digests[1]);
     assert_eq!(digests[1], digests[2]);
@@ -280,13 +299,7 @@ async fn each_server_prepares_its_own_holder_and_credentials() {
     workers.seams.launch_spec.set(Mutex::new(None)).unwrap();
     let refusal = workers.start_server().await.unwrap_err();
     assert_eq!(refusal["error"], "test_launch_captured", "{refusal}");
-    assert_eq!(
-        fs::read_to_string(workers.state_dir.join("data/login-args")).unwrap(),
-        concat!(
-            "auth login fixture --method unattended --standalone\n",
-            "auth login fixture --method updated --standalone\n"
-        )
-    );
+    assert_eq!(methods(&workers.state_dir), ["unattended", "updated"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

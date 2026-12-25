@@ -292,6 +292,8 @@ pub struct SendFacts {
     pub send_id: Option<String>,
     pub client_message_id: Option<String>,
     pub marks: cortexkit_role_llm_runner::message_marks::MessageMarks,
+    /// The modules that replaced text of the message ([`crate::runner::SendRecord::changed_by`]).
+    pub changed_by: Vec<String>,
     /// The text handed to the host, kept on receipts that have not been scrubbed.
     pub text: Option<String>,
     /// Exact UTF-8 text's SHA-256 digest on a scrubbed landed receipt.
@@ -344,6 +346,32 @@ impl SendFacts {
             text: row.get(4)?,
             delivered_as: row.get(5)?,
             text_sha256: row.get(6)?,
+            changed_by: row
+                .get::<_, Option<String>>(7)?
+                .map(|modules| decode(&modules))
+                .transpose()?
+                .unwrap_or_default(),
+        })
+    }
+
+    /// The facts of a message that `sends` wrote together: the first one's, and every module
+    /// that changed one of them. What rode a tool's result in the message isn't part of its
+    /// words.
+    pub(crate) fn of_message(sends: Vec<Self>) -> Option<Self> {
+        let rides = cortexkit_role_llm_runner::delivery_order::Mode::ToolResult.as_str();
+        let mut changed_by: Vec<String> = Vec::new();
+        let words = sends
+            .iter()
+            .filter(|send| send.delivered_as.as_deref() != Some(rides));
+        for module in words.flat_map(|send| &send.changed_by) {
+            if !changed_by.contains(module) {
+                changed_by.push(module.clone());
+            }
+        }
+        let first = sends.into_iter().next()?;
+        Some(Self {
+            changed_by,
+            ..first
         })
     }
 
@@ -357,6 +385,7 @@ impl SendFacts {
             text: None,
             text_sha256: delivery.text_sha256,
             delivered_as: delivery.delivered_as,
+            changed_by: delivery.changed_by,
         }
     }
 }
@@ -451,13 +480,17 @@ pub(super) fn view_encoded(bytes: usize) {
     let _ = bytes;
 }
 
+/// The kind of the imported display fact that names who changed a message.
+pub(crate) const CHANGED_BY: &str = "changed_by";
+
 /// [`Tx::message_send_facts`]'s query: the send behind the delivery that wrote `?2`,
 /// found from that delivery, as [`DELIVERED_MESSAGE`] is. Driven from the sends instead,
 /// it reads every send of the session for each message.
 pub(crate) const MESSAGE_SEND_FACTS: &str = "SELECT COALESCE(json_extract(s.record,'$.sender'),json_extract(s.record,'$.ordered.sender')), \
      json_extract(s.record,'$.client_message_id'), json_extract(s.record,'$.marks'), \
      json_extract(s.record,'$.send_id'), json_extract(d.receipt,'$.request.text'), \
-     json_extract(s.record,'$.delivered.as'), json_extract(d.receipt,'$.request.text_sha256') \
+     json_extract(s.record,'$.delivered.as'), json_extract(d.receipt,'$.request.text_sha256'), \
+     json_extract(s.record,'$.changed_by') \
      FROM harness_delivery d INDEXED BY harness_delivery_message \
      CROSS JOIN harness_runner_send s INDEXED BY harness_runner_send_delivery \
      WHERE json_extract(d.receipt,'$.host_metadata.message_id')=?2 \
@@ -1581,20 +1614,19 @@ impl Tx<'_> {
     pub fn message_send_facts(&self, mid: &str) -> rusqlite::Result<SendFacts> {
         // A steer may join another principal's run. Read the send from its delivery
         // receipt, not from the run owner, and keep the facts outside the message.
-        let found = self.tx.query_row(
-            MESSAGE_SEND_FACTS,
-            params![self.session_ref, mid],
-            SendFacts::from_delivery,
-        );
-        if let Some(found) = found.optional()? {
+        let own = self.recorded_deliveries(mid)?;
+        if let Some(found) = SendFacts::of_message(own) {
             return Ok(found);
         }
-        Ok(self
-            .imported_deliveries(mid)?
-            .into_iter()
-            .next()
-            .map(SendFacts::from_import)
-            .unwrap_or_default())
+        let imported = self.imported_deliveries(mid)?;
+        let imported = imported.into_iter().map(SendFacts::from_import).collect();
+        Ok(SendFacts::of_message(imported).unwrap_or_default())
+    }
+
+    fn recorded_deliveries(&self, mid: &str) -> rusqlite::Result<Vec<SendFacts>> {
+        let mut statement = self.tx.prepare_cached(MESSAGE_SEND_FACTS)?;
+        let rows = statement.query_map(params![self.session_ref, mid], SendFacts::from_delivery)?;
+        rows.collect()
     }
 
     pub(crate) fn imported_display<T: serde::de::DeserializeOwned>(
@@ -1613,15 +1645,24 @@ impl Tx<'_> {
         &self,
         mid: &str,
     ) -> rusqlite::Result<Vec<crate::runner_snapshot::display::Delivery>> {
-        Ok(self.imported_display("message", mid)?.unwrap_or_default())
+        let deliveries: Option<Vec<crate::runner_snapshot::display::Delivery>> =
+            self.imported_display("message", mid)?;
+        let Some(mut deliveries) = deliveries else {
+            return Ok(Vec::new());
+        };
+        // Kept as a fact of its own, which a build from before it doesn't look for. The message
+        // may have had several sends, and it isn't known which of them was changed.
+        if let Some(first) = deliveries.first_mut() {
+            let changed: Option<Vec<String>> = self.imported_display(CHANGED_BY, mid)?;
+            first.changed_by = changed.unwrap_or_default();
+        }
+        Ok(deliveries)
     }
 
     /// More than one send can land in the same host message. Read every receipt
     /// naming that message so each framed text must match a different delivery.
     pub(crate) fn message_send_deliveries(&self, mid: &str) -> rusqlite::Result<Vec<SendFacts>> {
-        let mut statement = self.tx.prepare_cached(MESSAGE_SEND_FACTS)?;
-        let rows = statement.query_map(params![self.session_ref, mid], SendFacts::from_delivery)?;
-        let mut facts = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut facts = self.recorded_deliveries(mid)?;
         facts.extend(
             self.imported_deliveries(mid)?
                 .into_iter()

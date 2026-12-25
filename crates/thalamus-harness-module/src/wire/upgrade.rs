@@ -241,6 +241,8 @@ pub(super) struct Control<'a> {
     #[cfg(not(windows))]
     claims: Option<Arc<registration::Claims>>,
     #[cfg(not(windows))]
+    asker: Option<Arc<scope_describe::Asker>>,
+    #[cfg(not(windows))]
     signal: Arc<Upgrade>,
     ack: ModuleHelloAckBody,
     wire: Connection,
@@ -260,6 +262,7 @@ impl<'a> Control<'a> {
         management: Arc<harness_ops::StatusReader>,
         drain: Arc<Drain>,
         serving: watch::Sender<Serving>,
+        scopes: &crate::scope_epochs::ScopeEpochs,
         #[cfg(not(windows))] signal: Arc<Upgrade>,
         adopted: bool,
     ) -> Result<Self, Error> {
@@ -272,6 +275,12 @@ impl<'a> Control<'a> {
         } else {
             None
         };
+        let asker = claims
+            .as_ref()
+            .map(|claims| Arc::new(scope_describe::Asker::new(claims.clone(), &ack)));
+        if let Some(asker) = &asker {
+            scopes.ask_through(asker.clone());
+        }
         super::daemon_features::record(&ack, &health);
         health.connected(true);
         let wire = Connection::start(
@@ -303,6 +312,8 @@ impl<'a> Control<'a> {
             serving,
             #[cfg(not(windows))]
             claims,
+            #[cfg(not(windows))]
+            asker,
             #[cfg(not(windows))]
             signal,
             ack,
@@ -458,6 +469,9 @@ impl<'a> Control<'a> {
         let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
         if let Some(claims) = &self.claims {
             claims.replace(tx.clone());
+        }
+        if let Some(asker) = &self.asker {
+            asker.connected(&ack);
         }
         super::daemon_features::record(&ack, &self.health);
         self.health.connected(true);

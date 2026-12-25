@@ -1,5 +1,6 @@
 //! Thalamus's private values in Claustrum. No operation falls back to disk.
 
+use crate::proxy_change::{Kept, Variables};
 use crate::runner::daemon_upgrade::Upgrade;
 use crate::vault_relay::{capability, share::Plugin, HostVault, HostedRelay};
 use crate::wire::start_hold::VaultWait;
@@ -226,6 +227,17 @@ impl std::fmt::Debug for Secrets {
 
 pub type Snapshot = BTreeMap<String, ModuleSecret>;
 
+/// The part of a launch's `relay.` value that doesn't need a relay. It shares the value with
+/// [`capability::Saved`], because the vault keeps 64 values at most for this module and each
+/// on-demand Pi takes its own.
+#[derive(serde::Deserialize, serde::Serialize)]
+struct StartedWith {
+    /// The hash of the holder's secret, which ties the value to this one launch.
+    holder: capability::Hash,
+    #[serde(default)]
+    proxy: Option<Kept>,
+}
+
 impl Secrets {
     #[cfg(any(test, feature = "test-support"))]
     pub fn stand_in() -> Self {
@@ -260,9 +272,12 @@ impl Secrets {
         image: &Path,
         spec: &thalamus_holder::LaunchSpec,
     ) -> Result<thalamus_holder::client::HolderLaunch, thalamus_holder::LaunchError> {
-        self.launch_with_relay(data, image, spec, None, None).await
+        self.launch_with_relay(data, image, spec, None, None, None)
+            .await
     }
 
+    /// `proxy` are the proxy variables in the host's environment, of which only a digest is
+    /// kept ([`Self::started_with`]).
     pub(crate) async fn launch_with_relay(
         &self,
         data: &Path,
@@ -270,6 +285,7 @@ impl Secrets {
         spec: &thalamus_holder::LaunchSpec,
         relay: Option<(&HostVault, Vec<Plugin>)>,
         model_paths: Option<crate::model_facts::Paths>,
+        proxy: Option<&Variables>,
     ) -> Result<thalamus_holder::client::HolderLaunch, thalamus_holder::LaunchError> {
         use thalamus_holder::{record, LaunchError};
         let path = record::record_path(&thalamus_holder::holders_dir(data), &spec.host_id);
@@ -303,6 +319,7 @@ impl Secrets {
         let host_id = spec.host_id.clone();
         self.revoke_relay(&host_id);
         let mut relay_provisioned = false;
+        let mut proxy = proxy.map(Kept::of);
         if let Some((vault, plugins)) = relay {
             if let Some(relay) = vault.relay() {
                 let launch = relay.mint();
@@ -310,13 +327,24 @@ impl Secrets {
                     bearer: capability::hash(&launch.token),
                     holder: capability::hash(&secret),
                     plugins,
+                    proxy: proxy.take(),
                 };
-                self.store_relay(&host_id, &saved).await.map_err(|_| {
+                self.store_launch(&host_id, &saved).await.map_err(|_| {
                     std::io::Error::other("the relay capability could not be stored in claustrum")
                 })?;
                 self.install_relay(&host_id, relay.offer(saved.bearer, saved.plugins));
                 launch.install(&mut spec.env);
                 relay_provisioned = true;
+            }
+        }
+        if let Some(proxy) = proxy {
+            let started_with = StartedWith {
+                holder: capability::hash(&secret),
+                proxy: Some(proxy),
+            };
+            if let Err(error) = self.store_launch(&host_id, &started_with).await {
+                tracing::warn!(target: "proxy", host = %host_id, %error,
+                    "what this program was told of the proxy could not be kept; a changed proxy reaches it at its next start");
             }
         }
         let result = tokio::task::spawn_blocking(move || {
@@ -341,10 +369,45 @@ impl Secrets {
         let _ = self.1.relay.set(relay);
     }
 
-    async fn store_relay(
+    /// What the running host that `record` names was told of the computer's proxy when it was
+    /// started. `None` for one that an earlier version of this module started. Asks the vault
+    /// once.
+    pub(crate) async fn started_with(
+        &self,
+        record: &thalamus_holder::record::HolderRecord,
+    ) -> Result<Option<Kept>, ModuleSecretError> {
+        let mut values = Vec::new();
+        for name in [holder_name(&record.host_id), relay_name(&record.host_id)] {
+            match self.0.get(&name).await {
+                Ok(found) => values.push(found.value),
+                Err(error) if absent(&error) => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        }
+        let holder = capability::hash(values[0].expose());
+        let saved = serde_json::from_slice::<StartedWith>(values[1].expose()).ok();
+        Ok(saved
+            .filter(|saved| capability::equal(&saved.holder, &holder))
+            .and_then(|saved| saved.proxy))
+    }
+
+    /// Keep `proxy` for the holder `host_id` as a launch does, without a process.
+    #[cfg(test)]
+    pub(crate) async fn keep_for_test(&self, host_id: &str, proxy: &Variables) {
+        let secret = thalamus_holder::secret::random_hex(32);
+        let started_with = StartedWith {
+            holder: capability::hash(&secret),
+            proxy: Some(Kept::of(proxy)),
+        };
+        let name = holder_name(host_id);
+        self.put(&name, secret.as_bytes(), None).await.unwrap();
+        self.store_launch(host_id, &started_with).await.unwrap();
+    }
+
+    async fn store_launch(
         &self,
         host_id: &str,
-        saved: &capability::Saved,
+        saved: &impl serde::Serialize,
     ) -> Result<(), crate::Error> {
         let name = relay_name(host_id);
         let previous = self.get(&name).await?;

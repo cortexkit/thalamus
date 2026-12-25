@@ -26,6 +26,7 @@ fn brought(tx: &Tx<'_>, session: &str, mid: &str, sends: &[(&str, Option<&str>, 
             delivered_as: None,
             template: None,
             notice_maps: false,
+            changed_by: Vec::new(),
         })
         .collect();
     let facts = serde_json::to_string(&sends).unwrap();
