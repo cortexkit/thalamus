@@ -1823,7 +1823,8 @@ saved in the session's private folder: `[Image: source: <path>]` and `[Image sou
 WxH, displayed at wxh. Multiply coordinates by F to map to original image.]`. The
 gateway takes the notes out of every request it forwards, and the session-file reader
 out of every message it reads, by one rule, so the model and every read see the same
-messages. A note's text typed by the person stays. Version 2 takes out two more things
+messages. That holds for a chat from another computer, too, whose notes name the folder it
+had there. A note's text typed by the person stays. Version 2 takes out two more things
 the same way, on both sides by one rule each. The same notes Claude Code writes inside a
 tool's result, after the result's images, go as they do from a prompt. And when a run's
 output cap held Claude Code's own request to go on with a cut answer (see Claude Code
