@@ -44,6 +44,9 @@ pub(super) const RECOVERY_WAIT: std::time::Duration = std::time::Duration::from_
 // runs, leaving time to tear down hosts even if a session lock or observation
 // stalls. Runs left unsealed are recorded as runner_crash at the next start.
 const SHUTDOWN_SEAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a prompt that an earlier input held back waits before it is offered to its host
+/// again although nobody told how that input ended.
+const HELD_BACK_RETRY_MS: u64 = 60_000;
 const SUPERSEDED_BY_NEW_RUN: &str = "superseded_by_new_run";
 
 fn interrupted_reason(recovering: bool, state: host::HostState, fallback: &str) -> String {
@@ -612,7 +615,7 @@ impl Runner {
     /// data are still being brought back.
     fn has_moving_index(&self, session_ref: &str) -> bool {
         matches!(
-            self.store.cuts.gate.check(session_ref),
+            self.store.cuts.gate.check_served(session_ref),
             Err(crate::agent_data::freeze::Frozen::Moving(_)
                 | crate::agent_data::freeze::Frozen::Returning(_))
         )
@@ -925,7 +928,7 @@ impl Runner {
         guard: &mut Option<super::session_lock::SessionGuard>,
         holds_send_gate: bool,
     ) -> Result<host::HostState, Error> {
-        self.store.cuts.gate.check(session_ref)?;
+        self.store.cuts.gate.check_served(session_ref)?;
         #[cfg(any(test, feature = "test-seams"))]
         let load = super::tests_sweep_cost::work("observe initial full record load");
         let resume = self.resume_after_restart();
@@ -2428,9 +2431,15 @@ impl Runner {
                             && run.state == "pending"
                     })
                 {
-                    if proof.cause == thalamus_harness::ledger::not_forwarded_causes::BLOCKED
-                        && (proof.blocked_by.is_none() || !receipt.blocker_resolved)
-                    {
+                    // An earlier input held this one back. It is handed over again once that
+                    // input's outcome is known. When nobody tells it (the input names nothing
+                    // that can be read, or an earlier version recorded this receipt without a
+                    // name), it is offered again after a while: the host refuses it as before
+                    // for as long as the earlier input holds it back.
+                    let held_back = proof.cause
+                        == thalamus_harness::ledger::not_forwarded_causes::BLOCKED
+                        && (proof.blocked_by.is_none() || !receipt.blocker_resolved);
+                    if held_back && now < receipt.updated_at.0.saturating_add(HELD_BACK_RETRY_MS) {
                         continue;
                     }
                     // A full holder says nothing about this prompt or its host, so it
@@ -2439,10 +2448,10 @@ impl Runner {
                     let full =
                         proof.cause == thalamus_harness::ledger::not_forwarded_causes::HOLDER_FULL;
                     holder_full |= full;
-                    if full || !send.redelivered {
+                    if full || held_back || !send.redelivered {
                         let earlier =
                             super::send::hand_over_again(send, receipt.request.text.clone());
-                        send.redelivered |= !full;
+                        send.redelivered |= !full && !held_back;
                         moved_uploads.push((earlier, send.delivery_id.clone()));
                     } else {
                         not_delivered(

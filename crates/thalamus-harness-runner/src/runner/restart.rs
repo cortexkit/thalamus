@@ -225,6 +225,11 @@ impl Restart {
                 .is_some_and(|since| now.saturating_sub(since) >= MAX_PAUSE_MS)
     }
 
+    /// The id of the resume prompt chosen for this cut, once one was offered.
+    pub(super) fn trigger(&self) -> Option<&str> {
+        self.trigger.as_deref()
+    }
+
     pub(super) fn resumed(&mut self) {
         self.since_ms = None;
         self.awaiting_step = false;
@@ -721,7 +726,19 @@ impl Runner {
         if self.restart_shutdown.load(Ordering::Acquire) {
             return self.waits_for_restart(reference);
         }
-        if !self.waits_for_restart(reference)? || !self.settle_restart_wait(reference, None)? {
+        if !self.waits_for_restart(reference)? {
+            return Ok(false);
+        }
+        let offered = self.waiting_trigger(reference)?;
+        if !self.settle_restart_wait(reference, None)? {
+            if let (Some(trigger), Some(session)) = (
+                offered,
+                self.session(reference).map_err(|refusal| refusal.message)?,
+            ) {
+                drop(guard.take());
+                self.take_back_trigger(&session, &trigger).await;
+                *guard = Some(self.lock(reference).await);
+            }
             return Ok(false);
         }
         let Some(session) = self
@@ -822,7 +839,23 @@ impl Runner {
         *guard = Some(self.lock(reference).await);
         match answer {
             Ok(false) => return Ok(true),
-            Ok(true) if awaiting_step => return self.waits_for_restart(reference),
+            Ok(true) if awaiting_step => {
+                if self.waits_for_restart(reference)? {
+                    return Ok(true);
+                }
+                let cancelled = self.store.snapshot(reference, |tx| {
+                    Ok(tx
+                        .run::<RunRecord>(&run_id)?
+                        .is_some_and(|run| run.state == "cancelled"))
+                })?;
+                if cancelled {
+                    // The run was stopped while the host was given its prompt, and the stop
+                    // may have looked for the prompt before the host had it.
+                    drop(guard.take());
+                    self.take_back_trigger(&session, &trigger).await;
+                    *guard = Some(self.lock(reference).await);
+                }
+            }
             Ok(true) => {
                 let stopped = self.store.write(reference, |tx| {
                     let Some(mut run): Option<RunRecord> = tx.run_state(&run_id)? else {
@@ -858,6 +891,34 @@ impl Runner {
             }
         }
         Ok(false)
+    }
+
+    /// The resume prompt recorded for the run of this session that waits after a restart.
+    fn waiting_trigger(&self, reference: &str) -> Result<Option<String>, Error> {
+        self.store.snapshot(reference, |tx| {
+            Ok(tx
+                .live_runs::<RunRecord>()?
+                .into_iter()
+                .find(RunRecord::is_waiting_for_restart)
+                .and_then(|run| run.restart?.trigger))
+        })
+    }
+
+    /// Take back resume prompt `trigger` of a run that no longer waits for it. A host can
+    /// hold the prompt without having run it (OpenCode 2, in the session's inbox), and would
+    /// run it with the session's next message: one more turn that nobody asked for. Called
+    /// without the session's lock.
+    pub(super) async fn take_back_trigger(&self, session: &SessionRecord, trigger: &str) {
+        let (Some(native), Ok(host)) = (&session.host, self.host_for(session)) else {
+            return;
+        };
+        if let Err(error) = host
+            .withdraw_unstored(&session.key, &native.id, trigger)
+            .await
+        {
+            tracing::warn!(target: "runner", session = %session.session, %error,
+                "the resume prompt of a run that no longer waits could not be taken back; it may run with the next message");
+        }
     }
 
     /// Before the first resume prompt is offered for a run a restart cut, check whether the
@@ -1244,7 +1305,8 @@ pub(super) fn exclude_unrun_pi_reply(
     exclude_host_messages_in(tx, &[mid.to_owned()], now)
 }
 
-fn end(
+/// Write that `run` ended as `state`. A restart's wait for its resume is over then.
+pub(super) fn end(
     tx: &mut store::Tx<'_>,
     run: &mut RunRecord,
     now: u64,

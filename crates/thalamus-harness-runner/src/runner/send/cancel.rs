@@ -36,7 +36,7 @@ impl Runner {
             return Ok(json!("not_pending"));
         };
         // Stopping the old run is the interrupting send's first act. It is already
-        // underway while a running tool finishes, even though the new run is pending.
+        // underway, even though the new run is pending.
         if send.interrupt_started || send.interrupt_target.is_some() {
             return Ok(json!("already_started"));
         }
@@ -186,6 +186,10 @@ impl Runner {
             return Ok(json!("ack"));
         }
         if self.cancel_restart_wait(&session_ref, &mut run)? {
+            if let Some(trigger) = run.restart.as_ref().and_then(|r| r.trigger()) {
+                drop(_guard.take());
+                self.take_back_trigger(&session, trigger).await;
+            }
             return Ok(json!("ack"));
         }
         if self.stop_unknown_run(&session_ref, &session, &mut run)? {

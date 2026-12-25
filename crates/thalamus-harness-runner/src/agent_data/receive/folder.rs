@@ -37,6 +37,14 @@ pub(super) async fn find(registry: &dyn Registry, agent: &str) -> Result<Folder,
                 format!("agent {agent} has no project on the receiver"),
             )
         })?;
+    of_project(registry, project).await
+}
+
+/// The one approved folder on this computer that belongs to `project`.
+pub(super) async fn of_project(
+    registry: &dyn Registry,
+    project: &str,
+) -> Result<Folder, ErrorBody> {
     let inventory = query(registry, "enumerate", json!({})).await?;
     let projects = inventory["projects"]
         .as_array()

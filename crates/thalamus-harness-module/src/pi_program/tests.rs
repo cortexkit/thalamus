@@ -281,6 +281,18 @@ async fn plugins_that_this_pi_cant_load_are_not_taken() {
     assert!(!programs.pi.is_set_up());
 }
 
+/// The network has nothing to do with it, so the sentence doesn't send the person there.
+#[tokio::test]
+async fn a_list_without_sign_ins_for_pi_is_told_as_what_it_is() {
+    let rig = Rig::searching(listed(json!([])), &["bin"]);
+    rig.npm_pi(".", "1.11.0", "v24.1.0");
+    let programs = Programs::new(rig.reader.clone());
+    let Err(NotStarted::Unanswered(why)) = programs.pi.launch(&base()).await else {
+        panic!("started without sign-ins");
+    };
+    assert!(why.contains("names no sign-ins for Pi yet"), "{why}");
+}
+
 #[tokio::test]
 async fn a_failed_download_is_told_and_the_next_start_tries_again() {
     let npm = Registry::start().await;

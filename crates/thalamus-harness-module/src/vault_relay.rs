@@ -34,6 +34,7 @@ use std::sync::Arc;
 
 pub(crate) mod capability;
 pub mod fanout;
+pub(crate) mod logins;
 #[cfg(unix)]
 mod place;
 pub mod server;

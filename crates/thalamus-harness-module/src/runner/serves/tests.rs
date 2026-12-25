@@ -885,7 +885,7 @@ async fn serves_catalog_refreshes_after_attach_after_fifteen_minutes_and_on_repl
         first["harnesses"]["opencode2"][0]["models"],
         json!(["first-1"])
     );
-    tokio::time::advance(Duration::from_secs(899)).await;
+    tokio::time::advance(Duration::from_secs(299)).await;
     assert_eq!(snapshot(), first);
     tokio::time::advance(Duration::from_secs(1)).await;
     tokio::task::yield_now().await;
@@ -934,7 +934,7 @@ async fn serves_catalog_failed_refresh_keeps_the_last_good_list_and_generation()
         json!(["probe"])
     );
 
-    tokio::time::advance(Duration::from_secs(15 * 60)).await;
+    tokio::time::advance(Duration::from_secs(5 * 60)).await;
     tokio::task::yield_now().await;
     assert_eq!(*reads.lock().unwrap(), 2);
     assert_eq!(snapshot(), good);
@@ -977,12 +977,12 @@ async fn serves_catalog_failed_first_read_retries_after_thirty_seconds() {
         json!(["probe"])
     );
 
-    tokio::time::advance(Duration::from_secs(899)).await;
+    tokio::time::advance(Duration::from_secs(299)).await;
     tokio::task::yield_now().await;
     assert_eq!(*reads.lock().unwrap(), [0, 30]);
     tokio::time::advance(Duration::from_secs(1)).await;
     tokio::task::yield_now().await;
-    assert_eq!(*reads.lock().unwrap(), [0, 30, 930]);
+    assert_eq!(*reads.lock().unwrap(), [0, 30, 330]);
 }
 
 /// Every provider is waited for until it is known to have no login, also one that is asked

@@ -1,15 +1,14 @@
 # thalamus
 
 > [!WARNING]
-> **Alpha.** Thalamus is in early development and is not yet released for general use.
-> Breaking changes will happen between versions, including changes to its settings,
-> stored data and interfaces. Pin an exact version if you depend on it.
+> **Alpha.** Third-Party Harnesses is part of the CortexKit alpha, which is open to everybody.
+> It works, but expect rough edges and changes between versions.
 
-Thalamus runs agent sessions inside coding harnesses that CortexKit does not own,
-OpenCode 2, Pi and Claude Code, and serves them to CortexKit as an llm-runner, with
-Magic Context managing their context through the compaction contract. One binary,
-`ck-thalamus-harness`, runs under the subconscious daemon as one module,
-`thalamus-harness`, which hosts OpenCode 2 sessions, Pi heads and Claude Code sessions.
+Thalamus, which CortexKit's apps call Third-Party Harnesses, runs agent sessions inside
+coding harnesses that CortexKit does not own: OpenCode 2, Pi, Claude Code and Antigravity.
+It serves them to CortexKit as an llm-runner, with Magic Context managing their context
+through the compaction contract. One binary, `ck-thalamus-harness`, runs under the
+subconscious daemon as one module, `thalamus-harness`, which hosts the sessions of all four.
 
 ## Build and test
 

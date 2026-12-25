@@ -358,6 +358,37 @@ async fn a_blocked_not_forwarded_proof_without_an_exact_blocker_keeps_waiting() 
     assert_eq!(received(&f, "unmapped blocker"), 0);
 }
 
+/// Nobody tells the outcome of an input that names nothing. The prompt behind it is offered
+/// again after a minute, without using up its one second try, and isn't lost.
+#[tokio::test]
+async fn a_blocked_prompt_whose_blocker_has_no_name_is_offered_again_after_a_minute() {
+    use thalamus_harness::ledger::{not_forwarded_causes as causes, NotForwarded};
+    let f = fixture();
+    f.host.held.store(true, Ordering::SeqCst);
+    *f.host.not_forwarded.lock().unwrap() = Some(NotForwarded {
+        cause: causes::BLOCKED.into(),
+        blocked_by: None,
+    });
+    send_and_wait_for_handover(&f, send("held back", "held-back")).await;
+    let first = stored_send(&f, "held-back").delivery_id;
+    let refused = receipt_of(&f, &first).unwrap().updated_at.0;
+    f.clock.store(refused + 59_999, Ordering::SeqCst);
+    f.observe(&key()).await;
+    assert_eq!(stored_send(&f, "held-back").delivery_id, first);
+    f.clock.store(refused + 60_000, Ordering::SeqCst);
+    f.observe(&key()).await;
+    let again = stored_send(&f, "held-back");
+    assert_ne!(again.delivery_id, first);
+    assert!(!again.redelivered);
+    *f.host.not_forwarded.lock().unwrap() = None;
+    for _ in 0..3 {
+        f.clock.fetch_add(60_000, Ordering::SeqCst);
+        f.observe(&key()).await;
+    }
+    assert_eq!(received(&f, "held back"), 1);
+    assert_eq!(status(&f, "held-back").await["delivered"]["as"], "turn");
+}
+
 #[tokio::test]
 async fn a_landing_alone_does_not_release_a_blocked_not_forwarded_proof() {
     use thalamus_harness::{
@@ -884,6 +915,46 @@ async fn sweep_does_not_retry_a_permanently_failed_relaunch_with_a_queued_send()
     assert_eq!(kept.prompt.as_deref(), Some("queued prompt"));
     assert!(kept.delivered.is_none() && kept.not_delivered.is_none());
     assert!(receipt_of(&f, &kept.delivery_id).is_none());
+}
+
+/// Whoever writes to a chat whose folder is gone, on a drive that isn't connected, say, is told
+/// which folder is missing, also when the restart left the chat's recovery open. The next message
+/// after the folder is back runs.
+#[tokio::test]
+async fn a_send_to_a_chat_whose_folder_is_missing_names_the_folder() {
+    for recovery_open in [false, true] {
+        let mut f = fixture();
+        let reference = key();
+        send_and_wait_for_handover(&f, send("first turn", "first")).await;
+        f.observe(&reference).await;
+        f.host.answer(&f.host.only(), "first answer");
+        f.observe(&reference).await;
+        f.host.forget();
+        f.restart();
+        let store = f.runner.store.clone();
+        store
+            .write(&reference, |tx| tx.set_parking_flags(true, recovery_open))
+            .unwrap();
+        let folder = f
+            .runner
+            .session(&reference)
+            .unwrap()
+            .unwrap()
+            .launch
+            .project_root;
+
+        *f.host.refuse.lock().unwrap() = Some(json!({"error": "project_root_missing"}));
+        let sent = call(&f, "session.send", send("second", "second")).await;
+        let run = call(&f, "run.result", json!({"run_id": sent["run_id"]})).await;
+        assert_eq!(run["state"], "error", "{recovery_open}: {run}");
+        let message = format!("This chat's folder isn't on this computer: {folder}");
+        assert_eq!(run["error"]["message"], message, "{recovery_open}");
+        assert_eq!(run["error"]["cause"], "project_root_missing");
+
+        send_and_wait_for_handover(&f, send("third", "third")).await;
+        assert_eq!(received(&f, "third"), 1, "{recovery_open}");
+        assert_eq!(received(&f, "second"), 0, "{recovery_open}");
+    }
 }
 
 /// A prompt written to the host with no answer read stays `unknown` at the reconcile
