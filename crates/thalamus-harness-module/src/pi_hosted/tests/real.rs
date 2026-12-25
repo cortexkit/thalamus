@@ -16,6 +16,7 @@ mod delivery_groups;
 mod host_unavailable;
 mod live_join;
 mod media_only;
+mod message_hooks;
 mod on_demand;
 mod on_demand_restart;
 mod ordered_pace;
@@ -34,6 +35,7 @@ mod shared_groups;
 mod sign_in_plugins;
 mod stopped_reply;
 mod stopped_usage;
+mod through_a_proxy;
 mod tool_input_delta;
 mod turn_end;
 
@@ -1181,8 +1183,9 @@ async fn real_hosted_pi_head_restarted_mid_turn_reads_pis_state_back() {
     // the recovery a module runs as it starts.
     let restarted = open_tests::restarted(&rig.f);
     let (runner, host) = open_tests::parts(&restarted);
-    tokio::spawn(runner.background_recovery());
+    // The recovery looks at the session before its Pi has started, let alone attached.
     let hosted = start_with(rig.settings_for(host.clone(), &restarted));
+    tokio::spawn(runner.background_recovery());
     until(
         "the head to attach to the restarted module",
         60,

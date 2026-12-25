@@ -1,7 +1,7 @@
 pub use super::crash::private_dir;
 use super::host::Host;
 use super::model::tag_read_case;
-use super::{claude_code, crash, model, native, route, tool_result_cut};
+use super::{claude_code, crash, model, native, route, step_hooks, tool_result_cut};
 #[path = "captures.rs"]
 mod capture;
 #[path = "shown.rs"]
@@ -13,6 +13,10 @@ use cortexkit_role_harness::{
 };
 #[path = "evidence.rs"]
 mod evidence;
+#[path = "native_empty.rs"]
+mod native_empty;
+#[path = "output_ref_fixtures.rs"]
+mod output_ref_fixtures;
 #[path = "restart.rs"]
 mod restart;
 #[path = "step_events.rs"]
@@ -38,19 +42,36 @@ use std::{
 /// (`src/provider.rs`, `MCP_RESULT`) answers verbatim as the MCP tool result.
 const MCP_RESULT: &str = "conformance_mcp_result";
 
-fn output_refs_provider(session: &str) -> Option<&'static str> {
+/// The provider of `session`'s model where the output-reference case needs another than
+/// [`Subject::model_provider`] names.
+fn output_refs_provider(host: Host, session: &str) -> Option<&'static str> {
     // OpenAI content deltas merge adjacent text parts. The shared scanner samples
     // include unfinished code fences, so their text-part boundaries must survive.
-    session
-        .contains("output_refs_shared_samples")
+    // Claude Code's only provider speaks the Anthropic protocol already, and Pi's is chosen
+    // by case ([`super::pi::model_provider`]).
+    (host == Host::OpenCode2 && session.contains("output_refs_shared_samples"))
         .then_some(ANTHROPIC_PROVIDER)
 }
 
+/// The width and height a PNG states in its header.
+fn png_size(bytes: &[u8]) -> (u32, u32) {
+    assert!(
+        bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.get(12..16) == Some(b"IHDR"),
+        "the kit's image fixtures are PNG files"
+    );
+    let number = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+    (number(16), number(20))
+}
+
 /// A scripted result the provider answers as an MCP tool result holding one PNG image.
+/// The scripted tool answers in `tool-result/v1`, whose images state their size in pixels;
+/// the module refuses a reply without it as undecodable.
 fn image_result(bytes: &[u8]) -> Value {
     let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
+    let (width, height) = png_size(bytes);
     json!({
-        (MCP_RESULT): {"content":[{"type":"image","mimeType":"image/png","data":data}],"isError":false}
+        (MCP_RESULT): {"content":[{"type":"image","mimeType":"image/png","data":data,
+            "width":width,"height":height}],"isError":false}
     })
 }
 
@@ -206,6 +227,16 @@ const SCOPE_CARRIER: &str = "conformance-sender";
 /// `compaction_answer`), so those sessions' model requests show part numbers.
 const COMPACTION_PROVIDER: &str = "conformance-compaction";
 
+/// The model catalog's module id (`src/provider.rs`, `MODEL_CATALOG`).
+const MODEL_CATALOG: &str = "fusiform";
+
+/// Whether kit case `case` runs with the stand-in model catalog. The temperature cases ask
+/// for 2, which the runner sends only to a model whose catalog facts say it takes that much.
+/// Every other case runs without a catalog.
+fn model_catalog_case(case: &str) -> bool {
+    case.starts_with("temperature_")
+}
+
 pub(super) fn speed_fixture() -> bool {
     std::env::var_os("THALAMUS_TEST_SERVICE_TIER").as_deref() == Some("1".as_ref())
 }
@@ -358,16 +389,13 @@ async fn compaction_part_tags(
     mid: &str,
 ) -> Result<Vec<(String, Option<u64>)>, HarnessError> {
     let route = compaction_route(root, session).await?;
-    let mut stream = route.stream.lock().await;
-    let read = json!({"method":"session.entries",
-        "params":{"select":{"by":"mids","mids":[mid]},"detail":"compact"}});
-    let page = match route::rpc(&mut stream, route.channel, route.epoch, 1, read)
-        .await
-        .map_err(|failure| error(failure.message))?
-    {
-        cortexkit_role_llm_runner_conformance::Reply::Response(page) => page,
-        refusal => return Err(error(format!("session.entries: {refusal:?}"))),
-    };
+    let page = compaction_call(
+        &route,
+        1,
+        "session.entries",
+        json!({"select":{"by":"mids","mids":[mid]},"detail":"compact"}),
+    )
+    .await?;
     Ok(page["entries"]
         .as_array()
         .into_iter()
@@ -376,6 +404,24 @@ async fn compaction_part_tags(
         .flat_map(|entry| entry["parts"].as_array().into_iter().flatten())
         .filter_map(|part| Some((part["id"].as_str()?.to_owned(), part["tag"].as_u64())))
         .collect())
+}
+
+/// The answer to request `method`, the `corr`th on `route` ([`compaction_route`]).
+async fn compaction_call(
+    route: &route::Route,
+    corr: u64,
+    method: &str,
+    params: Value,
+) -> Result<Value, HarnessError> {
+    let mut stream = route.stream.lock().await;
+    let request = json!({"method": method, "params": params});
+    match route::rpc(&mut stream, route.channel, route.epoch, corr, request)
+        .await
+        .map_err(|failure| error(failure.message))?
+    {
+        cortexkit_role_llm_runner_conformance::Reply::Response(answer) => Ok(answer),
+        refusal => Err(error(format!("{method}: {refusal:?}"))),
+    }
 }
 
 async fn compaction_route(root: &Path, session: &str) -> Result<route::Route, HarnessError> {
@@ -503,6 +549,7 @@ pub struct Subject {
     shutdown_failures: Arc<Mutex<Vec<String>>>,
     current_case: Arc<Mutex<String>>,
     cut_reads: Arc<Mutex<tool_result_cut::Reads>>,
+    step_hooks: step_hooks::StepHooks,
     /// The folder the cleared-note auth stand-in reads its routes from
     /// ([`model::ClearedRoutes`]), when the run opts into the cleared-ride cases.
     cleared_routes: Option<tempfile::TempDir>,
@@ -833,6 +880,7 @@ impl Subject {
             shutdown_failures: Default::default(),
             current_case: Default::default(),
             cut_reads: Default::default(),
+            step_hooks: Default::default(),
             cleared_routes,
         }
     }
@@ -1131,7 +1179,8 @@ impl Subject {
             }
         }
         if self.host == Host::Pi {
-            super::pi::stage(root, &self.repo, &self.model.address)?;
+            let sessions = self.model.shared.0.lock().unwrap().sessions.len();
+            super::pi::stage(root, &self.repo, &self.model.address, sessions)?;
             harness_env["HOME"] = json!(root.join("home"));
             // The test-support build waits for Pi and its tool report on a loaded builder.
             harness_env["THALAMUS_TEST_PI_ATTACH_SECS"] = json!("60");
@@ -1156,6 +1205,7 @@ impl Subject {
         // a module built with `test-support` reads this.
         if self.host == Host::ClaudeCode {
             harness_env["THALAMUS_TEST_CLAUDE_CODE_UPSTREAM"] = json!(self.model.address);
+            harness_env["THALAMUS_TEST_MCP_ANSWERS"] = json!(root.join(native_empty::ANSWERS_FILE));
         }
         // The daemon starts modules with only the environment its config names, so a
         // run that needs the harness module's finer log levels (say `debug` while a
@@ -1186,6 +1236,12 @@ impl Subject {
             }},
             "thalamus-harness":{"program":self.harness,"reserved":true,"registration_channel":true,"args":[],"carry_containment":self.host_survives_restart(),"env":harness_env}
         }});
+        let catalog = model_catalog_case(&self.current_case.lock().unwrap());
+        if catalog {
+            daemon_config["modules"][MODEL_CATALOG] = json!({"program":self.provider,
+                "reserved":true, "args":[],
+                "env":{"CONFORMANCE_IDENTITY":root.join(format!("{MODEL_CATALOG}.json"))}});
+        }
         if self.host == Host::Pi {
             let plans = super::pi::head_plans(root);
             private_dir(&plans)?;
@@ -1208,7 +1264,7 @@ impl Subject {
             .into_iter()
             .map(String::from)
             .chain(SCOPE_OWNERS.iter().map(|id| format!("{id}.json")))
-            .chain([format!("{COMPACTION_PROVIDER}.json")])
+            .chain([COMPACTION_PROVIDER, MODEL_CATALOG].map(|id| format!("{id}.json")))
         {
             match std::fs::remove_file(root.join(stale)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(error(e)),
@@ -1254,6 +1310,9 @@ impl Subject {
         for id in SCOPE_OWNERS {
             wait_file(&root.join(format!("{id}.json"))).await?;
         }
+        if catalog {
+            wait_file(&root.join(format!("{MODEL_CATALOG}.json"))).await?;
+        }
         if let Some(mut bus) = bus {
             bus.subscribe(root).await?;
             *instance.state.events.lock().unwrap() = Some(Arc::new(bus));
@@ -1272,11 +1331,20 @@ impl Subject {
         // durable state rather than retaining the preceding case's idle hosts.
         // Cases that observe step events need the bus subscriber started before their
         // first send: the step-event cases and the cache step report.
-        let events = {
+        let (events, catalog) = {
             let case = self.current_case.lock().unwrap();
-            case.starts_with("step_events_") || case.as_str() == "cache_policy_step_report"
+            (
+                case.starts_with("step_events_") || case.as_str() == "cache_policy_step_report",
+                model_catalog_case(&case),
+            )
         };
-        if events && instance.state.events.lock().unwrap().is_none() {
+        let catalog_runs = || {
+            let identity = format!("{MODEL_CATALOG}.json");
+            instance.root.join(identity).exists()
+        };
+        if (events && instance.state.events.lock().unwrap().is_none())
+            || (catalog && !catalog_runs())
+        {
             instance.state.stop(true);
         }
         if instance.state.daemon.lock().unwrap().is_none() {
@@ -1644,6 +1712,7 @@ impl LlmRunnerSubject for Subject {
         let mut declared = advertised_host(self.host);
         if tool_result_cut::enabled() {
             declared.insert(Capability::ToolResultCut);
+            declared.insert(Capability::ToolResultHooksFirst);
         }
         if self.host_error_limit().is_some() {
             declared.insert(Capability::ToolResultHostLimit);
@@ -1654,6 +1723,12 @@ impl LlmRunnerSubject for Subject {
         if self.host == Host::OpenCode2 {
             // These cases can observe the raw call at both the default and routed providers.
             declared.insert(Capability::ToolRoutesFixture);
+            // The runner declares this by the release of the OpenCode it runs.
+            let version = version_of(&opencode2_executable());
+            let version = version.trim_start_matches("opencode v");
+            if thalamus_harness_opencode::host::sends_persistent_reasoning(version) {
+                declared.insert(Capability::PersistentReasoning);
+            }
         }
         if self.host == Host::Pi {
             return declared;
@@ -2300,6 +2375,7 @@ impl LlmRunnerSubject for Subject {
                 .any(|((name, _), reply)| {
                     name == &bound && matches!(reply, ScriptedToolOutcome::LegacyErrorResult { .. })
                 })
+                || model::legacy_envelope_case(session)
             {
                 // The catalog freezes the reply format when the first send installs the plan.
                 plan["tool_items"][0]["params"][LEGACY_ERROR_RESULT] = json!(true);
@@ -2368,6 +2444,7 @@ impl LlmRunnerSubject for Subject {
                 fields["plan"]["senders"] =
                     json!([{"module": PERSON_SENDER, "idle_start": true, "person": true}]);
             }
+            self.step_hooks.add_to(session, &mut fields["plan"]);
             // The final allowed step refuses ordinary tools through the runner's
             // own pre-dispatch gate while retaining their denied display entries.
             if self
@@ -2395,7 +2472,7 @@ impl LlmRunnerSubject for Subject {
     }
     fn output_refs_fields(&self, session: &str) -> Result<Map<String, Value>, HarnessError> {
         let mut fields = self.send_fields(session, true);
-        if let Some(provider) = output_refs_provider(session) {
+        if let Some(provider) = output_refs_provider(self.host, session) {
             fields["model"]["provider"] = json!(provider);
         }
         fields["plan"]["tool_items"][0]["output_refs"] = json!(true);
@@ -2404,6 +2481,9 @@ impl LlmRunnerSubject for Subject {
         // numbered reference cases resolve against them.
         fields["plan"]["compaction_item"] =
             json!({"provider": COMPACTION_PROVIDER, "preset": COMPACTION_PRESET});
+        if self.host == Host::ClaudeCode && output_ref_fixtures::held_case(session) {
+            output_ref_fixtures::handing_back_plan(&mut fields["plan"]);
+        }
         Ok(fields)
     }
     /// The compaction plan-change cases' opening plan: the first send's plan, which offers
@@ -2412,11 +2492,6 @@ impl LlmRunnerSubject for Subject {
     /// (`src/provider.rs`, `compaction_answer`), so a session that gains this item keeps
     /// its history as it is.
     fn compaction_change_plan(&self, session: &str) -> Option<Map<String, Value>> {
-        // The module's Claude Code host serves no compaction (its `role.describe` declares
-        // none), so a Claude Code session has no compaction item to add or change.
-        if self.host == Host::ClaudeCode {
-            return None;
-        }
         compaction_plan(
             self.send_fields(session, true).remove("plan")?,
             COMPACTION_PRESET,
@@ -2426,9 +2501,6 @@ impl LlmRunnerSubject for Subject {
     /// stand-in ([`COMPACTION_SWITCH_PRESET`]). The runner refuses it, as it refuses any
     /// change to a session's compaction item's provider, preset or params.
     fn compaction_switch_plan(&self, session: &str) -> Option<Map<String, Value>> {
-        if self.host == Host::ClaudeCode {
-            return None;
-        }
         compaction_plan(
             self.send_fields(session, true).remove("plan")?,
             COMPACTION_SWITCH_PRESET,
@@ -2436,21 +2508,45 @@ impl LlmRunnerSubject for Subject {
     }
     async fn install_output_ref_held(
         &self,
-        _handle: &Instance,
-        _session: &str,
-        _placeholder: &str,
+        handle: &Instance,
+        session: &str,
+        placeholder: &str,
     ) -> Result<String, HarnessError> {
-        // Our driver keeps a held call running until its late result arrives, so
-        // the model never sees a numbered placeholder it could reference.
+        if self.host == Host::ClaudeCode {
+            return output_ref_fixtures::hand_back(self, handle, session, placeholder).await;
+        }
+        // A held call stays running until its late result arrives. Only a call its provider
+        // hands back shows the model a placeholder, and this fixture isn't built here.
         Err(error(
-            "held calls remain running; no model-visible placeholder",
+            "the adapter hands a call back for a reference on Claude Code only",
         ))
+    }
+    async fn complete_output_ref_held(
+        &self,
+        handle: &Instance,
+        session: &str,
+        answer: &str,
+    ) -> Result<(), HarnessError> {
+        output_ref_fixtures::finish_handed_back(self, handle, session, answer).await
+    }
+    async fn compact_in_host(&self, handle: &Instance, session: &str) -> Result<(), HarnessError> {
+        if self.host != Host::ClaudeCode {
+            return Err(error("the adapter compacts sessions on Claude Code only"));
+        }
+        output_ref_fixtures::compact(self, handle, session).await
     }
     async fn renumber_output_refs(
         &self,
         handle: &Instance,
         session: &str,
     ) -> Result<(), HarnessError> {
+        if self.host == Host::ClaudeCode {
+            // A part keeps the number it was given: an undo would reuse the removed ones, and
+            // a headless Claude Code has none.
+            return Err(error(
+                "a headless Claude Code session has no undo, so its part numbers never change",
+            ));
+        }
         let route = self
             .bound_root(&handle.root, session, &self.owner_stamp())
             .await?;
@@ -2675,10 +2771,11 @@ impl LlmRunnerSubject for Subject {
         observation.durable_state = native::session_rows(&handle.root, session)?;
         Ok(observation)
     }
-    /// OpenCode 2 keeps a tool's images as blocks of the tool item's `state.content`, so
-    /// the image is nested in its tool result whether or not the case asks for nesting.
-    /// It reaches OpenCode the real way: the provider answers an MCP image block, and the
-    /// Thalamus plugin hands it to OpenCode as a media block.
+    /// OpenCode 2 keeps a tool's images as blocks of the tool item's `state.content`, and
+    /// Claude Code as blocks of its `tool_result`, so the image is nested in its tool result
+    /// whether or not the case asks for nesting. It reaches the host the real way: the
+    /// provider answers an MCP image block, which the Thalamus plugin (OpenCode) or the
+    /// module's MCP server (Claude Code) hands on.
     fn media_tool_result(&self, bytes: &[u8], _nested: bool, _scenario: &str) -> Option<Value> {
         Some(image_result(bytes))
     }
@@ -2903,6 +3000,9 @@ impl LlmRunnerSubject for Subject {
     /// ([`compaction_part_tags`]).
     fn shown_part_number(&self, session: &str, mid: &str, part: &str) -> Option<u64> {
         let model = self.model(session);
+        if self.host != Host::OpenCode2 && !tag_read_case(session) {
+            return output_ref_fixtures::shown_number(self, session, &model, mid, part);
+        }
         if self.host == Host::ClaudeCode {
             let state = self.model.shared.0.lock().unwrap();
             let (target_mid, prompt) = state.later_tag_targets.get(session)?;
@@ -3104,6 +3204,40 @@ impl LlmRunnerSubject for Subject {
             .unwrap()
             .observe(self.host, message, tool_call_id)
     }
+    fn model_reports_tool_result_status(&self) -> bool {
+        // Pi's scripted sessions speak Chat Completions, whose tool results have no error
+        // flag, and Pi sends a failed call's text as it is. Its journal keeps the flag.
+        self.host != Host::Pi
+    }
+    fn stored_tool_result_is_error(&self, message: &Value, tool_call_id: &str) -> Option<bool> {
+        (self.host == Host::Pi)
+            .then(|| super::pi::tool_result(message, tool_call_id))?
+            .map(|(is_error, _)| is_error)
+    }
+    async fn native_empty_control(
+        &self,
+        tool: &str,
+        content: &Value,
+    ) -> Result<Option<String>, HarnessError> {
+        match self.host {
+            Host::OpenCode2 => Ok(None),
+            Host::ClaudeCode => native_empty::control(self, tool, content).await.map(Some),
+            Host::Pi => native_empty::pi_control(self, tool, content)
+                .await
+                .map(Some),
+        }
+    }
+    async fn native_tool_result_content(
+        &self,
+        session: &str,
+        tool_call_id: &str,
+    ) -> Result<Value, HarnessError> {
+        let root = self.captures.lock().unwrap().root_for(session)?;
+        match self.host {
+            Host::Pi => super::pi::tool_answer(&root, session, tool_call_id),
+            _ => native_empty::handed_over(&root, session, tool_call_id),
+        }
+    }
     fn host_error_limit(
         &self,
     ) -> Option<cortexkit_role_llm_runner::tool_result_limit::HostErrorLimit> {
@@ -3133,7 +3267,8 @@ impl LlmRunnerSubject for Subject {
         match outcome {
             ScriptedToolOutcome::ProviderError { .. }
             | ScriptedToolOutcome::CutOff
-            | ScriptedToolOutcome::LegacyErrorResult { .. } => {}
+            | ScriptedToolOutcome::LegacyErrorResult { .. }
+            | ScriptedToolOutcome::ToolResultV1 { .. } => {}
             ScriptedToolOutcome::ErrorResult { .. } => {
                 return Err(error(
                     "the adapter cannot script a negotiated tool-result/v1 error reply",
@@ -3146,6 +3281,52 @@ impl LlmRunnerSubject for Subject {
             outcome,
         );
         Ok(())
+    }
+    async fn install_step_hooks(
+        &self,
+        session: &str,
+        providers: &[cortexkit_role_llm_runner_conformance::ScriptedHookProvider],
+    ) -> Result<bool, HarnessError> {
+        let root = self.captures.lock().unwrap().root_for(session)?;
+        self.step_hooks.install(root, session, providers).await
+    }
+    fn step_hooks_refresh_plan(
+        &self,
+        session: &str,
+    ) -> Option<cortexkit_role_llm_runner_conformance::HookRefreshPlan> {
+        let state = self.model.shared.0.lock().unwrap();
+        let first = state.plans.get(session).cloned();
+        drop(state);
+        self.step_hooks.refresh_plan(session, first)
+    }
+    async fn stored_tool_result(
+        &self,
+        _handle: &Instance,
+        session: &str,
+        tool_call_id: &str,
+    ) -> Result<Option<cortexkit_role_llm_runner_conformance::StoredToolResult>, HarnessError> {
+        self.step_hooks
+            .stored_result(session, self.host, tool_call_id)
+    }
+    async fn offer_output_read(&self, session: &str) -> Result<bool, HarnessError> {
+        self.step_hooks.offer_output_read(session);
+        Ok(true)
+    }
+    async fn saved_output_place(
+        &self,
+        handle: &Instance,
+        session: &str,
+    ) -> Result<Option<cortexkit_role_llm_runner_conformance::SavedOutputPlace>, HarnessError> {
+        // The kit asks for the place before the call, whose result it compares afterwards.
+        self.step_hooks.watch_results(handle.root.clone());
+        Ok(Some(
+            cortexkit_role_llm_runner_conformance::SavedOutputPlace::new(
+                handle.root.join("data/cortexkit"),
+                "thalamus-harness",
+                self.host.harness(),
+                native::bound_name(session),
+            ),
+        ))
     }
     async fn await_tool_call(&self, arguments: &Value) -> Result<(), HarnessError> {
         tokio::time::timeout(Duration::from_secs(60), async {
@@ -3764,11 +3945,17 @@ fn case_end_planned_shutdown_stops_retained_main_and_case_instances() {
 
 #[test]
 fn media_fixtures_are_mcp_results_the_provider_answers_verbatim() {
-    let image = image_result(&[1, 2, 3]);
+    // A PNG's signature and header, for an image 3 pixels wide and 2 high.
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02";
+    let image = image_result(png);
     assert_eq!(
         image[MCP_RESULT]["content"][0],
-        json!({"type":"image","mimeType":"image/png","data":"AQID"})
+        json!({"type":"image","mimeType":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAMAAAAC",
+            "width":3,"height":2})
     );
+    // The scripted tool negotiates `tool-result/v1`, so the reply must be a valid one.
+    let reply = serde_json::from_value(image[MCP_RESULT].clone()).unwrap();
+    cortexkit_role_tool_provider::result::validate(&reply).unwrap();
     let texts = vec!["a".to_owned(), "b".to_owned()];
     let multi = structured_result(&texts);
     assert_eq!(multi[MCP_RESULT]["structuredContent"], json!(["a", "b"]));
@@ -4022,7 +4209,11 @@ fn output_refs_shared_samples_keep_reply_text_parts_separate() {
         ScriptedPart::Text("```\nexample $$tc(8)\n```\nAfter the fence: $$tc(9)".into()),
     ]);
     let mut parts = std::collections::BTreeMap::<usize, String>::new();
-    if output_refs_provider("output_refs_shared_samples-session") == Some(ANTHROPIC_PROVIDER) {
+    let session = "output_refs_shared_samples-session";
+    for host in [Host::ClaudeCode, Host::Pi] {
+        assert_eq!(output_refs_provider(host, session), None);
+    }
+    if output_refs_provider(Host::OpenCode2, session) == Some(ANTHROPIC_PROVIDER) {
         for (event, data) in model::anthropic_events(&turn, false, false) {
             if event == "content_block_delta" && data["delta"]["type"] == "text_delta" {
                 parts

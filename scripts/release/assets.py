@@ -40,6 +40,20 @@ TRIPLES = {
 # The license texts of everything in the archive, written by the shared
 # `third-party-notices` action before packaging and checked by it afterwards.
 NOTICES = "THIRD-PARTY-NOTICES.md"
+MACOS_APP = "Code Tools.app"
+MACOS_BINARY = f"{MACOS_APP}/Contents/MacOS/{BINARY}"
+MACOS_NOTICES = f"{MACOS_APP}/Contents/Resources/{NOTICES}"
+# The macos-module-app action checks the signature, notarization ticket and bundle metadata on macOS.
+# Assembly on Linux still checks that only the files of the finished app are present.
+MACOS_FILES = {
+    MACOS_BINARY, MACOS_NOTICES,
+    f"{MACOS_APP}/Contents/Info.plist",
+    f"{MACOS_APP}/Contents/Resources/CortexKit.icns",
+    f"{MACOS_APP}/Contents/_CodeSignature/CodeResources",
+    f"{MACOS_APP}/Contents/CodeResources",
+}
+MACOS_DIRECTORIES = {f"{parent}/" for name in MACOS_FILES for parent in PurePosixPath(name).parents
+                     if parent != PurePosixPath(".")}
 HOST_TREES = ("opencode2-plugin/thalamus", "pi-extension/thalamus", "claude-code-plugin/thalamus")
 OPENCODE, PI, CLAUDE = HOST_TREES
 VENDOR = "vendor/compaction-view"
@@ -95,6 +109,8 @@ def host_files(revision):
 
 
 def pack(args):
+    if args.target == "darwin-arm64":
+        raise ValueError("macOS release ZIPs are built by the macos-module-app action")
     name = member_name(args.target)
     files = host_files(args.revision)
     # Read payload bytes from the release commit, not a runner's working tree
@@ -130,6 +146,8 @@ def checksum(archive):
 
 
 def archive_members(archive, target, files):
+    if target == "darwin-arm64":
+        return macos_members(archive)
     binary = member_name(target)
     expected = {binary, NOTICES, *files}
     entries = archive.infolist()
@@ -150,6 +168,32 @@ def archive_members(archive, target, files):
         for entry in entries:
             check_windows_member(archive, target, entry)
     return entries
+
+
+def macos_members(archive):
+    entries = archive.infolist()
+    names = {entry.filename for entry in entries}
+    tops = {name.split("/", 1)[0] for name in names}
+    if tops != {MACOS_APP}:
+        raise ValueError(f"{archive.filename}: ZIP must contain only {MACOS_APP}; found {sorted(tops)}")
+    missing = MACOS_FILES - names
+    unexpected = names - MACOS_FILES - MACOS_DIRECTORIES
+    if missing or unexpected or len(entries) != len(names):
+        raise ValueError(f"{archive.filename}: wrong ZIP members: missing {sorted(missing)}; "
+                         f"unexpected {sorted(unexpected)}; duplicates: {len(entries) - len(names)}")
+    for entry in entries:
+        name, mode = entry.filename, entry.external_attr >> 16
+        if entry.is_dir():
+            if not stat.S_ISDIR(mode) or entry.file_size or not mode & stat.S_IXUSR:
+                raise ValueError(f"{archive.filename}: {name} must be a searchable directory with no payload")
+            continue
+        if not stat.S_ISREG(mode):
+            raise ValueError(f"{archive.filename}: {name} must be a regular file")
+        if name == MACOS_BINARY and mode & 0o111 != 0o111:
+            raise ValueError(f"{archive.filename}: {name} must be executable for everyone")
+        if not entry.file_size or (name == MACOS_NOTICES and not archive.read(entry).strip()):
+            raise ValueError(f"{archive.filename}: {name} must be nonempty")
+    return [entry for entry in entries if not entry.is_dir()]
 
 
 def check_windows_member(archive, target, entry):
@@ -198,26 +242,34 @@ def probe_host_files(scratch):
 
 
 def verify_target(args):
-    files = host_files(args.revision)
+    validate_revision(args.revision)
+    macos = args.target == "darwin-arm64"
+    files = [] if macos else host_files(args.revision)
     path = archive_path(args.directory, args.target)
-    with tempfile.TemporaryDirectory() as scratch, ZipFile(path) as archive:
-        binary = member_name(args.target)
-        # Use a development name for probing the archived executable.
-        executable = Path(scratch) / f"ckdev-{binary.removeprefix('ck-')}"
+    sidecar = path.with_suffix(".zip.sha256")
+    # A signed macOS program needs its app and original executable name to run. Use /tmp
+    # like the signing action: starting a fresh executable in macOS's $TMPDIR can stall.
+    with tempfile.TemporaryDirectory(dir="/tmp" if macos else None) as scratch, ZipFile(path) as archive:
+        binary = MACOS_BINARY if macos else member_name(args.target)
+        executable = Path(scratch) / (binary if macos else f"ckdev-{binary.removeprefix('ck-')}")
         for entry in archive_members(archive, args.target, files):
             destination = executable if entry.filename == binary else Path(scratch) / entry.filename
             destination.parent.mkdir(parents=True, exist_ok=True)
             with archive.open(entry) as source, destination.open("xb") as output:
                 shutil.copyfileobj(source, output)
         executable.chmod(0o755)
-        if args.target.startswith("darwin-"):
-            subprocess.run(["codesign", "--verify", "--strict", str(executable)], check=True, timeout=60)
         version = subprocess.check_output([str(executable), "--version"], text=True, timeout=15).strip()
         if version != f"{BINARY} {args.version} (commit {args.revision})":
             raise ValueError(f"{path}: unexpected --version for {args.revision}: {version!r}")
-        probe_host_files(scratch)
+        if not macos:
+            probe_host_files(scratch)
         print(f"{path.name}: {version}")
-    path.with_suffix(".zip.sha256").write_bytes(checksum(path))
+    expected_checksum = checksum(path)
+    if macos and sidecar.exists():
+        if sidecar.read_bytes() != expected_checksum:
+            raise ValueError(f"{sidecar}: checksum does not match the ZIP")
+    else:
+        sidecar.write_bytes(expected_checksum)
 
 
 def core_floor():
@@ -228,7 +280,8 @@ def core_floor():
 
 
 def assemble(args):
-    files = host_files(args.revision)
+    validate_revision(args.revision)
+    files = host_files(args.revision) if any(target != "darwin-arm64" for target in args.targets) else []
     floor = core_floor()
     archives = {target: archive_path(args.directory, target) for target in args.targets}
     expected = {name for path in archives.values() for name in (path.name, f"{path.name}.sha256")}

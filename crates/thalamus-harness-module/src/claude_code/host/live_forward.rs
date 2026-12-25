@@ -16,7 +16,8 @@ use crate::claude_code::gateway::LiveFrame;
 /// that ended without reaching its end (cut, failed or interrupted) may be stored as far
 /// as Claude Code got it, with the next request, or never: once any of its words went
 /// out, they wait for the session file, and a display reset withdraws them if its message
-/// isn't stored by then.
+/// isn't stored by then. A reply that a person stopped is withdrawn with the end of its run
+/// instead: its stream can close after that end, when another reply may be streaming.
 pub(super) async fn forward_live(
     host: Weak<ClaudeCodeHost>,
     session: Weak<Session>,
@@ -128,9 +129,9 @@ pub(super) async fn forward_live(
                         // the response's message isn't stored by then.
                         send_live(&runner, &session, std::mem::take(&mut batch)).await;
                         host.before_response(&session, Some(&message)).await;
-                        if !runner
-                            .holds_message(&session.reference, &message)
-                            .unwrap_or(true)
+                        let stays = |read: Result<bool, _>| read.unwrap_or(true);
+                        if !stays(runner.holds_message(&session.reference, &message))
+                            && !stays(runner.is_stopped_reply(&session.reference, &message))
                         {
                             batch.push(
                                 json!({"kind": "display", "event": {"type": "display_reset"}}),

@@ -4482,6 +4482,10 @@ pub(crate) fn subscribe_pre_user(f: &Fixture, mc: &Arc<crate::runner::test_provi
     crate::runner::test_providers::attach_to_runner(&f.endpoint.runner, &f.store, mc);
 }
 
+/// How many `transient` refusals [`call_as`] has got in this process.
+pub(crate) static REFUSED_FOR_NOW: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Calls `method` as `binding`. A `transient` refusal (the session changed while the
 /// runner waited on its host) is asked again, as a caller does; every other answer is
 /// returned.
@@ -4497,6 +4501,7 @@ pub(crate) async fn call_as(
         match runner.dispatch(binding, &body).await {
             Err(refusal) if refusal.code == "transient" && attempts < 20 => {
                 attempts += 1;
+                REFUSED_FOR_NOW.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             answer => return answer.map(|reply| serde_json::from_str(&reply).unwrap()),
@@ -4956,6 +4961,8 @@ fn changed_plan(mut plan: Value) -> Value {
 #[ignore = "needs a real Pi install (PI_BIN) and python3"]
 async fn real_pi_head_applies_a_plan_change_at_the_next_run() {
     let f = fixture();
+    // The next message waits for the end of the first run, which only a later look may find.
+    let watcher = f.endpoint.runner.spawn_watcher();
     let mut pi = start_real_pi(&f).await;
     let port = pi.port;
     let session = pi.session.clone();
@@ -5066,6 +5073,7 @@ async fn real_pi_head_applies_a_plan_change_at_the_next_run() {
         baseline["baseline"].get("pending").is_none(),
         "the change still reads pending: {baseline}"
     );
+    watcher.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -6866,6 +6874,14 @@ async fn real_pi_head_a_request_that_doesnt_ask_is_the_full_render() {
     );
 }
 
+struct EndsWatching<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for EndsWatching<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Core sends `prompt` and the test waits for Pi to settle the turn it starts, with no
 /// extension error on the way.
 async fn core_turn(
@@ -6885,7 +6901,22 @@ async fn core_turn(
         .await
         .unwrap_or_else(|refusal| panic!("{prompt} refused: {refusal:?}"));
     let RealPi { rx, events, .. } = pi;
-    wait(events, rx, |e| e["type"] == "agent_settled", prompt, mark);
+    // A message that waits for the turn before it to be stored goes out when the module's watcher
+    // looks again. This fixture has none, so the test looks.
+    let settled = std::sync::atomic::AtomicBool::new(false);
+    let runtime = tokio::runtime::Handle::current();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !settled.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(250));
+                runtime.block_on(runner.sweep());
+            }
+        });
+        // Also when the wait panics, or the scope would wait for the watcher for ever.
+        let ended = EndsWatching(&settled);
+        wait(events, rx, |e| e["type"] == "agent_settled", prompt, mark);
+        drop(ended);
+    });
     let errors: Vec<_> = events[mark..]
         .iter()
         .filter(|e| e["type"] == "extension_error")
@@ -7088,6 +7119,57 @@ async fn real_pi_head_a_two_step_turn_publishes_a_step_hint_per_step() {
     assert_eq!(hints[1].finish_reason.as_deref(), Some("stop"));
 }
 
+/// Pi stores a call's result as an entry of its own after the reply that made the call, and
+/// the receipt of a send that went out with the result names that entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_head_a_rides_receipt_names_the_message_that_holds_the_result() {
+    let f = fixture();
+    f.source.senders.store(true, Ordering::SeqCst);
+    f.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content":[{"type":"text","text":"PROBE_TOOL"}]}),
+    );
+    let mut pi = start_real_pi(&f).await;
+    let runner = f.endpoint.runner.clone();
+    let core = head_binding(&pi.session, "prefrontal-core");
+    let notifier = head_binding(&pi.session, "notifier");
+    let plan = head_plan(false, false, true);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+    let ride = json!({"send_id": "ride-1", "prompt": "RIDE_REMINDER", "delivery": ["tool_result"]});
+    call_as(&runner, &notifier, "session.send", ride)
+        .await
+        .unwrap_or_else(|refusal| panic!("the reminder was refused: {refusal:?}"));
+    core_turn(&runner, &core, &mut pi, "tool", "TOOL_TURN go").await;
+    let status = call_as(
+        &runner,
+        &notifier,
+        "session.send_status",
+        json!({"send_id": "ride-1"}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.send_status refused: {refusal:?}"));
+    let page = call_as(
+        &runner,
+        &core,
+        "session.read",
+        json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.read refused: {refusal:?}"));
+    let message =
+        crate::runner::tests_ride_receipt::named_message(&status, &page, "ride-1", "PROBE_TOOL");
+    assert_eq!(message["message"]["role"], "toolResult", "{message}");
+}
+
 /// Real Pi with a plan-named sender, under a compaction provider (a stand-in Magic
 /// Context). A send whose delivery list is `tool_result` waits while Pi is idle, then
 /// goes out with the first request that sends a tool result: its text follows that
@@ -7168,11 +7250,7 @@ async fn real_pi_head_sends_a_reminder_with_the_next_tool_result() {
         .await
         .unwrap_or_else(|refusal| panic!("the reminder's status was refused: {refusal:?}"));
     assert_eq!(again["delivered"]["as"], "step", "{again}");
-    let call_key = again["delivered"]["ref"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
-    assert!(!call_key.is_empty(), "{again}");
+    assert!(again["delivered"]["call_key"].is_string(), "{again}");
     let page = call_as(
         &runner,
         &core,
@@ -7419,10 +7497,10 @@ async fn real_pi_head_turn_notes_reach_the_auth_plugin_on_every_later_request() 
         assert_eq!(text.matches("NOTE 2").count(), 1, "{text}");
         assert!(text.contains("PLAIN_REMINDER"), "{text}");
     }
-    // The note's receipt names its call, and readers see it as a notice on its result.
+    // The note's receipt names the stored result of its call, and readers see it as a notice
+    // on that result.
     let receipt = send(note(2)).await;
     assert_eq!(receipt["delivered"]["as"], "step", "{receipt}");
-    assert_eq!(receipt["delivered"]["ref"], anchor.as_str(), "{receipt}");
     let facts = call_as(
         &runner,
         &core,
@@ -7436,6 +7514,7 @@ async fn real_pi_head_turn_notes_reach_the_auth_plugin_on_every_later_request() 
         .unwrap()
         .iter()
         .filter(|entry| entry["message"]["message"]["toolCallId"] == anchor.as_str())
+        .inspect(|entry| assert_eq!(receipt["delivered"]["ref"], entry["mid"], "{receipt}"))
         .flat_map(|entry| entry["notices"].as_array().cloned().unwrap_or_default())
         .filter(|notice| notice["send_id"] == "note-2")
         .collect();

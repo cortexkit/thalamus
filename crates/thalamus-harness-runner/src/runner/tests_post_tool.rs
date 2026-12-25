@@ -6,12 +6,14 @@ use super::tests_pre_tool::{written, Rig, KEY};
 use super::*;
 use crate::head_tools::ToolOp;
 use crate::native_tools::Outcome;
-use crate::runner::post_tool::HOOK_BLOCKS_MAX_BYTES;
-use cortexkit_role_llm_runner::tool_result_limit::{cut_note, ResultCut};
+
+use cortexkit_role_llm_runner::tool_result_limit::{cut_note, ResultCut, HOOK_BLOCKS_MAX_BYTES};
 use cortexkit_role_tool_provider::late_results::LateEntry;
 use std::sync::Arc;
 use std::time::Duration;
 use store::tool_call_records::CallState;
+
+mod saved_output;
 
 /// What a provider that hides secrets is there for. No twelve characters of it occur in any
 /// other text here, so half of it is found as surely as all of it.
@@ -119,8 +121,18 @@ impl Rig {
     /// A session whose plan names `items`, with the user's grant for `rules` to replace the
     /// results of `bash`, and a provider prepared for `way`.
     async fn results(items: Vec<Value>, way: Way) -> Self {
+        Self::results_of(items, way, |_, _| {}).await
+    }
+
+    /// The same with `change` made to the plan first.
+    async fn results_of(
+        items: Vec<Value>,
+        way: Way,
+        change: impl FnOnce(&super::stand_in::Fixture, &mut Value),
+    ) -> Self {
         crate::head_tools::set_thread_wait_slice_for_test(Duration::from_millis(300));
         Self::with(items, |f, plan| {
+            change(f, plan);
             plan["user_grants"] =
                 json!([{"module": "rules", "hook": "post_tool", "tools": ["bash"]}]);
             let bash = ("aft".to_owned(), "bash".to_owned());
@@ -432,6 +444,48 @@ async fn no_piece_of_a_secret_across_the_cut_is_kept_however_the_result_comes_in
             let line = line.to_string();
             assert!(!line.contains(&SECRET[..12]), "{way:?}: logged {line}");
         }
+    }
+}
+
+/// The same for a provider that also reads the result's data: it sees the data whole and
+/// replaces it, and programs find what it made of it.
+#[tokio::test]
+async fn no_piece_of_a_secret_in_the_data_is_kept_however_the_result_comes_in() {
+    fn hides_both(request: &Value) -> Option<Value> {
+        let mut answer = hides(request).unwrap();
+        if let Some(data) = request.get("structured") {
+            let full = data["full"].as_str().unwrap().replace(SECRET, HIDDEN);
+            let data = json!({"op": "replace_structured", "value": {"full": full}});
+            answer["ops"].as_array_mut().unwrap().push(data);
+        }
+        Some(answer)
+    }
+    let mut reader = hooked(&["replace", "replace_structured"], "refuse");
+    reader["subscriptions"][0]["reads_structured"] = json!(true);
+    for way in WAYS {
+        let rig = Rig::results(vec![reader.clone()], way).await;
+        rig.hook(hides_both);
+        let whole = across_the_cut();
+        let got = rig.arrives(way, &whole).await;
+        assert!(got.contains(HIDDEN) && !got.contains("\"full\""), "{way:?}");
+        let asked = rig.hooks();
+        let asked = asked.last().unwrap();
+        assert_eq!(asked["blocks"], json!([whole]), "{way:?}");
+        if way == Way::Refusal {
+            assert!(asked.get("structured").is_none());
+        } else {
+            assert_eq!(asked["structured"], json!({"full": whole}), "{way:?}");
+        }
+        if !matches!(way, Way::Refusal | Way::HandedBack | Way::Unkeyed) {
+            let outcome = rig.record().unwrap().outcome.unwrap();
+            let clean = whole.replace(SECRET, HIDDEN);
+            assert_eq!(
+                outcome["result"]["structuredContent"],
+                json!({"full": clean}),
+                "{way:?}"
+            );
+        }
+        rig.holds_no_piece_of_the_secret(&format!("{way:?}")).await;
     }
 }
 

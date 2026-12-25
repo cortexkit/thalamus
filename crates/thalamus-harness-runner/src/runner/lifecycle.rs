@@ -7,6 +7,8 @@ use std::collections::BTreeSet;
 
 const IDLE_MS: u64 = 60_000;
 const RUN_IDLE_MS: u64 = 300_000;
+/// How long the reads of a chat don't repeat a launch that was refused for good.
+const REFUSED_LAUNCH_REST_MS: u64 = 60_000;
 
 pub(super) struct Lifecycle {
     idle_ms: u64,
@@ -20,6 +22,8 @@ struct Activity {
     version: u64,
     entries: u64,
     idle_since: Option<u64>,
+    /// When a launch of the session's host was last refused for good.
+    launch_refused_at: Option<u64>,
 }
 
 impl Lifecycle {
@@ -467,6 +471,7 @@ impl Runner {
                     stopped_message_ids: Default::default(),
                     // Set by the store when it writes a new record (`Tx::put_session`).
                     serves_server_fallback: false,
+                    changed_messages: false,
                 };
                 // Publish the key/file association before a new session row can
                 // be seen by a concurrent admission. A failed insert publishes no session.
@@ -596,6 +601,16 @@ impl Runner {
         (stall_ms >= self.lifecycle.run_idle_ms).then_some(stall_ms)
     }
 
+    fn launch_refused_lately(&self, reference: &str) -> bool {
+        let sessions = &self.lifecycle.sessions;
+        let refused = sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(reference)
+            .and_then(|activity| activity.launch_refused_at);
+        refused.is_some_and(|at| self.now().saturating_sub(at) < REFUSED_LAUNCH_REST_MS)
+    }
+
     pub(super) fn forget_host_activity(&self, reference: &str) {
         self.lifecycle
             .sessions
@@ -626,6 +641,14 @@ impl Runner {
         };
         let stored = session.parked && !session.parked_recovery && !session.restore_recovery;
         if stored && self.host_resumes_with_a_process(&session.harness) {
+            return Ok(Some(session));
+        }
+        // An open chat is read every second. The stored messages answer without the host, and
+        // the next message to the chat tries the launch at once.
+        if session.parked
+            && session.relaunch_failure.is_some()
+            && self.launch_refused_lately(reference)
+        {
             return Ok(Some(session));
         }
         if session.parked
@@ -777,6 +800,13 @@ impl Runner {
         session.relaunch_failure = Some(reason.to_owned());
         session.parked = true;
         let now = self.now();
+        self.lifecycle
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(reference.to_owned())
+            .or_default()
+            .launch_refused_at = Some(now);
         let written = self.write_patch(reference, &RecordPatch::between(&read, session), |tx, _| {
             if let Some(cut_off) = cut_off {
                 // A send whose words provably never reached a host (no ledger receipt, or

@@ -28,7 +28,7 @@ from that harness's lists in `runner.rs`, and the `role.describe` tests pin them
 |---|---|---|
 | major | `llm-runner/v1`, stability `alpha` | the same |
 | ops | `role.describe`, `session.baseline`, `session.send`, `session.send_status`, `send.status`, `session.read`, `session.plan_view`, `session.history`, `session.head`, `session.release`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `session.user_command`, `session.user_command_status`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read`, `run.tool_calls`, `session.export`, `session.stop_all`, `session.promote`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` | `session.retract`, `session.user_command`, `session.user_command_status`, `role.describe`, `session.baseline`, `session.adopt`, `session.send`, `session.send_status`, `send.status`, `run.status`, `run.result`, `session.read`, `session.plan_view`, `session.head`, `session.release`, `session.history`, `session.subscribe`, `run.cancel`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `run.tool_calls`, `session.export`, `session.stop_all`, `session.promote`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` |
-| capabilities | `tool_routes`, `session_retention`, `structured_output`, `submit_streamed_siblings`, `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `retract_own_send`, `send_status`, `run_status`, `run_awaits`, `held_calls`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `step_events`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `run_tool_calls`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `tool_versions`, `refresh_relaunch`, `plan_notes`, `plan_view`, `turn_end_word`, `head_selection`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `history_intake`, `call_yield`, `notice_yield`, `held_release`, `stop_all`, `send_promote`, `fork_answer`, `admission_reports`, `tool_media_refs`, `fork_effort`, `block_order`, `reply_method`, `stopped_reply`, `serves`, `agent-data/v1`, `harness_move`, `ordered_hook_phases`, `service_tier` | `tool_routes`, `plan_notes`, `head_sender`, `turn_directives`, `rich_ui_stamp`, `system_text_default`, `run_usage`, `session_usage`, `retract`, `retract_own_send`, `interrupt`, `user_commands`, `streaming`, `retention`, `session_retention`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`, `plans`, `adopt`, `queue`, `attachments`, `media_only_send`, `media_refs`, `send_status`, `run_status`, `run_awaits`, `held_calls`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `client_message_id`, `finish_reason`, `step_events`, `structured_output`, `submit_streamed_siblings`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `send_promote`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `session_change`, `tool_versions`, `refresh_relaunch`, `call_identity`, `run_tool_calls`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `head_selection`, `call_yield`, `notice_yield`, `held_release`, `stop_all`, `admission_reports`, `interrupt_reason`, `fork_answer`, `plan_view`, `turn_end_word`, `tool_media_refs`, `output_refs`, `fork_effort`, `block_order`, `reply_method`, `stopped_reply`, `serves`, `agent-data/v1`, `harness_move`, `ordered_hook_phases`, `service_tier` |
+| capabilities | `tool_routes`, `session_retention`, `structured_output`, `submit_streamed_siblings`, `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `retract_own_send`, `send_status`, `run_status`, `run_awaits`, `held_calls`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `step_events`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `run_tool_calls`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `saved_output`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `tool_versions`, `refresh_relaunch`, `plan_notes`, `plan_view`, `turn_end_word`, `head_selection`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `history_intake`, `call_yield`, `notice_yield`, `held_release`, `scope_end_wait`, `stop_all`, `send_promote`, `fork_answer`, `admission_reports`, `tool_media_refs`, `fork_effort`, `block_order`, `reply_method`, `stopped_reply`, `hook_plan_id`, `hook_structured`, `hooks_at_acceptance`, `pre_user_replace`, `serves`, `agent-data/v1`, `harness_move`, `ordered_hook_phases`, `service_tier` | `tool_routes`, `plan_notes`, `head_sender`, `turn_directives`, `rich_ui_stamp`, `system_text_default`, `run_usage`, `session_usage`, `retract`, `retract_own_send`, `interrupt`, `user_commands`, `streaming`, `retention`, `session_retention`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`, `plans`, `adopt`, `queue`, `attachments`, `media_only_send`, `media_refs`, `send_status`, `run_status`, `run_awaits`, `held_calls`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `client_message_id`, `finish_reason`, `step_events`, `structured_output`, `submit_streamed_siblings`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `send_promote`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `session_change`, `tool_versions`, `refresh_relaunch`, `call_identity`, `run_tool_calls`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `head_selection`, `call_yield`, `notice_yield`, `held_release`, `scope_end_wait`, `stop_all`, `admission_reports`, `interrupt_reason`, `fork_answer`, `plan_view`, `turn_end_word`, `tool_media_refs`, `output_refs`, `saved_output`, `fork_effort`, `block_order`, `reply_method`, `stopped_reply`, `hook_plan_id`, `hook_structured`, `hooks_at_acceptance`, `pre_user_replace`, `serves`, `agent-data/v1`, `harness_move`, `ordered_hook_phases`, `service_tier` |
 | `delivery_order_modes` | `tool_result`, `turn_system_cleared`, `steer`, `idle_start` (`turn_system` in place of `turn_system_cleared` only with `runner::TURN_SYSTEM_CLEARED` off; see Sends and runs) | the same |
 | `service_tiers` | `openai.chatgpt_responses`: `fast`, `ultrafast`; served level `unknown` | the same |
 | `max_bytes` | default 1 MiB, maximum 3 MiB | the same |
@@ -59,7 +59,7 @@ and the freeze answer name those that a chat's own files need. They leave the na
 the files can't be read just now, and Agent Coordination then offers no move to another
 runner. `exports` and
 `imports` then name OpenCode 2, Claude Code, Pi and Antigravity
-([both answers as recorded](../crates/thalamus-harness-module/test-vectors/thalamus-sealed-history-describe-v5.1/)).
+([both answers as recorded](../crates/thalamus-harness-module/test-vectors/thalamus-sealed-history-describe-v5.3/)).
 It lists `harness_move.freeze`, `harness_move.export`,
 `harness_move.import`, `harness_move.abort`, `harness_move.package_page`,
 `harness_move.media_page`, `harness_move.release_package`, `sealed_history.leave`,
@@ -104,13 +104,14 @@ capabilities are `tool_routes`, `plans`, `adopt`, `structured_output`,
 `plan_view`, `turn_end_word`, `head_selection`, `step_events`, `run_usage`,
 `session_usage`, `message_marks`,
 `notice_with_speaks_for`, `notice_keep`, `notices`, `call_yield`, `notice_yield`,
-`held_release`, `client_message_id`, `retract`, `retract_own_send`, `send_promote`, `interrupt`, `interrupt_reason`, `stop_all`,
+`held_release`, `scope_end_wait`, `client_message_id`, `retract`, `retract_own_send`, `send_promote`,
+`interrupt`, `interrupt_reason`, `stop_all`,
 `send_ids`, `head_sender`, `sender_succession`, `template_datetime`,
 `system_text_default`, `rich_ui_stamp`, `streaming`, `live_events`, `message_senders`,
 `run_tool_calls`, `finish_reason`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`,
 `turn_directives`, `user_commands`, `tag_read`, `tag_read_history`,
 `admission_reports`, `retention`, `session_retention`, `fork_answer`, `attachments`,
-`media_refs`, `tool_media_refs`, `reply_method`, `stopped_reply`,
+`media_refs`, `tool_media_refs`, `saved_output`, `reply_method`, `stopped_reply`,
 `serves`, `agent-data/v1` and `harness_move`. With `app_readers`, the modules a plan
 names in `readers` (Chat Views, say) may read the session's head, its raw and display pages, a
 run's status, result and tool calls, and its subscription; any other module is refused
@@ -119,7 +120,9 @@ run's status, result and tool calls, and its subscription; any other module is r
 `session_capabilities_from`, `retention` and `session_retention` are as above. Its
 `extensions` are `["harness.host_start"]`, which with `session.adopt` starts a head moved
 here. Its `step_events` and `fork_idle_s` are as above. Its `step_hooks` are
-`["pre_tool", "post_tool"]`: it doesn't declare `pre_user`. It declares `ordered_hook_phases`.
+`["pre_user", "pre_tool", "post_tool"]`, and it declares `ordered_hook_phases`,
+`hook_plan_id`, `hook_structured`, `hooks_at_acceptance` and `pre_user_replace`. The
+`pre_user` hooks run on every message, also on one that goes into a running turn.
 
 These work as on the other hosts, with what is particular to Antigravity:
 
@@ -465,6 +468,26 @@ Reader samples: [`thalamus-tag-read-history-v1`](../crates/thalamus-harness-modu
   prevent attaching to an existing OpenCode 2 native session. Claude Code requires the
   folder to resolve when registering the session with the host. A folder refusal is
   `invalid_params {field: "scope", problem: "workdir_missing"}`.
+- **A scope that ends** (`scope_end_wait`, every host). A scope can end and be registered
+  again under a later epoch, and the daemon opens no route under the earlier one. The
+  session and its live runs take the later epoch from any call of the owner. They also take
+  it from the daemon: when a route of the session is refused with `scope_ended` or
+  `scope_not_live`, the runner asks the daemon `scope.describe`, and opens that route once
+  more if a later epoch is live. Nothing was sent on the refused route. The runner asks once
+  at a time for each scope, and never on a turn whose routes open. While no epoch is live it
+  asks again after 1, 2, 4 and 8 seconds, then every 15 seconds, as long as something wants
+  a route or a run is live. Each answer is logged as `asked the daemon which epoch of a
+  scope is live`. A later epoch whose stamp names a flow, a run or another agent isn't
+  followed. If the daemon doesn't list `scope.describe`, the session waits for its owner's
+  next call.
+- **A run whose scope is gone.** A live run ends `error` once the daemon has named no live
+  epoch for 60 seconds, with class `permanent`, `provider_code: "scope_ended"` and the
+  message "This chat's access has ended. Send a new message to go on." The host's turn is
+  stopped as `run.cancel` stops it, and the log line is
+  `a run ended because its scope has ended`. The 60 seconds count only while the answers say
+  `owner_synced: true` or `owner_configured: false`. An answer that says otherwise, or none,
+  starts them again, so a run waits for an owner that hasn't registered its scopes since the
+  daemon started.
 - **OpenCode 2 workers.** The first `session.send` admits the session: the runner checks
   and fetches the plan (below), creates the native session and freezes the plan in its
   record. A send that would start a run is refused as `invalid_params` on `model` unless
@@ -522,7 +545,9 @@ A plan has the shape core's `PlanSpec` produces: `tool_items`, `system_text_item
    of `pre_tool` the phases `mutate` and `validate`. Any other hook or phase, and `ops` on
    `pre_tool`, are refused with the member's place in `plan.step_transform_items`. The
    user's grants are read from `plan.user_grants` and nowhere else; a malformed list is
-   refused `invalid_params` naming that member;
+   refused `invalid_params` naming that member. The runner takes a grant as it stands and
+   doesn't ask the user about it. Of `pre_user`, only a provider with a grant and the plan's
+   compaction provider may name `replace`;
 5. refuses a `compaction_item` unless the host renders each step from a compaction view.
 
 The frozen tools are the session's whole tool surface: the host's built-in tools are
@@ -705,20 +730,28 @@ there is one, and otherwise places the note according to the provider's message-
   Antigravity run no OpenAI model.
 - **Delivery modes.** `queue` (the default) waits in the module until the running turn
   ends. `steer` joins the running turn as the host's own steer, or starts a turn when
-  none is running. On OpenCode 2, `interrupt` stops the running turn and starts the
-  message. A delivery list may put `tool_result` first: the send then rides the next tool
-  result a model request carries and is served as a notice on the message holding that
-  result, with no transcript entry of its own. A list may put `turn_system_cleared`
-  first: at that same request, a send rendered from a plan template goes out as a turn
-  note, a turn-scoped system message the session's Anthropic auth plugin places after
-  that tool result and the provider clears at the next user message, once the plugin has
-  reported that the request's model takes notes; otherwise the list falls through to its
-  next mode. A note is also served as a notice on that message, with
-  `delivered_as: "turn_system_cleared"`, and its live `notice_delivered` event carries
-  the same `delivered_as`; a ride's event leaves the member out, which means
-  `tool_result`. The plugins list every live note through the routing accessor's
-  `turn_notes()`, except on a request to a model the auth plugin reported takes no
-  notes, which leaves the note out.
+  none is running. `interrupt` stops the running turn as `run.cancel` does and starts the
+  message as a run of its own. A tool call that runs at that moment is cancelled at once,
+  without waiting for its provider to finish. On Pi, a call of the stopped turn that
+  hadn't reached its provider yet is refused, and so is the turn's next model request,
+  until Pi reports that the turn ended. A module restart in between doesn't lift that. A
+  delivery list may put `tool_result` first: the send then rides the next tool result a
+  model request carries and is served as a notice on the message holding that result, with
+  no transcript entry of its own. A list may put `turn_system_cleared` first: at that same
+  request, a send rendered from a plan template goes out as a turn note, a turn-scoped
+  system message the session's Anthropic auth plugin places after that tool result and the
+  provider clears at the next user message, once the plugin has reported that the
+  request's model takes notes; otherwise the list falls through to its next mode. A note
+  is also served as a notice on that message, with `delivered_as: "turn_system_cleared"`,
+  and its live `notice_delivered` event carries the same `delivered_as`; a ride's event
+  leaves the member out, which means `tool_result`. The plugins list every live note
+  through the routing accessor's `turn_notes()`, except on a request to a model the auth
+  plugin reported takes no notes, which leaves the note out.
+- **A stopped run starts no tool call.** Once a stop of the running run is recorded
+  (`run.cancel`, `session.stop_all` or an interrupting send), a plan tool call that hasn't
+  gone to its provider is refused on every host with "The turn was stopped before the call
+  ran.", for as long as the host still ends that turn. A call that its provider already has
+  is cancelled.
 - **Datetime templates (llm-runner §9.7).** OpenCode 2, Pi and Claude Code declare
   `template_datetime` in `role.describe`. Composers send plans with these slots
   only to runners declaring the group. A slot declared as
@@ -740,15 +773,25 @@ there is one, and otherwise places the note according to the provider's message-
   roll back only to a build with llm-runner 0.8.29's decoders or later. With the switch
   off, these hosts declare `turn_system` in its place, and a send naming
   `turn_system_cleared` before a declared mode is admitted and stored without that name.
-- **Hooks.** The plan's `pre_user` hooks run in plan order on every prompt the runner
-  writes, and on every message a person types into the host, before it is stored.
+- **Hooks.** The plan's `pre_user` hooks run on every prompt the runner writes, and on
+  every message a person types into the host, before it is stored; see
+  [Hooks on a message](#hooks-on-a-message).
   Its `pre_tool` hooks run on every call of a plan tool; see
   [Checks before a tool call](#checks-before-a-tool-call). Its `post_tool` hooks run on
   every result of a plan tool; see [Hooks on a tool's result](#hooks-on-a-tools-result).
 - **Receipts.** Each send is a delivery in the module's ledger (see the
   [delivery receipt contract](delivery-receipt-contract.md)). `delivered` reports `turn`
   for a send that started its own run and `step` for one that joined a running turn;
-  `unknown` means the host's history can't confirm it landed.
+  `unknown` means the host's history can't confirm it landed. With `step`, `ref` is the `mid`
+  that `session.read` serves for the stored message: the send's own, or, for a send that went
+  out with a tool result, the message that holds the result, beside `call_key`. OpenCode 2
+  keeps a result in the reply that made the call. Pi, Claude Code and Antigravity store it in
+  a message after that reply. A send can land before that message is stored. The receipt and
+  the live `delivered` event then have no `ref`; the receipt gets it in the transaction that
+  stores the message, without another `delivered` event, and it never changes again. If an
+  undo or a compaction takes the message away before, the receipt stays without `ref`.
+  Receipts that builds before this rule gave for a send on a tool result keep the call's key
+  as their `ref`.
 - **Provider retry waits.** The run stays `active` in `run.status` and `session.head`
   while its host waits at least one second to retry a model request. `awaits` has
   `party: "runner"`, `since_ms` and `attempt`, with `next_ms` only while the scheduled
@@ -891,6 +934,20 @@ there is one, and otherwise places the note according to the provider's message-
   `[The runner cut this result: 12 more lines (840 bytes) were left out.]`. The note is not
   counted. Images stay, a failed result stays failed, and a refusal keeps its code while
   its message is cut the same way. The tool is never run again to see the rest.
+
+  The whole text of a cut result is kept in a file (`saved_output`), and the note names it:
+  `The output is saved in <path> until <date> at the latest; read it with a line range.`
+  It is the text after the last `post_tool` hook. There is a file only if the session's
+  frozen catalog has a tool with the tag `output.read/v1` that runs on this computer. A
+  session with `keep: "none"` has none, and neither has a result that a hook got only in
+  part because it was over 1 MiB. The file's folder belongs to the harness and session that
+  the call's tool route carries, so only that session's calls can open it. A chat that moved
+  to another harness, and one from another computer, keeps the notes but not the files.
+
+  A call waits one second for its file. If that isn't enough, or the disk refuses, the
+  result goes on with the short note, and the module logs a warning with the kind of the
+  error and the call's key. A result within the limits touches no disk. The files are
+  described under [saved tool outputs](module-surface.md#saved-tool-outputs).
 
   Some hosts shorten long text results themselves. The runner fits those results, with
   the note, to the host's own limit first, so the model sees one cut and one note: 11,024
@@ -1493,24 +1550,35 @@ Auth plugins must keep emitting these exact messages until the runner recognizes
 replacements. The same text with anything added or removed, or under another error type,
 is read as before.
 
-### A certificate that doesn't pass
+### A connection that ends at a certificate or a proxy
 
-A request whose connection ended at the provider's certificate was never sent, and another
-try ends the same way. The run's error then has class `permanent`, no status and one of the
-contract's three codes:
+A request whose connection ended at the provider's certificate or at the computer's proxy was
+never sent. The run's error then has no status and one of the contract's codes:
 
-| `provider_code` | The certificate |
-|---|---|
-| `tls_untrusted` | nobody this computer trusts has signed it, as behind an antivirus program or a company network that inspects encrypted connections |
-| `tls_expired` | isn't valid at this computer's date and time |
-| `tls_wrong_host` | belongs to another address, as behind a Wi-Fi that wants a sign-in first |
+| `provider_code` | `class` | What happened |
+|---|---|---|
+| `tls_untrusted` | `permanent` | nobody this computer trusts has signed the certificate, as behind an antivirus program or a company network that inspects encrypted connections |
+| `tls_expired` | `permanent` | the certificate isn't valid at this computer's date and time |
+| `tls_wrong_host` | `permanent` | the certificate belongs to another address, as behind a Wi-Fi that wants a sign-in first |
+| `proxy_unreachable` | `transient` | the proxy can't be reached or doesn't answer |
+| `proxy_refused` | `permanent` | the proxy doesn't connect to this server |
+| `proxy_wants_sign_in` | `permanent` | the proxy wants a sign-in that it didn't get (status 407) |
 
-On Claude Code and Antigravity the gateway reads this from its own connection. On OpenCode 2
-and Pi it's read from the name that OpenSSL or Node gives the fault, for example
-`UNABLE_TO_VERIFY_LEAF_SIGNATURE`, and only in an error about the connection: a
-`provider.transport` without a status, or a Pi message that begins with `Connection error.`.
-A sign-in plugin that sends a request itself keeps that name in the error it throws. Routing
-gets no backoff for it, because nothing is wrong with the account.
+On Claude Code and Antigravity the gateway reads this from its own connection. It doesn't
+repeat a permanent one, but Antigravity's asks Google's second host when the proxy refuses the
+first. The message names the proxy's host and port.
+
+On OpenCode 2 and Pi it's read from the words of the program, and only in an error about the
+connection: a `provider.transport` without a status, or a Pi message that begins with
+`Connection error.`. For a certificate it's the name that OpenSSL or Node gives the fault, for
+example `UNABLE_TO_VERIFY_LEAF_SIGNATURE`. A sign-in plugin that sends a request itself keeps
+that name in the error it throws. For a proxy it's the status with which it refused the tunnel.
+Both programs try such a request again before they give up: OpenCode 2.6.7 for about 85 seconds,
+Pi 1.11.0 for about 15. Neither tells a proxy that doesn't answer from a server that doesn't, so
+`proxy_unreachable` comes from them only for a proxy whose name isn't found, where that is
+certain; otherwise the code stays `provider.transport` or `ProviderError`.
+
+Routing gets no backoff for any of them, because nothing is wrong with the account.
 
 ### Spending limits
 
@@ -2537,6 +2605,65 @@ The observations below that explicitly name 2.1.318 were made on that earlier re
   `blocking_limit`), and that synthetic answer never reads as the model's. The kit's
   `media_descriptors_frame_budget` ends this way on Claude Code: its step carries 4.4 MB of
   tool arguments, so its second turn is never asked.
+
+## Which plan's hooks count (`hooks_at_acceptance`)
+
+A person decides for each module what it may do with a chat, and can take it back at any
+time. So hooks don't wait for the rest of a plan change:
+
+- **A new message and a new run** go by the latest accepted plan, from the moment
+  `session.refresh` is answered. Its tools and system text may still wait for a point at
+  which the prompt is built anew.
+- **In a run that is going on**, what the person takes away counts at the next hook call, and
+  what they add counts from the next run. A hook is asked only if the plan that the run
+  started with and the latest accepted plan both have it. The same holds for each operation,
+  for reading structured data and for each grant. A run can last for hours, and it stays so
+  after a restart of the module.
+- An answer to a hook call that was already out still counts, and a message whose hooks have
+  run isn't given to them again.
+
+Every hook call names the plan whose tools and system text the model sees in `plan_id`
+(`hook_plan_id`). The time that a harness waits for a tool includes the budgets of the hooks
+that count now. This changes nothing in the tool definitions that the model gets.
+
+## Hooks on a message
+
+A plan can name a step-transform provider for the hook `pre_user`. It is asked about each
+message to the session before anything of the message is written: neither this module nor the
+harness stores or shows it earlier. That holds for a message that starts a run, for one that
+joins a running one, and for one that waits. It works the same on all four harnesses.
+
+- **What a hook may do.** It may add text before or after the message (`prepend`, `append`).
+  With an entry `{module, hook: "pre_user"}` in `plan.user_grants` it may also `replace` the
+  text, for example to take out a password (`pre_user_replace`). A hook with an empty `ops`
+  list only reads.
+- **Order.** Providers with that grant are asked first, then all others, the compaction
+  provider among them. Within each group the plan's order counts. So everybody without the
+  grant sees only what a granted provider left.
+- **A hook that gives no usable answer** in time, fails, or answers what it may not. With
+  `on_unavailable: "pass"` the message goes on without it. With `"refuse"` the send is refused
+  `pre_user_unavailable`, naming the provider, and nothing of the message is kept.
+- **What a person sees.** The message shows the new text. When a granted provider replaced
+  something in it, `changed_by` names each such module, in the order in which they did it, so
+  that an app can say who changed the message. It stands beside the message in `session.read`
+  and in both forms of `session.history`, in the live stream, in each entry of `joined_sends`
+  when several messages were sent as one, and in the `facts` of a move package, where an
+  importer built with llm-runner before 0.10.72 refuses it. A package has it only when a
+  message was changed. The compaction provider is never named. A message still says it when the
+  runner has sealed it and the chat has switched its harness.
+- **Nothing is kept from before.** The runner holds the text from before in memory only while
+  the granted providers answer. No store, page, event, receipt, refusal or log line has it, and
+  the module doesn't serve it as an original. Of the send as it came, only digests are kept.
+  They tell whether a repeated `send_id` says the same; a repeated send isn't given to a hook
+  again. Two copies are not covered: the app or module that sent the message keeps what it sent,
+  and a provider can keep what it was asked about.
+- **Typed messages.** OpenCode and Pi also ask the hooks about a message typed into their own
+  window. What a provider replaces there is replaced everywhere, but such a message has no
+  `changed_by`; one line in the module's log names the provider, the session and the message.
+
+Samples of a changed message on each harness:
+[`thalamus-changed-by-v1.1`](../crates/thalamus-harness-module/test-vectors/thalamus-changed-by-v1.1/).
+
 ## Checks before a tool call
 
 A plan can name a step-transform provider for the hook `pre_tool`. It is asked about each
@@ -2589,8 +2716,15 @@ tools.
 
 - **The whole text first, then the cut.** A hook gets all of the result's text, and the runner
   cuts what the hooks left to [the limits for the model](#sends-and-runs). Several hooks
-  run in plan order, each on what the one before left. Pictures and other parts stay as they
-  are. A result without any text asks nobody.
+  run one after another, each on what the one before left: in plan order, but those whose
+  grant covers the tool last, so that nobody adds something behind them. Pictures stay as
+  they are. A result without any text is only for hooks that read its data.
+- **Structured data** (`hook_structured`). Many tools answer a second time in
+  `structuredContent`, for programs. A subscription with `reads_structured: true` gets that
+  data as `structured`, and with the grant it may replace or remove it
+  (`replace_structured`). The model never gets the data. Data that has no room beside the text
+  in the largest hook call is left out of the request and of the result, and the request says
+  so (`structured_omitted`). A hook that doesn't read the data isn't told about it.
 - **What a hook adds** is not counted and never cut. It stands before or after what the cut
   leaves of its block, and the runner's note comes last. What a `replace` puts in is the
   block's text: it is counted and can be cut, together with what earlier hooks had added to
@@ -2617,9 +2751,10 @@ tools.
   | A refusal | `post_tool_unavailable: <provider>; the tool answered with an error, and the error's text was withheld` |
 
 - **Nothing is kept from before the hooks.** While a hook is asked, the result is in memory
-  only, and no reader sees it. After a `replace` every other member of the result is left out
-  of what is stored, except `isError`, `errorCode`, `held` and `output_refs`: the same text
-  could stand in `structuredContent`. The call's record names who changed the result or
+  only, and no reader sees it. After a `replace` everything else that could repeat the
+  replaced text is left out of what is stored: only `isError`, `errorCode`, the `reason` and
+  `yielded` of `held`, and the pictures without their descriptions stay. `structuredContent`
+  stays only when the hook that replaced text was given it. The call's record names who changed the result or
   missed it, without any text, and nothing serves it. Two copies are not covered: what the
   tool's provider keeps itself, and the live output of a running command.
 - **Late results.** A result on a provider's late-results feed whose call has such hooks is
@@ -2630,7 +2765,8 @@ tools.
 - **A restart while a hook is out.** The next instance asks the tool's provider for the result
   again and asks the hook again. When the provider kept nothing, the call ends
   `outcome_unknown` and is not run again, except for a read-only tool, as after any lost
-  reply. The hooks are those of the plan the call was sent under.
+  reply. The hooks are those that the call's run started with, without any that was taken away
+  since.
 - **Time.** A hook gets its `budget_ms`, at most 30 seconds. As with `pre_tool`, the budgets
   are added to every limit a harness is given for the call, so no plan is refused for them.
 - **Stop.** A call whose run is stopped while a hook is out ends as a stopped call.

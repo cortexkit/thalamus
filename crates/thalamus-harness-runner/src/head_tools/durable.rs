@@ -19,6 +19,7 @@ use crate::native_tools::{
     withdraw_once, withdraw_result, CallLog, HandedBack, LateSource, NoticeDone, OpenedRoute,
     Provider, RouteOpenError, RouteSource, RELAY_MARGIN_MS, WITHDRAW_BUDGET, WITHDRAW_GRACE,
 };
+use crate::runner::in_force::RunHooks;
 use crate::runner::post_tool::{CallHooks, Called, ResultHooks, ResultKind};
 use crate::runner::store::pre_tool::PreTool;
 use crate::runner::store::tool_call_records::{AwaitedCall, CallState, ToolCallRecord};
@@ -275,8 +276,19 @@ fn late_source(
     sent_under: &SessionScope,
     use_sent_scope: bool,
 ) -> Option<Arc<dyn LateSource>> {
-    let plans = runner.plan_provider()?;
     let session = runner.session(reference).ok().flatten()?;
+    late_source_of(runner, &session, provider, sent_under, use_sent_scope)
+}
+
+/// [`late_source`] for a session whose record was read already.
+fn late_source_of(
+    runner: &Runner,
+    session: &SessionRecord,
+    provider: &str,
+    sent_under: &SessionScope,
+    use_sent_scope: bool,
+) -> Option<Arc<dyn LateSource>> {
+    let plans = runner.plan_provider()?;
     let host = session.host.as_ref()?;
     let scope = session
         .launch
@@ -444,7 +456,7 @@ struct Sending {
 impl Sending {
     fn cut_settings(&self, runner: &Runner) -> crate::native_tools::result_intake::CutSettings {
         runner
-            .cut_settings(&self.reference)
+            .cut_settings(&self.reference, Some(&self.key))
             .for_route(self.remote.as_ref().map(|(_, route)| route))
     }
 }
@@ -647,7 +659,7 @@ impl HeadTools {
                 return Ok(self.answer_of_wait(&map_key, already, until).await);
             }
         };
-        if let Some(reply) = self.interrupt_tool_answer(reference) {
+        if let Some(reply) = self.stopped_before_sent(reference) {
             self.unclaim_keyed(&map_key, settled, &answer, Some(reply.clone()));
             return Ok(Some(reply));
         }
@@ -667,15 +679,13 @@ impl HeadTools {
                 return Err("shim_unavailable");
             }
         }
-        let (lane, tool, handle, hooks, record) = match self.admit(reference, session, value).await
-        {
+        let (lane, tool, handle, hooks) = match self.admit(reference, session, value).await {
             Ok(Admitted::Run {
                 lane,
                 tool,
                 handle,
                 hooks,
-                record,
-            }) => (lane, tool, handle, hooks, record),
+            }) => (lane, tool, handle, hooks),
             Ok(Admitted::Answer(reply)) => {
                 self.unclaim_keyed(&map_key, settled, &answer, Some(reply.clone()));
                 return Ok(Some(reply));
@@ -711,8 +721,11 @@ impl HeadTools {
             activity,
         };
         // A call of a step that a restart cut is refused below, so no provider is asked.
-        let hooks = hooks.filter(|_| !self.runner.cut_step(reference, starting.reply()));
-        if let Some(hooks) = hooks {
+        // So is one of a tool that the lane doesn't offer.
+        let check = hooks.check(&tool)
+            && lane.offers(&tool)
+            && !self.runner.cut_step(reference, starting.reply());
+        if check {
             // The hooks may change the arguments, so a repetition is told by those the model
             // wrote. A call that ends its run for repeating is refused before any hook.
             let loop_ticket =
@@ -731,7 +744,7 @@ impl HeadTools {
             self.check_keyed(starting, lane, tool, hooks, loop_ticket);
             return Ok(self.answer_of_new(&map_key, answer, until, holds).await);
         }
-        let sent = self.send_new(starting, lane, tool, handle, &record, None);
+        let sent = self.send_new(starting, lane, tool, handle, &hooks, None);
         match sent.await? {
             Sent::Out => Ok(self.answer_of_new(&map_key, answer, until, holds).await),
             Sent::Not(reply) => Ok(reply),
@@ -739,7 +752,7 @@ impl HeadTools {
     }
 
     /// Record a claimed call and send it, with the arguments the model wrote or those its
-    /// hooks left (`checked`). `session` holds the plan the call is sent under, whose
+    /// hooks left (`checked`). `run_hooks` are those of the run that makes the call, whose
     /// `post_tool` hooks its result will pass.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn send_new(
@@ -748,7 +761,7 @@ impl HeadTools {
         lane: Arc<Lane>,
         tool: String,
         handle: thalamus_harness::contract::SessionHandle,
-        session: &SessionRecord,
+        run_hooks: &RunHooks,
         checked: Option<CheckedCall>,
     ) -> Result<Sent, &'static str> {
         let map_key = starting.map_key();
@@ -794,7 +807,7 @@ impl HeadTools {
             },
         };
         let hooks = CallHooks::of(
-            session,
+            run_hooks,
             Called {
                 step_id: starting.reply().unwrap_or(&starting.call),
                 tool: &tool,
@@ -1097,16 +1110,6 @@ impl HeadTools {
         Ok((settled, answer, cancelled))
     }
 
-    pub(super) fn keyed_answers_of(&self, reference: &str) -> Vec<watch::Receiver<Option<Value>>> {
-        self.keyed
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|((found, _), _)| found == reference)
-            .map(|(_, call)| call.answer.clone())
-            .collect()
-    }
-
     /// Stop waiting on `answer` for the call `map_key` names.
     fn release(&self, map_key: &(String, String), answer: &watch::Receiver<Option<Value>>) {
         let mut keyed = self.keyed.lock().unwrap();
@@ -1338,9 +1341,9 @@ impl HeadTools {
             if let Some(ticket) = loop_ticket {
                 // Include guidance in the outcome itself, so a replay gives the host
                 // the same answer without rebuilding the in-memory streak.
-                let settings = runner.cut_settings(&sent.reference);
+                let settings = runner.cut_settings(&sent.reference, None);
                 let route = sent.remote.as_ref().map(|(_, route)| route);
-                ticket.answered_within(&mut outcome, |noted| {
+                ticket.answered_within(&mut outcome, intake.unnamed_digest(), |noted| {
                     let mut shown = noted.clone();
                     crate::native_tools::tool_routes::annotate(&mut shown, route);
                     settings.host_passes(&shown)
@@ -1604,7 +1607,7 @@ impl HeadTools {
         let policy = Policy::with(
             self.runner.result_dispatch_format(&reference, &record),
             self.runner
-                .cut_settings(&reference)
+                .cut_settings(&reference, Some(&record.call_key))
                 .for_route(record.remote_route()),
         );
         let hooks = self.runner.result_hooks(&reference, &record.call_key);
@@ -1883,7 +1886,7 @@ impl HeadTools {
             let policy = Policy::with(
                 prior_format,
                 self.runner
-                    .cut_settings(reference)
+                    .cut_settings(reference, Some(&record.call_key))
                     .for_route(record.remote_route()),
             );
             let intake = result.settle(policy, &hooks, ResultKind::Result).await;
@@ -2230,13 +2233,12 @@ impl HeadTools {
             }
             // A session that can no longer be reached is tried again at the next start;
             // a retired one's rows go with its other rows.
-            let Some(source) = late_source(
-                &self.runner,
-                &waiting.session_ref,
-                &waiting.call.provider,
-                &waiting.call.scope,
-                false,
-            ) else {
+            let session = self.runner.session(&waiting.session_ref).ok().flatten();
+            let Some((session, source)) = session.and_then(|session| {
+                let (provider, scope) = (&waiting.call.provider, &waiting.call.scope);
+                let source = late_source_of(&self.runner, &session, provider, scope, false)?;
+                Some((session, source))
+            }) else {
                 continue;
             };
             let target = self.notice_target(&waiting.session_ref);
@@ -2249,6 +2251,11 @@ impl HeadTools {
             let hooks = self
                 .runner
                 .result_hooks(&waiting.session_ref, &waiting.call_key);
+            let policy = Policy::with(
+                waiting.format,
+                self.runner
+                    .notice_cut_settings(Some(&session), &waiting.call_key),
+            );
             let key = (waiting.session_ref, waiting.call_key);
             let flights = self.restart_notices.clone();
             if self.runner.resume_after_restart()
@@ -2265,7 +2272,7 @@ impl HeadTools {
                 source,
                 target,
                 Some(done),
-                Policy::with(waiting.format, self.runner.notice_cut_settings()),
+                policy,
                 hooks,
             );
             tokio::spawn(async move {
@@ -2436,7 +2443,7 @@ pub async fn await_late(
             let policy = Policy::with(
                 runner.result_dispatch_format(&reference, &record),
                 runner
-                    .cut_settings(&reference)
+                    .cut_settings(&reference, Some(&record.call_key))
                     .for_route(record.remote_route()),
             );
             let hooks = runner.result_hooks(&reference, &record.call_key);
@@ -2521,7 +2528,10 @@ fn watch_recovered_late(
     let Ok(scope) = serde_json::from_str::<SessionScope>(&record.scope) else {
         return;
     };
-    let source = late_source(runner, reference, &record.provider, &scope, false);
+    let session = runner.session(reference).ok().flatten();
+    let source = session
+        .as_ref()
+        .and_then(|session| late_source_of(runner, session, &record.provider, &scope, false));
     let call = HandedBack {
         call: cortexkit_role_llm_runner::call_yield::YieldedCall::new(
             carrier,
@@ -2540,7 +2550,7 @@ fn watch_recovered_late(
         withdrawal,
         Policy::with(
             runner.result_dispatch_format(reference, record),
-            runner.notice_cut_settings(),
+            runner.notice_cut_settings(session.as_ref(), &record.call_key),
         ),
         runner.result_hooks(reference, &record.call_key),
     ));

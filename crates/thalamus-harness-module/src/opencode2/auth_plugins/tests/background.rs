@@ -78,7 +78,7 @@ impl Rig {
         options(
             path,
             if with_login {
-                json!({"test_login":"pass"})
+                json!({"logins":{"anthropic":{"test-login":"complete"}}})
             } else {
                 json!({})
             },
@@ -376,7 +376,8 @@ async fn shutdown_stops_the_polling_auth_plugin_trial_without_applying_it() {
 async fn shutdown_reaps_the_auth_plugin_trial_login_before_launching_a_holder() {
     let rig = Rig::new(true).await;
     let launch_evidence = rig.root.path().join("trial-server-started");
-    rig.options(json!({"test_login":"hold", "launch_evidence":launch_evidence}));
+    rig.options(json!({"logins":{"anthropic":{"test-login":"hold"}},
+        "launch_evidence":launch_evidence}));
     let before = fs::read(rig.config_path()).unwrap();
     rig.adopt().await;
     let marker = rig.marker("login_pid", |pid| !pid.is_empty()).await;

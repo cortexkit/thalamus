@@ -2623,7 +2623,8 @@ struct Refusal {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Unreached {
     NoConnection,
-    Certificate(crate::runner::certificate::Fault),
+    /// The certificate's fault, or the proxy's.
+    Fault(crate::runner::connection::Fault),
 }
 
 impl Refusal {

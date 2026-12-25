@@ -1,6 +1,7 @@
 //! `session.send` (admission and the three delivery modes), `session.adopt`,
 //! `session.retract` and `run.cancel`.
 use super::record_patch::RecordPatch;
+use super::step_transform::pre_user::Prompt;
 use super::*;
 
 #[cfg(any(test, feature = "test-seams"))]
@@ -424,176 +425,6 @@ pub(super) fn reused_field(
 
 pub fn short(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))[..24].to_owned()
-}
-
-/// Return an ordered steer that was chosen for a run, but whose row never reached the
-/// host, to the queue: the next boundary chooses its mode again. It gets back the run
-/// id it was accepted with, and a fresh delivery id, so the host reserves new native
-/// ids for it then: ids reserved now would sort its row before that later run's input.
-/// The caller retires the old delivery's receipt and copies its uploads.
-pub(super) fn requeue_ordered_steer(send: &mut SendRecord, session_ref: &str) {
-    let order = send.ordered.as_mut().expect("an ordered send");
-    order.landed_as = None;
-    order.promoted = false;
-    order.staged = false;
-    order.offered = false;
-    order.requeued += 1;
-    send.delivery.clear();
-    send.run_id = format!(
-        "run_{}",
-        short(&format!("{session_ref}:{}:{}", send.lineage, send.send_id))
-    );
-    let stem = send
-        .delivery_id
-        .strip_suffix(":join")
-        .or_else(|| send.delivery_id.strip_suffix(":start"))
-        .unwrap_or(&send.delivery_id);
-    let stem = stem
-        .rsplit_once(":r")
-        .filter(|(_, count)| count.parse::<u32>().is_ok())
-        .map_or(stem, |(stem, _)| stem);
-    send.delivery_id = format!("{stem}:r{}:start", order.requeued);
-}
-
-const ABORTED_START_SUFFIX: &str = ":again:start";
-
-pub(super) fn replays_aborted_start(send: &SendRecord) -> bool {
-    send.redelivered && send.delivery_id.ends_with(ABORTED_START_SUFFIX)
-}
-
-/// Make `send`, whose run its host stopped at the start before any model request reached
-/// the provider (`Host::redelivers_aborted_start`), the start of a new run: it gets a new
-/// run id and a fresh delivery id, so the host takes it as a prompt of its own, and its
-/// delivery status starts over, following the new delivery's landing. Answers the delivery
-/// id it had, whose uploads go with it. `prompt` is its text, which the earlier delivery's
-/// receipt holds.
-pub fn redeliver_aborted(send: &mut SendRecord, session_ref: &str, prompt: String) -> String {
-    let earlier = send.delivery_id.clone();
-    let stem = earlier
-        .strip_suffix(":join")
-        .or_else(|| earlier.strip_suffix(":start"))
-        .unwrap_or(&earlier);
-    // A send goes again only once, so these name the one new delivery and run.
-    send.delivery_id = format!("{stem}{ABORTED_START_SUFFIX}");
-    send.run_id = format!(
-        "run_{}",
-        short(&format!(
-            "{session_ref}:{}:{}:again",
-            send.lineage, send.send_id
-        ))
-    );
-    send.delivered = None;
-    send.prompt = Some(prompt);
-    send.redelivered = true;
-    // It starts the new run, whatever joined the old one.
-    if send.delivery == "steer" {
-        send.delivery = "queue".into();
-    }
-    earlier
-}
-
-/// Give `send`, a send starting its own run whose last delivery provably never reached its
-/// host, a new delivery id for its next hand-over, with `prompt`, its text, kept on the
-/// send until the ledger holds it again. Its run stays as it is, still pending. Answers
-/// the delivery id it had, whose uploads go with it. Each hand-over gets an id of its own,
-/// so the ledger's record of every earlier one stays as it was.
-pub(super) fn hand_over_again(send: &mut SendRecord, prompt: String) -> String {
-    let earlier = send.delivery_id.clone();
-    let stem = earlier.strip_suffix(":start").unwrap_or(&earlier);
-    let stem = match stem.rsplit_once(":again") {
-        Some((base, "")) => format!("{base}:again2"),
-        Some((base, number)) => match number.parse::<u64>() {
-            Ok(number) => format!("{base}:again{}", number + 1),
-            Err(_) => format!("{stem}:again"),
-        },
-        None => format!("{stem}:again"),
-    };
-    send.delivery_id = format!("{stem}:start");
-    send.delivered = None;
-    send.reconcile_deadline_ms = None;
-    send.prompt = Some(prompt);
-    earlier
-}
-
-/// Make `send`, a steer its host was handed for a run that was stopped before the host
-/// took it in, and which the host now runs as a turn of its own, the start of a new run:
-/// it gets a new run id and starts that run as an ordinary prompt does. Its delivery stays
-/// the one already handed over, which lands on the new run, so nothing is sent again.
-pub(super) fn start_untaken_steer(send: &mut SendRecord, session_ref: &str) {
-    // A send is handed over once, so this names the one run it can start this way.
-    send.run_id = format!(
-        "run_{}",
-        short(&format!(
-            "{session_ref}:{}:{}:untaken",
-            send.lineage, send.send_id
-        ))
-    );
-    send.delivery = "queue".into();
-    // Its delivery status follows the hand-over's landing, now on the new run.
-    send.delivered = None;
-    if let Some(order) = send.ordered.as_mut() {
-        order.landed_as = Some(cortexkit_role_llm_runner::delivery_order::Mode::IdleStart);
-    }
-}
-
-/// The stem `delivery_id` was made from: without its `:join` or `:start` ending.
-fn delivery_stem(delivery_id: &str) -> &str {
-    delivery_id
-        .strip_suffix(":join")
-        .or_else(|| delivery_id.strip_suffix(":start"))
-        .unwrap_or(delivery_id)
-}
-
-/// Make `send`, a steer handed over for a run that has since ended, whose host provably
-/// never took it in (a host that ended with the steer still waiting in its inbox, which
-/// the next host withdrew: `held_ends`), the start of a run of its own, as a message that
-/// arrives after its turn has ended starts a turn of its own. It gets a new run id and a
-/// fresh delivery id, goes as a prompt (`queue`), never into a tool result or another
-/// run, and keeps `prompt`, its text, until the ledger holds it again. Answers the delivery
-/// id it had, whose uploads go with it. The caller writes its run.
-pub(super) fn start_withdrawn_steer(
-    send: &mut SendRecord,
-    session_ref: &str,
-    prompt: String,
-) -> String {
-    let earlier = send.delivery_id.clone();
-    send.delivery_id = format!("{}:withdrawn:start", delivery_stem(&earlier));
-    // A steer is withdrawn this way once: as a prompt of its own run, a second proven
-    // failure reads `not_delivered`, as for any prompt handed over again.
-    send.run_id = format!(
-        "run_{}",
-        short(&format!(
-            "{session_ref}:{}:{}:withdrawn",
-            send.lineage, send.send_id
-        ))
-    );
-    send.delivery = "queue".into();
-    send.delivered = None;
-    send.reconcile_deadline_ms = None;
-    send.prompt = Some(prompt);
-    send.redelivered = true;
-    if let Some(order) = send.ordered.as_mut() {
-        order.landed_as = Some(cortexkit_role_llm_runner::delivery_order::Mode::IdleStart);
-        order.staged = false;
-    }
-    earlier
-}
-
-/// Give `send`, a steer handed over for a run that is still waiting to start, whose host
-/// provably never took it in (as for [`start_withdrawn_steer`]), a fresh delivery id under
-/// which it is handed over again, still joining that run, with `prompt`, its text. Answers
-/// the delivery id it had, whose uploads go with it.
-pub(super) fn rejoin_withdrawn_steer(send: &mut SendRecord, prompt: String) -> String {
-    let earlier = send.delivery_id.clone();
-    send.delivery_id = format!("{}:withdrawn:join", delivery_stem(&earlier));
-    send.delivered = None;
-    send.reconcile_deadline_ms = None;
-    send.prompt = Some(prompt);
-    send.redelivered = true;
-    if let Some(order) = send.ordered.as_mut() {
-        order.staged = false;
-    }
-    earlier
 }
 
 /// A stable UUID for a launch, so a retried launch replays the manager's open record.
@@ -1525,12 +1356,12 @@ impl Runner {
                 record = None;
             }
         }
-        // An existing session's prompt passes its admitted hooks before the send is
+        // An existing session's prompt passes the hooks of its latest accepted plan before the send is
         // written. A creating send does the same in admission, once its plan is known.
         // A retried send was answered from its record above.
         super::send_clock::mark("checks");
         let prompt = match &record {
-            Some(session) if !session.step_items.is_empty() => {
+            Some(session) if !session.accepted_items().is_empty() => {
                 self.session_io_host(
                     &session_ref,
                     &mut _guard,
@@ -1538,7 +1369,7 @@ impl Runner {
                 )
                 .await??
             }
-            _ => prompt,
+            _ => prompt.into(),
         };
         super::send_clock::mark("hook");
         match record {
@@ -1863,7 +1694,7 @@ impl Runner {
         binding: &'a Binding,
         session_ref: &'a str,
         object: Map<String, Value>,
-        prompt: String,
+        prompt: Prompt,
         send_id: String,
         delivery: String,
         retention: Option<u64>,
@@ -1895,7 +1726,7 @@ impl Runner {
         binding: &Binding,
         session_ref: &str,
         object: Map<String, Value>,
-        prompt: String,
+        prompt: Prompt,
         send_id: String,
         delivery: String,
         retention: Option<u64>,
@@ -2657,6 +2488,7 @@ impl Runner {
             stopped_message_ids: Default::default(),
             // Set by the store when it writes a new record (`Tx::put_session`).
             serves_server_fallback: false,
+            changed_messages: false,
         };
         if head.is_some() {
             // Until the record is written, a refusal undoes the launch, so a refused start
@@ -2760,7 +2592,8 @@ impl Runner {
                     Ok(views)
                 })
             };
-            let written = self.commit_head_start(session_ref, imported.is_some(), write);
+            let arrived = moving.is_some() || translated.is_some();
+            let written = self.commit_head_start(session_ref, imported.is_some(), arrived, write);
             if let Err(error) = written {
                 self.abandon_launch(session_ref, guard, selected_host, &session.key, &undo)
                     .await;
@@ -2782,7 +2615,7 @@ impl Runner {
                 .session_io_host(
                     session_ref,
                     guard,
-                    self.pre_user_prompt(&session, prompt, Some(delivery.as_str())),
+                    self.pre_user_prompt(&session, prompt.text, Some(delivery.as_str())),
                 )
                 .await
                 .map_err(Refusal::from)
@@ -2840,7 +2673,7 @@ impl Runner {
         session_ref: &'a str,
         session: SessionRecord,
         object: Map<String, Value>,
-        prompt: String,
+        prompt: Prompt,
         send_id: String,
         delivery: String,
         retention: Option<u64>,
@@ -2944,7 +2777,7 @@ impl Runner {
         session_ref: &str,
         mut session: SessionRecord,
         object: Map<String, Value>,
-        prompt: String,
+        prompt: Prompt,
         send_id: String,
         delivery: String,
         retention: Option<u64>,
@@ -3051,7 +2884,7 @@ impl Runner {
         &'a self,
         session_ref: &'a str,
         session: SessionRecord,
-        prompt: String,
+        prompt: Prompt,
         send_id: String,
         delivery: String,
         fields: BTreeMap<String, String>,
@@ -3274,7 +3107,7 @@ impl Runner {
         &self,
         session_ref: &str,
         mut session: SessionRecord,
-        prompt: String,
+        prompt: Prompt,
         send_id: String,
         delivery: String,
         fields: BTreeMap<String, String>,
@@ -3380,8 +3213,7 @@ impl Runner {
             let current = self
                 .session(session_ref)?
                 .ok_or_else(|| Refusal::transient("session record missing"))?;
-            if (current.parked && current.relaunch_failure.is_none())
-                || current.parked_recovery
+            if ((current.parked || current.parked_recovery) && current.relaunch_failure.is_none())
                 || current.ended_reason.is_some()
                 || current.expired_at.is_some()
                 || current.lineage != session.lineage
@@ -3546,6 +3378,7 @@ impl Runner {
         } else {
             None
         };
+        session.changed_messages |= !prompt.changed_by.is_empty();
         let send = SendRecord {
             directives: directives.clone(),
             send_id: send_id.clone(),
@@ -3563,7 +3396,8 @@ impl Runner {
             reconcile_deadline_ms: None,
             host_wait: None,
             send_awaits: None,
-            prompt: Some(prompt.clone()),
+            prompt: Some(prompt.text.clone()),
+            changed_by: prompt.changed_by.clone(),
             client_message_id,
             route_decision_id: route_decision_id.clone(),
             requested_tier: tier,
@@ -3667,11 +3501,7 @@ impl Runner {
                 tx.put_run(&run_id, &run)?;
             } else if let Some(error) = relaunch_failed
                 .as_ref()
-                .map(|reason| {
-                    let class =
-                        cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED;
-                    cortexkit_role_llm_runner::run::RunError::new(class, reason.clone(), class)
-                })
+                .map(|reason| super::recovery::relaunch_error(reason, &session.launch.project_root))
                 .or_else(|| unmanaged.clone())
             {
                 tx.put_run(
@@ -3719,6 +3549,7 @@ impl Runner {
                         effort_change_cache: None,
                         // The run never starts.
                         cache: None,
+                        hook_generation: None,
                         catalog: None,
                     },
                 )?;
@@ -3772,6 +3603,7 @@ impl Runner {
                         effort_change_cache: None,
                         // Provisional like the stamp: landing fixes it as the run starts.
                         cache: super::cache_policy::of_frozen(&session.frozen),
+                        hook_generation: session.hook_generation(),
                         catalog: self.run_catalog_period(session),
                     },
                 )?;
@@ -3785,15 +3617,17 @@ impl Runner {
         };
         super::send_clock::mark("prepare");
         match &base {
-            None => self.store.write(session_ref, |tx| {
-                tx.put_session(&session, now)?;
-                if session.harness == crate::runner::host::PI
-                    && crate::agent_data::receive::admission(tx.tx, session_ref)?.is_some()
-                {
-                    crate::agent_data::receive::take_pending(tx.tx, session_ref)?;
-                    session = tx.session()?.ok_or(rusqlite::Error::InvalidQuery)?;
-                }
-                record_send(tx, &session)
+            None => self.commit_arrival(session_ref, || {
+                self.store.write(session_ref, |tx| {
+                    tx.put_session(&session, now)?;
+                    if session.harness == crate::runner::host::PI
+                        && crate::agent_data::receive::admission(tx.tx, session_ref)?.is_some()
+                    {
+                        crate::agent_data::receive::take_pending(tx.tx, session_ref)?;
+                        session = tx.session()?.ok_or(rusqlite::Error::InvalidQuery)?;
+                    }
+                    record_send(tx, &session)
+                })
             })?,
             Some(base) => {
                 session = self
@@ -3905,7 +3739,7 @@ impl Runner {
             self.interrupt_host(session_ref, guard, &session).await?;
         }
         if let Some(request) = (starts_now && decision_ready && interrupt_ready)
-            .then(|| self.delivery_request(&session, &send, &prompt))
+            .then(|| self.delivery_request(&session, &send, &prompt.text))
             .flatten()
         {
             // A delivery refusal is not a send refusal: the send is durable and its
@@ -4060,10 +3894,11 @@ impl Runner {
         Ok(())
     }
 
-    /// The stop key of an interrupting send whose prompt hasn't been offered. The
-    /// tool and step routes already know the session's harness. Only hosts that both
-    /// wait on calls and declare interrupt delivery need a store read. The intent is
-    /// durable so a recovered call or step sees the same fence.
+    /// The stop key of an interrupting send whose stop isn't settled yet: its prompt hasn't
+    /// been offered. The tool and step routes already know the session's harness. Only
+    /// hosts that both fence the interrupted turn and declare interrupt delivery need a
+    /// store read. The intent is durable, so a call or step that comes after a module
+    /// restart is refused too.
     pub fn pending_interrupt(
         &self,
         reference: &str,
@@ -4072,7 +3907,7 @@ impl Runner {
         if !self
             .hosts
             .get(harness)
-            .is_some_and(|host| host.interrupt_waits_for_calls())
+            .is_some_and(|host| host.fences_interrupted_turn())
             || !super::declares_group(harness, groups::INTERRUPT)
         {
             return Ok(None);
@@ -4309,7 +4144,7 @@ impl Runner {
             binding,
             &session_ref,
             object,
-            String::new(),
+            Prompt::default(),
             send_id.clone(),
             String::new(),
             None,
@@ -4477,8 +4312,15 @@ impl Runner {
     }
 }
 
+mod again;
 mod cancel;
 mod repeated;
+
+pub use again::redeliver_aborted;
+pub(super) use again::{
+    hand_over_again, rejoin_withdrawn_steer, replays_aborted_start, requeue_ordered_steer,
+    start_untaken_steer, start_withdrawn_steer,
+};
 
 /// The delivered receipt a send's ledger receipt implies, for a send that starts its
 /// own run (`turn`, naming the run) or joins one (`step`, naming the host message).
@@ -4512,7 +4354,7 @@ pub(super) fn delivered_for(
 /// same epoch counts too when the owner's name changed to another name of the same module
 /// ([`crate::module_identity::same_principal`]): a provider matches a route's owner exactly
 /// against the runs it sees, so routes must open under the name the owner uses now.
-pub(super) fn newer_scope(
+pub(crate) fn newer_scope(
     recorded: Option<&crate::management::SessionScope>,
     stamp: Option<&subc_protocol::scope::ScopeStamp>,
 ) -> Option<crate::management::SessionScope> {
