@@ -51,6 +51,7 @@ CORPUS_REPLAYS: set[str] = set()
 # This writes a private store read by a test executable built from a pinned runner.
 LOCAL_ROLLBACK_PROBES = {
     # Run crates/thalamus-harness-module/tests/tool_version_downgrade/run.sh.
+    "thalamus-harness-module harness_versions::tests::the_next_list_is_offered_whole",
     "thalamus-harness-module runner_tests::head_tools_tests::tool_version_tests::write_store_for_tool_version_downgrade",
 }
 

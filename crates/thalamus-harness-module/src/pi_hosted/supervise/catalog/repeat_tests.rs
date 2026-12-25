@@ -362,7 +362,13 @@ async fn real_pi_started_for_its_list_offers_a_model_released_after_it() {
     settings.hosted.env.remove("PI_OFFLINE");
     let found = one_shot(&settings, &settings.hosted, None, &mut stop).await;
     let found = ids(found.unwrap());
-    assert!(found.contains(&later), "{found:?}");
+    let read = |file: PathBuf| std::fs::read_to_string(file).unwrap_or_default();
+    assert!(
+        found.contains(&later),
+        "{found:?}; Pi asked for: {}; it keeps: {}",
+        read(online.join("asked")),
+        read(agent.join("models-store.json"))
+    );
     assert!(offline.iter().all(|id| found.contains(id)), "{found:?}");
 
     // Behind a firewall that drops the requests, Pi still lists what it has, in time.
