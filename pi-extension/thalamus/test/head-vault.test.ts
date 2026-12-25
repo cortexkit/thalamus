@@ -70,7 +70,8 @@ test("the extension installs the vault accessor and removes the relay's address 
   try {
     const served = await client.getScoped({ credentialId: "oauth:anthropic", minTtlMs: 300_000 });
     assert.deepEqual(served, { material: "fixture-not-a-secret", recordVersion: 1, expiresAtMs: 4102444800000,
-      credentialId: "oauth:anthropic", projectId: undefined, accountId: undefined, email: undefined, orgName: undefined });
+      credentialId: "oauth:anthropic", projectId: undefined, accountId: undefined, email: undefined, orgName: undefined,
+      auth: undefined, hosts: undefined, invalidKey: undefined, baseUrl: undefined, headers: undefined });
     assert.deepEqual(seen.map((line) => JSON.parse(line)), [
       { token, plugin: "anthropic-auth" },
       { id: 1, op: "credential.get_scoped", params: { credential_id: "oauth:anthropic", min_ttl_ms: 300000 } },
