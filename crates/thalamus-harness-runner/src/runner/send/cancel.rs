@@ -36,7 +36,7 @@ impl Runner {
             return Ok(json!("not_pending"));
         };
         // Stopping the old run is the interrupting send's first act. It is already
-        // underway while a running tool finishes, even though the new run is pending.
+        // underway, even though the new run is pending.
         if send.interrupt_started || send.interrupt_target.is_some() {
             return Ok(json!("already_started"));
         }

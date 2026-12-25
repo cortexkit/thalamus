@@ -1,0 +1,26 @@
+name: A few of the runner's tests
+# Not for main.
+on:
+  push:
+    branches: ['frun-*']
+permissions:
+  contents: read
+jobs:
+  runner:
+    name: Runner tests by name
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - run: cargo test --locked -p thalamus-harness-runner --lib -- bring_back
+  binary:
+    name: The program's own tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - run: cargo test --locked -p thalamus-harness-module --bin ck-thalamus-harness
