@@ -1107,6 +1107,56 @@ exec /bin/cat > /dev/null
         assert_eq!(pids(&bin).len(), 3);
     }
 
+    /// A Pi knows nothing of this computer's variables but what it is given: here the proxy,
+    /// and the server on this network that the person's models name. The proxy's password
+    /// stands in no file of the module's, the holder's record among them.
+    #[test]
+    fn a_pi_is_started_with_the_computers_proxy() {
+        const NOTING_PI: &str = r#"#!/bin/sh
+here=$(/usr/bin/dirname "$0")
+/usr/bin/env > "$here/env"
+echo $$ >> "$here/pids"
+exec /bin/cat > /dev/null
+"#;
+        let name = "pi_hosted::tests::supervised::a_pi_is_started_with_the_computers_proxy";
+        let proxy = [("all_proxy", "socks5h://name:pass-word@proxy.example:1080")];
+        if crate::upstream_tls::proxy_tests::in_a_process_of_its_own(name, &proxy) {
+            return;
+        }
+        let mut runtime = tokio::runtime::Builder::new_multi_thread();
+        let runtime = runtime.worker_threads(2).enable_all().build().unwrap();
+        runtime.block_on(async {
+            let (layout, bin, _home_dir, home) = head_with(NOTING_PI);
+            let head = check(&layout.data, "demo", &layout.session_file).unwrap();
+            std::fs::write(
+                head.agent_dir.join("models.json"),
+                json!({"providers": {"near": {"baseUrl": "http://192.168.1.5:11434/v1"}}})
+                    .to_string(),
+            )
+            .unwrap();
+            let hosted = start_held(settings(&layout, &home, Some("012345678")));
+            until("the head to start", || pids(&bin).len() == 1).await;
+            let env = std::fs::read_to_string(bin.join("env")).unwrap();
+            let mut proxies: Vec<_> = env
+                .lines()
+                .filter(|line| line.to_lowercase().contains("_proxy="))
+                .collect();
+            proxies.sort();
+            assert_eq!(
+                proxies,
+                [
+                    "HTTPS_PROXY=socks5://name:pass-word@proxy.example:1080",
+                    "HTTP_PROXY=socks5://name:pass-word@proxy.example:1080",
+                    "NO_PROXY=localhost,127.0.0.1,::1,192.168.1.5",
+                ]
+            );
+            holder_of_pi(&layout.data, "demo", pids(&bin)[0]).await;
+            let found = crate::upstream_tls::proxy_tests::files_naming(&layout.data, "pass-word");
+            assert_eq!(found, Vec::<PathBuf>::new());
+            hosted.shutdown().await;
+        });
+    }
+
     /// A stand-in for Pi whose extension never attaches: notes its PID and its launch
     /// token, then runs until its stdin ends.
     const SILENT_PI: &str = r#"#!/bin/sh

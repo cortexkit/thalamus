@@ -156,10 +156,15 @@ hyper-util = { version = "0.1", features = ["tokio", "server", "client-legacy", 
 http-body-util = "0.1"
 bytes = "1"
 # Upstream TLS prefers hybrid X25519MLKEM768 key exchange. cortexkit-tls checks certificates,
-# with the computer's own list where the built-in one doesn't know an issuer.
+# with the computer's own list where the built-in one doesn't know an issuer, and connects
+# through the computer's proxy.
+# The interface through which hyper takes our own connector, in the version hyper-util uses.
+tower-service = "0.3"
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "tls12"] }
-cortexkit-tls = "=0.1.0"
+cortexkit-tls = { version = "=0.1.2", features = ["tokio"] }
 # Makes the certificates of the tests that connect to a server nobody should trust.
+# Lets a test's plain stand-in server answer under a public name over TLS.
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum"] }
 

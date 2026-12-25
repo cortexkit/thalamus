@@ -322,8 +322,9 @@ async fn answer(
                 }
                 return Err(refusal);
             }
-            Err(refusal) if refusal.code == upload::CERTIFICATE => {
-                // Google got nothing of it, and another try would meet the same certificate.
+            Err(refusal) if refusal.code == upload::NO_WAY => {
+                // Google got nothing of it, and another try would meet the same certificate or
+                // the same answer of the proxy.
                 attempt.not_sent();
                 return Err(end_run(registration, &mut run, class, refusal));
             }

@@ -430,6 +430,35 @@ A socket's path can hold about 100 characters. If the data folder's path is long
 socket lies in a private folder with a short path instead ([data folder](#22-data-folder)).
 If that isn't possible either, health says that the folder's path is too long.
 
+#### Proxy
+
+For each kind of connection the proxy is the one from `HTTPS_PROXY` or `HTTP_PROXY`, then the one
+from `ALL_PROXY`, then the one from macOS's or Windows's network settings (`cortexkit-tls`).
+Upper case comes before lower case. `NO_PROXY`, loopback, link-local and private addresses and
+`.local` names go direct, and so do the exceptions in the computer's settings for a proxy from
+there. HTTP, HTTPS and SOCKS5 proxies work, with a name and password from a variable. A script (PAC,
+automatic detection) isn't run, and NTLM isn't supported. A proxy that fails or whose address
+can't be used is never gone around.
+
+- **The module's own connections** (the gateways of Claude Code and Antigravity, the version list,
+  downloads) look it up for each new connection. The computer's settings are read again when the
+  last reading is older than 30 seconds. Neither program is told of the proxy.
+- **OpenCode 2 and Pi** get it as variables, so it counts from their next start, not for a host that
+  is kept across a module restart: `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`, each in upper case only. Without a proxy nothing is added or
+  removed. What the host's own `env` maps say about a proxy counts first.
+  - The address has a scheme, `socks5` for SOCKS, and an encoded name and password. One that can't
+    be used becomes `http://unusable-proxy-setting.invalid:80`, which leads nowhere.
+  - `NO_PROXY` is the variable's value plus `localhost`, `127.0.0.1` and `::1`, plus the hosts in the
+    host's provider settings (`baseURL`, `models.json`) that the module itself would reach
+    directly.
+  - OpenCode 2 can't use SOCKS. One from the computer's settings isn't handed to it, so it connects
+    directly; one from a variable is, and its chats fail.
+- **A changed proxy restarts nothing.** The variables are in neither the launch digest nor a
+  holder's record. A name and password stand in the host's environment alone, never in a log line,
+  an error or health.
+
+Run errors: [`proxy_unreachable`, `proxy_refused` and `proxy_wants_sign_in`](harness-llm-runner.md#a-connection-that-ends-at-a-certificate-or-a-proxy).
+
 ### 2.2 Data folder
 
 The store's folder, which the daemon's storage descriptor names; by default

@@ -140,6 +140,7 @@ impl Fixture {
             plugins: Vec::new(),
             vault_accessor: None,
             env: Default::default(),
+            proxy: Default::default(),
             auth: Default::default(),
             logins: Vec::new(),
         };

@@ -170,6 +170,7 @@ fn login_command(
         .env("XDG_STATE_HOME", state_dir.join("state"))
         .env("XDG_CACHE_HOME", state_dir.join("cache"))
         .env("TMPDIR", state_dir.join("tmp"))
+        .envs(&config.proxy)
         .env("OPENCODE_CONFIG", login_config)
         .env("OPENCODE_DISABLE_AUTOUPDATE", "true")
         .env("OPENCODE_DISABLE_MODELS_FETCH", "true");

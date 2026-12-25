@@ -59,6 +59,12 @@ LOCAL_ROLLBACK_PROBES = {
 # run by hand on a machine that has the program, and their fake-backed siblings are the
 # CI gate. Kept apart from CORPUS_REPLAYS because what they need is different.
 LOCAL_HOST_BINARY = {
+    "thalamus-harness-module runner::tests_claude_code_real::through_a_proxy::real_claude_code_a_chat_goes_through_the_computers_proxy",
+    "thalamus-harness-module antigravity::host::tests_real::through_a_proxy::real_antigravity_a_chat_goes_through_the_computers_proxy",
+    "thalamus-harness-module runner::tests_opencode2_real::through_a_proxy::real_opencode2_a_chat_goes_through_the_computers_proxy",
+    "thalamus-harness-module runner::tests_opencode2_real::through_a_proxy::real_opencode2_a_proxy_that_refuses_ends_the_run_with_its_code",
+    "thalamus-harness-module pi_hosted::tests::real::through_a_proxy::real_pi_a_chat_goes_through_the_computers_proxy",
+    "thalamus-harness-module pi_hosted::tests::real::through_a_proxy::real_pi_a_proxy_that_refuses_ends_the_run_with_its_code",
     "thalamus-harness-module antigravity::host::tests_real::idle_stop::real_antigravity_a_long_idle_chat_goes_on_soon_after_its_agent_stopped",
     "thalamus-harness-module antigravity::host::tests_real::parity::quiet_call::real_antigravity_a_long_call_costs_few_reads_and_its_answer_shows_at_once",
     "thalamus-harness-module runner::tests_claude_code_real::idle_stop::real_claude_code_a_long_idle_chat_goes_on_soon_after_its_process_stopped",

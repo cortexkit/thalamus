@@ -1493,24 +1493,35 @@ Auth plugins must keep emitting these exact messages until the runner recognizes
 replacements. The same text with anything added or removed, or under another error type,
 is read as before.
 
-### A certificate that doesn't pass
+### A connection that ends at a certificate or a proxy
 
-A request whose connection ended at the provider's certificate was never sent, and another
-try ends the same way. The run's error then has class `permanent`, no status and one of the
-contract's three codes:
+A request whose connection ended at the provider's certificate or at the computer's proxy was
+never sent. The run's error then has no status and one of the contract's codes:
 
-| `provider_code` | The certificate |
-|---|---|
-| `tls_untrusted` | nobody this computer trusts has signed it, as behind an antivirus program or a company network that inspects encrypted connections |
-| `tls_expired` | isn't valid at this computer's date and time |
-| `tls_wrong_host` | belongs to another address, as behind a Wi-Fi that wants a sign-in first |
+| `provider_code` | `class` | What happened |
+|---|---|---|
+| `tls_untrusted` | `permanent` | nobody this computer trusts has signed the certificate, as behind an antivirus program or a company network that inspects encrypted connections |
+| `tls_expired` | `permanent` | the certificate isn't valid at this computer's date and time |
+| `tls_wrong_host` | `permanent` | the certificate belongs to another address, as behind a Wi-Fi that wants a sign-in first |
+| `proxy_unreachable` | `transient` | the proxy can't be reached or doesn't answer |
+| `proxy_refused` | `permanent` | the proxy doesn't connect to this server |
+| `proxy_wants_sign_in` | `permanent` | the proxy wants a sign-in that it didn't get (status 407) |
 
-On Claude Code and Antigravity the gateway reads this from its own connection. On OpenCode 2
-and Pi it's read from the name that OpenSSL or Node gives the fault, for example
-`UNABLE_TO_VERIFY_LEAF_SIGNATURE`, and only in an error about the connection: a
-`provider.transport` without a status, or a Pi message that begins with `Connection error.`.
-A sign-in plugin that sends a request itself keeps that name in the error it throws. Routing
-gets no backoff for it, because nothing is wrong with the account.
+On Claude Code and Antigravity the gateway reads this from its own connection. It doesn't
+repeat a permanent one, but Antigravity's asks Google's second host when the proxy refuses the
+first. The message names the proxy's host and port.
+
+On OpenCode 2 and Pi it's read from the words of the program, and only in an error about the
+connection: a `provider.transport` without a status, or a Pi message that begins with
+`Connection error.`. For a certificate it's the name that OpenSSL or Node gives the fault, for
+example `UNABLE_TO_VERIFY_LEAF_SIGNATURE`. A sign-in plugin that sends a request itself keeps
+that name in the error it throws. For a proxy it's the status with which it refused the tunnel.
+Both programs try such a request again before they give up: OpenCode 2.6.7 for about 85 seconds,
+Pi 1.11.0 for about 15. Neither tells a proxy that doesn't answer from a server that doesn't, so
+`proxy_unreachable` comes from them only for a proxy whose name isn't found, where that is
+certain; otherwise the code stays `provider.transport` or `ProviderError`.
+
+Routing gets no backoff for any of them, because nothing is wrong with the account.
 
 ### Spending limits
 

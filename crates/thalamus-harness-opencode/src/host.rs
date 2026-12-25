@@ -167,6 +167,10 @@ pub struct HostConfig {
     /// Variables set in the host's environment after the private roots, for those
     /// plugins, such as an auth plugin's connection and enrollment files.
     pub env: std::collections::BTreeMap<String, String>,
+    /// How the host reaches the internet: `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`, for every
+    /// program started from here. Empty leaves what this process has as it is. The values can
+    /// hold a password.
+    pub proxy: std::collections::BTreeMap<String, String>,
     /// Entries written into a fresh host's own `auth.json` (OpenCode's login file), so
     /// a provider an auth plugin serves counts as logged in. An existing file is kept.
     pub auth: serde_json::Map<String, serde_json::Value>,
@@ -1395,6 +1399,13 @@ fn host_environment(command: &mut Command, tree: &Tree, config: &HostConfig) {
         // Bun then also trusts the computer's own certificate list, which a company network
         // or an antivirus program that opens encrypted connections needs.
         .env("NODE_USE_SYSTEM_CA", "1");
+    if !config.proxy.is_empty() {
+        for name in ["HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"] {
+            // OpenCode takes the lower-case spelling where it finds both.
+            command.env_remove(name.to_lowercase()).env_remove(name);
+        }
+        command.envs(&config.proxy);
+    }
     seal_project_config(command);
     // OpenCode 2 roots its temp directory at TMPDIR/opencode, shared machine-wide
     // without a private TMPDIR; it fetches a model catalogue unless told not to; and its

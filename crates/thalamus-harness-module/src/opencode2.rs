@@ -74,6 +74,8 @@ mod fork;
 pub(crate) mod held;
 mod idle;
 pub(crate) mod installed;
+#[cfg(test)]
+mod proxy_tests;
 pub(crate) mod runner_hosts;
 mod servers;
 mod tool_step;
@@ -2931,6 +2933,7 @@ impl Opencode2Host {
             paths.apply(&mut host.env);
         }
         catalog.apply_trust(&mut host.env);
+        host.proxy = Self::proxy_variables(&mut host.env, &providers).await;
         let vault = self.module.vault_relay.get();
         let families = vault
             .and_then(crate::vault_relay::HostVault::relay)

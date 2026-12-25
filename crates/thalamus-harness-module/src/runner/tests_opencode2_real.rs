@@ -74,6 +74,7 @@ mod stopped_reply;
 mod stopped_usage;
 mod structured_output;
 mod subscribe_replay_reach;
+mod through_a_proxy;
 mod tool_result_views;
 mod tool_routes;
 mod tool_versions;

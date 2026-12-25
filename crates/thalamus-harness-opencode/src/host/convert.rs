@@ -36,6 +36,8 @@ pub struct Conversion {
     /// The database to convert, on the same volume as `folder`. It is moved into it.
     pub database: PathBuf,
     pub limit: Duration,
+    /// [`HostConfig::proxy`].
+    pub proxy: std::collections::BTreeMap<String, String>,
 }
 
 /// Why nothing was converted. No message quotes the store.
@@ -70,6 +72,7 @@ pub async fn convert(
         plugins: Vec::new(),
         vault_accessor: None,
         env: Default::default(),
+        proxy: conversion.proxy,
         auth: Default::default(),
         logins: Vec::new(),
     };

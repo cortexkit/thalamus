@@ -37,6 +37,7 @@ impl Rig {
                 plugins: vec![plugin(&root.join("auth-plugin"))],
                 vault_accessor: None,
                 env: [("CONFIGURED_SECRET".into(), SECRET.into())].into(),
+                proxy: [("HTTPS_PROXY".into(), "http://proxy.example:3128".into())].into(),
                 auth: Default::default(),
                 logins: logins.iter().map(login_named).collect(),
             },
@@ -190,6 +191,7 @@ fn logins_run_under_the_hosts_private_roots_once_each_and_failures_are_retried()
         ("OPENCODE_DISABLE_AUTOUPDATE", "true"),
         ("OPENCODE_DISABLE_MODELS_FETCH", "true"),
         ("OPENCODE_FLAGS", "all,-automations"),
+        ("HTTPS_PROXY", "http://proxy.example:3128"),
     ] {
         assert_eq!(env[name], value, "{name}");
     }

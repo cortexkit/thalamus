@@ -44,6 +44,7 @@ mod slash_words;
 mod steers;
 mod step_events;
 mod stopped_reply;
+mod through_a_proxy;
 mod thrown_away_reply;
 mod tool_lists;
 mod turn_receipt;
@@ -270,6 +271,19 @@ impl Rig {
         host: Arc<AntigravityHost>,
         resolver: Option<Arc<dyn CredentialResolver>>,
     ) -> Module {
+        let upstream = crate::antigravity::ports::Upstream::Loopback {
+            addr: self.addr,
+            synthetic_account: resolver.is_none(),
+        };
+        self.start_host_to(host, resolver, upstream).await
+    }
+
+    async fn start_host_to(
+        &self,
+        host: Arc<AntigravityHost>,
+        resolver: Option<Arc<dyn CredentialResolver>>,
+        upstream: crate::antigravity::ports::Upstream,
+    ) -> Module {
         let runner = Runner::with_hosts(
             self.store.clone(),
             crate::high_water::test_handle(&self.store),
@@ -280,10 +294,6 @@ impl Rig {
         .unwrap();
         host.attach_runner(&runner);
         runner.enable_payer(self.payer.clone()).unwrap();
-        let upstream = crate::antigravity::ports::Upstream::Loopback {
-            addr: self.addr,
-            synthetic_account: resolver.is_none(),
-        };
         let deps = crate::antigravity::ports::deps(&runner, &host, upstream, resolver).unwrap();
         let running =
             crate::wire::start_antigravity_with_deps(&runner, &self.ledger, host.clone(), deps)

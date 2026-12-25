@@ -101,6 +101,7 @@ pub mod runner;
 mod runner_assembly;
 pub use runner_assembly::{RunnerAssembly, StoreAssembly};
 pub use thalamus_harness_runner::runner_snapshot;
+mod proxy_env;
 pub mod runtime_trees;
 pub(crate) mod scenario_copy;
 pub use thalamus_harness_runner::session_events;

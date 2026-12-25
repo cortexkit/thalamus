@@ -1502,11 +1502,25 @@ async fn spawn_holder_at(
     model_paths: Option<crate::model_facts::Paths>,
 ) -> Result<HolderRecord, String> {
     let image = crate::holder_launch::image().map_err(|error| error.to_string())?;
+    // Every Pi starts here, whatever it is for. Its environment holds nothing else than `spec`
+    // names, so this is the only way in which it learns of a proxy.
+    let mut spec = spec.clone();
+    let models = spec.env.get("PI_CODING_AGENT_DIR").and_then(|agent| {
+        let models = std::fs::read(Path::new(agent).join("models.json")).ok()?;
+        serde_json::from_slice::<Value>(&models).ok()
+    });
+    let harness = crate::proxy_env::Harness {
+        own: &mut spec.env,
+        providers: &models.unwrap_or_default(),
+        knows_socks: true,
+    };
+    let proxy = harness.proxy_variables().await;
+    spec.env.extend(proxy);
     let launched = secrets
         .launch_with_relay(
             data,
             &image,
-            spec,
+            &spec,
             settings
                 .vault_relay
                 .as_ref()

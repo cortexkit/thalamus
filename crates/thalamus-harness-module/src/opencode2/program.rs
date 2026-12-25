@@ -25,9 +25,25 @@ impl Opencode2Host {
             plugins: config.hosts.plugins.clone(),
             vault_accessor: self.vault_accessor(),
             env: self.host_env(),
+            // Known only when a server is started: [`Self::proxy_variables`].
+            proxy: Default::default(),
             auth: self.config.hosts.auth.clone(),
             logins: config.hosts.logins.clone(),
         }
+    }
+
+    /// The proxy settings for an OpenCode started now with the plugins' variables `own`, whose
+    /// own are taken out of there.
+    pub(super) async fn proxy_variables(
+        own: &mut BTreeMap<String, String>,
+        providers: &Value,
+    ) -> BTreeMap<String, String> {
+        let harness = crate::proxy_env::Harness {
+            own,
+            providers,
+            knows_socks: false,
+        };
+        harness.proxy_variables().await
     }
 
     /// The version the configured executable reports, probed exactly as a launch probes

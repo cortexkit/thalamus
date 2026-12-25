@@ -543,11 +543,20 @@ pub fn host_error(error: &Value) -> RunError {
         media.classify(&mut run);
         return run;
     }
-    if let Some(fault) = certificate_fault(name, &message).filter(|_| status.is_none()) {
-        let mut run = fault.run_error(message);
-        run.provider_detail_code = Some(name.to_owned());
-        return run;
-    }
+    let found_no_connection = status.is_none() && is_connection_error(name, &message);
+    let message = if found_no_connection {
+        let fault = super::connection::Fault::named(&message);
+        let explained = super::connection::explained(&message);
+        let message = explained.map_or(message, str::to_owned);
+        if let Some(fault) = fault {
+            let mut run = fault.run_error(message);
+            run.provider_detail_code = Some(name.to_owned());
+            return run;
+        }
+        message
+    } else {
+        message
+    };
     let length_refused = crate::neutral::length_refusal::parse(&message).is_some()
         || error["data"]["response_body"]
             .as_str()
@@ -610,14 +619,10 @@ pub fn host_error(error: &Value) -> RunError {
     run
 }
 
-/// What was wrong with the provider's certificate, when that ended the connection. Read only
-/// from a harness's own connection error: OpenCode 2 has a type for it, and Pi keeps the words
-/// "Connection error." of the provider's client in front.
-fn certificate_fault(name: &str, message: &str) -> Option<super::certificate::Fault> {
-    let connection = name == "provider.transport" || message.starts_with("Connection error.");
-    connection
-        .then(|| super::certificate::Fault::named(message))
-        .flatten()
+/// Whether this is a harness's own error about its connection to the provider: OpenCode 2 has a
+/// type for it, and Pi keeps the words "Connection error." of the provider's client in front.
+fn is_connection_error(name: &str, message: &str) -> bool {
+    name == "provider.transport" || message.starts_with("Connection error.")
 }
 
 const CHATGPT_USAGE_LIMIT_REACHED: &str = "usage_limit_reached";
