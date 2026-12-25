@@ -390,10 +390,12 @@ async fn a_backup_goes_on_on_a_new_computer_and_nothing_runs_a_second_time() {
     let expected = ["late-1", "late-2", "late-3", "late-4", "late-5", "late-6"];
     assert_eq!(late, expected, "{stored:?}");
     assert_eq!(runs(&new, "streamed").len(), 1);
-    let called = new.provider.requests.lock().unwrap();
-    let called = called
-        .iter()
-        .any(|(_, body)| body.to_string().contains("call-"));
+    let called = {
+        let requests = new.provider.requests.lock().unwrap();
+        requests
+            .iter()
+            .any(|(_, body)| body.to_string().contains("call-"))
+    };
     assert!(!called, "a call of the old computer was run");
     let status = json!({"send_id": "second"});
     let told = new
