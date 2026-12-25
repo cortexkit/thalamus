@@ -1,0 +1,74 @@
+[
+ {
+  "name": "returned-remembers",
+  "file": "crates/thalamus-harness-runner/src/runner/agent_data.rs",
+  "from": "compaction.sessions.returned(key);",
+  "to": "let _ = compaction;",
+  "pkg": "thalamus-harness-runner",
+  "tests": "arrival_tests agent_data"
+ },
+ {
+  "name": "arrival-not-read-anew",
+  "file": "crates/thalamus-harness-runner/src/runner/import/admission.rs",
+  "from": "Some(compaction) => compaction.sessions.store.read_anew_after(reference, write),",
+  "to": "Some(_) => write(),",
+  "pkg": "thalamus-harness-runner",
+  "tests": "arrival_tests agent_data harness_move"
+ },
+ {
+  "name": "slot-stays-cached",
+  "file": "crates/thalamus-harness-runner/src/neutral/store.rs",
+  "from": "            slot.cached = None;\n            written",
+  "to": "            let _ = &slot;\n            written",
+  "pkg": "thalamus-harness-runner",
+  "tests": "arrival_tests agent_data neutral"
+ },
+ {
+  "name": "missing-run-goes-on",
+  "file": "crates/thalamus-harness-runner/src/runner/read.rs",
+  "from": ".is_none_or(|r| r.terminal() && r.lineage == session.lineage);",
+  "to": ".is_some_and(|r| r.terminal() && r.lineage == session.lineage);",
+  "pkg": "thalamus-harness-runner",
+  "tests": "runner::"
+ },
+ {
+  "name": "fence-closed-as-moving",
+  "file": "crates/thalamus-harness-runner/src/agent_data/fences.rs",
+  "from": "THEN RAISE(ABORT, '{elsewhere}') ELSE",
+  "to": "THEN RAISE(ABORT, '{moving}') ELSE",
+  "pkg": "thalamus-harness-runner",
+  "tests": "agent_data harness_move"
+ },
+ {
+  "name": "old-triggers-stay",
+  "file": "crates/thalamus-harness-runner/src/agent_data/fences.rs",
+  "from": "    for trigger in old {\n",
+  "to": "    for trigger in old.into_iter().take(0) {\n",
+  "pkg": "thalamus-harness-runner",
+  "tests": "agent_data harness_move high_water"
+ },
+ {
+  "name": "stopped-reasoning-alone",
+  "file": "crates/thalamus-harness-runner/src/runner/usage/stopped.rs",
+  "from": "*included = included.or(report.reasoning_included_in_output);",
+  "to": "let _ = included;",
+  "pkg": "thalamus-harness-runner",
+  "tests": "usage"
+ },
+ {
+  "name": "grown-words-lose-order",
+  "file": "crates/thalamus-harness-runner/src/runner/block_order.rs",
+  "from": "    if prior.len() == next.len()\n        && prior",
+  "to": "    if false && prior.len() == next.len()\n        && prior",
+  "pkg": "thalamus-harness-runner",
+  "tests": "block_order ordered"
+ },
+ {
+  "name": "chat-route-asks-programs",
+  "file": "crates/thalamus-harness-module/src/wire.rs",
+  "from": "crate::agent_streams::admit_operator(operation, principal.as_ref(), stamp.is_some())",
+  "to": "crate::agent_streams::admit_operator(operation, principal.as_ref(), { let _ = stamp; false })",
+  "pkg": "thalamus-harness-module",
+  "tests": "wire::"
+ }
+]
