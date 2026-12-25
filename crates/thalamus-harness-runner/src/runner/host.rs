@@ -646,8 +646,9 @@ pub trait Host: std::any::Any + Send + Sync {
     fn runner_holds_queued_sends(&self) -> bool {
         false
     }
-    /// Starting a new turn replaces this host's only record of how its previous
-    /// turn ended. Commit that ending before handing it another queued prompt.
+    /// Whether the run before must have ended before this host is handed another queued
+    /// prompt: starting a new turn replaces the host's only record of how the last one
+    /// ended, or the host is idle before the runner knows that.
     fn needs_settled_predecessor(&self) -> bool {
         false
     }

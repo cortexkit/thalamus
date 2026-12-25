@@ -494,6 +494,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::release::real_pi_released_listed_head_stays_stopped_until_it_is_adopted_again",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_fork_changing_effort_finishes_before_the_head_is_parked",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_fork_keeps_its_base_bytes_after_idle_stop",
+    "thalamus-harness-module pi_head::open::tests::forks::real_pi_fork_after_a_pi_restart_is_asked_after_the_stored_messages",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_structured_final_text_is_validated",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_structured_invalid_submit_does_not_end_the_turn",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_structured_submit_orders_siblings_and_ends_one_turn",
@@ -1241,6 +1242,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::account_wait::real_claude_code_run_with_routing_unreachable_waits_until_cancelled",
     "thalamus-harness-module runner::tests_claude_code_real::account_wait::real_claude_code_waits_for_an_account_before_and_in_the_middle_of_a_turn",
     "thalamus-harness-module runner::tests_claude_code_real::account_wait::real_claude_code_a_stop_ends_the_wait_for_an_account_at_once",
+    "thalamus-harness-module runner::tests_claude_code_real::parity::real_claude_code_a_waiting_message_never_cuts_the_run_before_it",
     # The same gateway rig: after a turn that ended on the provider's 429, which Claude Code
     # drops, the history keeps every message of each later turn's request (one Claude Code
     # sends again under an id the runner numbered before the drop included), and the
