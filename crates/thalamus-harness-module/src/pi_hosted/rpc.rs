@@ -33,6 +33,9 @@ pub const MAX_RECORD_BYTES: usize = 1 << 20;
 pub const COMMAND_DEADLINE: Duration = Duration::from_secs(10);
 const MODELS_PENDING: &str = "cortexkit:claustrum-auth:models-pending:v1";
 const MODELS_READY: &str = "cortexkit:claustrum-auth:models-ready:v1";
+/// Sent by the module's own extension when Pi learned other models from its online list
+/// (pi-extension/thalamus/head/models.ts).
+const MODELS_CHANGED: &str = "cortexkit:thalamus:models-changed:v1";
 /// How long `abort` may take: Pi answers it only once the turn it stops has ended, which
 /// includes ending a running tool.
 pub const ABORT_DEADLINE: Duration = Duration::from_secs(60);
@@ -164,12 +167,19 @@ enum Activation {
 pub(crate) struct ModelRevision {
     generation: u64,
     activation: Activation,
+    /// Pi has said that it learned other models since it started.
+    learned: bool,
     closed: bool,
 }
 
 impl ModelRevision {
+    /// The revision Pi last announced a list for. A Pi without the key plugin never says that
+    /// its list is complete, so there a change that Pi learned counts. If the plugin does
+    /// start after that, its Pending notice comes before Pi's next answer and takes it back.
     pub(crate) fn ready_generation(self) -> Option<u64> {
-        (self.activation == Activation::Ready).then_some(self.generation)
+        (self.activation == Activation::Ready
+            || (self.learned && self.activation == Activation::Unannounced))
+            .then_some(self.generation)
     }
 }
 
@@ -230,6 +240,7 @@ enum ModelInventory {
 
 type Listener = Arc<dyn Fn() + Send + Sync>;
 type RetryListener = Arc<dyn Fn(RetryEvent) + Send + Sync>;
+type LearnedListener = Arc<dyn Fn() + Send + Sync>;
 
 /// One Pi process's RPC pipe.
 pub struct PiRpc {
@@ -248,6 +259,8 @@ pub struct PiRpc {
     /// Called after each change of [`Self::busy`].
     listener: Mutex<Option<Listener>>,
     retry_listener: Mutex<Option<RetryListener>>,
+    /// Called each time Pi said that it learned other models.
+    learned_listener: Mutex<Option<LearnedListener>>,
     /// Every record Pi writes, for tests that follow Pi's events.
     #[cfg(test)]
     tap: Mutex<Option<std::sync::mpsc::Sender<Value>>>,
@@ -285,6 +298,7 @@ impl PiRpc {
             model_refresh: tokio::sync::Mutex::new(()),
             listener: Mutex::new(None),
             retry_listener: Mutex::new(None),
+            learned_listener: Mutex::new(None),
             #[cfg(test)]
             tap: Mutex::new(None),
             #[cfg(test)]
@@ -394,6 +408,12 @@ impl PiRpc {
 
     pub(crate) fn on_retry(&self, listener: RetryListener) {
         *self.retry_listener.lock().unwrap() = Some(listener);
+    }
+
+    /// Call `listener` each time Pi says that it learned other models, replacing any earlier
+    /// one. It runs on the task reading Pi's stdout, so it must be quick.
+    pub(crate) fn on_learned(&self, listener: LearnedListener) {
+        *self.learned_listener.lock().unwrap() = Some(listener);
     }
 
     #[cfg(test)]
@@ -990,6 +1010,26 @@ impl PiRpc {
         });
     }
 
+    /// Pi learned other models. While the key plugin still discovers its own, nothing is
+    /// read: its Ready follows, and the list read then has these models too.
+    fn models_learned(&self) {
+        let mut observed = self.observed.lock().unwrap();
+        let changed = self.model_revision.send_if_modified(|revision| {
+            if revision.activation == Activation::Pending {
+                return false;
+            }
+            observed.models = None;
+            revision.learned = true;
+            revision.generation = revision.generation.wrapping_add(1);
+            true
+        });
+        drop(observed);
+        let listener = self.learned_listener.lock().unwrap().clone();
+        if let Some(listener) = listener.filter(|_| changed) {
+            listener();
+        }
+    }
+
     async fn write(&self, line: &[u8]) -> Result<(), RpcError> {
         let mut writer = self.writer.lock().await;
         let pipe = writer.as_mut().ok_or(RpcError::Closed)?;
@@ -1138,6 +1178,7 @@ impl PiRpc {
                     match message {
                         MODELS_PENDING => self.model_notice(Activation::Pending),
                         MODELS_READY => self.model_notice(Activation::Ready),
+                        MODELS_CHANGED => self.models_learned(),
                         _ => {
                             tracing::info!(target: "pi_hosted", head = %self.name, notice_text = %message, "hosted Pi head notice")
                         }

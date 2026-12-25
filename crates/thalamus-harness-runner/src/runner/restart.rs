@@ -1244,7 +1244,8 @@ pub(super) fn exclude_unrun_pi_reply(
     exclude_host_messages_in(tx, &[mid.to_owned()], now)
 }
 
-fn end(
+/// Write that `run` ended as `state`. A restart's wait for its resume is over then.
+pub(super) fn end(
     tx: &mut store::Tx<'_>,
     run: &mut RunRecord,
     now: u64,

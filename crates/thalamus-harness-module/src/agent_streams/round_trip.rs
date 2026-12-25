@@ -1345,3 +1345,157 @@ pub(crate) async fn comes_back_by_itself(
         panic!("not back: {:?}", service.status.lock().unwrap());
     }
 }
+
+/// The daemon of a computer that a person has just set up: the chat's scope isn't live until
+/// somebody chooses its folder.
+struct ChosenFolder {
+    stamp: subc_protocol::scope::ScopeStamp,
+    chosen: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl crate::scope_epochs::Describe for ChosenFolder {
+    async fn describe(
+        &self,
+        _: &subc_protocol::Principal,
+        _: &str,
+    ) -> Result<crate::scope_epochs::Described, crate::scope_epochs::NoAnswer> {
+        let chosen = self.chosen.load(std::sync::atomic::Ordering::SeqCst);
+        Ok(crate::scope_epochs::Described {
+            live: chosen.then(|| self.stamp.clone()),
+            owner_synced: true,
+        })
+    }
+}
+
+/// Copy the runner's store in `from` to the new computer's folder `to`, as its backup.
+pub(crate) fn back_up_store(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    rusqlite::Connection::open(from.join("store.db"))
+        .unwrap()
+        .execute("VACUUM INTO ?1", [to.join("store.db").to_str().unwrap()])
+        .unwrap();
+}
+
+/// Everything `session.read` serves of the chat: each message with its number and its id.
+pub(crate) async fn whole_chat(
+    runner: &Arc<Runner>,
+    binding: &crate::runner::Binding,
+) -> Vec<Value> {
+    let read = json!({"method":"session.read", "params":{"from_ordinal":1, "limit":200}});
+    let read = read.to_string();
+    let page = Box::pin(runner.dispatch(binding, read.as_bytes()));
+    let page: Value = serde_json::from_str(&page.await.unwrap()).unwrap();
+    let kept = |entry: &Value| json!({"ordinal": entry["ordinal"], "mid": entry["mid"], "message": entry["message"]});
+    let messages = page["messages"].as_array().unwrap();
+    messages.iter().map(kept).collect()
+}
+
+/// What another computer than the chat's own brings the chat back with.
+#[derive(Clone, Default)]
+pub(crate) struct NewComputer {
+    pub opencode2: Option<Arc<dyn ImportHost>>,
+    pub journals: Option<Arc<dyn super::journal::ChatFolders>>,
+}
+
+/// `runner` is a new computer's, over the store in the backup of a computer whose user had
+/// another home folder. The chat waits for its folder, which was `old_folder`; then the folder
+/// of `binding` is chosen, and the chat comes back by itself. No run starts for it.
+pub(crate) async fn comes_back_on_another_computer(
+    runner: &Arc<Runner>,
+    binding: &crate::runner::Binding,
+    door: &Arc<StandInDoor>,
+    new: &NewComputer,
+    old_folder: &str,
+) {
+    let reference = binding.session_ref().unwrap();
+    let daemon = Arc::new(ChosenFolder {
+        stamp: binding.stamp.clone().unwrap(),
+        chosen: Default::default(),
+    });
+    let folder = daemon.stamp.workdir.clone().unwrap();
+    assert!(!std::path::Path::new(old_folder).exists());
+    runner.daemon_upgrade.scopes.ask_through(daemon.clone());
+    let store = runner.move_store_for_test();
+    let runs = || -> i64 {
+        let count = |conn: &rusqlite::Connection| {
+            conn.query_row("SELECT count(*) FROM harness_runner_run", [], |row| {
+                row.get(0)
+            })
+        };
+        store.with_read(count).unwrap()
+    };
+    let before = runs();
+    door.keep_only_in_cloud(&reference);
+    let reads = door.calls("session.read");
+    assert!(super::bring_back::prepare(&store, true).unwrap());
+    runner.close_returning_for_test();
+    let restorer = Restorer::new(store.clone(), door.clone(), runner, new.opencode2.clone())
+        .unwrap()
+        .with_journals(new.journals.clone())
+        .with_move_cursors(store.clone())
+        .unwrap();
+    let service = super::bring_back::Service::start(
+        store.clone(),
+        door.clone(),
+        Arc::new(NoAgents),
+        Arc::new(restorer),
+        runner,
+    );
+    let ask = || async {
+        let read = json!({"method":"session.read", "params":{}}).to_string();
+        Box::pin(runner.dispatch(binding, read.as_bytes())).await
+    };
+    let waits = async {
+        loop {
+            let refused = ask().await.expect_err("the chat has no folder yet");
+            assert_eq!(refused.code, "session_restoring");
+            let detail = refused.detail.unwrap();
+            if detail["reason"] == "needs_folder" {
+                assert_eq!(detail["folder"], old_folder);
+                return;
+            }
+            assert_eq!(detail["reason"], "restoring", "{detail}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), waits)
+        .await
+        .expect("the chat never waited for its folder");
+    assert_eq!(door.calls("session.read"), reads, "nothing is downloaded");
+
+    let chosen = &daemon.chosen;
+    chosen.store(true, std::sync::atomic::Ordering::SeqCst);
+    let back = async {
+        while ask().await.is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await
+        }
+    };
+    if tokio::time::timeout(Duration::from_secs(120), back)
+        .await
+        .is_err()
+    {
+        panic!("not back: {:?}", service.status.lock().unwrap());
+    }
+    let record = runner.session(&reference).unwrap().unwrap();
+    assert_eq!(record.project_root, folder);
+    assert_eq!(record.launch.project_root, folder);
+    assert_eq!(runs(), before, "no run starts for what came with the chat");
+    assert!(!std::path::Path::new(old_folder).exists());
+}
+
+/// The chat's entry in the list `manifest` of what is billed.
+pub(crate) fn billed(manifest: &std::path::Path, reference: &str) -> Option<Value> {
+    let document: Value = serde_json::from_slice(&std::fs::read(manifest).ok()?).unwrap();
+    let mut entries = document["roots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|root| {
+            let shared = root["sessions"].as_array().into_iter().flatten();
+            shared.chain([root])
+        });
+    entries
+        .find(|entry| entry["session_ref"] == reference)
+        .cloned()
+}

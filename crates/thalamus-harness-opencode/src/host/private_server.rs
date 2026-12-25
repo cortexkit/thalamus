@@ -243,4 +243,30 @@ mod tests {
         read_port(Output(io::Cursor::new(text.into()), ended.clone()), &found);
         assert_eq!((found.get(), ended.get()), (Some(&4000), Some(&length)));
     }
+
+    /// Whatever the server started is in its job and ends with it.
+    #[cfg(windows)]
+    #[test]
+    fn nothing_of_the_server_is_left_after_a_stop() {
+        use io::BufRead;
+        let root = std::env::var_os("SystemRoot").unwrap();
+        let shell =
+            std::path::Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let mut command = Command::new(shell);
+        command
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg("[Console]::WriteLine('ready'); Start-Sleep 120");
+        let (output, input) = io::pipe().unwrap();
+        let mut child = Child::spawn(command, HostEnvironment::Inherit, input).unwrap();
+        let identity = child.0.identity().clone();
+        let mut output = io::BufReader::new(output);
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        assert_eq!(line.trim_end(), "ready");
+        assert!(child.exited().unwrap().is_none());
+        child.stop(Duration::ZERO).unwrap();
+        assert!(thalamus_harness::process_identity::proven_gone(&identity));
+        // The output ends only when no process holds it any more.
+        assert_eq!(output.read_line(&mut line).unwrap(), 0);
+    }
 }

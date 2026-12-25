@@ -6,6 +6,7 @@
 //! `sealed_history.release_part` deletes the part with every session whose messages it holds.
 
 use super::{border, calls, foreign, state, unavailable, waiting, Intent, Refusal, Runner};
+use crate::agent_data::{cuts, parts};
 use crate::runner::{
     store::{closed_parts, sealed_moves},
     SessionRecord,
@@ -19,7 +20,7 @@ use cortexkit_role_llm_runner::{
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 use subc_protocol::Principal;
-use thalamus_harness_archive::HARNESSES;
+use thalamus_harness_archive::{locator_address, HARNESSES};
 
 /// What a session still answers after the chat has left it. `session.release` is decided by
 /// the sealed parts instead.
@@ -163,8 +164,16 @@ impl Runner {
             .await;
         // Read again: a chat can't take up the part once its sessions' gates are held.
         self.check_part_unused(caller, name, locator)?;
+        // Nor can a move to or from another computer, once this turn is given.
+        let _turn = locator_address(locator)
+            .and_then(|address| self.store.cuts.parts.enter(address))
+            .ok_or_else(in_use)?;
         for session in &sessions {
-            self.release_left(session).await?;
+            // The copy of a chat that lives on another computer stays: the chat comes back to
+            // it. Only its place in the part goes.
+            if !self.store.cuts.gate.closed(session) {
+                self.release_left(session).await?;
+            }
         }
         files.remove(name).await.map_err(unavailable)?;
         let (released, now) = (answer(true)?, self.now());
@@ -175,12 +184,17 @@ impl Runner {
                 let store = self.store.reading(tx, "");
                 for session in store.closed_part_sessions(name)? {
                     let forget = || self.store.reading(tx, &session).drop_closed_part(name);
+                    if cuts::is_closed(tx, &session)? {
+                        cuts::past_closed_fence(tx, &session, forget)?;
+                        continue;
+                    }
                     match state::release_cut(tx, &session)? {
                         Some(_) => state::retiring_source(tx, &session, forget)?,
                         None => forget()?,
                     }
                 }
                 store.drop_closed_part(name)?;
+                parts::forget_arrived(tx, Some(&parts::container(locator)), None)?;
                 asked.answered(tx, &released, now)
             })
             .map_err(unavailable)?;
@@ -188,7 +202,7 @@ impl Runner {
     }
 
     /// Refuse to delete part `name`, at `locator`, unless the chat left every session it holds
-    /// messages of, `caller` owns them, and no chat reads it.
+    /// messages of or moved away with it, `caller` owns them, and no chat reads it.
     fn check_part_unused(
         &self,
         caller: &Principal,
@@ -197,8 +211,20 @@ impl Runner {
     ) -> Result<(), Refusal> {
         self.store.snapshot("", |tx| {
             let mut used = tx.closed_part_is_earlier(locator)?;
+            // A part from another computer can be here before the session that writes it, or
+            // without any session of its own.
+            if let Some(arrived) = parts::arrived_last(tx.tx, &parts::container(locator))? {
+                used |= arrived.awaits_writer;
+                let module_id = arrived.header.owner;
+                let owner = Principal::Reserved { module_id };
+                if !crate::module_identity::same_principal(caller, &owner) {
+                    return Ok(Err(calls::not_permitted()));
+                }
+            }
             for session in tx.closed_part_sessions(name)? {
-                used |= !sealed_moves::at_source(tx.tx, &session)?.is_some_and(|found| found.left);
+                let left =
+                    sealed_moves::at_source(tx.tx, &session)?.is_some_and(|found| found.left);
+                used |= !left && !cuts::is_closed(tx.tx, &session)?;
                 let owned = self
                     .store
                     .reading(tx.tx, &session)
@@ -210,14 +236,7 @@ impl Runner {
                     return Ok(Err(calls::not_permitted()));
                 }
             }
-            Ok(if used {
-                Err(calls::refusal(
-                    SealedHistoryRefusal::sealed_part_in_use(),
-                    "a chat still uses the sealed part",
-                ))
-            } else {
-                Ok(())
-            })
+            Ok(if used { Err(in_use()) } else { Ok(()) })
         })?
     }
 
@@ -246,6 +265,13 @@ impl Runner {
         }
         Ok(())
     }
+}
+
+fn in_use() -> Refusal {
+    calls::refusal(
+        SealedHistoryRefusal::sealed_part_in_use(),
+        "a chat still uses the sealed part",
+    )
 }
 
 /// Give the staged destination of `intent` its place in the chat's sealed parts: the parts

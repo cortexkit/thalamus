@@ -2051,6 +2051,7 @@ async fn start_real_pi_binary(
             token_variable: String::new(),
             token_fd_variable: Some("THALAMUS_HOLDER_TOKEN_FD".into()),
             withhold_token: false,
+            model_list: None,
         }),
         rpc: true,
         ..Default::default()
@@ -4482,6 +4483,10 @@ pub(crate) fn subscribe_pre_user(f: &Fixture, mc: &Arc<crate::runner::test_provi
     crate::runner::test_providers::attach_to_runner(&f.endpoint.runner, &f.store, mc);
 }
 
+/// How many `transient` refusals [`call_as`] has got in this process.
+pub(crate) static REFUSED_FOR_NOW: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Calls `method` as `binding`. A `transient` refusal (the session changed while the
 /// runner waited on its host) is asked again, as a caller does; every other answer is
 /// returned.
@@ -4497,6 +4502,7 @@ pub(crate) async fn call_as(
         match runner.dispatch(binding, &body).await {
             Err(refusal) if refusal.code == "transient" && attempts < 20 => {
                 attempts += 1;
+                REFUSED_FOR_NOW.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             answer => return answer.map(|reply| serde_json::from_str(&reply).unwrap()),
@@ -4766,9 +4772,6 @@ pub(crate) async fn went_out(
             "the send never went out: {reply}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
-        // A message that found Pi's state still unread goes out at the module's next look. The
-        // module's watcher takes it once a second, and most of these tests run without one.
-        runner.sweep().await;
     }
 }
 
