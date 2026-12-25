@@ -415,7 +415,8 @@ fn files(folder: &Path) -> BTreeMap<String, Vec<u8>> {
                 .unwrap()
                 .to_str()
                 .unwrap()
-                .to_owned();
+                // As the module names them, on Windows too.
+                .replace('\\', "/");
             if name.starts_with("leases") || name.contains("floor") {
                 continue;
             }

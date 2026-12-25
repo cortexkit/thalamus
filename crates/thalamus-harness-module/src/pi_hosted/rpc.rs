@@ -173,7 +173,7 @@ pub(crate) struct ModelRevision {
 }
 
 impl ModelRevision {
-    /// The revision Pi last announced a list for. A Pi without the key plugin never says that
+    /// The revision Pi last announced a list for. A Pi without claustrum-auth never says that
     /// its list is complete, so there a change that Pi learned counts. If the plugin does
     /// start after that, its Pending notice comes before Pi's next answer and takes it back.
     pub(crate) fn ready_generation(self) -> Option<u64> {
@@ -1010,7 +1010,7 @@ impl PiRpc {
         });
     }
 
-    /// Pi learned other models. While the key plugin still discovers its own, nothing is
+    /// Pi learned other models. While claustrum-auth still discovers its own, nothing is
     /// read: its Ready follows, and the list read then has these models too.
     fn models_learned(&self) {
         let mut observed = self.observed.lock().unwrap();

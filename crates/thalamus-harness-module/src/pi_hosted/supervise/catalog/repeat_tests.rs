@@ -364,4 +364,17 @@ async fn real_pi_started_for_its_list_offers_a_model_released_after_it() {
     let found = ids(found.unwrap());
     assert!(found.contains(&later), "{found:?}");
     assert!(offline.iter().all(|id| found.contains(id)), "{found:?}");
+
+    // Behind a firewall that drops the requests, Pi still lists what it has, in time.
+    std::fs::remove_file(agent.join("models-store.json")).unwrap();
+    std::fs::remove_file(online.join("asked")).unwrap();
+    settings
+        .hosted
+        .env
+        .insert("ONLINE_MODELS_SILENT".into(), "1".into());
+    let started = std::time::Instant::now();
+    let silent = one_shot(&settings, &settings.hosted, None, &mut stop).await;
+    assert_eq!(ids(silent.unwrap()), offline);
+    assert!(online.join("asked").exists());
+    eprintln!("listed after {:?}", started.elapsed());
 }

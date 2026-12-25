@@ -709,7 +709,7 @@ async fn a_forks_cut_result_is_saved_for_the_identity_of_its_route() {
             panic!("{files:?}");
         };
         assert!(
-            ran.contains(path.to_str().unwrap()),
+            ran.contains(json!(path).to_string().trim_matches('"')),
             "the note names no file"
         );
         assert_eq!(std::fs::read_to_string(path).unwrap(), long);

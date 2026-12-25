@@ -13,6 +13,12 @@ globalThis.fetch = async (input, init) => {
   if (url.hostname === "127.0.0.1") return fetchFromNetwork(input, init);
   appendFileSync(join(folder, "asked"), `${process.pid} ${url.href}\n`);
   const provider = /^\/api\/models\/providers\/([^/]+)$/.exec(url.pathname)?.[1];
+  if (process.env.ONLINE_MODELS_SILENT) {
+    // A network that swallows every request: no answer and no error, and no open socket that
+    // would keep Pi running.
+    const { signal } = init ?? {};
+    return new Promise((_resolve, reject) => signal?.addEventListener("abort", () => reject(signal.reason)));
+  }
   if (url.origin !== "https://pi.dev" || !provider) throw new Error(`This test does not contact ${url.origin}`);
   while (!listOnly && !existsSync(join(folder, "online"))) await new Promise((resolve) => setTimeout(resolve, 20));
   const list = join(folder, `${provider}.json`);
