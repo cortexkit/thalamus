@@ -1463,6 +1463,7 @@ fn plugin_link() -> thalamus_holder::plugin::PluginLink {
         token_variable: String::new(),
         token_fd_variable: Some(HOLDER_TOKEN_FD_ENV.into()),
         withhold_token: false,
+        model_list: None,
     }
 }
 

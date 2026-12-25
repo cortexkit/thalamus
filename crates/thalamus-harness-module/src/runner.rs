@@ -90,6 +90,8 @@ pub(crate) mod tests_pre_tool_real;
 #[cfg(test)]
 pub(crate) mod tests_ride_receipt;
 #[cfg(test)]
+pub(crate) mod tests_saved_output_real;
+#[cfg(test)]
 mod tests_server_fallback;
 
 pub mod export {

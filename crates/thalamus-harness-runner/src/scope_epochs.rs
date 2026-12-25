@@ -73,7 +73,8 @@ pub enum NoAnswer {
 pub struct Described {
     /// The scope's stamp at its live epoch, or `None` while no epoch is live.
     pub live: Option<ScopeStamp>,
-    /// Whether the scope's owner has registered its scopes since the daemon started.
+    /// Whether the scope's owner has registered its scopes since the daemon started, or never
+    /// will because the daemon's settings don't name it.
     pub owner_synced: bool,
 }
 

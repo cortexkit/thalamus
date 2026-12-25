@@ -1287,6 +1287,25 @@ impl Tx<'_> {
             .optional()
     }
 
+    /// Whether the run that the session's host runs now was asked to stop: its newest active
+    /// run, or, while none is active yet, one that was stopped once the host had its prompt.
+    /// It reads only the session's few live runs through their own index, and never the
+    /// session's large record, because every new tool call asks it.
+    pub(crate) fn current_run_stopping(&self) -> rusqlite::Result<bool> {
+        self.tx
+            .prepare_cached(
+                "SELECT COALESCE(json_extract(summary,'$.cancel_requested'),0)
+                 FROM harness_runner_run INDEXED BY harness_runner_live_run
+                 WHERE session_ref=?1 AND json_extract(summary,'$.state') IN ('active','pending')
+                   AND (json_extract(summary,'$.state')='active'
+                        OR json_extract(summary,'$.cancel_requested')=1)
+                 ORDER BY json_extract(summary,'$.state')='active' DESC, seq DESC LIMIT 1",
+            )?
+            .query_row([self.session_ref], |row| row.get(0))
+            .optional()
+            .map(Option::unwrap_or_default)
+    }
+
     /// [`Self::live_sends`] narrowed to `send_ids`, in the same order: for a caller that
     /// needs only a few sends, which decodes none of the others.
     pub(crate) fn live_sends_among<T: DeserializeOwned>(

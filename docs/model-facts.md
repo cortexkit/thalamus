@@ -84,7 +84,7 @@ and catalog changes are frequent. A running OpenCode 2 server or Pi head that
 Thalamus keeps running keeps the files it started with, which stay in place, and
 takes the newest ones at its next launch. A Pi process started for a send stops
 when idle and starts with the new files on its next use. The newest files are
-kept. A superseded version gets a seven-day grace period before cleanup and
+kept. A superseded version gets one day before cleanup and
 stays in place longer if a live holder still names it. A module restart can
 adopt a host whose only launch difference is the newer facts, provided its
 launch recorded the paths it used. Hosts from older builds without that record
@@ -115,7 +115,9 @@ not part of the launch digest.
 - **What it remembers.** The last object seen is kept in `model-facts/trust.json`. After a
   withdrawal, only a `verified` file or status answer allows requests again, never a missing
   file or a restart.
-- **Launches.** A program gets the newest saved facts of the current trust period. If only
+- **Launches.** A program gets the newest saved facts of the current trust period. The first
+  launch after Thalamus starts gives the first read of the catalog up to five seconds, because
+  the saved facts can come from an earlier version that wrote less of a new model. If only
   others are saved, Thalamus reads the catalog first, for up to five seconds, and launches
   nothing if that fails (`model_list_refresh_failed`). Nothing is launched while the catalog
   is withdrawn. Before a first release (`first_release_pending`), programs start without facts.

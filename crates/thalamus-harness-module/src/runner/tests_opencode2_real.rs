@@ -36,6 +36,7 @@ mod host_update_drain;
 pub(crate) mod installed;
 mod length_refusal;
 pub(crate) mod live_join;
+mod live_models;
 mod load;
 mod long_session_cost;
 mod marker_after_cut_reply;
@@ -2976,6 +2977,7 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
         "held_calls",
         "run_awaits",
         "held_release",
+        "scope_end_wait",
     ] {
         assert!(
             capabilities.iter().any(|c| c == declared),
