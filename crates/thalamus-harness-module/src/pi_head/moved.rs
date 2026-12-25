@@ -1,5 +1,6 @@
-//! What a chat that moves to Pi needs from the Pi host before a Pi runs for it: the limits of
-//! the model it goes on with, and the certainty that nobody writes its journal any more.
+//! What a chat needs from the Pi host while no Pi runs for it. A chat that moves to Pi needs the
+//! limits of the model it goes on with, and the certainty that nobody writes its journal any
+//! more. One whose Pi has stopped needs to know which models it can change to.
 
 use super::PiHeadHost;
 use crate::{
@@ -9,22 +10,27 @@ use crate::{
 use serde_json::{json, Value};
 use std::sync::Mutex;
 
-/// The models Pi last listed for this deployment, with their limits. `None` until the catalog
-/// was read once.
+/// The models Pi last listed for this deployment, with their limits and wire APIs. `None` until
+/// the catalog was read once.
 #[derive(Default)]
 pub(super) struct Catalog(Mutex<Option<Vec<Value>>>);
 
 impl PiHeadHost {
-    /// Keep the limits of the models in Pi's own list `rows`.
+    /// Keep what a chat without a Pi needs of the models in Pi's own list `rows`.
     pub(crate) fn note_catalog(&self, rows: &[Value]) {
-        let limits = rows
+        let kept = rows
             .iter()
             .map(|row| {
-                json!({"provider": row["provider"], "id": row["id"],
+                json!({"provider": row["provider"], "id": row["id"], "api": row["api"],
                     "contextWindow": row["contextWindow"], "maxTokens": row["maxTokens"]})
             })
             .collect();
-        *self.catalog.0.lock().unwrap() = Some(limits);
+        *self.catalog.0.lock().unwrap() = Some(kept);
+    }
+
+    /// The route of `model` by the kept list. `None` says only that the list doesn't have it.
+    pub(super) fn catalog_route(&self, model: &OpenModel) -> Option<String> {
+        super::pi_model_route(self.catalog.0.lock().unwrap().as_deref()?, model)
     }
 
     /// The context window and output limit of `model`, `None` when Pi lists no such model or

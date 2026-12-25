@@ -29,7 +29,7 @@ A map of the repository, where new code belongs, and the checks a change must pa
 | `thalamus-harness-support` | Shared module support: management types, principal normalization, absence handling, private-file helpers, SQLite integer conversions, module identity, module ID, common error and clock. |
 | `thalamus-harness-opencode` | Prepares private OpenCode 2 servers for their holders and checks readiness (`host`); provides the OpenCode 2 API client (`v2`, over the loopback client in `http`). |
 | `thalamus-harness-pi` | Prepares Pi launches for holders and provides the read-only session journal reader (`content`). The module owns the hosted Pi RPC client. |
-| `thalamus-high-water` | `store.high-water`: detects an older store put back in place and keeps never-reused numbers unused; also the shared `restore-install` command. |
+| `thalamus-high-water` | `store.high-water`: detects an older store put back in place and keeps never-reused numbers unused; also the shared `restore` and `restore-install` commands. |
 | `thalamus-host-supervisor` | The supervisor the module re-executes itself as to launch and own a host process, and the executable pin that keeps host launches working after a deploy replaces the binary. |
 
 Inside `crates/thalamus-harness-runner/src/` (host-neutral code) and
@@ -53,7 +53,7 @@ shared area, under the same folder name):
 | `agent_streams.rs`, `agent_streams/` | Per-agent chat history streams to Engram's session-door: the frame format, the OpenCode 2 record and Pi/Claude Code file producers, the durable cursor, pacing, and the `agent_streams.restore` operation. |
 | `agent_data.rs`, `agent_data/`, `runner/agent_data.rs`, `wire/agent_data.rs` | The agent-data move participant (`agent-data/v1`, archives included), served to Entorhinal only. It freezes source writes, exports a runner snapshot with the native stream, and verifies and stages incoming cuts for OpenCode 2, hosted Pi and Claude Code. |
 | `runner_snapshot.rs`, `runner_snapshot/` | Portable snapshots of runner rows: history indexes, numbering and display state, and staging those rows for receiver admission. Separate from native conversation history. |
-| `high_water.rs`, `removals.rs`, `restore_install.rs`, `engram_catalog.rs` | Restore detection, the removals journal, `restore-install` and the backup catalog. |
+| `high_water.rs`, `removals.rs`, `restore_install.rs`, `engram_catalog.rs` | Restore detection, the removals journal, `restore`, `restore-install` and the backup catalog. |
 | `moved_view.rs`, `moved_rows.rs`, `session_rows.rs`, `move_sessions.rs` | Offline commands that help move a session onto the runner; `install-moved-rows` places a moved session's rows file, which the OpenCode 2 driver takes in instead of listing the session (`opencode2/driver/moved.rs`); `move-sessions` copies sessions another runner hosted into this module's store. |
 | `claude_code.rs`, `claude_code/` | The Claude Code host: one process per session, including native Windows launches; the session-file reader (`content.rs`), fork adapter (`fork.rs`), loopback gateway, Model Context Protocol server for plan tools, and billing roots. |
 | `antigravity/` | The Antigravity host: one agent process per session over the Agent Client Protocol, the loopback gateway that renders and forwards its model requests, plan tools over MCP, and the reader of its step journal, with the saved copy of steps the agent empties (`history/kept.rs`). |
