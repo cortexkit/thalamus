@@ -21,6 +21,8 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 const FILE_MOVE_CUT: &str = "3ca04221932c46e1bddce3c22c15ad97";
+/// The cut of a chat's second move. The store still knows the first one.
+const ONWARD_MOVE_CUT: &str = "3ca04221932c46e1bddce3c22c15ad98";
 
 pub(crate) const MOVE_RIDE: &str = "Clock note that moved with its tool result.";
 
@@ -145,6 +147,7 @@ pub(crate) struct StreamMove {
     reference: String,
     name: Option<String>,
     kind: &'static str,
+    move_cut: &'static str,
     format: String,
     takeover: Arc<Takeover>,
     producer: Option<super::producer::Producer>,
@@ -257,7 +260,7 @@ impl StreamMove {
         let mut params =
             serde_json::json!({"cutId":cut,"refs":[{"ref_kind":self.kind,"ref":self.wire_ref()}]});
         if !self.rebuild && method != "agent_data.diverged" {
-            params["sourceCutId"] = serde_json::json!(FILE_MOVE_CUT);
+            params["sourceCutId"] = serde_json::json!(self.move_cut);
         }
         cortexkit_role_agent_data::request::Request::decode(method, &params).unwrap()
     }
@@ -283,7 +286,7 @@ impl StreamMove {
     }
 
     pub(crate) fn request(&self, operation: &str) -> cortexkit_role_agent_data::request::Request {
-        self.request_at(operation, FILE_MOVE_CUT)
+        self.request_at(operation, self.move_cut)
     }
 
     pub(crate) fn request_at(
@@ -300,7 +303,7 @@ impl StreamMove {
         &self,
         archive: Option<&str>,
     ) -> cortexkit_role_agent_data::request::Request {
-        let mut params = serde_json::json!({"cutId":FILE_MOVE_CUT,
+        let mut params = serde_json::json!({"cutId":self.move_cut,
             "refs":[{"ref_kind":self.kind,"ref":self.wire_ref()}]});
         if let Some(archive) = archive {
             params["archive"] = serde_json::json!(archive);
@@ -591,14 +594,41 @@ impl StreamMove {
         hosts: Arc<dyn Hosts>,
         rebuild: bool,
     ) -> Self {
-        let takeover = Takeover::new();
+        let first = (Takeover::new(), FILE_MOVE_CUT);
+        Self::export_cut(source, reference, name, kind, hosts, rebuild, first).await
+    }
+
+    /// Move a chat on whose computer brought it back from the backup. Its stream in `door` goes
+    /// on where the lost computer left it.
+    pub(crate) async fn export_restored(
+        source: &Arc<Runner>,
+        reference: &str,
+        kind: &'static str,
+        door: Arc<StandInDoor>,
+    ) -> Self {
+        let hosts = Arc::new(FileHosts("unknown".into()));
+        let onward = (Takeover::over(door), ONWARD_MOVE_CUT);
+        Self::export_cut(source, reference, None, kind, hosts, true, onward).await
+    }
+
+    async fn export_cut(
+        source: &Arc<Runner>,
+        reference: &str,
+        name: Option<&str>,
+        kind: &'static str,
+        hosts: Arc<dyn Hosts>,
+        rebuild: bool,
+        (takeover, move_cut): (Arc<Takeover>, &'static str),
+    ) -> Self {
         let parts = Parts {
             store: source.move_store_for_test(),
             door: takeover.route(false),
             heads: Listed::new(source, &[reference]),
             hosts,
             pacing: Pacing::default(),
-            restored: false,
+            // The module tells its producer so after a restore, which then compares its
+            // cursors with the streams.
+            restored: move_cut == ONWARD_MOVE_CUT,
             naming: ContainerNaming::SessionRef,
             stops: Arc::new(|_| {}),
         };
@@ -617,6 +647,7 @@ impl StreamMove {
             reference: reference.to_owned(),
             name: name.map(str::to_owned),
             kind,
+            move_cut,
             format: String::new(),
             takeover,
             producer: Some(producer),
@@ -646,7 +677,7 @@ impl StreamMove {
         // the same end without writing.
         moved.end = prepare["items"][0]["endOffset"].as_u64().unwrap();
         moved.format = prepare["items"][0]["format"].as_str().unwrap().to_owned();
-        moved.takeover.seal(FILE_MOVE_CUT, reference, moved.end);
+        moved.takeover.seal(move_cut, reference, moved.end);
         let export = samples
             .call(source, moved.request("agent_data.export"), "export")
             .await

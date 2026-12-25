@@ -704,7 +704,11 @@ async fn comes_back_elsewhere(moved: bool) {
     advance_mock_ids(&new, &[&next]).await;
     let last = bound(&next);
     let kind = "claude-code-session";
-    let cut = StreamMove::export(&new.runner, &reference, None, kind, true).await;
+    let lost = door.stream(&reference);
+    let cut = StreamMove::export_restored(&new.runner, &reference, kind, door.clone()).await;
+    let went_on = door.stream(&reference);
+    assert_eq!(went_on.0, lost.0);
+    assert!(went_on.1.len() > lost.1.len() && went_on.1.starts_with(&lost.1));
     let whole = std::fs::read(file).unwrap();
     let folder = last.project_root().unwrap();
     let place = target(&next, folder, session);
