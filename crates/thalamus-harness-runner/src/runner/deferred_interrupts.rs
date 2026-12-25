@@ -31,17 +31,18 @@ impl Runner {
         Ok(pending)
     }
 
-    pub(super) fn stop_unknown_run(
+    /// The stop to keep for later when the held host that runs `run_id` is Unknown now.
+    /// `None` when the host can be stopped at once.
+    pub(super) fn stop_for_unknown_host(
         &self,
-        reference: &str,
         session: &SessionRecord,
-        run: &mut RunRecord,
-    ) -> Result<bool, Refusal> {
+        run_id: &str,
+    ) -> Result<Option<Intent>, Refusal> {
         let target = self.host_for(session)?;
         if !target.holder_managed(session.content.as_ref())
             || target.held_classification(&session.key) == host::HeldClassification::Attached
         {
-            return Ok(false);
+            return Ok(None);
         }
         let expected_host = target
             .held_identity(session.content.as_ref())
@@ -50,12 +51,23 @@ impl Runner {
             .host
             .as_ref()
             .ok_or_else(recovery_reads::recovering)?;
-        let intent = Intent {
-            run_id: run.run_id.clone(),
+        Ok(Some(Intent {
+            run_id: run_id.to_owned(),
             native_session: native.id.0.clone(),
             expected_host,
             restore_epoch: self.store.epoch(),
             lineage: session.lineage.clone(),
+        }))
+    }
+
+    pub(super) fn stop_unknown_run(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        run: &mut RunRecord,
+    ) -> Result<bool, Refusal> {
+        let Some(intent) = self.stop_for_unknown_host(session, &run.run_id)? else {
+            return Ok(false);
         };
         run.cancel_requested = true;
         run.state = "interrupted".into();

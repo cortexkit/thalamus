@@ -217,6 +217,14 @@ fn mutate() -> Value {
     json!({"answer": "mutate", "input": rewritten(), "note": "uses the trash"})
 }
 
+/// The request for another call of the same step.
+pub(super) fn call(number: u32) -> Value {
+    let mut request = written();
+    request["call_id"] = json!(format!("call_{number}"));
+    request["call_key"] = json!(format!("msg_a/call_{number}"));
+    request
+}
+
 /// The arguments of every call in `page`, wherever its form keeps them.
 fn arguments_in(page: &Value, found: &mut Vec<Value>) {
     match page {
@@ -616,9 +624,9 @@ async fn cost(rig: &Rig) -> (usize, usize) {
     (profile.unwrap().read_calls(), STATEMENTS.get())
 }
 
-/// What one call of a plan without `pre_tool` costs the store. The numbers were taken on the
-/// build before the hooks were served.
-const COST_WITHOUT_HOOKS: (usize, usize) = (10, 33);
+/// What one call of a plan without `pre_tool` costs the store: the call's own statements, and one
+/// for each of the four write fences that its rows pass. Hooks that the plan lacks add none.
+const COST_WITHOUT_HOOKS: (usize, usize) = (10, 33 + 4);
 
 #[tokio::test]
 async fn a_plan_without_these_hooks_costs_no_request_and_no_store_access_more() {

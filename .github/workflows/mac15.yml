@@ -1,0 +1,26 @@
+name: The program's own tests on macOS 15
+# Not for main.
+on:
+  push:
+    branches: ['mac15-*']
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+jobs:
+  mac15:
+    runs-on: macos-15
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: Tests that start the built program
+        shell: bash {0}
+        run: |
+          bad=0
+          cargo test --locked -p thalamus-harness-module --test cli --test managed_settings_commands --test runner_crash_hooks --no-fail-fast || bad=1
+          cargo test --locked -p thalamus-harness-module --lib -- holder_launch::tests || bad=1
+          cargo test --locked -p thalamus-harness-runner --lib -- window_writer_cost || bad=1
+          exit $bad

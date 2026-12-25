@@ -7,6 +7,9 @@
 //! module's own wiring ([`super::open_for_hosts`]); the only stand-in is the vault behind
 //! it.
 
+#[cfg(target_os = "linux")]
+mod logins;
+
 use super::stand_in::{self, StandIn};
 use super::vault::Service;
 use serde_json::{json, Value};
@@ -449,10 +452,10 @@ pub(crate) async fn relayed_host(
     (host, relay, vault)
 }
 
-/// The logins the module runs before the shared server starts (`opencode auth login`) load
-/// the auth plugins without the Thalamus plugin, which needs the module's link. With the
-/// relay on they load the vault accessor plugin first, so a login method that reaches the
-/// vault lists its share through the relay, succeeds, and is recorded in the server's
+/// The logins the module runs before the shared server starts use a server of their own. It
+/// loads the auth plugins without the Thalamus plugin, which needs the module's link. With
+/// the relay on it loads the vault accessor plugin first, so a login method that reaches the
+/// vault lists its share through the relay, succeeds, and is recorded in the shared server's
 /// folder as done. A missing method degrades module health until a later start can
 /// sign in with that method too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

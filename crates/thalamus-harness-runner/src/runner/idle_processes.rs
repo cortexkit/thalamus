@@ -43,7 +43,7 @@ fn fit(installed: Option<u64>) -> usize {
 }
 
 impl Runner {
-    fn idle_processes(&self) -> std::sync::MutexGuard<'_, IdleProcesses> {
+    pub(super) fn idle_processes(&self) -> std::sync::MutexGuard<'_, IdleProcesses> {
         self.idle_processes
             .lock()
             .unwrap_or_else(|p| p.into_inner())

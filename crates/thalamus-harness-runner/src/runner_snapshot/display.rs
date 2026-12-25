@@ -4,7 +4,7 @@ use super::{
 };
 use crate::runner::{
     reply_method::{self, Recorded, ReplyMethod},
-    store::records::SendFacts,
+    store::records::{SendFacts, CHANGED_BY},
 };
 use cortexkit_role_llm_runner::{message_marks::MessageMarks, rich_ui::RichUiStamp};
 
@@ -14,7 +14,7 @@ const DELIVERIES: &str = "SELECT COALESCE(json_extract(s.record,'$.sender'),json
         json_extract(s.record,'$.client_message_id'), json_extract(s.record,'$.marks'),
         json_extract(s.record,'$.send_id'), json_extract(d.receipt,'$.request.text'),
         json_extract(s.record,'$.delivered.as'), json_extract(d.receipt,'$.request.text_sha256'),
-        json_extract(d.receipt,'$.host_metadata.message_id'),
+        json_extract(s.record,'$.changed_by'),json_extract(d.receipt,'$.host_metadata.message_id'),
         json_extract(s.record,'$.ordered.template'), COALESCE(json_extract(s.record,'$.notice_maps'),0)
     FROM harness_runner_send s JOIN harness_delivery d ON d.id=json_extract(s.record,'$.delivery_id')
     WHERE s.session_ref=?1 AND json_type(d.receipt,'$.host_metadata.message_id')='text'";
@@ -25,7 +25,7 @@ const DELIVERIES_OF: &str = "SELECT COALESCE(json_extract(s.record,'$.sender'),j
         json_extract(s.record,'$.client_message_id'), json_extract(s.record,'$.marks'),
         json_extract(s.record,'$.send_id'), json_extract(d.receipt,'$.request.text'),
         json_extract(s.record,'$.delivered.as'), json_extract(d.receipt,'$.request.text_sha256'),
-        json_extract(d.receipt,'$.host_metadata.message_id'),
+        json_extract(s.record,'$.changed_by'),json_extract(d.receipt,'$.host_metadata.message_id'),
         json_extract(s.record,'$.ordered.template'), COALESCE(json_extract(s.record,'$.notice_maps'),0)
     FROM harness_delivery d INDEXED BY harness_delivery_message
     CROSS JOIN harness_runner_send s INDEXED BY harness_runner_send_delivery
@@ -46,8 +46,9 @@ fn delivery(row: &rusqlite::Row<'_>) -> rusqlite::Result<Delivery> {
                 .map(thalamus_harness::ledger::delivery_text_sha256)
         }),
         delivered_as: facts.delivered_as,
-        template: row.get(8)?,
-        notice_maps: row.get(9)?,
+        template: row.get(9)?,
+        notice_maps: row.get(10)?,
+        changed_by: facts.changed_by,
     })
 }
 
@@ -62,6 +63,26 @@ pub(crate) struct Delivery {
     pub delivered_as: Option<String>,
     pub template: Option<String>,
     pub notice_maps: bool,
+    /// The modules that replaced text of the message. Never stored with the others: a build
+    /// from before it would refuse the whole row. See [`Self::stored`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_by: Vec<String>,
+}
+
+impl Delivery {
+    /// The two display facts that say what `deliveries`, the sends of one message, tell a
+    /// reader: the sends, and the modules that changed the message, if any did.
+    pub(crate) fn stored(mut deliveries: Vec<Self>) -> (Vec<Self>, Vec<String>) {
+        let mut changed_by: Vec<String> = Vec::new();
+        for delivery in &mut deliveries {
+            for module in std::mem::take(&mut delivery.changed_by) {
+                if !changed_by.contains(&module) {
+                    changed_by.push(module);
+                }
+            }
+        }
+        (deliveries, changed_by)
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -82,7 +103,7 @@ pub(super) fn collect(tx: &Transaction<'_>, snapshot: &mut Snapshot) -> Result<(
         let mut rows = query.query([&snapshot.session_ref])?;
         while let Some(row) = rows.next()? {
             messages
-                .entry(row.get(7)?)
+                .entry(row.get(8)?)
                 .or_default()
                 .push(delivery(row)?);
         }
@@ -105,6 +126,11 @@ pub(super) fn collect(tx: &Transaction<'_>, snapshot: &mut Snapshot) -> Result<(
         }
     }
     for (mid, deliveries) in messages {
+        let (deliveries, changed_by) = Delivery::stored(deliveries);
+        if !changed_by.is_empty() {
+            let changed_by = serde_json::to_string(&changed_by)?;
+            facts.insert((CHANGED_BY.into(), mid.clone()), changed_by);
+        }
         facts.insert(("message".into(), mid), serde_json::to_string(&deliveries)?);
     }
     if matches!(
@@ -192,11 +218,11 @@ pub(crate) fn visit_translation(
         add(&kind, &id, value, false, false)?;
     }
 
-    let mut query = tx.prepare(&format!("{DELIVERIES} ORDER BY 8,d.rowid"))?;
+    let mut query = tx.prepare(&format!("{DELIVERIES} ORDER BY 9,d.rowid"))?;
     let mut rows = query.query([reference])?;
     let mut previous = String::new();
     while let Some(row) = rows.next()? {
-        let id: String = row.get(7)?;
+        let id: String = row.get(8)?;
         add(
             "message",
             &id,
@@ -375,6 +401,11 @@ pub(super) fn validate(snapshot: &Snapshot) -> Result<(), Error> {
                 }
                 "rich_ui" => {
                     serde_json::from_str::<RichUiStamp>(facts)?;
+                }
+                CHANGED_BY => {
+                    let modules: Vec<String> = serde_json::from_str(facts)?;
+                    cortexkit_role_llm_runner::hooked_message::check_changed_by(&modules)
+                        .map_err(invalid)?;
                 }
                 "cut_calls" => {
                     serde_json::from_str::<Vec<CutCall>>(facts)?;

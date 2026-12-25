@@ -548,7 +548,7 @@ async fn a_note_lands_once_and_every_later_request_lists_every_note_in_order() {
             delivered.r#ref.as_deref(),
             delivered.call_key.as_deref()
         ),
-        ("step", Some("toolu_1"), Some("s1/e1/toolu_1"))
+        ("step", Some("e2"), Some("s1/e1/toolu_1"))
     );
     assert!(
         landed.prompt.is_none(),
