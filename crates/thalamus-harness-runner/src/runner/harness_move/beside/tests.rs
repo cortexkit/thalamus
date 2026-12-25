@@ -178,6 +178,7 @@ fn only_the_first_piece_of_a_split_prompt_keeps_the_sends_keys() {
             delivered_as: None,
             template: None,
             notice_maps: true,
+            changed_by: Vec::new(),
         }]
     };
     let two = BTreeMap::from([
@@ -204,6 +205,52 @@ fn only_the_first_piece_of_a_split_prompt_keeps_the_sends_keys() {
         for facts in [first, further] {
             assert_eq!(facts["delivered_as"]["mode"], "idle_start");
             assert_eq!(facts["created_at"], 5);
+        }
+    }
+}
+
+/// Who changed a message goes with it. Of the texts of one message that came from two sends, only
+/// the one that was changed keeps the name. Where that isn't known, each says it.
+#[test]
+fn a_piece_of_a_split_prompt_names_who_changed_its_own_words() {
+    let source = message(
+        7,
+        "user",
+        json!([text("0"), text("1")]),
+        json!({"sender":"prefrontal-core","changed_by":["hide"],"created_at":5}),
+    );
+    let rows = [prompt("a", "words"), prompt("b", "words")];
+    let shares = [share(7, &[("0", "text")]), share(7, &[("1", "text")])];
+    let rows = Rows {
+        harness: OPENCODE2,
+        rows: &rows,
+        shares: &shares,
+    };
+    let send = |changed_by: &[&str]| {
+        vec![Delivery {
+            sender: Some("prefrontal-core".into()),
+            send_id: None,
+            client_message_id: None,
+            marks: MessageMarks::default(),
+            text_sha256: None,
+            delivered_as: None,
+            template: None,
+            notice_maps: false,
+            changed_by: changed_by.iter().map(|by| (*by).to_owned()).collect(),
+        }]
+    };
+    let two = |b: &[&str]| BTreeMap::from([("a".to_owned(), send(&[])), ("b".to_owned(), send(b))]);
+    let sources = sources(&[source]);
+    for (sends, expected) in [
+        (two(&["hide"]), [&[][..], &["hide"]]),
+        (two(&[]), [&["hide"], &["hide"]]),
+        (BTreeMap::new(), [&["hide"], &["hide"]]),
+    ] {
+        for (message, expected) in of(&rows, &sources, &sends).into_iter().zip(expected) {
+            let beside = message.beside.unwrap();
+            assert_eq!(beside.changed_by, expected, "{}", message.mid);
+            // A build from before the member still decodes the facts, which it takes whole.
+            assert!(beside.facts.changed_by.is_empty());
         }
     }
 }

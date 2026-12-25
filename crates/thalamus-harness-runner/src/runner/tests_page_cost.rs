@@ -1,4 +1,5 @@
-//! What a page of messages costs: the store is asked about the page, not about each message.
+//! What a page of messages costs: the store and the harness are asked about the page, not about
+//! each message.
 use super::*;
 use crate::runner::tests_sweep_cost::count_work_async;
 
@@ -28,4 +29,40 @@ async fn a_page_asks_the_store_for_all_its_sizes_at_once() {
         assert_eq!(page["messages"].as_array().unwrap().len(), 6, "{page}");
         assert_eq!(alone, 0, "{media}");
     }
+}
+
+/// A message with pictures is stored far larger than it is served. The first batch goes by the
+/// stored sizes and holds few of them; the rest came one by one, 300 requests for one page of a
+/// chat full of screenshots.
+#[tokio::test]
+async fn a_page_of_pictures_reads_its_bodies_in_few_batches() {
+    let f = fixture();
+    let reference = owner().session_ref().unwrap();
+    let picture = format!("data:image/png;base64,{}", "AAAA".repeat(8 * 1024));
+    for turn in 0..12 {
+        let mut request = send("look", &format!("turn-{turn}"));
+        if turn == 0 {
+            request["plan"] = worker_plan();
+        }
+        f.call(&owner(), "session.send", request).await.unwrap();
+        f.handover_finished(&reference).await;
+        f.observe(&reference).await;
+        let call = json!({"type": "tool", "id": format!("call_{turn}"), "name": "read",
+        "state": {"status": "completed", "input": {"filePath": "/x"}, "content": [
+            {"type": "text", "text": "ok"},
+            {"type": "file", "mime": "image/png", "uri": picture},
+        ]}});
+        let said = json!({"type": "text", "text": "seen"});
+        f.host.reply(&f.host.only(), json!([call, said]));
+        f.observe(&reference).await;
+    }
+    let params = json!({"limit": 50, "media": "media_refs", "max_bytes": 65_536});
+    let caller = owner();
+    let read = || f.call(&caller, "session.read", params.clone());
+    let (page, alone) = count_work_async("one message's body", read()).await;
+    assert_eq!(page.unwrap()["messages"].as_array().unwrap().len(), 24);
+    assert_eq!(alone, 0);
+    let (page, batches) = count_work_async("a batch of bodies", read()).await;
+    page.unwrap();
+    assert!(batches <= 3, "{batches} batches");
 }

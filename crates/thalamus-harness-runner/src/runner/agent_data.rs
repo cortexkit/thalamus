@@ -100,6 +100,40 @@ impl Runner {
         Ok(())
     }
 
+    /// Erase the records of a chat that waits for its data while another computer has it, for
+    /// the copy that a move brings. Unlike a closed copy it was never brought to rest: the
+    /// store was copied in the middle of its work, which the arriving copy has behind it.
+    pub(crate) fn drop_waiting_for_arrival<'a>(
+        &'a self,
+        tx: &'a rusqlite::Transaction<'a>,
+        key: &'a str,
+    ) -> rusqlite::Result<()> {
+        let runner = self.store.reading(tx, key);
+        let session = runner
+            .session::<SessionRecord>()?
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        if let Some(host) = &session.host {
+            runner.erase_held_inbox(&host.id.0)?;
+        }
+        self.drop_closed_for_rebuild(tx, key)?;
+        runner.end_forks_for_arrival()?;
+        // The check whether the agent was deleted, saved when an earlier stay of the chat on
+        // this computer ended. It would delete the backup of the chat that arrives.
+        tx.execute(
+            "DELETE FROM harness_runner_stream_discard WHERE session_ref=?1",
+            [key],
+        )?;
+        Ok(())
+    }
+
+    /// Drop what is kept in memory for the records that [`Self::drop_waiting_for_arrival`]
+    /// erased, once that is committed. From then on the chat no longer waits for its data.
+    pub(crate) fn finish_arrival(&self, key: &str) {
+        self.finish_return(key, true);
+        crate::routing::Relay::session_retired(&self.store, key);
+        self.returned(key);
+    }
+
     pub(crate) fn finish_return(&self, key: &str, rebuilt: bool) {
         self.store.returned(key, rebuilt);
         self.forget_display(key);
@@ -460,7 +494,11 @@ impl Runner {
                         // The copy that stayed here when the chat left takes no writes, so
                         // nothing in it is in use. The driver asks for it before it brings
                         // the chat back.
-                        if cuts.gate.closed(key) {
+                        // Nor in the record of a chat that another computer has and whose data
+                        // are missing here, whatever ran when the store was copied.
+                        if cuts.gate.closed(key)
+                            || agent_streams::bring_back::nothing_here(conn, key)?
+                        {
                             return Ok(BusyEntry::new(BusyState::Idle));
                         }
                         let (durable, run_id) = durable_reason(conn, key)?;
@@ -504,6 +542,18 @@ impl Runner {
                     };
                 }
                 let keys: Vec<_> = sessions.iter().map(|(key, _)| key.as_str()).collect();
+                for key in &keys {
+                    // A chat that changed its harness left its older messages in sealed
+                    // files. A cut doesn't carry those, so they would be missing where the
+                    // chat arrives.
+                    let closed = self.store.reading(tx, key).closed_session()?;
+                    if closed.is_some_and(|closed| closed.spans()) {
+                        return Ok(Err(export_refusal(
+                            SEALED_HISTORY_NOT_CARRIED,
+                            "This chat has switched its harness. Its older messages can't move to another computer yet.",
+                        )));
+                    }
+                }
                 if keys
                     .iter()
                     .copied()
@@ -959,6 +1009,9 @@ fn cover_refusal(reference: &Ref, error: agent_streams::door::DoorError) -> Erro
         data::unavailable(format!("{}: {}", error.code, error.message))
     }
 }
+
+/// Why a chat with messages in sealed files that only this computer holds doesn't move.
+const SEALED_HISTORY_NOT_CARRIED: &str = "sealed_history_not_carried";
 
 fn not_frozen(reference: &Ref) -> ErrorBody {
     ErrorBody::with_typed_detail(

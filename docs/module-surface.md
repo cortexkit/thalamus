@@ -140,6 +140,17 @@ because a chat goes on when the agent is updated. A chat of a newer release is r
 migration namespace tracks the store schema for move state. This service is separate
 from the offline `move-sessions` command and the operator's `restore-agents` command.
 
+A cut carries the messages that the chat's own harness holds. A chat that has changed its
+harness has its older messages only in sealed files, which a move doesn't carry yet, so
+`prepare` refuses it as `participant_failed` with the reason `sealed_history_not_carried`.
+Nothing is frozen then.
+
+A computer that was restored from its backup lists chats whose messages are missing there. A
+move may bring such a chat only while it is known to be in use on another computer: `busy`
+then answers `idle`, `diverged` answers `at_cut`, and `activate` erases the restored records
+in the transaction that takes in the arriving ones. From the first `import` until the move is
+activated or aborted, the chat isn't brought back from the backup.
+
 What travels of an Antigravity chat, in its backup and in a move, are the rows of the
 agent's own database, the pictures the agent stored beside it for a tool's result, the
 plan text the chat started with, and the description of the steps that the agent's program
@@ -429,6 +440,47 @@ health reports the relay unavailable. There is no direct-connection fallback.
 A socket's path can hold about 100 characters. If the data folder's path is longer, the
 socket lies in a private folder with a short path instead ([data folder](#22-data-folder)).
 If that isn't possible either, health says that the folder's path is too long.
+
+#### Proxy
+
+For each kind of connection the proxy is the one from `HTTPS_PROXY` or `HTTP_PROXY`, then the one
+from `ALL_PROXY`, then the one from macOS's or Windows's network settings (`cortexkit-tls`).
+Upper case comes before lower case. `NO_PROXY`, loopback, link-local and private addresses and
+`.local` names go direct, and so do the exceptions in the computer's settings for a proxy from
+there. HTTP, HTTPS and SOCKS5 proxies work, with a name and password from a variable. A script (PAC,
+automatic detection) isn't run, and NTLM isn't supported. A proxy that fails or whose address
+can't be used is never gone around.
+
+- **The module's own connections** (the gateways of Claude Code and Antigravity, the version list,
+  downloads) look it up for each new connection. The computer's settings are read again when the
+  last reading is older than 30 seconds. Neither program is told of the proxy.
+- **OpenCode 2 and Pi** get it as variables when they are started: `HTTPS_PROXY`, `HTTP_PROXY` and
+  `NO_PROXY`, each in upper case only. Without a proxy nothing is added or removed. What the host's
+  own `env` maps say about a proxy counts first.
+  - The address has a scheme, `socks5` for SOCKS, and an encoded name and password. One that can't
+    be used becomes `http://unusable-proxy-setting.invalid:80`, which leads nowhere.
+  - `NO_PROXY` is the variable's value plus `localhost`, `127.0.0.1` and `::1`, plus the hosts in the
+    host's provider settings (`baseURL`, `models.json`) that the module itself would reach
+    directly.
+  - OpenCode 2 can't use SOCKS. One from the computer's settings isn't handed to it, so it connects
+    directly; one from a variable is, and its chats fail.
+- **A changed proxy replaces OpenCode 2's servers and each Pi**, also one that was kept across a
+  module restart. The module compares what a host was started with to what a start now would give
+  it, at most every 15 seconds. A difference counts once it has been the same for 60 seconds, and
+  ends if the old settings come back before the replacement.
+  - The host is replaced at a moment when no turn runs on it. Until then no message waits for
+    that.
+  - Once a run ends without a connection (`proxy_*`, `tls_*`, a `provider.transport` without a
+    status, a Pi message that begins with `Connection error.`), the host is drained as for an
+    update, with `drain_max_minutes`. This drain goes on even if the old settings come back.
+  - The log names the host once for each difference, not the proxy.
+- **Nothing shows a proxy's name and password.** They stand in the host's environment alone, never
+  in a log line, an error, health, the launch digest or a holder's record. To notice a change after
+  a module restart, the module keeps a salted digest of the variables in the Credential Vault, in
+  the host's `relay.<host id>` value. A host that an older version started has none and counts as
+  unchanged until its next start.
+
+Run errors: [`proxy_unreachable`, `proxy_refused` and `proxy_wants_sign_in`](harness-llm-runner.md#a-connection-that-ends-at-a-certificate-or-a-proxy).
 
 ### 2.2 Data folder
 
@@ -819,6 +871,11 @@ request before doing any work. From a terminal or other plain connection:
 | `harness.install`, `harness.remove` | Ask: from a terminal the person must approve the prompt each time, at every level. CortexKit's own desktop and phone apps, which the daemon recognizes, may confirm it themselves. At Locked, the daemon refuses these operations from a terminal without prompting. |
 | `harness_move.translate`, `scenario.copy` | Routine: the daemon can approve without a prompt at Open. At Balanced and Locked, the person must approve the prompt. |
 
+`harness.status`, `harness.install` and `harness.remove` answer any program of the person on a
+management route without a scope. An app may name itself in its route's identity (`harness` and
+`session`). A route with a scope is a chat's, and is refused `caller_forbidden`, like another
+module's route.
+
 `harness.status` and `harness.install` also answer a paired phone that proved, on its
 connection, that it runs the released app. Subconscious stamps who opened a route and that
 proof (`peer-build/v1`), so nothing a phone sends counts for it. The person confirms an
@@ -977,8 +1034,17 @@ only read, and the copy is deleted. A chat of 30,000 messages takes about 20 sec
 OpenCode 1 before 1.2 kept its chats in JSON files. They aren't listed: a later OpenCode 1
 moves them into the database when it starts.
 
+Magic Context's plugin for OpenCode 1 set its marker on one of the person's own messages, and
+OpenCode 2 converts such a message into a compaction without the person's words. The import
+makes it the person's message again, from OpenCode 1's tables `message` and `part`, which a
+converted store still has. This holds for a chat of either kind of store, for the count in
+`import.list_sources`, and only for a compaction whose summary begins with
+`[Compacted by magic-context`. Text that OpenCode 1 had added to that message stays out.
+
 The [OpenCode 1 examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-opencode1-v1/)
-show a listing, each answer of a preparation, and the installed chat's list. See also the [converted-chat listing and install examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-converted-v3/),
+show a listing, each answer of a preparation, and the installed chat's list. A
+[second set](../crates/thalamus-harness-module/test-vectors/thalamus-import-opencode1-v2/) shows a
+chat with such a marked message. See also the [converted-chat listing and install examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-converted-v3/),
 the [v2.3 listing examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-samples-v2.3/)
 and [v2.2 recorded install, list and view examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-samples-v2.2/recorded/)
 for the approved request and reply shapes, captured from Thalamus's handlers. The

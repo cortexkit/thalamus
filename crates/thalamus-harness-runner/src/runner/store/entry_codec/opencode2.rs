@@ -339,6 +339,24 @@ impl EntryCodec for OpenCode2 {
             .collect()
     }
 
+    /// A tool item holds its call and, once it settled, the result.
+    fn held_results<'a>(&self, value: &'a Value) -> super::HeldResults<'a> {
+        super::HeldResults {
+            calls: content(value)
+                .iter()
+                .filter(|item| {
+                    item["type"] == "tool"
+                        && matches!(
+                            item["state"]["status"].as_str(),
+                            Some("completed" | "error")
+                        )
+                })
+                .filter_map(|item| item["id"].as_str())
+                .collect(),
+            own: true,
+        }
+    }
+
     fn exposed(&self, value: &Value, _tag_rendered: bool) -> Value {
         value.clone()
     }
