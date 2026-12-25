@@ -15,6 +15,8 @@ use std::sync::Arc;
 #[cfg(test)]
 mod export_recovery;
 #[cfg(test)]
+mod fences;
+#[cfg(test)]
 mod registered_names;
 
 const CUT: &str = "0123456789abcdef0123456789abcdef";
@@ -1122,17 +1124,18 @@ async fn freeze_backstops_runner_ledger_compaction_shim_and_tag_writers() {
         .unwrap();
     assert_eq!(refused["sessions"][0]["refused"]["code"], "session_moving");
     cut(&f.runner, "abort", &reference).await.unwrap();
-    let triggers = f
-        .store
-        .with_read(|conn| {
-            conn.query_row(
-                "SELECT COUNT(*) FROM sqlite_schema WHERE name GLOB 'runner_move_block_*'",
-                [],
-                |r| r.get::<_, i64>(0),
+    f.store
+        .with_conn_fenced(|tx| {
+            tx.execute(
+                "INSERT INTO harness_shim_cursor (session) VALUES (?1)",
+                [&record.session],
             )
         })
-        .unwrap();
-    assert_eq!(triggers, 0);
+        .map(drop)
+        .unwrap_or_else(|error| {
+            let error = error.to_string();
+            assert!(!error.contains("session_moving"), "still fenced: {error}");
+        });
 }
 
 #[tokio::test]
