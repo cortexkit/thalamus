@@ -1,0 +1,56 @@
+name: Windows stack and suites
+# Not for main.
+on:
+  push:
+    branches: ['winstack-*']
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_TERM_COLOR: never
+jobs:
+  stack:
+    name: Stack ${{ matrix.os }}
+    strategy: { fail-fast: false, matrix: { os: [windows-2025, windows-11-arm] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    env:
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: Measure
+        shell: bash {0}
+        run: |
+          for profile in "--release" ""; do
+            cargo test --locked $profile -p thalamus-harness-runner --lib --no-run 2>&1 | tail -2
+            for kib in 2048 1536 1280 1024 768 512 384 256 192 128; do
+              if DISPATCH_STACK_KIB=$kib cargo test --locked $profile -p thalamus-harness-runner --lib -- session_send_dispatch_stays > out 2>&1; then echo "send ${profile:-debug} $kib KiB: fits"
+              else echo "send ${profile:-debug} $kib KiB: $(grep -aE 'overflowed|panicked|STATUS' out | head -2 | tr '\n' ' ')"; break; fi
+            done
+          done
+          cargo test --locked --release -p thalamus-harness-module --features test-support --lib --no-run 2>&1 | tail -2
+          for kib in 2048 1536 1024 768 512 384; do
+            if RUST_MIN_STACK=$((kib*1024)) cargo test --locked --release -p thalamus-harness-module --features test-support --lib -- pi_head::open::tests::a_failed_immediate_install > out 2>&1; then echo "pi --release $kib KiB: fits"
+            else echo "pi --release $kib KiB: $(grep -aE 'overflowed|panicked|STATUS|FAILED' out | head -2 | tr '\n' ' ')"; break; fi
+          done
+  suites:
+    name: Suites ${{ matrix.os }}
+    strategy: { fail-fast: false, matrix: { os: [windows-2025, windows-11-arm] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    env:
+      RUST_MIN_STACK: '16777216'
+      DISPATCH_STACK_KIB: '4096'
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: Tests
+        shell: bash {0}
+        run: |
+          set -o pipefail
+          cargo test --locked -p thalamus-harness-runner -p thalamus-harness-module -p thalamus-harness-archive --lib --no-fail-fast --features thalamus-harness-module/test-support 2>&1 | tee all.log | grep -avE "^test .* (ok|ignored.*)$" | tail -500

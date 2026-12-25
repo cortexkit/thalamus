@@ -1636,6 +1636,7 @@ mod relay {
             bearer: capability::hash(&launch.token),
             holder: capability::hash(TEST_HOLDER_SECRET),
             plugins: vec![share::Plugin::Anthropic],
+            proxy: None,
         };
         secrets
             .put(

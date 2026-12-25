@@ -41,7 +41,10 @@ const DISPATCH_STACK_BYTES: usize = 1024 * 1024;
 fn session_send_dispatch_stays_within_its_stack_budget() {
     std::thread::Builder::new()
         .name("session-send-dispatch-stack".into())
-        .stack_size(DISPATCH_STACK_BYTES)
+        .stack_size(
+            std::env::var("DISPATCH_STACK_KIB")
+                .map_or(DISPATCH_STACK_BYTES, |kib| kib.parse::<usize>().unwrap() << 10),
+        )
         .spawn(|| {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()

@@ -23,15 +23,14 @@ fn failed_sign_ins_degrade_health_until_an_all_good_start() {
     health.connected(true);
     health.opencode2(&host);
     assert_eq!(health.report().0, subc_protocol::session::HealthStatus::Ok);
-    let outcome =
-        |plugin: Option<&str>, provider: &str, method: &str, signed_in| launcher::LoginOutcome {
+    let outcome = |plugin: Option<&str>, provider: &str, method: &str, signed_in: bool| {
+        launcher::LoginOutcome {
             plugin: plugin.map(str::to_owned),
             provider: provider.into(),
             method: method.into(),
-            signed_in,
-            reason: (!signed_in).then_some("login_exited"),
-            exit_status: Some(if signed_in { 0 } else { 7 }),
-        };
+            failure: (!signed_in).then_some(launcher::LoginFailure::Failed),
+        }
+    };
     *host.login_outcomes.lock().unwrap() = Arc::from([
         outcome(
             Some("antigravity-auth"),

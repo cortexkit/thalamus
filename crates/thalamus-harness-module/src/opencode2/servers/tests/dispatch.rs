@@ -16,6 +16,7 @@ const READ_MID: &str = "msg_dispatch_fixture";
 
 mod billing;
 mod on_demand;
+mod proxy;
 
 fn read_row(server: &str) -> Value {
     json!({"id":READ_MID, "type":"user", "content":server, "time":{"created":1}})
