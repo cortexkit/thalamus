@@ -17,8 +17,8 @@ use tokio::sync::{mpsc, watch};
 
 use super::{
     folder, head_facts, held_rpc, host, host_id, hosted_launch, launch_token, pi_launch_for,
-    program_facts, read_records, spawn_holder_at, stop_held, wait_gone, Halt, HostedHeadsConfig,
-    LaunchPurpose, PiRpc, Settings, STOP_BOUND,
+    program_facts, read_records, relay_plugins, spawn_holder_at, stop_held, wait_gone, Halt,
+    HostedHeadsConfig, LaunchPurpose, PiRpc, Settings, STOP_BOUND,
 };
 use crate::{
     harness_programs::NotStarted,
@@ -29,12 +29,15 @@ use crate::{
     pi_hosted::rpc::{ModelRevision, ModelRoster, RpcError},
     private_fs,
     runner::serves::{bounded_list, explicit_models, State},
+    vault_relay::{logins::Known, share::Plugin, HostVault, HostedRelay},
 };
 
 const CHECK_INPUTS: Duration = Duration::from_secs(30);
 /// How long a Pi that was started only for its catalog may take, its start and its sign-in
 /// packages included. On an overloaded computer that can be most of a minute.
 const FRESH_PI: Duration = Duration::from_secs(60);
+/// How long the vault may take to say which logins there are before Pi starts for its list.
+const READ_LOGINS: Duration = Duration::from_secs(5);
 /// The longest pause between two attempts to read a catalog that can't be read.
 const LONGEST_RETRY: Duration = Duration::from_secs(8 * 60);
 // Listed head IDs use `pi-<name>` and can have their own launch expectations.
@@ -101,6 +104,16 @@ pub(super) async fn watch(
     let mut retry = Retry::default();
     let mut set_up = Retry::default();
     let mut changes = settings.persons.as_ref().map(|pi| pi.changes());
+    // A running Pi's sign-in packages see a new login themselves. Without one, the module does,
+    // and starts a Pi again for the list. `logins` are those that the last such Pi could use.
+    let relay = settings
+        .vault_relay
+        .as_ref()
+        .and_then(HostVault::relay)
+        .cloned();
+    let mut plugins = Vec::new();
+    let mut logins = Known::NotAsked;
+    let mut other_logins = false;
     'scan: while *stop.borrow_and_update() == Halt::Run {
         // Keeps the files of a Pi that is started below.
         let mut _hold = None;
@@ -181,8 +194,18 @@ pub(super) async fn watch(
             forget_other_pis_list(&state, previous.as_ref(), &inputs);
             warned = false;
             retry = Retry::default();
+            plugins = relay_plugins(&hosted);
         }
-        let mut refresh = changed || new_head || (warned && head.is_some()) || retry.is_due();
+        let mut refresh = changed
+            || new_head
+            || (warned && head.is_some())
+            || retry.is_due()
+            || std::mem::take(&mut other_logins);
+        if head.is_some() {
+            // The head says itself when its list changes.
+            logins = Known::NotAsked;
+        }
+        let alone = head.is_none();
         if new_head {
             retry = Retry::default();
         }
@@ -191,6 +214,16 @@ pub(super) async fn watch(
         }
         drop(head);
         if refresh && selected.is_none() && *stop.borrow() == Halt::Run {
+            if let Some(relay) = &relay {
+                // Read before the start, so that one added meanwhile counts as another login.
+                match tokio::time::timeout(READ_LOGINS, relay.logins(&plugins)).await {
+                    Ok(Some(now)) => logins = Known::Are(now),
+                    // Too slow this time. Forgetting the logins that led here would count the
+                    // vault's next answer as news, and start one Pi after another.
+                    _ if matches!(logins, Known::Are(_)) => {}
+                    _ => logins = Known::Unanswered,
+                }
+            }
             let result = match &inputs.0 {
                 Err(error) => Err(error.clone()),
                 Ok(_) => match settings.compat.launch_catalog().await {
@@ -261,6 +294,10 @@ pub(super) async fn watch(
                 _ = stop.changed() => return,
                 _ = &mut tick => continue 'scan,
                 () = pi_changed(&mut changes) => continue 'scan,
+                () = new_logins(relay.as_ref(), &plugins, &mut logins), if alone => {
+                    other_logins = true;
+                    continue 'scan;
+                }
                 _ = wait_for_notice(selected.as_mut()) => {}
             }
         }
@@ -324,6 +361,14 @@ async fn pi_changed(changes: &mut Option<watch::Receiver<()>>) {
         }
     }
     std::future::pending::<()>().await;
+}
+
+/// Wakes when Pi's sign-in packages may use other logins than `known`. Never without a relay.
+async fn new_logins(relay: Option<&HostedRelay>, plugins: &[Plugin], known: &mut Known) {
+    match relay {
+        Some(relay) => relay.other_logins(plugins, known).await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn wait_for_notice(head: Option<&mut SelectedHead>) {

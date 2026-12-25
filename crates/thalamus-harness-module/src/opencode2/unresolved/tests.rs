@@ -25,7 +25,9 @@ mod not_forwarded_tests;
 /// It announces its listener on stdout as OpenCode does, and serves:
 /// - `POST /api/session/<id>/prompt`: stores the message the body names and appends its
 ///   text to `prompts`. A prompt whose text is `lose` is stored and its connection closed
-///   with no answer, as a server that took a prompt and then lost its connection does.
+///   with no answer, as a server that took a prompt and then lost its connection does. So
+///   is the next prompt of any text while the file `lose-next` exists, which it removes.
+/// - `GET /api/session/<id>/inbox`: always empty.
 /// - `GET /api/session/<id>/message/<mid>`: the stored message, or 404; `500` while the
 ///   file `reads-fail` exists, as a server that can't answer reads just then; 404 while the
 ///   file `absent` exists, as a server that holds a prompt it hasn't stored yet.
@@ -135,11 +137,14 @@ fn serve(mut stream: std::net::TcpStream, markers: &Path, stored: &Mutex<BTreeMa
             let id = request["id"].as_str().unwrap_or_default().to_owned();
             let message = json!({"id": id, "type": "user", "metadata": request["metadata"]});
             stored.lock().unwrap().insert(id, message);
-            if text == "lose" {
+            if text == "lose" || std::fs::remove_file(markers.join("lose-next")).is_ok() {
                 let _ = stream.shutdown(std::net::Shutdown::Both);
                 return;
             }
             respond(&mut stream, 200, json!({"data": {}}));
+        }
+        ("GET", ["", "api", "session", _, "inbox"]) => {
+            respond(&mut stream, 200, json!({"data": []}));
         }
         ("GET", ["", "api", "session", _, "message", mid]) => {
             if markers.join("reads-fail").exists() {
@@ -593,5 +598,50 @@ async fn a_failed_read_neither_resolves_an_input_nor_restarts_its_wait() {
         !rig.host.has_unresolved(),
         "a failed read restarted the input's wait"
     );
+    rig.host.shutdown().await;
+}
+
+/// The answer to the prompt that resumes a cut turn is lost, as when the project folder
+/// took longer to open than the holder waits. The prompt names no delivery, but its outcome
+/// is read from the server all the same: the holder refuses every later input of the
+/// session until then, the prompt's next post included. A message sent meanwhile is held
+/// back under the prompt's own id, and goes on once that outcome is known.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_resume_prompt_is_resolved_and_releases_what_waits_behind_it() {
+    let rig = Rig::new().await;
+    let session = SessionId(SESSION.into());
+    std::fs::write(rig.markers.join("absent"), "").unwrap();
+    std::fs::write(rig.markers.join("lose-next"), "").unwrap();
+    assert!(!rig.host.resume_cut_turn(&session, "msg_resume").await);
+    assert!(rig.host.has_unresolved(), "nobody asks for its outcome");
+    let blocked = rig
+        .host
+        .deliver("head", delivery("behind", "a message sent meanwhile"))
+        .await
+        .unwrap();
+    let proof = blocked.not_forwarded.as_ref().expect("held back");
+    assert_eq!(
+        proof.cause,
+        thalamus_harness::ledger::not_forwarded_causes::BLOCKED
+    );
+    assert_eq!(proof.blocked_by, Some(DeliveryId("msg_resume".into())));
+
+    rig.host.settle_unresolved().await;
+    rig.advance(super::NOT_LANDED_AFTER + Duration::from_secs(1));
+    rig.host.settle_unresolved().await;
+    assert!(!rig.host.has_unresolved());
+    let released = rig
+        .ledger
+        .lock()
+        .unwrap()
+        .record(&DeliveryId("behind".into()))
+        .unwrap()
+        .unwrap();
+    assert!(released.blocker_resolved);
+    // The first repeat waits a second.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(rig.host.resume_cut_turn(&session, "msg_resume").await);
+    let resume = super::super::RESTART_PROMPT;
+    assert_eq!(rig.prompts().len(), 2 * resume.lines().count());
     rig.host.shutdown().await;
 }
