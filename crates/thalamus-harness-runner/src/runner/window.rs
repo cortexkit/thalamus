@@ -115,9 +115,15 @@ impl WindowIngest for std::sync::Weak<Runner> {
     async fn pre_user(
         &self,
         session: &str,
+        mid: Option<&str>,
         blocks: Vec<String>,
     ) -> Result<Vec<String>, &'static str> {
-        WindowIngest::pre_user(&*self.upgrade().ok_or("shim_unavailable")?, session, blocks).await
+        let ingest = self.upgrade().ok_or("shim_unavailable")?;
+        WindowIngest::pre_user(&*ingest, session, mid, blocks).await
+    }
+    fn message_hook_must_answer(&self, session: &str) -> bool {
+        self.upgrade()
+            .is_none_or(|runner| runner.message_hook_must_answer(session))
     }
 
     async fn hold(&self, session: &str, estimate: u64) -> Result<Value, &'static str> {
@@ -602,9 +608,10 @@ impl WindowIngest for Runner {
     async fn pre_user(
         &self,
         session_ref: &str,
+        mid: Option<&str>,
         blocks: Vec<String>,
     ) -> Result<Vec<String>, &'static str> {
-        self.pre_user_typed(session_ref, blocks)
+        self.pre_user_typed(session_ref, mid, blocks)
             .await
             .map_err(|refusal| {
                 if refusal.code == "pre_user_unavailable" {
@@ -613,6 +620,9 @@ impl WindowIngest for Runner {
                     "shim_unavailable"
                 }
             })
+    }
+    fn message_hook_must_answer(&self, session_ref: &str) -> bool {
+        Runner::message_hook_must_answer(self, session_ref)
     }
     async fn ride(
         &self,

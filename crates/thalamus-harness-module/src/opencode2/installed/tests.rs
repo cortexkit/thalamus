@@ -457,7 +457,7 @@ fn own(rig: &Rig, version: &str, text: &str) -> PathBuf {
         "opencode v"
     };
     let script = format!(
-        "#!/bin/sh\n{}\n# {text}\ncase \"$1\" in --version) echo '{prefix}{version}';; auth) ;; *) exit 1;; esac\n",
+        "#!/bin/sh\n{}\n# {text}\ncase \"$1\" in --version) echo '{prefix}{version}';; *) exit 1;; esac\n",
         crate::harness_discovery::STAND_IN
     );
     let _ = fs::remove_file(&program);

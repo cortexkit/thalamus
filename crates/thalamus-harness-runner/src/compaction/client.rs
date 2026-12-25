@@ -252,11 +252,20 @@ impl Transport for LazyTransport {
             .replay(Budget::Attempt(budget), true, |remaining| {
                 let body = body.clone();
                 async move {
-                    tokio::time::timeout(remaining, async {
-                        self.transport().await?.attempt(body, remaining).await
-                    })
-                    .await
-                    .map_err(|error| subc_client_rs::CallError::OutcomeUnknown(Box::new(error)))?
+                    let scopes = &self.routes.upgrade.scopes;
+                    let refused = crate::scope_epochs::open_refused_for_epoch;
+                    let sent = scopes.open(self.scope.as_ref(), refused, |scope| {
+                        let body = body.clone();
+                        async move {
+                            let transport = self.transport(scope).await?;
+                            transport.attempt(body, remaining).await
+                        }
+                    });
+                    tokio::time::timeout(remaining, sent)
+                        .await
+                        .map_err(|error| {
+                            subc_client_rs::CallError::OutcomeUnknown(Box::new(error))
+                        })?
                 }
             })
             .await
@@ -271,7 +280,10 @@ impl Transport for LazyTransport {
 }
 
 impl LazyTransport {
-    async fn transport(&self) -> Result<SubcTransport, subc_client_rs::CallError> {
+    async fn transport(
+        &self,
+        scope: Option<crate::management::SessionScope>,
+    ) -> Result<SubcTransport, subc_client_rs::CallError> {
         use crate::runner::daemon_upgrade::transport_unavailable;
         let consumer = self
             .routes
@@ -286,14 +298,10 @@ impl LazyTransport {
                 Ok::<_, subc_client_rs::CallError>(Arc::new(consumer))
             })
             .await?;
-        Ok(self.for_consumer(consumer.clone()))
-    }
-
-    fn for_consumer(&self, consumer: Arc<SubcConsumer>) -> SubcTransport {
-        let mut transport = SubcTransport::new(consumer, self.provider.clone(), self.scope.clone());
+        let mut transport = SubcTransport::new(consumer.clone(), self.provider.clone(), scope);
         transport.surface = self.surface;
         transport.role = self.role;
-        transport
+        Ok(transport)
     }
 }
 impl Client {

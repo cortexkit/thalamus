@@ -5,7 +5,10 @@ use super::{
 use crate::{
     agent_streams::records::record,
     neutral::opencode2::omitted,
-    runner::import::list::opencode2::{self, Family},
+    runner::import::{
+        list::opencode2::{self, Family},
+        marked_message,
+    },
 };
 use cortexkit_role_compaction::{part::Seal, read::Entry};
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -93,6 +96,10 @@ struct Fingerprint {
     last_message_update: Option<i64>,
     parts: i64,
     last_part_update: Option<i64>,
+    /// What the messages that the Magic Context plugin had marked are made from again: how
+    /// many parts, and when a message and a part of them last changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    marked: Option<(i64, i64, Option<i64>)>,
 }
 
 fn header(conn: &Connection, native: &str) -> rusqlite::Result<Option<(Option<String>, i64)>> {
@@ -108,6 +115,7 @@ fn fingerprint(
     conn: &Connection,
     native: &str,
     (version, updated): (Option<String>, i64),
+    has_old_tables: bool,
 ) -> rusqlite::Result<Fingerprint> {
     let (messages, seq, last_message_update) = conn.query_row(
         "SELECT COUNT(*), MAX(seq), MAX(time_updated) FROM session_message WHERE session_id=?1",
@@ -119,6 +127,25 @@ fn fingerprint(
         [native],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    let marked = if has_old_tables {
+        conn.query_row(
+            "SELECT COUNT(part.id), MAX(message.time_updated), MAX(part.time_updated)
+             FROM session_message AS row
+             CROSS JOIN message ON message.id=row.id AND message.session_id=row.session_id
+             LEFT JOIN part ON part.message_id=message.id
+             WHERE row.session_id=?1 AND row.type='compaction' AND json_valid(row.data)
+                AND instr(json_extract(row.data, '$.summary'), ?2)=1",
+            [native, marked_message::SUMMARY],
+            |row| {
+                let changed: Option<i64> = row.get(1)?;
+                changed
+                    .map(|changed| Ok((row.get(0)?, changed, row.get(2)?)))
+                    .transpose()
+            },
+        )?
+    } else {
+        None
+    };
     Ok(Fingerprint {
         version,
         updated,
@@ -127,6 +154,7 @@ fn fingerprint(
         last_message_update,
         parts,
         last_part_update,
+        marked,
     })
 }
 
@@ -151,8 +179,9 @@ pub(super) fn snapshot(
             .map_err(read_error)?
             .read(|conn| {
                 let tx = conn.unchecked_transaction()?;
+                let has_old_tables = marked_message::has_old_tables(&tx)?;
                 Ok(header(&tx, &native)?
-                    .map(|row| fingerprint(&tx, &native, row))
+                    .map(|row| fingerprint(&tx, &native, row, has_old_tables))
                     .transpose()?)
             })
             .map_err(read_error)?;
@@ -189,7 +218,8 @@ fn capture(
         .ok_or_else(not_found)?;
     let family = opencode2::candidate_family(row.0.as_deref())
         .ok_or_else(|| unsupported(opencode2::unproven_version()))?;
-    let stamp = fingerprint(&tx, native, row).map_err(host_unavailable)?;
+    let has_old_tables = marked_message::has_old_tables(&tx).map_err(host_unavailable)?;
+    let stamp = fingerprint(&tx, native, row, has_old_tables).map_err(host_unavailable)?;
     let (folder, mut info) = tx
         .query_row("SELECT * FROM session_v2 WHERE id=?1", [native], info)
         .map_err(host_unavailable)?;
@@ -213,7 +243,8 @@ fn capture(
                 .is_some_and(|patch| patch >= 6),
         },
     };
-    let values = messages(&tx, hosts, native, &mut out, &mut source.split_ordinals)?;
+    let ordinals = &mut source.split_ordinals;
+    let values = messages(&tx, hosts, native, has_old_tables, &mut out, ordinals)?;
     out.write_all(b"],\"location\":").map_err(internal)?;
     serde_json::to_writer(&mut out, &json!({"directory": folder})).map_err(internal)?;
     out.write_all(b"}").map_err(internal)?;
@@ -234,6 +265,7 @@ fn messages(
     conn: &Connection,
     hosts: &dyn MoveHosts,
     native: &str,
+    has_old_tables: bool,
     out: &mut impl Write,
     split_ordinals: &mut HashMap<String, Vec<u64>>,
 ) -> Result<Vec<Value>, Refusal> {
@@ -260,9 +292,16 @@ fn messages(
         let mut seen = 0;
         while let Some(row) = batch.next().map_err(host_unavailable)? {
             let id: String = row.get(0).map_err(host_unavailable)?;
-            let kind: String = row.get(1).map_err(host_unavailable)?;
+            let mut kind: String = row.get(1).map_err(host_unavailable)?;
             after = row.get(2).map_err(host_unavailable)?;
-            let data: String = row.get(3).map_err(host_unavailable)?;
+            let mut data: String = row.get(3).map_err(host_unavailable)?;
+            if has_old_tables && kind == "compaction" {
+                let original =
+                    marked_message::original(conn, native, &id, &data).map_err(host_unavailable)?;
+                if let Some(original) = original {
+                    (kind, data) = ("user".into(), original);
+                }
+            }
             let mut cursor = parts.query(params![native, id]).map_err(host_unavailable)?;
             let mut last_part = Some(0);
             let mut ordinals = Vec::new();

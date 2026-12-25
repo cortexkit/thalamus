@@ -125,3 +125,24 @@ mod runner_window_ingest_pi_rows_tests;
 mod session_events_module_tests;
 #[path = "store_schema/tests.rs"]
 mod store_schema_tests;
+
+/// Reply `mid` of run `run` was stopped, and `events` is what a live reader got: right before
+/// the run's end it is told once to drop the words, and it never hears that the reply finished.
+pub(crate) fn assert_withdrawn_before_its_end(
+    events: &[serde_json::Value],
+    run: &serde_json::Value,
+    mid: &str,
+) {
+    let end = events
+        .iter()
+        .position(|event| event["type"] == "run_finished" && event["run_id"] == *run)
+        .expect("the run's end was announced");
+    let resets: Vec<_> = (0..events.len())
+        .filter(|at| events[*at]["type"] == "display_reset")
+        .collect();
+    assert_eq!(resets, [end - 1], "{events:#?}");
+    let mut finished = events
+        .iter()
+        .filter(|event| event["type"] == "message_finished");
+    assert!(finished.all(|event| event["mid"] != mid), "{events:#?}");
+}
