@@ -34,6 +34,7 @@
 //! dispatches read-only calls, which can run no longer than their delivery deadline.
 pub use super::*;
 use crate::management::SessionScope;
+use crate::native_tools::saved_outputs::Saving;
 use crate::native_tools::{self, OpenedRoute, Outcome, Provider, Route};
 use crate::payer::report::Row;
 use crate::runner::host::ToolPosition;
@@ -164,6 +165,8 @@ pub(super) fn decode(
 pub struct FrozenCatalog {
     pub(super) bind: subc_protocol::BindIdentity,
     pub(super) scope: SessionScope,
+    /// Whether the whole text of a result that is cut may be saved.
+    saves_outputs: bool,
     pub tools: HashMap<String, FrozenTool>,
 }
 
@@ -240,6 +243,7 @@ impl FrozenCatalog {
         Some(Self {
             bind: session.session_bind().identity,
             scope,
+            saves_outputs: native_tools::saved_outputs::may_save(session),
             tools,
         })
     }
@@ -280,6 +284,7 @@ pub struct Call {
     checked: Mutex<Option<PreTool>>,
     /// The hooks that the call's result passes.
     result_hooks: Option<CallHooks>,
+    saving: Option<Saving>,
 }
 
 pub struct ToolRun {
@@ -675,7 +680,10 @@ impl Call {
         let declared = self.tool_result_v1.then_some(ResultFormat::ToolResultV1);
         let format =
             native_tools::result_intake::Format::at_dispatch(route.as_ref(), declared.as_ref());
-        let policy = native_tools::result_intake::Policy::current(format);
+        let policy = native_tools::result_intake::Policy {
+            saving: self.saving.clone(),
+            ..native_tools::result_intake::Policy::current(format)
+        };
         let hooks = self.runner.upgrade().map(|runner| {
             let reference = self
                 .flight
@@ -741,7 +749,7 @@ impl Call {
         drain.abort();
         if let Some(reply) = reply {
             let result = match reply {
-                Ok(reply) => match reply.unwrapped(policy).read(policy) {
+                Ok(reply) => match reply.unwrapped(&policy).read(policy) {
                     Err(invalid) => invalid,
                     // A fork cannot read the late-results feed to finish a hold.
                     Ok(result) if result.holds(self.tool_result_v1) => refused_tool(),
@@ -1016,6 +1024,10 @@ impl Runner {
             "name": name, "arguments": arguments, "tool_call_id": tool_call_id,
             "call_key": key, "schema_pin": tool.schema_pin, "fork_id": fork_id,
         });
+        let saving = catalog
+            .saves_outputs
+            .then(|| self.saving_on(&catalog.bind, &key))
+            .flatten();
         let call = Arc::new(Call {
             provider,
             route: CallRoute {
@@ -1036,6 +1048,7 @@ impl Runner {
                 .map(|hooks| (hooks.clone(), tool.schema)),
             checked: Mutex::default(),
             result_hooks,
+            saving,
             position,
         });
         if !run.register(&flight, step, call.clone()) {

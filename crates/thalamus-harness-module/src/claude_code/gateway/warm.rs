@@ -641,6 +641,15 @@ impl Warmer {
     }
 }
 
+/// Delete the warming state that every session under the module's data folder `root` saved, so
+/// that the next start warms nothing before a session's next turn. It was saved by a session
+/// that is newer than the one a restore from the backup brings back.
+pub(crate) fn forget_saved_warming(root: &std::path::Path) {
+    for file in record::find(&root.join("claude-code/sessions")) {
+        record::remove_file(&file);
+    }
+}
+
 /// Why the session's cache request `policy` stops a warm due at `now`, with `clock`:
 /// `Some(None)` when it no longer asks for warming (its caller knows, so nothing is
 /// reported), `Some(Some(reason))` when a rule of its mode stops it, `None` when the warm

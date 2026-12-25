@@ -612,7 +612,7 @@ impl Runner {
     /// data are still being brought back.
     fn has_moving_index(&self, session_ref: &str) -> bool {
         matches!(
-            self.store.cuts.gate.check(session_ref),
+            self.store.cuts.gate.check_served(session_ref),
             Err(crate::agent_data::freeze::Frozen::Moving(_)
                 | crate::agent_data::freeze::Frozen::Returning(_))
         )
@@ -925,7 +925,7 @@ impl Runner {
         guard: &mut Option<super::session_lock::SessionGuard>,
         holds_send_gate: bool,
     ) -> Result<host::HostState, Error> {
-        self.store.cuts.gate.check(session_ref)?;
+        self.store.cuts.gate.check_served(session_ref)?;
         #[cfg(any(test, feature = "test-seams"))]
         let load = super::tests_sweep_cost::work("observe initial full record load");
         let resume = self.resume_after_restart();

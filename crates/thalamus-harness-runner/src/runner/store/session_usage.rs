@@ -66,10 +66,11 @@ impl Tx<'_> {
         if !step.facts.step {
             return Ok(Some(step.facts.clone()));
         }
-        self.tx.execute(
-            "INSERT OR IGNORE INTO harness_runner_usage_step(session_ref,mid) VALUES (?1,?2)",
-            params![self.session_ref, step.mid],
-        )?;
+        self.tx
+            .prepare_cached(
+                "INSERT OR IGNORE INTO harness_runner_usage_step(session_ref,mid) VALUES (?1,?2)",
+            )?
+            .execute(params![self.session_ref, step.mid])?;
         if self.tx.changes() == 0 {
             return Ok(None);
         }
@@ -120,11 +121,12 @@ impl Tx<'_> {
             .session_usage()?
             .unwrap_or_else(|| SessionUsage::new(step.run_id));
         crate::runner::usage::stopped::record(&mut usage.totals, &facts);
-        self.tx.execute(
-            "INSERT INTO harness_runner_session_usage(session_ref,usage) VALUES (?1,?2)
+        self.tx
+            .prepare_cached(
+                "INSERT INTO harness_runner_session_usage(session_ref,usage) VALUES (?1,?2)
              ON CONFLICT(session_ref) DO UPDATE SET usage=excluded.usage",
-            params![self.session_ref, super::encode(&usage)?],
-        )?;
+            )?
+            .execute(params![self.session_ref, super::encode(&usage)?])?;
         self.stage_step_hint(&step, &cache);
         Ok(Some(facts))
     }
@@ -167,9 +169,10 @@ impl Tx<'_> {
         let Some(hints) = &self.step_hints else {
             return;
         };
-        let Ok(Some(session)) = self.session::<crate::runner::SessionRecord>() else {
+        let Ok(Some(hinted)) = self.hinted_session() else {
             return;
         };
+        let session = &hinted.session;
         let run = self
             .run_state::<crate::runner::RunRecord>(step.run_id)
             .ok()
@@ -177,7 +180,7 @@ impl Tx<'_> {
         let mut causes = hints
             .causes
             .of(self.session_ref, step.run_id, step.lineage, step.ordinal)
-            .unwrap_or_else(|| self.unasked_step_causes(&session).unwrap_or_default());
+            .unwrap_or_else(|| self.unasked_step_causes(&hinted).unwrap_or_default());
         causes.account_ref = hints
             .routing
             .as_ref()
@@ -207,7 +210,7 @@ impl Tx<'_> {
             cache.for_hint(hints.cache_chain)
         };
         if let Some(notice) = crate::runner::step_events::notice_with_switches(
-            &session,
+            session,
             run.as_ref(),
             step,
             cache_facts,
@@ -225,11 +228,41 @@ impl Tx<'_> {
         }
     }
 
+    /// The session's record for a step's hint. A batch can store hundreds of steps, and
+    /// the record only changes when its row's text does, which names the record's large
+    /// members by their digests: the same text is not decoded again.
+    fn hinted_session(&self) -> rusqlite::Result<Option<std::rc::Rc<super::HintedSession>>> {
+        let raw: Option<String> = self
+            .tx
+            .prepare_cached("SELECT record FROM harness_runner_session WHERE session_ref=?1")?
+            .query_row([self.session_ref], |row| row.get(0))
+            .optional()?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        if let Some(kept) = self
+            .hinted_session
+            .borrow()
+            .as_ref()
+            .filter(|kept| kept.raw == raw)
+        {
+            return Ok(Some(kept.clone()));
+        }
+        let hinted = std::rc::Rc::new(super::HintedSession {
+            session: self.decode_row(&raw)?,
+            raw,
+            surface: Default::default(),
+        });
+        self.hinted_session.replace(Some(hinted.clone()));
+        Ok(Some(hinted))
+    }
+
     fn unasked_step_causes(
         &self,
-        session: &crate::runner::SessionRecord,
+        hinted: &super::HintedSession,
     ) -> rusqlite::Result<crate::runner::step_events::causes::Facts> {
         use crate::runner::step_events::causes::{digests, Facts};
+        let session = &hinted.session;
 
         // These hosts ask before changing their request surface, view or floor. An
         // unasked step therefore uses the applied session state, even in a new run.
@@ -240,16 +273,20 @@ impl Tx<'_> {
         ) {
             return Ok(Facts::default());
         }
-        let surface = crate::runner::session_change::surface(session);
-        let (tools_digest, system_digest) = digests(
-            surface["system_text"].as_str().unwrap_or_default(),
-            &surface["tools"],
-        );
+        let (tools_digest, system_digest) = hinted
+            .surface
+            .get_or_init(|| {
+                let surface = crate::runner::session_change::surface(session);
+                digests(
+                    surface["system_text"].as_str().unwrap_or_default(),
+                    &surface["tools"],
+                )
+            })
+            .clone();
         let view: Option<u64> = self
             .tx
-            .query_row(
-                "SELECT json_extract(views, '$.applied.version') FROM runner_compaction_session WHERE session_ref=?1",
-                [self.session_ref],
+            .prepare_cached("SELECT json_extract(views, '$.applied.version') FROM runner_compaction_session WHERE session_ref=?1")?
+                .query_row([self.session_ref],
                 |row| read_optional_u64(row, 0),
             )
             .optional()?
@@ -266,11 +303,8 @@ impl Tx<'_> {
     /// The session's spend so far, or `None` before its first counted step.
     pub fn session_usage(&self) -> rusqlite::Result<Option<SessionUsage>> {
         self.tx
-            .query_row(
-                "SELECT usage FROM harness_runner_session_usage WHERE session_ref=?1",
-                params![self.session_ref],
-                |row| row.get::<_, String>(0),
-            )
+            .prepare_cached("SELECT usage FROM harness_runner_session_usage WHERE session_ref=?1")?
+            .query_row(params![self.session_ref], |row| row.get::<_, String>(0))
             .optional()?
             .map(|raw| super::decode(&raw))
             .transpose()
