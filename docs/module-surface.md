@@ -1035,16 +1035,21 @@ OpenCode 1 before 1.2 kept its chats in JSON files. They aren't listed: a later 
 moves them into the database when it starts.
 
 Magic Context's plugin for OpenCode 1 set its marker on one of the person's own messages, and
-OpenCode 2 converts such a message into a compaction without the person's words. The import
-makes it the person's message again, from OpenCode 1's tables `message` and `part`, which a
-converted store still has. This holds for a chat of either kind of store, for the count in
-`import.list_sources`, and only for a compaction whose summary begins with
-`[Compacted by magic-context`. Text that OpenCode 1 had added to that message stays out.
+OpenCode 2 converts such a message into a compaction without the person's words. If the plugin
+was an older release, whose summary has no time of completion, OpenCode 2 stores nothing of the
+message at all. The import makes it the person's message again, at its place, from OpenCode 1's
+tables `message` and `part`, which a converted store still has. This holds for a store that only
+OpenCode 1 has opened and for one that OpenCode 2 has converted, and only where the summary
+begins with `[Compacted by magic-context`. Text that OpenCode 1 had added to that message stays
+out, and so does a message of a part of the chat that the person undid in OpenCode 2. In a
+converted store, the count in `import.list_sources` leaves out the messages that OpenCode 2
+stored nothing of.
 
 The [OpenCode 1 examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-opencode1-v1/)
 show a listing, each answer of a preparation, and the installed chat's list. A
 [second set](../crates/thalamus-harness-module/test-vectors/thalamus-import-opencode1-v2/) shows a
-chat with such a marked message. See also the [converted-chat listing and install examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-converted-v3/),
+chat with such a marked message, a [third](../crates/thalamus-harness-module/test-vectors/thalamus-import-opencode1-v3/)
+also one that OpenCode 2 stores nothing of. See also the [converted-chat listing and install examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-converted-v3/),
 the [v2.3 listing examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-samples-v2.3/)
 and [v2.2 recorded install, list and view examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-samples-v2.2/recorded/)
 for the approved request and reply shapes, captured from Thalamus's handlers. The
