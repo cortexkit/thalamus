@@ -16,6 +16,8 @@ What the second one adds:
 
 New since v5.1, in both answers: the groups `hook_plan_id`, `hook_structured`, `hooks_at_acceptance` and `pre_user_replace`. A module that the person allowed may replace text in their messages, and what the person allows or takes away counts from the moment the plan is accepted.
 
+Also new since v5.1, in `with-sealed-history.json`: this module reads `record-fields/v19`, `v20` and `v21`, three formats that Model Runner writes since 0.4.285.
+
 New since v5, in both answers: the group `stopped_reply`. The unfinished part of a stopped answer isn't kept, and the model never gets it.
 
 New since v4, in both answers: the groups `run_awaits`, `held_calls`, `held_release` and `temperature`. Since v4 they also name the hook `post_tool` in `step_hooks`.

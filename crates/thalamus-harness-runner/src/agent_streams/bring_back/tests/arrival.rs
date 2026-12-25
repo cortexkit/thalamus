@@ -346,8 +346,14 @@ async fn a_move_brings_a_chat_to_the_restored_computer_that_waits_for_it() {
     let filled = this.fill();
     // A side question that was open when the store was copied.
     this.sql("INSERT INTO harness_runner_fork_ask SELECT fork_id,'ask','{\"flight\":{\"run_id\":\"r\"}}' FROM harness_runner_fork WHERE session_ref=?1");
+    // The check whether the agent was deleted, from an earlier stay of the chat here. Were it
+    // still there afterwards, it could delete the backup of the chat that arrives.
+    this.sql(
+        "INSERT INTO harness_runner_stream_discard(session_ref,agent_id) VALUES (?1,'agent-1')",
+    );
     let old = this.records();
     for table in [
+        "harness_runner_stream_discard",
         "harness_runner_session",
         "harness_runner_send",
         "harness_runner_run",
