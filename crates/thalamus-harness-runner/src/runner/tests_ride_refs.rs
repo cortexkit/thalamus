@@ -244,6 +244,15 @@ impl Chat {
         self.f.runner.store.read(&self.key, read).unwrap().unwrap()
     }
 
+    /// How many notices of a changed send wait for the message bus.
+    fn state_notices(&self) -> i64 {
+        let count = "SELECT count(*) FROM harness_fact_outbox";
+        self.f
+            .store
+            .with_conn(|conn| conn.query_row(count, [], |row| row.get(0)))
+            .unwrap()
+    }
+
     /// The live events that said the send `id` was delivered.
     fn delivered_events(&self, id: &str) -> Vec<Value> {
         let key = json!(["prefrontal-core", id]).to_string();
@@ -296,7 +305,13 @@ async fn a_receipt_names_the_message_once_it_is_stored() {
             assert_eq!(chat.receipt("note").await, early, "{harness}");
         }
 
+        let told = chat.state_notices();
         chat.store(std::slice::from_ref(last));
+        assert_eq!(
+            chat.state_notices(),
+            told + 1,
+            "{harness}: the sender hears that the receipt changed"
+        );
         let mut named = early.clone();
         named["ref"] = json!(step.holder());
         assert_eq!(chat.receipt("note").await, named, "{harness}");
@@ -327,6 +342,28 @@ async fn a_receipt_names_the_message_once_it_is_stored() {
 
         chat.f.restart();
         assert_eq!(chat.receipt("note").await, named, "{harness}: restarted");
+    }
+}
+
+/// OpenCode 2 stores a call and its result as one item. A call that failed has a result, and
+/// one that was cut off while it ran has none.
+#[tokio::test]
+async fn an_item_without_a_result_is_no_result() {
+    for (state, holds) in [
+        (
+            json!({"status": "error", "input": {}, "error": {"type": "unknown", "message": "no"}}),
+            true,
+        ),
+        (json!({"status": "running", "input": {}}), false),
+    ] {
+        let chat = Chat::new(host::OPENCODE2).await;
+        let mut step = Step::new(host::OPENCODE2, "one", "one", "call");
+        step.rows[0].body["content"][0]["state"] = state.clone();
+        chat.note("note").await;
+        chat.land(&step).await;
+        chat.store(&step.rows);
+        let named = chat.receipt("note").await.get("ref").cloned();
+        assert_eq!(named, holds.then(|| json!(step.holder())), "{state}");
     }
 }
 
