@@ -358,6 +358,37 @@ async fn a_blocked_not_forwarded_proof_without_an_exact_blocker_keeps_waiting() 
     assert_eq!(received(&f, "unmapped blocker"), 0);
 }
 
+/// Nobody tells the outcome of an input that names nothing. The prompt behind it is offered
+/// again after a minute, without using up its one second try, and isn't lost.
+#[tokio::test]
+async fn a_blocked_prompt_whose_blocker_has_no_name_is_offered_again_after_a_minute() {
+    use thalamus_harness::ledger::{not_forwarded_causes as causes, NotForwarded};
+    let f = fixture();
+    f.host.held.store(true, Ordering::SeqCst);
+    *f.host.not_forwarded.lock().unwrap() = Some(NotForwarded {
+        cause: causes::BLOCKED.into(),
+        blocked_by: None,
+    });
+    send_and_wait_for_handover(&f, send("held back", "held-back")).await;
+    let first = stored_send(&f, "held-back").delivery_id;
+    let refused = receipt_of(&f, &first).unwrap().updated_at.0;
+    f.clock.store(refused + 59_999, Ordering::SeqCst);
+    f.observe(&key()).await;
+    assert_eq!(stored_send(&f, "held-back").delivery_id, first);
+    f.clock.store(refused + 60_000, Ordering::SeqCst);
+    f.observe(&key()).await;
+    let again = stored_send(&f, "held-back");
+    assert_ne!(again.delivery_id, first);
+    assert!(!again.redelivered);
+    *f.host.not_forwarded.lock().unwrap() = None;
+    for _ in 0..3 {
+        f.clock.fetch_add(60_000, Ordering::SeqCst);
+        f.observe(&key()).await;
+    }
+    assert_eq!(received(&f, "held back"), 1);
+    assert_eq!(status(&f, "held-back").await["delivered"]["as"], "turn");
+}
+
 #[tokio::test]
 async fn a_landing_alone_does_not_release_a_blocked_not_forwarded_proof() {
     use thalamus_harness::{

@@ -186,6 +186,10 @@ impl Runner {
             return Ok(json!("ack"));
         }
         if self.cancel_restart_wait(&session_ref, &mut run)? {
+            if let Some(trigger) = run.restart.as_ref().and_then(|r| r.trigger()) {
+                drop(_guard.take());
+                self.take_back_trigger(&session, trigger).await;
+            }
             return Ok(json!("ack"));
         }
         if self.stop_unknown_run(&session_ref, &session, &mut run)? {

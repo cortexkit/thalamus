@@ -29,6 +29,14 @@ The workflow also attaches the module's page for the documentation site,
 `docs/module/thalamus-harness.md` as committed, under the
 name `module-thalamus-harness.md` with its own SHA-256 sidecar.
 
+A version is built once. Push its commit to the branch `release/v<version>`: the workflow
+builds, signs and tests the final files of all five targets and keeps them for 30 days as
+the run's `release-assets`. Install and try exactly those files. Then land the commit on
+`main` and push the tag `v<version>` on it. The tag builds nothing. It takes the files of
+the newest green run of that branch for the same commit, checks them against their
+checksums and publishes them. Without such a run, or without a green push CI run for the
+commit on `main`, it publishes nothing.
+
 The release's title and text come from the `release-text` action that all CortexKit
 modules share: the name and first sentence of that page, the oldest CortexKit version
 from the manifest and a link to the documentation. From the second version on, write
