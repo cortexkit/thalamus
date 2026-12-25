@@ -59,6 +59,8 @@ pub(crate) struct Replies {
     /// The daemon has this connection's declaration. It takes one for each connection, and
     /// reads the person's file again at every `config.get`.
     declared: AtomicBool,
+    /// Told when the daemon says that the view of this module's settings changed.
+    changed: tokio::sync::Notify,
 }
 
 /// The daemon's answer to a second declaration on one connection, which a start sends when
@@ -66,6 +68,16 @@ pub(crate) struct Replies {
 const ALREADY_DECLARED: &str = "declaration_order";
 
 impl Replies {
+    /// The daemon sent a `config.changed` for the person's settings.
+    pub(super) fn hint(&self) {
+        self.changed.notify_one();
+    }
+
+    /// Resolves once for the hints that came since the last time.
+    pub(super) async fn hinted(&self) {
+        self.changed.notified().await;
+    }
+
     pub(super) fn receive(&self, frame: &Frame) -> bool {
         if frame.header.channel != 0
             || frame.header.epoch != 0

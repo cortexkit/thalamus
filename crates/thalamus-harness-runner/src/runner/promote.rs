@@ -380,6 +380,7 @@ impl Runner {
             run.rich_ui = super::rich_ui::for_start(session);
             run.reply_method = super::reply_method::for_start(session);
             run.cache = super::cache_policy::of_frozen(&session.frozen);
+            run.hook_generation = session.hook_generation();
             send.delivered = Some(Delivered::new(delivered_as::TURN).with_ref(run_id));
             send.reconcile_deadline_ms = None;
             tx.put_run_state(run_id, &run)?;

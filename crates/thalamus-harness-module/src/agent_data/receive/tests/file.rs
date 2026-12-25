@@ -474,6 +474,46 @@ async fn claude_move_formats_follow_the_receiver_without_allowing_cross_version_
     assert_eq!(description["formats"], json!({"writes": {}, "reads": []}));
 }
 
+/// The record of a restored store waits for its chat, which another computer has. The move
+/// that brings the chat takes its place, unless the harness holds a journal of it here.
+#[tokio::test]
+async fn file_move_replaces_a_restored_record_that_waits_without_its_journal() {
+    use crate::runner::store::harness_content::ContentLocator;
+    for (kind, pin, _) in CASES {
+        for held in [false, true] {
+            let rig = FileCut::new(kind, pin, Some(pin), false).await;
+            let file = rig.local._dir.path().join("restored-journal.jsonl");
+            let session = NATIVE_FILE.to_owned();
+            let content = match kind {
+                crate::agent_data::receive::Kind::Pi => ContentLocator::Pi {
+                    file: file.clone(),
+                    session,
+                },
+                _ => ContentLocator::ClaudeCode {
+                    file: file.clone(),
+                    session,
+                },
+            };
+            restored_elsewhere(&rig.local, &rig.reference, "file-head", content).await;
+            if held {
+                fs::write(&file, b"the journal is here").unwrap();
+                assert!(!lets_a_move_in(&rig.local, rig.kind, &rig.reference).await);
+                let refused = rig.call("import").await.unwrap_err();
+                assert_eq!(refused.code, RefusalCode::LocalAdvanced, "{kind:?}");
+                assert!(rig.local.runner.is_returning(&rig.reference));
+                continue;
+            }
+            assert!(lets_a_move_in(&rig.local, rig.kind, &rig.reference).await);
+            rig.call("import").await.unwrap();
+            assert!(rig.local.runner.is_returning(&rig.reference));
+            rig.call("activate").await.unwrap();
+            assert!(!rig.local.runner.is_returning(&rig.reference), "{kind:?}");
+            assert!(rig.local.runner.session(&rig.reference).unwrap().is_none());
+            assert_eq!(fs::read(&rig.target).unwrap(), rig.bytes);
+        }
+    }
+}
+
 #[tokio::test]
 async fn file_move_never_replaces_a_journal_present_before_import_or_activation() {
     for (kind, pin, _) in CASES {

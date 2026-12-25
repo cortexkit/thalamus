@@ -10,12 +10,16 @@ use tokio::sync::oneshot;
 
 type ResultHook = Arc<dyn Fn(&Value) -> Option<Value> + Send + Sync>;
 
+/// A `pre_user` hook's answer, made from the module it is and its request.
+type MessageHook = Arc<dyn Fn(&str, &Value) -> Option<Value> + Send + Sync>;
+
 pub(crate) type NoticeGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
 #[derive(Default)]
 pub struct Mc {
     /// Every call in order: `{method, params, harness, session}`, the last two naming the
-    /// session the route was bound to (empty on a module-level route).
+    /// session the route was bound to (empty on a module-level route). A hook call also names
+    /// the `provider` it went to.
     pub calls: Mutex<Vec<Value>>,
     /// The wire bytes of Setup calls, for tests that pin the provider request.
     pub setup_bodies: Mutex<Vec<Vec<u8>>>,
@@ -27,6 +31,8 @@ pub struct Mc {
     pub phase_answers: Mutex<BTreeMap<String, Value>>,
     /// The answer to a `post_tool` hook, made from its request; none fails the hook.
     pub result_hook: Mutex<Option<ResultHook>>,
+    /// The answer to a `pre_user` hook, in place of `hook_answer`; none fails the hook.
+    pub message_hook: Mutex<Option<MessageHook>>,
     /// Hold the next hook's answer after the provider received the request.
     pub hook_gate: Mutex<Option<NoticeGate>>,
     /// Lose the next hook's reply after the test closes its daemon route.
@@ -51,17 +57,24 @@ pub struct Mc {
 }
 
 impl Mc {
-    fn answer(&self, body: &[u8], harness: &str, session: &str) -> Result<Vec<u8>, ()> {
+    fn answer(
+        &self,
+        body: &[u8],
+        provider: &str,
+        harness: &str,
+        session: &str,
+    ) -> Result<Vec<u8>, ()> {
         let call: Value = serde_json::from_slice(body).map_err(|_| ())?;
         if !self.unrecorded.load(Ordering::Relaxed) {
             if call["method"] == "compaction.setup" {
                 self.setup_bodies.lock().unwrap().push(body.to_vec());
             }
-            self.calls
-                .lock()
-                .unwrap()
-                .push(json!({"method": call["method"], "params": call["params"],
-                "harness": harness, "session": session}));
+            let mut entry = json!({"method": call["method"], "params": call["params"],
+                "harness": harness, "session": session});
+            if call["method"] == "transform.hook" {
+                entry["provider"] = json!(provider);
+            }
+            self.calls.lock().unwrap().push(entry);
         }
         if self.down.load(Ordering::SeqCst) {
             return Err(());
@@ -71,6 +84,13 @@ impl Mc {
             Some("transform.hook") if call["params"]["hook"] == "post_tool" => {
                 let hook = self.result_hook.lock().unwrap().clone();
                 hook.and_then(|hook| hook(&call["params"]))
+            }
+            Some("transform.hook")
+                if call["params"]["hook"] == "pre_user"
+                    && self.message_hook.lock().unwrap().is_some() =>
+            {
+                let hook = self.message_hook.lock().unwrap().clone();
+                hook.and_then(|hook| hook(provider, &call["params"]))
             }
             Some("transform.hook") => {
                 let phase = call["params"]["phase"].as_str().unwrap_or_default();
@@ -107,13 +127,14 @@ struct ModuleRoute(Arc<Mc>);
 impl Transport for ModuleRoute {
     async fn request(&self, body: Vec<u8>, _: Duration) -> Result<Vec<u8>, ClientError> {
         self.0
-            .answer(&body, "", "")
+            .answer(&body, "", "", "")
             .map_err(|_| ClientError::Unavailable)
     }
 }
 
 struct SessionRoute {
     mc: Arc<Mc>,
+    provider: String,
     harness: String,
     session: String,
 }
@@ -162,7 +183,7 @@ impl Route for SessionRoute {
         }
         let answer = self
             .mc
-            .answer(&body, &self.harness, &self.session)
+            .answer(&body, &self.provider, &self.harness, &self.session)
             .map_err(|_| CallError::Failed("scripted provider unavailable".into()));
         if call["method"] == "transform.hook" {
             let gate = self.mc.hook_gate.lock().unwrap().take();
@@ -197,13 +218,14 @@ impl ModuleRoutes for McRoutes {
 impl SessionRoutes for McRoutes {
     fn compaction(
         &self,
-        _: &str,
+        provider: &str,
         harness: &str,
         session: &str,
         _: crate::management::SessionScope,
     ) -> Box<dyn Route> {
         Box::new(SessionRoute {
             mc: self.0.clone(),
+            provider: provider.into(),
             harness: harness.into(),
             session: session.into(),
         })

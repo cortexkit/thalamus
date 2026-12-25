@@ -12,7 +12,6 @@ use cortexkit_role_llm_runner::read::JoinedSend;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::ops::Range;
-use thalamus_harness::ledger::delivery_text_sha256;
 
 /// What Claude Code puts between the texts that it joins.
 const SEPARATOR: &str = "\n";
@@ -43,7 +42,10 @@ pub(super) fn of_joined_text(message: &Value, deliveries: &[SendFacts]) -> Vec<J
         return Vec::new();
     }
     let texts = texts(message);
-    let digests: Option<Vec<String>> = deliveries.iter().map(|sent| digest(sent)).collect();
+    let digests: Option<Vec<String>> = deliveries
+        .iter()
+        .map(|sent| sent.sent_text_sha256())
+        .collect();
     let Some(digests) = digests.filter(|_| !texts.is_empty()) else {
         return Vec::new();
     };
@@ -60,11 +62,6 @@ pub(super) fn of_joined_text(message: &Value, deliveries: &[SendFacts]) -> Vec<J
         item(part, words, deliveries[send])
     });
     sends.collect::<Option<_>>().unwrap_or_default()
-}
-
-fn digest(facts: &SendFacts) -> Option<String> {
-    let kept = facts.text_sha256.clone();
-    kept.or_else(|| facts.text.as_deref().map(delivery_text_sha256))
 }
 
 /// The message's text parts that hold anything, with their positions among its parts.
@@ -97,7 +94,7 @@ impl Runner {
                 .store
                 .snapshot(reference, |tx| tx.message_send_deliveries(mid))?;
             let joined = of_joined_text(message, &sends);
-            return Ok((sends.into_iter().next().unwrap_or_default(), joined));
+            return Ok((SendFacts::of_message(sends).unwrap_or_default(), joined));
         }
         let facts = self
             .store
