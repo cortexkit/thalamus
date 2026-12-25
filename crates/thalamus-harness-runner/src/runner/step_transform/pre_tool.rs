@@ -7,12 +7,12 @@
 //! before left. The arguments they leave are checked against the tool's schema, and then
 //! every `validate` sees them. The caller holds no session lock and no store transaction here:
 //! a provider may take its whole budget.
+use super::in_force::{HookSet, RunHooks};
 use super::{budget_ms, covers, hook, StepItem, HOOK_CAP_MS};
-use crate::management::SessionScope;
 use crate::neutral::provider::Route;
 use crate::runner::daemon_upgrade::Upgrade;
 use crate::runner::store::pre_tool::{Change, INVALID_ARGUMENTS};
-use crate::runner::{Runner, SessionRecord};
+use crate::runner::Runner;
 use cortexkit_role_llm_runner::errors::tool_result_reasons::{
     PRE_TOOL_DENIED, PRE_TOOL_UNAVAILABLE,
 };
@@ -36,8 +36,8 @@ const SCHEMA_ERRORS_SHOWN: usize = 2_000;
 /// It is named for the first of the two hooks, because stored launches carry the name.
 const WAITS: &str = "pre_tool_wait_ms";
 
-/// Note on `surface` how long the hooks of each of its tools may take. A plan without such
-/// hooks leaves it as it is.
+/// Note on `surface` how long the hooks of `items` may take for each of its tools. A plan
+/// without such hooks leaves it as it is.
 pub(in crate::runner) fn note_waits(items: &[StepItem], surface: &mut Value) {
     let subscriptions = items.iter().flat_map(|item| &item.subscriptions);
     if !subscriptions
@@ -46,10 +46,16 @@ pub(in crate::runner) fn note_waits(items: &[StepItem], surface: &mut Value) {
     {
         return;
     }
+    note_tool_waits(|tool| budget_ms(items, tool), surface);
+}
+
+/// Note on `surface` how long the hooks of each of its tools may take, by `budget` in
+/// milliseconds.
+pub(super) fn note_tool_waits(budget: impl Fn(&str) -> u64, surface: &mut Value) {
     let tools = surface["tools"].as_array().into_iter().flatten();
     let waits: serde_json::Map<String, Value> = tools
         .filter_map(|tool| tool["name"].as_str())
-        .map(|name| (name.to_owned(), budget_ms(items, name)))
+        .map(|name| (name.to_owned(), budget(name)))
         .filter(|(_, wait)| *wait > 0)
         .map(|(name, wait)| (name, wait.into()))
         .collect();
@@ -95,36 +101,6 @@ pub fn longest_wait(surface: &Value) -> Duration {
     let waits = surface[WAITS].as_object().into_iter().flatten();
     let longest = waits.filter_map(|(_, wait)| wait.as_u64()).max();
     Duration::from_millis(longest.unwrap_or_default())
-}
-
-/// The hooks that a session's plan names for its tool calls, and the session they belong to.
-#[derive(Clone, Debug)]
-pub(crate) struct ToolHooks {
-    items: Vec<StepItem>,
-    harness: String,
-    session: String,
-    scope: Option<SessionScope>,
-}
-
-impl ToolHooks {
-    /// The hooks of `session`'s plan, or `None` when it names none.
-    pub(crate) fn of(session: &SessionRecord) -> Option<Self> {
-        let mut subscriptions = session.step_items.iter().flat_map(|s| &s.subscriptions);
-        subscriptions
-            .any(|subscription| subscription.hook == Hook::PreTool)
-            .then(|| Self {
-                items: session.step_items.clone(),
-                harness: session.harness.clone(),
-                session: session.session.clone(),
-                scope: session.launch.scope.clone(),
-            })
-    }
-
-    /// Whether any of them asks about calls of `tool`.
-    pub(crate) fn cover(&self, tool: &str) -> bool {
-        let mut subscriptions = self.items.iter().flat_map(|item| &item.subscriptions);
-        subscriptions.any(|subscription| covers(subscription, &Hook::PreTool, tool))
-    }
 }
 
 /// The call the hooks are asked about.
@@ -190,9 +166,18 @@ fn misfit(schema: Option<&Value>, provider: &str, input: &Value) -> Option<Strin
     ))
 }
 
-/// Ask every hook of `items` that covers the call, and say what becomes of it.
-pub(crate) async fn check(
-    items: &[StepItem],
+/// The hooks that a run started with, and what counts of them now.
+pub(super) struct Planned<'a, A> {
+    pub items: &'a [StepItem],
+    pub plan_id: Option<&'a str>,
+    /// The hooks of the latest accepted plan, read right before each hook call: one that was
+    /// taken away since the run started isn't asked any more.
+    pub accepted: A,
+}
+
+/// Ask every hook of the run that covers the call, and say what becomes of it.
+pub(super) async fn check<A: Fn() -> Option<HookSet>>(
+    hooks: Planned<'_, A>,
     session: &str,
     route: impl Fn(&str) -> Option<Box<dyn Route>>,
     upgrade: &Upgrade,
@@ -202,11 +187,20 @@ pub(crate) async fn check(
     let mut changes = Vec::new();
     let mut unchecked = None;
     for phase in [Phase::Mutate, Phase::Validate] {
-        for item in items {
+        for item in hooks.items {
             for subscription in &item.subscriptions {
                 if !covers(subscription, &Hook::PreTool, call.tool)
                     || subscription.phase.as_ref() != Some(&phase)
                 {
+                    continue;
+                }
+                let accepted = (hooks.accepted)();
+                let tool = Some(call.tool);
+                let taken_away = accepted.as_ref().is_some_and(|accepted| {
+                    let left = accepted.leaves(&item.provider, subscription, &[], tool);
+                    left.is_none()
+                });
+                if taken_away {
                     continue;
                 }
                 let subject = Subject::PreTool {
@@ -217,11 +211,14 @@ pub(crate) async fn check(
                     call_key: call.call_key.map(str::to_owned),
                     input: input.clone(),
                 };
-                let request = HookCall::new(subject.clone())
+                let mut request = HookCall::new(subject.clone())
                     .with_item(item.preset.clone(), item.params.clone());
+                request.plan_id = hooks.plan_id.map(str::to_owned);
                 let budget = Duration::from_millis(subscription.budget_ms.min(HOOK_CAP_MS));
                 let started = std::time::Instant::now();
-                let answer = match route(&item.provider) {
+                // Without the accepted plan nobody knows whether the module may see the call.
+                let route = accepted.and_then(|_| route(&item.provider));
+                let answer = match route {
                     Some(route) => hook(&*route, &request, budget, upgrade).await,
                     None => None,
                 };
@@ -300,13 +297,17 @@ impl Runner {
     /// [`check`] for a call of the session `hooks` belong to.
     pub(crate) async fn check_tool_call(
         &self,
-        hooks: &ToolHooks,
+        hooks: &RunHooks,
         call: Asked<'_>,
         input: Value,
     ) -> Checked {
         let route = self.hook_routes(&hooks.harness, &hooks.session, hooks.scope.clone());
         check(
-            &hooks.items,
+            Planned {
+                items: &hooks.set.items,
+                plan_id: hooks.plan_id.as_deref(),
+                accepted: || self.accepted_hooks(&hooks.reference),
+            },
             &hooks.session,
             route,
             &self.daemon_upgrade,

@@ -13,6 +13,7 @@ use crate::runner::tests_call_yield::{
     asked_to_hand_back, bash_call_key, finish, waiting_bash, with_urgent_owner, yielding,
 };
 use crate::runner::tests_held_calls::{self, Ends};
+use crate::runner::tests_ride_receipt::named_message;
 use crate::runner::Binding;
 use subc_protocol::FrameType;
 
@@ -97,6 +98,33 @@ fn check_note(read: &Value, shown: &Value, notice: &Value) {
         shown["row"]["parts"][0]["content"], "ECHO_RECOVERED",
         "{shown}"
     );
+}
+
+/// The agent stores a call's result as a step of its own after the reply that made the call,
+/// and the receipt of a send that went out with the result names that step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_a_rides_receipt_names_the_message_that_holds_the_result() {
+    let rig = Rig::new();
+    let tools = hold_tools(&rig);
+    let module = rig.start().await;
+    let owner = rig.binding();
+    let service = as_module(&owner, "aft");
+    let run = module
+        .start_run_planned(&owner, "start", PROMPT, noting_plan())
+        .await;
+    called(&rig, 1).await;
+    let send = json!({"send_id": "ride-1", "prompt": "A note.", "delivery": ["tool_result"]});
+    let sent = module.call(&service, "session.send", send).await;
+    assert_eq!(sent["state"], "pending", "{sent}");
+    tools.add_permits(1);
+    let ended = settle(&module.runner, &owner, &run, 45).await;
+    assert_eq!(ended["state"], "completed", "{ended}");
+    let status = delivered(&module, &service, "ride-1").await;
+    let page = read_with_facts(&module, &owner).await;
+    let message = named_message(&status, &page, "ride-1", "ECHO_RECOVERED");
+    assert_eq!(message["kind"], "tool", "{message}");
+    module.stop().await;
 }
 
 /// A reminder of the compaction provider's waits for the running tool call, goes to the model

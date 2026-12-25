@@ -1008,18 +1008,28 @@ fn shared_converter() -> std::sync::Arc<Converter> {
 
 #[tokio::test(start_paused = true)]
 async fn import_record_opencode1_samples_v1() {
+    record_opencode1_samples(1).await;
+}
+
+/// The first chat's second prompt has the marker of the Magic Context plugin.
+#[tokio::test(start_paused = true)]
+async fn import_record_opencode1_samples_v2() {
+    record_opencode1_samples(2).await;
+}
+
+async fn record_opencode1_samples(set: u8) {
     use crate::runner::{import::install::free_bytes_for_test, move_hosts::NotConverted};
     use crate::runner_tests::runner_import_install_tests::Hosts;
     use thalamus_harness_runner::test_assembly::{
         use_module_assembly, ModuleAssembly, TEST_MOVE_FALLBACKS,
     };
 
-    const CHILD: &str = "THALAMUS_TEST_IMPORT_OPENCODE1_V1_CHILD";
+    const CHILD: &str = "THALAMUS_TEST_IMPORT_OPENCODE1_CHILD";
     let Some(root) = std::env::var_os(CHILD) else {
         let isolated = tempfile::tempdir().unwrap();
         let root = isolated.path();
         let (_, module) = module_path!().split_once("::").unwrap();
-        let test = format!("{module}::import_record_opencode1_samples_v1");
+        let test = format!("{module}::import_record_opencode1_samples_v{set}");
         let status = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &test, "--nocapture"])
             .env(CHILD, root)
@@ -1049,6 +1059,11 @@ async fn import_record_opencode1_samples_v1() {
     ] {
         store::chat(&conn, id, title, version, updated);
         store::turns(&conn, id, 2);
+    }
+    let messages = if set == 1 { 4 } else { 5 };
+    if set > 1 {
+        let marked = format!("msg_{NEWEST}_000001_a");
+        store::compact(&conn, NEWEST, &marked, 112, store::PLUGIN_SUMMARY);
     }
     conn.execute_batch(
         "UPDATE session SET directory='/home/example/work/sample', time_created=time_updated-60000;
@@ -1096,7 +1111,10 @@ async fn import_record_opencode1_samples_v1() {
     converter.hold.send_replace(true);
     let first = prepare("prepare-example", NEWEST);
     let running = management(&f, &first).await.unwrap();
-    assert_eq!(running["progress"], json!({"done":4,"total":4}));
+    assert_eq!(
+        running["progress"],
+        json!({"done":messages,"total":messages})
+    );
     record_json(&mut recording, "prepare.request.json", &first);
     record_json(
         &mut recording,
@@ -1185,8 +1203,9 @@ async fn import_record_opencode1_samples_v1() {
     record_json(&mut recording, "list-page.request.json", &page);
     record_json(&mut recording, "list-page.reply.json", &answer);
 
-    let vectors =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/thalamus-import-opencode1-v1");
-    publish_or_check(&vectors, recording, "THALAMUS_TEST_IMPORT_OPENCODE1_V1_DIR");
+    let vectors = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("test-vectors/thalamus-import-opencode1-v{set}"));
+    let output = format!("THALAMUS_TEST_IMPORT_OPENCODE1_V{set}_DIR");
+    publish_or_check(&vectors, recording, &output);
     fs::write(root.join("checked"), []).unwrap();
 }

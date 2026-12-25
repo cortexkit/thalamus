@@ -10,7 +10,8 @@ use super::durable::{cut_by_restart, forget_keyed_answer, KeyedEntry};
 use super::loops::Ticket;
 use super::*;
 use crate::native_tools::result_intake::{Format, Policy};
-use crate::runner::pre_tool::{refusal_result, Asked, Checked, ToolHooks, UNAVAILABLE};
+use crate::runner::in_force::RunHooks;
+use crate::runner::pre_tool::{refusal_result, Asked, Checked, UNAVAILABLE};
 use crate::runner::store::pre_tool::{Change, PreTool};
 use crate::runner::store::tool_call_records::{CallState, ToolCallRecord};
 use crate::runner::{CallAnswer, NewCall, ResultJoin};
@@ -180,7 +181,7 @@ impl HeadTools {
     async fn decide(
         &self,
         reference: &str,
-        hooks: &ToolHooks,
+        hooks: &RunHooks,
         asked: Asked<'_>,
         args: &Value,
         cancelled: &Mutex<bool>,
@@ -218,7 +219,7 @@ impl HeadTools {
         starting: Starting,
         lane: Arc<Lane>,
         tool: String,
-        hooks: Box<ToolHooks>,
+        hooks: Arc<RunHooks>,
         loop_ticket: Option<Ticket>,
     ) {
         // Counted from here, so that a request waiting on the claim sees the hooks out.
@@ -238,7 +239,7 @@ impl HeadTools {
         starting: Starting,
         lane: Arc<Lane>,
         tool: String,
-        hooks: Box<ToolHooks>,
+        hooks: Arc<RunHooks>,
         loop_ticket: Option<Ticket>,
     ) {
         let reference = starting.reference.clone();
@@ -265,7 +266,7 @@ impl HeadTools {
         // The hooks may have taken a while: the session, its plan and its providers are looked
         // at again. In particular, a hook that failed because this module is being replaced
         // refuses nothing: the host asks again, and the next instance asks the hooks.
-        let (lane, tool, handle, record) = match self
+        let (lane, tool, handle, hooks) = match self
             .admit(&reference, &starting.session, &starting.value)
             .await
         {
@@ -273,9 +274,8 @@ impl HeadTools {
                 lane,
                 tool,
                 handle,
-                record,
-                ..
-            }) => (lane, tool, handle, record),
+                hooks,
+            }) => (lane, tool, handle, hooks),
             Ok(Admitted::Answer(reply)) => return self.end_unsent(starting, Some(reply)),
             Err(crate::runner::steps::RECOVERING) => return self.end_unsent(starting, None),
             Err(reason) => {
@@ -292,7 +292,7 @@ impl HeadTools {
                 };
                 // The answer reaches the waiting request through the claim.
                 let _ = self
-                    .send_new(starting, lane, tool, handle, &record, Some(checked))
+                    .send_new(starting, lane, tool, handle, &hooks, Some(checked))
                     .await;
             }
             Decided::Refuse { reason, .. }
@@ -419,8 +419,7 @@ impl HeadTools {
         lane: Arc<Lane>,
         tool: String,
         handle: thalamus_harness::contract::SessionHandle,
-        hooks: Box<ToolHooks>,
-        record: Box<SessionRecord>,
+        hooks: Arc<RunHooks>,
         loop_ticket: Option<Ticket>,
     ) {
         let tools = self.clone();
@@ -455,7 +454,7 @@ impl HeadTools {
                         lane,
                         tool,
                         handle,
-                        &record,
+                        &hooks,
                         input,
                         Some(loop_ticket),
                     );
