@@ -43,7 +43,7 @@ impl Lifecycle {
 
 /// How long the start of a move waits for a chat's lock. Whoever has it for longer is at work
 /// on the chat, and the caller of the move should hear that soon.
-const MOVE_LOCK_WAIT: Duration = Duration::from_secs(5);
+const MOVE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Why a session's process is stopped while the session goes on.
 #[derive(Clone, Copy)]
