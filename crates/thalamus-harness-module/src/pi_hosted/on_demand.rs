@@ -693,6 +693,34 @@ impl Supervisor {
         self.billing.advance_return_cut(journal, key, native, bytes)
     }
 
+    /// Whether the session folder `stored`, which a chat's record names, is one of this
+    /// module's, there or not.
+    pub(crate) fn keeps(&self, stored: &Path) -> bool {
+        crate::pi_hosted::sessions::launch_dir(self.data(), stored).is_some()
+    }
+
+    /// Declare the session folder of a chat whose journal was written back before a Pi ran on
+    /// it here. A move that brought the chat to its earlier computer limits what counts.
+    pub(crate) fn declare_returned(
+        &self,
+        launch: &crate::runner::host::Launch,
+    ) -> Result<(), String> {
+        let Some(paths) = &launch.private_host_paths else {
+            return Ok(());
+        };
+        let runner = self.runner().ok_or("the runner isn't attached")?;
+        let (_, imported_through_bytes) = runner
+            .pi_move_billing_at(launch, paths)
+            .map_err(|why| why.to_string())?;
+        self.billing
+            .declare_imported(paths, launch, imported_through_bytes)
+            .map_err(|why| format!("the chat's session folder couldn't be declared: {why:?}"))?;
+        match &launch.native_id {
+            Some(native) => self.billing.bind(launch, &native.0, false),
+            None => Ok(()),
+        }
+    }
+
     fn declare_session_root(
         &self,
         paths: &crate::runner::host::PrivateHostPaths,

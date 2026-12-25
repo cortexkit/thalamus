@@ -1259,6 +1259,30 @@ impl Tx<'_> {
     pub(crate) fn unsettled_sends<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
         self.record_rows("SELECT record FROM harness_runner_send WHERE session_ref=?1 AND json_extract(record,'$.state')='accepted' AND (COALESCE(json_extract(record,'$.delivered.as'),'pending')='pending' OR json_extract(record,'$.reconcile_deadline_ms') IS NOT NULL) ORDER BY seq",Kind::Send)
     }
+    /// The ids of the sends [`Self::unsettled_sends`] reads and of the runs that haven't
+    /// ended, on every history line that wasn't retired, oldest first.
+    pub(in crate::runner) fn unsettled_ids(&self) -> rusqlite::Result<(Vec<String>, Vec<String>)> {
+        let ids = |sql: &str| {
+            self.tx
+                .prepare(sql)?
+                .query_map([self.session_ref], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()
+        };
+        Ok((
+            ids("SELECT s.send_id FROM harness_runner_send s INDEXED BY harness_runner_live_send
+                 WHERE s.session_ref=?1 AND json_extract(s.record,'$.state')='accepted'
+                   AND (COALESCE(json_extract(s.record,'$.delivered.as'),'pending')='pending'
+                        OR json_extract(s.record,'$.reconcile_deadline_ms') IS NOT NULL)
+                   AND NOT EXISTS(SELECT 1 FROM harness_runner_tombstone t WHERE t.session_ref=?1
+                        AND t.lineage=json_extract(s.record,'$.lineage'))
+                 ORDER BY s.seq")?,
+            ids("SELECT r.run_id FROM harness_runner_run r INDEXED BY harness_runner_live_run
+                 WHERE r.session_ref=?1 AND json_extract(r.summary,'$.state') IN ('active','pending')
+                   AND NOT EXISTS(SELECT 1 FROM harness_runner_tombstone t WHERE t.session_ref=?1
+                        AND t.lineage=json_extract(r.summary,'$.lineage'))
+                 ORDER BY r.seq")?,
+        ))
+    }
     /// Send and delivery IDs in flight across all lineages, oldest send first.
     pub(crate) fn in_flight_sends(&self) -> rusqlite::Result<Vec<(String, String)>> {
         let mut query = self.tx.prepare_cached(IN_FLIGHT_SENDS)?;
@@ -1285,6 +1309,25 @@ impl Tx<'_> {
             )?
             .query_row([self.session_ref], |row| row.get(0))
             .optional()
+    }
+
+    /// Whether the run that the session's host runs now was asked to stop: its newest active
+    /// run, or, while none is active yet, one that was stopped once the host had its prompt.
+    /// It reads only the session's few live runs through their own index, and never the
+    /// session's large record, because every new tool call asks it.
+    pub(crate) fn current_run_stopping(&self) -> rusqlite::Result<bool> {
+        self.tx
+            .prepare_cached(
+                "SELECT COALESCE(json_extract(summary,'$.cancel_requested'),0)
+                 FROM harness_runner_run INDEXED BY harness_runner_live_run
+                 WHERE session_ref=?1 AND json_extract(summary,'$.state') IN ('active','pending')
+                   AND (json_extract(summary,'$.state')='active'
+                        OR json_extract(summary,'$.cancel_requested')=1)
+                 ORDER BY json_extract(summary,'$.state')='active' DESC, seq DESC LIMIT 1",
+            )?
+            .query_row([self.session_ref], |row| row.get(0))
+            .optional()
+            .map(Option::unwrap_or_default)
     }
 
     /// [`Self::live_sends`] narrowed to `send_ids`, in the same order: for a caller that

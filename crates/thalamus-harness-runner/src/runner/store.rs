@@ -682,6 +682,12 @@ impl<'a> Tx<'a> {
             payer: None,
         }
     }
+
+    /// Append the events queued on a [`Self::detached`] handle, and the notices for the
+    /// senders of the sends it wrote. Nobody listens yet while the store is being opened.
+    pub(super) fn finish_detached(self) -> rusqlite::Result<()> {
+        self.flush().map(drop)
+    }
 }
 
 impl Tx<'_> {
@@ -2712,7 +2718,7 @@ impl Store {
             .map_err(|error| typed_store_error(changed.into_inner(), error))
     }
     /// A handle for reading in `tx`: it queues no events and admits nothing.
-    pub(super) fn reading<'a>(&'a self, tx: &'a Transaction<'a>, session_ref: &'a str) -> Tx<'a> {
+    pub(crate) fn reading<'a>(&'a self, tx: &'a Transaction<'a>, session_ref: &'a str) -> Tx<'a> {
         Tx {
             launch_commits: None,
             imported: self.has_import(session_ref),

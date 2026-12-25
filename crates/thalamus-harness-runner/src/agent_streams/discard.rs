@@ -544,6 +544,21 @@ impl Worker {
             pending.finish_container((self.clock)());
             return Ok(());
         }
+        // A part's container is filled again when its chat moves again. The copy waits until a
+        // discard that is on its way has ended, and none begins before the move is over.
+        let runner = self.runner.as_ref().and_then(std::sync::Weak::upgrade);
+        let _alone = match &runner {
+            Some(runner) if pending.ends_with_session() => Some(runner.part_discards.lock().await),
+            _ => None,
+        };
+        if pending.ends_with_session()
+            && self
+                .store
+                .with_read(|conn| crate::agent_data::parts::is_sending(conn, container))?
+        {
+            pending.due = Some((self.clock)().saturating_add(CONFIRM_MS));
+            return Ok(());
+        }
         let result = match self.cover.quiesce(&pending.session).await {
             Ok(true) => self.door.discard(container).await,
             Ok(false) => Err(DoorError::new(
