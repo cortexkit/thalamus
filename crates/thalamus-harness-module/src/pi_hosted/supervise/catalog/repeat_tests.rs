@@ -278,6 +278,58 @@ async fn what_the_chats_pis_learn_starts_one_pi_for_the_list_and_not_again_for_t
     rig.stop(watching).await;
 }
 
+/// Somebody without a running Pi adds a key: Pi's list is read again at once, not hours later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_login_starts_a_pi_for_the_list_and_other_news_of_the_vault_doesnt() {
+    use crate::vault_relay::{stand_in::StandIn, vault::Service, Relay};
+    let mut rig = Rig::new(READ_AGAIN);
+    let vault = StandIn::new();
+    let relay = Relay::start(&rig.settings.data, vault.clone()).unwrap();
+    let settings = Arc::get_mut(&mut rig.settings).unwrap();
+    settings.vault_relay = Some(HostVault::Relay(relay.hosted()));
+    let packages = ["anthropic-auth", "claustrum-auth"].map(|id| {
+        let package = rig.layout.root.join(id);
+        std::fs::create_dir_all(&package).unwrap();
+        package
+    });
+    settings.hosted.plugins = Some(packages.to_vec());
+    let rows = |change: &dyn Fn(&mut Vec<Value>)| {
+        let mut listing = vault.listing.lock().unwrap();
+        let mut body: Value = serde_json::from_str(&listing).unwrap();
+        change(body["result"]["credentials"].as_array_mut().unwrap());
+        *listing = body.to_string();
+    };
+    let key = json!({"id": "apikey:new", "type": "apikey", "auth_method": "apikey",
+        "categories": ["llm-provider"], "provider_ids": ["openai-platform"], "record_version": 1});
+    let notice = |view: &str| vault.notify(Service::Claustrum, &json!({"view": view}).to_string());
+
+    let watching = rig.watch();
+    rig.publishes(&["old"]).await;
+    until("watch", || vault.open_watches(Service::Claustrum) == 1).await;
+    // A refreshed login and one of a plugin that this Pi doesn't load change nothing.
+    rows(&|rows| {
+        rows[0]["record_version"] = json!(99);
+        rows.retain(|row| row["refresh_adapter"] != "openai");
+    });
+    notice("refreshed");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(rig.starts(), 1);
+
+    rig.lists(&["new", "old"]);
+    rows(&|rows| rows.push(key.clone()));
+    notice("added");
+    rig.publishes(&["new", "old"]).await;
+    assert_eq!(rig.starts(), 2);
+
+    // One that is added while the vault can't be watched is found once it can.
+    rig.lists(&["old"]);
+    rows(&|rows| rows.retain(|row| row["id"] != "apikey:new"));
+    vault.end_watches(Service::Claustrum, crate::vault_relay::vault::End::Lost);
+    rig.publishes(&["old"]).await;
+    assert_eq!(rig.starts(), 3);
+    rig.stop(watching).await;
+}
+
 /// The online list as pi.dev answers it, with one model that no released Pi has.
 pub(crate) fn write_online_list(folder: &std::path::Path) {
     let later = json!({"id": "deepseek-released-later", "name": "Released later",

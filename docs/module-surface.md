@@ -729,8 +729,10 @@ folder, and each listed head has its own.
   the module reads the list again.
 - When no listed head runs, the module starts a Pi only to read its list. That Pi looks for
   at most ten seconds first. The module starts it again every four hours, and once when an
-  on-demand Pi has learned a model that the module doesn't list. A read that fails keeps the
-  list that was published.
+  on-demand Pi has learned a model that the module doesn't list. It also starts one as soon as
+  the vault gives Pi's sign-in packages another login or takes one back, so that the models of
+  a new API key are offered within a few seconds. A read that fails keeps the list that was
+  published.
 
 `PI_OFFLINE`, set to anything in `pi.env` or `pi.hosted_heads.env`, turns all of these requests
 off. Pi then offers the models it was built with and the ones in its `models-store.json`.
