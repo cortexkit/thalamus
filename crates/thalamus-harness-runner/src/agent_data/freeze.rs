@@ -533,7 +533,8 @@ impl Drop for Activity {
 pub(crate) enum Stage {
     /// It gets its places on this computer. Its data aren't here yet.
     Places,
-    /// Its data are here, and what they hold beyond the index is taken in.
+    /// Its data are here, and the messages in them that the runner's store doesn't hold yet
+    /// are taken in.
     Intake,
 }
 

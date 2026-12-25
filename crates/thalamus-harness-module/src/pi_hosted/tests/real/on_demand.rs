@@ -583,13 +583,6 @@ async fn comes_back_elsewhere(moved: bool) {
             false,
         )
         .await;
-        let start = json!({"send_id": "start-moved", "plan": plan, "model": model});
-        let started = open_tests::call_as(&runner, &there, "harness.host_start", start).await;
-        assert_eq!(started.unwrap()["started"], true);
-        let adopt = json!({"send_id": "adopt-moved", "plan": plan});
-        open_tests::call_as(&runner, &there, "session.adopt", adopt)
-            .await
-            .unwrap();
         from_hosted.shutdown().await;
         brought = Some(cut);
     }
@@ -609,10 +602,13 @@ async fn comes_back_elsewhere(moved: bool) {
         ("t3", "Keep this context."),
     ] {
         let mut params = json!({"send_id": send, "prompt": prompt});
-        if send == "t1" && !moved {
+        if send == "t1" {
+            // A chat that a move brought starts here with a plan of its own too.
             params["plan"] = plan.clone();
             params["model"] = model.clone();
-            params["retention_policy"] = backed_up();
+            if !moved {
+                params["retention_policy"] = backed_up();
+            }
         }
         let sent = open_tests::went_out(&runner, &there, &params).await;
         let end = ended(&runner, &there, &sent["run_id"], 30).await;
@@ -658,6 +654,8 @@ async fn comes_back_elsewhere(moved: bool) {
                 .with_file_hosts(Some(FileHost::Pi(supervisor)), None),
         );
     }
+    // A chat that is back is recovered by the watcher, which the module always runs.
+    let watcher = runner.spawn_watcher();
     let before = open_tests::captures(new.mock.1).len();
     comes_back_on_another_computer(&runner, &here, &door, &NewComputer::default(), &old_folder)
         .await;
@@ -697,6 +695,7 @@ async fn comes_back_elsewhere(moved: bool) {
     ] {
         assert!(request.contains(text), "{text}: {request}");
     }
+    watcher.abort();
     hosted.shutdown().await;
 }
 

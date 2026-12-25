@@ -279,25 +279,37 @@ async fn run_ends(rig: &Rig, binding: &super::super::Binding) -> Vec<(Value, Val
 }
 
 async fn advance_mock_ids(source: &Rig, receivers: &[&Rig]) {
+    for receiver in receivers {
+        skip_mock_ids(receiver, used_mock_ids(source)).await;
+    }
+}
+
+/// How many message IDs the stand-in of `rig` has gone through.
+fn used_mock_ids(rig: &Rig) -> usize {
+    let sent = std::fs::read_to_string(rig.out.join("requests.jsonl")).unwrap();
+    sent.lines().count()
+}
+
+/// Have the stand-in of `receiver` leave out its next `count` message IDs.
+async fn skip_mock_ids(receiver: &Rig, count: usize) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     // The stand-in generates message IDs from its HTTP request counter. Even a GET
     // that returns 404 advances that counter without adding messages to a session.
     // This keeps a resumed turn from reusing an ID already in the imported journal.
-    let sent = std::fs::read_to_string(source.out.join("requests.jsonl")).unwrap();
-    for receiver in receivers {
-        for _ in sent.lines() {
-            let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", receiver.port))
-                .await
-                .unwrap();
-            socket
-                .write_all(b"GET /reserve-message-id HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-                .await
-                .unwrap();
-            let mut reply = Vec::new();
-            socket.read_to_end(&mut reply).await.unwrap();
-            assert!(reply.starts_with(b"HTTP/1.1 404"));
-        }
+    for _ in 0..count {
+        let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", receiver.port))
+            .await
+            .unwrap();
+        socket
+            .write_all(
+                b"GET /reserve-message-id HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        socket.read_to_end(&mut reply).await.unwrap();
+        assert!(reply.starts_with(b"HTTP/1.1 404"));
     }
 }
 
@@ -586,6 +598,7 @@ async fn comes_back_elsewhere(moved: bool) {
         adopt_moved(&old, &there).await;
         limit = Some(std::fs::metadata(&file).unwrap().len());
         brought = Some(cut);
+        advance_mock_ids(&origin, &[&old]).await;
         origin.host.shutdown().await;
     } else {
         first["model"] = model();
@@ -636,10 +649,12 @@ async fn comes_back_elsewhere(moved: bool) {
     old.host.shutdown().await;
     old.watcher.abort();
     let old_root = old.root.clone();
+    let used = used_mock_ids(&old);
     drop(old);
     std::fs::remove_dir_all(&old_root).unwrap();
 
     let new = Rig::start_at(new_root, None, &json!({})).await;
+    skip_mock_ids(&new, used).await;
     let here = bound(&new);
     comes_back_on_another_computer(
         &new.runner,
@@ -686,6 +701,7 @@ async fn comes_back_elsewhere(moved: bool) {
     }
 
     let next = Rig::start_at(homes.join("next-user"), None, &json!({})).await;
+    advance_mock_ids(&new, &[&next]).await;
     let last = bound(&next);
     let kind = "claude-code-session";
     let cut = StreamMove::export(&new.runner, &reference, None, kind, true).await;

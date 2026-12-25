@@ -209,7 +209,8 @@ impl Receiver {
         &self.door
     }
 
-    /// The one approved, bound folder on this computer of the project that `agent` works in.
+    /// The folder on this computer of the project that `agent` works in: the only one that the
+    /// person approved and that Agents and Projects confirmed as this project's.
     pub(crate) async fn agent_folder(&self, agent: &str) -> Result<folder::Folder, ErrorBody> {
         folder::find(self.registry.as_ref(), agent).await
     }

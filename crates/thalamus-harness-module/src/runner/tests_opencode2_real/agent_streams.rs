@@ -1199,7 +1199,8 @@ async fn comes_back_elsewhere(moved: bool) {
     };
     let root = new.root.canonicalize().unwrap();
     assert!(std::path::Path::new(server).starts_with(root), "{server}");
-    // The Spending Tracker knows a reply it has counted by its id, so the import keeps each.
+    // The module that counts usage knows a reply it has counted by the reply's id, so the
+    // import has to keep every id.
     let client = host.running_client().await.unwrap();
     let export = client.session_export(&session).await.unwrap().unwrap();
     let export: Value = serde_json::from_slice(&export).unwrap();

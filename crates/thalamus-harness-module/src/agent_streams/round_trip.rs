@@ -1298,7 +1298,8 @@ pub(crate) async fn check_move_cut(
     }
 }
 
-/// What `session_ref`'s stream in `door` replays to, read from its floor.
+/// What `session_ref`'s stream in `door` replays to, read from the oldest byte that the stream
+/// still holds.
 pub(crate) fn replay(door: &StandInDoor, session_ref: &str) -> Replay {
     let (floor, bytes) = door.stream(session_ref);
     let mut replay = Replay::default();
@@ -1451,7 +1452,8 @@ pub(crate) async fn comes_back_on_another_computer(
     let reads = door.calls("session.read");
     assert!(super::bring_back::prepare(&store, true).unwrap());
     runner.close_returning_for_test();
-    // A start recovers its sessions beside this. A chat that comes back later is recovered then.
+    // The module's start recovers its sessions in the background while the chats are brought
+    // back. A chat that comes back after that is recovered once it is there.
     tokio::spawn(runner.background_recovery());
     let restorer = Restorer::new(store.clone(), door.clone(), runner, new.opencode2.clone())
         .unwrap()
