@@ -1152,6 +1152,7 @@ fn the_read_entry_shape_has_an_explicit_facts_policy() {
         speaks_for: None,
         notice: true,
         keep: true,
+        changed_by: vec!["fixture-module".into()],
         notices: Vec::new(),
         tool_times: Vec::new(),
         host_parts: Vec::new(),

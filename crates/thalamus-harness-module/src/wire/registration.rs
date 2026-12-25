@@ -89,7 +89,8 @@ impl Claims {
         }
     }
 
-    async fn call(&self, request: &ClaimMintRequest) -> Result<Frame, ClaimError> {
+    /// Send any request of this module's to the daemon, and wait for its reply.
+    pub(super) async fn call(&self, request: &impl serde::Serialize) -> Result<Frame, ClaimError> {
         let corr = self.next.fetch_add(1, Ordering::Relaxed);
         let (send, receive) = oneshot::channel();
         let tx = {
