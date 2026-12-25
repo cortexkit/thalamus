@@ -519,6 +519,45 @@ impl Tx<'_> {
     }
 }
 
+/// The tables in which a row names a run. Their fences refuse a row whose run has no record, as
+/// a late writer of an erased session would write it.
+const RUN_ROWS: [&str; 5] = [
+    "harness_runner_call",
+    "harness_runner_live_call",
+    "harness_runner_run_steer",
+    "harness_runner_call_cursor",
+    "harness_runner_mid_owner",
+];
+
+/// Write the rows of a session that comes from another store. Its messages still name the runs
+/// that wrote them, but no record of a finished run comes along, so for this one transaction the
+/// fences of [`RUN_ROWS`] are taken away. They come back before it ends, and a rollback brings
+/// them back too. A store that never erased a session has no fences yet.
+pub(crate) fn past_run_fences<T, E: From<rusqlite::Error>>(
+    tx: &Transaction<'_>,
+    write: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    let fenced: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master
+         WHERE type='trigger' AND name='retention_harness_runner_mid_owner_INSERT')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !fenced {
+        return write();
+    }
+    for table in RUN_ROWS {
+        for op in FENCED_OPS {
+            tx.execute_batch(&format!("DROP TRIGGER IF EXISTS retention_{table}_{op};"))?;
+        }
+    }
+    let written = write()?;
+    Tx::detached(tx, "").install_retention_fences()?;
+    Ok(written)
+}
+
+const FENCED_OPS: [&str; 2] = ["INSERT", "UPDATE"];
+
 impl Tx<'_> {
     /// Install the write fences that keep any writer off a retired session's rows. They
     /// are one trigger per table, covering every retired session, so installing them is
@@ -569,12 +608,12 @@ impl Tx<'_> {
                 "runner_tag_message" | "harness_compaction_setup" => format!(" OR EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.{key} AND lineage=NEW.lineage)"),
                 "harness_runner_send" | "harness_runner_run" | "harness_runner_landing_intent" => format!(" OR EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.{key} AND lineage=json_extract(NEW.record,'$.lineage'))"),
                 "harness_runner_entry" | "harness_runner_entry_media" | "harness_runner_media" | "harness_runner_entry_part" | "harness_runner_lineage" | "harness_runner_run_summary" | "harness_runner_entry_fact" | "harness_runner_window_view" => format!(" OR EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.{key} AND lineage=NEW.lineage)"),
-                "harness_runner_call" | "harness_runner_live_call" | "harness_runner_run_steer" | "harness_runner_call_cursor" | "harness_runner_mid_owner" => format!(" OR NOT EXISTS(SELECT 1 FROM harness_runner_run r WHERE r.session_ref=NEW.{key} AND r.run_id=NEW.run_id) OR EXISTS(SELECT 1 FROM harness_runner_run r JOIN harness_runner_tombstone t ON t.session_ref=r.session_ref AND t.lineage=json_extract(r.record,'$.lineage') WHERE r.session_ref=NEW.{key} AND r.run_id=NEW.run_id)"),
+                table if RUN_ROWS.contains(&table) => format!(" OR NOT EXISTS(SELECT 1 FROM harness_runner_run r WHERE r.session_ref=NEW.{key} AND r.run_id=NEW.run_id) OR EXISTS(SELECT 1 FROM harness_runner_run r JOIN harness_runner_tombstone t ON t.session_ref=r.session_ref AND t.lineage=json_extract(r.record,'$.lineage') WHERE r.session_ref=NEW.{key} AND r.run_id=NEW.run_id)"),
                 "harness_runner_transition" => format!(" OR EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.{key} AND lineage=NEW.new_lineage)"),
                 "harness_compaction_state" => format!(" OR EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.{key} AND lineage=json_extract(NEW.state,'$.lineage'))"),
                 _ => String::new(),
             };
-            for op in ["INSERT", "UPDATE"] {
+            for op in FENCED_OPS {
                 self.tx.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS retention_{table}_{op} BEFORE {op} ON {table} WHEN {retired}{old_lineage} BEGIN SELECT RAISE(ABORT,'retired session writer'); END;"))?;
             }
         }

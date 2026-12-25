@@ -16,6 +16,11 @@ fn store() -> Connection {
             conn.execute_batch(migration.statements).unwrap();
         }
     }
+    let mut conn = conn;
+    let tx = conn.transaction().unwrap();
+    // As in a store that has erased a session before, like nearly every one in use.
+    Tx::detached(&tx, "").install_retention_fences().unwrap();
+    tx.commit().unwrap();
     conn
 }
 
@@ -800,4 +805,39 @@ fn a_moved_session_keeps_its_tool_result_cut_and_binding() {
         )
         .unwrap();
     assert_eq!(moved, (key, 2, 7, "user".into(), "0".into()));
+}
+
+/// A finished run's record doesn't come along, only the messages that name it. The fences of the
+/// receiver's store let those in, and stand again afterwards for everybody else.
+#[test]
+fn messages_of_finished_runs_pass_the_fences_of_a_used_store() {
+    const OWNER: &str = "INSERT INTO harness_runner_mid_owner VALUES (?1,?2,'finished-run','turn')";
+    let mut source = store();
+    let source = source.transaction().unwrap();
+    let reference = seed(&source, crate::runner::host::CLAUDE_CODE);
+    past_run_fences(&source, || source.execute(OWNER, [&*reference, "reply"])).unwrap();
+    let bytes = snapshot(&source, &reference).unwrap();
+    let record = json!({"harness":"claude-code","session":NATIVE,"lineage":"destination-line"});
+
+    let mut receiver = store();
+    let target = receiver.transaction().unwrap();
+    apply(&target, &bytes).unwrap();
+    write_session(&target, &reference, &record);
+    assert!(take_pending(&target, &reference).unwrap());
+    let owner = |tx: &Transaction<'_>| -> String {
+        let of_reply = "SELECT run_id FROM harness_runner_mid_owner WHERE mid='reply'";
+        tx.query_row(of_reply, [], |row| row.get(0)).unwrap()
+    };
+    assert_eq!(owner(&target), "finished-run");
+    let late = |tx: &Transaction<'_>| tx.execute(OWNER, [&*reference, "late"]).unwrap_err();
+    assert!(late(&target).to_string().contains("retired session writer"));
+
+    // The same for a chat that comes back unchanged to a copy that lost the row.
+    past_run_fences(&target, || {
+        target.execute("DELETE FROM harness_runner_mid_owner", [])
+    })
+    .unwrap();
+    reopen(&target, &bytes).unwrap();
+    assert_eq!(owner(&target), "finished-run");
+    assert!(late(&target).to_string().contains("retired session writer"));
 }

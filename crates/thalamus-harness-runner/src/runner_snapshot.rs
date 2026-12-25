@@ -14,7 +14,7 @@ mod tests;
 mod validate;
 
 use crate::move_sessions::{self, SnapshotTreatment, TABLES};
-use crate::runner::store::client_messages;
+use crate::runner::store::{client_messages, retention::past_run_fences};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -259,12 +259,16 @@ pub fn apply(tx: &Transaction<'_>, bytes: &[u8]) -> Result<(), Error> {
 /// that differ. Display facts from the cut replace the old live receipts.
 pub fn reopen(tx: &Transaction<'_>, bytes: &[u8]) -> Result<(), Error> {
     let snapshot = decode(bytes)?;
-    validate::document(tx, &snapshot)?;
+    past_run_fences(tx, || reopen_with(tx, &snapshot))
+}
+
+fn reopen_with(tx: &Transaction<'_>, snapshot: &Snapshot) -> Result<(), Error> {
+    validate::document(tx, snapshot)?;
     let reference = &snapshot.session_ref;
     let record =
         session::read(tx, reference)?.ok_or_else(|| refuse("session_not_admitted", reference))?;
     if session::portable(&record) != snapshot.session {
-        session::merge(tx, &snapshot)?;
+        session::merge(tx, snapshot)?;
     }
     for (table, _, treatment) in move_sessions::TABLES {
         match treatment {
@@ -286,8 +290,8 @@ pub fn reopen(tx: &Transaction<'_>, bytes: &[u8]) -> Result<(), Error> {
         }
     }
     rows::remove(tx, reference, "harness_runner_adopt")?;
-    rides::restore(tx, &snapshot)?;
-    name_client_messages(tx, &snapshot)
+    rides::restore(tx, snapshot)?;
+    name_client_messages(tx, snapshot)
 }
 
 /// The staged rows are the session's now: note which of its messages a caller can still repeat.
@@ -335,9 +339,10 @@ pub fn take_pending(tx: &Transaction<'_>, session_ref: &str) -> Result<bool, Err
         return Err(invalid("pending import belongs to another session"));
     }
     session::merge(tx, &snapshot)?;
-    for (table, data) in &snapshot.tables {
-        rows::insert(tx, session_ref, table, data)?;
-    }
+    past_run_fences(tx, || {
+        let mut tables = snapshot.tables.iter();
+        tables.try_for_each(|(table, data)| rows::insert(tx, session_ref, table, data))
+    })?;
     rides::restore(tx, &snapshot)?;
     name_client_messages(tx, &snapshot)?;
     abort(tx, session_ref)?;
