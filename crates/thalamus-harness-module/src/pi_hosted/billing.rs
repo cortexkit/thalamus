@@ -66,6 +66,8 @@ pub(super) struct Billing {
     data: PathBuf,
     source: Source<Document>,
     acks: Option<PathBuf>,
+    #[cfg(feature = "test-support")]
+    test_reader_watermark: Option<PathBuf>,
 }
 
 impl Billing {
@@ -76,6 +78,9 @@ impl Billing {
             acks: data
                 .parent()
                 .map(|home| home.join("astrocyte/acks/pi.json")),
+            #[cfg(feature = "test-support")]
+            test_reader_watermark: std::env::var_os("THALAMUS_TEST_READER_WATERMARK_FILE")
+                .map(PathBuf::from),
         }
     }
 
@@ -439,9 +444,35 @@ impl Billing {
             .iter()
             .find(|root| root.path == paths.session_dir);
         match root {
-            Some(root) => Ok(root.released_by(acks.as_ref(), now)),
+            Some(root) => Ok(self.released(root, acks.as_ref(), now)),
             None => Ok(!self.check_path(&paths.session_dir)?),
         }
+    }
+
+    /// [`Root::released_by`], unless a test's reader answers in its place.
+    fn released(&self, root: &Root, acks: Option<&BTreeMap<String, u64>>, now: u64) -> bool {
+        #[cfg(feature = "test-support")]
+        if let Some(released) = self.released_by_test_reader(root) {
+            return released;
+        }
+        root.released_by(acks, now)
+    }
+
+    /// What the test reader's watermark says of `root`, when a test names one. It stands in
+    /// for the acknowledgement and for elapsed grace, as it does for Claude Code's sessions
+    /// (`claude_code::billing`): the conformance kit advances retention without the wall
+    /// clock.
+    #[cfg(feature = "test-support")]
+    fn released_by_test_reader(&self, root: &Root) -> Option<bool> {
+        let watermark = fs::read_to_string(self.test_reader_watermark.as_ref()?)
+            .ok()
+            .and_then(|text| text.trim().parse::<u64>().ok());
+        Some(
+            root.state == State::Done
+                && watermark
+                    .zip(root.done_at_ms)
+                    .is_some_and(|(read, done)| read >= done.saturating_add(DELETE_AFTER_MS)),
+        )
     }
 
     /// The folder and session reference of each session whose Pi has ended for good and
@@ -490,7 +521,7 @@ impl Billing {
                 continue;
             };
             if root.acknowledged_by(acks.as_ref()) {
-                if root.released_by(acks.as_ref(), now) && !served.contains(&root.path) {
+                if self.released(root, acks.as_ref(), now) && !served.contains(&root.path) {
                     if let Err(error) = self.remove(current, at) {
                         failures.push(error);
                     }

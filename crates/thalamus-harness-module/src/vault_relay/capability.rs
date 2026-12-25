@@ -21,6 +21,10 @@ pub(crate) struct Saved {
     pub(crate) bearer: Hash,
     pub(crate) holder: Hash,
     pub(crate) plugins: Vec<Plugin>,
+    /// A digest of what the host was told of the computer's proxy. It has nothing to do with the
+    /// relay, but shares this value ([`crate::module_secrets::Secrets::started_with`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) proxy: Option<crate::proxy_change::Kept>,
 }
 
 pub(crate) struct Capability {

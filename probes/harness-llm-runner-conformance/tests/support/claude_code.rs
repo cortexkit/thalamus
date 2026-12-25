@@ -179,6 +179,34 @@ pub(super) fn delivered_notice_texts(
     Ok(result)
 }
 
+/// The message `mid` of kit session `name`, as the module's journal reader reads it from
+/// Claude Code's session file.
+pub(super) fn stored_message(root: &Path, name: &str, mid: &str) -> Result<Value, HarnessError> {
+    use thalamus_harness_module::claude_code::journal::Journal;
+    let file = session_file(&session_folder(root, name)?)?
+        .ok_or_else(|| error("Claude Code wrote no session file"))?;
+    let mut journal = Journal::new(file);
+    journal.refresh().map_err(error)?;
+    let mut bodies = journal.bodies(&[mid]).map_err(error)?;
+    bodies
+        .remove(mid)
+        .ok_or_else(|| error(format!("Claude Code's session file holds no message {mid}")))
+}
+
+/// Whether Claude Code has written a compaction boundary into kit session `name`'s file.
+pub(super) fn compacted(root: &Path, name: &str) -> Result<bool, HarnessError> {
+    let Some(file) = session_file(&session_folder(root, name)?)? else {
+        return Ok(false);
+    };
+    let raw =
+        std::fs::read_to_string(&file).map_err(|e| error(format!("{}: {e}", file.display())))?;
+    Ok(raw
+        .lines()
+        // The writer may still be appending the last row.
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .any(|row| row["subtype"] == "compact_boundary"))
+}
+
 /// A notice is a module's message the runner delivers with a tool call's result (it
 /// "rides" the result) rather than as a message of its own. This reads that carrying
 /// result from Claude Code's own session file: the message holding the result of the call

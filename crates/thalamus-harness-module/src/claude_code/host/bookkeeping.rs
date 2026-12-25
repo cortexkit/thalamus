@@ -204,7 +204,7 @@ pub(super) fn apply(state: &mut State, generation: u64, event: Event) {
                             error.provider_detail_code = Some(UPSTREAM_UNREACHABLE.into());
                         }
                         // The 502 was the gateway's own, so the run's error has no status.
-                        Unreached::Certificate(fault) => {
+                        Unreached::Fault(fault) => {
                             *error = fault.run_error(std::mem::take(&mut error.message)).into();
                         }
                     }

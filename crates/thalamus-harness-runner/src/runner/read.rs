@@ -543,11 +543,20 @@ pub fn host_error(error: &Value) -> RunError {
         media.classify(&mut run);
         return run;
     }
-    if let Some(fault) = certificate_fault(name, &message).filter(|_| status.is_none()) {
-        let mut run = fault.run_error(message);
-        run.provider_detail_code = Some(name.to_owned());
-        return run;
-    }
+    let found_no_connection = status.is_none() && is_connection_error(name, &message);
+    let message = if found_no_connection {
+        let fault = super::connection::Fault::named(&message);
+        let explained = super::connection::explained(&message);
+        let message = explained.map_or(message, str::to_owned);
+        if let Some(fault) = fault {
+            let mut run = fault.run_error(message);
+            run.provider_detail_code = Some(name.to_owned());
+            return run;
+        }
+        message
+    } else {
+        message
+    };
     let length_refused = crate::neutral::length_refusal::parse(&message).is_some()
         || error["data"]["response_body"]
             .as_str()
@@ -610,14 +619,10 @@ pub fn host_error(error: &Value) -> RunError {
     run
 }
 
-/// What was wrong with the provider's certificate, when that ended the connection. Read only
-/// from a harness's own connection error: OpenCode 2 has a type for it, and Pi keeps the words
-/// "Connection error." of the provider's client in front.
-fn certificate_fault(name: &str, message: &str) -> Option<super::certificate::Fault> {
-    let connection = name == "provider.transport" || message.starts_with("Connection error.");
-    connection
-        .then(|| super::certificate::Fault::named(message))
-        .flatten()
+/// Whether this is a harness's own error about its connection to the provider: OpenCode 2 has a
+/// type for it, and Pi keeps the words "Connection error." of the provider's client in front.
+pub(super) fn is_connection_error(name: &str, message: &str) -> bool {
+    name == "provider.transport" || message.starts_with("Connection error.")
 }
 
 const CHATGPT_USAGE_LIMIT_REACHED: &str = "usage_limit_reached";
@@ -1028,6 +1033,7 @@ pub(super) struct Beside {
     host_frames: Vec<cortexkit_role_llm_runner::attribution::HostFrame>,
     joined_sends: Vec<cortexkit_role_llm_runner::read::JoinedSend>,
     live_id: Option<String>,
+    changed_by: Vec<String>,
 }
 
 pub(super) fn claude_denied(call: &crate::bridge::shim_v4::ToolCallFacts) -> bool {
@@ -1073,6 +1079,10 @@ pub(super) struct Entry<'a> {
     /// `notice_keep`), served beside `notice` wherever it is.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub keep: bool,
+    /// The modules that the user allowed to replace text of the message and that did (llm-runner
+    /// §11.2). Every read names them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub changed_by: Vec<String>,
     /// The sends that rode this message's tool results, served only when the read asks
     /// for display facts.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -2249,6 +2259,7 @@ impl Runner {
                 speaks_for: beside.speaks_for,
                 notice: beside.notice,
                 keep: beside.keep,
+                changed_by: beside.changed_by,
                 notices: beside.notices,
                 tool_times: display_tool_times(beside.tool_times, &beside.cut_calls),
                 host_parts: beside.host_parts,
@@ -2895,6 +2906,12 @@ impl Runner {
             beside.speaks_for = facts.marks.speaks_for;
             beside.notice = facts.marks.notice;
             beside.keep = facts.marks.keep;
+            beside.changed_by = facts.changed_by;
+        } else if session.changed_messages && (role == "user" || steer.is_some()) {
+            let facts = self
+                .store
+                .snapshot(session_ref, |tx| tx.message_send_facts(mid))?;
+            beside.changed_by = facts.changed_by;
         }
         if !options.display_facts {
             return Ok(beside);
@@ -3304,6 +3321,7 @@ impl Runner {
             speaks_for: beside.speaks_for,
             notice: beside.notice,
             keep: beside.keep,
+            changed_by: beside.changed_by,
             notices: beside.notices,
             tool_times: display_tool_times(beside.tool_times, &beside.cut_calls),
             host_parts: beside.host_parts,
