@@ -343,21 +343,23 @@ fn while_the_question_is_open_the_program_itself_waits_and_touches_no_terminal()
     }
 }
 
-/// Whether process `pid` holds the TCP socket on local `port`.
+/// Whether process `pid` holds a TCP socket on local `port`. Linux gives the same local port
+/// to connections with different peers, so another program's can be listed beside it.
 #[cfg(target_os = "linux")]
 fn holds_port(pid: u32, port: u16) -> bool {
     let table = std::fs::read_to_string("/proc/net/tcp").unwrap();
     let local = format!("0100007F:{port:04X}");
-    let inode = table
+    let sockets: Vec<_> = table
         .lines()
         .map(|line| line.split_whitespace().collect::<Vec<_>>())
-        .find(|fields| fields.get(1) == Some(&&*local))
-        .map(|fields| format!("socket:[{}]", fields[9]))
-        .expect("the connection is listed");
+        .filter(|fields| fields.get(1) == Some(&&*local))
+        .map(|fields| PathBuf::from(format!("socket:[{}]", fields[9])))
+        .collect();
+    assert!(!sockets.is_empty(), "the connection is listed");
     std::fs::read_dir(format!("/proc/{pid}/fd"))
         .unwrap()
         .flatten()
-        .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|link| link == Path::new(&inode)))
+        .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|link| sockets.contains(&link)))
 }
 
 #[cfg(unix)]
