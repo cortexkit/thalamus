@@ -107,6 +107,9 @@ pub struct Receiver {
     pi: Option<FileHost>,
     claude_code: Option<FileHost>,
     chats: Option<chat::ChatHost>,
+    /// Why each harness names no version, as it was logged last: a move that waits asks again
+    /// every few seconds.
+    unknown_versions: std::sync::Mutex<BTreeMap<&'static str, String>>,
     #[cfg(feature = "test-seams")]
     after_return_cutoff: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -159,6 +162,7 @@ impl Receiver {
             pi: None,
             claude_code: None,
             chats: None,
+            unknown_versions: Default::default(),
             #[cfg(feature = "test-seams")]
             after_return_cutoff: Default::default(),
         }
@@ -1411,15 +1415,29 @@ fn release(version: &str) -> Option<Vec<u64>> {
 /// refusal here would stop them all.
 pub(crate) async fn formats(receiver: Option<&Receiver>) -> Formats {
     let mut versions = Vec::new();
-    let mut take = |kind: Kind, version: Result<Option<String>, ErrorBody>| match version {
-        Ok(version) => versions.extend(version.map(|version| (kind, version))),
-        Err(error) => tracing::info!(
-            harness = kind.harness(),
-            reason = %error.message,
-            "chats of this harness can't move here now: its version isn't known"
-        ),
-    };
     if let Some(receiver) = receiver {
+        let mut take = |kind: Kind, version: Result<Option<String>, ErrorBody>| {
+            let mut unknown = receiver
+                .unknown_versions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            match version {
+                Ok(version) => {
+                    unknown.remove(kind.harness());
+                    versions.extend(version.map(|version| (kind, version)));
+                }
+                Err(error) => {
+                    if unknown.get(kind.harness()) != Some(&error.message) {
+                        tracing::info!(
+                            harness = kind.harness(),
+                            reason = %error.message,
+                            "chats of this harness can't move here now: its version isn't known"
+                        );
+                        unknown.insert(kind.harness(), error.message);
+                    }
+                }
+            }
+        };
         take(Kind::OpenCode, receiver.opencode_version().await);
         if let Some(pi) = &receiver.pi {
             take(Kind::Pi, pi.version().await.map(Some));
