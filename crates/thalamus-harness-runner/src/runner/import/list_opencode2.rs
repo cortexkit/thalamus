@@ -120,6 +120,8 @@ const COMPACTIONS_QUERY: &str = "
 
 /// The person's messages that the store has as compactions, because the Magic Context plugin
 /// had marked them: `data` and place of each. An import takes them in as the person's again.
+/// It also takes in those that the store has no row of ([`marked_message::lost`]). The list's
+/// count leaves these out: finding them takes a look at every message of every listed chat.
 fn marked_messages(
     conn: &rusqlite::Connection,
     session: &str,
@@ -136,11 +138,13 @@ fn marked_messages(
     Ok(found)
 }
 
-/// `marked` is the first of the chat's [`marked_messages`].
+/// The text of the person's first message. `marked` is the first of the chat's
+/// [`marked_messages`], `lost` the first that only OpenCode 1's tables have.
 pub(super) fn first_user_text(
     conn: &rusqlite::Connection,
     session: &str,
     marked: Option<(String, i64)>,
+    lost: Option<marked_message::Lost>,
 ) -> rusqlite::Result<Option<String>> {
     let first = conn
         .prepare_cached(FIRST_USER_QUERY)?
@@ -152,7 +156,13 @@ pub(super) fn first_user_text(
         })
         .optional()?;
     let marked = marked.map(|marked| (String::new(), marked));
-    let first = first.into_iter().chain(marked).min_by_key(|row| row.1 .1);
+    let lost = lost.map(|lost| (lost.id, (lost.data, lost.before.unwrap_or(i64::MAX))));
+    // A lost message stood before the row that its place names, so it goes first.
+    let first = lost
+        .into_iter()
+        .chain(first)
+        .chain(marked)
+        .min_by_key(|row| row.1 .1);
     let Some((id, (data, _))) = first else {
         return Ok(None);
     };
@@ -233,7 +243,12 @@ fn sessions(
         };
         row.message_count += marked.len() as u64;
         if row.title.is_empty() {
-            row.title = first_user_text(&tx, &row.session, marked.into_iter().next())?
+            let lost = if has_old_tables {
+                marked_message::lost(&tx, &row.session)?.into_iter().next()
+            } else {
+                None
+            };
+            row.title = first_user_text(&tx, &row.session, marked.into_iter().next(), lost)?
                 .as_deref()
                 .and_then(clean_title)
                 .unwrap_or_default();

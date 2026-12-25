@@ -8,7 +8,8 @@ Enabled OpenCode 2 servers and hosted Pi processes get
 `CORTEXKIT_MODEL_FACTS=<absolute path>` when Thalamus has a facts file. The file is
 `<module data>/model-facts/model-facts-<catalog_version>-<sha8>.json`, where `sha8`
 is the first eight hex characters of SHA-256 over the file bytes. On Unix, the
-directory is `0700` and the files are `0444`.
+directory is `0700` and the files are `0444`. Such a file never changes. A program gets
+a copy under a path that stays the same (see [below](#while-a-program-runs)).
 
 ## Format (schema 1)
 
@@ -80,15 +81,34 @@ or OpenCode model list changes, not for a version or timestamp change alone.
 The facts file and the rendered model list are both part of each host's launch.
 A newer pair from the same trust period never drains or replaces a running host: draining the
 shared OpenCode 2 server holds every new message until its running turns finish,
-and catalog changes are frequent. A running OpenCode 2 server or Pi head that
-Thalamus keeps running keeps the files it started with, which stay in place, and
-takes the newest ones at its next launch. A Pi process started for a send stops
-when idle and starts with the new files on its next use. The newest files are
-kept. A superseded version gets a seven-day grace period before cleanup and
+and catalog changes are frequent. The newest files are
+kept. A superseded version gets one day before cleanup and
 stays in place longer if a live holder still names it. A module restart can
 adopt a host whose only launch difference is the newer facts, provided its
 launch recorded the paths it used. Hosts from older builds without that record
 still drain on a launch digest mismatch.
+
+### While a program runs
+
+A new model reaches the pickers without a restart, within about ten minutes on OpenCode.
+
+- **OpenCode 2.** Each server has copies of its own in its state folder, `models.json` and
+  `model-facts.json`, with only the providers that the server offers. Thalamus replaces a
+  copy when its content changes, the facts first. OpenCode asks for its list every five
+  minutes, at the address in `OPENCODE_MODELS_URL`, which is that of the server's holder,
+  and takes a changed list over from `OPENCODE_MODELS_PATH`. Then its sign-in plugins look
+  at the facts again. The member `cortexkit_facts` of one provider changes with the facts,
+  so that OpenCode sees a change of the facts alone. A Claude model that the loaded
+  Anthropic plugin has no rules for is not offered: the plugin names its models in the
+  `models.json` of its package, and a version without that file counts as one that knows
+  the models up to 5.6.
+- **Pi.** All Pis share one copy of the facts, `<module data>/model-facts/pi-facts.json`,
+  which Thalamus replaces when they change. A sign-in plugin that looks at the file again
+  follows it; the others take it at the next launch. Pi's models come from Pi's own list,
+  not from this file.
+- A copy that can't be written is logged, and the program keeps the files it has. A server
+  that an older version of Thalamus started keeps its files until its next launch, and so
+  does one from an earlier period of trust.
 
 ## Trust
 
@@ -115,7 +135,9 @@ not part of the launch digest.
 - **What it remembers.** The last object seen is kept in `model-facts/trust.json`. After a
   withdrawal, only a `verified` file or status answer allows requests again, never a missing
   file or a restart.
-- **Launches.** A program gets the newest saved facts of the current trust period. If only
+- **Launches.** A program gets the newest saved facts of the current trust period. The first
+  launch after Thalamus starts gives the first read of the catalog up to five seconds, because
+  the saved facts can come from an earlier version that wrote less of a new model. If only
   others are saved, Thalamus reads the catalog first, for up to five seconds, and launches
   nothing if that fails (`model_list_refresh_failed`). Nothing is launched while the catalog
   is withdrawn. Before a first release (`first_release_pending`), programs start without facts.

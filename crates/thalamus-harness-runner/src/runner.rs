@@ -61,6 +61,7 @@ pub mod host;
 pub(crate) mod host_drain;
 pub use host_drain::CALLS_SETTLE_WITHIN;
 mod ended_scope;
+pub mod from_backup;
 pub(crate) use send::newer_scope;
 pub mod host_journal;
 pub mod host_parts;
@@ -109,7 +110,7 @@ pub mod recovery_reads;
 pub mod request_rides;
 pub mod restored;
 pub mod retention;
-mod returning;
+pub(crate) mod returning;
 mod rich_ui;
 pub mod routing;
 pub mod run_params;
@@ -171,6 +172,8 @@ pub mod test_senders_refresh;
 pub mod tests;
 #[cfg(test)]
 mod tests_idle_heads;
+#[cfg(any(test, feature = "test-seams"))]
+pub mod tests_intake_cost;
 #[cfg(test)]
 mod tests_isolation;
 #[cfg(test)]
@@ -233,6 +236,7 @@ mod tests_window_writer_cost;
 pub mod tool_calls;
 pub mod tool_result;
 pub mod turn_notes;
+mod unowned;
 pub mod usage;
 pub mod user_commands;
 mod window;
@@ -596,6 +600,9 @@ pub const GROUPS_PI: &[&str] = &[
     // Either message also lets go a call that its provider holds, for example until a person
     // approves it (`native_tools::held_release`).
     groups::HELD_RELEASE,
+    // A run whose session's scope has ended waits a minute for a later epoch of it, and then
+    // ends with a reason of its own (`crate::scope_epochs`).
+    groups::SCOPE_END_WAIT,
     // `session.stop_all` ends the turn as an immediate Stop does, then asks every tool
     // provider of the plan to stop what it runs for the session (`runner::stop_all`).
     groups::STOP_ALL,
@@ -625,6 +632,9 @@ pub const GROUPS_PI: &[&str] = &[
     // own request showed. A call's result is read from the entry Pi stored for it
     // (`runner::output_refs`).
     groups::OUTPUT_REFS,
+    // The runner cuts every result itself, whichever host runs, and saves what it cuts
+    // (`native_tools::saved_outputs`).
+    groups::SAVED_OUTPUT,
 ];
 /// `description` (a host's `role.describe`) with `restart_survival` declared. The
 /// contract accepts that capability only beside `interrupt_reason` and `live_events`,
@@ -848,6 +858,7 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // A reply's output references resolve once it is stored, against the part numbers
     // its own request showed the model, recorded when each part was first numbered.
     groups::OUTPUT_REFS,
+    groups::SAVED_OUTPUT,
     // Run limits: the plugin sets each request's output cap, a `tools: []` session is
     // offered no tools, and the module counts a run's stored steps, refuses a request
     // past the limit and doesn't run the last allowed step's tool calls.
@@ -925,6 +936,9 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // Either message also lets go a call that its provider holds, for example until a person
     // approves it (`native_tools::held_release`).
     groups::HELD_RELEASE,
+    // A run whose session's scope has ended waits a minute for a later epoch of it, and then
+    // ends with a reason of its own (`crate::scope_epochs`).
+    groups::SCOPE_END_WAIT,
     // `session.stop_all` ends the turn as an immediate Stop does, then asks every tool
     // provider of the plan to stop what it runs for the session (`runner::stop_all`).
     groups::STOP_ALL,
@@ -1014,6 +1028,9 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     // Either message also lets go a call that its provider holds, for example until a person
     // approves it (`native_tools::held_release`).
     groups::HELD_RELEASE,
+    // A run whose session's scope has ended waits a minute for a later epoch of it, and then
+    // ends with a reason of its own (`crate::scope_epochs`).
+    groups::SCOPE_END_WAIT,
     groups::STRUCTURED_OUTPUT,
     groups::SUBMIT_STREAMED_SIBLINGS,
     groups::PLANS,
@@ -1194,6 +1211,7 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     // own request showed. A call's result is read from the message after it in Claude Code's
     // session file (`runner::output_refs`).
     groups::OUTPUT_REFS,
+    groups::SAVED_OUTPUT,
 ];
 pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::ROLE_DESCRIBE,
@@ -1333,6 +1351,9 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     // Either message also lets go a call that its provider holds, for example until a person
     // approves it (`native_tools::held_release`).
     groups::HELD_RELEASE,
+    // A run whose session's scope has ended waits a minute for a later epoch of it, and then
+    // ends with a reason of its own (`crate::scope_epochs`).
+    groups::SCOPE_END_WAIT,
     groups::CLIENT_MESSAGE_ID,
     // The shared runner serves these on every host; each is proven on the real agent
     // (`antigravity::host::tests_real::parity`).
@@ -1418,6 +1439,7 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     // own request showed. A call's result is read from its own step, without the notes the
     // tool server put at its end (`runner::output_refs`).
     groups::OUTPUT_REFS,
+    groups::SAVED_OUTPUT,
 ];
 
 /// The delivery modes Antigravity sessions take. The agent has no place for a system text in
@@ -2619,7 +2641,7 @@ impl RunRecord {
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 pub struct Runner {
-    self_ref: std::sync::Weak<Runner>,
+    pub(crate) self_ref: std::sync::Weak<Runner>,
     pub store: Store,
     ledger: crate::management::SharedLedger,
     /// Delivery receipts, read without holding `ledger` or the store's writer: a plain
@@ -2658,6 +2680,8 @@ pub struct Runner {
     clock: Clock,
     /// Set by a module start, and empty for an offline command ([`steady_clock`]).
     steady_clock: std::sync::OnceLock<steady_clock::SteadyClock>,
+    /// Set by a module start ([`Runner::save_outputs_below`]).
+    saved_outputs: std::sync::OnceLock<Arc<crate::native_tools::saved_outputs::Keeper>>,
     pub compaction: std::sync::RwLock<Option<Arc<Compacting>>>,
     pub recovery: Mutex<events::Recovery>,
     recovery_changed: tokio::sync::Notify,
@@ -2720,7 +2744,7 @@ pub struct Runner {
     pub daemon_upgrade: Arc<daemon_upgrade::Upgrade>,
     shutdown_tools: Arc<shutdown_tools::Calls>,
     move_cover: std::sync::OnceLock<crate::agent_streams::producer::Cover>,
-    move_receiver: std::sync::OnceLock<crate::agent_data::receive::Receiver>,
+    pub(crate) move_receiver: std::sync::OnceLock<crate::agent_data::receive::Receiver>,
     harness_move_root: std::sync::OnceLock<std::path::PathBuf>,
     /// Reads the move packages of other modules.
     package_source: std::sync::OnceLock<Arc<dyn harness_move::PackageSource>>,
@@ -2738,6 +2762,7 @@ pub struct Runner {
     /// ([`Runner::rescoped`]).
     rescoped: Mutex<std::collections::BTreeSet<String>>,
     later_scopes: later_scope::LaterScopes,
+    owned: unowned::Owned,
     /// The providers whose auth plugin reads a session's cache policy, and each session's
     /// cache clock as that plugin reported it ([`cache_policy`]).
     effort_catalog: std::sync::OnceLock<Arc<effort_catalog::Catalog>>,
@@ -2799,6 +2824,12 @@ pub struct Runner {
     /// files. Not set: nothing is sealed.
     seals: closed::seal::Seals,
     closed_files: std::sync::OnceLock<closed::files::ClosedFiles>,
+    /// [`crate::agent_data::parts::MOVES_SEALED_PARTS`], which a test can turn on.
+    pub(crate) moves_sealed_parts: std::sync::atomic::AtomicBool,
+    /// Held while the container of a sealed part is discarded.
+    pub(crate) part_discards: tokio::sync::Mutex<()>,
+    #[cfg(any(test, feature = "test-seams"))]
+    pub part_stops: crate::agent_data::parts::stops::Stops,
     /// The provider reads refused because the store or the host couldn't be read, tried
     /// again in the background ([`compaction::read_retry`]).
     read_retries: compaction::read_retry::ReadRetries,
@@ -3163,6 +3194,7 @@ impl Runner {
             returning: Default::default(),
             clock,
             steady_clock: Default::default(),
+            saved_outputs: Default::default(),
             compaction: std::sync::RwLock::new(None),
             recovery: Mutex::new(events::Recovery::default()),
             recovery_changed: tokio::sync::Notify::new(),
@@ -3202,6 +3234,7 @@ impl Runner {
             pi_move_versions: Default::default(),
             rescoped: Default::default(),
             later_scopes: Default::default(),
+            owned: Default::default(),
             effort_catalog: Default::default(),
             budget_release_worker: Default::default(),
             media_starts: Default::default(),
@@ -3239,6 +3272,10 @@ impl Runner {
             number_fill: Default::default(),
             seals: Default::default(),
             closed_files: std::sync::OnceLock::new(),
+            moves_sealed_parts: crate::agent_data::parts::MOVES_SEALED_PARTS.into(),
+            part_discards: Default::default(),
+            #[cfg(any(test, feature = "test-seams"))]
+            part_stops: Default::default(),
             read_retries: Default::default(),
             #[cfg(any(test, feature = "test-seams"))]
             transcript_reads: std::sync::atomic::AtomicU64::new(0),
@@ -3950,6 +3987,7 @@ impl Runner {
         if method == ops::SESSION_SEND {
             self.check_reasoning_mode(binding.harness(), &params)
                 .await?;
+            self.check_owned(binding).await?;
         }
         if matches!(
             method,

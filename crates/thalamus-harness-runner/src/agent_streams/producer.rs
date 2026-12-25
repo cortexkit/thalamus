@@ -1916,7 +1916,7 @@ impl Task {
 
 /// The runner's backed-up sessions, read from its store. A session record is decoded again only
 /// when its row changed.
-pub(crate) struct RunnerHeads {
+pub struct RunnerHeads {
     store: Arc<SqliteStore>,
     runner: Weak<crate::runner::Runner>,
     cache: Arc<Mutex<HeadCache>>,
@@ -1934,7 +1934,7 @@ struct HeadCache {
 }
 
 impl RunnerHeads {
-    pub(crate) fn new(store: Arc<SqliteStore>, runner: &Arc<crate::runner::Runner>) -> Self {
+    pub fn new(store: Arc<SqliteStore>, runner: &Arc<crate::runner::Runner>) -> Self {
         Self {
             store,
             runner: Arc::downgrade(runner),

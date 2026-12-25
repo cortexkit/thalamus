@@ -2,9 +2,12 @@
 //!
 //! The plugin put a part of type `compaction` beside the text of one of the person's own
 //! messages. When OpenCode 2 converts the store, it takes the whole message for a compaction
-//! and stores only the plugin's summary under the message's id. The person's words stay in
-//! OpenCode 1's own tables, `message` and `part`, which the converted store keeps. This makes
-//! the message again from there, as OpenCode 2.6.7 writes one that has no such part.
+//! and stores only the plugin's summary under the message's id. Older releases of the plugin
+//! wrote a summary without the time it was completed. OpenCode takes that for a compaction
+//! that failed, and stores nothing at all, neither the message nor the summary ([`lost`]).
+//! The person's words stay in OpenCode 1's own tables, `message` and `part`, which the
+//! converted store keeps. This makes the message again from there, as OpenCode 2.6.7 writes
+//! one that has no such part.
 //!
 //! OpenCode writes a second message, with an id of its own, for text that OpenCode 1 had added
 //! to the person's. No such message is made here: nobody would find its id in the store.
@@ -18,6 +21,7 @@ use base64::{
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
+use std::collections::HashMap;
 
 /// How the summary begins that the plugin wrote for its marker.
 pub(super) const SUMMARY: &str = "[Compacted by magic-context";
@@ -49,12 +53,155 @@ pub(super) fn original(
     if !marker {
         return Ok(None);
     }
+    persons(conn, session, id)
+}
+
+/// The person's message `id`, if it holds anything of theirs.
+fn persons(conn: &Connection, session: &str, id: &str) -> rusqlite::Result<Option<String>> {
     let message = read(conn, session, id)?
         .filter(|message| !message.text.trim().is_empty() || !message.files.is_empty());
     message
         .map(|message| serde_json::to_string(&message))
         .transpose()
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+}
+
+/// A marked message of the person's that OpenCode 2 stored nothing of.
+pub(super) struct Lost {
+    pub(super) id: String,
+    /// The `data` of its row, had OpenCode 2 written one.
+    pub(super) data: String,
+    /// The `seq` of the row that it stood before. `None` when it was the newest message.
+    pub(super) before: Option<i64>,
+}
+
+/// The messages of OpenCode 1 that have no row in the converted store.
+const UNCONVERTED: &str = "
+    SELECT old.id, old.time_created, old.data FROM message AS old
+    WHERE old.session_id=?1 AND typeof(old.data)='text' AND NOT EXISTS (
+        SELECT 1 FROM session_message AS row WHERE row.id=old.id AND row.session_id=?1)";
+
+/// The chat's marked messages that OpenCode 2 stored nothing of, oldest first. The store has
+/// [the old tables](has_old_tables). This looks at every message of OpenCode 1, but reads only
+/// the ones without a row.
+pub(super) fn lost(conn: &Connection, session: &str) -> rusqlite::Result<Vec<Lost>> {
+    let mut unconverted: Vec<Old> = conn
+        .prepare_cached(UNCONVERTED)?
+        .query_map([session], |row| {
+            Ok(Old {
+                id: row.get(0)?,
+                created: row.get(1)?,
+                data: serde_json::from_str(&row.get::<_, String>(2)?).unwrap_or(Value::Null),
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    unconverted.sort_by_cached_key(Old::place);
+    // OpenCode takes the oldest summary of a message for the one of its compaction.
+    let mut summaries: HashMap<&str, &str> = HashMap::new();
+    for old in &unconverted {
+        if old.data["role"] == "assistant" && old.data["summary"] == true {
+            if let Some(of) = old.data["parentID"].as_str() {
+                summaries.entry(of).or_insert(&old.id);
+            }
+        }
+    }
+    let mut marked = Vec::new();
+    for old in unconverted.iter().filter(|old| old.data["role"] == "user") {
+        if let Some(&summary) = summaries.get(old.id.as_str()) {
+            if is_marked(conn, session, &old.id, summary)? {
+                marked.push((old, summary));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for &(old, _) in &marked {
+        let others = |other: &&Old| {
+            !marked
+                .iter()
+                .any(|(old, summary)| old.id == other.id || *summary == other.id)
+        };
+        let later_ones_gone = unconverted
+            .iter()
+            .filter(|other| other.created > old.created)
+            .any(|other| others(&other));
+        if later_ones_gone && !a_later_one_is_there(conn, session, old.created)? {
+            // The person took back this part of the chat in OpenCode 2.
+            continue;
+        }
+        if let Some(data) = persons(conn, session, &old.id)? {
+            found.push(Lost {
+                before: row_after(conn, session, old)?,
+                id: old.id.clone(),
+                data,
+            });
+        }
+    }
+    Ok(found)
+}
+
+/// A message in OpenCode 1's table.
+struct Old {
+    id: String,
+    created: i64,
+    data: Value,
+}
+
+impl Old {
+    /// Its place in the order in which OpenCode converts the messages of a chat.
+    fn place(&self) -> impl Ord {
+        (self.created, order(&self.id))
+    }
+}
+
+/// Whether the person's message `id` has the plugin's marker, whose summary is `summary`.
+fn is_marked(conn: &Connection, session: &str, id: &str, summary: &str) -> rusqlite::Result<bool> {
+    let parts = |message: &str| -> rusqlite::Result<Vec<Value>> {
+        let mut parts = conn
+            .prepare_cached(PARTS)?
+            .query_map([message, session], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+        parts.sort_by_cached_key(|(id, _)| order(id));
+        let parsed = parts
+            .iter()
+            .map(|(_, data)| serde_json::from_str(data).unwrap_or(Value::Null));
+        Ok(parsed.collect())
+    };
+    if !parts(id)?.iter().any(|part| part["type"] == "compaction") {
+        return Ok(false);
+    }
+    let summary = parts(summary)?;
+    let text = summary
+        .iter()
+        .filter(|part| part["type"] == "text")
+        .filter_map(|part| part["text"].as_str())
+        .find(|text| !text.is_empty());
+    Ok(text.is_some_and(|text| text.starts_with(SUMMARY)))
+}
+
+/// Whether a message of OpenCode 1 that is newer than `created` has a row.
+fn a_later_one_is_there(conn: &Connection, session: &str, created: i64) -> rusqlite::Result<bool> {
+    conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM message AS old CROSS JOIN session_message AS row
+            ON row.id=old.id AND row.session_id=old.session_id
+         WHERE old.session_id=?1 AND old.time_created>?2)",
+    )?
+    .query_row((session, created), |row| row.get(0))
+}
+
+/// The `seq` of the first row that OpenCode would have put after `old`.
+fn row_after(conn: &Connection, session: &str, old: &Old) -> rusqlite::Result<Option<i64>> {
+    let mut rows = conn.prepare_cached(
+        "SELECT id, time_created, seq FROM session_message
+         WHERE session_id=?1 AND time_created>=?2 ORDER BY time_created, seq",
+    )?;
+    let mut rows = rows.query((session, old.created))?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        if (row.get::<_, i64>(1)?, order(&id)) > (old.created, order(&old.id)) {
+            return row.get(2).map(Some);
+        }
+    }
+    Ok(None)
 }
 
 /// What OpenCode 2 stores for the person's message `id`, for a test that compares the two.
