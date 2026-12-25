@@ -537,12 +537,6 @@ impl Compat {
         Some(format!("{}: {why}", record.host_id))
     }
 
-    pub(crate) fn model_facts_enabled(&self) -> bool {
-        self.source
-            .as_ref()
-            .is_some_and(|source| source.config.model_facts_enabled)
-    }
-
     pub(crate) fn update_model_paths(
         &self,
         root: &std::path::Path,

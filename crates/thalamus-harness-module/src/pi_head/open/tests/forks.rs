@@ -1221,14 +1221,30 @@ async fn real_pi_fork_tool_call_ends_the_fork() {
 }
 
 /// Design proof 4: a Pi restarted after the fork's preparation keeps none of the head's
-/// requests, so the question is refused `fork_base_unavailable` and nothing is sent.
+/// requests. The base of a fork that nobody asked yet is then built from the head's stored
+/// messages, so the question still goes out after the whole conversation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN) and python3"]
-async fn real_pi_fork_after_a_pi_restart_has_no_base() {
+async fn real_pi_fork_after_a_pi_restart_is_asked_after_the_stored_messages() {
     let f = fixture();
     let (mut pi, core) = real_head(&f).await;
     let runner = f.endpoint.runner.clone();
     core_turn(&runner, &core, &mut pi, "plain", "PLAIN_TURN").await;
+    // The fork's base is the head's newest stored message, which has to be the turn's answer.
+    let stored = async {
+        loop {
+            runner.sweep().await;
+            let page = json!({"limit": 1});
+            let page = call_as(&runner, &core, "session.read", page).await.unwrap();
+            if page["messages"][0].to_string().contains("PROBE_DONE") {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), stored)
+        .await
+        .expect("the turn's answer was never stored");
     let fork_id = prepare(&f, &core).await.unwrap();
     let original = session_file(pi.root.path());
     pi.stop().await;
@@ -1257,14 +1273,18 @@ async fn real_pi_fork_after_a_pi_restart_has_no_base() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    let refused = real_ask(&f, &core, &fork_id, "q1", "FORK_AFTER_RESTART")
+    let reply = real_ask(&f, &core, &fork_id, "q1", "FORK_AFTER_RESTART")
         .await
-        .unwrap_err();
-    assert_eq!(refused.code, errors::FORK_BASE_UNAVAILABLE, "{refused:?}");
-    assert!(
-        request_ending_with(again.port, "FORK_AFTER_RESTART").is_none(),
-        "nothing was sent"
-    );
+        .unwrap();
+    assert_eq!(reply["answer"], "PROBE_DONE", "{reply}");
+    let asked = request_ending_with(again.port, "FORK_AFTER_RESTART").expect("the fork's request");
+    let messages = asked["body"]["messages"].as_array().unwrap();
+    let [.., prompt, answer, _] = messages.as_slice() else {
+        panic!("{asked}");
+    };
+    assert!(prompt.to_string().contains("PLAIN_TURN"), "{asked}");
+    assert_eq!(answer["role"], "assistant", "{asked}");
+    assert!(answer.to_string().contains("PROBE_DONE"), "{asked}");
 }
 
 /// Design proof 5: a routing hold on the head's account refuses the question before the

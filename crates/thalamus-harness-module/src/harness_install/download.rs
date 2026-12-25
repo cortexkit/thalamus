@@ -3,7 +3,6 @@ use std::{fs::File, time::Duration};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Empty};
 use hyper::{body::Incoming, header, Request, Response, StatusCode, Uri};
-use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::{
     client::legacy::{connect::Connect, Client},
     rt::TokioExecutor,
@@ -145,7 +144,11 @@ impl Source {
                 .body(Empty::new())
                 .map_err(|why| failed(why.to_string()))?;
             let reply = client.request(request).await;
-            reply.map_err(|why| failed(format!("artifact request failed: {why}")))
+            reply.map_err(|why| {
+                let proxy = crate::upstream_tls::proxy_words(&why);
+                let why = proxy.unwrap_or_else(|| why.to_string());
+                failed(format!("artifact request failed: {why}"))
+            })
         };
         let reply = get(self.uri.clone()).await?;
         match self.sent_on(&reply) {
@@ -213,19 +216,14 @@ pub(super) async fn verified(
     let headers = start + HEADERS;
     let total = start + TOTAL;
     let mut builder = Client::builder(TokioExecutor::new());
-    // The connector is direct, with no proxy, retry or cache layer.
+    // No retry and no cache. A stand-in on this computer is reached without TLS.
     builder
         .retry_canceled_requests(false)
         .pool_max_idle_per_host(0);
     let response = timeout_at(headers, async {
         if source.uri.scheme_str() == Some("https") {
-            let tls = crate::upstream_tls::config()
+            let connector = crate::upstream_tls::connector()
                 .map_err(|why| failed(format!("cannot configure artifact TLS: {why}")))?;
-            let connector = HttpsConnectorBuilder::new()
-                .with_tls_config(tls)
-                .https_only()
-                .enable_http1()
-                .build();
             source.request(&builder.build(connector)).await
         } else {
             source.request(&builder.build_http()).await

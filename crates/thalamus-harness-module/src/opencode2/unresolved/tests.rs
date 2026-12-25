@@ -157,6 +157,44 @@ fn serve(mut stream: std::net::TcpStream, markers: &Path, stored: &Mutex<BTreeMa
     }
 }
 
+/// Starts [`standin_opencode2_server`] under the holder `host_id`.
+pub(in crate::opencode2) fn standin_spec(
+    host_id: &str,
+    markers: &Path,
+) -> thalamus_holder::LaunchSpec {
+    #[cfg(windows)]
+    let search_path = (
+        "SystemRoot".to_owned(),
+        std::env::var("SystemRoot").unwrap(),
+    );
+    #[cfg(unix)]
+    let search_path = ("PATH".to_owned(), "/usr/bin:/bin".to_owned());
+    thalamus_holder::LaunchSpec {
+        host_id: host_id.into(),
+        kind: "test".into(),
+        program: std::env::current_exe().unwrap(),
+        args: [
+            "--exact",
+            "opencode2::unresolved::tests::standin_opencode2_server",
+            "--nocapture",
+        ]
+        .map(String::from)
+        .to_vec(),
+        env: [
+            search_path,
+            (STANDIN.to_owned(), markers.display().to_string()),
+        ]
+        .into(),
+        env_clear: true,
+        control: Some(thalamus_holder::host_calls::ControlSpec {
+            username: "opencode".into(),
+            password_variable: PASSWORD.into(),
+            events_path: None,
+        }),
+        ..Default::default()
+    }
+}
+
 fn delivery(id: &str, text: &str) -> DeliveryRequest {
     DeliveryRequest {
         delivery_id: DeliveryId(id.into()),
@@ -212,37 +250,7 @@ impl Rig {
         ));
         let _ = host.this.set(Arc::downgrade(&host));
 
-        #[cfg(windows)]
-        let search_path = (
-            "SystemRoot".to_owned(),
-            std::env::var("SystemRoot").unwrap(),
-        );
-        #[cfg(unix)]
-        let search_path = ("PATH".to_owned(), "/usr/bin:/bin".to_owned());
-        let spec = thalamus_holder::LaunchSpec {
-            host_id: held::HOST_ID.into(),
-            kind: "test".into(),
-            program: std::env::current_exe().unwrap(),
-            args: [
-                "--exact",
-                "opencode2::unresolved::tests::standin_opencode2_server",
-                "--nocapture",
-            ]
-            .map(String::from)
-            .to_vec(),
-            env: [
-                search_path,
-                (STANDIN.to_owned(), markers.display().to_string()),
-            ]
-            .into(),
-            env_clear: true,
-            control: Some(thalamus_holder::host_calls::ControlSpec {
-                username: "opencode".into(),
-                password_variable: PASSWORD.into(),
-                events_path: None,
-            }),
-            ..Default::default()
-        };
+        let spec = standin_spec(held::HOST_ID, &markers);
         let mut launched = host
             .secrets()
             .unwrap()

@@ -13,6 +13,7 @@ pub(super) fn answer(entry: &mut Entry<'_>, beside: &Beside, options: ReadOption
     entry.delivered_as = facts.delivered_as;
     entry.tool_calls = facts.tool_calls;
     entry.run = facts.run;
+    entry.changed_by.clone_from(&beside.changed_by);
     if options.rich_ui {
         entry.rich_ui = facts.rich_ui;
     }

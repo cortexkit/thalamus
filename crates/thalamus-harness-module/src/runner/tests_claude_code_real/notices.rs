@@ -8,6 +8,7 @@
 //! takes one there, and is appended to the result otherwise. They use the parent
 //! module's rig, with the module's gateway between Claude Code and the stand-in model.
 use super::*;
+use crate::runner::tests_ride_receipt::named_message;
 
 /// A ride's text, sent as plain text: it may only ever ride a result.
 const RIDE: &str = "RIDE_TEXT for the model.";
@@ -233,19 +234,17 @@ async fn real_claude_code_a_ride_and_a_turn_note_reach_the_model_with_their_resu
     // The receipts, as a repeated send reads them: delivered with the carrying call.
     let reference = binding.session_ref().unwrap();
     let mut key = None;
+    let mut holders = Vec::new();
     for send in [ride, note(1)] {
         let receipt = rig.call(&sender, "session.send", send).await;
         assert_eq!(receipt["delivered"]["as"], "step", "{receipt}");
-        let named = receipt["delivered"]["ref"].as_str().unwrap().to_owned();
+        let delivered = &receipt["delivered"];
+        let named = delivered["call_key"].as_str().unwrap().to_owned();
         assert!(
             named.starts_with("msg_") && named.ends_with(&format!("/{call}")),
             "{receipt}"
         );
-        assert_eq!(
-            receipt["delivered"]["call_key"],
-            named.as_str(),
-            "{receipt}"
-        );
+        holders.push(delivered["ref"].clone());
         assert!(key.as_ref().is_none_or(|key| *key == named), "{receipt}");
         key = Some(named);
     }
@@ -294,7 +293,49 @@ async fn real_claude_code_a_ride_and_a_turn_note_reach_the_model_with_their_resu
             !message.contains(RIDE) && !message.contains("NOTE 1"),
             "a send is part of a stored message: {message}"
         );
+        if message.contains("\"tool_result\"") {
+            assert_eq!(holders, [entry["mid"].clone(), entry["mid"].clone()]);
+        }
     }
+}
+
+/// Claude Code stores a call's result in a user message after the reply that made the call,
+/// and the receipt of a send that went out with the result names that message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_a_rides_receipt_names_the_message_that_holds_the_result() {
+    let rig = Rig::start("real-claude-code-ride-receipt").await;
+    let _gateway = rig.through_gateway().await;
+    let gate = hold_echo(&rig);
+    let binding = rig.binding("cc-ride-receipt");
+    let (named, _) = with_sender();
+    let run = rig
+        .start_run(
+            &binding,
+            json!({"prompt": "[[script:cc-echo]] call echo with a send", "send_id": "turn-1",
+                "model": model(), "plan": named}),
+        )
+        .await;
+    echo_started(&rig, 1).await;
+    let sender = magic_context(&binding);
+    let ride = json!({"prompt": RIDE, "send_id": "ride-1", "delivery": ["tool_result"]});
+    accepted(&rig, &sender, &[ride]).await;
+    gate.add_permits(1);
+    let ended = settle(&rig.runner, &binding, &run, 120).await;
+    assert_eq!(ended["state"], "completed", "{ended}");
+    let status = rig
+        .call(&sender, "session.send_status", json!({"send_id": "ride-1"}))
+        .await;
+    let page = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true}),
+        )
+        .await;
+    let message = named_message(&status, &page, "ride-1", "echo: hi");
+    assert_eq!(message["role"], "user", "{message}");
+    assert_eq!(message["content"][0]["type"], "tool_result", "{message}");
 }
 
 /// [`plan`]'s system text changed, nothing else: its system-text item's params differ,

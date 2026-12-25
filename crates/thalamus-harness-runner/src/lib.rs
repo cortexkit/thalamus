@@ -53,6 +53,7 @@ pub mod removals;
 pub mod routing;
 pub mod runner;
 pub mod runner_snapshot;
+pub mod scope_epochs;
 pub mod session_events;
 pub mod store_schema;
 pub mod stream_digest;

@@ -274,6 +274,19 @@ impl EntryCodec for Pi {
         })
     }
 
+    /// The one call a `toolResult` entry answers.
+    fn held_results<'a>(&self, value: &'a Value) -> super::HeldResults<'a> {
+        let message = &value["message"];
+        super::HeldResults {
+            calls: message["toolCallId"]
+                .as_str()
+                .filter(|_| message["role"] == "toolResult")
+                .into_iter()
+                .collect(),
+            own: false,
+        }
+    }
+
     fn exposed(&self, value: &Value, _tag_rendered: bool) -> Value {
         value.clone()
     }
