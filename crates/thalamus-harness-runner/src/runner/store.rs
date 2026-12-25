@@ -1836,18 +1836,11 @@ impl Store {
             })?;
         }
         media::convert_legacy(&store)?;
-        // Rebuilding a fenced table drops its retention triggers. When any session was
-        // ever retired, put them back before anything writes.
-        let fenced: bool = store.with_conn(|c| {
-            c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name LIKE 'retention\\_%' ESCAPE '\\')",
-                [],
-                |r| r.get(0),
-            )
-        })?;
-        if fenced {
-            store.with_conn_fenced(|tx| Tx::detached(tx, "").install_retention_fences())?;
-        }
+        // Rebuilding a fenced table drops its retention triggers, so they are put back before
+        // anything writes. A new store gets them here too, although it has erased no session
+        // yet: a write that they refuse then fails on every store alike, and in the tests, and
+        // not only on a computer that has erased a chat.
+        store.with_conn_fenced(|tx| Tx::detached(tx, "").install_retention_fences())?;
         let native_sessions = Arc::new(Mutex::new(native_sessions::Index::load(&store)?));
         let refusal_health = Arc::new(Mutex::new(refusal_health::Index::load(&store)?));
         let imported = store.with_read(super::import::store::installed_refs)?;
