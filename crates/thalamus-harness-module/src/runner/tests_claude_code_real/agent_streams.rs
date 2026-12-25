@@ -513,3 +513,108 @@ async fn real_claude_code_quick_session_comes_back_by_itself() {
     assert!(sent(&rig).len() > requests, "no new request went out");
     assert_eq!(sent_with(&rig, "Third turn."), sent_before);
 }
+
+/// The computer of a quick session is lost, and its store comes back on a computer whose user
+/// has another home folder. The store is older than the session's stream. The session waits for
+/// its folder, comes back whole in this computer's places, and goes on there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_session_comes_back_on_another_computer() {
+    use crate::agent_streams::round_trip::{
+        back_up_store, backed_up, billed, comes_back_on_another_computer, whole_chat, NewComputer,
+    };
+
+    let homes = crate::tests::scratch::scratch("cc-other-computer");
+    let mut old = Rig::start_at(homes.join("lost-user"), None, &json!({})).await;
+    let there = old.binding("cc-restored");
+    let reference = there.session_ref().unwrap();
+    let first = old
+        .turn(
+            &there,
+            json!({"prompt": "First turn.", "send_id": "t1", "model": model(), "plan": plan(),
+                "retention_policy": backed_up()}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let new_root = homes.join("new-user/data");
+    back_up_store(&old.root, &new_root);
+
+    // What comes after the backup: a question with its answer, a tool call, and a turn that
+    // the person stopped.
+    for (send, prompt) in [
+        ("t2", "Second turn."),
+        ("t3", "[[script:cc-echo]] call echo please"),
+    ] {
+        let done = old
+            .turn(&there, json!({"prompt": prompt, "send_id": send}))
+            .await;
+        assert_eq!(done["state"], "completed", "{done}");
+    }
+    let held = json!({"prompt": "[[script:cc-hold]] start long", "send_id": "t4"});
+    let run = old.start_run(&there, held).await;
+    old.wait_started(&there, "t4").await;
+    old.call(&there, "run.cancel", json!({"run_id": run})).await;
+    let stopped = super::settle(&old.runner, &there, &run, 60).await;
+    assert_ne!(stopped["state"], "completed", "{stopped}");
+    old.restart().await;
+    let mut streaming = Streaming::start(
+        Listed::new(&old.runner, &[&reference]),
+        Arc::new(FileHosts(real_claude_version().into())),
+    );
+    streaming.settle().await;
+    streaming.stop();
+    let said = whole_chat(&old.runner, &there).await;
+    let record = old.runner.session(&reference).unwrap().unwrap();
+    let Some(ContentLocator::ClaudeCode { file, .. }) = record.content else {
+        panic!("no Claude Code locator")
+    };
+    let original = std::fs::read(&file).unwrap();
+    let old_folder = record.project_root;
+    old.host.shutdown().await;
+    let old_root = old.root.clone();
+    drop(old);
+    std::fs::remove_dir_all(&old_root).unwrap();
+
+    let new = Rig::start_at(new_root, None, &json!({})).await;
+    let here = new.binding("cc-restored");
+    comes_back_on_another_computer(
+        &new.runner,
+        &here,
+        &streaming.door,
+        &NewComputer::default(),
+        &old_folder,
+    )
+    .await;
+    let record = new.runner.session(&reference).unwrap().unwrap();
+    let Some(ContentLocator::ClaudeCode { file, .. }) = &record.content else {
+        panic!("no Claude Code locator")
+    };
+    assert!(
+        file.starts_with(new.root.canonicalize().unwrap()),
+        "{file:?}"
+    );
+    assert!(std::fs::read(file).unwrap() == original);
+    assert_eq!(whole_chat(&new.runner, &here).await, said);
+    assert!(sent(&new).is_empty(), "nothing was sent to the model");
+    let manifest = new.root.join("claude-code/roots.json");
+    let entry = billed(&manifest, &reference).expect("the session is on the billing list");
+    assert!(entry.get("imported_through_bytes").is_none(), "{entry}");
+
+    let next = json!({"prompt": "Fifth turn.", "send_id": "t5"});
+    let done = new.turn(&here, next).await;
+    assert_eq!(done["state"], "completed", "{done}");
+    let request = sent_with(&new, "Fifth turn.");
+    for earlier in ["First turn.", "Second turn.", "echo: hi", "start long"] {
+        assert!(request.contains(earlier), "{earlier}: {request}");
+    }
+    // Claude Code notes the folder it works in on each line it writes.
+    let written = std::fs::read_to_string(file).unwrap();
+    let line = written
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|line| line["cwd"].is_string())
+        .unwrap();
+    assert_eq!(line["cwd"], record.project_root.as_str());
+    assert!(!old_root.exists());
+}
