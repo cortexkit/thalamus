@@ -201,7 +201,7 @@ written:
 
 | Code | Meaning |
 |---|---|
-| `session_restoring` | It is being brought back, or waits. Repeat the call after `detail.retry_after_ms`. The message is written for the person: "This chat is being brought back from the backup." `detail.reason` says what it waits for: `restoring`, `needs_folder` (with `detail.folder`, the one it had), `still_used` (the computer that the backup is from still uses it) or `failing`. |
+| `session_restoring` | It is being brought back, or waits. Repeat the call after `detail.retry_after_ms`. The message is written for the person: "This chat is being brought back from the backup." `detail.reason` says what it waits for: `restoring`, `needs_folder` (with `detail.folder`, the one it had), `still_used` (the computer that the backup is from still uses it) or `failing`. With `needs_owner`, which only a message gets and which has no `retry_after_ms`, the chat is here and can be read, but no module on this computer has registered its scope, so a turn would get no account. It goes on once that module's data are here, too. |
 | `session_held_elsewhere` | It is in use on another computer, which the message names if it is known. It isn't brought back here while that is so. |
 | `session_not_backed_up` | Its data are missing and the backup doesn't hold them. It isn't tried again. |
 

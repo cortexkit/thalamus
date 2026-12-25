@@ -174,20 +174,32 @@ impl ScopeEpochs {
         owner: &Principal,
         scope_ref: &str,
     ) -> Result<Option<ScopeStamp>, NoAnswer> {
+        match self.described(owner, scope_ref).await {
+            Ok(described) => Ok(described.live),
+            Err(NoAnswer::NotServed) => Ok(None),
+            Err(failed) => Err(failed),
+        }
+    }
+
+    /// Whether the scope is live, at whichever epoch. `None` while that can't be said: the
+    /// daemon gives no answer, or the scope's owner hasn't registered its scopes yet.
+    pub(crate) async fn registered(&self, owner: &Principal, scope_ref: &str) -> Option<bool> {
+        let described = self.described(owner, scope_ref).await.ok()?;
+        let live = described.live.is_some();
+        (live || described.owner_synced).then_some(live)
+    }
+
+    async fn described(&self, owner: &Principal, scope_ref: &str) -> Result<Described, NoAnswer> {
         let describe = self
             .describe
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let Some(describe) = describe else {
-            return Ok(None);
+            return Err(NoAnswer::NotServed);
         };
         let answer = timeout(QUESTION_WAIT, describe.describe(owner, scope_ref)).await;
-        match answer.unwrap_or(Err(NoAnswer::Failed)) {
-            Ok(described) => Ok(described.live),
-            Err(NoAnswer::NotServed) => Ok(None),
-            Err(failed) => Err(failed),
-        }
+        answer.unwrap_or(Err(NoAnswer::Failed))
     }
 
     /// Follow whatever `describe` names, without a runner: for tests of the routes themselves.

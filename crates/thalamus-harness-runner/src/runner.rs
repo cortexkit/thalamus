@@ -234,6 +234,7 @@ mod tests_window_writer_cost;
 pub mod tool_calls;
 pub mod tool_result;
 pub mod turn_notes;
+mod unowned;
 pub mod usage;
 pub mod user_commands;
 mod window;
@@ -2759,6 +2760,7 @@ pub struct Runner {
     /// ([`Runner::rescoped`]).
     rescoped: Mutex<std::collections::BTreeSet<String>>,
     later_scopes: later_scope::LaterScopes,
+    owned: unowned::Owned,
     /// The providers whose auth plugin reads a session's cache policy, and each session's
     /// cache clock as that plugin reported it ([`cache_policy`]).
     effort_catalog: std::sync::OnceLock<Arc<effort_catalog::Catalog>>,
@@ -3230,6 +3232,7 @@ impl Runner {
             pi_move_versions: Default::default(),
             rescoped: Default::default(),
             later_scopes: Default::default(),
+            owned: Default::default(),
             effort_catalog: Default::default(),
             budget_release_worker: Default::default(),
             media_starts: Default::default(),
@@ -3982,6 +3985,7 @@ impl Runner {
         if method == ops::SESSION_SEND {
             self.check_reasoning_mode(binding.harness(), &params)
                 .await?;
+            self.check_owned(binding).await?;
         }
         if matches!(
             method,
