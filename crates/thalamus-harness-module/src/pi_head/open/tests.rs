@@ -7489,10 +7489,10 @@ async fn real_pi_head_turn_notes_reach_the_auth_plugin_on_every_later_request() 
         assert_eq!(text.matches("NOTE 2").count(), 1, "{text}");
         assert!(text.contains("PLAIN_REMINDER"), "{text}");
     }
-    // The note's receipt names its call, and readers see it as a notice on its result.
+    // The note's receipt names the stored result of its call, and readers see it as a notice
+    // on that result.
     let receipt = send(note(2)).await;
     assert_eq!(receipt["delivered"]["as"], "step", "{receipt}");
-    assert_eq!(receipt["delivered"]["ref"], anchor.as_str(), "{receipt}");
     let facts = call_as(
         &runner,
         &core,
@@ -7506,6 +7506,7 @@ async fn real_pi_head_turn_notes_reach_the_auth_plugin_on_every_later_request() 
         .unwrap()
         .iter()
         .filter(|entry| entry["message"]["message"]["toolCallId"] == anchor.as_str())
+        .inspect(|entry| assert_eq!(receipt["delivered"]["ref"], entry["mid"], "{receipt}"))
         .flat_map(|entry| entry["notices"].as_array().cloned().unwrap_or_default())
         .filter(|notice| notice["send_id"] == "note-2")
         .collect();
