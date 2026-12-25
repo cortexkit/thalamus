@@ -394,13 +394,26 @@ async fn a_chat_that_comes_back_on_its_own_computer_keeps_every_row() {
     assert_eq!(rig.records("pattern"), before);
 }
 
-fn user(id: &str, text: &str, at: u64) -> Value {
-    json!({"id": id, "type": "user", "text": text, "time": {"created": at}})
+/// A line of a Pi session file.
+fn entry(id: &str, message: Value) -> Value {
+    json!({"type": "message", "id": id, "parentId": null,
+        "timestamp": "2026-10-31T10:00:00.000Z", "message": message})
 }
 
-fn assistant(id: &str, content: Value, at: u64) -> Value {
-    json!({"id": id, "type": "assistant", "content": content, "finish": "stop",
-        "time": {"created": at, "completed": at}})
+fn user(id: &str, text: &str) -> Value {
+    let content = json!([{"type": "text", "text": text}]);
+    entry(
+        id,
+        json!({"role": "user", "content": content, "timestamp": 1}),
+    )
+}
+
+fn assistant(id: &str, content: Value, stop: &str) -> Value {
+    entry(
+        id,
+        json!({"role": "assistant", "content": content, "api": "a", "provider": "p",
+            "model": "m", "usage": {}, "stopReason": stop, "timestamp": 1}),
+    )
 }
 
 /// The backup's copy of the store is older than the chat's stream: what was said in between is
@@ -409,32 +422,35 @@ fn assistant(id: &str, content: Value, at: u64) -> Value {
 async fn what_was_said_after_the_stores_backup_is_there_and_starts_nothing() {
     let mut rig = Rig::streaming(&["pattern"]).await;
     let session = reference("pattern");
-    let host = rig.f.runner.session(&session).unwrap().unwrap().host;
-    rig.f.host.answer(&host.unwrap().id.0, "hello yourself");
-    rig.f.observe(&session).await;
     rig.lose(&["pattern"]);
-    let runs = |rig: &Rig| -> Vec<crate::runner::RunRecord> {
+    let runs = |rig: &Rig| -> Vec<String> {
         let store = &rig.f.runner.store;
-        store.read(&session, |tx| tx.run_summaries()).unwrap()
+        let runs: Vec<crate::runner::RunRecord> =
+            store.read(&session, |tx| tx.run_summaries()).unwrap();
+        runs.into_iter().map(|run| run.run_id).collect()
     };
     let before = runs(&rig);
     assert_eq!(before.len(), 1);
-    let mut history = Vec::new();
-    for rows in rig.f.host.sessions.lock().unwrap().values() {
-        history.extend(rows.rows.clone());
-    }
-    let call = json!([{"type": "tool", "id": "call-1", "name": "read", "state": {
-        "status": "completed", "input": {"filePath": "/x"},
-        "content": [{"type": "text", "text": "ok"}]}}, {"type": "text", "text": "I read it."}]);
-    let cut = json!([{"type": "text", "text": "I was about to"},
-        {"type": "tool", "id": "call-2", "name": "read", "state": {
-            "status": "running", "input": {"filePath": "/y"}}}]);
-    history.extend([
-        user("late-1", "What is in x?", 2_000_000),
-        assistant("late-2", call, 2_000_001),
-        user("late-3", "And in y?", 2_000_002),
-        assistant("late-4", cut, 2_000_003),
-    ]);
+    let call = |id: &str| json!({"type": "toolCall", "id": id, "name": "read", "arguments": {}});
+    let result = json!({"role": "toolResult", "toolCallId": "call-1", "toolName": "read",
+        "content": [{"type": "text", "text": "x says hello"}], "isError": false, "timestamp": 1});
+    let history = vec![
+        user("late-1", "What is in x?"),
+        assistant("late-2", json!([call("call-1")]), "toolUse"),
+        entry("late-3", result),
+        assistant(
+            "late-4",
+            json!([{"type": "text", "text": "I read it."}]),
+            "stop",
+        ),
+        user("late-5", "And in y?"),
+        // The computer was lost in the middle of this answer.
+        assistant(
+            "late-6",
+            json!([{"type": "text", "text": "I was about to"}, call("call-2")]),
+            "toolUse",
+        ),
+    ];
     // A chat whose file can't be read stays closed, and says that it isn't back.
     let host = rig.f.host.clone();
     host.stored_history
@@ -450,6 +466,7 @@ async fn what_was_said_after_the_stores_backup_is_there_and_starts_nothing() {
     let failed = rig.health(&worker).failed.unwrap();
     assert!(failed.contains("session_intake_failed"), "{failed}");
     let launches = host.launches.lock().unwrap().len();
+    let calls = rig.f.provider.requests.lock().unwrap().len();
 
     host.fail_stored_history.store(false, SeqCst);
     rig.f.clock.fetch_add(FIRST_PAUSE, SeqCst);
@@ -461,36 +478,31 @@ async fn what_was_said_after_the_stores_backup_is_there_and_starts_nothing() {
         rig.f.clock.fetch_add(1_000, SeqCst);
         rig.f.runner.sweep().await;
     }
-    let after = runs(&rig);
-    let state = |runs: &[crate::runner::RunRecord]| -> Vec<(String, String)> {
-        let of = |run: &crate::runner::RunRecord| (run.run_id.clone(), run.state.clone());
-        runs.iter().map(of).collect()
-    };
-    assert_eq!(state(&after), state(&before), "no run starts");
+    assert_eq!(runs(&rig), before, "no run starts");
     assert_eq!(
         host.launches.lock().unwrap().len(),
         launches,
         "nor a process"
     );
+    assert_eq!(
+        rig.f.provider.requests.lock().unwrap().len(),
+        calls,
+        "nor a call"
+    );
 
     let chat = binding("pattern");
     let read = rig.f.call(&chat, "session.read", json!({})).await.unwrap();
     let messages = read["messages"].as_array().unwrap();
-    let ids: Vec<&str> = messages
+    let numbered: Vec<(u64, &str)> = messages
         .iter()
-        .filter_map(|message| message["id"].as_str())
+        .map(|at| (at["ordinal"].as_u64().unwrap(), at["mid"].as_str().unwrap()))
         .collect();
-    assert!(
-        ids.ends_with(&["late-1", "late-2", "late-3", "late-4"]),
-        "{read}"
-    );
-    let text = read.to_string();
-    for said in [
-        "hello yourself",
-        "What is in x?",
-        "I read it.",
-        "I was about to",
-    ] {
-        assert_eq!(text.matches(said).count(), 1, "{said}: {read}");
-    }
+    let late = numbered.iter().filter(|(_, mid)| mid.starts_with("late-"));
+    let first = late.clone().next().unwrap().0;
+    let expected: Vec<(u64, String)> = (0..6)
+        .map(|at| (first + at, format!("late-{}", at + 1)))
+        .collect();
+    let late: Vec<(u64, String)> = late.map(|(at, mid)| (*at, (*mid).to_owned())).collect();
+    assert_eq!(late, expected, "{read}");
+    assert_eq!(numbered.last().unwrap().1, "late-6");
 }
