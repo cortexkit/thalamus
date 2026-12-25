@@ -233,7 +233,6 @@ impl Endpoint {
             Some(host.clone() as Arc<dyn crate::runner::host::Host>),
         );
         tools.fence_interrupts(crate::pi_head::HARNESS);
-        host.set_interrupt_tools(&tools);
         Arc::new_cyclic(|this: &std::sync::Weak<Self>| {
             let endpoint = this.clone();
             let weak_host = Arc::downgrade(&host);

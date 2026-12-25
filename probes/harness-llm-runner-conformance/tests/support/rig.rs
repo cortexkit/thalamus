@@ -3308,6 +3308,26 @@ impl LlmRunnerSubject for Subject {
         self.step_hooks
             .stored_result(session, self.host, tool_call_id)
     }
+    async fn offer_output_read(&self, session: &str) -> Result<bool, HarnessError> {
+        self.step_hooks.offer_output_read(session);
+        Ok(true)
+    }
+    async fn saved_output_place(
+        &self,
+        handle: &Instance,
+        session: &str,
+    ) -> Result<Option<cortexkit_role_llm_runner_conformance::SavedOutputPlace>, HarnessError> {
+        // The kit asks for the place before the call, whose result it compares afterwards.
+        self.step_hooks.watch_results(handle.root.clone());
+        Ok(Some(
+            cortexkit_role_llm_runner_conformance::SavedOutputPlace::new(
+                handle.root.join("data/cortexkit"),
+                "thalamus-harness",
+                self.host.harness(),
+                native::bound_name(session),
+            ),
+        ))
+    }
     async fn await_tool_call(&self, arguments: &Value) -> Result<(), HarnessError> {
         tokio::time::timeout(Duration::from_secs(60), async {
             while self.tool_invocations(arguments).await == 0 {

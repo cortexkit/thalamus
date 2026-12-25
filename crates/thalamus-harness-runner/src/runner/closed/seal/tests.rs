@@ -211,6 +211,18 @@ fn files_under(folder: &std::path::Path) -> Vec<std::path::PathBuf> {
     found
 }
 
+#[cfg(windows)]
+fn folders_under(folder: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = vec![folder.to_path_buf()];
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(folders_under(&path));
+        }
+    }
+    found
+}
+
 /// A log grows in place, so a backup can copy half of its last record.
 #[tokio::test]
 async fn half_a_record_at_the_end_of_a_copied_log_harms_no_part() {
@@ -250,7 +262,14 @@ async fn a_copied_head_newer_than_the_copied_files_gives_way_to_the_one_before()
     for file in listed {
         let to = copied.join(file.strip_prefix(&root).unwrap());
         std::fs::create_dir_all(to.parent().unwrap()).unwrap();
-        std::fs::copy(&file, to).unwrap();
+        std::fs::copy(&file, &to).unwrap();
+        // As the restore command does it: on Windows a copy is readable by administrators.
+        #[cfg(windows)]
+        broca_owner_only::repair(&to).unwrap();
+    }
+    #[cfg(windows)]
+    for folder in folders_under(copy.path()) {
+        broca_owner_only::repair(folder).unwrap();
     }
     let keys = no_keys();
     add_key(&keys, 1, &KEY, true);
@@ -577,6 +596,7 @@ async fn a_write_that_is_full_ends_at_a_whole_turn() {
     };
     // From room for a whole turn on, a write may end behind any message of the next one: also
     // behind a call, and behind a call's result.
+    let hold = runner.store.cuts.parts.enter("files").unwrap();
     let turn = 5;
     for more in 0..=turn {
         let limit = size(&native[..turn + more + 1]) - 1;
@@ -584,7 +604,7 @@ async fn a_write_that_is_full_ends_at_a_whole_turn() {
         while (read.len() as u64) < border {
             let at = read.len() as u64 + 1;
             let (messages, next) = runner
-                .read_to(&history, (at, border), limit, base)
+                .read_to(&hold, &history, (at, border), limit, base)
                 .await
                 .unwrap();
             assert!(size(&messages) <= limit && !messages.is_empty());
@@ -603,7 +623,9 @@ async fn a_write_that_is_full_ends_at_a_whole_turn() {
     let limit = size(&native[calls - 1..=calls]) - 1;
     assert!(limit > first);
     let at = calls as u64;
-    let refused = runner.read_to(&history, (at, border), limit, None).await;
+    let refused = runner
+        .read_to(&hold, &history, (at, border), limit, None)
+        .await;
     assert!(
         matches!(&refused, Err(Stop::Never(why)) if why.contains("byte limit")),
         "{:?}",
