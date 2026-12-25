@@ -2637,7 +2637,7 @@ impl RunRecord {
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 pub struct Runner {
-    self_ref: std::sync::Weak<Runner>,
+    pub(crate) self_ref: std::sync::Weak<Runner>,
     pub store: Store,
     ledger: crate::management::SharedLedger,
     /// Delivery receipts, read without holding `ledger` or the store's writer: a plain
@@ -2740,7 +2740,7 @@ pub struct Runner {
     pub daemon_upgrade: Arc<daemon_upgrade::Upgrade>,
     shutdown_tools: Arc<shutdown_tools::Calls>,
     move_cover: std::sync::OnceLock<crate::agent_streams::producer::Cover>,
-    move_receiver: std::sync::OnceLock<crate::agent_data::receive::Receiver>,
+    pub(crate) move_receiver: std::sync::OnceLock<crate::agent_data::receive::Receiver>,
     harness_move_root: std::sync::OnceLock<std::path::PathBuf>,
     /// Reads the move packages of other modules.
     package_source: std::sync::OnceLock<Arc<dyn harness_move::PackageSource>>,
@@ -2819,6 +2819,12 @@ pub struct Runner {
     /// files. Not set: nothing is sealed.
     seals: closed::seal::Seals,
     closed_files: std::sync::OnceLock<closed::files::ClosedFiles>,
+    /// [`crate::agent_data::parts::MOVES_SEALED_PARTS`], which a test can turn on.
+    pub(crate) moves_sealed_parts: std::sync::atomic::AtomicBool,
+    /// Held while the container of a sealed part is discarded.
+    pub(crate) part_discards: tokio::sync::Mutex<()>,
+    #[cfg(any(test, feature = "test-seams"))]
+    pub part_stops: crate::agent_data::parts::stops::Stops,
     /// The provider reads refused because the store or the host couldn't be read, tried
     /// again in the background ([`compaction::read_retry`]).
     read_retries: compaction::read_retry::ReadRetries,
@@ -3260,6 +3266,10 @@ impl Runner {
             number_fill: Default::default(),
             seals: Default::default(),
             closed_files: std::sync::OnceLock::new(),
+            moves_sealed_parts: crate::agent_data::parts::MOVES_SEALED_PARTS.into(),
+            part_discards: Default::default(),
+            #[cfg(any(test, feature = "test-seams"))]
+            part_stops: Default::default(),
             read_retries: Default::default(),
             #[cfg(any(test, feature = "test-seams"))]
             transcript_reads: std::sync::atomic::AtomicU64::new(0),

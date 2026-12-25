@@ -1,6 +1,6 @@
 use super::{
     cuts::{self, Closed, Cuts, Return},
-    unavailable, value,
+    parts, unavailable, value,
 };
 use crate::{
     agent_streams::{
@@ -8,6 +8,7 @@ use crate::{
         door::{Digest, Door, DoorError, Transport},
         frame::FRAME_VERSION,
     },
+    runner::store::closed_parts::carried::SealedHistory,
     runner_snapshot,
 };
 use cortexkit_role_agent_data::{
@@ -204,6 +205,10 @@ impl Receiver {
         self
     }
 
+    pub(crate) fn door(&self) -> &Door<dyn Transport> {
+        &self.door
+    }
+
     pub(crate) fn pi_paths(
         &self,
         key: &str,
@@ -269,6 +274,7 @@ impl Receiver {
         let result = self.stage(runner, cuts, request, req).await;
         if result.is_err() && matches!(cuts.status(id), Ok(Step::None)) {
             self.remove_files(id).await;
+            runner.drop_arriving(id).await;
         }
         result
     }
@@ -281,8 +287,10 @@ impl Receiver {
         req: &CutRequest,
     ) -> Result<Value, ErrorBody> {
         let id = req.cut_id.as_str();
+        let moves = runner.moves_sealed_parts();
+        let is_part = |reference: &&Ref| moves && parts::is_part(reference);
         let mut refs = Vec::with_capacity(req.refs.len());
-        for reference in req.refs.as_slice() {
+        for reference in req.refs.iter().filter(|reference| !is_part(reference)) {
             let kind = check_ref(reference)?;
             self.host(kind)?;
             let key = import_key(cuts, &self.door, id, kind, reference).await?;
@@ -398,6 +406,7 @@ impl Receiver {
                 let digest = stage::download(&self.door, id, key, &path).await?;
                 let loaded = load(cuts, key, path, digest.clone(), kind).await?;
                 check_format(kind, &loaded.format, &version, &runner.move_fallbacks)?;
+                parts::receive::check_own(loaded.needs_part.as_deref(), &req.refs)?;
                 let folder = folder::find(self.registry.as_ref(), &loaded.source.agent_id).await?;
                 let pi_header = if kind == Kind::Pi {
                     let file = loaded.journal().clone();
@@ -443,7 +452,15 @@ impl Receiver {
                 staged.push((key, raw, pending));
             }
         }
-        let reply = value(ImportReply::new(items));
+        let arriving = runner.stage_parts(self, req).await?;
+        // The reply has an item for each reference, in the request's order.
+        let (mut items, mut arrivals) = (items.into_iter(), arriving.iter());
+        let items = req.refs.iter().map(|reference| match is_part(&reference) {
+            true => arrivals.next().map(|part| part.item.clone()),
+            false => items.next(),
+        });
+        let items = items.map(|item| item.expect("each reference has its item"));
+        let reply = value(ImportReply::new(items.collect()));
         cuts.db.with_conn_fenced(|tx| {
             // Check every ref before writing any; another cut or a fresh admission may
             // have installed the same logical or native session while the door was read.
@@ -456,6 +473,9 @@ impl Receiver {
                 }
             }
             cuts::finish(tx, request, Step::Imported, &reply)?;
+            for part in &arriving {
+                parts::put_arrived(tx, id, &part.container, &part.arrived)?;
+            }
             for (key, _, pending) in &staged {
                 // While a return is staged, billing still describes the local copy.
                 let mut metadata = value(pending);
@@ -488,7 +508,7 @@ impl Receiver {
         req: &CutRequest,
     ) -> Result<Value, ErrorBody> {
         let id = req.cut_id.as_str();
-        let entries = activation_entries(cuts, id, req.refs.len())?;
+        let entries = activation_entries(cuts, id, &req.refs)?;
         let _gates = runner
             .move_receive_gates(entries.iter().map(|(entry, _)| entry.key.as_str()))
             .await;
@@ -765,10 +785,12 @@ impl Receiver {
                 snapshots.push((key, raw, loaded.stream.state, pending, mode, Some(seed)));
             }
         }
+        let placed = runner.place_parts(req).await?;
         let reply = value(EmptyReply::new());
         let mut rejected = None;
         let mut replaced = Vec::new();
         let written = cuts.db.with_conn_fenced(|tx| {
+            runner.record_parts(tx, id, &placed, runner.now())?;
             for (key, raw, state, pending, mode, seed) in &snapshots {
                 if !current_target(tx, key, pending)? {
                     rejected = Some(held(raw));
@@ -800,7 +822,9 @@ impl Receiver {
                         }
                         runner_snapshot::apply(tx, &bytes)
                     }
-                } {
+                }
+                .and_then(|()| runner.take_sealed_history(tx, key, &bytes, &req.refs))
+                {
                     rejected = Some(snapshot_error(error));
                     return Err(rusqlite::Error::InvalidQuery);
                 }
@@ -818,6 +842,7 @@ impl Receiver {
                     _ => return Err(rusqlite::Error::InvalidQuery),
                 }
             }
+            put_activated_at(tx, id, runner.now())?;
             cuts::forget_arrivals(tx, Some(id))?;
             cuts::finish(tx, request, Step::Activated, &reply)
         });
@@ -837,6 +862,10 @@ impl Receiver {
         cuts.gate.arrival_ended(id, None);
         drop(snapshots);
         self.remove_files(id).await;
+        if !placed.is_empty() {
+            runner.drop_arriving(id).await;
+            runner.stream_discard_wake.notify_one();
+        }
         Ok(reply)
     }
 
@@ -1082,6 +1111,9 @@ pub struct Loaded {
     /// The cut's format, from the harness version its runner state recorded and the
     /// frame version its header names.
     pub format: String,
+    /// The locator of the sealed part that this chat goes on writing, when it holds messages
+    /// the chat has nowhere else. The cut has to bring it.
+    pub needs_part: Option<String>,
 }
 
 impl Loaded {
@@ -1132,6 +1164,9 @@ fn load_from_replay(
         .with_read(|conn| Ok(runner_snapshot::inspect_move(conn, &bytes, key)))
         .map_err(cuts::store_error)?
         .map_err(snapshot_error)?;
+    let sealed = runner_snapshot::sealed_history(&bytes).map_err(snapshot_error)?;
+    let needs_part = sealed.as_ref().and_then(SealedHistory::needed_own);
+    let needs_part = needs_part.map(|part| part.locator.clone());
     drop(bytes);
     let bad = |message| failed("invalid_cut_stream", message);
     if source.harness != kind.harness() {
@@ -1201,6 +1236,7 @@ fn load_from_replay(
         native,
         source,
         newest,
+        needs_part,
     })
 }
 
@@ -1221,8 +1257,10 @@ fn staged(cuts: &Cuts, id: &str) -> Result<Vec<Staged>, ErrorBody> {
 fn activation_entries(
     cuts: &Cuts,
     id: &str,
-    count: usize,
+    requested: &Refs,
 ) -> Result<Vec<(Staged, String)>, ErrorBody> {
+    let count = requested.len();
+    let chats = count - parts::locators(requested).count();
     let missing = || {
         failed(
             "staging_missing",
@@ -1230,7 +1268,7 @@ fn activation_entries(
         )
     };
     let entries = staged(cuts, id)?;
-    if entries.len() != count {
+    if entries.len() != chats {
         return Err(missing());
     }
     // Import saved its reply in request order. Keep using that ref-to-stream mapping
@@ -1262,6 +1300,30 @@ fn activation_entries(
             Ok((entry, raw))
         })
         .collect()
+}
+
+/// Note when the chats of cut `id` went live here. The time stands beside the members of
+/// [`Pending`], which an older build then still reads.
+fn put_activated_at(conn: &Connection, id: &str, now: u64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE runner_move_receive SET metadata=json_set(metadata,'$.activated_at',?2)
+         WHERE cut_id=?1",
+        params![id, crate::sqlite_integer::sql_i64(now)?],
+    )?;
+    Ok(())
+}
+
+/// When a move brought the chat `key` to this computer last.
+pub(crate) fn activated_at(conn: &Connection, key: &str) -> rusqlite::Result<Option<u64>> {
+    conn.query_row(
+        "SELECT json_extract(r.metadata,'$.activated_at') FROM runner_move_receive r
+         JOIN runner_move_cut c USING(cut_id)
+         WHERE r.session_ref=?1 AND c.step='activated'",
+        [key],
+        |row| row.get::<_, Option<i64>>(0),
+    )
+    .optional()
+    .map(|found| found.flatten().and_then(|at| u64::try_from(at).ok()))
 }
 
 fn runner_held(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
@@ -1688,9 +1750,17 @@ pub(crate) async fn diverged(
     cuts: &Cuts,
     receiver: Option<&Receiver>,
     req: &CutRequest,
+    moves: bool,
 ) -> Result<Value, ErrorBody> {
     let mut entries = Vec::with_capacity(req.refs.len());
     for reference in req.refs.as_slice() {
+        if moves && parts::is_part(reference) {
+            // `import` compares every file of the part before anything of the chat is live here,
+            // and refuses one that this computer has otherwise. Until then neither it nor
+            // `activate` replaces anything, so nothing here can be lost.
+            entries.push(DivergedEntry::new(DivergedState::AtCut));
+            continue;
+        }
         let kind = check_ref(reference)
             .map_err(|why| ErrorBody::new(RefusalCode::InvalidRequest, why.message))?;
         let key = local_key(cuts, kind, reference)?;

@@ -2448,6 +2448,8 @@ async fn a_moved_chat_starts_under_its_name_and_the_harnesss_own_id() {
 #[path = "sealed_beside.rs"]
 mod beside;
 
+#[path = "sealed_carried.rs"]
+mod carried;
 #[path = "sealed_calls_elsewhere.rs"]
 mod elsewhere;
 #[path = "sealed_formats.rs"]

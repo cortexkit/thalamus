@@ -132,10 +132,10 @@ fn prepare_request(reference: &Ref) -> CutRequest {
 
 pub fn freeze_opencode2_head(runner: &Runner, session_ref: &str) {
     runner
-        .freeze_move_sessions(&prepare_request(&Ref::new(
-            "opencode2-session",
-            session_ref,
-        )))
+        .freeze_move_sessions(
+            &prepare_request(&Ref::new("opencode2-session", session_ref)),
+            None,
+        )
         .unwrap();
 }
 
@@ -379,7 +379,7 @@ async fn writer_first_prepare_sees_committed_work_and_other_activity_stays_open(
         let req = prepare_request(&reference);
         let prepare = scope.spawn(move || {
             on_gate_edge(GateEdge::PrepareWaiting, move || waiting.send(()).unwrap());
-            runner.freeze_move_sessions(&req)
+            runner.freeze_move_sessions(&req, None)
         });
         waited.recv().unwrap();
         // A separate session can enter and leave while SQLite's writer is occupied.
@@ -410,7 +410,7 @@ async fn prepare_first_refuses_a_queued_writer_before_its_callback_runs() {
                 holding.send(()).unwrap();
                 blocked.recv().unwrap();
             });
-            runner.freeze_move_sessions(&req)
+            runner.freeze_move_sessions(&req, None)
         });
         held.recv().unwrap();
         assert!(
@@ -447,7 +447,7 @@ async fn a_rolled_back_freeze_reopens_admission() {
         .unwrap();
     let refusal = f
         .runner
-        .freeze_move_sessions(&prepare_request(&reference))
+        .freeze_move_sessions(&prepare_request(&reference), None)
         .unwrap_err();
     assert_eq!(refusal.code.as_str(), "unavailable");
     assert!(!f.runner.store.cuts.gate.has_freezes());
@@ -1376,6 +1376,7 @@ async fn an_unfinished_runner_state_frame_keeps_the_freeze_until_it_is_finished(
         .finish_abort(
             &request("abort", std::slice::from_ref(&reference)),
             &json!({}),
+            0,
         )
         .unwrap_err();
     assert_eq!(
@@ -1386,7 +1387,7 @@ async fn an_unfinished_runner_state_frame_keeps_the_freeze_until_it_is_finished(
         })
     );
     // A refused prepare must not thaw either: harness bytes cannot follow a partial frame.
-    cuts.cancel_prepare(CUT).unwrap();
+    cuts.cancel_prepare(CUT, 0).unwrap();
     assert_eq!(cuts.status(CUT).unwrap(), Step::None);
     assert!(journal.unfinished(CUT, &reference.r#ref).unwrap());
     assert_send_refused(&f, &binding).await;
