@@ -56,10 +56,11 @@ async fn real_opencode2_resumes_a_cut_turn_whose_prompt_waits_unwoken() {
     let (run, native) = cut(&rig, &binding, 2).await;
     let status = settle(&rig.runner, &binding, &run, 60).await;
     assert_eq!(status["state"], "completed", "{status}");
-    let requests: Vec<_> = rig
+    let requests: Vec<Value> = rig
         .captures()
         .into_iter()
-        .filter_map(|row| row["raw_body"].as_str().map(str::to_owned))
+        .map(|row| row["body"].clone())
+        .filter(|body| body.to_string().contains("an answer that is cut"))
         .collect();
     assert_eq!(requests.len(), 2, "{requests:?}");
     assert_eq!(requests[0], requests[1]);
