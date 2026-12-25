@@ -832,6 +832,27 @@ pub(super) fn listed(tool: &Value) -> Option<Value> {
     Some(listed)
 }
 
+/// Append what Claude Code is about to be answered for a call to the file that
+/// `THALAMUS_TEST_MCP_ANSWERS` names, one JSON object per line. The conformance kit
+/// compares it with what the model then reads, as Claude Code puts words of its own in
+/// place of an empty answer.
+#[cfg(feature = "test-support")]
+fn record_answer(session: &str, call: &Value, content: &Value) {
+    use std::io::Write;
+    let Some(path) = std::env::var_os("THALAMUS_TEST_MCP_ANSWERS") else {
+        return;
+    };
+    let line = json!({"session": session, "tool_use_id": call, "content": content});
+    let written = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(format!("{line}\n").as_bytes()));
+    if let Err(error) = written {
+        tracing::warn!(target: "claude_code", %error, "a tool answer could not be recorded");
+    }
+}
+
 /// One JSON-RPC message as a server-sent event.
 fn event(message: &Value) -> Bytes {
     Bytes::from(format!("event: message\ndata: {message}\n\n"))
@@ -1272,6 +1293,8 @@ impl Admitted {
                 if answer["accepted"] != false && !frames.is_closed() {
                     result = self.tools.with_notes(&call, result).await;
                 }
+                #[cfg(feature = "test-support")]
+                record_answer(&self.session, &call["call_id"], &result["content"]);
                 let _ = frames.try_send(event(&rpc_result(&id, result)));
             }
         }

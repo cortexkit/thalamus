@@ -221,6 +221,40 @@ fn compaction_answer(body: &Value, ty: &mut FrameType) -> Value {
     }
 }
 
+/// The module id of the model catalog the runner asks for a model's facts.
+const MODEL_CATALOG: &str = "fusiform";
+
+/// The model catalog's answer to one request: whichever model the runner asks about takes a
+/// temperature from 0 to 2, and nothing else is known of it. Without those facts the runner
+/// lowers a temperature above 1 to 1, the range every provider takes. A read that names no
+/// model is refused, as this stand-in holds no list of models.
+fn catalog_answer(body: &Value, ty: &mut FrameType) -> Value {
+    let asked = &body["arguments"];
+    match (
+        body["name"].as_str(),
+        asked["provider_id"].as_str(),
+        asked["model_id"].as_str(),
+    ) {
+        (Some("catalog.status"), _, _) => {
+            json!({"source": "conformance", "catalog_version": 1, "model_count": 1,
+                "era_count": 1, "recent_polls": []})
+        }
+        (Some("catalog.get"), Some(provider), Some(model)) => {
+            json!({"source": "conformance", "resolved_at_ms": 1, "catalog_version": 1,
+            "models": {format!("{provider}/{model}"): {
+                "capability.temperature": true,
+                "limit.temperature_min": 0.0,
+                "limit.temperature_max": 2.0,
+            }}})
+        }
+        (name, ..) => {
+            *ty = FrameType::Error;
+            json!({"code": "invalid_request",
+                "message": format!("the conformance model catalog can't answer {name:?}")})
+        }
+    }
+}
+
 fn scripted_tool_reply(ok: bool, result: Value, ty: &mut FrameType) -> Value {
     if !ok {
         if result["code"] == SCRIPTED_TOOL_ERROR {
@@ -296,7 +330,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "config_schema":{"type":"object"},"observability":[],"identity_scope":[],"concurrency":"module_managed"}])
     } else if matches!(
         id.as_str(),
-        "conformance-compaction" | "conformance-stop-outsider"
+        "conformance-compaction" | "conformance-stop-outsider" | MODEL_CATALOG
     ) {
         json!([{"role":"tool_provider","tools":[],"identity_scope":[],"concurrency":"module_managed","emits_push":false,"sub_supervises":false}])
     } else if matches!(
@@ -350,6 +384,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             | "conformance-route-target"
             | "conformance-routing"
             | "prefrontal-core"
+            | MODEL_CATALOG
     );
     if owner {
         // Under protocol 0.34 a route bind carries no project, and the runner takes a
@@ -393,7 +428,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     // The compaction provider publishes its daemon-attested identity as the scope owners
     // do, so the adapter can make the provider's `compaction-runner/v1` reads in its name.
-    if id == "conformance-compaction" {
+    // The model catalog does so too: the adapter waits for it before the first run.
+    if matches!(id.as_str(), "conformance-compaction" | MODEL_CATALOG) {
         if let Ok(path) = std::env::var("CONFORMANCE_IDENTITY") {
             write_identity(&PathBuf::from(path), &id, json!(nonce.value()))?;
         }
@@ -506,6 +542,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         json!({"code":"fixture_failed","message":error.to_string()})
                     }
                 }
+            } else if id == MODEL_CATALOG {
+                catalog_answer(&body, &mut ty)
             } else if body["name"] == "tool.stop_session" {
                 match post(
                     "/stop-all",
@@ -753,7 +791,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        compaction_answer, http_body, scripted_tool_reply, scripted_tool_result, MCP_RESULT,
+        catalog_answer, compaction_answer, http_body, scripted_tool_reply, scripted_tool_result,
+        MCP_RESULT,
     };
     use serde_json::json;
     use subc_protocol::FrameType;
@@ -774,6 +813,24 @@ mod tests {
         }
         let mut ty = FrameType::Response;
         let refusal = compaction_answer(&json!({"method": "compaction.fold"}), &mut ty);
+        assert_eq!(ty, FrameType::Error);
+        assert_eq!(refusal["code"], "invalid_request");
+    }
+
+    #[test]
+    fn the_model_catalog_knows_the_temperature_range_of_the_model_asked_about() {
+        let mut ty = FrameType::Response;
+        let answer = catalog_answer(
+            &json!({"name": "catalog.get",
+                "arguments": {"provider_id": "anthropic", "model_id": "claude-x"}}),
+            &mut ty,
+        );
+        assert_eq!(ty, FrameType::Response);
+        assert_eq!(
+            answer["models"]["anthropic/claude-x"]["limit.temperature_max"],
+            2.0
+        );
+        let refusal = catalog_answer(&json!({"name": "catalog.get", "arguments": {}}), &mut ty);
         assert_eq!(ty, FrameType::Error);
         assert_eq!(refusal["code"], "invalid_request");
     }
