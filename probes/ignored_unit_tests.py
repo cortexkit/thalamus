@@ -352,7 +352,6 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_head::open::tests::forks::real_pi_fork_extends_the_heads_request_as_of_its_preparation",
     "thalamus-harness-module pi_head::open::tests::forks::fork_effort::real_pi_fork_effort_hint_reaches_the_extension",
     "thalamus-harness-module pi_head::open::tests::forks::real_pi_fork_tool_call_ends_the_fork",
-    "thalamus-harness-module pi_head::open::tests::forks::real_pi_fork_after_a_pi_restart_has_no_base",
     "thalamus-harness-module pi_head::open::tests::forks::real_pi_fork_held_account_refuses_the_question",
     "thalamus-harness-module pi_head::open::tests::forks::tools_tests::real_pi_fork_tools_siblings_keep_the_head_bytes_and_bill_each_request",
     "thalamus-harness-module pi_head::open::tests::forks::tools_tests::real_pi_fork_tools_eighth_reply_stops_without_an_unanswered_call_in_the_branch",
