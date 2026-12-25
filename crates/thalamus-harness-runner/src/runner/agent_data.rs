@@ -579,6 +579,9 @@ impl Runner {
             self.recover_restored(&key)
                 .await
                 .map_err(|refusal| data::unavailable(refusal.message))?;
+            self.end_process_before_move(&key)
+                .await
+                .map_err(cuts::store_error)?;
         }
         let heads = self.freeze_move_sessions(req)?;
         let covered = tokio::time::timeout(

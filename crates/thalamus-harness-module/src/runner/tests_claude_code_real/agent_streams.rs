@@ -59,6 +59,7 @@ async fn claude_move_and_return(rebuild: bool, named: bool) {
         queue_move_ride, StreamMove, MOVE_RIDE,
     };
     use crate::claude_code::process::session_file;
+    use crate::runner::host::Host;
 
     let a = Rig::start_with("cc-move-source", None, &json!({})).await;
     let b = Rig::start_with("cc-move-receiver", None, &json!({})).await;
@@ -135,6 +136,8 @@ async fn claude_move_and_return(rebuild: bool, named: bool) {
     );
     let mut cut =
         StreamMove::export(&a.runner, &reference, name, "claude-code-session", rebuild).await;
+    // Claude Code has written the lines it adds as it ends, so its file stays as it was cut.
+    assert!(a.host.running_processes().is_empty());
     let original = std::fs::read(file).unwrap();
     assert!(String::from_utf8_lossy(&original).contains(old_folder.to_str().unwrap()));
     cut.receive(

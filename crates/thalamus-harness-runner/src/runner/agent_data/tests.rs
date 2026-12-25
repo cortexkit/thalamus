@@ -475,6 +475,40 @@ async fn an_open_idle_watch_does_not_block_prepare() {
     cut(&f.runner, "abort", &reference).await.unwrap();
 }
 
+/// What a program writes as it ends belongs into the cut. After it, the copy that stays here
+/// has to stay as the cut says, or the chat can't be moved back to it.
+#[tokio::test]
+async fn an_idle_chats_own_process_ends_before_its_history_is_cut() {
+    let (f, binding, reference) = idle_export().await;
+    // An agent's chat, whose process otherwise stays for half an hour.
+    *f.host.idle_heads.lock().unwrap() = Some(std::time::Duration::from_secs(1_800));
+    let mut record = f.runner.session(&reference.r#ref).unwrap().unwrap();
+    record.head = true;
+    f.runner
+        .store
+        .write(&reference.r#ref, |tx| {
+            tx.put_session(&record, f.runner.now())
+        })
+        .unwrap();
+    let _producer = stream(&f, &Arc::new(StandInDoor::new()), &reference).await;
+    assert_eq!(f.host.running_processes(), [reference.r#ref.clone()]);
+    let (host, running) = (f.host.clone(), Arc::new(std::sync::Mutex::new(None)));
+    let at_cut = running.clone();
+    on_gate_edge(GateEdge::PrepareWaiting, move || {
+        *at_cut.lock().unwrap() = Some(host.running_processes());
+    });
+    cut(&f.runner, "prepare", &reference).await.unwrap();
+    assert_eq!(*running.lock().unwrap(), Some(Vec::new()));
+
+    // A move that was given up leaves a chat whose next message starts the process again.
+    cut(&f.runner, "abort", &reference).await.unwrap();
+    f.call(&binding, ops::SESSION_SEND, send("Second turn", "second"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference.r#ref).await;
+    assert_eq!(f.host.running_processes(), [reference.r#ref.clone()]);
+}
+
 async fn start() -> (Fixture, Binding, Ref) {
     let (f, binding, reference, _) = start_with_receipt().await;
     (f, binding, reference)

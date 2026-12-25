@@ -41,6 +41,17 @@ impl Lifecycle {
     }
 }
 
+/// Why a session's process is stopped while the session goes on.
+#[derive(Clone, Copy)]
+enum Parking<'a> {
+    /// It stood idle for long enough.
+    Idle,
+    /// Its room is needed for another one. Names the process, so that a later one isn't stopped.
+    Generation(&'a str),
+    /// The session is about to be moved, however short it has been idle.
+    BeforeMove,
+}
+
 impl Runner {
     #[cfg(any(unix, windows))]
     pub fn private_host_launches(
@@ -925,8 +936,33 @@ impl Runner {
         guard: &mut Option<super::session_lock::SessionGuard>,
         recovering: bool,
     ) -> Result<bool, Error> {
-        self.park_quiescent_bound(reference, session, guard, recovering, None)
+        self.park_quiescent_bound(reference, session, guard, recovering, Parking::Idle)
             .await
+    }
+
+    /// End the process that a chat has to itself before the chat is moved away. Claude Code
+    /// writes a few lines into its session file as it ends. If they came after the cut, the
+    /// copy that stays here would no longer be what the cut says, and the chat could never
+    /// be moved back to it. A chat that is at work goes on: its move is refused.
+    pub(super) async fn end_process_before_move(&self, reference: &str) -> Result<(), Error> {
+        let mut guard = Some(self.lock(reference).await);
+        let Some(mut session) = self.session(reference).map_err(|error| error.message)? else {
+            return Ok(());
+        };
+        if self.host_for(&session)?.stops_idle_heads_after().is_none()
+            || self.store.cuts.gate.check(reference).is_err()
+        {
+            return Ok(());
+        }
+        self.park_quiescent_bound(
+            reference,
+            &mut session,
+            &mut guard,
+            false,
+            Parking::BeforeMove,
+        )
+        .await?;
+        Ok(())
     }
 
     /// A scheduling hint only. The claim can lose to a send; the guarded park
@@ -989,8 +1025,14 @@ impl Runner {
         {
             return Ok(false);
         }
-        self.park_quiescent_bound(reference, &mut session, &mut guard, false, Some(generation))
-            .await
+        self.park_quiescent_bound(
+            reference,
+            &mut session,
+            &mut guard,
+            false,
+            Parking::Generation(generation),
+        )
+        .await
     }
 
     #[cfg(all(any(test, feature = "test-seams"), unix))]
@@ -1004,14 +1046,14 @@ impl Runner {
         session: &mut SessionRecord,
         guard: &mut Option<super::session_lock::SessionGuard>,
         recovering: bool,
-        generation: Option<&str>,
+        parking: Parking<'_>,
     ) -> Result<bool, Error> {
         if session.parked || session.host.is_none() {
             return Ok(false);
         }
         // A person may be waiting for a head's next answer, so its process goes only after
         // the longer wait of its host, also when a start would bring it back.
-        if session.head {
+        if session.head && !matches!(parking, Parking::BeforeMove) {
             let Some(stop) = self.idle_stop(reference, &session.harness, true) else {
                 return Ok(false);
             };
@@ -1028,6 +1070,10 @@ impl Runner {
         // Nothing of an idle head is left for its next use to recover, and a record that
         // says otherwise can't be moved.
         let recovering = recovering && !session.head;
+        let generation = match parking {
+            Parking::Generation(generation) => Some(generation),
+            Parking::Idle | Parking::BeforeMove => None,
+        };
         if let Some(generation) = generation {
             let host = session.host.as_ref().expect("host checked above");
             if !self
