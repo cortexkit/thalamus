@@ -1723,6 +1723,12 @@ impl LlmRunnerSubject for Subject {
         if self.host == Host::OpenCode2 {
             // These cases can observe the raw call at both the default and routed providers.
             declared.insert(Capability::ToolRoutesFixture);
+            // The runner declares this by the release of the OpenCode it runs.
+            let version = version_of(&opencode2_executable());
+            let version = version.trim_start_matches("opencode v");
+            if thalamus_harness_opencode::host::sends_persistent_reasoning(version) {
+                declared.insert(Capability::PersistentReasoning);
+            }
         }
         if self.host == Host::Pi {
             return declared;
