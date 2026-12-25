@@ -1498,6 +1498,7 @@ LOCAL_HOST_BINARY = {
     # Without either it refuses to run.
     "thalamus-harness-module runner::tests_claude_code_real::compaction_live::real_claude_code_renders_a_view_mid_tool_loop_on_a_live_model",
     "thalamus-harness-module runner::tests_claude_code_real::stopped_reply::real_claude_code_leaves_a_stopped_answer_out_of_the_chat",
+    "thalamus-harness-module runner::tests_claude_code_real::stopped_reply::real_claude_code_shows_nothing_of_its_own_right_after_a_stop",
     "thalamus-harness-module antigravity::host::tests_real::stopped_reply::real_antigravity_a_stopped_reply_is_neither_shown_nor_sent",
     "thalamus-harness-module antigravity::host::tests_real::stopped_reply::real_antigravity_a_stopped_reply_found_after_a_restart_is_left_out",
     "thalamus-harness-module antigravity::host::tests_real::stopped_reply::real_antigravity_a_stopped_reply_stored_before_the_rule_stays_as_it_was",
