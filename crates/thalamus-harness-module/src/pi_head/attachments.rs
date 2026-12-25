@@ -58,6 +58,7 @@ pub(super) fn inline(entry: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use thalamus_harness::ledger::delivery_text_sha256 as sha;
 
     #[test]
     fn a_pi_read_leaves_out_the_image_notes_pi_added_to_a_photo_message() {
@@ -67,7 +68,7 @@ mod tests {
             {"type":"text","text":format!("{sent}\n\n{note}\n[Image omitted: too large]")},
             {"type":"image","mimeType":"image/jpeg","data":"YWJj"}
         ]}});
-        let shown = without_image_notes(&entry, || Some(sent.into())).unwrap();
+        let shown = without_image_notes(&entry, || Some(sha(sent))).unwrap();
         assert_eq!(shown["message"]["content"][0]["text"], sent);
         assert_eq!(
             shown["message"]["content"][1],
@@ -79,8 +80,7 @@ mod tests {
             {"type":"image","mimeType":"image/png","data":"YWJj"}
         ]}});
         assert_eq!(
-            without_image_notes(&alone, || Some(String::new())).unwrap()["message"]["content"][0]
-                ["text"],
+            without_image_notes(&alone, || Some(sha(""))).unwrap()["message"]["content"][0]["text"],
             ""
         );
         // Text that only looks like a note stays when the message has no image, and a
@@ -88,12 +88,12 @@ mod tests {
         let no_image = json!({"type":"message","message":{"role":"user","content":[
             {"type":"text","text":format!("Look:\n\n{note}")}
         ]}});
-        assert!(without_image_notes(&no_image, || Some("Look:".into())).is_none());
+        assert!(without_image_notes(&no_image, || Some(sha("Look:"))).is_none());
         let mixed = json!({"type":"message","message":{"role":"user","content":[
             {"type":"text","text":format!("Look:\n\n{note}\nand this")},
             {"type":"image","mimeType":"image/png","data":"YWJj"}
         ]}});
-        assert!(without_image_notes(&mixed, || Some("Look:".into())).is_none());
+        assert!(without_image_notes(&mixed, || Some(sha("Look:"))).is_none());
     }
 
     /// The sender's own last paragraph can look like one of Pi's notes. Only what Pi
@@ -106,14 +106,14 @@ mod tests {
         let unchanged = json!({"type":"message","message":{"role":"user","content":[
             {"type":"text","text":sent}, image
         ]}});
-        assert!(without_image_notes(&unchanged, || Some(sent.into())).is_none());
+        assert!(without_image_notes(&unchanged, || Some(sha(sent))).is_none());
         assert!(without_image_notes(&unchanged, || None).is_none());
         let note = "[Image: original 3000x1035, displayed at 2000x690. Multiply coordinates by 1.50 to map to original image.]";
         let resized = json!({"type":"message","message":{"role":"user","content":[
             {"type":"text","text":format!("{sent}\n\n{note}")}, image
         ]}});
         assert_eq!(
-            without_image_notes(&resized, || Some(sent.into())).unwrap()["message"]["content"][0]
+            without_image_notes(&resized, || Some(sha(sent))).unwrap()["message"]["content"][0]
                 ["text"],
             sent
         );

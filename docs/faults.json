@@ -1,0 +1,110 @@
+[
+ {
+  "name": "control",
+  "file": "crates/thalamus-high-water/src/restore_install/placing.rs",
+  "from": "placed.reverse();",
+  "to": "placed.reverse();",
+  "pkgs": [
+   "thalamus-high-water",
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "restore from_backup placing backup"
+ },
+ {
+  "name": "store-placed-first",
+  "file": "crates/thalamus-high-water/src/restore_install/placing.rs",
+  "from": "        placed.reverse();\n",
+  "to": "",
+  "pkgs": [
+   "thalamus-high-water",
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "restore from_backup placing backup"
+ },
+ {
+  "name": "unreadable-store-is-ours",
+  "file": "crates/thalamus-high-water/src/restore_install.rs",
+  "from": "(_, None) => found.store,",
+  "to": "(_, None) => false,",
+  "pkgs": [
+   "thalamus-high-water",
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "restore from_backup placing backup"
+ },
+ {
+  "name": "undo-leaves-new-files",
+  "file": "crates/thalamus-high-water/src/restore_install.rs",
+  "from": "earlier.names.iter()",
+  "to": "earlier.moved.iter()",
+  "pkgs": [
+   "thalamus-high-water",
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "restore from_backup placing backup"
+ },
+ {
+  "name": "counts-chats-without-backup",
+  "file": "crates/thalamus-harness-module/src/restore_install.rs",
+  "from": "IS NULL AND NOT (?1 AND {NOT_BACKED_UP})",
+  "to": "IS NULL AND NOT (?1 AND 0 AND {NOT_BACKED_UP})",
+  "pkgs": [
+   "thalamus-high-water",
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "restore from_backup placing backup"
+ },
+ {
+  "name": "other-computers-leases",
+  "file": "crates/thalamus-harness-module/src/restore_install.rs",
+  "from": "const CLOSED_HISTORY_LOCAL: &[&str] = &[\"leases\"];",
+  "to": "const CLOSED_HISTORY_LOCAL: &[&str] = &[];",
+  "pkgs": [
+   "thalamus-high-water",
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "restore from_backup placing backup"
+ },
+ {
+  "name": "warming-goes-on",
+  "file": "crates/thalamus-harness-module/src/restore_install.rs",
+  "from": "    crate::claude_code::gateway::forget_saved_warming(parent);\n",
+  "to": "    let _ = crate::claude_code::gateway::forget_saved_warming;\n",
+  "pkgs": [
+   "thalamus-high-water",
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "restore from_backup placing backup"
+ },
+ {
+  "name": "late-result-still-owed",
+  "file": "crates/thalamus-harness-runner/src/runner/from_backup.rs",
+  "from": "    tx.drop_late_notices(now)?;\n",
+  "to": "    let _ = store::Tx::drop_late_notices;\n",
+  "pkgs": [
+   "thalamus-high-water",
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "restore from_backup placing backup"
+ },
+ {
+  "name": "spend-pause-resumes",
+  "file": "crates/thalamus-harness-runner/src/runner/from_backup.rs",
+  "from": "if run.cancel_requested || run.is_spend_paused() {",
+  "to": "if run.cancel_requested {",
+  "pkgs": [
+   "thalamus-high-water",
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "restore from_backup placing backup"
+ }
+]

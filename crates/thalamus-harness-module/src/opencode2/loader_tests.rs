@@ -151,7 +151,7 @@ async fn plugin_loader_oc2_registrations_restore_only_live_location_tools_and_al
     f.store
         .with_conn_fenced(|tx| {
             tx.execute(
-                "UPDATE harness_runner_session SET record='{bad' WHERE session_ref=?1",
+                "UPDATE harness_runner_session SET record='{}' WHERE session_ref=?1",
                 [&reference],
             )?;
             Ok(())

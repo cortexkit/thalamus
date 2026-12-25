@@ -591,8 +591,22 @@ impl SubcProvider {
         scope: Option<&crate::management::SessionScope>,
         capabilities: &[&str],
     ) -> Result<OpenedRoute, RouteOpenError> {
-        let attempt =
-            || subc_route::open(&self.connection_file, module_id, bind, scope, capabilities);
+        let epoch_refused = |error: &RouteOpenError| {
+            let code = error
+                .refusal
+                .as_ref()
+                .and_then(|refusal| refusal.code.as_deref());
+            code.is_some_and(crate::scope_epochs::refused_for_epoch)
+        };
+        let attempt = || {
+            self.upgrade
+                .scopes
+                .open(scope, epoch_refused, |scope| async move {
+                    let scope = scope.as_ref();
+                    subc_route::open(&self.connection_file, module_id, bind, scope, capabilities)
+                        .await
+                })
+        };
         if !self.upgrade.ready().await {
             return Err(Outcome::unavailable_for(module_id).into());
         }

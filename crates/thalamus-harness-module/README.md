@@ -26,10 +26,85 @@ shows how to stage the pinned Windows executable.
 
 ## Operator: placing a restored store
 
+There are two commands. `restore` takes a whole backup into use, on the computer it was
+made on and on a new one, and can go back. `restore-install` places one store file, such
+as a rollback snapshot. Stop the module with a terminal stop
+(`ck module stop thalamus-harness`) before either of them, so its held hosts stop too.
+
+### A whole backup
+
+```sh
+ck-thalamus-harness restore <folder> [--check] [--json] [--replace]
+ck-thalamus-harness restore --undo <undo folder> [--json]
+```
+
+`<folder>` is where Engram restored this module's entries of the backup. Its
+`restore.json` says where each entry is; without that file each one is in the folder of
+its name: `thalamus-harness_store`, `_removals`, `_closed-history` and `_payer`. The copies
+can be minutes apart from each other. Only the store has to be there. What happens
+depends on what this computer has:
+
+| The data directory | What `restore` does |
+|---|---|
+| The store the backup was made of, or no store and no `store.high-water` | Replaces the store and its closed messages, as `restore-install --from-backup` does. If the removals journal is missing, the backup's is put in place first. Without a store, the backup's `payer/` is placed too |
+| Another store without a chat: the module has started on a new computer | Everything of that store goes to the undo folder: `store.db` with its side files, `store.high-water`, `removals/`, `closed-history/` and `payer/`. The backup's files take its place |
+| Another store with chats | Refuses with `live-store-has-chats` and says how many. With `--replace` it does as in the line above |
+
+The chats of two computers can't be joined in one store. With `--replace` the chats that
+were on this computer disappear from it, and are kept in the undo folder. A session counts
+as a chat until it has expired. A store that can't be read and isn't known to be the
+backup's own counts as one with chats.
+
+The new files are staged and checked beside the live ones and placed by renames, all of
+them or none. A file `PLACING` in the undo folder says what was going to move, so that the
+next run finishes or undoes a placement that was killed. Then it becomes `PLACED`.
+
+`--check` only tries: it does every check, also those on the staged copy, and removes that
+copy again. It may make an empty data directory, and it takes the store's lease, which counts up
+a number in the lease file. It
+refuses with `interrupted-install` while an earlier placement is unfinished, since only a
+real run settles that.
+
+`--undo` puts the files of an undo folder back and moves what is there now into an undo
+folder of its own, for a module that isn't well after a restore. It has the same guards,
+and the same call finishes one that was killed. It refuses a folder that isn't an undo
+folder of this data directory (`undo-folder-unknown`), one whose files went back already
+(`undo-folder-used`), and one that lacks a file (`undo-folder-incomplete`). It also undoes a
+`restore-install`. An undo folder from a build before this command has no record, so its
+files are moved back by hand.
+
+With `--json` the last line on stdout is one object:
+
+```json
+{"result": "placed", "sentence": "…", "undo": "<folder>",
+ "comes_back": [{"what": "chats", "count": 312}], "here_now": [{"what": "chats", "count": 0}]}
+```
+
+`result` is `placed`, `would_place` (with `--check`) or `refused`. `code` is there only with
+`refused`, `undo` only with `placed`. `sentence` is for a person. A list is empty when the
+number isn't known. The exit code is 0 if the backup was or would be placed, 1 if it was
+refused, and 2 for a wrong call. The codes don't change; the sentences may.
+
+**Nothing runs a second time.** The backup's computer went on after the copy was made. So
+the next start, before it serves or recovers anything, ends what the copy still had open:
+
+- a message that waited in line or was under way is `delivered: unknown`. It is never sent;
+  its words stay in the send's record, and its sender can send them again.
+- a run that was open or waited to be resumed ends `interrupted` (`runner_crash`). One that
+  was to be stopped, or that waited for a yes to spend more, ends `cancelled`.
+- a call to a tool gets an unknown outcome and isn't sent again, also if it only reads. A
+  late result that was still owed isn't waited for.
+- a person's command ends `outcome_unknown`, and a question to a fork of a chat isn't asked again.
+- the prompt cache isn't kept warm until a chat's next turn.
+
+This is so after every restore from a backup, wherever it was made. An ordinary start, a
+start after a power loss and a rollback snapshot leave all of that as it is.
+
+### A single store file
+
 Engram restores this module's store as a plain SQLite file, `store.db` with no
 `-wal` or `-shm`, into a directory you choose. It does not put the file in place.
-Stop the module with a terminal stop (`ck module stop thalamus-harness`) so its held
-hosts stop too, then run:
+To place it by itself, run:
 
 ```sh
 ck-thalamus-harness restore-install --from-backup <restored-db> [--into <dir>]
@@ -67,8 +142,9 @@ put its previous files back before checking the live store and verifying the new
 - it is a different store of this module than the one `store.high-water` describes
   (`store-id-mismatch`), the value the module's next start compares it with. With no
   usable sidecar, the live store's own id is compared instead. If the live store is
-  a fresh one this machine created after the loss, move `store.db` and
-  `store.high-water` out of the directory and rerun;
+  a fresh one this machine created after the loss, use `restore` with the backup's whole
+  folder, which sets the fresh store aside, or move `store.db` and `store.high-water` out
+  of the directory and rerun;
 - it records a migration version newer than this binary (`namespace-ahead`), the
   same rule as `--migration-chains` and the rollback-floor check;
 - this build cannot migrate and open the copy (`verify-failed`).
@@ -78,7 +154,7 @@ On success the previous `store.db`, `store.db-wal`, `store.db-shm`,
 `<dir>/restore-undo/<UTC stamp>/` and the command
 prints where. A live store that cannot be read does not stop the install: a damaged
 store is what a restore is for. The command says it could not read it, and its
-files go to the undo folder like any other. To undo, stop the module and move them back. `store.high-water`,
+files go to the undo folder like any other. To undo, stop the module and run `restore --undo`. `store.high-water`,
 the Engram catalog, logs and every other file stay where they are. The sidecar
 must stay: it describes the live store, and the module's next start compares the
 restored copy with it, detects the restore and moves every never-reused number
@@ -98,7 +174,7 @@ they stay removed.
 `--from-backup` places a durable marker bound to that file and its excluded
 session lineages. At the next start, before serving or recovering hosts, the
 module journals and removes each marked session whose frozen starter policy
-says `backup: false`. If startup stops midway, it finishes on the next start.
+says `backup: false`, and ends what the copy still had open, as after `restore`. If startup stops midway, it finishes on the next start.
 Host copies still present are cleaned up after startup through the host's
 reader gate. No restored session is served with only part of its data.
 `--rollback-snapshot` creates no marker, and replacing `store.db` for a local

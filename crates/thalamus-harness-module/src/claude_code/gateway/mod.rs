@@ -87,6 +87,7 @@ pub use render::{
 };
 pub(crate) use request::PLACEHOLDER_TOOL;
 pub use stream::{LiveFrame, ResponseOutcome, Usage};
+pub(crate) use warm::forget_saved_warming;
 
 use crate::catalog_trust::{Held, TrustRefusal};
 use crate::claude_code::spend_gate;
@@ -2623,7 +2624,8 @@ struct Refusal {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Unreached {
     NoConnection,
-    Certificate(crate::runner::certificate::Fault),
+    /// The certificate's fault, or the proxy's.
+    Fault(crate::runner::connection::Fault),
 }
 
 impl Refusal {

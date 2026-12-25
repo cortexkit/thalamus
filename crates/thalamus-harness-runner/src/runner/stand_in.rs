@@ -1433,6 +1433,17 @@ pub fn fixture_for_harness_move(harness: &'static str, target: &'static str) -> 
 fn fixture_with_hosts(harness: &'static str, hosts: &[&str]) -> Fixture {
     let dir = crate::tests::module_data_dir();
     let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
+    fixture_over(dir, harness, hosts, store, ledger)
+}
+
+/// A new host and runner over the store and ledger that a start opened in `dir`.
+pub fn fixture_over(
+    dir: tempfile::TempDir,
+    harness: &'static str,
+    hosts: &[&str],
+    store: Arc<cortexkit_store::SqliteStore>,
+    ledger: SharedLedger,
+) -> Fixture {
     let provider = FakeProvider::with_modules(&["aft", "prefrontal-core", "magic-context"]);
     let host = StandInHost::new(ledger.clone(), Some(provider.clone()));
     host.structured_on_send

@@ -68,7 +68,7 @@ fn backup(dir: &Path, to: &Path) {
 
 /// Every path under `dir` with its bytes. Lease files are listed by name only, since
 /// taking the lease raises the epoch written in them.
-fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+pub(super) fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     let mut out = BTreeMap::new();
     let mut pending = vec![dir.to_path_buf()];
     while let Some(next) = pending.pop() {
@@ -182,6 +182,7 @@ fn a_harness_backup_is_placed_and_its_next_start_detects_the_restore() {
             ("thalamus_journal_position".into(), 1),
             ("thalamus_bring_back".into(), 1),
             ("thalamus_open_turn_notes".into(), 1),
+            ("thalamus_ride_refs".into(), 1),
         ])
     );
     let report = handle.report();
@@ -478,7 +479,7 @@ async fn session_retention_restore_fixture() -> Rig {
     }
 }
 
-fn retention_ack(dir: &Path) -> ModuleHelloAckBody {
+pub(super) fn retention_ack(dir: &Path) -> ModuleHelloAckBody {
     let mut ack = ack(dir);
     ack.storage.as_mut().unwrap()["storage_namespace"] = serde_json::json!(MODULE_ID);
     ack
@@ -600,6 +601,29 @@ async fn session_retention_restore_marker_for_another_file_is_ignored_and_report
         .contains("different store file"));
     assert!(marker_path.exists());
     assert_eq!(retained_names(&db).len(), 4);
+}
+
+/// The computer may start again between the placement and the module's first start.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_marker_is_applied_after_the_device_number_changed() {
+    let rig = session_retention_restore_fixture().await;
+    install_with_marker(
+        &module(rig.live.clone()),
+        &request(&rig),
+        Fault::None,
+        |incoming| super::backup_marker(incoming, super::Source::Backup),
+    )
+    .unwrap();
+    let marker_path = rig.live.join(super::restore_install::RESTORE_FROM_BACKUP);
+    let mut marker: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&marker_path).unwrap()).unwrap();
+    let device = marker["file"]["dev"].as_u64().unwrap();
+    marker["file"]["dev"] = (device + 1).into();
+    std::fs::write(&marker_path, marker.to_string()).unwrap();
+    let (store, _) = start_retention(&rig.live);
+    assert_eq!(retained_names(&store), ["runner-default"]);
+    assert!(!marker_path.exists());
 }
 
 #[tokio::test]

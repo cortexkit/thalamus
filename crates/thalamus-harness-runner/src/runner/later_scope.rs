@@ -2,7 +2,9 @@
 //! computer is given up, for example, or when the project's folders change. The daemon opens no
 //! route under an epoch that has ended, so a session that kept the old one could reach neither
 //! its tools nor an account. It takes the later epoch from every route that its owner opens for
-//! it, reads and subscriptions included, and so do its runs that are under way.
+//! it, reads and subscriptions included, and so do its runs that are under way. A route the
+//! daemon refuses for its epoch brings the later one, too ([`crate::scope_epochs`]), so that a
+//! chat doesn't wait for its owner's next call.
 
 use super::{record_patch::RecordPatch, Binding, Refusal, RunRecord, Runner};
 use crate::management::SessionScope;
@@ -25,8 +27,25 @@ impl Runner {
         recorded: Option<&SessionScope>,
         binding: &Binding,
     ) {
-        if let Some(scope) = super::send::newer_scope(recorded, binding.stamp.as_ref()) {
+        if let Some(scope) = super::newer_scope(recorded, binding.stamp.as_ref()) {
             self.later_scopes().insert(reference.to_owned(), scope);
+        }
+    }
+
+    /// Take `later`, which the daemon says is live now, for the session.
+    pub(super) async fn follow_live_epoch(&self, reference: &str, later: &SessionScope) {
+        self.later_scopes()
+            .entry(reference.to_owned())
+            .and_modify(|noted| {
+                if noted.epoch < later.epoch {
+                    *noted = later.clone();
+                }
+            })
+            .or_insert_with(|| later.clone());
+        if let Err(refusal) = self.follow_later_scope(reference).await {
+            tracing::warn!(target: "runner", session = reference, epoch = later.epoch,
+                code = %refusal.code, reason = %refusal.message,
+                "the session could not record its scope's later epoch");
         }
     }
 

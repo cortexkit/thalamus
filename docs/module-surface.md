@@ -22,7 +22,9 @@ successful reply is `{"result": ...}`; a refusal is an error frame whose body is
 | `ck-thalamus-harness doctor manifest` | Print the diagnostics manifest used by `ck doctor`. |
 | `ck-thalamus-harness model-facts render --catalog <dir> --base <file> --out <dir> [--diff]` | Render the [model facts and OpenCode model list](model-facts.md) from saved catalog replies, without starting hosts or contacting Fusiform. |
 | `ck-thalamus-harness --help`, `-h` | Print usage and exit. |
-| `ck-thalamus-harness restore-install <restored-db> [--into <dir>] [--from-backup or --rollback-snapshot]` | Place a restored copy over the stopped module's store. Use `--from-backup` for an Engram restore or `--rollback-snapshot` for a local rollback copy. One is required when the copy contains sessions marked `backup: false`. See [the module README](../crates/thalamus-harness-module/README.md#operator-placing-a-restored-store). |
+| `ck-thalamus-harness restore <folder> [--check] [--json] [--replace] [--into <dir>]` | Take the backup that Engram restored to `<folder>` into use, with the module stopped: the store, the removals journal, the closed messages and the payer store, all of them or none. Also on a computer whose module has made an empty store of its own. If that store has chats, the command refuses with `live-store-has-chats`; with `--replace` they are set aside in an undo folder and are gone from this computer until `--undo`. `--check` only says whether it would work, how many chats come back and how many are here. `--json` prints the answer as one object on the last line. Afterwards nothing that waited or ran in the backup runs a second time. See [the module README](../crates/thalamus-harness-module/README.md#a-whole-backup). |
+| `ck-thalamus-harness restore --undo <undo folder> [--json] [--into <dir>]` | Put the files of an undo folder back in place, with the module stopped. What is there now moves to an undo folder of its own. |
+| `ck-thalamus-harness restore-install <restored-db> [--into <dir>] [--from-backup or --rollback-snapshot]` | Place one restored store file over the stopped module's store. For a whole backup use `restore`. Use `--from-backup` for a file from an Engram restore or `--rollback-snapshot` for a local rollback copy. One is required when the copy contains sessions marked `backup: false`. See [the module README](../crates/thalamus-harness-module/README.md#operator-placing-a-restored-store). |
 | `ck-thalamus-harness session-rows --holder <holder-record> --session <id> [--head]` | Refused: holder secrets live in the module's private vault space, which an offline command cannot read. Use the saved-rows source with rows from a private copy of the server's store instead. |
 | `ck-thalamus-harness session-rows --harness pi --file <journal> --session <id> [--head]` | Read a Pi session journal, read-only, and print its active branch as JSON lines `{"mid", "entry", "pi"}`. With `--head`, print the newest entry and the branch's latest model with its provider rules; a journal holds no context window. |
 | `ck-thalamus-harness session-rows --rows <rows.jsonl> [--head --holder <holder-record> --model <provider>/<id> --directory <folder>]` | Read a moved OpenCode 2 session's input JSONL one row at a time, oldest first. Validate and collect all projected rows before printing; no server is contacted. The `--head` mode is refused too: its live model-limits lookup needs the holder's vault-only secret. |
@@ -139,6 +141,17 @@ because a chat goes on when the agent is updated. A chat of a newer release is r
 `incompatible_version`. The `thalamus_agent_data`
 migration namespace tracks the store schema for move state. This service is separate
 from the offline `move-sessions` command and the operator's `restore-agents` command.
+
+A cut carries the messages that the chat's own harness holds. A chat that has changed its
+harness has its older messages only in sealed files, which a move doesn't carry yet, so
+`prepare` refuses it as `participant_failed` with the reason `sealed_history_not_carried`.
+Nothing is frozen then.
+
+A computer that was restored from its backup lists chats whose messages are missing there. A
+move may bring such a chat only while it is known to be in use on another computer: `busy`
+then answers `idle`, `diverged` answers `at_cut`, and `activate` erases the restored records
+in the transaction that takes in the arriving ones. From the first `import` until the move is
+activated or aborted, the chat isn't brought back from the backup.
 
 What travels of an Antigravity chat, in its backup and in a move, are the rows of the
 agent's own database, the pictures the agent stored beside it for a tool's result, the
@@ -430,6 +443,47 @@ A socket's path can hold about 100 characters. If the data folder's path is long
 socket lies in a private folder with a short path instead ([data folder](#22-data-folder)).
 If that isn't possible either, health says that the folder's path is too long.
 
+#### Proxy
+
+For each kind of connection the proxy is the one from `HTTPS_PROXY` or `HTTP_PROXY`, then the one
+from `ALL_PROXY`, then the one from macOS's or Windows's network settings (`cortexkit-tls`).
+Upper case comes before lower case. `NO_PROXY`, loopback, link-local and private addresses and
+`.local` names go direct, and so do the exceptions in the computer's settings for a proxy from
+there. HTTP, HTTPS and SOCKS5 proxies work, with a name and password from a variable. A script (PAC,
+automatic detection) isn't run, and NTLM isn't supported. A proxy that fails or whose address
+can't be used is never gone around.
+
+- **The module's own connections** (the gateways of Claude Code and Antigravity, the version list,
+  downloads) look it up for each new connection. The computer's settings are read again when the
+  last reading is older than 30 seconds. Neither program is told of the proxy.
+- **OpenCode 2 and Pi** get it as variables when they are started: `HTTPS_PROXY`, `HTTP_PROXY` and
+  `NO_PROXY`, each in upper case only. Without a proxy nothing is added or removed. What the host's
+  own `env` maps say about a proxy counts first.
+  - The address has a scheme, `socks5` for SOCKS, and an encoded name and password. One that can't
+    be used becomes `http://unusable-proxy-setting.invalid:80`, which leads nowhere.
+  - `NO_PROXY` is the variable's value plus `localhost`, `127.0.0.1` and `::1`, plus the hosts in the
+    host's provider settings (`baseURL`, `models.json`) that the module itself would reach
+    directly.
+  - OpenCode 2 can't use SOCKS. One from the computer's settings isn't handed to it, so it connects
+    directly; one from a variable is, and its chats fail.
+- **A changed proxy replaces OpenCode 2's servers and each Pi**, also one that was kept across a
+  module restart. The module compares what a host was started with to what a start now would give
+  it, at most every 15 seconds. A difference counts once it has been the same for 60 seconds, and
+  ends if the old settings come back before the replacement.
+  - The host is replaced at a moment when no turn runs on it. Until then no message waits for
+    that.
+  - Once a run ends without a connection (`proxy_*`, `tls_*`, a `provider.transport` without a
+    status, a Pi message that begins with `Connection error.`), the host is drained as for an
+    update, with `drain_max_minutes`. This drain goes on even if the old settings come back.
+  - The log names the host once for each difference, not the proxy.
+- **Nothing shows a proxy's name and password.** They stand in the host's environment alone, never
+  in a log line, an error, health, the launch digest or a holder's record. To notice a change after
+  a module restart, the module keeps a salted digest of the variables in the Credential Vault, in
+  the host's `relay.<host id>` value. A host that an older version started has none and counts as
+  unchanged until its next start.
+
+Run errors: [`proxy_unreachable`, `proxy_refused` and `proxy_wants_sign_in`](harness-llm-runner.md#a-connection-that-ends-at-a-certificate-or-a-proxy).
+
 ### 2.2 Data folder
 
 The store's folder, which the daemon's storage descriptor names; by default
@@ -440,7 +494,7 @@ The store's folder, which the daemon's storage descriptor names; by default
 |---|---|
 | `store.db` | The store, at the path the daemon's descriptor names. |
 | `store.high-water`, `removals/` | Restore detection and the removals journal; see [data model](data-model.md). |
-| `closed-history/` | The encrypted old messages of chats that changed their harness, copied after `store.db` into every backup, all but its `leases/`, which belong to this computer. `restore-install --from-backup` places it together with the store. A backup of an older version doesn't have it: the store is placed alone, and a chat whose sealed part is missing refuses those messages with `sealed_part_unreadable`. The key is in the vault and comes back with the vault's own backup. |
+| `closed-history/` | The encrypted old messages of chats that changed their harness, copied after `store.db` into every backup, all but its `leases/`, which belong to this computer. `restore` and `restore-install --from-backup` place it together with the store. A backup of an older version doesn't have it: the store is placed alone, and a chat whose sealed part is missing refuses those messages with `sealed_part_unreadable`. The key is in the vault and comes back with the vault's own backup. |
 | `engram-catalog.json` | What Engram backs up: `store.db`, `payer/payer.db`, `removals/` and `closed-history/`. |
 | `harness-sign-ins.json` | For `ck doctor`: whether the vault holds a login that Claude Code, Antigravity or OpenCode would run on; see [data model](data-model.md#7-which-programs-the-sign-ins-need). |
 | `login-path.json` | The folders of the `PATH` that the person has in their terminal; see [programs that only the terminal finds](#programs-that-only-the-persons-terminal-finds). |
@@ -819,6 +873,11 @@ request before doing any work. From a terminal or other plain connection:
 | `harness.install`, `harness.remove` | Ask: from a terminal the person must approve the prompt each time, at every level. CortexKit's own desktop and phone apps, which the daemon recognizes, may confirm it themselves. At Locked, the daemon refuses these operations from a terminal without prompting. |
 | `harness_move.translate`, `scenario.copy` | Routine: the daemon can approve without a prompt at Open. At Balanced and Locked, the person must approve the prompt. |
 
+`harness.status`, `harness.install` and `harness.remove` answer any program of the person on a
+management route without a scope. An app may name itself in its route's identity (`harness` and
+`session`). A route with a scope is a chat's, and is refused `caller_forbidden`, like another
+module's route.
+
 `harness.status` and `harness.install` also answer a paired phone that proved, on its
 connection, that it runs the released app. Subconscious stamps who opened a route and that
 proof (`peer-build/v1`), so nothing a phone sends counts for it. The person confirms an
@@ -977,8 +1036,17 @@ only read, and the copy is deleted. A chat of 30,000 messages takes about 20 sec
 OpenCode 1 before 1.2 kept its chats in JSON files. They aren't listed: a later OpenCode 1
 moves them into the database when it starts.
 
+Magic Context's plugin for OpenCode 1 set its marker on one of the person's own messages, and
+OpenCode 2 converts such a message into a compaction without the person's words. The import
+makes it the person's message again, from OpenCode 1's tables `message` and `part`, which a
+converted store still has. This holds for a chat of either kind of store, for the count in
+`import.list_sources`, and only for a compaction whose summary begins with
+`[Compacted by magic-context`. Text that OpenCode 1 had added to that message stays out.
+
 The [OpenCode 1 examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-opencode1-v1/)
-show a listing, each answer of a preparation, and the installed chat's list. See also the [converted-chat listing and install examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-converted-v3/),
+show a listing, each answer of a preparation, and the installed chat's list. A
+[second set](../crates/thalamus-harness-module/test-vectors/thalamus-import-opencode1-v2/) shows a
+chat with such a marked message. See also the [converted-chat listing and install examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-converted-v3/),
 the [v2.3 listing examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-samples-v2.3/)
 and [v2.2 recorded install, list and view examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-samples-v2.2/recorded/)
 for the approved request and reply shapes, captured from Thalamus's handlers. The
