@@ -39,6 +39,9 @@ const HELP_FLAG: HelpOption = HelpOption {
 fn make_restore_install(args: Vec<OsString>) -> Command {
     Command::RestoreInstall(args)
 }
+fn make_restore(args: Vec<OsString>) -> Command {
+    Command::Restore(args)
+}
 fn make_session_rows(args: Vec<OsString>) -> Command {
     Command::SessionRows(args)
 }
@@ -96,17 +99,36 @@ pub const COMMANDS: &[HelpCommand] = &[
     },
     HelpCommand {
         name: thalamus_high_water::restore_install::SUBCOMMAND,
-        summary: "Place an Engram-restored store over the live store (offline).",
+        summary: "Place one restored store file over the live store (offline); for a whole backup use restore.",
         synopsis: &["restore-install <restored-db> [--into <dir>] [--from-backup | --rollback-snapshot]"],
         options: &[
             HelpOption { spec: "<restored-db>", description: "The Engram-restored SQLite file to place." },
             HelpOption { spec: "--into <dir>", description: "The live data directory (defaults to the module's data directory)." },
-            HelpOption { spec: "--from-backup", description: "Mark the restore as an Engram backup restore (removes backup:false sessions)." },
+            HelpOption { spec: "--from-backup", description: "The file is from a backup: the next start removes the sessions that were never to be backed up, and sends nothing that still waited in line." },
             HelpOption { spec: "--rollback-snapshot", description: "Place a local rollback snapshot (no backup marker)." },
             HELP_FLAG,
         ],
         subcommands: &[],
         make: make_restore_install,
+    },
+    HelpCommand {
+        name: thalamus_high_water::restore_install::command::RESTORE,
+        summary: "Take the chats of a backup into use, or go back to those from before (offline).",
+        synopsis: &[
+            "restore <folder> [--check] [--json] [--replace] [--into <dir>]",
+            "restore --undo <undo folder> [--json] [--into <dir>]",
+        ],
+        options: &[
+            HelpOption { spec: "<folder>", description: "The folder that Backup and Restore put this module's part of a backup into. Stop the module first." },
+            HelpOption { spec: "--check", description: "Only try: say whether it would work, how many chats would come back, and how many are here now. Nothing is changed." },
+            HelpOption { spec: "--replace", description: "Go ahead although this computer has chats of its own. They are not mixed with the backup's: they disappear from the app and are kept in an undo folder, which --undo brings back. Without this option the command refuses and leaves them alone." },
+            HelpOption { spec: "--undo <undo folder>", description: "Go back: put the chats and files of that undo folder in place again. What is there now moves to an undo folder of its own." },
+            HelpOption { spec: "--json", description: "Print the answer as one JSON object, on the last line." },
+            HelpOption { spec: "--into <dir>", description: "The live data directory (defaults to the module's data directory)." },
+            HELP_FLAG,
+        ],
+        subcommands: &[],
+        make: make_restore,
     },
     HelpCommand {
         name: crate::session_rows::SUBCOMMAND,
@@ -407,6 +429,8 @@ pub enum Command {
     Run(PathBuf),
     /// `restore-install` and the arguments after it, which its own parser reads.
     RestoreInstall(Vec<OsString>),
+    /// `restore` and the arguments after it, which its own parser reads.
+    Restore(Vec<OsString>),
     /// `session-rows` and the arguments after it, which its own parser reads.
     SessionRows(Vec<OsString>),
     /// `install-moved-view` and the arguments after it, which its own parser reads.

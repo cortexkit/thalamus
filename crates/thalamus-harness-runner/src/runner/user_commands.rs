@@ -116,6 +116,17 @@ impl Invocation {
         }
         self.finish(reply, now);
     }
+    /// The store came back from the backup with this command open. The computer that the
+    /// backup is from may have forwarded it since, also one that this copy says wasn't, so
+    /// nobody can tell whether it ran.
+    pub(super) fn came_from_backup(&mut self, now: u64) {
+        let reply = UserCommandReply::new(
+            OUTCOME_UNKNOWN,
+            "This command was still open when the backup was made. It may have run, and it will not be sent again.",
+        );
+        self.first.get_or_insert_with(|| reply.clone());
+        self.finish(reply, now);
+    }
     fn cutoff(&mut self, now: u64) {
         self.uncertain("No result arrived within one hour. The command may have run; the job may still be running.",now);
     }

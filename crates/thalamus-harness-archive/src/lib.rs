@@ -26,7 +26,10 @@ pub use reader::{
     display_row, open_part, part_folders, part_formats, part_name, read_row, readable_formats,
     written_formats, ClosedMedium, ClosedRow, Numbered, Reader,
 };
-pub use store::{add_key, no_keys, PartName, Store, Writer, MAX_STEP_MESSAGES, REPLACED_KEPT_MS};
+pub use store::{
+    add_key, locator_address, no_keys, part_address, Contents, PartFile, PartName, Standing, Store,
+    Writer, MAX_STEP_MESSAGES, REPLACED_KEPT_MS,
+};
 pub use stored::normalize;
 
 /// One closed message, with everything a reader can ask for later. After the harness's own copy

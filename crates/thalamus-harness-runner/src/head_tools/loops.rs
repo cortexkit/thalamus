@@ -2,8 +2,8 @@
 //! A call clears the history if it carries the same step ID as the previous call
 //! or is admitted while another call is still running.
 use super::{durable, HeadTools};
+use crate::native_tools::result_intake::answer_digest;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
@@ -68,15 +68,18 @@ pub(super) struct Ticket {
 impl Ticket {
     #[cfg(test)]
     fn answered(self, result: &mut Value) {
-        self.answered_within(result, |_| true);
+        self.answered_within(result, None, |_| true);
     }
 
     /// Record the call's answer and add guidance to one that ends a third repetition.
     /// Guidance is left out when `host_passes` refuses the longer answer: its host would
     /// shorten the whole result again, and could remove the runner's own cut note.
+    /// `digest` stands for a result that names the file with its whole text, which is another
+    /// one for each call ([`crate::native_tools::Intake::unnamed_digest`]).
     pub(super) fn answered_within(
         mut self,
         result: &mut Value,
+        digest: Option<[u8; 32]>,
         host_passes: impl FnOnce(&Value) -> bool,
     ) {
         let call = self.call.take().expect("an unanswered ticket");
@@ -87,8 +90,7 @@ impl Ticket {
             return;
         }
         // The guidance is for the model, not part of the provider's answer identity.
-        let answer =
-            Sha256::digest(serde_json::to_vec(result).expect("tool result is JSON")).into();
+        let answer = digest.unwrap_or_else(|| answer_digest(result));
         if streak.entries.len() == WINDOW {
             streak.entries.pop_front();
         }
@@ -338,7 +340,7 @@ mod tests {
             start(&loops, &n.to_string(), json!({}))
                 .unwrap()
                 .unwrap()
-                .answered_within(&mut answer, |noted| {
+                .answered_within(&mut answer, None, |noted| {
                     assert_ne!(*noted, raw, "only a longer answer is checked");
                     n == 4
                 });
