@@ -692,6 +692,7 @@ fn host_with_published_plugins(
         plugins: plugin_folders,
         vault_accessor: Some(repo.join("opencode2-plugin/thalamus/vault-accessor")),
         env,
+        proxy: Default::default(),
         auth: Default::default(),
         logins,
     };

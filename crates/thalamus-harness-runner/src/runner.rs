@@ -4313,6 +4313,11 @@ impl Runner {
                         "a plan change was accepted");
                     })
                     .inspect_err(|refusal| {
+                        if refusal.message == session_change::NOTE_WANTED {
+                            tracing::info!(target: "runner", session = ?binding.session_ref().ok(),
+                                "a plan change waits for its owner's note on the new system text");
+                            return;
+                        }
                         // A refused plan change otherwise leaves no trace here: the owner
                         // sees only the reply.
                         tracing::warn!(target: "runner", session = ?binding.session_ref().ok(),

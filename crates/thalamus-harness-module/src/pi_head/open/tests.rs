@@ -6866,6 +6866,14 @@ async fn real_pi_head_a_request_that_doesnt_ask_is_the_full_render() {
     );
 }
 
+struct EndsWatching<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for EndsWatching<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Core sends `prompt` and the test waits for Pi to settle the turn it starts, with no
 /// extension error on the way.
 async fn core_turn(
@@ -6885,7 +6893,22 @@ async fn core_turn(
         .await
         .unwrap_or_else(|refusal| panic!("{prompt} refused: {refusal:?}"));
     let RealPi { rx, events, .. } = pi;
-    wait(events, rx, |e| e["type"] == "agent_settled", prompt, mark);
+    // A message that waits for the turn before it to be stored goes out when the module's watcher
+    // looks again. This fixture has none, so the test looks.
+    let settled = std::sync::atomic::AtomicBool::new(false);
+    let runtime = tokio::runtime::Handle::current();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !settled.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(250));
+                runtime.block_on(runner.sweep());
+            }
+        });
+        // Also when the wait panics, or the scope would wait for the watcher for ever.
+        let ended = EndsWatching(&settled);
+        wait(events, rx, |e| e["type"] == "agent_settled", prompt, mark);
+        drop(ended);
+    });
     let errors: Vec<_> = events[mark..]
         .iter()
         .filter(|e| e["type"] == "extension_error")

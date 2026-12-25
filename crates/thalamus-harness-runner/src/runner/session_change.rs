@@ -38,6 +38,11 @@ use serde_json::{json, Map, Value};
 /// within seconds; an older repeat is answered as a new request would be.
 const REMEMBERED: usize = 16;
 
+/// The words of the refusal that tells an owner to say what changed. An owner may ask without a
+/// note to find out whether one is needed, and then asks again with it.
+pub(super) const NOTE_WANTED: &str =
+    "system_note is required: the system text changed since the last accepted plan";
+
 pub(super) const MID_RUN_APPLY: &str = "mid_run_apply";
 pub(super) const ON_NEXT_VIEW: &str = cortexkit_role_llm_runner::rungs::ON_NEXT_VIEW;
 #[cfg(any(test, feature = "test-seams"))]
@@ -1238,7 +1243,7 @@ impl Runner {
                     {
                         Refusal::new(
                             errors::INVALID_PARAMS,
-                            "system_note is required: the system text changed since the last accepted plan",
+                            NOTE_WANTED,
                             Some(json!({"field": field})),
                         )
                     } else {

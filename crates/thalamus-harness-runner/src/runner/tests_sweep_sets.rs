@@ -181,6 +181,8 @@ async fn a_session_is_expired_when_its_retention_ends_without_a_write() {
 #[tokio::test(start_paused = true)]
 async fn the_backstop_pass_visits_every_session_once_a_minute() {
     let rig = stand_in::fixture();
+    // On a computer with little memory the processes that don't fit are visited more often.
+    rig.runner.idle_processes().fit = Some(5);
     let mut sessions = Vec::new();
     for n in 1..=5 {
         sessions.push(settled(&rig, n).await);
