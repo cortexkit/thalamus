@@ -1006,8 +1006,17 @@ only read, and the copy is deleted. A chat of 30,000 messages takes about 20 sec
 OpenCode 1 before 1.2 kept its chats in JSON files. They aren't listed: a later OpenCode 1
 moves them into the database when it starts.
 
+Magic Context's plugin for OpenCode 1 set its marker on one of the person's own messages, and
+OpenCode 2 converts such a message into a compaction without the person's words. The import
+makes it the person's message again, from OpenCode 1's tables `message` and `part`, which a
+converted store still has. This holds for a chat of either kind of store, for the count in
+`import.list_sources`, and only for a compaction whose summary begins with
+`[Compacted by magic-context`. Text that OpenCode 1 had added to that message stays out.
+
 The [OpenCode 1 examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-opencode1-v1/)
-show a listing, each answer of a preparation, and the installed chat's list. See also the [converted-chat listing and install examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-converted-v3/),
+show a listing, each answer of a preparation, and the installed chat's list. A
+[second set](../crates/thalamus-harness-module/test-vectors/thalamus-import-opencode1-v2/) shows a
+chat with such a marked message. See also the [converted-chat listing and install examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-converted-v3/),
 the [v2.3 listing examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-samples-v2.3/)
 and [v2.2 recorded install, list and view examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-samples-v2.2/recorded/)
 for the approved request and reply shapes, captured from Thalamus's handlers. The

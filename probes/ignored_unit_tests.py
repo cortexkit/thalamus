@@ -248,6 +248,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::import::tests_real::opencode2::from_opencode1::real_opencode2_imports_open_code_1_directly",
     "thalamus-harness-module runner::import::tests_real::opencode2::from_opencode1::real_opencode2_imports_a_long_open_code_1_chat",
     "thalamus-harness-module runner::import::tests_real::opencode2::interrupted::real_opencode2_imports_interrupted_assistants_without_losing_ordinals",
+    "thalamus-harness-module runner::import::tests_real::opencode2::marked::real_opencode2_import_keeps_the_prompts_that_a_plugin_marked",
     "thalamus-harness-module runner::import::tests_real::pi::real_pi_imports_the_active_path_and_applies_views",
     # npm's own install of Pi, and a set of its sign-ins from probes/pi-sign-ins/set.mjs.
     "thalamus-harness-module runner::import::tests_real::persons_pi::real_pi_that_a_person_installed_runs_without_a_deployment_file",
