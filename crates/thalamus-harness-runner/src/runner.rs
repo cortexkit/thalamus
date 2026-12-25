@@ -625,6 +625,9 @@ pub const GROUPS_PI: &[&str] = &[
     // own request showed. A call's result is read from the entry Pi stored for it
     // (`runner::output_refs`).
     groups::OUTPUT_REFS,
+    // The runner cuts every result itself, whichever host runs, and saves what it cuts
+    // (`native_tools::saved_outputs`).
+    groups::SAVED_OUTPUT,
 ];
 /// `description` (a host's `role.describe`) with `restart_survival` declared. The
 /// contract accepts that capability only beside `interrupt_reason` and `live_events`,
@@ -848,6 +851,7 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // A reply's output references resolve once it is stored, against the part numbers
     // its own request showed the model, recorded when each part was first numbered.
     groups::OUTPUT_REFS,
+    groups::SAVED_OUTPUT,
     // Run limits: the plugin sets each request's output cap, a `tools: []` session is
     // offered no tools, and the module counts a run's stored steps, refuses a request
     // past the limit and doesn't run the last allowed step's tool calls.
@@ -1194,6 +1198,7 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     // own request showed. A call's result is read from the message after it in Claude Code's
     // session file (`runner::output_refs`).
     groups::OUTPUT_REFS,
+    groups::SAVED_OUTPUT,
 ];
 pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::ROLE_DESCRIBE,
@@ -1418,6 +1423,7 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     // own request showed. A call's result is read from its own step, without the notes the
     // tool server put at its end (`runner::output_refs`).
     groups::OUTPUT_REFS,
+    groups::SAVED_OUTPUT,
 ];
 
 /// The delivery modes Antigravity sessions take. The agent has no place for a system text in
@@ -2658,6 +2664,8 @@ pub struct Runner {
     clock: Clock,
     /// Set by a module start, and empty for an offline command ([`steady_clock`]).
     steady_clock: std::sync::OnceLock<steady_clock::SteadyClock>,
+    /// Set by a module start ([`Runner::save_outputs_below`]).
+    saved_outputs: std::sync::OnceLock<Arc<crate::native_tools::saved_outputs::Keeper>>,
     pub compaction: std::sync::RwLock<Option<Arc<Compacting>>>,
     pub recovery: Mutex<events::Recovery>,
     recovery_changed: tokio::sync::Notify,
@@ -3163,6 +3171,7 @@ impl Runner {
             returning: Default::default(),
             clock,
             steady_clock: Default::default(),
+            saved_outputs: Default::default(),
             compaction: std::sync::RwLock::new(None),
             recovery: Mutex::new(events::Recovery::default()),
             recovery_changed: tokio::sync::Notify::new(),

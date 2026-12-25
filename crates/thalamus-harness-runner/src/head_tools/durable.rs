@@ -276,8 +276,19 @@ fn late_source(
     sent_under: &SessionScope,
     use_sent_scope: bool,
 ) -> Option<Arc<dyn LateSource>> {
-    let plans = runner.plan_provider()?;
     let session = runner.session(reference).ok().flatten()?;
+    late_source_of(runner, &session, provider, sent_under, use_sent_scope)
+}
+
+/// [`late_source`] for a session whose record was read already.
+fn late_source_of(
+    runner: &Runner,
+    session: &SessionRecord,
+    provider: &str,
+    sent_under: &SessionScope,
+    use_sent_scope: bool,
+) -> Option<Arc<dyn LateSource>> {
+    let plans = runner.plan_provider()?;
     let host = session.host.as_ref()?;
     let scope = session
         .launch
@@ -445,7 +456,7 @@ struct Sending {
 impl Sending {
     fn cut_settings(&self, runner: &Runner) -> crate::native_tools::result_intake::CutSettings {
         runner
-            .cut_settings(&self.reference)
+            .cut_settings(&self.reference, Some(&self.key))
             .for_route(self.remote.as_ref().map(|(_, route)| route))
     }
 }
@@ -1330,9 +1341,9 @@ impl HeadTools {
             if let Some(ticket) = loop_ticket {
                 // Include guidance in the outcome itself, so a replay gives the host
                 // the same answer without rebuilding the in-memory streak.
-                let settings = runner.cut_settings(&sent.reference);
+                let settings = runner.cut_settings(&sent.reference, None);
                 let route = sent.remote.as_ref().map(|(_, route)| route);
-                ticket.answered_within(&mut outcome, |noted| {
+                ticket.answered_within(&mut outcome, intake.unnamed_digest(), |noted| {
                     let mut shown = noted.clone();
                     crate::native_tools::tool_routes::annotate(&mut shown, route);
                     settings.host_passes(&shown)
@@ -1596,7 +1607,7 @@ impl HeadTools {
         let policy = Policy::with(
             self.runner.result_dispatch_format(&reference, &record),
             self.runner
-                .cut_settings(&reference)
+                .cut_settings(&reference, Some(&record.call_key))
                 .for_route(record.remote_route()),
         );
         let hooks = self.runner.result_hooks(&reference, &record.call_key);
@@ -1875,7 +1886,7 @@ impl HeadTools {
             let policy = Policy::with(
                 prior_format,
                 self.runner
-                    .cut_settings(reference)
+                    .cut_settings(reference, Some(&record.call_key))
                     .for_route(record.remote_route()),
             );
             let intake = result.settle(policy, &hooks, ResultKind::Result).await;
@@ -2222,13 +2233,12 @@ impl HeadTools {
             }
             // A session that can no longer be reached is tried again at the next start;
             // a retired one's rows go with its other rows.
-            let Some(source) = late_source(
-                &self.runner,
-                &waiting.session_ref,
-                &waiting.call.provider,
-                &waiting.call.scope,
-                false,
-            ) else {
+            let session = self.runner.session(&waiting.session_ref).ok().flatten();
+            let Some((session, source)) = session.and_then(|session| {
+                let (provider, scope) = (&waiting.call.provider, &waiting.call.scope);
+                let source = late_source_of(&self.runner, &session, provider, scope, false)?;
+                Some((session, source))
+            }) else {
                 continue;
             };
             let target = self.notice_target(&waiting.session_ref);
@@ -2241,6 +2251,11 @@ impl HeadTools {
             let hooks = self
                 .runner
                 .result_hooks(&waiting.session_ref, &waiting.call_key);
+            let policy = Policy::with(
+                waiting.format,
+                self.runner
+                    .notice_cut_settings(Some(&session), &waiting.call_key),
+            );
             let key = (waiting.session_ref, waiting.call_key);
             let flights = self.restart_notices.clone();
             if self.runner.resume_after_restart()
@@ -2257,7 +2272,7 @@ impl HeadTools {
                 source,
                 target,
                 Some(done),
-                Policy::with(waiting.format, self.runner.notice_cut_settings()),
+                policy,
                 hooks,
             );
             tokio::spawn(async move {
@@ -2428,7 +2443,7 @@ pub async fn await_late(
             let policy = Policy::with(
                 runner.result_dispatch_format(&reference, &record),
                 runner
-                    .cut_settings(&reference)
+                    .cut_settings(&reference, Some(&record.call_key))
                     .for_route(record.remote_route()),
             );
             let hooks = runner.result_hooks(&reference, &record.call_key);
@@ -2513,7 +2528,10 @@ fn watch_recovered_late(
     let Ok(scope) = serde_json::from_str::<SessionScope>(&record.scope) else {
         return;
     };
-    let source = late_source(runner, reference, &record.provider, &scope, false);
+    let session = runner.session(reference).ok().flatten();
+    let source = session
+        .as_ref()
+        .and_then(|session| late_source_of(runner, session, &record.provider, &scope, false));
     let call = HandedBack {
         call: cortexkit_role_llm_runner::call_yield::YieldedCall::new(
             carrier,
@@ -2532,7 +2550,7 @@ fn watch_recovered_late(
         withdrawal,
         Policy::with(
             runner.result_dispatch_format(reference, record),
-            runner.notice_cut_settings(),
+            runner.notice_cut_settings(session.as_ref(), &record.call_key),
         ),
         runner.result_hooks(reference, &record.call_key),
     ));

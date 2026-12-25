@@ -126,6 +126,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "turn_end_word",
         "tool_media_refs",
         "output_refs",
+        "saved_output",
     ];
     assert_eq!(GROUPS_PI, declared);
     let mut capabilities: Vec<String> =

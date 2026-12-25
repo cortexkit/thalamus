@@ -520,6 +520,21 @@ The store's folder, which the daemon's storage descriptor names; by default
 | `hosts/pi/` | The person's own Pi as CortexKit runs it ([§3.5](#35-a-persons-own-pi)): `set-up.json`, a folder `own-<version>-<digest>` per copy and `sign-ins-<revision>-<digest>` per set of sign-in plugins. Absent until something needs Pi. |
 | `pi-extension-<commit>/` | The Pi extension placed for a build, named by the first nine hex digits of its commit. |
 
+#### Saved tool outputs
+
+The whole text of a tool result that was cut lies beside the module's own folder, in
+`<data home>/cortexkit/tool-outputs/thalamus-harness/<session folder>/<file>`. Both names are
+digests: the folder's of the harness and session that the call's tool route carries, the
+file's of the call's key. The same call again replaces its own file. Folders are 0700 and
+files 0600; on Windows only the person's account can open them.
+
+A file isn't encrypted, because the tool that reads it can't decrypt it, also when the
+deployment keeps sealed history. It is no store: the backup catalog doesn't name it, and no
+move carries it. The module removes a file after seven days, and the oldest ones earlier when
+its folder is over 200,000,000 bytes. It looks at its start and after each file it writes. A
+session's folder goes when the session's rows are erased. If that fails, the module logs a
+warning, and the files go by their age.
+
 After an `agent-data/v1` move, a received OpenCode 2 session's item in the shared
 store's `sessions` array has the optional `imported_through_seq`: the largest native
 message sequence copied into the destination store. Astrocyte counts only assistant

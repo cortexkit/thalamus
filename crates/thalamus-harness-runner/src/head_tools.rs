@@ -864,7 +864,7 @@ impl HeadTools {
                         late_ready: Some(late_ready),
                         kept_restart: None,
                         dispatch: Some(&dispatch_guard),
-                        cut: runner.cut_settings(&reference),
+                        cut: runner.cut_settings(&reference, Some(&key)),
                         hooks,
                     },
                     args,
@@ -874,13 +874,14 @@ impl HeadTools {
             if matches!(intake.outcome, Outcome::Cancelled) {
                 runner.plan_call_cancelled(&reference, &key);
             }
+            let digest = intake.unnamed_digest();
             let mut result = match intake.outcome {
                 Outcome::UpgradeCutoff => crate::runner::daemon_upgrade::unknown(),
                 _ => intake.recorded(),
             };
             if let Some(ticket) = loop_ticket {
-                let settings = runner.cut_settings(&reference);
-                ticket.answered_within(&mut result, |noted| settings.host_passes(noted));
+                let settings = runner.cut_settings(&reference, None);
+                ticket.answered_within(&mut result, digest, |noted| settings.host_passes(noted));
             }
             // This token belongs to the call, not the host's execute/wait request or
             // the answer kept around in case the host has not collected it yet.
