@@ -1819,6 +1819,81 @@ async fn block_order_a_first_history_intake_keeps_no_display_of_a_reply_another_
     assert_eq!((orders(3), orders(14)), (Some(vec![]), Some(vec![])));
 }
 
+/// A reply that readers were shown while it was written keeps the order they saw, also when
+/// a first history intake stores it with more rows to follow, and whether its display ends
+/// before or after that.
+#[tokio::test]
+async fn block_order_a_first_history_intake_keeps_the_order_a_reply_was_shown_in() {
+    use crate::runner::window_ingest::{PartOfRead, ReadSoFar, Then};
+    for ends_first in [true, false] {
+        let (f, owner) = ready(crate::runner::host::OPENCODE2).await;
+        let reference = owner.session_ref().unwrap();
+        let mut follow = ordered(&f, &owner, json!({"block_order":true})).await;
+        let start = |order, kind, call| block_started(BlockMessage::Mid(REPLY), order, kind, call);
+        ingest(
+            &f,
+            &owner,
+            vec![
+                control(json!({"type":"message_started", "mid":REPLY})),
+                start(0, "text", None),
+                // The stored reply leaves this block out, so its parts' places alone
+                // don't say in which order they were shown.
+                start(1, "reasoning", None),
+                start(2, "tool_call", Some(("call_1", "read"))),
+            ],
+        )
+        .await;
+        let shown: Vec<_> = events(&f, &mut follow)
+            .iter()
+            .filter(|event| event["type"] == "block_started")
+            .map(|event| event["order"].as_u64().unwrap())
+            .collect();
+        assert_eq!(shown, [0, 1, 2]);
+        if ends_first {
+            end_display(&f, &owner).await;
+        }
+
+        assert!(f.runner.begin_intake(&reference));
+        let body = assistant(
+            REPLY,
+            json!([
+                {"type":"text", "text":"hello"},
+                {"type":"tool", "id":"call_1", "name":"read",
+                    "time":{"created":1231,"ran":1234,"completed":1239},
+                    "state":{"status":"completed", "input":{},
+                        "content":[{"type":"text", "text":"ok"}]}}
+            ]),
+        );
+        f.host.push(body.clone());
+        let lineage = f.runner.session(&reference).unwrap().unwrap().lineage;
+        let batch = serde_json::from_value(json!({"lineage":lineage, "steps":[], "messages":[
+            {"mid":REPLY, "digest":store::transcript::digest(&body), "message":body, "tags":[]}
+        ]}))
+        .unwrap();
+        let more_follows = PartOfRead {
+            order: None,
+            so_far: &ReadSoFar::default(),
+            then: Then::MoreOfTheTurn,
+        };
+        f.runner
+            .batch_of_read(&reference, batch, f.runner.dispatch_mark(), more_follows)
+            .await
+            .unwrap();
+        if !ends_first {
+            end_display(&f, &owner).await;
+        }
+        assert_eq!(
+            f.runner
+                .store
+                .snapshot(&reference, |tx| tx.block_orders(REPLY))
+                .unwrap(),
+            Some(vec![0, 2]),
+            "display ended before the intake: {ends_first}"
+        );
+        assert_eq!(f.runner.block_order_mismatches(), 0);
+    }
+}
+
 /// The transport state holds an entry for each reply whose display hasn't ended, so a
 /// batch that decoded it for each of its messages would take time in the square of them.
 #[tokio::test]
