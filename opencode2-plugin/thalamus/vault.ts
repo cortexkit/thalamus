@@ -66,20 +66,42 @@ export type ServedCredential = {
   credentialId?: string;
   projectId?: string;
   accountId?: string;
+  personId?: string;
   email?: string;
   orgName?: string;
+  auth?: { readonly header: string; readonly scheme: AuthScheme };
+  hosts?: readonly string[];
+  invalidKey?: { readonly status: number; readonly errorCode?: string; readonly errorCodeField?: string };
+  // A gateway's address and its fixed headers.
+  baseUrl?: string;
+  headers?: Readonly<Record<string, string>>;
 };
+
+export type AuthScheme = "bearer" | "raw" | "key" | "token" | "basic" | { readonly other: string };
 
 export type ScopedInventoryRow = {
   readonly id: string;
+  readonly provider?: string;
+  readonly fusiformProviderId?: string;
+  readonly hosts?: readonly string[];
+  readonly resource?: string;
+  readonly scopes?: readonly string[];
+  readonly incarnation?: string;
+  readonly planTierObservedAtMs?: number;
+  readonly planTierSinceMs?: number;
+  readonly tokenEndsAtMs?: number;
+  readonly signedInAtMs?: number;
+  readonly githubApp?: { readonly appId: string; readonly slug: string };
   readonly categories: readonly string[];
   readonly credentialType: string;
   readonly serves: readonly string[];
   readonly providerIds: readonly string[];
   readonly planTier?: string;
   readonly planTierSource?: "operator" | "detected";
+  readonly chargeBasis: "metered_api" | "subscription_included" | "unknown";
+  readonly chargeBasisSource: "override" | "plan" | "method" | "unknown";
   readonly condition?: { readonly reason: string; readonly sinceMs: number };
-  readonly authMethod?: "apikey" | "chatgpt" | "antigravity" | "oauth";
+  readonly authMethod?: "apikey" | "chatgpt" | "antigravity" | "oauth" | "gateway";
   readonly refreshAdapter?: string;
   readonly state: string;
   readonly recordVersion: number;
@@ -88,6 +110,8 @@ export type ScopedInventoryRow = {
   readonly accountId?: string;
   readonly email?: string;
   readonly orgName?: string;
+  readonly orgId?: string;
+  readonly personId?: string;
 };
 
 export type ScopedGrantTuple = { readonly selectorKind: string; readonly selector: string; readonly operation: string };
@@ -95,6 +119,8 @@ export type ScopedGrantTuple = { readonly selectorKind: string; readonly selecto
 // What claustrum-client's `listScoped` answers.
 export type ScopedInventory = {
   readonly rows: readonly ScopedInventoryRow[];
+  // Rows left out of `rows` because they couldn't be read, each by its id or position.
+  readonly undecodableRows?: readonly string[];
   readonly view: string;
   readonly grants: number | undefined;
   readonly grantTuples: readonly ScopedGrantTuple[] | undefined;
@@ -210,12 +236,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function hasRefusal(response: unknown) {
-  return isRecord(response) && isRecord(response.result) && isRecord(response.result.error);
+  return isRecord(response) && isRecord(response.result) && Object.hasOwn(response.result, "error");
 }
 
 // The vault's refusal in `response`, as claustrum-client reads it: a known class with a
-// code, else `transient` with `fallback` for a missing code.
+// code, else `transient` with `fallback` for a missing code. A reply that isn't a refusal but
+// can't be read is `permanent`: asking again would bring the same one.
 function refusal(response: unknown, fallback = "invalid_response"): VaultError {
+  if (!hasRefusal(response)) {
+    return coded("the vault's reply can't be read", { code: fallback, class: "permanent", action: ACTIONS.permanent });
+  }
   const result = isRecord(response) && isRecord(response.result) ? response.result : undefined;
   const error = result && isRecord(result.error) ? result.error : undefined;
   const rawClass = error?.class;
@@ -229,7 +259,10 @@ function refusal(response: unknown, fallback = "invalid_response"): VaultError {
   });
 }
 
-// ---- Decoding, as claustrum-client decodes the same replies --------------------------
+// ---- Decoding, as claustrum-client 0.27.3 decodes the same replies --------------------
+//
+// A field that the client gives and this file doesn't is a field that every plugin loses under
+// Thalamus, without an error. So when the client learns one, it belongs here too.
 
 function recordVersion(value: unknown) {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
@@ -237,6 +270,48 @@ function recordVersion(value: unknown) {
 
 function optionalString(value: unknown): value is string | undefined {
   return value === undefined || typeof value === "string";
+}
+
+function optionalStrings(value: unknown): value is readonly string[] | undefined {
+  return value === undefined || Array.isArray(value) && value.every((entry) => typeof entry === "string");
+}
+
+function optionalNumber(value: unknown): value is number | undefined {
+  return value === undefined || typeof value === "number" && Number.isInteger(value);
+}
+
+function optionalHeaders(value: unknown): value is Readonly<Record<string, string>> | undefined {
+  return value === undefined || isRecord(value) && Object.values(value).every((entry) => typeof entry === "string");
+}
+
+// A person's or an organization's id: 1 to 128 of these characters, as the vault writes it.
+function optionalProviderId(value: unknown): value is string | undefined {
+  return value === undefined
+    || typeof value === "string" && value.length > 0 && value.length <= 128 && !/[^A-Za-z0-9_.:-]/.test(value);
+}
+
+// How a provider takes its key, `null` when it can't be read.
+function decodeAuth(value: unknown): ServedCredential["auth"] | null {
+  if (value === undefined || value === null) return undefined;
+  if (!isRecord(value) || typeof value.header !== "string" || typeof value.scheme !== "string") return null;
+  const { header, scheme } = value;
+  return scheme === "bearer" || scheme === "raw" || scheme === "key" || scheme === "token" || scheme === "basic"
+    ? { header, scheme }
+    : { header, scheme: { other: scheme } };
+}
+
+function decodeInvalidKey(value: unknown): ServedCredential["invalidKey"] | null {
+  if (value === undefined || value === null) return undefined;
+  if (!isRecord(value)) return null;
+  const { status } = value;
+  const errorCode = value.error_code ?? undefined;
+  const errorCodeField = value.error_code_field ?? undefined;
+  if (typeof status !== "number" || !Number.isInteger(status) || status < 0 || status > 65535
+    || !optionalString(errorCode) || !optionalString(errorCodeField)
+    || (errorCode === undefined) !== (errorCodeField === undefined)) {
+    return null;
+  }
+  return { status, errorCode, errorCodeField };
 }
 
 export function decodeCredential(response: unknown): ServedCredential {
@@ -257,19 +332,31 @@ export function decodeCredential(response: unknown): ServedCredential {
   const credentialId = result?.credential_id;
   const projectId = result?.project_id;
   const accountId = result?.account_id;
+  const personId = result?.person_id;
   const email = result?.email;
   const orgName = result?.org_name;
+  const auth = decodeAuth(result?.auth);
+  const hosts = result?.hosts ?? undefined;
+  const invalidKey = decodeInvalidKey(result?.invalid_key);
+  const baseUrl = result?.base_url;
+  const headers = result?.headers;
   if (!optionalString(credentialId) || !optionalString(projectId) || !optionalString(accountId)
-    || !optionalString(email) || !optionalString(orgName)) {
+    || !optionalProviderId(personId) || !optionalString(email) || !optionalString(orgName)
+    || auth === null || !optionalStrings(hosts) || invalidKey === null
+    || !optionalString(baseUrl) || !optionalHeaders(headers)) {
     throw refusal(response);
   }
   let material: string;
   try {
-    material = new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(payload));
+    material = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Uint8Array.from(payload));
   } catch {
     throw refusal(response);
   }
-  return { material, recordVersion: version, expiresAtMs, credentialId, projectId, accountId, email, orgName };
+  return {
+    material, recordVersion: version, expiresAtMs, credentialId, projectId, accountId,
+    ...(personId === undefined ? {} : { personId }),
+    email, orgName, auth, hosts, invalidKey, baseUrl, headers,
+  };
 }
 
 const GRANT_TUPLE_KEYS = ["operation", "selector", "selector_kind"] as const;
@@ -281,7 +368,7 @@ export function decodeScopedInventory(response: unknown): ScopedInventory {
   if (!Array.isArray(rows)) throw refusal(response);
   const view = result?.view;
   if (typeof view !== "string" || view.length === 0) throw refusal(response);
-  const decoded = rows.map<ScopedInventoryRow>((row) => {
+  const decodeRow = (row: unknown): ScopedInventoryRow => {
     if (!isRecord(row)) throw refusal(response);
     const version = recordVersion(row.record_version);
     if (version === undefined) throw refusal(response, "invalid_record_version");
@@ -298,7 +385,6 @@ export function decodeScopedInventory(response: unknown): ScopedInventory {
     if (planTier !== undefined && (typeof planTier !== "string" || !/^[a-z][a-z0-9_]{0,31}(?![\s\S])/.test(planTier))) {
       throw refusal(response);
     }
-    const authMethod = row.auth_method;
     const rawCondition = row.condition;
     let condition: ScopedInventoryRow["condition"];
     if (rawCondition !== undefined) {
@@ -307,16 +393,59 @@ export function decodeScopedInventory(response: unknown): ScopedInventory {
         || rawCondition.since_ms < 0) throw refusal(response);
       condition = { reason: rawCondition.reason, sinceMs: rawCondition.since_ms };
     }
-    const planTierSource = row.plan_tier_source;
-    if (planTierSource !== undefined && planTierSource !== "operator" && planTierSource !== "detected") throw refusal(response);
-    if (authMethod !== undefined && authMethod !== "apikey" && authMethod !== "chatgpt"
-      && authMethod !== "antigravity" && authMethod !== "oauth") {
+    const rawApp = row.github_app;
+    let githubApp: ScopedInventoryRow["githubApp"];
+    if (rawApp !== undefined) {
+      if (!isRecord(rawApp) || typeof rawApp.app_id !== "string" || rawApp.app_id.length === 0
+        || typeof rawApp.slug !== "string" || rawApp.slug.length === 0) throw refusal(response);
+      githubApp = { appId: rawApp.app_id, slug: rawApp.slug };
+    }
+    const provider = row.provider ?? undefined;
+    const fusiformProviderId = row.fusiform_provider_id ?? undefined;
+    const hosts = row.hosts ?? undefined;
+    const resource = row.resource ?? undefined;
+    const scopes = row.scopes ?? undefined;
+    const incarnation = row.incarnation ?? undefined;
+    const planTierObservedAtMs = row.plan_tier_observed_at_ms ?? undefined;
+    const planTierSinceMs = row.plan_tier_since_ms;
+    const tokenEndsAtMs = row.token_ends_at_ms;
+    const signedInAtMs = row.signed_in_at_ms;
+    if (!optionalString(provider) || !optionalString(fusiformProviderId) || !optionalStrings(hosts)
+      || !optionalString(resource) || !optionalStrings(scopes) || !optionalString(incarnation)
+      || !optionalNumber(planTierObservedAtMs) || !optionalNumber(planTierSinceMs) || (planTierSinceMs ?? 0) < 0
+      || !optionalNumber(tokenEndsAtMs) || !optionalNumber(signedInAtMs)) {
       throw refusal(response);
     }
-    if (!optionalString(row.refresh_adapter)) throw refusal(response);
-    if (!optionalString(row.account_id) || !optionalString(row.email) || !optionalString(row.org_name)) throw refusal(response);
+    const planTierSource = row.plan_tier_source;
+    if (planTierSource !== undefined && planTierSource !== "operator" && planTierSource !== "detected") throw refusal(response);
+    const basis = row.charge_basis ?? undefined;
+    const basisSource = row.charge_basis_source ?? undefined;
+    if (!optionalString(basis) || !optionalString(basisSource)) throw refusal(response);
+    const authMethod = row.auth_method;
+    if (authMethod !== undefined && authMethod !== "apikey" && authMethod !== "chatgpt"
+      && authMethod !== "antigravity" && authMethod !== "oauth" && authMethod !== "gateway") {
+      throw refusal(response);
+    }
+    const personId = row.person_id;
+    const orgId = row.org_id;
+    if (!optionalString(row.refresh_adapter) || !optionalString(row.account_id) || !optionalString(row.email)
+      || !optionalString(row.org_name) || !optionalProviderId(personId) || !optionalProviderId(orgId)) {
+      throw refusal(response);
+    }
     return {
       id: row.id,
+      provider,
+      fusiformProviderId,
+      hosts,
+      ...(resource === undefined ? {} : { resource }),
+      ...(scopes === undefined ? {} : { scopes }),
+      incarnation,
+      planTierObservedAtMs,
+      planTierSinceMs,
+      ...(tokenEndsAtMs === undefined ? {} : { tokenEndsAtMs }),
+      ...(signedInAtMs === undefined ? {} : { signedInAtMs }),
+      ...(condition === undefined ? {} : { condition }),
+      ...(githubApp === undefined ? {} : { githubApp }),
       categories: strings(row.categories),
       credentialType: row.type,
       serves: strings(row.serves),
@@ -324,7 +453,8 @@ export function decodeScopedInventory(response: unknown): ScopedInventory {
       authMethod,
       planTier,
       planTierSource,
-      ...(condition === undefined ? {} : { condition }),
+      chargeBasis: basis === "metered_api" || basis === "subscription_included" ? basis : "unknown",
+      chargeBasisSource: basisSource === "override" || basisSource === "plan" || basisSource === "method" ? basisSource : "unknown",
       state: row.state,
       refreshAdapter: row.refresh_adapter,
       recordVersion: version,
@@ -333,8 +463,22 @@ export function decodeScopedInventory(response: unknown): ScopedInventory {
       accountId: row.account_id,
       email: row.email,
       orgName: row.org_name,
+      ...(orgId === undefined ? {} : { orgId }),
+      ...(personId === undefined ? {} : { personId }),
     };
-  });
+  };
+  // A row of a kind that this version doesn't know must not take the others with it.
+  const decoded: ScopedInventoryRow[] = [];
+  const undecodableRows: string[] = [];
+  for (const [index, row] of rows.entries()) {
+    try {
+      decoded.push(decodeRow(row));
+    } catch (error) {
+      const { code } = error as VaultError;
+      if (code === undefined) throw error;
+      undecodableRows.push(`${isRecord(row) && typeof row.id === "string" ? row.id : `row ${index}`}: ${code}`);
+    }
+  }
   const rawGrants = result?.grants;
   let grants: number | undefined;
   if (rawGrants !== undefined) {
@@ -353,7 +497,7 @@ export function decodeScopedInventory(response: unknown): ScopedInventory {
       return { selectorKind: tuple.selector_kind as string, selector: tuple.selector as string, operation: tuple.operation as string };
     });
   }
-  return { rows: decoded, view, grants, grantTuples };
+  return { rows: decoded, view, grants, grantTuples, ...(undecodableRows.length === 0 ? {} : { undecodableRows }) };
 }
 
 function decodeAccepted(response: unknown) {

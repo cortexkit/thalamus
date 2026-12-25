@@ -4,6 +4,7 @@ use crate::{
         self as data, cuts,
         export::Journal,
         freeze::{Activity, Blocked, Frozen, Work},
+        parts,
     },
     agent_streams::{
         self,
@@ -137,6 +138,13 @@ impl Runner {
     /// Drop what is kept in memory of the closed copy of a chat that came back. Its records and
     /// its harness's file may be the arrived ones now.
     pub(crate) fn finish_return(&self, key: &str, rebuilt: bool) {
+        // The copy that the move brought isn't the one a restore of the store left behind.
+        self.restore_pending.lock().unwrap().remove(key);
+        self.forget_chat(key, rebuilt);
+    }
+
+    /// Drop what this process holds in memory of the chat, whose records were changed below it.
+    pub(super) fn forget_chat(&self, key: &str, rebuilt: bool) {
         self.store.returned(key, rebuilt);
         self.forget_display(key);
         self.forget_host_activity(key);
@@ -147,7 +155,6 @@ impl Runner {
         if let Some(compaction) = self.compaction() {
             compaction.sessions.returned(key);
         }
-        self.restore_pending.lock().unwrap().remove(key);
         self.wake.notify_one();
         self.stream_discard_watch_wake.notify_one();
     }
@@ -367,12 +374,19 @@ impl Runner {
             .map_err(|why| why.code())
     }
 
-    pub async fn agent_data(&self, request: Request) -> Result<Value, ErrorBody> {
+    pub async fn agent_data(&self, request: impl Into<data::Incoming>) -> Result<Value, ErrorBody> {
+        let data::Incoming { request, others } = request.into();
+        let others = others.as_ref();
         let cuts = &self.store.cuts;
         match &request {
             Request::Describe(_) => {
-                let formats = data::receive::formats(self.move_receiver.get()).await;
-                return Ok(data::value(data::describe(formats)));
+                let mut formats = data::receive::formats(self.move_receiver.get()).await;
+                if self.moves_sealed_parts() {
+                    let kind = parts::REF_KIND.to_owned();
+                    formats.writes.insert(kind, parts::write_format());
+                    formats.reads.extend(parts::read_formats());
+                }
+                return Ok(data::describe(formats));
             }
             Request::Busy(req) => return self.move_busy(&req.refs),
             Request::Status(req) => {
@@ -381,13 +395,14 @@ impl Runner {
                 )))
             }
             Request::Diverged(req) => {
-                return data::receive::diverged(cuts, self.move_receiver.get(), req).await;
+                let moves = self.moves_sealed_parts();
+                return data::receive::diverged(cuts, self.move_receiver.get(), req, moves).await;
             }
             _ => {}
         }
         let cut_id = request.cut_id().expect("state-changing cut op").as_str();
         let _cut = cuts.lock(cut_id).await;
-        if let Some(reply) = cuts.next(&request)? {
+        if let Some(reply) = cuts.next(&request, others)? {
             if matches!(
                 request.op(),
                 cortexkit_role_agent_data::Op::Activate | cortexkit_role_agent_data::Op::Abort
@@ -395,21 +410,26 @@ impl Runner {
                 if let Some(receiver) = self.move_receiver.get() {
                     receiver.remove_files(cut_id).await;
                 }
+                self.drop_arriving(cut_id).await;
             }
             return Ok(reply);
         }
         match &request {
-            Request::Prepare(req) => self.move_prepare(&request, req).await,
+            Request::Prepare(req) => self.move_prepare(&request, req, others).await,
             Request::Abort(req) => {
                 self.finish_started_state_frames(req).await?;
                 if let Some(receiver) = self.move_receiver.get() {
                     receiver.check_abort(cuts, cut_id).await?;
                 }
+                self.check_parts_abort(req)?;
                 let reply = data::value(EmptyReply::new());
-                cuts.finish_abort(&request, &reply)?;
+                cuts.finish_abort(&request, &reply, self.now())?;
                 if let Some(receiver) = self.move_receiver.get() {
                     receiver.remove_files(cut_id).await;
                 }
+                self.drop_arriving(cut_id).await;
+                self.stream_discard_wake.notify_one();
+                self.seal_again(&req.refs);
                 Ok(reply)
             }
             Request::Export(req) => self.move_export(&request, req).await,
@@ -425,10 +445,14 @@ impl Runner {
                 }
             }
             Request::Release(req) => {
-                let sessions = self.move_sessions(&req.refs)?;
-                let sessions: Vec<_> = sessions
+                let chats = chats(&req.refs);
+                let sessions = self.move_sessions(&chats)?;
+                let sessions: Vec<_> = chats
                     .iter()
-                    .map(|(key, session)| (key.as_str(), session.launch.agent.as_deref()))
+                    .zip(&sessions)
+                    .map(|(reference, (key, session))| {
+                        (*reference, key.as_str(), session.launch.agent.as_deref())
+                    })
                     .collect();
                 let reply = cuts.release(&request, req, &sessions, self.now())?;
                 self.stream_discard_wake.notify_one();
@@ -456,9 +480,8 @@ impl Runner {
         self.store.cuts.gate.enter_intake(session, Work::Write)
     }
 
-    fn move_sessions(&self, refs: &Refs) -> Result<Vec<(String, SessionRecord)>, ErrorBody> {
-        refs.as_slice()
-            .iter()
+    fn move_sessions(&self, refs: &[&Ref]) -> Result<Vec<(String, SessionRecord)>, ErrorBody> {
+        refs.iter()
             .map(|reference| self.move_session(reference))
             .collect()
     }
@@ -492,13 +515,25 @@ impl Runner {
 
     fn move_busy(&self, refs: &Refs) -> Result<Value, ErrorBody> {
         let cuts = &self.store.cuts;
-        let sessions = self.move_sessions(refs)?;
+        // Nobody works in a sealed part: what a seal step adds waits for the move. It is idle
+        // here also after it was deleted, because the driver asks before it brings a chat back.
+        let moves = self.moves_sealed_parts();
+        let sessions = refs
+            .iter()
+            .map(|reference| match moves && parts::is_part(reference) {
+                true => Ok(None),
+                false => self.move_session(reference).map(Some),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let busy = cuts
             .db
             .with_read(|conn| {
                 sessions
                     .iter()
-                    .map(|(key, _)| {
+                    .map(|session| {
+                        let Some((key, _)) = session else {
+                            return Ok(BusyEntry::new(BusyState::Idle));
+                        };
                         // The copy that stayed here when the chat left takes no writes, so
                         // nothing in it is in use. The driver asks for it before it brings
                         // the chat back.
@@ -531,15 +566,52 @@ impl Runner {
         Ok(data::value(BusyReply::new(busy)))
     }
 
-    fn freeze_move_sessions(&self, req: &CutRequest) -> Result<Vec<Head>, ErrorBody> {
+    /// Refuse a cut that names a sealed part this computer hasn't got, or that leaves behind
+    /// one that a chat of the cut can't do without.
+    fn check_move_parts(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        req: &CutRequest,
+        others: Option<&Refs>,
+    ) -> rusqlite::Result<Result<(), ErrorBody>> {
+        let moves = self.moves_sealed_parts();
+        for reference in req.refs.iter() {
+            if parts::is_part(reference) {
+                let store = self.store.reading(tx, "");
+                if !moves || store.closed_part_at(&reference.r#ref)?.is_none() {
+                    return Ok(Err(parts::send::unknown_part(reference)));
+                }
+                continue;
+            }
+            // A session that isn't held here is refused where the others are read.
+            if let Ok((key, _)) = self.read_move_session(tx, reference)? {
+                let session = self.store.reading(tx, &key);
+                let whole = parts::send::check_complete(&session, moves, &req.refs, others)?;
+                if let Err(refusal) = whole {
+                    return Ok(Err(refusal));
+                }
+            }
+        }
+        Ok(Ok(()))
+    }
+
+    fn freeze_move_sessions(
+        &self,
+        req: &CutRequest,
+        others: Option<&Refs>,
+    ) -> Result<Vec<Head>, ErrorBody> {
         let cuts = &self.store.cuts;
         let id = req.cut_id.as_str();
-        let refs = req.refs.as_slice();
+        let chats = chats(&req.refs);
+        let refs = chats.as_slice();
         #[cfg(any(test, feature = "test-seams"))]
         tests::at_gate_edge(tests::GateEdge::PrepareWaiting);
-        let (heads, reservation) = cuts
+        let (heads, reservation, held) = cuts
             .db
             .with_conn_fenced(|tx| {
+                if let Err(refusal) = self.check_move_parts(tx, req, others)? {
+                    return Ok(Err(refusal));
+                }
                 let mut sessions = Vec::with_capacity(refs.len());
                 for reference in refs {
                     // This is the same snapshot that will acquire the cut, not an earlier
@@ -550,18 +622,6 @@ impl Runner {
                     };
                 }
                 let keys: Vec<_> = sessions.iter().map(|(key, _)| key.as_str()).collect();
-                for key in &keys {
-                    // A chat that changed its harness left its older messages in sealed
-                    // files. A cut doesn't carry those, so they would be missing where the
-                    // chat arrives.
-                    let closed = self.store.reading(tx, key).closed_session()?;
-                    if closed.is_some_and(|closed| closed.spans()) {
-                        return Ok(Err(export_refusal(
-                            SEALED_HISTORY_NOT_CARRIED,
-                            "This chat has switched its harness. Its older messages can't move to another computer yet.",
-                        )));
-                    }
-                }
                 if keys
                     .iter()
                     .copied()
@@ -625,16 +685,30 @@ impl Runner {
                         )
                     }),
                 )?;
-                Ok(Ok((heads, reservation)))
+                if others.is_some() {
+                    parts::put_others(tx, id, others)?;
+                }
+                let held = cuts.parts.hold(id, parts::locators(&req.refs));
+                Ok(Ok((heads, reservation, held)))
             })
             .map_err(cuts::store_error)??;
         reservation.committed();
+        held.keep();
         Ok(heads)
     }
 
-    async fn move_prepare(&self, request: &Request, req: &CutRequest) -> Result<Value, ErrorBody> {
+    async fn move_prepare(
+        &self,
+        request: &Request,
+        req: &CutRequest,
+        others: Option<&Refs>,
+    ) -> Result<Value, ErrorBody> {
+        // Before anything of the chats is stopped. The freeze looks again.
+        self.store
+            .snapshot("", |tx| self.check_move_parts(tx.tx, req, others))
+            .map_err(cuts::store_error)??;
         let mut at_work = false;
-        for (key, _) in self.move_sessions(&req.refs)? {
+        for (key, _) in self.move_sessions(&chats(&req.refs))? {
             self.recover_restored(&key)
                 .await
                 .map_err(|refusal| data::unavailable(refusal.message))?;
@@ -644,9 +718,9 @@ impl Runner {
                 .map_err(cuts::store_error)?;
         }
         // The freeze is refused with what the chat is busy with, if it can be named.
-        let heads = self.freeze_move_sessions(req)?;
+        let heads = self.freeze_move_sessions(req, others)?;
         if at_work {
-            self.store.cuts.cancel_prepare(req.cut_id.as_str())?;
+            self.cancel_prepare(req)?;
             return Err(data::unavailable("a chat was at work as its move began"));
         }
         let covered = tokio::time::timeout(
@@ -666,10 +740,18 @@ impl Runner {
         }) {
             Ok(reply) => Ok(reply),
             Err(refusal) => {
-                cuts.cancel_prepare(req.cut_id.as_str())?;
+                self.cancel_prepare(req)?;
                 Err(refusal)
             }
         }
+    }
+
+    fn cancel_prepare(&self, req: &CutRequest) -> Result<(), ErrorBody> {
+        let cuts = &self.store.cuts;
+        cuts.cancel_prepare(req.cut_id.as_str(), self.now())?;
+        self.stream_discard_wake.notify_one();
+        self.seal_again(&req.refs);
+        Ok(())
     }
 
     /// Export does not append to the stream: prepare already wrote the frozen runner state
@@ -681,6 +763,12 @@ impl Runner {
         let mut items = Vec::with_capacity(req.refs.len());
         let mut digests = Vec::with_capacity(req.refs.len());
         for reference in req.refs.as_slice() {
+            if parts::is_part(reference) {
+                let container = parts::container(&reference.r#ref);
+                let end = self.confirm_part(cut, &container).await?;
+                items.push(ExportedItem::new(container, end));
+                continue;
+            }
             let (key, _) = self.move_session(reference)?;
             let proof = self.confirm_move_state(cut, reference, &key).await?;
             items.push(ExportedItem::new(&key, proof.digest.end));
@@ -804,7 +892,8 @@ impl Runner {
         heads: Vec<Head>,
     ) -> Result<Value, ErrorBody> {
         let journal = Journal(self.store.cuts.db.clone());
-        let items = futures_util::future::try_join_all(refs.as_slice().iter().zip(heads).map(
+        let chats = chats(refs);
+        let sessions = futures_util::future::try_join_all(chats.into_iter().zip(heads).map(
             |(reference, head)| {
                 let journal = journal.clone();
                 async move {
@@ -846,6 +935,14 @@ impl Runner {
             },
         ))
         .await?;
+        // One after the other: a part is large, and each copy holds a piece of it in memory.
+        let (mut sessions, mut items) = (sessions.into_iter(), Vec::with_capacity(refs.len()));
+        for reference in refs.iter() {
+            items.push(match parts::is_part(reference) {
+                true => self.send_part(cut, reference).await?,
+                false => sessions.next().expect("one item for each chat"),
+            });
+        }
         Ok(data::value(PrepareReply::new(items, Vec::new())))
     }
 
@@ -985,8 +1082,17 @@ fn snapshot_for_export(
             } else {
                 None
             };
+            let refs: String = tx.tx.query_row(
+                "SELECT refs FROM runner_move_cut WHERE cut_id=?1",
+                [cut],
+                |row| row.get(0),
+            )?;
+            let refs: Refs = serde_json::from_str(&refs)
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+            let moving: Vec<&str> = parts::locators(&refs).collect();
+            let sealed = tx.sealed_history(&moving)?;
             Ok(
-                crate::runner_snapshot::snapshot_with_source(tx.tx, key, source)
+                crate::runner_snapshot::snapshot_with_parts(tx.tx, key, source, sealed)
                     .map(|snapshot| (head, snapshot))
                     .map_err(|error| match error {
                         crate::runner_snapshot::Error::Sql(error) => cuts::store_error(error),
@@ -1017,9 +1123,6 @@ fn cover_refusal(reference: &Ref, error: agent_streams::door::DoorError) -> Erro
         data::unavailable(format!("{}: {}", error.code, error.message))
     }
 }
-
-/// Why a chat with messages in sealed files that only this computer holds doesn't move.
-const SEALED_HISTORY_NOT_CARRIED: &str = "sealed_history_not_carried";
 
 fn not_frozen(reference: &Ref) -> ErrorBody {
     ErrorBody::with_typed_detail(
@@ -1053,7 +1156,13 @@ fn held_session(
 
 pub(super) type BusyReason = (&'static str, &'static str);
 
-fn busy_reply(refs: &[Ref], busy: impl Iterator<Item = (usize, BusyReason)>) -> ErrorBody {
+/// The references that name a chat, without the sealed parts among them.
+fn chats(refs: &Refs) -> Vec<&Ref> {
+    let chats = refs.iter().filter(|reference| !parts::is_part(reference));
+    chats.collect()
+}
+
+fn busy_reply(refs: &[&Ref], busy: impl Iterator<Item = (usize, BusyReason)>) -> ErrorBody {
     let refs = busy
         .map(|(i, (code, text))| {
             let reference = &refs[i];

@@ -87,6 +87,8 @@ async fn paid_platform_model_route_matches_catalog_provider_and_id_without_switc
             {"providerID":"anthropic-platform", "id":"shared", "limit":{"context":1000,"output":100}},
             {"providerID":"anthropic", "id":"shared", "limit":{"context":1000,"output":100}}
         ]})),
+        // Which Claude models the subscription's plugin knows.
+        (200, settled_plugins()),
         (200, settled_plugins()),
         (200, catalog("openai-platform", "shared")),
     ])
@@ -109,7 +111,10 @@ async fn paid_platform_model_route_matches_catalog_provider_and_id_without_switc
             wire
         );
     }
-    assert_eq!(requests(&server), ["plugin", "model", "plugin", "model"]);
+    assert_eq!(
+        requests(&server),
+        ["plugin", "model", "plugin", "plugin", "model"]
+    );
 }
 
 /// The server lists a model as soon as its catalog does, before its sign-in plugin can
