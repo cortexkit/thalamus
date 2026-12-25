@@ -47,7 +47,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 "config_schema":{"type":"object"},"observability":[],
                 "identity_scope":[],"concurrency":"module_managed"}]);
         }
+        if std::env::var_os("FIXTURE_CONTROL").is_some() {
+            manifest["provides"] = json!([{"role":"management_surface",
+                "operations":[{"name":"fixture.control","kind":"mutate"}],
+                "config_schema":{"type":"object"},"observability":[],
+                "identity_scope":[],"concurrency":"module_managed"}]);
+        }
     }
+    // The callers whose control request this fixture has sent on, by its correlation.
+    let mut relayed = std::collections::HashMap::<u64, (u16, u32, u64)>::new();
     if id == "claustrum" {
         manifest["capabilities"] = json!({"provides":[subc_protocol::peer::CALLER_ATTESTATION_CAPABILITY],
             "requires":[],"must_never_reach":[]});
@@ -163,10 +171,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             file.write_all(body.to_string().as_bytes())?;
             continue;
         }
+        if let Some((channel, epoch, corr)) = relayed.remove(&request.header.corr) {
+            let answer =
+                Frame::build(request.header.ty, flags, channel, epoch, corr, request.body)?;
+            write_frame(&mut stream, &answer).await?;
+            continue;
+        }
         if request.header.ty != FrameType::Request {
             continue;
         }
         let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+        if body["method"] == "fixture.control" {
+            // Only this connection may register the owner's scopes. The daemon's reply goes
+            // back to the caller.
+            let corr = 1000 + request.header.corr + (u64::from(request.header.channel) << 32);
+            let caller = &request.header;
+            relayed.insert(corr, (caller.channel, caller.epoch, caller.corr));
+            let control = body["params"].to_string().into_bytes();
+            let control = Frame::build(FrameType::Request, flags, 0, 0, corr, control)?;
+            write_frame(&mut stream, &control).await?;
+            continue;
+        }
         if id == "claustrum" {
             let (ty, response) = if let Some(response) =
                 secrets.control(request.header.channel, request.header.epoch, &body)

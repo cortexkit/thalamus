@@ -40,14 +40,14 @@ macro_rules! session_members {
                 lineage_generation, host_model, render_tags, awaiting_adopt, incarnation,
                 ended_reason, relaunch_failure, tool_result_step, turn_notes, head,
                 hosted_since, step_items, user_grants, imported_calls, excluded_message_ids,
-                stopped_message_ids, serves_server_fallback],
+                stopped_message_ids, serves_server_fallback, changed_messages],
             launch: [session_ref, project_root, model, variant, bootstrap, selections, scope,
                 native_id, open_id, no_tools, submit, agent, host_text_rules, private_host_paths,
                 owner_session, owner_principal],
             head_selection: [plan, current, model_switched_at_ms, asked],
             change: [pending, mid_run, refreshes, policy_sends, flush_sends, flush_requested, ride_due,
                 tools_digest, relaunch_abort, relaunch_abort_run, pending_since_ms, reconcile,
-                  last_request, notes, noted, replayed_notes, plan_without_effort],
+                  last_request, notes, noted, run_hooks, replayed_notes, plan_without_effort],
         }
     };
 }

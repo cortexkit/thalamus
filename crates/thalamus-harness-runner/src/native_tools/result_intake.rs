@@ -568,15 +568,15 @@ impl UncutResult {
         if policy.format == Format::V1 && body["output"].is_string() {
             body.as_object_mut().unwrap().remove("output");
         }
-        // A result without any text gives a hook nothing to see or change.
-        let Some(mut text) = hooked::HookedText::of_result(&body, decoded.as_ref()) else {
+        // A result with neither text nor data gives a hook nothing to see or change.
+        let Some(mut reply) = hooked::HookedReply::of_result(&body, decoded.as_ref()) else {
             return policy.validated(body, decoded);
         };
         let failed = match &decoded {
             Some(typed) => typed.is_error == Some(true),
             None => tool_result::failed(&body),
         };
-        let (verdict, record) = hooks.ask(&mut text, failed, kind).await;
+        let (verdict, record) = hooks.ask(&mut reply, failed, kind).await;
         let mut intake = match verdict {
             Verdict::Withheld(text) => {
                 // Its own reason, so that readers of the record don't have to parse the text.
@@ -591,16 +591,19 @@ impl UncutResult {
                     None,
                 )
             }
-            Verdict::Answered if !text.changed() => policy.validated(body, decoded),
+            Verdict::Answered if !reply.changed() => policy.validated(body, decoded),
+            Verdict::Answered if !reply.has_text() => {
+                // Only the data went through the hooks. What the model gets is made from the
+                // reply as for any other result without text.
+                let (body, _) = reply.finish(body, None, None);
+                if let Some(typed) = &mut decoded {
+                    typed.structured_content = body["structuredContent"].as_object().cloned();
+                }
+                policy.validated(body, decoded)
+            }
             Verdict::Answered => {
-                let host = if failed {
-                    policy.failed_limit()
-                } else {
-                    policy.succeeded_limit()
-                };
-                let replaced = text.replaced();
-                let (content, cut) = text.finish(host.as_ref());
-                let result = hooked::rebuilt(body, content, failed, replaced);
+                let (failed, succeeded) = (policy.failed_limit(), policy.succeeded_limit());
+                let (result, cut) = reply.finish(body, failed.as_ref(), succeeded.as_ref());
                 policy.completed(Outcome::Completed { result }, cut)
             }
         };
@@ -707,8 +710,8 @@ impl ToolFailure {
             cut: true,
             ..policy
         };
-        let mut text = hooked::HookedText::of_message(message.clone());
-        let (verdict, record) = hooks.ask(&mut text, true, ResultKind::Refusal).await;
+        let mut reply = hooked::HookedReply::of_message(message.clone());
+        let (verdict, record) = hooks.ask(&mut reply, true, ResultKind::Refusal).await;
         let refusal = |code, message, detail| Outcome::ProviderError {
             code,
             message,
@@ -718,21 +721,15 @@ impl ToolFailure {
             Verdict::Withheld(text) => {
                 refusal(POST_TOOL_UNAVAILABLE.to_owned(), text, Value::Null).into()
             }
-            Verdict::Answered if !text.changed() => {
+            Verdict::Answered if !reply.changed() => {
                 policy.failure(refusal(code, message, detail), true, call)
             }
             Verdict::Answered => {
-                // The detail can repeat the message a hook replaced.
-                let detail = if text.replaced() { Value::Null } else { detail };
-                if let Some(message) = text.plain_message() {
-                    policy.failure(refusal(code, message.to_owned(), detail), true, call)
-                } else {
-                    let host = policy.failed.zip(policy.failed_limit());
-                    let (outcome, cut) = text.finish_refusal(code, detail, host, call);
-                    Intake {
-                        cut,
-                        ..outcome.into()
-                    }
+                let host = policy.failed.zip(policy.failed_limit());
+                let (outcome, cut) = reply.finish_refusal(&code, detail, host, call);
+                Intake {
+                    cut,
+                    ..outcome.into()
                 }
             }
         };

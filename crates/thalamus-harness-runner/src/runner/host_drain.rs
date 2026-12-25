@@ -110,7 +110,14 @@ impl Runner {
             .is_empty()
     }
 
-    pub fn begin_host_drain(&self, name: &str, host: HeldHost, reason: String, max: Duration) {
+    /// Whether this began the drain: the host may be draining already.
+    pub fn begin_host_drain(
+        &self,
+        name: &str,
+        host: HeldHost,
+        reason: String,
+        max: Duration,
+    ) -> bool {
         let mut drains = self.host_drains.0.lock().unwrap_or_else(|p| p.into_inner());
         if let std::collections::btree_map::Entry::Vacant(entry) = drains.entry(name.to_owned()) {
             let since_ms = self.now();
@@ -129,7 +136,33 @@ impl Runner {
                 .clone();
             drop(drains);
             self.refresh_drain_waits(&drain.host);
+            return true;
         }
+        false
+    }
+
+    /// Begin a drain only if no turn runs on `host`, for a caller that replaces it at once.
+    /// Otherwise nothing is held back, and the answer is no.
+    pub fn begin_host_drain_if_idle(
+        &self,
+        name: &str,
+        host: HeldHost,
+        reason: String,
+        max: Duration,
+    ) -> bool {
+        let idle = || {
+            self.drain_work(&host)
+                .is_ok_and(|work| work.busy.is_empty())
+        };
+        if !idle() || !self.begin_host_drain(name, host.clone(), reason, max) {
+            return false;
+        }
+        // A turn may have started before the drain could hold it back.
+        let still = idle();
+        if !still {
+            self.finish_host_drain(name);
+        }
+        still
     }
 
     /// Draining holds new turns; stopping also fences deliveries that would join a turn.
