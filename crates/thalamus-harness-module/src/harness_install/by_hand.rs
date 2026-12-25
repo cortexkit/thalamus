@@ -93,7 +93,7 @@ pub(crate) fn stand_in(
         let program = folder.join(ENTRY);
         fs::create_dir_all(program.parent().unwrap()).unwrap();
         let script = format!(
-            "#!/bin/sh\ncase \"$1\" in --version) echo 'opencode v{reports}';; auth) ;; *) exit 1;; esac\n"
+            "#!/bin/sh\ncase \"$1\" in --version) echo 'opencode v{reports}';; *) exit 1;; esac\n"
         );
         thalamus_harness::test_support::write_executable(&program, script.as_bytes()).unwrap();
         write_plugins(folder, plugins);

@@ -15,6 +15,9 @@ mod relay_055;
 #[path = "tests_routing_scope.rs"]
 mod scope;
 
+#[path = "tests_ended_scope.rs"]
+mod ended_scope;
+
 #[path = "tests_model_retirement.rs"]
 mod model_retirement;
 

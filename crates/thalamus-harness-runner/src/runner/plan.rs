@@ -28,8 +28,9 @@ use cortexkit_role_llm_runner::{
     errors,
     tool_routes::{self, ToolRoutes},
 };
-use cortexkit_role_step_transform_provider::grant::{
-    plan_user_grants, UserGrant, USER_GRANTS_FIELD,
+use cortexkit_role_step_transform_provider::{
+    errors::runner_codes::PLAN_USER_GRANTS,
+    grant::{check_runner_takes_grants, plan_user_grants, UserGrant, USER_GRANTS_FIELD},
 };
 use cortexkit_role_tool_provider::catalog::{composition_digest, CatalogRequest, SystemTextItem};
 use serde_json::{json, Map, Value};
@@ -451,7 +452,8 @@ impl PlanSpec {
             return Err(invalid(PLAN_COMPACTION_ITEM_FIELD));
         }
         let step_items = super::step_transform::decode(plan)?;
-        let user_grants = plan_user_grants(plan).map_err(|_| invalid("plan.user_grants"))?;
+        let user_grants = plan_user_grants(plan).map_err(|_| invalid(PLAN_USER_GRANTS))?;
+        check_runner_takes_grants(&user_grants, groups).map_err(invalid)?;
         // `tool-provider/v1` §3 takes a catalog request's `preset` as optional, so items
         // name one or none. A preset-less `system_text` item is checked against the daemon
         // catalog before any fetch ([`fetch`]).

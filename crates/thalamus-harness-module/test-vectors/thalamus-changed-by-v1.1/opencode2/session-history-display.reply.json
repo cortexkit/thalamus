@@ -1,0 +1,86 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_bdfc41792d1741c88f334e115c889f39",
+  "messages": [
+    {
+      "mid": "msg_2ac7b9b8f001oaV7JqV44h3XLq",
+      "ordinal": 1,
+      "row": {
+        "changed_by": [
+          "key-guard"
+        ],
+        "parts": [
+          {
+            "part": "0",
+            "text": "EACH_TOOL Please run the sample command. The key is [taken-out-by-key-guard].",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": "EACH_TOOL Please run the sample command. The key is [taken-out-by-key-guard]."
+      },
+      "written_at": 1798190111677
+    },
+    {
+      "mid": "msg_2ac7b9bca001NSox86FzA3dowa",
+      "ordinal": 2,
+      "row": {
+        "model": "probe/probe",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "msg_2ac7b9bca001NSox86FzA3dowa",
+          "set_id": "empty-reply:msg_2ac7b9bca001NSox86FzA3dowa"
+        },
+        "parts": [
+          {
+            "arguments": "{\"command\":\"printf EACH_TOOL\",\"description\":\"Print a probe marker\"}",
+            "call_key": "msg_2ac7b9bca001NSox86FzA3dowa/call_each",
+            "finished_at": 1798190111805,
+            "name": "bash",
+            "part": "0",
+            "schema_pin": "tp1:bash:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+            "started_at": 1798190111782,
+            "tool_call_id": "call_each",
+            "type": "tool_call"
+          },
+          {
+            "content": "The tool answered.",
+            "part": "0",
+            "tool_call_id": "call_each",
+            "type": "tool_result"
+          }
+        ],
+        "role": "assistant",
+        "text": ""
+      },
+      "written_at": 1798190111757
+    },
+    {
+      "mid": "msg_2ac7b9c4c001LP4vXmUOeNnXSd",
+      "ordinal": 3,
+      "row": {
+        "model": "probe/probe",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "msg_2ac7b9c4c001LP4vXmUOeNnXSd",
+          "set_id": "empty-reply:msg_2ac7b9c4c001LP4vXmUOeNnXSd"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "PROBE_DONE",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "PROBE_DONE"
+      },
+      "written_at": 1798190111839
+    }
+  ]
+}

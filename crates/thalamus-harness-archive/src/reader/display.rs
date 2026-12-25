@@ -83,6 +83,7 @@ pub fn display_row(row: &ClosedRow, limits: Option<&Limits>) -> Result<DisplayRo
     shown.speaks_for = fact(row, facts, "speaks_for")?;
     shown.notice = fact(row, facts, "notice")?.unwrap_or(false);
     shown.keep = fact(row, facts, "keep")?.unwrap_or(false);
+    shown.changed_by = fact(row, facts, "changed_by")?.unwrap_or_default();
     shown.rich_ui = fact(row, facts, "rich_ui")?;
     shown.reply_method = fact(row, facts, "reply_method")?;
     shown.model_fallback = fact(row, facts, "model_fallback")?;

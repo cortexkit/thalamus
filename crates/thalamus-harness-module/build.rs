@@ -5,6 +5,7 @@
 //! question goes to `git status`; when no git answers, the state is recorded as
 //! unknown rather than guessed clean, since a commit claimed for a dirty tree would
 //! not describe the bytes that were built.
+use cortexkit_windows_program_info::{embed, module_name, Program};
 use std::{
     collections::BTreeSet,
     fs, io,
@@ -43,6 +44,12 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|env| env == "msvc") {
         println!("cargo:rustc-link-arg-bins=/STACK:{}", 8 << 20);
     }
+    // What Windows calls the program, in the Task Manager for example.
+    embed(&Program {
+        file: "ck-thalamus-harness",
+        description: module_name("thalamus-harness"),
+        version: env!("CARGO_PKG_VERSION"),
+    });
     // Editing a tracked file does not rerun a build script by itself, so every path
     // that can turn a clean tree dirty is declared: the whole crates directory (an
     // edit in a sibling crate changes the workspace tree state) and the workspace manifests.

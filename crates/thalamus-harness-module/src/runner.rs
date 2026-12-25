@@ -74,6 +74,8 @@ pub(crate) use crate::runner_tests::runner_tests_call_yield as tests_call_yield;
 #[cfg(test)]
 pub(crate) use crate::runner_tests::runner_tests_held_calls as tests_held_calls;
 #[cfg(test)]
+pub(crate) mod tests_message_hooks_real;
+#[cfg(test)]
 mod tests_pi_head_input;
 #[cfg(test)]
 mod tests_pi_history;
@@ -85,6 +87,10 @@ mod tests_pi_step_cost;
 pub(crate) mod tests_post_tool_real;
 #[cfg(test)]
 pub(crate) mod tests_pre_tool_real;
+#[cfg(test)]
+pub(crate) mod tests_ride_receipt;
+#[cfg(test)]
+pub(crate) mod tests_saved_output_real;
 #[cfg(test)]
 mod tests_server_fallback;
 

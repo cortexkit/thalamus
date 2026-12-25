@@ -333,14 +333,15 @@ async fn assert_snapshot(case: Case, expected: &[(&str, u64, &str)], base: (&str
     );
 }
 
-// These hashes were recorded with the full run rewrite, using the same fixtures.
+// The bus hashes were recorded with the full run rewrite, using the same fixtures. The row
+// hashes were recorded again when a landing stopped naming its call as the receipt's message.
 #[tokio::test]
 async fn ride_landing_preserves_plain_landing_bytes() {
     assert_snapshot(
         Case::Plain,
         &[("landing", 2, "finished")],
         (
-            "c7a6047abaa2b256b2b0ecc455c078bb296109c36d2cac1a05529fd4bd21a41f",
+            "4aadc6f4a54e892f783eb7f60e42862ca18572da6f6fe09fb9e06f4bae8a0fb3",
             "9f613cce78b8a295e4842b90fa6a235a2d8d7d76b0acf35d29ea37a1470818d0",
         ),
     )
@@ -353,7 +354,7 @@ async fn ride_landing_preserves_bytes_with_many_earlier_steers() {
         Case::ManySteers,
         &[("landing", 258, "active")],
         (
-            "884faadbc69fd537ab17649347259eec13da2db087128104e554b6d2bed7c84e",
+            "ec076538d901de8b3f1430f0041b8fb6942fb02fbee75c1cc475ad178260db64",
             "fc46de1beebf37c0d66aa8a7b44b966277ced33504ca35d1c615ff8a7c7c8efe",
         ),
     )
@@ -366,7 +367,7 @@ async fn ride_landing_preserves_rows_and_repairs_a_missing_notice_before_publish
         Case::MissingPosition,
         &[("alpha", 6, "active"), ("landing", 7, "active")],
         (
-            "5250374a133143c77e412ee4dbe9cc792803b2fbc27a3de42f82b786d77ff01f",
+            "3c1ca4ee39d1a2c0f8195e7811b257fe48bcd32b4fdccfc234ca3b2fc422898f",
             "bb277ef7c8f4051eac27fd42dd31cfc095edc7b89b63cb9d467bcca01dd10dd7",
         ),
     )
@@ -383,7 +384,7 @@ async fn ride_landing_sorts_multiple_repairs_with_the_landing() {
             ("zeta", 8, "active"),
         ],
         (
-            "e946ba5e754bc7ca22961487d82098e163bb6799f6f4eca6ee145dba02d18c12",
+            "d28a7309005f82f1613f3603693f901c55b5bd7396954389b4cea847229215a8",
             "5379d80f223067b1368d6ce5f01a59799c9b92bf8fc05b6822a54ee3d32d172f",
         ),
     )
@@ -396,7 +397,7 @@ async fn ride_landing_repairs_a_present_position_after_a_baseline_change() {
         Case::BaselineChange,
         &[("alpha", 6, "active"), ("landing", 7, "active")],
         (
-            "4c8b63e5aa90ecaf739754130a78df3aa56b70fccab813606ebcb0e7feb524de",
+            "7f43c816315332c38404925dec62adf9030f4a821311b67f2886dec99b6ae4ba",
             "bb277ef7c8f4051eac27fd42dd31cfc095edc7b89b63cb9d467bcca01dd10dd7",
         ),
     )
@@ -409,7 +410,7 @@ async fn ride_landing_repairs_a_present_position_after_receipt_admission() {
         Case::ReceiptAdmission,
         &[("alpha", 6, "active"), ("landing", 7, "active")],
         (
-            "e32ccd3cf3b08bdd6d38e70fdbef466e972507f531b42317eafc2f8af005c334",
+            "7a38854444248f32481e0483de1fe02392b9864a2635a9f40af20eaa1e329f0b",
             "bb277ef7c8f4051eac27fd42dd31cfc095edc7b89b63cb9d467bcca01dd10dd7",
         ),
     )
@@ -429,7 +430,7 @@ async fn ride_landing_preserves_run_state_change_bytes() {
             ("é", 11, "active"),
         ],
         (
-            "28a9d28b81afe5a83cb21cd98339bbd484fc309f413e3184305acd8eeabbd2cc",
+            "154fa1072fcdd682e30b52a6898822775644efa250d3af844eca26381fa2a186",
             "d198d5325e4f1fd4be03f6a8068c9ba900e7031b5a1c6c53612241b9280618af",
         ),
     )
@@ -442,7 +443,7 @@ async fn ride_landing_preserves_receipt_change_bytes() {
         Case::ReceiptChange,
         &[("landing", 6, "active"), ("alpha", 7, "active")],
         (
-            "fec6477a747af0545615c839d0eaebbd12295d1b08e098b84ef8103e3eec4f12",
+            "bf5de3af2f95028086bff4b6c5d91bbe0737a20a0fa61898edb052055a2209a1",
             "731fdafd0860ab5eedfc669447422613cc0ecf473c747c6a591d1638cb17b726",
         ),
     )
@@ -461,7 +462,7 @@ async fn ride_landing_reprojects_a_run_with_a_mismatched_summary() {
             ("é", 10, "active"),
         ],
         (
-            "a611b5c134d290e5059020998638e729db6055bf37ce6cab980576d99d7d05b7",
+            "c9e41362ff1c5ff7da0932a305c660bb801c076faa60769bb9c71d5ebe8747b4",
             "3d0a9a879e973ddc87815e0672001ad6f435d9bc6f1ddae3edeaa53df28d810d",
         ),
     )

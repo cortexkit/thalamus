@@ -426,13 +426,19 @@ pub trait WindowIngest: Send + Sync {
         Ok(json!({"nothing":true}))
     }
     /// A typed message's text blocks after the session's `pre_user` hooks. An ingest
-    /// without hooks returns them unchanged.
+    /// without hooks returns them unchanged. `mid` is the message's id, when the host has
+    /// given it one already.
     async fn pre_user(
         &self,
         _session: &str,
+        _mid: Option<&str>,
         blocks: Vec<String>,
     ) -> Result<Vec<String>, &'static str> {
         Ok(blocks)
+    }
+    /// Whether a typed message must not go on when its hooks haven't answered in time.
+    fn message_hook_must_answer(&self, _session: &str) -> bool {
+        false
     }
     /// The session record's lifetime facts for the tool gate, read without its
     /// transcript; `Ok(None)` when no record exists. An ingest that cannot answer
@@ -616,7 +622,7 @@ impl Transport {
                 }
                 match tokio::time::timeout(
                     Duration::from_millis(deadline),
-                    ingest.pre_user(session, blocks),
+                    ingest.pre_user(session, value["message_id"].as_str(), blocks),
                 )
                 .await
                 {
@@ -627,8 +633,11 @@ impl Transport {
                         Ok(json!({"refused": "pre_user_unavailable"}))
                     }
                     Ok(Err(error)) => Err(error),
-                    // The module's own hook calls are bounded by their budgets; a deadline
-                    // passed here leaves the message as typed.
+                    // The module's own hook calls are bounded by their budgets. A deadline
+                    // passed here leaves the message as typed, unless a hook must answer.
+                    Err(_) if ingest.message_hook_must_answer(session) => {
+                        Ok(json!({"refused": "pre_user_unavailable"}))
+                    }
                     Err(_) => Ok(json!({"blocks": null})),
                 }
             }

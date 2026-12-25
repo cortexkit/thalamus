@@ -1,0 +1,112 @@
+[
+ {
+  "name": "control-pi",
+  "file": "crates/thalamus-harness-runner/src/runner/store/records.rs",
+  "from": "ORDER BY json_extract(summary,'$.state')='active' DESC, seq DESC LIMIT 1\",\n            )?\n            .query_row([self.session_ref], |row| row.get(0))",
+  "to": "ORDER BY json_extract(summary,'$.state')='active' DESC, seq DESC LIMIT 1\",\n            )?\n            .query_row([self.session_ref], |row| row.get(0))",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "interrupt stopped pre_tool held_hosts turn_end"
+ },
+ {
+  "name": "control-out",
+  "file": "crates/thalamus-harness-runner/src/native_tools/saved_outputs.rs",
+  "from": "!session.keeps_nothing() && reads_outputs(session)",
+  "to": "!session.keeps_nothing() && reads_outputs(session)",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "saved result_intake tests_post_tool retention"
+ },
+ {
+  "name": "older-stop-hides-active",
+  "file": "crates/thalamus-harness-runner/src/runner/store/records.rs",
+  "from": "ORDER BY json_extract(summary,'$.state')='active' DESC, seq DESC LIMIT 1\",\n            )?\n            .query_row([self.session_ref], |row| row.get(0))",
+  "to": "ORDER BY json_extract(summary,'$.state')='active' ASC, seq DESC LIMIT 1\",\n            )?\n            .query_row([self.session_ref], |row| row.get(0))",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "interrupt stopped pre_tool held_hosts turn_end"
+ },
+ {
+  "name": "recorded-call-sent",
+  "file": "crates/thalamus-harness-runner/src/head_tools/durable.rs",
+  "from": "if let Some(reply) = self.stopped_before_sent(reference) {",
+  "to": "if let Some(reply) = self.interrupt_tool_answer(reference) {",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "interrupt stopped pre_tool held_hosts turn_end"
+ },
+ {
+  "name": "pending-stop-ignored",
+  "file": "crates/thalamus-harness-runner/src/runner/store/records.rs",
+  "from": "OR json_extract(summary,'$.cancel_requested')=1)\n                 ORDER BY",
+  "to": "OR 0)\n                 ORDER BY",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "interrupt stopped pre_tool held_hosts turn_end"
+ },
+ {
+  "name": "no-fence-on-pi",
+  "file": "crates/thalamus-harness-module/src/pi_head.rs",
+  "from": "fn fences_interrupted_turn(&self) -> bool {\n        true",
+  "to": "fn fences_interrupted_turn(&self) -> bool {\n        false",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "interrupt stopped pre_tool held_hosts turn_end"
+ },
+ {
+  "name": "keeps-nothing-saved",
+  "file": "crates/thalamus-harness-runner/src/native_tools/saved_outputs.rs",
+  "from": "!session.keeps_nothing() && reads_outputs(session)",
+  "to": "reads_outputs(session)",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "saved result_intake tests_post_tool retention"
+ },
+ {
+  "name": "unnamed-file-stays",
+  "file": "crates/thalamus-harness-runner/src/native_tools/saved_outputs.rs",
+  "from": "let _ = file.remove();",
+  "to": "let _ = file;",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "saved result_intake tests_post_tool retention"
+ },
+ {
+  "name": "equal-results-differ",
+  "file": "crates/thalamus-harness-runner/src/native_tools/result_intake.rs",
+  "from": "unnamed: Some(answer_digest(&short.recorded())),",
+  "to": "unnamed: { let _ = short; None },",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "saved result_intake tests_post_tool retention"
+ },
+ {
+  "name": "erased-files-stay",
+  "file": "crates/thalamus-harness-runner/src/runner/retention.rs",
+  "from": "outputs.forget(&bind.harness, &bind.session).await;",
+  "to": "let _ = (outputs, bind);",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "saved result_intake tests_post_tool retention"
+ }
+]

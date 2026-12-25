@@ -81,6 +81,13 @@ fn dropping_a_move_spool_does_not_unlink_through_a_replaced_parent() {
     );
 }
 
+/// The JSON list of a message's sends in the form that a build from before `changed_by` reads.
+fn sends_as_stored(sends: &str) -> rusqlite::Result<String> {
+    let json = |error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
+    let sends: Vec<Delivery> = serde_json::from_str(sends).map_err(json)?;
+    serde_json::to_string(&Delivery::stored(sends).0).map_err(json)
+}
+
 impl Spool {
     fn open(path: &Path, write: bool) -> io::Result<Connection> {
         let access = if write {
@@ -692,7 +699,12 @@ impl Spool {
                     ON CONFLICT(session_ref,kind,id) DO UPDATE SET facts=excluded.facts",
                     )?;
                     for row in page {
-                        insert.execute(params![destination, row.kind, row.id, row.value])?;
+                        // Who changed a message stands beside its row ([`Self::keep_beside`]).
+                        let value = match row.kind == "message" {
+                            true => &sends_as_stored(&row.value)?,
+                            false => &row.value,
+                        };
+                        insert.execute(params![destination, row.kind, row.id, value])?;
                     }
                     Ok(())
                 })
