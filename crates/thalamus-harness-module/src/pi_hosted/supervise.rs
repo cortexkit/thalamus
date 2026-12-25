@@ -339,6 +339,9 @@ pub(in crate::pi_hosted) fn start_with_catalog(
     serves: Option<Arc<crate::runner::serves::State>>,
 ) -> Hosted {
     drain::begin_listed(&settings);
+    let (listed, _) = startable(&settings);
+    let files = listed.into_values().map(|head| head.session_file);
+    settings.host.will_start(files);
     let (stop, stopped) = watch::channel(Halt::Run);
     let settings = Arc::new(settings);
     let sessions = Arc::new(on_demand::Supervisor::new(
@@ -1074,11 +1077,9 @@ async fn supervise(
         }
     });
     loop {
-        let (mut listed, mut problems) = read_records(&records);
-        exclude_reserved(&settings, &mut listed);
-        let (mut listed, left_out) = one_per_session_file(listed);
-        exclude_released(&settings, &mut listed);
-        problems.extend(left_out);
+        let (listed, problems) = startable(&settings);
+        let files = listed.values().map(|head| head.session_file.clone());
+        settings.host.still_listed(files);
         // A record that can't be read, or a head left out, is named once, not on every
         // pass.
         let problems: BTreeSet<String> = problems.into_iter().collect();
@@ -1124,6 +1125,16 @@ async fn supervise(
     let _ = startup.await;
     let _ = maintenance.await;
     sessions.settled().await;
+}
+
+/// The listed heads that this module starts a Pi for, and what is wrong with the list.
+fn startable(settings: &Settings) -> (BTreeMap<String, HeadRecord>, Vec<String>) {
+    let (mut listed, mut problems) = read_records(&folder(&settings.data));
+    exclude_reserved(settings, &mut listed);
+    let (mut listed, left_out) = one_per_session_file(listed);
+    exclude_released(settings, &mut listed);
+    problems.extend(left_out);
+    (listed, problems)
 }
 
 fn exclude_reserved(

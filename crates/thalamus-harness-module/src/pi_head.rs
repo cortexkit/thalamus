@@ -24,7 +24,7 @@ use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, value::RawValue, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -484,6 +484,8 @@ pub struct PiHeadHost {
     intake: Arc<open::intake::Intake>,
     signals: Mutex<BTreeMap<String, tokio::sync::watch::Sender<u64>>>,
     liveness: std::sync::RwLock<Option<Arc<dyn open::Liveness>>>,
+    /// The session files of listed heads that this instance hasn't started a Pi on yet.
+    starting: Mutex<BTreeSet<PathBuf>>,
     /// Told the runner session reference whose Pi changed state, so the runner looks
     /// again: a run starts, ends or is cancelled from what it sees.
     listener: std::sync::RwLock<Option<StateListener>>,
@@ -640,6 +642,7 @@ impl PiHeadHost {
             catalog_trust: Default::default(),
             proxy: Default::default(),
             session_files: Mutex::new(BTreeMap::new()),
+            starting: Mutex::default(),
             intake: Arc::default(),
             signals: Mutex::new(BTreeMap::new()),
             liveness: std::sync::RwLock::new(None),
@@ -950,12 +953,34 @@ impl PiHeadHost {
                 classification: crate::runner::host::HeldClassification::NotClassified,
                 identity,
                 rpc: Some(rpc),
-                session_file,
+                session_file: session_file.clone(),
                 attach,
                 taken_on_at: Some(std::time::Instant::now()),
             },
         );
+        self.starting.lock().unwrap().remove(&session_file);
         state
+    }
+
+    /// The supervisor is about to start a Pi on each of `files`. The runner may ask about their
+    /// sessions before it has, and must not take them for sessions without a Pi: that would end
+    /// the runs that the restart cut, which go on once Pi attaches.
+    pub(crate) fn will_start(&self, files: impl IntoIterator<Item = PathBuf>) {
+        let files = files.into_iter();
+        let files = files.map(|file| std::fs::canonicalize(&file).unwrap_or(file));
+        self.starting.lock().unwrap().extend(files);
+    }
+
+    /// Of the files given to [`Self::will_start`], only those in `listed` still get a Pi.
+    pub(crate) fn still_listed(&self, listed: impl IntoIterator<Item = PathBuf>) {
+        let mut starting = self.starting.lock().unwrap();
+        if !starting.is_empty() {
+            let listed = listed.into_iter();
+            let listed: BTreeSet<_> = listed
+                .map(|file| std::fs::canonicalize(&file).unwrap_or(file))
+                .collect();
+            starting.retain(|file| listed.contains(file));
+        }
     }
 
     /// The RPC pipe of every Pi this host drives, attached or not: a test reaches a Pi
@@ -2905,8 +2930,9 @@ impl Host for PiHeadHost {
         self.state_changed(&reference);
         Ok(())
     }
-    /// A session whose entries live in the session file of a Pi this module hosts, adopted
-    /// or still recovering: that Pi runs under its holder. A Pi the person runs is not.
+    /// A session whose entries live in the session file of a Pi this module hosts, adopted,
+    /// still recovering or about to be started: that Pi runs under its holder. A Pi the person
+    /// runs is not.
     fn holder_managed(
         &self,
         content: Option<&crate::runner::store::harness_content::ContentLocator>,
@@ -2921,6 +2947,11 @@ impl Host for PiHeadHost {
             .unwrap()
             .values()
             .any(|pi| &pi.session_file == file || canonical.as_ref() == Some(&pi.session_file))
+            || self
+                .starting
+                .lock()
+                .unwrap()
+                .contains(canonical.as_ref().unwrap_or(file))
     }
 
     /// A session kept in a Pi session file: its Pi may be one this module hosts under a
