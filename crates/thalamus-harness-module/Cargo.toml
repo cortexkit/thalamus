@@ -148,7 +148,7 @@ cortexkit-windows-program-info = "0.1"
 cortexkit-windows-program-info = "0.1"
 
 [target.'cfg(windows)'.dependencies]
-broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "cb2333032a42752566426ef00591c72e246f7546" }
+broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "6909d6ea35af8fe1bc9afa6f2148c37898540ccb" }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation"] }
 
 [dev-dependencies]

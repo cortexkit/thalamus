@@ -2624,9 +2624,8 @@ joins a running one, and for one that waits. It works the same on all four harne
   and in both forms of `session.history`, in the live stream, in each entry of `joined_sends`
   when several messages were sent as one, and in the `facts` of a move package, where an
   importer built with llm-runner before 0.10.72 refuses it. A package has it only when a
-  message was changed. The compaction provider is never named.
-  A summarized message that the runner has sealed doesn't say it any more after the chat
-  switched its harness, because the sealed files can't hold it yet; its text stays the new one.
+  message was changed. The compaction provider is never named. A message still says it when the
+  runner has sealed it and the chat has switched its harness.
 - **Nothing is kept from before.** The runner holds the text from before in memory only while
   the granted providers answer. No store, page, event, receipt, refusal or log line has it, and
   the module doesn't serve it as an original. Of the send as it came, only digests are kept.

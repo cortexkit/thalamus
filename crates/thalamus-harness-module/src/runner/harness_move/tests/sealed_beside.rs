@@ -489,12 +489,9 @@ async fn the_messages_in_use_keep_what_stands_beside_them_there_and_back() {
             let rows = reading.shown.iter().map(|row| &row["row"]["changed_by"]);
             rows.filter(|by| !by.is_null()).cloned().collect()
         };
-        for reading in [&before, &there, &again] {
+        for reading in [&before, &there, &again, &sealed] {
             assert_eq!(of_display(reading), [json!(["hide-phones"])], "{case}");
         }
-        // A sealed file has no member for it. Such a message is sealed without it, because the
-        // chat couldn't move otherwise.
-        assert_eq!(of_display(&sealed), [Value::Null; 0], "{case}");
         for (own, other) in before.rows.iter().zip(&sealed.rows) {
             let (own, other) = (undivided(beside(own)), undivided(beside(other)));
             for name in [
@@ -509,6 +506,7 @@ async fn the_messages_in_use_keep_what_stands_beside_them_there_and_back() {
                 "notice",
                 "keep",
                 "rich_ui",
+                "changed_by",
                 "run",
             ] {
                 assert_eq!(other[name], own[name], "{case}: {name}");
