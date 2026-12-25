@@ -28,7 +28,7 @@ from that harness's lists in `runner.rs`, and the `role.describe` tests pin them
 |---|---|---|
 | major | `llm-runner/v1`, stability `alpha` | the same |
 | ops | `role.describe`, `session.baseline`, `session.send`, `session.send_status`, `send.status`, `session.read`, `session.plan_view`, `session.history`, `session.head`, `session.release`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `session.user_command`, `session.user_command_status`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read`, `run.tool_calls`, `session.export`, `session.stop_all`, `session.promote`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` | `session.retract`, `session.user_command`, `session.user_command_status`, `role.describe`, `session.baseline`, `session.adopt`, `session.send`, `session.send_status`, `send.status`, `run.status`, `run.result`, `session.read`, `session.plan_view`, `session.head`, `session.release`, `session.history`, `session.subscribe`, `run.cancel`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `run.tool_calls`, `session.export`, `session.stop_all`, `session.promote`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` |
-| capabilities | `tool_routes`, `session_retention`, `structured_output`, `submit_streamed_siblings`, `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `retract_own_send`, `send_status`, `run_status`, `run_awaits`, `held_calls`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `step_events`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `run_tool_calls`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `tool_versions`, `refresh_relaunch`, `plan_notes`, `plan_view`, `turn_end_word`, `head_selection`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `history_intake`, `call_yield`, `notice_yield`, `held_release`, `stop_all`, `send_promote`, `fork_answer`, `admission_reports`, `tool_media_refs`, `fork_effort`, `block_order`, `reply_method`, `stopped_reply`, `serves`, `agent-data/v1`, `harness_move`, `ordered_hook_phases`, `service_tier` | `tool_routes`, `plan_notes`, `head_sender`, `turn_directives`, `rich_ui_stamp`, `system_text_default`, `run_usage`, `session_usage`, `retract`, `retract_own_send`, `interrupt`, `user_commands`, `streaming`, `retention`, `session_retention`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`, `plans`, `adopt`, `queue`, `attachments`, `media_only_send`, `media_refs`, `send_status`, `run_status`, `run_awaits`, `held_calls`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `client_message_id`, `finish_reason`, `step_events`, `structured_output`, `submit_streamed_siblings`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `send_promote`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `session_change`, `tool_versions`, `refresh_relaunch`, `call_identity`, `run_tool_calls`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `head_selection`, `call_yield`, `notice_yield`, `held_release`, `stop_all`, `admission_reports`, `interrupt_reason`, `fork_answer`, `plan_view`, `turn_end_word`, `tool_media_refs`, `output_refs`, `fork_effort`, `block_order`, `reply_method`, `stopped_reply`, `serves`, `agent-data/v1`, `harness_move`, `ordered_hook_phases`, `service_tier` |
+| capabilities | `tool_routes`, `session_retention`, `structured_output`, `submit_streamed_siblings`, `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `retract_own_send`, `send_status`, `run_status`, `run_awaits`, `held_calls`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `step_events`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `run_tool_calls`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `tool_versions`, `refresh_relaunch`, `plan_notes`, `plan_view`, `turn_end_word`, `head_selection`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `history_intake`, `call_yield`, `notice_yield`, `held_release`, `stop_all`, `send_promote`, `fork_answer`, `admission_reports`, `tool_media_refs`, `fork_effort`, `block_order`, `reply_method`, `stopped_reply`, `serves`, `agent-data/v1`, `harness_move`, `ordered_hook_phases`, `hook_plan_id`, `hook_structured`, `hooks_at_acceptance`, `pre_user_replace`, `service_tier` | `tool_routes`, `plan_notes`, `head_sender`, `turn_directives`, `rich_ui_stamp`, `system_text_default`, `run_usage`, `session_usage`, `retract`, `retract_own_send`, `interrupt`, `user_commands`, `streaming`, `retention`, `session_retention`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`, `plans`, `adopt`, `queue`, `attachments`, `media_only_send`, `media_refs`, `send_status`, `run_status`, `run_awaits`, `held_calls`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `client_message_id`, `finish_reason`, `step_events`, `structured_output`, `submit_streamed_siblings`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `send_promote`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `session_change`, `tool_versions`, `refresh_relaunch`, `call_identity`, `run_tool_calls`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `head_selection`, `call_yield`, `notice_yield`, `held_release`, `stop_all`, `admission_reports`, `interrupt_reason`, `fork_answer`, `plan_view`, `turn_end_word`, `tool_media_refs`, `output_refs`, `fork_effort`, `block_order`, `reply_method`, `stopped_reply`, `serves`, `agent-data/v1`, `harness_move`, `ordered_hook_phases`, `hook_plan_id`, `hook_structured`, `hooks_at_acceptance`, `pre_user_replace`, `service_tier` |
 | `delivery_order_modes` | `tool_result`, `turn_system_cleared`, `steer`, `idle_start` (`turn_system` in place of `turn_system_cleared` only with `runner::TURN_SYSTEM_CLEARED` off; see Sends and runs) | the same |
 | `service_tiers` | `openai.chatgpt_responses`: `fast`, `ultrafast`; served level `unknown` | the same |
 | `max_bytes` | default 1 MiB, maximum 3 MiB | the same |
@@ -59,7 +59,7 @@ and the freeze answer name those that a chat's own files need. They leave the na
 the files can't be read just now, and Agent Coordination then offers no move to another
 runner. `exports` and
 `imports` then name OpenCode 2, Claude Code, Pi and Antigravity
-([both answers as recorded](../crates/thalamus-harness-module/test-vectors/thalamus-sealed-history-describe-v5.1/)).
+([both answers as recorded](../crates/thalamus-harness-module/test-vectors/thalamus-sealed-history-describe-v5.2/)).
 It lists `harness_move.freeze`, `harness_move.export`,
 `harness_move.import`, `harness_move.abort`, `harness_move.package_page`,
 `harness_move.media_page`, `harness_move.release_package`, `sealed_history.leave`,
@@ -119,7 +119,9 @@ run's status, result and tool calls, and its subscription; any other module is r
 `session_capabilities_from`, `retention` and `session_retention` are as above. Its
 `extensions` are `["harness.host_start"]`, which with `session.adopt` starts a head moved
 here. Its `step_events` and `fork_idle_s` are as above. Its `step_hooks` are
-`["pre_tool", "post_tool"]`: it doesn't declare `pre_user`. It declares `ordered_hook_phases`.
+`["pre_user", "pre_tool", "post_tool"]`, and it declares `ordered_hook_phases`,
+`hook_plan_id`, `hook_structured`, `hooks_at_acceptance` and `pre_user_replace`. The
+`pre_user` hooks run on every message, also on one that goes into a running turn.
 
 These work as on the other hosts, with what is particular to Antigravity:
 
@@ -540,7 +542,9 @@ A plan has the shape core's `PlanSpec` produces: `tool_items`, `system_text_item
    of `pre_tool` the phases `mutate` and `validate`. Any other hook or phase, and `ops` on
    `pre_tool`, are refused with the member's place in `plan.step_transform_items`. The
    user's grants are read from `plan.user_grants` and nowhere else; a malformed list is
-   refused `invalid_params` naming that member;
+   refused `invalid_params` naming that member. The runner takes a grant as it stands and
+   doesn't ask the user about it. Of `pre_user`, only a provider with a grant and the plan's
+   compaction provider may name `replace`;
 5. refuses a `compaction_item` unless the host renders each step from a compaction view.
 
 The frozen tools are the session's whole tool surface: the host's built-in tools are
@@ -758,8 +762,9 @@ there is one, and otherwise places the note according to the provider's message-
   roll back only to a build with llm-runner 0.8.29's decoders or later. With the switch
   off, these hosts declare `turn_system` in its place, and a send naming
   `turn_system_cleared` before a declared mode is admitted and stored without that name.
-- **Hooks.** The plan's `pre_user` hooks run in plan order on every prompt the runner
-  writes, and on every message a person types into the host, before it is stored.
+- **Hooks.** The plan's `pre_user` hooks run on every prompt the runner writes, and on
+  every message a person types into the host, before it is stored; see
+  [Hooks on a message](#hooks-on-a-message).
   Its `pre_tool` hooks run on every call of a plan tool; see
   [Checks before a tool call](#checks-before-a-tool-call). Its `post_tool` hooks run on
   every result of a plan tool; see [Hooks on a tool's result](#hooks-on-a-tools-result).
@@ -2575,6 +2580,66 @@ The observations below that explicitly name 2.1.318 were made on that earlier re
   `blocking_limit`), and that synthetic answer never reads as the model's. The kit's
   `media_descriptors_frame_budget` ends this way on Claude Code: its step carries 4.4 MB of
   tool arguments, so its second turn is never asked.
+
+## Which plan's hooks count (`hooks_at_acceptance`)
+
+A person decides for each module what it may do with a chat, and can take it back at any
+time. So hooks don't wait for the rest of a plan change:
+
+- **A new message and a new run** go by the latest accepted plan, from the moment
+  `session.refresh` is answered. Its tools and system text may still wait for a point at
+  which the prompt is built anew.
+- **In a run that is going on**, what the person takes away counts at the next hook call, and
+  what they add counts from the next run. A hook is asked only if the plan that the run
+  started with and the latest accepted plan both have it. The same holds for each operation,
+  for reading structured data and for each grant. A run can last for hours, and it stays so
+  after a restart of the module.
+- An answer to a hook call that was already out still counts, and a message whose hooks have
+  run isn't given to them again.
+
+Every hook call names the plan whose tools and system text the model sees in `plan_id`
+(`hook_plan_id`). The time that a harness waits for a tool includes the budgets of the hooks
+that count now. This changes nothing in the tool definitions that the model gets.
+
+## Hooks on a message
+
+A plan can name a step-transform provider for the hook `pre_user`. It is asked about each
+message to the session before anything of the message is written: neither this module nor the
+harness stores or shows it earlier. That holds for a message that starts a run, for one that
+joins a running one, and for one that waits. It works the same on all four harnesses.
+
+- **What a hook may do.** It may add text before or after the message (`prepend`, `append`).
+  With an entry `{module, hook: "pre_user"}` in `plan.user_grants` it may also `replace` the
+  text, for example to take out a password (`pre_user_replace`). A hook with an empty `ops`
+  list only reads.
+- **Order.** Providers with that grant are asked first, then all others, the compaction
+  provider among them. Within each group the plan's order counts. So everybody without the
+  grant sees only what a granted provider left.
+- **A hook that gives no usable answer** in time, fails, or answers what it may not. With
+  `on_unavailable: "pass"` the message goes on without it. With `"refuse"` the send is refused
+  `pre_user_unavailable`, naming the provider, and nothing of the message is kept.
+- **What a person sees.** The message shows the new text. When a granted provider replaced
+  something in it, `changed_by` names each such module, in the order in which they did it, so
+  that an app can say who changed the message. It stands beside the message in `session.read`
+  and in both forms of `session.history`, in the live stream, in each entry of `joined_sends`
+  when several messages were sent as one, and in the `facts` of a move package, where an
+  importer built with llm-runner before 0.10.72 refuses it. A package has it only when a
+  message was changed. The compaction provider is never named.
+  A summarized message that the runner has sealed doesn't say it any more after the chat
+  switched its harness, because the sealed files can't hold it yet; its text stays the new one.
+- **Nothing is kept from before.** The runner holds the text from before in memory only while
+  the granted providers answer. No store, page, event, receipt, refusal or log line has it, and
+  the module doesn't serve it as an original. Of the send as it came, only digests are kept.
+  They tell whether a repeated `send_id` says the same; a repeated send isn't given to a hook
+  again. Two copies are not covered: the app or module that sent the message keeps what it sent,
+  and a provider can keep what it was asked about.
+- **Typed messages.** OpenCode and Pi also ask the hooks about a message typed into their own
+  window. What a provider replaces there is replaced everywhere, but such a message has no
+  `changed_by`; one line in the module's log names the provider, the session and the message.
+
+Samples of a changed message on each harness:
+[`thalamus-changed-by-v1`](../crates/thalamus-harness-module/test-vectors/thalamus-changed-by-v1/).
+
 ## Checks before a tool call
 
 A plan can name a step-transform provider for the hook `pre_tool`. It is asked about each
@@ -2627,8 +2692,15 @@ tools.
 
 - **The whole text first, then the cut.** A hook gets all of the result's text, and the runner
   cuts what the hooks left to [the limits for the model](#sends-and-runs). Several hooks
-  run in plan order, each on what the one before left. Pictures and other parts stay as they
-  are. A result without any text asks nobody.
+  run one after another, each on what the one before left: in plan order, but those whose
+  grant covers the tool last, so that nobody adds something behind them. Pictures stay as
+  they are. A result without any text is only for hooks that read its data.
+- **Structured data** (`hook_structured`). Many tools answer a second time in
+  `structuredContent`, for programs. A subscription with `reads_structured: true` gets that
+  data as `structured`, and with the grant it may replace or remove it
+  (`replace_structured`). The model never gets the data. Data that has no room beside the text
+  in the largest hook call is left out of the request and of the result, and the request says
+  so (`structured_omitted`). A hook that doesn't read the data isn't told about it.
 - **What a hook adds** is not counted and never cut. It stands before or after what the cut
   leaves of its block, and the runner's note comes last. What a `replace` puts in is the
   block's text: it is counted and can be cut, together with what earlier hooks had added to
@@ -2655,9 +2727,10 @@ tools.
   | A refusal | `post_tool_unavailable: <provider>; the tool answered with an error, and the error's text was withheld` |
 
 - **Nothing is kept from before the hooks.** While a hook is asked, the result is in memory
-  only, and no reader sees it. After a `replace` every other member of the result is left out
-  of what is stored, except `isError`, `errorCode`, `held` and `output_refs`: the same text
-  could stand in `structuredContent`. The call's record names who changed the result or
+  only, and no reader sees it. After a `replace` everything else that could repeat the
+  replaced text is left out of what is stored: only `isError`, `errorCode`, the `reason` and
+  `yielded` of `held`, and the pictures without their descriptions stay. `structuredContent`
+  stays only when the hook that replaced text was given it. The call's record names who changed the result or
   missed it, without any text, and nothing serves it. Two copies are not covered: what the
   tool's provider keeps itself, and the live output of a running command.
 - **Late results.** A result on a provider's late-results feed whose call has such hooks is
@@ -2668,7 +2741,8 @@ tools.
 - **A restart while a hook is out.** The next instance asks the tool's provider for the result
   again and asks the hook again. When the provider kept nothing, the call ends
   `outcome_unknown` and is not run again, except for a read-only tool, as after any lost
-  reply. The hooks are those of the plan the call was sent under.
+  reply. The hooks are those that the call's run started with, without any that was taken away
+  since.
 - **Time.** A hook gets its `budget_ms`, at most 30 seconds. As with `pre_tool`, the budgets
   are added to every limit a harness is given for the call, so no plan is refused for them.
 - **Stop.** A call whose run is stopped while a hook is out ends as a stopped call.

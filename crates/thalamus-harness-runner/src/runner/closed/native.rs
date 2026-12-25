@@ -8,7 +8,7 @@ use serde_json::{json, Map};
 use super::{
     before, message_refusal, numbering_checked, read_facts, still_filling, ClosedHistory,
     ClosedMessage, ClosedWork, LaterResult, NeutralMessage, Refusal, ResultForm, ResultPlace,
-    Runner, SessionRecord, Value,
+    Runner, SessionRecord, Value, NOT_SEALED_YET,
 };
 use crate::runner::{
     call_identity::{index_of, CallKeys},
@@ -375,6 +375,9 @@ impl<'a> Rows<'a> {
             }
             None => Default::default(),
         };
+        if self.purpose == Purpose::Sealed {
+            facts.retain(|name, _| !NOT_SEALED_YET.contains(&name.as_str()));
+        }
         told_by_facts(&mut entry, &mut facts);
         let reasoning = reasoning_beside(harness, raw, &entry, &mut facts)
             .ok_or_else(|| refuse("the reasoning beside the message can't be placed"))?;

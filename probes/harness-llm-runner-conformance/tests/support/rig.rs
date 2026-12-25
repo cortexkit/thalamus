@@ -1,7 +1,7 @@
 pub use super::crash::private_dir;
 use super::host::Host;
 use super::model::tag_read_case;
-use super::{claude_code, crash, model, native, route, tool_result_cut};
+use super::{claude_code, crash, model, native, route, step_hooks, tool_result_cut};
 #[path = "captures.rs"]
 mod capture;
 #[path = "shown.rs"]
@@ -549,6 +549,7 @@ pub struct Subject {
     shutdown_failures: Arc<Mutex<Vec<String>>>,
     current_case: Arc<Mutex<String>>,
     cut_reads: Arc<Mutex<tool_result_cut::Reads>>,
+    step_hooks: step_hooks::StepHooks,
     /// The folder the cleared-note auth stand-in reads its routes from
     /// ([`model::ClearedRoutes`]), when the run opts into the cleared-ride cases.
     cleared_routes: Option<tempfile::TempDir>,
@@ -879,6 +880,7 @@ impl Subject {
             shutdown_failures: Default::default(),
             current_case: Default::default(),
             cut_reads: Default::default(),
+            step_hooks: Default::default(),
             cleared_routes,
         }
     }
@@ -1710,6 +1712,7 @@ impl LlmRunnerSubject for Subject {
         let mut declared = advertised_host(self.host);
         if tool_result_cut::enabled() {
             declared.insert(Capability::ToolResultCut);
+            declared.insert(Capability::ToolResultHooksFirst);
         }
         if self.host_error_limit().is_some() {
             declared.insert(Capability::ToolResultHostLimit);
@@ -2435,6 +2438,7 @@ impl LlmRunnerSubject for Subject {
                 fields["plan"]["senders"] =
                     json!([{"module": PERSON_SENDER, "idle_start": true, "person": true}]);
             }
+            self.step_hooks.add_to(session, &mut fields["plan"]);
             // The final allowed step refuses ordinary tools through the runner's
             // own pre-dispatch gate while retaining their denied display entries.
             if self
@@ -3257,7 +3261,8 @@ impl LlmRunnerSubject for Subject {
         match outcome {
             ScriptedToolOutcome::ProviderError { .. }
             | ScriptedToolOutcome::CutOff
-            | ScriptedToolOutcome::LegacyErrorResult { .. } => {}
+            | ScriptedToolOutcome::LegacyErrorResult { .. }
+            | ScriptedToolOutcome::ToolResultV1 { .. } => {}
             ScriptedToolOutcome::ErrorResult { .. } => {
                 return Err(error(
                     "the adapter cannot script a negotiated tool-result/v1 error reply",
@@ -3270,6 +3275,32 @@ impl LlmRunnerSubject for Subject {
             outcome,
         );
         Ok(())
+    }
+    async fn install_step_hooks(
+        &self,
+        session: &str,
+        providers: &[cortexkit_role_llm_runner_conformance::ScriptedHookProvider],
+    ) -> Result<bool, HarnessError> {
+        let root = self.captures.lock().unwrap().root_for(session)?;
+        self.step_hooks.install(root, session, providers).await
+    }
+    fn step_hooks_refresh_plan(
+        &self,
+        session: &str,
+    ) -> Option<cortexkit_role_llm_runner_conformance::HookRefreshPlan> {
+        let state = self.model.shared.0.lock().unwrap();
+        let first = state.plans.get(session).cloned();
+        drop(state);
+        self.step_hooks.refresh_plan(session, first)
+    }
+    async fn stored_tool_result(
+        &self,
+        _handle: &Instance,
+        session: &str,
+        tool_call_id: &str,
+    ) -> Result<Option<cortexkit_role_llm_runner_conformance::StoredToolResult>, HarnessError> {
+        self.step_hooks
+            .stored_result(session, self.host, tool_call_id)
     }
     async fn await_tool_call(&self, arguments: &Value) -> Result<(), HarnessError> {
         tokio::time::timeout(Duration::from_secs(60), async {

@@ -266,6 +266,10 @@ pub struct ChangeState {
     /// generation is pending now. Absent before any note is delivered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub noted: Option<super::plan_notes::NotedSurface>,
+    /// The hooks of earlier plan generations that live runs started with
+    /// (`step_transform::in_force`). Empty unless a plan was accepted during a run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run_hooks: Vec<super::step_transform::in_force::HookGeneration>,
     /// Indices of lost notes already covered by a later delivery.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replayed_notes: Vec<usize>,
@@ -321,7 +325,11 @@ pub struct PendingPlan {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub step_items: Vec<super::step_transform::StepItem>,
     /// The new plan's user grants.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "super::step_transform::stored_grants"
+    )]
     pub user_grants: Vec<cortexkit_role_step_transform_provider::grant::UserGrant>,
     /// Whether applying it changes the tool surface or its registrations.
     pub tools_changed: bool,
@@ -500,7 +508,6 @@ fn install_offer(session: &SessionRecord, pending: &PendingPlan) -> Value {
     let mut offer = session.clone();
     offer.baseline.applied_generation = pending.generation;
     offer.launch.bootstrap.make_mut().system = pending.system.as_deref().cloned();
-    offer.step_items.clone_from(&pending.step_items);
     if let Some(definitions) = &pending.tool_definitions {
         offer
             .frozen
@@ -529,7 +536,7 @@ pub(crate) fn surface(session: &SessionRecord) -> Value {
         "system_text": session.launch.bootstrap.system,
         "tools": tools,
     });
-    super::pre_tool::note_waits(&session.step_items, &mut surface);
+    session.note_hook_waits(&mut surface);
     surface
 }
 
@@ -1365,6 +1372,7 @@ impl Runner {
             run_in_progress,
             applies_from_next_run,
         ));
+        session.keep_run_hooks(&self.live_hook_generations(&session_ref)?);
         session.baseline.accepted_generation = request.generation;
         session.baseline.pending = Some(PendingChange {
             generation: request.generation,
@@ -1533,6 +1541,7 @@ impl Runner {
             !self.quiescent(session_ref),
             ready(&session, &pending),
         ));
+        session.keep_run_hooks(&self.live_hook_generations(session_ref)?);
         session.baseline.accepted_generation = request.generation;
         session.baseline.pending = Some(state);
         if read.change.pending.is_none() {

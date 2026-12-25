@@ -86,6 +86,14 @@ fn pass() -> Option<Value> {
     Some(json!({"answer": "pass"}))
 }
 
+/// A plan with `items` as the latest accepted one.
+fn accepted(items: &[StepItem]) -> HookSet {
+    HookSet {
+        items: items.to_vec(),
+        grants: Vec::new(),
+    }
+}
+
 async fn run(items: &[StepItem], providers: &Providers, schema: Option<&Value>) -> Checked {
     let call = Asked {
         step_id: "msg_a",
@@ -95,8 +103,14 @@ async fn run(items: &[StepItem], providers: &Providers, schema: Option<&Value>) 
         schema,
     };
     let route = providers.route();
-    check(
+    let accepted = || Some(accepted(items));
+    let hooks = Planned {
         items,
+        plan_id: Some("plan-1"),
+        accepted,
+    };
+    check(
+        hooks,
         "ses_1",
         route,
         &Default::default(),
@@ -154,7 +168,7 @@ async fn rewrites_run_first_each_on_the_last_ones_result_and_guards_see_the_fina
         request,
         json!({"hook": "pre_tool", "preset": "strict", "params": {"level": 2},
             "step_id": "msg_a", "phase": "mutate", "tool": "write", "tool_call_id": "call_1",
-            "call_key": "msg_a/call_1", "input": {"path": "a"}})
+            "call_key": "msg_a/call_1", "input": {"path": "a"}, "plan_id": "plan-1"})
     );
 }
 

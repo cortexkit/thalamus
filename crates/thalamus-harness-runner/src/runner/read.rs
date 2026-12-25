@@ -1033,6 +1033,7 @@ pub(super) struct Beside {
     host_frames: Vec<cortexkit_role_llm_runner::attribution::HostFrame>,
     joined_sends: Vec<cortexkit_role_llm_runner::read::JoinedSend>,
     live_id: Option<String>,
+    changed_by: Vec<String>,
 }
 
 pub(super) fn claude_denied(call: &crate::bridge::shim_v4::ToolCallFacts) -> bool {
@@ -1078,6 +1079,10 @@ pub(super) struct Entry<'a> {
     /// `notice_keep`), served beside `notice` wherever it is.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub keep: bool,
+    /// The modules that the user allowed to replace text of the message and that did (llm-runner
+    /// §11.2). Every read names them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub changed_by: Vec<String>,
     /// The sends that rode this message's tool results, served only when the read asks
     /// for display facts.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -2254,6 +2259,7 @@ impl Runner {
                 speaks_for: beside.speaks_for,
                 notice: beside.notice,
                 keep: beside.keep,
+                changed_by: beside.changed_by,
                 notices: beside.notices,
                 tool_times: display_tool_times(beside.tool_times, &beside.cut_calls),
                 host_parts: beside.host_parts,
@@ -2900,6 +2906,12 @@ impl Runner {
             beside.speaks_for = facts.marks.speaks_for;
             beside.notice = facts.marks.notice;
             beside.keep = facts.marks.keep;
+            beside.changed_by = facts.changed_by;
+        } else if session.changed_messages && (role == "user" || steer.is_some()) {
+            let facts = self
+                .store
+                .snapshot(session_ref, |tx| tx.message_send_facts(mid))?;
+            beside.changed_by = facts.changed_by;
         }
         if !options.display_facts {
             return Ok(beside);
@@ -3309,6 +3321,7 @@ impl Runner {
             speaks_for: beside.speaks_for,
             notice: beside.notice,
             keep: beside.keep,
+            changed_by: beside.changed_by,
             notices: beside.notices,
             tool_times: display_tool_times(beside.tool_times, &beside.cut_calls),
             host_parts: beside.host_parts,

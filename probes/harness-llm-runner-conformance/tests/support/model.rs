@@ -1350,6 +1350,9 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
                         json!({(LEGACY_ERROR_RESULT):body})
                     }
                     ScriptedToolOutcome::CutOff => json!({"cut_off":true}),
+                    ScriptedToolOutcome::ToolResultV1 { body } => {
+                        json!({"conformance_mcp_result":body})
+                    }
                     _ => unreachable!("unsupported scripted tool outcome"),
                 };
                 drop(state);

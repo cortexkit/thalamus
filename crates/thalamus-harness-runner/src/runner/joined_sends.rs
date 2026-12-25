@@ -97,7 +97,7 @@ impl Runner {
                 .store
                 .snapshot(reference, |tx| tx.message_send_deliveries(mid))?;
             let joined = of_joined_text(message, &sends);
-            return Ok((sends.into_iter().next().unwrap_or_default(), joined));
+            return Ok((SendFacts::of_message(sends).unwrap_or_default(), joined));
         }
         let facts = self
             .store

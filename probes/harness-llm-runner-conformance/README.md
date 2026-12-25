@@ -112,6 +112,21 @@ prefix, `tests/support/shown.rs`). A part no request has shown yet, such as a ru
 final reply, takes its number from `session.entries`, read over a route the daemon
 attests as `conformance-compaction`, as the session's compaction provider would read it.
 
+## Hooks that a person allows and takes back
+
+The `pre_user_replace_`, `post_tool_replace_`, `hooks_at_acceptance_` and `hook_structured_`
+cases put scripted step-transform providers into a session's plan. The kit makes their module
+ids up while a case runs, so each provider connects to the daemon by itself, as a module that
+the daemon doesn't start (`tests/support/step_hooks.rs`). `pre_user_replace_picture` is N/A:
+the adapter has no way to bring in a message with a picture between two texts, because
+`session.send` can't carry one. `pre_user_replace_restart` is N/A, too, because the adapter
+has no way to kill the module while a hook is out. Run the cases with:
+
+```sh
+KIT_CASES_MAX=25 KIT_CASES=pre_user_replace_everywhere,pre_user_replace_queued,pre_user_replace_steer,pre_user_replace_restart,pre_user_replace_reduction_owner,pre_user_replace_ungranted_plan,pre_user_replace_ungranted_answer,pre_user_replace_picture,post_tool_replace_asked_last,hooks_at_acceptance_removed,hooks_at_acceptance_added,hooks_at_acceptance_run_removed,hooks_at_acceptance_run_added,hooks_at_acceptance_run_grant_removed,hooks_at_acceptance_run_ops_narrowed,hooks_at_acceptance_run_tools_narrowed,hook_structured_replaced,hook_structured_not_asked_for,hook_structured_array_refused,hook_structured_null_refused \
+  probes/harness-llm-runner-conformance/filtered-kit.sh
+```
+
 ## Output bounds and cut tool arguments
 
 To check that cut tool arguments never run and output caps end the step

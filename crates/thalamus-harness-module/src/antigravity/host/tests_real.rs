@@ -25,6 +25,7 @@ mod installed;
 mod kept_steps;
 mod long_history;
 mod made_up_turn;
+mod message_hooks;
 mod neighbouring_steps;
 mod notes;
 mod ordered_feed;

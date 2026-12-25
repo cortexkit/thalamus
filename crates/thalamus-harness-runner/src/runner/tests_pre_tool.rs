@@ -217,6 +217,14 @@ fn mutate() -> Value {
     json!({"answer": "mutate", "input": rewritten(), "note": "uses the trash"})
 }
 
+/// The request for another call of the same step.
+pub(super) fn call(number: u32) -> Value {
+    let mut request = written();
+    request["call_id"] = json!(format!("call_{number}"));
+    request["call_key"] = json!(format!("msg_a/call_{number}"));
+    request
+}
+
 /// The arguments of every call in `page`, wherever its form keeps them.
 fn arguments_in(page: &Value, found: &mut Vec<Value>) {
     match page {

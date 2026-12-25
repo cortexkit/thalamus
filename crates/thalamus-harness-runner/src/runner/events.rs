@@ -1564,6 +1564,7 @@ impl Runner {
                         effort_change_cache: None,
                         // Provisional like the stamp: landing fixes it as the run starts.
                         cache: super::cache_policy::of_frozen(&session.frozen),
+                        hook_generation: session.hook_generation(),
                         catalog: self.run_catalog_period(&session),
                     });
                     changed_runs.insert(send.run_id.clone());
@@ -2693,6 +2694,7 @@ impl Runner {
                             // So is its cache policy: a refresh accepted since the send
                             // reaches this run, and none accepted from now on does.
                             run.cache = super::cache_policy::of_frozen(&session.frozen);
+                            run.hook_generation = session.hook_generation();
                             changed_runs.insert(run.run_id.clone());
                             events.push(run.started_event());
                         }
@@ -3733,6 +3735,7 @@ impl Runner {
                 model: send.model.clone(),
                 effort_change_cache: None,
                 cache: super::cache_policy::of_frozen(&session.frozen),
+                hook_generation: session.hook_generation(),
                 catalog: self.run_catalog_period(&session),
             });
             changed_runs.insert(send.run_id.clone());
@@ -4726,6 +4729,7 @@ pub(super) fn pending_ordered_run(
         model: send.model.clone(),
         effort_change_cache: None,
         cache: super::cache_policy::of_frozen(&session.frozen),
+        hook_generation: session.hook_generation(),
         catalog,
     }
 }

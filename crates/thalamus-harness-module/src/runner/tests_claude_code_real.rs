@@ -45,6 +45,7 @@ mod length_refusal;
 mod limits;
 mod live;
 mod media;
+mod message_hooks;
 mod mid_run_apply;
 mod mid_turn;
 mod mid_turn_samples;

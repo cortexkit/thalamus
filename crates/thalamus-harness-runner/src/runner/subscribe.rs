@@ -614,6 +614,7 @@ impl Runner {
             ]));
         };
         let session_harness = session.as_ref().map(|session| session.harness.clone());
+        let changed_messages = session.as_ref().is_some_and(|s| s.changed_messages);
         let keys = session.as_ref().map_or_else(Default::default, |session| {
             super::call_identity::CallKeys::new(
                 session.session.clone(),
@@ -631,7 +632,26 @@ impl Runner {
             events: store::decode_event_rows(rows)?,
             harness: session_harness.unwrap_or_default(),
             keys,
+            changed_messages,
         }))
+    }
+
+    /// Say on the start or the finish of a stored message which modules replaced text of it.
+    fn name_who_changed(&self, session_ref: &str, event: &mut Value) -> Result<(), Error> {
+        let of_message = matches!(
+            event["type"].as_str(),
+            Some("message_started" | "message_finished")
+        );
+        let Some(mid) = event["mid"].as_str().filter(|_| of_message) else {
+            return Ok(());
+        };
+        let facts = self
+            .store
+            .snapshot(session_ref, |tx| tx.message_send_facts(mid))?;
+        if !facts.changed_by.is_empty() {
+            event["changed_by"] = json!(facts.changed_by);
+        }
+        Ok(())
     }
 
     /// One page's frames from its events and the calls of its tool events (`tools`, read
@@ -647,6 +667,7 @@ impl Runner {
             events,
             harness,
             keys,
+            changed_messages,
         } = page;
         let mut result = Vec::new();
         let tool_versions = self.tool_versions_on(&harness);
@@ -741,6 +762,10 @@ impl Runner {
                 if !typed.is_null() {
                     event["event"] = typed;
                 }
+            }
+            // Looked up as the event goes out, so a replay says the same as the first time.
+            if changed_messages {
+                self.name_who_changed(&subscription.session_ref, &mut event["event"])?;
             }
             event["kind"] = json!(kinds::CONTROL);
             event["cursor"] = Value::Object(cursor.to_head());
@@ -1755,6 +1780,9 @@ struct SessionGlance {
     session: String,
     #[serde(default)]
     imported_calls: Vec<super::call_identity::ImportedCalls>,
+    /// [`SessionRecord::changed_messages`].
+    #[serde(default)]
+    changed_messages: bool,
     content: Option<store::harness_content::ContentLocator>,
 }
 
@@ -1829,6 +1857,7 @@ struct EventPage {
     events: Vec<(Cursor, Value)>,
     harness: String,
     keys: super::call_identity::CallKeys,
+    changed_messages: bool,
 }
 
 /// The first half of reading the calls of the tool events in `events` ([`tool_sources`]),

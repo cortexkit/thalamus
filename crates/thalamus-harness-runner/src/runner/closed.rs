@@ -731,6 +731,13 @@ const LEFT_OUT_FACTS: [(&str, &str); 9] = [
     ),
 ];
 
+/// Members that a message in use keeps and that a sealed file can't hold yet. The files' rows
+/// come from the converter that this module shares with Model Runner. It refuses a whole message
+/// for a fact that it doesn't know, and a chat with such a message could never be sealed, and so
+/// not switch its harness. Take a member off this list when `broca-neutral`, the converter, is
+/// raised to a version that stores it.
+const NOT_SEALED_YET: &[&str] = &["changed_by"];
+
 fn read_facts(mut row: Map<String, Value>) -> Map<String, Value> {
     for (name, _) in LEFT_OUT_FACTS {
         row.remove(name);

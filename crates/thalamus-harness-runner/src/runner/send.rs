@@ -1,6 +1,7 @@
 //! `session.send` (admission and the three delivery modes), `session.adopt`,
 //! `session.retract` and `run.cancel`.
 use super::record_patch::RecordPatch;
+use super::step_transform::pre_user::Prompt;
 use super::*;
 
 #[cfg(any(test, feature = "test-seams"))]
@@ -1525,12 +1526,12 @@ impl Runner {
                 record = None;
             }
         }
-        // An existing session's prompt passes its admitted hooks before the send is
+        // An existing session's prompt passes the hooks of its latest accepted plan before the send is
         // written. A creating send does the same in admission, once its plan is known.
         // A retried send was answered from its record above.
         super::send_clock::mark("checks");
         let prompt = match &record {
-            Some(session) if !session.step_items.is_empty() => {
+            Some(session) if !session.accepted_items().is_empty() => {
                 self.session_io_host(
                     &session_ref,
                     &mut _guard,
@@ -1538,7 +1539,7 @@ impl Runner {
                 )
                 .await??
             }
-            _ => prompt,
+            _ => prompt.into(),
         };
         super::send_clock::mark("hook");
         match record {
@@ -1863,7 +1864,7 @@ impl Runner {
         binding: &'a Binding,
         session_ref: &'a str,
         object: Map<String, Value>,
-        prompt: String,
+        prompt: Prompt,
         send_id: String,
         delivery: String,
         retention: Option<u64>,
@@ -1895,7 +1896,7 @@ impl Runner {
         binding: &Binding,
         session_ref: &str,
         object: Map<String, Value>,
-        prompt: String,
+        prompt: Prompt,
         send_id: String,
         delivery: String,
         retention: Option<u64>,
@@ -2657,6 +2658,7 @@ impl Runner {
             stopped_message_ids: Default::default(),
             // Set by the store when it writes a new record (`Tx::put_session`).
             serves_server_fallback: false,
+            changed_messages: false,
         };
         if head.is_some() {
             // Until the record is written, a refusal undoes the launch, so a refused start
@@ -2782,7 +2784,7 @@ impl Runner {
                 .session_io_host(
                     session_ref,
                     guard,
-                    self.pre_user_prompt(&session, prompt, Some(delivery.as_str())),
+                    self.pre_user_prompt(&session, prompt.text, Some(delivery.as_str())),
                 )
                 .await
                 .map_err(Refusal::from)
@@ -2840,7 +2842,7 @@ impl Runner {
         session_ref: &'a str,
         session: SessionRecord,
         object: Map<String, Value>,
-        prompt: String,
+        prompt: Prompt,
         send_id: String,
         delivery: String,
         retention: Option<u64>,
@@ -2944,7 +2946,7 @@ impl Runner {
         session_ref: &str,
         mut session: SessionRecord,
         object: Map<String, Value>,
-        prompt: String,
+        prompt: Prompt,
         send_id: String,
         delivery: String,
         retention: Option<u64>,
@@ -3051,7 +3053,7 @@ impl Runner {
         &'a self,
         session_ref: &'a str,
         session: SessionRecord,
-        prompt: String,
+        prompt: Prompt,
         send_id: String,
         delivery: String,
         fields: BTreeMap<String, String>,
@@ -3274,7 +3276,7 @@ impl Runner {
         &self,
         session_ref: &str,
         mut session: SessionRecord,
-        prompt: String,
+        prompt: Prompt,
         send_id: String,
         delivery: String,
         fields: BTreeMap<String, String>,
@@ -3546,6 +3548,7 @@ impl Runner {
         } else {
             None
         };
+        session.changed_messages |= !prompt.changed_by.is_empty();
         let send = SendRecord {
             directives: directives.clone(),
             send_id: send_id.clone(),
@@ -3563,7 +3566,8 @@ impl Runner {
             reconcile_deadline_ms: None,
             host_wait: None,
             send_awaits: None,
-            prompt: Some(prompt.clone()),
+            prompt: Some(prompt.text.clone()),
+            changed_by: prompt.changed_by.clone(),
             client_message_id,
             route_decision_id: route_decision_id.clone(),
             requested_tier: tier,
@@ -3719,6 +3723,7 @@ impl Runner {
                         effort_change_cache: None,
                         // The run never starts.
                         cache: None,
+                        hook_generation: None,
                         catalog: None,
                     },
                 )?;
@@ -3772,6 +3777,7 @@ impl Runner {
                         effort_change_cache: None,
                         // Provisional like the stamp: landing fixes it as the run starts.
                         cache: super::cache_policy::of_frozen(&session.frozen),
+                        hook_generation: session.hook_generation(),
                         catalog: self.run_catalog_period(session),
                     },
                 )?;
@@ -3905,7 +3911,7 @@ impl Runner {
             self.interrupt_host(session_ref, guard, &session).await?;
         }
         if let Some(request) = (starts_now && decision_ready && interrupt_ready)
-            .then(|| self.delivery_request(&session, &send, &prompt))
+            .then(|| self.delivery_request(&session, &send, &prompt.text))
             .flatten()
         {
             // A delivery refusal is not a send refusal: the send is durable and its
@@ -4309,7 +4315,7 @@ impl Runner {
             binding,
             &session_ref,
             object,
-            String::new(),
+            Prompt::default(),
             send_id.clone(),
             String::new(),
             None,

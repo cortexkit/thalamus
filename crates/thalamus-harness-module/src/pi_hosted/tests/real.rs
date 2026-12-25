@@ -16,6 +16,7 @@ mod delivery_groups;
 mod host_unavailable;
 mod live_join;
 mod media_only;
+mod message_hooks;
 mod on_demand;
 mod on_demand_restart;
 mod ordered_pace;
