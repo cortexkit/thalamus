@@ -351,6 +351,7 @@ async fn check_round_trip(kind: Kind, snapshot: bool, count: usize) {
         pi_paths: None,
         billing_cut: None,
         closed_chat: None,
+        previous: None,
     };
     let native_path = temp.path().join("host");
     let server = Arc::new(PagedServer {

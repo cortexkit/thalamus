@@ -1333,6 +1333,7 @@ mod daemon_features;
 pub(crate) mod disabled_hosts;
 mod gateway_hosts;
 mod registration;
+mod scope_describe;
 pub(crate) mod start_hold;
 mod stream_services;
 #[cfg(feature = "test-support")]
@@ -1490,6 +1491,7 @@ async fn run_inner(
         management.clone(),
         drain.clone(),
         serving.clone(),
+        &signal.scopes,
         #[cfg(not(windows))]
         signal.clone(),
         registered_channel,

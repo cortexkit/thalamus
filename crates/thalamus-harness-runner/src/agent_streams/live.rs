@@ -470,6 +470,59 @@ mod tests {
         }
     }
 
+    /// Engram's own recording of what it answers about a chat's stream.
+    #[test]
+    fn engrams_recorded_status_answers_are_read_as_what_they_say() {
+        use crate::agent_streams::door::{Place, Status};
+        let samples: serde_json::Map<String, Value> = serde_json::from_str(include_str!(
+            "../../test-vectors/engram-session-status-v1/samples.json"
+        ))
+        .unwrap();
+        let mut read = Vec::new();
+        for (name, sample) in &samples {
+            let mut frame = sample["reply"].clone();
+            if let Some(error) = sample.get("error") {
+                frame = json!({ "error": error });
+            }
+            let method = sample["method"].as_str().unwrap();
+            assert_eq!(method, "session.status", "{name}");
+            let status: Result<Status, _> = reply_result(method, frame.to_string().as_bytes())
+                .map(|result| serde_json::from_value(result).unwrap());
+            read.push((
+                name.as_str(),
+                status
+                    .map(|it| (it.place, it.in_use, it.computer_name))
+                    .map_err(|error| error.code),
+            ));
+        }
+        let place =
+            |place, in_use, name: Option<&str>| Ok((place, in_use, name.map(str::to_owned)));
+        assert_eq!(
+            read,
+            [
+                (
+                    "another_computer",
+                    place(Place::AnotherComputer, false, Some("Studio"))
+                ),
+                (
+                    "another_computer_in_use",
+                    place(Place::AnotherComputer, true, Some("Studio"))
+                ),
+                (
+                    "another_computer_without_name",
+                    place(Place::AnotherComputer, false, None)
+                ),
+                ("backup_off", place(Place::None, false, None)),
+                ("cloud_unreachable", Err("unavailable".to_owned())),
+                ("free", place(Place::Free, false, None)),
+                ("free_in_use", place(Place::Free, true, None)),
+                ("moved_away", place(Place::MovedAway, false, None)),
+                ("none", place(Place::None, false, None)),
+                ("this_computer", place(Place::ThisComputer, false, None)),
+            ]
+        );
+    }
+
     #[test]
     fn a_reply_error_member_keeps_engrams_code_and_detail() {
         let refused = reply_result(

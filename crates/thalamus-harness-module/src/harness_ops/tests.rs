@@ -711,19 +711,23 @@ async fn a_data_folder_behind_a_link_is_read_like_any_other() {
 #[tokio::test]
 async fn a_program_from_the_persons_terminal_is_found_and_stays_found() {
     let mut rig = Rig::searching(decisions::listed("2.1.10", 1, json!({})), &["bin"]);
-    let claude = rig.script("versions/v24/bin/claude", "echo '2.1.10 (Claude Code)'");
+    let claude = rig.script("versions/v24/bin/claude.exe", "echo '2.1.10 (Claude Code)'");
     let terminal = claude.parent().unwrap().canonicalize().unwrap();
     let shell = rig.script(
         "shell",
         &format!("export PATH='{}'\neval \"$4\"", terminal.display()),
     );
-    Arc::get_mut(&mut rig.reader).unwrap().login.shells = Some(vec![shell]);
+    let reader = Arc::get_mut(&mut rig.reader).unwrap();
+    reader.login.shells = Some(vec![shell]);
+    // With Windows's file names the usual folders of the computer that runs this test aren't
+    // searched. Some of them have a Claude Code.
+    reader.search.as_mut().unwrap().platform = SearchPlatform::Windows;
 
     // Without asking, as the doctor looks.
     assert!(!rig.reader.any_copy(DiscoverableHarness::ClaudeCode));
     let row = serde_json::to_value(rig.reader.read().await.unwrap()).unwrap();
     let row = &row["harnesses"][0];
-    let claude = terminal.join("claude");
+    let claude = terminal.join("claude.exe");
     assert_eq!(row["path"], claude.to_str().unwrap(), "{row}");
     assert_eq!(
         (&row["state"], &row["source"]),
