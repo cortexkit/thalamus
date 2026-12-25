@@ -40,6 +40,7 @@ pub fn stage_translation(tx: &Transaction<'_>, seed: Translation<'_>) -> Result<
         tables: BTreeMap::new(),
         source: None,
         landed_rides: Vec::new(),
+        sealed_history: None,
     };
     tx.execute_batch("SAVEPOINT translated_runner_seed")?;
     let staged = seed_tables(tx, &mut snapshot, seed);
@@ -72,6 +73,7 @@ pub fn stage_import(
         tables: BTreeMap::new(),
         source: None,
         landed_rides: Vec::new(),
+        sealed_history: None,
     };
     // Let SQLite supply the row defaults, without publishing any runner rows yet.
     tx.execute_batch("SAVEPOINT runner_import_seed")?;

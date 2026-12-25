@@ -18,7 +18,7 @@ use thalamus_harness_runner::runner::effort_catalog::{
 };
 
 /// The longest a launch waits for facts of the current trust period, when only older ones
-/// are saved.
+/// are saved, and for the first read of a start.
 const LAUNCH_WAIT: Duration = Duration::from_secs(5);
 
 /// Reads the catalog's facts, publishes them as files and has launches use them.
@@ -34,6 +34,7 @@ pub(crate) struct Source {
     /// The catalog version and trust id last published. Held while publishing, so a launch
     /// and a poll never do it at the same time.
     seen: tokio::sync::Mutex<Option<(i64, Option<String>)>>,
+    first_read: tokio::sync::OnceCell<()>,
 }
 
 /// Keeps the saved facts at the version each status poll reports.
@@ -60,6 +61,7 @@ impl Refresh {
                 compat: Arc::downgrade(compat),
                 catalog: Arc::downgrade(catalog),
                 seen: Default::default(),
+                first_read: Default::default(),
             });
             compat.read_facts_from(&source);
             Self(source)
@@ -86,6 +88,23 @@ impl Source {
         tokio::time::timeout(LAUNCH_WAIT, self.refresh(&catalog, None))
             .await
             .unwrap_or(false)
+    }
+
+    /// Give the first read since this process started a moment to end. The saved facts can come
+    /// from an earlier version of this module, which wrote less of a new model, and OpenCode
+    /// doesn't offer a model that its list describes only in part. A server keeps the list it was
+    /// launched with. Later launches don't wait, whether or not the read succeeded.
+    pub(crate) async fn finish_first_read(&self) {
+        let Some(catalog) = self.catalog.upgrade() else {
+            return;
+        };
+        let read = async {
+            if self.seen.lock().await.is_none() {
+                self.refresh(&catalog, None).await;
+            }
+        };
+        let wait = || async { tokio::time::timeout(LAUNCH_WAIT, read).await.unwrap_or(()) };
+        self.first_read.get_or_init(wait).await;
     }
 
     /// Read the first facts of this computer, after a read that already runs: within `within`.
@@ -199,7 +218,11 @@ impl Source {
                 None
             };
             let dir = cache::prepare(&dir)?;
-            cache::publish(&dir, &snapshot, models.as_ref(), old.as_ref())
+            let paths = cache::publish(&dir, &snapshot, models.as_ref(), old.as_ref())?;
+            if let Err(error) = super::server::follow_pi_facts(&paths.facts) {
+                tracing::warn!(target: "model_facts", %error, "running Pis keep the model facts they have");
+            }
+            Ok(paths)
         })
         .await;
         match result {
@@ -670,6 +693,7 @@ mod tests {
         let launch = started.compat.launch_catalog().await.unwrap();
         assert_eq!(launch.paths, Some(old));
         assert_eq!(env(&launch), (Some(file.clone()), Some(id("a"))));
+        let reads = served.reads();
 
         started.write(&withdrawn());
         assert_eq!(
@@ -690,9 +714,52 @@ mod tests {
         let launch = started.compat.launch_catalog().await.unwrap();
         assert_eq!(launch.paths.as_ref().unwrap().trust_id, Some(id("b")));
         assert_eq!(env(&launch), (Some(file.clone()), Some(id("b"))));
-        assert_eq!(served.reads(), 1);
+        assert_eq!(served.reads(), reads + 1);
         started.compat.launch_catalog().await.unwrap();
-        assert_eq!(served.reads(), 1, "the facts read for a launch are kept");
+        let after = served.reads();
+        assert_eq!(after, reads + 1, "the facts read for a launch are kept");
+    }
+
+    /// The module's first launch after its own update comes within seconds of its start.
+    #[tokio::test]
+    async fn the_first_launch_of_a_start_gets_the_facts_that_this_version_reads() {
+        let start = || {
+            let root = tempfile::tempdir().unwrap();
+            // Saved by an earlier version, which knew less of the models.
+            let saved =
+                crate::model_facts::publish_trusted_version(root.path(), 41, true, Some(&id("a")));
+            write_trust(root.path(), &verified(&id("a")));
+            let served = Served::under(&id("a"));
+            (Started::on(root, &served), served, saved)
+        };
+        let version = |launch: &crate::holder_launch::compat::LaunchCatalog| {
+            let facts = std::fs::read(&launch.paths.as_ref().unwrap().facts).unwrap();
+            serde_json::from_slice::<Value>(&facts).unwrap()["catalog_version"].clone()
+        };
+        let (started, served, _) = start();
+        let (one, other) = tokio::join!(
+            started.compat.launch_catalog(),
+            started.compat.launch_catalog()
+        );
+        assert_eq!([version(&one.unwrap()), version(&other.unwrap())], [42, 42]);
+        assert_eq!(
+            served.reads(),
+            1,
+            "launches at the same time share the read"
+        );
+        started.compat.launch_catalog().await.unwrap();
+        assert_eq!(served.reads(), 1, "a later launch reads nothing");
+
+        // Without an answer the saved ones do, and only the first launch asks.
+        let (started, served, saved) = start();
+        served.down.store(true, std::sync::atomic::Ordering::SeqCst);
+        let launch = started.compat.launch_catalog().await.unwrap();
+        assert_eq!(launch.paths, Some(saved.clone()));
+        served
+            .down
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let launch = started.compat.launch_catalog().await.unwrap();
+        assert_eq!((launch.paths, served.reads()), (Some(saved), 0));
     }
 
     /// A Model Catalog from before trust objects took over: facts read under an id are not

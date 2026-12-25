@@ -186,3 +186,94 @@ async fn real_claude_code_leaves_a_stopped_answer_out_of_the_chat() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
+
+/// Who watches a stop, or reads the chat after it, sees it end with the person's question:
+/// Claude Code has written its own sentence about the stop into its file by then, and nobody
+/// has sent a message since. `THALAMUS_STOPPED_REPLY_SAMPLES` names a folder to record the
+/// frames and pages in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the pinned Claude Code in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_shows_nothing_of_its_own_right_after_a_stop() {
+    use crate::tests::say_live;
+    let rig = Rig::start("real-claude-code-stop-watched").await;
+    let routed = rig.route_through_gateway().await;
+    let words = answer_events("msg_text_stopped", "The unfinished words.", None);
+    let said = |events: &mut Vec<Value>| {
+        let json = |part: &str| {
+            json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": part}})
+        };
+        events.truncate(1);
+        events.extend([
+            json!({"type": "content_block_start", "index": 0, "content_block":
+                {"type": "tool_use", "id": "toolu_say", "name": "say", "input": {}}}),
+            json("{\"text\": \"The unfinished "),
+            json("words"),
+        ]);
+    };
+    let mut say = answer_events("msg_say_stopped", "", None);
+    said(&mut say);
+    let mut failures = Vec::new();
+    for (point, plan, after, answer) in [
+        ("text", plan(), 8, words),
+        ("say", say_live::plan(&rig.provider), 4, say),
+    ] {
+        let binding = rig.binding(&format!("cc-watched-{point}"));
+        routed.answer([super::live::answer(
+            &format!("msg_{point}_1"),
+            "Before the stop.",
+            None,
+        )]);
+        let first = json!({"prompt": "first question", "send_id": format!("{point}-1"),
+            "model": model(), "plan": plan});
+        let first = rig.turn(&binding, first).await;
+        assert_eq!(first["state"], "completed", "{first}");
+        let asked = json!({"block_order": true});
+        let mut subscription = rig.runner.subscribe(&binding, &asked).await.unwrap();
+        let mut frames = Vec::new();
+        let [hold] = routed.upstream.hold_next_stream([after]);
+        routed.answer([streamed(&answer)]);
+        let second = json!({"prompt": "second question", "send_id": format!("{point}-2"),
+            "model": model()});
+        let run = rig.start_run(&binding, second).await;
+        let mut stopped = false;
+        for tick in 0..280 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            frames.extend(rig.runner.poll_later(&mut subscription).await.unwrap());
+            if tick == 80 {
+                let stop = rig.call(&binding, "run.cancel", json!({"run_id": run}));
+                stopped = stop.await == "ack";
+            }
+        }
+        hold.notify_one();
+        assert!(stopped, "the run was over before the stop");
+        let kinds: Vec<&str> = frames
+            .iter()
+            .filter_map(|frame| frame["event"]["type"].as_str())
+            .collect();
+        if !kinds.ends_with(&["display_reset", "run_finished"]) {
+            failures.push(format!("{point}: a live reader hears {frames:#?}"));
+        }
+        let page = json!({"from_ordinal": 0, "limit": 50, "include_display_facts": true});
+        let read = rig.call(&binding, "session.read", page).await;
+        let display = rig
+            .call(&binding, "session.history", json!({"form": "display"}))
+            .await;
+        for (name, page) in [("read", &read), ("history-display", &display)] {
+            let text = page.to_string();
+            if text.contains("interrupted by user") || text.contains("unfinished") {
+                failures.push(format!("{point}: {name} shows {page:#}"));
+            }
+        }
+        crate::runner::stopped_usage_samples::record_stopped_reply(
+            &format!("claude-code-{point}"),
+            &rig.root,
+            &[
+                ("live-frames", &json!(frames)),
+                ("read", &read),
+                ("history-display", &display),
+            ],
+        );
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}

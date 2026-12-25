@@ -36,6 +36,7 @@ mod host_update_drain;
 pub(crate) mod installed;
 mod length_refusal;
 pub(crate) mod live_join;
+mod live_models;
 mod load;
 mod long_session_cost;
 mod marker_after_cut_reply;
@@ -329,7 +330,28 @@ impl Rig {
         .await
     }
 
+    /// [`Self::start`], keeping the module's folders in `root`, which may have a store already.
+    async fn start_at(root: std::path::PathBuf) -> Self {
+        let hosts = Default::default();
+        Self::start_rooted(root, "", None, hosts, false, None, (None, None), |_, _| {}).await
+    }
+
     async fn start_configured_host(
+        label: &str,
+        mc: Option<Arc<super::test_providers::Mc>>,
+        hosts: crate::opencode2::Hosts,
+        claude: bool,
+        vault: Option<bool>,
+        plugin: (Option<std::path::PathBuf>, Option<std::path::PathBuf>),
+        configure: impl FnOnce(&std::path::Path, &mut crate::opencode2::Config),
+    ) -> Self {
+        let root = crate::tests::scratch::scratch(label);
+        Self::start_rooted(root, label, mc, hosts, claude, vault, plugin, configure).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_rooted(
+        root: std::path::PathBuf,
         label: &str,
         mc: Option<Arc<super::test_providers::Mc>>,
         hosts: crate::opencode2::Hosts,
@@ -369,7 +391,7 @@ impl Rig {
                     | "opencode2-resume-cut"
             ),
         );
-        let root = crate::tests::scratch::scratch(label);
+        std::fs::create_dir_all(&root).unwrap();
         let (store, ledger) = crate::tests::open(&root.join("store.db"));
         let mut providers = json!({
             "model": "probe/probe",
@@ -2976,6 +2998,7 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
         "held_calls",
         "run_awaits",
         "held_release",
+        "scope_end_wait",
     ] {
         assert!(
             capabilities.iter().any(|c| c == declared),

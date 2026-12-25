@@ -1355,6 +1355,38 @@ async fn a_model_route_comes_from_the_models_pi_lists_in_the_sessions_folder() {
     );
 }
 
+/// A quick chat's Pi stops when nobody writes, and after a restart of the module no Pi has
+/// listed anything in the chat's folder. The person can still change the chat's model.
+#[tokio::test]
+async fn a_folder_without_a_pi_takes_a_model_that_the_module_publishes_for_pi() {
+    let f = fixture().await;
+    let named = |id: &str| OpenModel {
+        provider: "test".into(),
+        id: id.into(),
+    };
+    let unavailable = Err(crate::runner::host::ModelsUnknown::Unavailable);
+    let elsewhere = |id: &str| {
+        let (host, model) = (f.host.clone(), named(id));
+        async move { host.model_route(&model, "/elsewhere").await }
+    };
+    assert_eq!(elsewhere("published").await, unavailable);
+    f.host.note_catalog(&[json!({
+        "provider": "test", "id": "published", "api": "openai-codex-responses",
+        "contextWindow": 1000, "maxTokens": 200
+    })]);
+    assert_eq!(
+        elsewhere("published").await,
+        Ok(Some("openai.chatgpt_responses".into()))
+    );
+    // Its own Pi may know a model that the published list doesn't have.
+    assert_eq!(elsewhere("no-such-model").await, unavailable);
+    // Where a Pi answers for itself, the published list says nothing.
+    assert_eq!(
+        f.host.model_route(&named("published"), "/project").await,
+        Ok(None)
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn pi_model_inventory_route_does_not_restore_removed_models_after_a_failed_refresh() {
     let f = fixture().await;
