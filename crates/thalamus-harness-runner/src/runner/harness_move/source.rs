@@ -814,6 +814,7 @@ fn sent_by(facts: &EntryFacts) -> Option<Delivery> {
             delivered_as: None,
             template: None,
             notice_maps: facts.notice,
+            changed_by: facts.changed_by.clone(),
         }
     })
 }

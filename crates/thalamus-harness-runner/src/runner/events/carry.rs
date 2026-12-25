@@ -29,6 +29,7 @@ pub(crate) fn carry_concurrent_writes(
         reply_method: _,
         step_items: _,
         user_grants: _,
+        changed_messages: _,
         launch: _,
         frozen: _,
         registrations: _,
@@ -109,6 +110,7 @@ pub(crate) fn carry_concurrent_writes(
     carry!(reply_method);
     carry!(step_items);
     carry!(user_grants);
+    carry!(changed_messages);
     carry!(launch);
     carry!(frozen);
     carry!(registrations);

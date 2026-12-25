@@ -1,0 +1,128 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_fbb37690c2be4a2cb1c97f14a027222d",
+  "messages": [
+    {
+      "changed_by": [
+        "key-guard"
+      ],
+      "delivered_as": {
+        "mode": "idle_start"
+      },
+      "message": {
+        "content": "[[script:hooked-call]] Please echo the sample text. The key is [taken-out-by-key-guard].",
+        "role": "user"
+      },
+      "mid": "e44b85b41b1f4f88d61b227f2921213d5dc33443cc0a0382143a30fc3ca5bde8",
+      "ordinal": 1,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_8905a85b1ac20fcae42aa506"
+      },
+      "send_id": "first",
+      "sender": "prefrontal-core",
+      "written_at": 1798190108640
+    },
+    {
+      "message": {
+        "content": [],
+        "output_config": {
+          "effort": "medium"
+        },
+        "role": "system"
+      },
+      "mid": "d43ab0e0b8ec9db790a6459cb2f4bc4ffce02825ca05063162023be60912ced9",
+      "ordinal": 2,
+      "role": "system",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_8905a85b1ac20fcae42aa506"
+      },
+      "written_at": 1798190108640
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "text": "Calling echo",
+            "type": "text"
+          },
+          {
+            "id": "toolu_standin_0001_0",
+            "input": {
+              "text": "sample text"
+            },
+            "name": "echo",
+            "type": "tool_use"
+          }
+        ],
+        "role": "assistant"
+      },
+      "mid": "msg_standin_0001",
+      "ordinal": 3,
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_8905a85b1ac20fcae42aa506"
+      },
+      "tool_calls": [
+        {
+          "call_key": "msg_standin_0001/toolu_standin_0001_0",
+          "indeterminate": false,
+          "tool_call_id": "toolu_standin_0001_0"
+        }
+      ],
+      "written_at": 1798190108819
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "content": [
+              {
+                "text": "The tool answered.",
+                "type": "text"
+              }
+            ],
+            "tool_use_id": "toolu_standin_0001_0",
+            "type": "tool_result"
+          }
+        ],
+        "role": "user"
+      },
+      "mid": "90b271220979026fd76172dd832200a2de4eef8f023e50ab2646a78ba3f262fb",
+      "ordinal": 4,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_8905a85b1ac20fcae42aa506"
+      },
+      "written_at": 1798190108866
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "text": "Done.",
+            "type": "text"
+          }
+        ],
+        "role": "assistant"
+      },
+      "mid": "msg_standin_0002",
+      "ordinal": 5,
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": true,
+        "run_id": "run_8905a85b1ac20fcae42aa506"
+      },
+      "written_at": 1798190108866
+    }
+  ]
+}

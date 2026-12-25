@@ -41,6 +41,9 @@ HARNESS_BINARY_CALLERS = {
     # Reads the staged binary's bytes to prove test-only code is compiled out; it
     # never runs the binary.
     Path("crates/thalamus-harness-module/tests/runner_crash_hooks.rs"),
+    # Reads the name, version and icon that Windows shows for the staged binary; it never
+    # runs the binary.
+    Path("crates/thalamus-harness-module/tests/windows_program_info.rs"),
     # Runs the internal-disk copy of the real module binary in its hidden supervisor
     # mode, to prove production re-execs its own image and stops its host when the
     # owner end closes.
