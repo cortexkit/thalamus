@@ -117,6 +117,23 @@ async fn what_a_plan_takes_away_counts_at_the_next_hook_call_of_a_run_and_after_
     assert_eq!(rig.asked(), CALL);
 }
 
+/// A send reads the chat's record and can then wait for its host. A module that is taken away
+/// in between isn't asked about the message.
+#[tokio::test]
+async fn a_waiting_message_is_not_shown_to_a_module_that_was_taken_away_meanwhile() {
+    let rig = rig(vec![all_hooks("rules", 1_000)]).await;
+    let runner = &rig.f.runner;
+    let read_before = runner.session(&rig.reference).unwrap().unwrap();
+    rig.asked();
+    let ask = || runner.pre_user_prompt(&read_before, "hello".into(), None);
+    ask().await.unwrap();
+    assert_eq!(rig.asked(), ["rules:pre_user"]);
+
+    accept(&rig, 1, &[], json!([])).await;
+    ask().await.unwrap();
+    assert_eq!(rig.asked(), [""; 0]);
+}
+
 /// A call can be out when the permission is taken away: its result isn't shown any more.
 #[tokio::test]
 async fn a_result_that_comes_after_its_hook_was_taken_away_is_not_shown_to_it() {
