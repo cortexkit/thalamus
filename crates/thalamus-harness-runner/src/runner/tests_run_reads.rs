@@ -200,3 +200,37 @@ async fn without_readers_a_runs_answers_stay_the_owners() {
         }
     }
 }
+
+/// A move to another computer brings the messages with their runs' ids, but not the runs'
+/// records. Each run's last message still says there that it is the final one: Chat Views shows
+/// an answer without `say` only then.
+#[tokio::test]
+async fn a_message_whose_run_has_no_record_here_ends_that_run() {
+    let f = fixture();
+    let reference = owner().session_ref().unwrap();
+    for turn in ["first", "second"] {
+        let mut request = super::tests::send("hello", turn);
+        if turn == "first" {
+            request["plan"] = super::tests::worker_plan();
+        }
+        f.call(&owner(), "session.send", request).await.unwrap();
+        f.handover_finished(&reference).await;
+        f.host.answer(&f.host.only(), turn);
+        f.observe(&reference).await;
+    }
+    let caller = owner();
+    let finals = || async {
+        let page = f
+            .call(&caller, "session.read", json!({"limit": 50}))
+            .await
+            .unwrap();
+        let rows = page["messages"].as_array().unwrap().iter();
+        rows.map(|row| row["run"]["final"] == true)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(finals().await, [false, true, false, true]);
+    f.store
+        .with_conn_fenced(|tx| tx.execute("DELETE FROM harness_runner_run", []))
+        .unwrap();
+    assert_eq!(finals().await, [false, true, false, true]);
+}

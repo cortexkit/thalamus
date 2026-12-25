@@ -819,6 +819,26 @@ async fn block_order_claude_rewrite_keeps_sealed_orders() {
     assert_eq!(f.runner.block_order_mismatches(), 0);
 }
 
+/// Antigravity writes the last line break of a reply's text after the reply is finished.
+#[tokio::test]
+async fn block_order_rewrite_changing_only_words_keeps_sealed_orders() {
+    let (f, owner) = ready(crate::runner::host::CLAUDE_CODE).await;
+    enable_block_order(&f);
+    let mut body = claude_reply();
+    announce_two_texts_and_call(&f, &owner).await;
+    store_native(&f, &owner, body.clone()).await;
+    body["content"].as_array_mut().unwrap().remove(0);
+    replace_claude_reply(&f, &owner, body.clone()).await;
+
+    body["content"][0]["text"] = json!("Calling echo now.\n");
+    replace_claude_reply(&f, &owner, body).await;
+    assert_eq!(
+        reply_orders(&f, &owner),
+        json!([{"part":"0", "order":1}, {"part":"1", "order":2}])
+    );
+    assert_eq!(f.runner.block_order_mismatches(), 0);
+}
+
 #[tokio::test]
 async fn block_order_rewrite_adding_a_part_gives_it_a_fresh_order_and_counts_once() {
     let (f, owner) = ready(crate::runner::host::CLAUDE_CODE).await;
@@ -852,8 +872,9 @@ async fn block_order_rewrite_inserting_before_survivors_serves_no_orders() {
     announce_two_texts_and_call(&f, &owner).await;
     store_native(&f, &owner, body.clone()).await;
 
-    // A changed first text has no match and sits before the surviving text and call.
-    body["content"][0] = json!({"type":"text", "text":"new"});
+    // The new text has no match and sits before the surviving texts and call.
+    let content = body["content"].as_array_mut().unwrap();
+    content.insert(0, json!({"type":"text", "text":"new"}));
     replace_claude_reply(&f, &owner, body).await;
     assert_eq!(f.runner.block_order_mismatches(), 1);
     assert_eq!(reply_orders(&f, &owner), json!([]));

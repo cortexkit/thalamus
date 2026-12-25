@@ -1,10 +1,26 @@
 #!/usr/bin/env python3
-"""An authenticated health-only OpenCode 2 stand-in used by lifecycle tests, not a model runner.
+"""An OpenCode 2 stand-in used by lifecycle and login tests, not a model runner.
 
 It answers `--version` as `opencode v<version>`, reads OPENCODE_PASSWORD, binds the port it
 is told (0, so the kernel picks one) and announces it as OpenCode 2 does, serves authenticated
 `/api/info` (its version and process id), `/global/health` as unauthenticated HTML and a
 `/api/plugin` listing built from the configured plugin directory.
+
+Started for the unattended logins (by its configuration file's name), it also serves the
+sign-in routes. The option `logins` says what its plugins offer and what becomes of a login,
+as {provider: {method: outcome}}, with these outcomes:
+
+  complete, fail, expire   how the login ends, on the second question about it
+  hold                     it never ends
+  refuse                   the plugin refuses to begin it
+  code                     it waits for a code
+  key, command             methods of these types
+  external, bad_external   a method of the type `external` that is accepted or refused
+  die                      the server ends when it is asked for it
+
+`login_server` is what becomes of that server itself: `fails` before it listens, or `silent`,
+listening without a word. It notes its starts in `login_starts` and the requests about logins
+in `login_requests`, one JSON object per line.
 """
 import base64
 import json
@@ -16,6 +32,7 @@ import sys
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import TCPServer
+import urllib.parse
 import urllib.request
 
 options = json.loads(Path(__file__).with_name("options.json").read_text())
@@ -40,22 +57,37 @@ args = sys.argv[1:]
 if args == ["--version"]:
     print(("opencode v" + version) if options.get("version_prefix", True) else version)
     sys.exit(0)
-if options.get("test_login") and args[:2] == ["auth", "login"] and "--standalone" in args:
-    if options["test_login"] == "hold":
-        (Path.cwd() / "login_pid").write_text(str(os.getpid()))
-        while True:
-            time.sleep(1)
-    sys.exit(0)
 assert args[0] == "serve"
 assert args[args.index("--hostname") + 1] == "127.0.0.1"
 port = int(args[args.index("--port") + 1])
 root = Path(os.environ["HOME"]).parent
-(root / "captured.json").write_text(json.dumps(dict(os.environ)))
-(root / "captured_cwd.txt").write_text(os.getcwd())
+for_logins = Path(os.environ.get("OPENCODE_CONFIG", "")).name == "login-opencode.json"
+
+
+def note(file, value):
+    with open(root / file, "a") as notes:
+        notes.write(json.dumps(value) + "\n")
+
+
+if for_logins:
+    note("login_starts", {"pid": os.getpid(), "args": args, "cwd": os.getcwd(), "env": dict(os.environ),
+                          "config": Path(os.environ["OPENCODE_CONFIG"]).read_text()})
+    # Plugins print what they like, on both streams.
+    print("a plugin's words", os.environ.get("CONFIGURED_SECRET"), flush=True)
+    print("a plugin's words", os.environ.get("CONFIGURED_SECRET"), file=sys.stderr, flush=True)
+    if options.get("login_server") == "fails":
+        sys.exit(3)
+else:
+    if (root / "login_starts").exists():
+        # Whether a server for the logins is still there beside this one.
+        starts = [json.loads(line) for line in (root / "login_starts").read_text().splitlines()]
+        note("login_servers_left", [start["pid"] for start in starts if Path("/proc/%d" % start["pid"]).exists()])
+    (root / "captured.json").write_text(json.dumps(dict(os.environ)))
+    (root / "captured_cwd.txt").write_text(os.getcwd())
 token = inherited_token()
 if token is not None:
     (root / "token_read.json").write_text(json.dumps({"token": token}))
-if options.get("launch_evidence"):
+if options.get("launch_evidence") and not for_logins:
     # THALAMUS_BRIDGE_TOKEN here is the token the plugin side received through its pipe;
     # the environment no longer carries it.
     evidence = {"THALAMUS_BRIDGE_URL": os.environ.get("THALAMUS_BRIDGE_URL")}
@@ -124,6 +156,53 @@ def plugin_listing():
                      "state": {"status": state, "error": "Plugin must export a default definition"}}
         listing.append(entry)
     return listing
+
+
+LOGINS = options.get("logins", {})
+TYPES = {"key": "key", "command": "command", "external": "external", "bad_external": "external"}
+attempts = {}
+
+
+def integrations():
+    """The providers with their methods: none until the plugins are loaded."""
+    if not plugin_listing():
+        return []
+    return [{"id": provider, "name": provider, "connections": [],
+             # A provider's own key method has no id.
+             "methods": [({} if outcome == "key" else {"id": method})
+                         | {"type": TYPES.get(outcome, "oauth"), "label": method}
+                         for method, outcome in methods.items()]}
+            for provider, methods in LOGINS.items()]
+
+
+def sign_in(method, path, body):
+    """The status and body of a request about a login."""
+    route = urllib.parse.urlsplit(path)
+    location = urllib.parse.parse_qs(route.query).get("location[directory]")
+    note("login_requests", {"method": method, "path": route.path, "location": location, "body": body})
+    _, _, _, provider, _, kind, *attempt = map(urllib.parse.unquote, route.path.split("/"))
+    refused = {"_tag": "UnknownError", "message": "refused " + os.environ.get("CONFIGURED_SECRET", "")}
+    if attempt:
+        outcome = attempts[attempt[0]]
+        if method == "DELETE":
+            return 204, None
+        outcome["asked"] += 1
+        status = {"complete": "complete", "fail": "failed", "expire": "expired"}.get(outcome["ends"], "pending")
+        return 200, {"data": {"status": status if outcome["asked"] > 1 else "pending", "message": refused["message"]}}
+    ends = LOGINS.get(provider, {}).get(body["methodID"])
+    if ends == "die":
+        os._exit(1)
+    if kind == "external":
+        return (204, None) if ends == "external" else (400, refused)
+    if ends in (None, "refuse"):
+        return 500, refused
+    if ends == "hold":
+        (Path.cwd() / "login_pid").write_text(str(os.getpid()))
+    name = "con_%d" % len(attempts)
+    attempts[name] = {"ends": ends, "asked": 0}
+    return 200, {"data": {"attemptID": name, "url": "", "instructions": "", "mode": "code" if ends == "code" else "auto"}}
+
+
 auth = "Basic " + base64.b64encode(("opencode:" + password).encode()).decode()
 
 
@@ -157,9 +236,15 @@ class Health(BaseHTTPRequestHandler):
             self.end_headers()
             return
         server_version = options.get("server_version", version)
+        if for_logins and "/connect/" in self.path:
+            self.answer_login()
+            return
+        route = self.path.split("?")[0]
         if self.path == "/api/info":
             body = {"version": server_version, "pid": os.getpid()}
-        elif self.path == "/api/plugin":
+        elif for_logins and route == "/api/integration":
+            body = {"data": integrations()}
+        elif route == "/api/plugin":
             body = {"location": {"directory": os.getcwd()}, "data": plugin_listing()}
         else:
             self.send_response(404)
@@ -171,6 +256,24 @@ class Health(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def answer_login(self):
+        if self.headers.get("Authorization") != auth:
+            self.send_response(401)
+            self.end_headers()
+            return
+        sent = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        status, body = sign_in(self.command, self.path, json.loads(sent) if sent else None)
+        self.send_response(status)
+        if body is not None:
+            body = json.dumps(body).encode()
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body is not None:
+            self.wfile.write(body)
+
+    do_POST = do_DELETE = answer_login
 
 if options.get("bind_gate"):
     # Stop between being told a port and binding it, so a test can take that port first,
@@ -184,7 +287,8 @@ server = LoopbackServer(("127.0.0.1", port), Health)
 # `announce_port` makes the announcement name another listener's port instead, for a
 # test of what readiness does when the announced port isn't this server's.
 announced = options.get("announce_port", server.server_port)
-print("server listening on http://127.0.0.1:%d" % announced, flush=True)
+if not (for_logins and options.get("login_server") == "silent"):
+    print("server listening on http://127.0.0.1:%d" % announced, flush=True)
 startup_noise()
 time.sleep(options.get("delay", 0))
 server.serve_forever()

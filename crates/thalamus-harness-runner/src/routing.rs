@@ -195,6 +195,11 @@ pub trait Provider: Send + Sync {
     ) -> Result<Value, CallFailure> {
         Err(CallFailure::Unreachable)
     }
+    /// Where a scoped call refused for its scope's epoch learns the live one. Without it,
+    /// such a call stays refused.
+    fn scope_epochs(&self) -> Option<Arc<crate::scope_epochs::ScopeEpochs>> {
+        None
+    }
     /// The routing module to ask, or why there is none to ask.
     async fn discover(&self) -> Result<String, Undiscovered>;
     /// Discover the budget owner separately from routing. Requests to either remote
@@ -248,10 +253,22 @@ async fn call(
     method: &str,
     params: Value,
 ) -> Result<Value, CallFailure> {
-    match scope {
-        Some(scope) => provider.call_scoped(scope, module, method, params).await,
-        None => provider.call(module, method, params).await,
-    }
+    let Some(scope) = scope else {
+        return provider.call(module, method, params).await;
+    };
+    let Some(epochs) = provider.scope_epochs() else {
+        return provider.call_scoped(scope, module, method, params).await;
+    };
+    let refused = |failure: &CallFailure| *failure == CallFailure::ScopeEnded;
+    epochs
+        .open(Some(scope), refused, |live| {
+            let params = params.clone();
+            async move {
+                let scope = live.as_ref().unwrap_or(scope);
+                provider.call_scoped(scope, module, method, params).await
+            }
+        })
+        .await
 }
 
 /// Why no routing module could be asked.
@@ -280,6 +297,9 @@ pub enum CallFailure {
     /// No connection could be opened under the call's session scope: the daemon carries
     /// no route for that scope any more (a provider's child session freed after its run).
     ScopeUnavailable,
+    /// The daemon refused to open the call's route because its scope's epoch isn't live, so
+    /// nothing was sent.
+    ScopeEnded,
     /// An answer came back but couldn't be read as a result.
     Unreadable,
 }
@@ -302,7 +322,7 @@ impl CallFailure {
             Self::Daemon(body) => {
                 AccountForError::Away(body["code"].as_str().unwrap_or("unknown").to_owned())
             }
-            Self::Unreachable | Self::ScopeUnavailable | Self::Unreadable => {
+            Self::Unreachable | Self::ScopeUnavailable | Self::ScopeEnded | Self::Unreadable => {
                 AccountForError::Refused(Value::Null)
             }
         }
@@ -565,6 +585,14 @@ impl RunEnd {
         Some(self.ended_at_ms?.saturating_add(wait_ms))
     }
 
+    /// Whether the run ended because it had no connection to its provider.
+    pub(crate) fn unconnected(&self) -> bool {
+        let error = self.error.clone().filter(|_| self.state == "error");
+        error
+            .and_then(|error| serde_json::from_value(error).ok())
+            .is_some_and(|error| crate::runner::connection::failed(&error))
+    }
+
     /// Whether the run ended because the provider refused its credential: the error's
     /// class is `auth_required` and the provider said so in a structured way, with an
     /// HTTP 401 or 403 (the status Claude Code's `result` and OpenCode 2's error carry)
@@ -596,7 +624,7 @@ fn unanswered(error: &cortexkit_role_llm_runner::run::RunError) -> bool {
     // OpenCode 2 retains the HTTP status when a transport failure follows a response.
     // Claude Code distinguishes an absent response from an idle response stream.
     error.status.is_none() && matches!(error.provider_code.as_str(), "provider.transport" | "connection_failed" | "no_response")
-        || crate::runner::certificate::is_code(&error.provider_code)
+        || crate::runner::connection::is_code(&error.provider_code)
         // Claude Code sees a 502 from our gateway even when no upstream answered.
         || (error.status == Some(502)
             && error.provider_code == cortexkit_role_llm_runner::errors::provider_codes::PROVIDER_ERROR
@@ -3712,7 +3740,9 @@ impl Sent {
                 },
                 None => Self::Away("unreachable".to_owned()),
             },
-            Ok(Err(CallFailure::Unreachable)) => Self::Away("unreachable".to_owned()),
+            Ok(Err(CallFailure::Unreachable | CallFailure::ScopeEnded)) => {
+                Self::Away("unreachable".to_owned())
+            }
             Ok(Err(CallFailure::ScopeUnavailable)) => Self::Away("scope_unavailable".to_owned()),
             Ok(Err(CallFailure::Unreadable)) => {
                 Self::Park(parked_for::UNREADABLE_ANSWER.to_owned())

@@ -403,3 +403,31 @@ fn a_sign_in_plugins_packages_come_from_npm_under_their_own_names() {
         assert!(download::package_source("zod", url).is_err(), "{url}");
     }
 }
+
+#[test]
+fn a_program_is_downloaded_through_the_computers_proxy() {
+    use crate::upstream_tls::proxy_tests::{in_a_process_of_its_own, Answers, Certificate, Proxy};
+    let name = "harness_install::download_tests::\
+                a_program_is_downloaded_through_the_computers_proxy";
+    let folder = tempfile::tempdir().unwrap();
+    let certificate = Certificate::new(folder.path(), &["registry.npmjs.org"]);
+    let proxy = Proxy::start(Answers::Connects, certificate.server("a program"));
+    let url = proxy.url();
+    if in_a_process_of_its_own(name, &[("HTTPS_PROXY", &*url), certificate.trusted()]) {
+        assert_eq!(proxy.asked(), ["registry.npmjs.org:443"]);
+        return;
+    }
+    let from = "https://registry.npmjs.org/@anthropic-ai/claude/-/claude.tgz";
+    let source = download::source(DiscoverableHarness::ClaudeCode, from).unwrap();
+    let digest = format!("{:x}", Sha256::digest("a program"));
+    let file = tempfile::tempfile().unwrap();
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    let read = runtime
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async { download::verified(source, file, &digest, None, |_| {}).await });
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut read.unwrap(), &mut text).unwrap();
+    assert_eq!(text, "a program");
+}

@@ -16,6 +16,7 @@ mod delivery_groups;
 mod host_unavailable;
 mod live_join;
 mod media_only;
+mod message_hooks;
 mod on_demand;
 mod on_demand_restart;
 mod ordered_pace;
@@ -34,6 +35,7 @@ mod shared_groups;
 mod sign_in_plugins;
 mod stopped_reply;
 mod stopped_usage;
+mod through_a_proxy;
 mod tool_input_delta;
 mod turn_end;
 

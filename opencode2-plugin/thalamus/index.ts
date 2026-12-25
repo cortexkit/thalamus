@@ -705,7 +705,9 @@ export function toolResult(result: unknown): HostToolResult {
       }
       return [];
     });
-    return { content };
+    // OpenCode stores the word `undefined` for an empty list, and the model reads that.
+    // For an empty text it sends its own words, "(no tool output)", to every provider.
+    return { content: content.length > 0 ? content : [{ type: "text", text: "" }] };
   }
   return { content: JSON.stringify(result) };
 }

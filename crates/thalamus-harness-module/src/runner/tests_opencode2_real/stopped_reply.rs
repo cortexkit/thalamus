@@ -210,11 +210,7 @@ async fn real_opencode2_a_stopped_reply_is_neither_shown_nor_sent() {
         // Read again whatever OpenCode still says about the reply.
         rig.running.driver().bring_in(&native).await.unwrap();
         typed_events(&rig.runner, &mut live, &mut events);
-        assert!(
-            !events.iter().any(|event| event["type"] == "display_reset"
-                || (event["type"] == "message_finished" && event["mid"] == mid.as_str())),
-            "{events:?}"
-        );
+        crate::runner_tests::assert_withdrawn_before_its_end(&events, &run, &mid);
         let finish = events
             .iter()
             .position(|event| event["type"] == "run_finished" && event["run_id"] == run)
