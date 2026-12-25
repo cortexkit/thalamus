@@ -949,7 +949,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module vault_relay::real_tests::real_opencode2_auth_plugins_find_the_vault_accessor_while_they_load",
     # The unattended logins of the published sign-in plugins, on the module's own server and
     # by OpenCode's `auth login`: both store the same.
-    "thalamus-harness-module vault_relay::real_tests::real_opencode2_logins_on_one_server_store_what_auth_login_stores",
+    "thalamus-harness-module vault_relay::real_tests::logins::real_opencode2_logins_on_one_server_store_what_auth_login_stores",
     # The same turns on a relayed server with and without the vault accessor plugin send the
     # stand-in model the same requests: path, headers and body.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_the_vault_accessor_plugin_changes_no_model_request",
