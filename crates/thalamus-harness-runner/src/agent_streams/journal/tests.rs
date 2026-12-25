@@ -1195,6 +1195,44 @@ mod moves {
         }
     }
 
+    /// A chat moves to a computer that was restored from its backup, whose record of the chat
+    /// waits because the chat is elsewhere: the move takes the record's place.
+    #[tokio::test]
+    async fn a_chat_moves_to_a_restored_computer_whose_record_waits_for_it() {
+        use crate::runner::{stand_in::owner, store::harness_content::ContentLocator};
+        let cut = cut("1.6.1").await;
+        cut.receiver(Some(Arc::new(Shared(cut.to.clone()))));
+        let f = &cut.local;
+        let start = json!({"prompt":"hello", "send_id":"first"});
+        f.call(&owner(), "session.send", start).await.unwrap();
+        let like = owner().session_ref().unwrap();
+        f.handover_finished(&like).await;
+        let content = ContentLocator::Antigravity {
+            file: cut.to.root.join("a-folder-that-was-lost/chat.db"),
+            session: NATIVE.into(),
+            executable: "agy".into(),
+            version: "1.6.1".into(),
+            sha256: "0".repeat(64),
+        };
+        f.runner
+            .restore_elsewhere_for_test(&like, &cut.reference, "head", content);
+        for (op, state) in [("diverged", "at_cut"), ("busy", "idle")] {
+            let mut params = json!({"refs":[{"ref_kind":KIND,"ref":cut.reference}]});
+            if op == "diverged" {
+                params["cutId"] = json!(CUT);
+            }
+            let request = Request::decode(&format!("agent_data.{op}"), &params).unwrap();
+            let answer = f.runner.agent_data(request).await.unwrap();
+            assert_eq!(answer, json!({"refs":[{"state":state}]}), "{op}");
+        }
+        cut.call("import").await.unwrap();
+        assert!(f.runner.is_returning(&cut.reference));
+        cut.call("activate").await.unwrap();
+        assert_eq!(dump(&cut.to.db()), dump(&cut.from.agent.db()));
+        assert!(!f.runner.is_returning(&cut.reference));
+        assert!(f.runner.session(&cut.reference).unwrap().is_none());
+    }
+
     /// A chat moves to a computer that has never seen it: it gets the folder named by its
     /// conversation, whole, and its stream goes on from the cut without sending it again.
     #[tokio::test]

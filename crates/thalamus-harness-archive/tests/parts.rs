@@ -197,6 +197,7 @@ fn record_facts(ordinal: u64, tag_base: u64, run: &str) -> Record {
         kept_notice: None,
         reply_method: None,
         imported_display: None,
+        changed_by: Vec::new(),
     }))
 }
 
@@ -303,6 +304,7 @@ async fn run(session: &mut Session<LocalBackend>, n: u64) {
             mid: None,
             started_at_ms: None,
             account_ref: None,
+            steers: Vec::new(),
         })
     };
     let reply = |step_id, content| {

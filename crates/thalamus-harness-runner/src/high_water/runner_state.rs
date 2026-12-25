@@ -265,6 +265,18 @@ impl<E: std::fmt::Display> std::fmt::Display for SettleError<E> {
 
 impl<E: std::fmt::Debug + std::fmt::Display> std::error::Error for SettleError<E> {}
 
+/// A move brought `session` to this computer. What the restore lost was of the copy here, which
+/// the arriving one has replaced, so no transition is due.
+pub(crate) fn forget_lost(conn: &Connection, session: &str) -> rusqlite::Result<()> {
+    if table_exists(conn, "high_water_affected")? {
+        conn.execute(
+            "DELETE FROM high_water_affected WHERE owner=?1 AND subject=?2",
+            params![OWNER, session],
+        )?;
+    }
+    Ok(())
+}
+
 /// Run the module's transition for every session a scrub left listed, and record each
 /// one done unless its transition deferred it ([`Lost::Deferred`]). Call it at every open,
 /// after [`thalamus_high_water::Opening::finish`] and before serving: a session listed by

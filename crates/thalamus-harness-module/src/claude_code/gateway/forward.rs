@@ -220,20 +220,15 @@ pub(super) async fn clear(
 /// Sends requests to the [`Upstream`].
 pub(super) struct Sender {
     base: Uri,
+    /// For a stand-in or a company gateway on this computer, which no proxy leads to.
     plain: Client<HttpConnector, Full<Bytes>>,
     tls: tokio::sync::OnceCell<TlsClient>,
 }
 
-type TlsClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
+type TlsClient = Client<crate::upstream_tls::Connector, Full<Bytes>>;
 
 fn tls_client() -> std::io::Result<TlsClient> {
-    Ok(Client::builder(TokioExecutor::new()).build(
-        hyper_rustls::HttpsConnectorBuilder::new()
-            .with_tls_config(crate::upstream_tls::config()?)
-            .https_only()
-            .enable_http1()
-            .build(),
-    ))
+    Ok(Client::builder(TokioExecutor::new()).build(crate::upstream_tls::connector()?))
 }
 
 impl Sender {
@@ -312,15 +307,16 @@ impl Sender {
                 client.request(request).await
             }
             .map_err(|error| {
-                let unreached = match crate::upstream_tls::certificate_fault(&error) {
-                    Some(fault) => Some(Unreached::Certificate(fault)),
-                    None => error.is_connect().then_some(Unreached::NoConnection),
-                };
+                let fault = crate::upstream_tls::connection_fault(&error);
+                let unreached = fault
+                    .map(Unreached::Fault)
+                    .or_else(|| error.is_connect().then_some(Unreached::NoConnection));
+                let why = crate::upstream_tls::proxy_words(&error);
+                let why = why.unwrap_or_else(|| error.to_string());
                 Refusal {
-                    // The same certificate is there at the next try, too.
-                    retry: !matches!(unreached, Some(Unreached::Certificate(_))),
+                    retry: !fault.is_some_and(crate::runner::connection::Fault::is_permanent),
                     unreached,
-                    ..Refusal::upstream(&format!("the provider could not be reached: {error}"))
+                    ..Refusal::upstream(&format!("the provider could not be reached: {why}"))
                 }
             })
         };
@@ -570,9 +566,9 @@ pub(super) fn response_headers(upstream: &HeaderMap) -> HeaderMap {
 }
 
 #[cfg(test)]
-mod certificate_tests {
+mod connection_tests {
     use super::*;
-    use crate::runner::certificate::Fault;
+    use crate::runner::connection::Fault;
 
     async fn refused(address: std::net::SocketAddr) -> Refusal {
         let base = format!("https://localhost:{}", address.port());
@@ -592,10 +588,7 @@ mod certificate_tests {
     async fn a_certificate_nobody_signed_is_told_apart_from_no_connection_and_not_tried_again() {
         let refusal = refused(crate::upstream_tls::tests::untrusted_server().await).await;
         assert_eq!(refusal.status, hyper::StatusCode::BAD_GATEWAY);
-        assert_eq!(
-            refusal.unreached,
-            Some(Unreached::Certificate(Fault::Untrusted))
-        );
+        assert_eq!(refusal.unreached, Some(Unreached::Fault(Fault::Untrusted)));
         assert!(!refusal.retry);
 
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -604,5 +597,51 @@ mod certificate_tests {
         let refusal = refused(address).await;
         assert_eq!(refusal.unreached, Some(Unreached::NoConnection));
         assert!(refusal.retry);
+    }
+
+    #[test]
+    fn a_request_takes_the_computers_proxy_and_what_that_refuses_ends_with_its_code() {
+        use crate::upstream_tls::proxy_tests::{
+            in_a_process_of_its_own, Answers, Certificate, Proxy,
+        };
+        let name = "claude_code::gateway::forward::connection_tests::\
+                    a_request_takes_the_computers_proxy_and_what_that_refuses_ends_with_its_code";
+        const REFUSES: &str = "THALAMUS_TEST_PROXY_REFUSES";
+        let folder = tempfile::tempdir().unwrap();
+        let certificate = Certificate::new(folder.path(), &["api.anthropic.com"]);
+        for (answers, refuses) in [(Answers::Connects, "0"), (Answers::Refuses(403), "1")] {
+            let proxy = Proxy::start(answers, certificate.server("hello"));
+            let url = proxy.url();
+            let settings = [
+                ("HTTPS_PROXY", &*url),
+                certificate.trusted(),
+                (REFUSES, refuses),
+            ];
+            if in_a_process_of_its_own(name, &settings) {
+                assert_eq!(proxy.asked(), ["api.anthropic.com:443"]);
+                continue;
+            }
+            let mut runtime = tokio::runtime::Builder::new_current_thread();
+            let runtime = runtime.enable_all().build().unwrap();
+            let upstream = Upstream::anthropic();
+            let sender = Sender::new(upstream.clone()).unwrap();
+            let body = Bytes::from_static(b"{}");
+            let headers = HeaderMap::new();
+            let sent = sender.send(Cleared(()), &upstream, "/v1/messages", headers, body);
+            let answer = runtime.block_on(sent);
+            if std::env::var(REFUSES).unwrap() == "0" {
+                assert_eq!(answer.unwrap().status(), 200);
+            } else {
+                let refusal = answer.expect_err("the proxy refused");
+                assert_eq!(
+                    refusal.unreached,
+                    Some(Unreached::Fault(Fault::ProxyRefused))
+                );
+                assert!(!refusal.retry);
+                let place = std::env::var("HTTPS_PROXY").unwrap();
+                assert!(refusal.message.contains(&place), "{refusal:?}");
+            }
+            return;
+        }
     }
 }

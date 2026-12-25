@@ -221,6 +221,7 @@ fn version_and_migration_chains_are_offline() {
                 ("thalamus_journal_position", 1_u32),
                 ("thalamus_bring_back", 1_u32),
                 ("thalamus_open_turn_notes", 1_u32),
+                ("thalamus_ride_refs", 1_u32),
             ]
             .into_iter()
             .map(|(name, version)| (name.to_owned(), serde_json::Value::from(version)))
@@ -315,6 +316,7 @@ fn restore_install_accepts_the_squash_point_but_refuses_an_older_backup() {
             ("thalamus_post_tool".into(), 1),
             ("thalamus_pre_tool".into(), 1),
             ("thalamus_retirement_erase".into(), 1),
+            ("thalamus_ride_refs".into(), 1),
             ("thalamus_routing_admissions".into(), 1),
             ("thalamus_step_pictures".into(), 1),
             ("thalamus_stopped_steps".into(), 1),

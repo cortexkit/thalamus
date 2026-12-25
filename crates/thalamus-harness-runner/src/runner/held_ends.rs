@@ -79,7 +79,8 @@ impl HeldHost {
         self.runs_on(&session.harness, session.content.as_ref())
     }
 
-    pub(super) fn runs_on(
+    /// Whether a session on `harness`, stored under `content`, runs on this host.
+    pub fn runs_on(
         &self,
         harness: &str,
         content: Option<&store::harness_content::ContentLocator>,
@@ -766,6 +767,7 @@ fn hand_over_withdrawn(
                     model: send.model.clone(),
                     effort_change_cache: None,
                     cache: super::cache_policy::of_frozen(&session.frozen),
+                    hook_generation: session.hook_generation(),
                     // Only programs a holder keeps come here, and those are checked
                     // whole, not run by run.
                     catalog: None,

@@ -125,6 +125,7 @@ async fn claude_move_and_return(rebuild: bool, named: bool) {
     }
     let before = a.runner.session(&reference).unwrap().unwrap();
     assert!(crate::agent_streams::is_agent_head(&before));
+    let ends = run_ends(&a, &from).await;
     let Some(ContentLocator::ClaudeCode { file, session }) = before.content.as_ref() else {
         panic!("missing source journal")
     };
@@ -187,6 +188,7 @@ async fn claude_move_and_return(rebuild: bool, named: bool) {
     }
     let after = b.runner.session(&reference).unwrap().unwrap();
     assert_eq!(after.lineage, before.lineage);
+    assert_eq!(run_ends(&b, &to).await, ends);
     assert_eq!(after.project_root, new_folder.to_str().unwrap());
     assert_eq!(
         after.host.unwrap().native_id,
@@ -260,6 +262,20 @@ async fn claude_move_and_return(rebuild: bool, named: bool) {
     );
     assert_only_device_id_differs(&actual, &sent_with(&a, next));
     assert_only_device_id_differs(&actual, &sent_with(&c, next));
+}
+
+/// Which message ends which run, as a reader is told.
+async fn run_ends(rig: &Rig, binding: &super::super::Binding) -> Vec<(Value, Value)> {
+    let page = rig
+        .call(binding, "session.read", json!({"limit": 50}))
+        .await;
+    let rows = page["messages"].as_array().unwrap().iter();
+    let ends: Vec<_> = rows
+        .filter(|row| row["run"]["final"] == true)
+        .map(|row| (row["mid"].clone(), row["run"]["run_id"].clone()))
+        .collect();
+    assert_eq!(ends.len(), 2, "{page}");
+    ends
 }
 
 async fn advance_mock_ids(source: &Rig, receivers: &[&Rig]) {

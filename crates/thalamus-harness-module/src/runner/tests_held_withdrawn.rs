@@ -622,7 +622,7 @@ async fn held_ends_pass_over_a_session_with_nothing_in_flight_without_decoding_i
     assert_eq!(run(&f, &finished.run_id).state, "completed");
     let conn = rusqlite::Connection::open(f._dir.path().join("store.db")).unwrap();
     conn.execute(
-        "UPDATE harness_runner_run SET record='not a run record' WHERE session_ref=?1",
+        "UPDATE harness_runner_run SET record='[]' WHERE session_ref=?1",
         [key()],
     )
     .unwrap();

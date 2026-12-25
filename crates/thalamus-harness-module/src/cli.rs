@@ -881,6 +881,7 @@ mod tests {
                     ("thalamus_journal_position", 1_u32),
                     ("thalamus_bring_back", 1_u32),
                     ("thalamus_open_turn_notes", 1_u32),
+                    ("thalamus_ride_refs", 1_u32),
                     ("thalamus_import", 1_u32),
                     ("thalamus_import_prepare", 1_u32),
                 ]

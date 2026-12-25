@@ -100,6 +100,8 @@ impl SteerRow {
         // Keep the existing row-wide metadata for a message with multiple sends.
         // The facts proving individual frames aren't additional row-wide marks.
         let mut facts = deliveries.first().cloned().unwrap_or_default();
+        let changed_by = SendFacts::of_message(deliveries.clone());
+        let changed_by = changed_by.map(|facts| facts.changed_by).unwrap_or_default();
         let single = candidates.len() == 1;
         let framed = candidates.len();
         for (words, frame) in candidates {
@@ -126,6 +128,7 @@ impl SteerRow {
             framed > 1 && frames.len() == framed && !deliveries.iter().any(Self::is_steer);
         let joined = joined.into_iter().collect::<Option<Vec<_>>>();
         let joined = joined.filter(|_| complete).unwrap_or_default();
+        facts.changed_by = changed_by;
         (!frames.is_empty()).then_some(Self {
             frames: FrameFacts::List(frames),
             facts,
@@ -223,6 +226,11 @@ mod tests {
                 ("c".into(), 3, 5, 9)
             ]
         );
+        let mut changed = all.clone();
+        changed[1].changed_by = vec!["hide".into()];
+        let row = SteerRow::of(changed, candidates()).unwrap();
+        assert_eq!(row.facts.send_id.as_deref(), Some("a"));
+        assert_eq!(row.facts.changed_by, ["hide"], "one of them was changed");
         // A notice that went out with a tool result of the same message is no part of it.
         let mut riding = all.clone();
         riding.push(SendFacts {

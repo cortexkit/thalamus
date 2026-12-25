@@ -560,6 +560,15 @@ test("tool results take OpenCode 2's content shape", () => {
   ] });
 });
 
+test("a tool result without content gives OpenCode an empty text, never an empty list", () => {
+  // From an empty list OpenCode 2.5.1 and 2.6.7 store and send the word `undefined`.
+  const empty = { content: [{ type: "text", text: "" }] };
+  assert.deepEqual(toolResult({ content: [] }), empty);
+  assert.deepEqual(toolResult({ content: [{ type: "text", text: "" }] }), empty);
+  // Nothing of this content is of a kind OpenCode takes.
+  assert.deepEqual(toolResult({ content: [{ type: "unknown" }] }), empty);
+});
+
 test("tool result text prefers output to content and serializes the whole fallback", () => {
   assert.deepEqual(toolResult({ content: [{ type: "text", text: "not shown" }], output: "é" }), { content: "é" });
   assert.deepEqual(toolResult({ extra: "x", result: "ok" }), { content: '{"extra":"x","result":"ok"}' });
