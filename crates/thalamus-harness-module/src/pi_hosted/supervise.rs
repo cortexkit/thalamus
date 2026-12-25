@@ -34,6 +34,7 @@ use super::{
 };
 use crate::config::HostedHeadsConfig;
 use crate::pi_head::{AttachState, PiHeadHost};
+use crate::proxy_env::{Asked, Harness};
 use crate::vault_relay::share::Plugin;
 use thalamus_holder::{
     attached::{Attached, End, HeldEvent, PluginAnswerer},
@@ -1247,28 +1248,16 @@ async fn watch_run(
                 return outcome;
             }
         }
+        // Without a drain, too: the model catalog's trust and the computer's proxy settings can
+        // change at any time.
+        let next = tokio::time::Instant::now() + nudge.every;
         let update_poll = nudge
             .update
             .deadline()
-            .map(|deadline| {
-                let now = tokio::time::Instant::now();
-                if nudge.update.launched && !ready {
-                    now + nudge.every
-                } else {
-                    deadline.min(now + nudge.every)
-                }
-            })
-            .or_else(|| {
-                nudge
-                    .update
-                    .settings
-                    .compat
-                    .model_facts_enabled()
-                    .then(|| tokio::time::Instant::now() + nudge.every)
-            });
+            .filter(|_| ready || !nudge.update.launched)
+            .map_or(next, |deadline| deadline.min(next));
         tokio::select! {
-            _ = tokio::time::sleep_until(update_poll.unwrap_or_else(tokio::time::Instant::now)),
-                if update_poll.is_some() => {}
+            _ = tokio::time::sleep_until(update_poll) => {}
             changed = broken.changed(), if writing => {
                 // The pipe's writer ended with nothing to report: the attachment ended,
                 // which the branch above reports.
@@ -1493,6 +1482,33 @@ async fn spawn_holder(
     .await
 }
 
+/// What the proxy variables of a Pi depend on whose own variables are `own`, which lose those.
+fn proxy_asked(own: &mut BTreeMap<String, String>, agent_dir: Option<&Path>) -> Asked {
+    let models = agent_dir.and_then(|agent| {
+        let models = std::fs::read(agent.join("models.json")).ok()?;
+        serde_json::from_slice::<Value>(&models).ok()
+    });
+    let harness = Harness {
+        own,
+        providers: &models.unwrap_or_default(),
+        knows_socks: true,
+    };
+    harness.asked()
+}
+
+/// Whether the Pi that `found` records was started with other proxy settings than a start now
+/// would give it.
+fn proxy_change(
+    settings: &Arc<Settings>,
+    found: &HolderRecord,
+    agent_dir: &Path,
+) -> Option<crate::proxy_change::Change> {
+    settings.host.proxy.look(found, &settings.secrets, || {
+        let (settings, agent_dir) = (settings.clone(), agent_dir.to_owned());
+        Box::new(move || proxy_asked(&mut hosted_for(&settings).env, Some(&agent_dir)))
+    })
+}
+
 async fn spawn_holder_at(
     settings: &Settings,
     data: &Path,
@@ -1502,16 +1518,24 @@ async fn spawn_holder_at(
     model_paths: Option<crate::model_facts::Paths>,
 ) -> Result<HolderRecord, String> {
     let image = crate::holder_launch::image().map_err(|error| error.to_string())?;
+    // Every Pi starts here, whatever it is for. Its environment holds nothing else than `spec`
+    // names, so this is the only way in which it learns of a proxy.
+    let mut spec = spec.clone();
+    let agent_dir = spec.env.get("PI_CODING_AGENT_DIR").map(PathBuf::from);
+    let asked = proxy_asked(&mut spec.env, agent_dir.as_deref());
+    let proxy = settings.host.proxy.variables(asked).await;
+    spec.env.extend(proxy.clone());
     let launched = secrets
         .launch_with_relay(
             data,
             &image,
-            spec,
+            &spec,
             settings
                 .vault_relay
                 .as_ref()
                 .map(|relay| (relay, relay_plugins(hosted))),
             model_paths,
+            Some(&proxy),
         )
         .await
         .map_err(|error| error.to_string())?;

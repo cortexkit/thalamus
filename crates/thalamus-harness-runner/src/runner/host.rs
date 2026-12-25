@@ -646,8 +646,9 @@ pub trait Host: std::any::Any + Send + Sync {
     fn runner_holds_queued_sends(&self) -> bool {
         false
     }
-    /// Starting a new turn replaces this host's only record of how its previous
-    /// turn ended. Commit that ending before handing it another queued prompt.
+    /// Whether the run before must have ended before this host is handed another queued
+    /// prompt: starting a new turn replaces the host's only record of how the last one
+    /// ended, or the host is idle before the runner knows that.
     fn needs_settled_predecessor(&self) -> bool {
         false
     }
@@ -1263,6 +1264,16 @@ pub trait Host: std::any::Any + Send + Sync {
     /// the wait; the first failed start attempt records the evidence again.
     fn unavailable_cause(&self, _key: &str, _session: &SessionId) -> Option<&'static str> {
         None
+    }
+    /// A run of session `key`, stored under `content`, has ended because it had no connection
+    /// to its provider ([`super::connection::failed`]). For a host whose program keeps the
+    /// network settings of its start: they may be out of date. Called once the end is stored,
+    /// possibly under the session's lock, so it only notes the fact.
+    fn connection_failed(
+        &self,
+        _key: &str,
+        _content: Option<&super::store::harness_content::ContentLocator>,
+    ) {
     }
     /// Why the program that serves the session under `content` can't start a turn now
     /// because of the model catalog's trust state, or why none could be launched for it.

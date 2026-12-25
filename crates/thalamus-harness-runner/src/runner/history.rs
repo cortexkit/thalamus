@@ -686,6 +686,7 @@ impl Runner {
             row.speaks_for = facts.marks.speaks_for;
             row.notice = facts.marks.notice;
             row.keep = facts.marks.keep;
+            row.changed_by = facts.changed_by;
             // The parts the host wrote, the same facts an opted-in read lists as
             // `host_parts` (none while the switch is off), named by the row's own part keys.
             let host =
@@ -892,6 +893,7 @@ impl Runner {
         row.speaks_for.clone_from(&facts.speaks_for);
         row.notice = facts.notice;
         row.keep = facts.keep;
+        row.changed_by.clone_from(&beside.changed_by);
         row.notices.clone_from(&facts.notices);
         row.rich_ui.clone_from(&facts.rich_ui);
         row.model_fallback.clone_from(&facts.model_fallback);

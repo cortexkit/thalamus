@@ -413,7 +413,19 @@ fn assign(
 /// A rewrite, or a row an older build left stale, matched against the previously sealed
 /// body: same kind, same call id, and for text and reasoning the same text digest. A
 /// call is tied to the old part with its id.
+///
+/// When the kinds and calls are the same one by one, only words changed (Antigravity
+/// writes a reply's last line break after the reply is finished), and every part keeps
+/// its order.
 fn match_signature(prior: &[(PartSignature, u32)], next: &[PartSignature]) -> (Vec<u32>, bool) {
+    if prior.len() == next.len()
+        && prior
+            .iter()
+            .zip(next)
+            .all(|((old, _), new)| old.0 == new.0 && old.1 == new.1)
+    {
+        return (prior.iter().map(|(_, order)| *order).collect(), false);
+    }
     let known: Vec<u32> = prior.iter().map(|(_, order)| *order).collect();
     assign(
         next.len(),

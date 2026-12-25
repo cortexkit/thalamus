@@ -56,7 +56,7 @@ fn calls_of(row: &Value) -> Vec<(String, u64)> {
 }
 
 /// Two turns in use after the border. A module wrote the first one's prompt, which has a photo.
-/// An app sent the second one's; it is one ended run, whose second call failed, and a module's
+/// An app sent the second one's, in which a module replaced a word; it is one ended run, whose second call failed, and a module's
 /// notice went out with the result of its first.
 async fn chat_with_records(shape: Shape) -> (World, Rig) {
     let turn = per_turn(shape);
@@ -94,7 +94,7 @@ async fn chat_with_records(shape: Shape) -> (World, Rig) {
         &row_id(&asked[0]),
         "prefrontal-core",
         "typed",
-        json!({"client_message_id":"typed-1"}),
+        json!({"client_message_id":"typed-1","changed_by":["hide-phones"]}),
     );
     let mid = row_id(&asked[1]);
     let (call, at) = calls_of(&asked[1]).remove(0);
@@ -130,6 +130,13 @@ async fn chat_with_records(shape: Shape) -> (World, Rig) {
     rig.runner
         .store
         .write(&rig.key, |tx| {
+            // Accepting a send whose message was changed marks the session so.
+            tx.tx.execute(
+                "UPDATE harness_runner_session
+                 SET record=json_set(record,'$.changed_messages',json('true'))
+                 WHERE session_ref=?1",
+                [&rig.key],
+            )?;
             tx.tx.execute(
                 "INSERT INTO harness_runner_run(session_ref,run_id,seq,record,summary)
                  VALUES (?1,?2,1000,?3,?3)",
@@ -278,6 +285,7 @@ fn shown(row: &Value) -> Value {
         "keep",
         "rich_ui",
         "reply_method",
+        "changed_by",
         "run",
         "written_at",
     ];
@@ -413,6 +421,10 @@ async fn the_messages_in_use_keep_what_stands_beside_them_there_and_back() {
                 .rows
                 .iter()
                 .any(|row| row["client_message_id"] == "typed-1")
+                && before
+                    .rows
+                    .iter()
+                    .any(|row| row["changed_by"] == json!(["hide-phones"]))
                 && before.rows.iter().any(|row| row["keep"] == true)
                 && before.rows.iter().any(|row| row["rich_ui"].is_object()),
             "{case}: the source has too little to compare"
@@ -473,6 +485,13 @@ async fn the_messages_in_use_keep_what_stands_beside_them_there_and_back() {
         let mut fourth = chat_at(&world, &third, to, &on.intent, &on.view);
         fourth.step(&system, &tools).await;
         let sealed = reading(&fourth, used).await;
+        let of_display = |reading: &Reading| -> Vec<Value> {
+            let rows = reading.shown.iter().map(|row| &row["row"]["changed_by"]);
+            rows.filter(|by| !by.is_null()).cloned().collect()
+        };
+        for reading in [&before, &there, &again, &sealed] {
+            assert_eq!(of_display(reading), [json!(["hide-phones"])], "{case}");
+        }
         for (own, other) in before.rows.iter().zip(&sealed.rows) {
             let (own, other) = (undivided(beside(own)), undivided(beside(other)));
             for name in [
@@ -487,6 +506,7 @@ async fn the_messages_in_use_keep_what_stands_beside_them_there_and_back() {
                 "notice",
                 "keep",
                 "rich_ui",
+                "changed_by",
                 "run",
             ] {
                 assert_eq!(other[name], own[name], "{case}: {name}");

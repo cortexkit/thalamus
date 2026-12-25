@@ -26,8 +26,9 @@ const PIECE: usize = 64 * 1024;
 ///
 /// No connection: Google got nothing of the request.
 pub(super) const UNREACHABLE: &str = "UNREACHABLE";
-/// No connection either, and the next try ends the same way: the certificate didn't pass.
-pub(super) const CERTIFICATE: &str = "CERTIFICATE";
+/// No connection either, and the next try ends the same way: the certificate didn't pass, or the
+/// proxy said no.
+pub(super) const NO_WAY: &str = "NO_WAY";
 /// The connection broke or stopped moving after some of the request was sent.
 pub(super) const BROKEN: &str = "CONNECTION_BROKEN";
 /// Google got the whole request and never began to answer.
@@ -141,8 +142,11 @@ pub(super) async fn send<C: Connect + Clone + Send + Sync + 'static>(
         }
         return Err(match (progress.at.load(Ordering::Acquire), error) {
             (CONNECTING, error) => {
-                let fault = error.and_then(|error| crate::upstream_tls::certificate_fault(&error));
-                fault.map_or_else(unreachable_host, untrusted_host)
+                let fault = error.as_ref().and_then(|error| {
+                    let fault = crate::upstream_tls::connection_fault(error)?;
+                    Some((fault, crate::upstream_tls::proxy_words(error)))
+                });
+                fault.map_or_else(unreachable_host, |(fault, why)| faulty(fault, why))
             }
             (UPLOADED, None) => silent(),
             _ => Refusal::new(
@@ -170,9 +174,10 @@ pub(super) fn unreachable_host() -> Refusal {
     )
 }
 
-/// Google's certificate, or whatever answered in its place, didn't pass.
-pub(super) fn untrusted_host(fault: crate::runner::certificate::Fault) -> Refusal {
-    use crate::runner::certificate::Fault;
+/// Google's certificate, or whatever answered in its place, didn't pass, or the computer's proxy
+/// led nowhere, as `proxy` says in its own words.
+pub(super) fn faulty(fault: crate::runner::connection::Fault, proxy: Option<String>) -> Refusal {
+    use crate::runner::connection::Fault;
     let message = match fault {
         Fault::Untrusted => {
             "The connection to Google ended because this computer doesn't trust the certificate \
@@ -186,8 +191,40 @@ pub(super) fn untrusted_host(fault: crate::runner::certificate::Fault) -> Refusa
             "The connection to Google ended because another server answered. A Wi-Fi that wants \
              a sign-in first does that."
         }
+        Fault::ProxyUnreachable | Fault::ProxyRefused | Fault::ProxyWantsSignIn => {
+            "The proxy of this computer didn't connect to Google."
+        }
     };
-    Refusal::new(StatusCode::BAD_GATEWAY, CERTIFICATE, message).ending_run(fault.run_error(message))
+    let message = proxy.map_or_else(
+        || message.to_owned(),
+        |proxy| format!("Google couldn't be reached. {proxy}"),
+    );
+    let code = if fault.is_permanent() {
+        NO_WAY
+    } else {
+        UNREACHABLE
+    };
+    let error = fault.run_error(message.clone());
+    Refusal::new(StatusCode::BAD_GATEWAY, code, message).ending_run(error)
+}
+
+/// Whether another of Google's hosts may still answer the request that ended with `refusal`: this
+/// one couldn't be reached, or the proxy doesn't let anybody through to it.
+pub(super) fn is_about_this_host(refusal: &Refusal) -> bool {
+    use crate::runner::connection::Fault;
+    let refused = Fault::ProxyRefused.code();
+    let error = refusal.run_error.as_ref();
+    refusal.code == UNREACHABLE || error.is_some_and(|error| error.provider_code == refused)
+}
+
+/// What a request ends with that wasn't sent, because the question before it ended with
+/// `refusal`. How far that question came doesn't matter then, only why it found no connection.
+pub(super) fn before_the_request(refusal: Refusal) -> Refusal {
+    if [UNREACHABLE, NO_WAY].contains(&refusal.code) {
+        refusal
+    } else {
+        unreachable_host()
+    }
 }
 
 /// Whether Google can have worked on a request that ended with `refusal`.
@@ -233,18 +270,14 @@ mod tests {
     #[tokio::test]
     async fn a_certificate_nobody_signed_ends_the_run_at_once_with_the_contracts_code() {
         let address = crate::upstream_tls::tests::untrusted_server().await;
-        let connector = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_tls_config(crate::upstream_tls::config().unwrap())
-            .https_only()
-            .enable_http1()
-            .build();
+        let connector = crate::upstream_tls::connector().unwrap();
         let client = Client::builder(TokioExecutor::new()).build(connector);
         let request = Request::post(format!("https://localhost:{}/", address.port()))
             .body(())
             .unwrap();
         let sent = send(&client, request, Bytes::from_static(b"{}"), &PATIENCE).await;
         let refusal = sent.expect_err("the certificate must not pass");
-        assert_eq!(refusal.code, CERTIFICATE);
+        assert_eq!(refusal.code, NO_WAY);
         assert!(!was_sent(&refusal));
         assert!(super::super::provider_error::NoAnswer::of(&refusal).is_none());
         let error = refusal.error();

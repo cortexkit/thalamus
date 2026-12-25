@@ -42,6 +42,7 @@ pub(crate) struct Usage {
 impl Usage {
     fn fill_reported(&mut self, report: &Reported, source: Source) {
         let had_output = self.counts.output.is_some();
+        let had_reasoning = self.counts.reasoning.is_some();
         macro_rules! fill {
             ($($field:ident => $name:ident,)*) => { $(
                 if self.counts.$field.is_none() && report.$field.is_some() {
@@ -53,6 +54,11 @@ impl Usage {
         counters!(fill);
         if !had_output && report.output.is_some() {
             self.counts.reasoning_included_in_output = report.reasoning_included_in_output;
+        }
+        // Whoever gave the output may have said nothing of reasoning, as Anthropic does.
+        if !had_reasoning && self.counts.reasoning.is_some() {
+            let included = &mut self.counts.reasoning_included_in_output;
+            *included = included.or(report.reasoning_included_in_output);
         }
     }
 
@@ -72,8 +78,13 @@ impl Usage {
         self.counts.clone()
     }
 
+    /// The payer row's `usage_json`. Reasoning goes out only beside the flag that says whether
+    /// the output counts it ([`crate::payer::report::usage_json`]).
     pub(crate) fn payer_json(&self) -> String {
         let counts = self.counts();
+        let reasoning = counts
+            .reasoning
+            .filter(|_| counts.reasoning_included_in_output.is_some());
         let mut usage = serde_json::Map::new();
         let mut object = serde_json::Map::new();
         for (name, value) in [
@@ -81,7 +92,7 @@ impl Usage {
             ("cached_input_tokens", counts.cache_read),
             ("cache_write_tokens", counts.cache_write),
             ("output_tokens", counts.output),
-            ("reasoning_tokens", counts.reasoning),
+            ("reasoning_tokens", reasoning),
         ] {
             if let Some(value) = value {
                 usage.insert(name.into(), json!(value));

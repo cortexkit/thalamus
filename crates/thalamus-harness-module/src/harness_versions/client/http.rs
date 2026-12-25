@@ -6,7 +6,6 @@ use hyper::{
     header::{CONNECTION, IF_NONE_MATCH, USER_AGENT},
     Request, StatusCode, Uri,
 };
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::{
     client::legacy::connect::HttpConnector, client::legacy::Client, rt::TokioExecutor,
 };
@@ -62,14 +61,15 @@ impl ListEndpoint {
     }
 }
 
-enum DirectClient {
+enum ListClient {
+    /// For a stand-in on this computer.
     Http(Client<HttpConnector, Empty<Bytes>>),
-    Https(Client<HttpsConnector<HttpConnector>, Empty<Bytes>>),
+    Https(Client<crate::upstream_tls::Connector, Empty<Bytes>>),
 }
 
 pub(super) struct Transport {
     endpoint: ListEndpoint,
-    client: DirectClient,
+    client: ListClient,
 }
 
 #[derive(Debug)]
@@ -80,23 +80,18 @@ pub(super) enum Reply {
 
 impl Transport {
     pub(super) fn new(endpoint: ListEndpoint) -> Result<Self, String> {
-        // Hyper's direct connector has no environment proxy or redirect layer. Do not retry
-        // connections or pool them; each scheduled attempt represents a single GET.
+        // Hyper follows no redirect. Do not retry connections or pool them; each scheduled
+        // attempt represents a single GET.
         let mut builder = Client::builder(TokioExecutor::new());
         builder
             .retry_canceled_requests(false)
             .pool_max_idle_per_host(0);
         let client = if endpoint.0.scheme_str() == Some("https") {
-            let tls = crate::upstream_tls::config()
+            let connector = crate::upstream_tls::connector()
                 .map_err(|why| format!("cannot configure list endpoint TLS: {why}"))?;
-            let connector = HttpsConnectorBuilder::new()
-                .with_tls_config(tls)
-                .https_only()
-                .enable_http1()
-                .build();
-            DirectClient::Https(builder.build(connector))
+            ListClient::Https(builder.build(connector))
         } else {
-            DirectClient::Http(builder.build_http())
+            ListClient::Http(builder.build_http())
         };
         Ok(Self { endpoint, client })
     }
@@ -116,10 +111,14 @@ impl Transport {
         }
         let request = request.body(Empty::new()).map_err(|why| why.to_string())?;
         let response = match &self.client {
-            DirectClient::Http(client) => client.request(request).await,
-            DirectClient::Https(client) => client.request(request).await,
+            ListClient::Http(client) => client.request(request).await,
+            ListClient::Https(client) => client.request(request).await,
         }
-        .map_err(|why| format!("list request failed: {why}"))?;
+        .map_err(|why| {
+            let proxy = crate::upstream_tls::proxy_words(&why);
+            let why = proxy.unwrap_or_else(|| why.to_string());
+            format!("list request failed: {why}")
+        })?;
 
         match response.status() {
             StatusCode::NOT_MODIFIED => Ok(Reply::NotModified),

@@ -118,6 +118,7 @@ impl Daemon {
             management,
             Default::default(),
             serving,
+            &signal.scopes.clone(),
             signal,
             false,
         )

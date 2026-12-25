@@ -244,17 +244,17 @@ pub(crate) async fn a_denied_and_a_rewritten_call(mut chat: Chat<'_>) {
         let request = json!({"method": method, "params": params});
         samples.push((stem.to_owned(), request, answer));
     }
-    record(Path::new(&dir), &samples);
+    record(Path::new(&dir), README, &samples);
 }
 
-/// Write the sample folder: each request beside its answer, the README and the checksums.
-fn record(dir: &Path, samples: &[(String, Value, Value)]) {
+/// Write a sample folder: each request beside its answer, `readme` and the checksums.
+pub(crate) fn record(dir: &Path, readme: &str, samples: &[(String, Value, Value)]) {
     use sha2::{Digest, Sha256};
     let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
     let host = host.trim().to_ascii_lowercase();
     assert!(!host.is_empty(), "the recording host has no name");
     std::fs::create_dir_all(dir).unwrap();
-    let mut files = vec![("README.md".to_owned(), README.to_owned())];
+    let mut files = vec![("README.md".to_owned(), readme.to_owned())];
     for (stem, request, reply) in samples {
         for (suffix, body) in [("request", request), ("reply", reply)] {
             let text = serde_json::to_string_pretty(body).unwrap() + "\n";
@@ -267,10 +267,12 @@ fn record(dir: &Path, samples: &[(String, Value, Value)]) {
         let personal = crate::runner::tests::private(&text);
         assert!(personal.is_none(), "personal data in {name}: {personal:?}");
         let lower = text.to_ascii_lowercase();
-        assert!(
-            !lower.contains(&host),
-            "the recording host's name is in {name}"
-        );
+        if let Some(at) = lower.find(&host) {
+            let near = lower.as_bytes();
+            let near = &near[at.saturating_sub(120)..near.len().min(at + host.len() + 120)];
+            let near = String::from_utf8_lossy(near);
+            panic!("the recording host's name is in {name}: {near}");
+        }
         std::fs::write(dir.join(&name), &text).unwrap();
         sums += &format!("{:x}  {name}\n", Sha256::digest(text.as_bytes()));
     }
