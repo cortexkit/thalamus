@@ -2662,10 +2662,15 @@ async fn serve_control<R: AsyncRead + Unpin>(
                     }
                     if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&frame.body) {
                         if body["op"] == subc_protocol::config::CONFIG_CHANGED_OP {
-                            // Every field needs a replacement process. A hint never
-                            // authorizes a new view in the running process.
-                            if serde_json::from_value::<subc_protocol::config::ConfigChanged>(body).is_err() {
-                                tracing::warn!(target: "settings", "ignoring malformed config.changed");
+                            match serde_json::from_value::<subc_protocol::config::ConfigChanged>(body) {
+                                // A project has no settings of this module.
+                                Ok(hint) if hint.project_id.is_some() => {}
+                                Ok(_) => {
+                                    if let Some(replies) = config_replies {
+                                        replies.hint();
+                                    }
+                                }
+                                Err(_) => tracing::warn!(target: "settings", "ignoring malformed config.changed"),
                             }
                             continue;
                         }

@@ -191,7 +191,7 @@ async fn announce(stream: &mut (impl AsyncWrite + Unpin), window: Duration) {
     .await;
 }
 
-async fn ping(stream: &mut UnixStream) {
+async fn ping(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) {
     write_frame(
         stream,
         &Frame::build(FrameType::Ping, flags(), 0, 0, 41, vec![]).unwrap(),
@@ -305,6 +305,76 @@ async fn refused_resume_takes_the_restart_row_without_another_attempt() {
     .unwrap();
     assert!(end.restart);
     assert!(control.signal.stopping());
+}
+
+/// Turning Settings protection on approves the settings that the module already runs with. The
+/// daemon hints at the approved view, and a view without an answer counts as refused.
+#[tokio::test]
+async fn a_hint_at_approved_settings_is_answered_and_the_process_goes_on() {
+    // Hosts that never came up are no reason to refuse settings that are in use.
+    for (same, ready) in [(true, true), (true, false), (false, true)] {
+        timeout(Duration::from_secs(10), async {
+            let mut daemon = Daemon::new();
+            daemon
+                .ack
+                .subc_capabilities
+                .push(CONFIG_GATE_CAPABILITY.into());
+            let (serving, _) = watch::channel(Serving::Unavailable);
+            let (mut control, mut stream) = daemon.running(Default::default(), serving);
+            let config = LaunchConfig::resolve(Default::default(), Default::default());
+            let daemon_side = async {
+                let hint = subc_protocol::config::ConfigChanged::new(1, vec![]);
+                send(&mut stream, FrameType::Push, 0, hint).await;
+                let declare = read_frame(&mut stream).await.unwrap().unwrap();
+                let _: ConfigDeclareRequest = serde_json::from_slice(&declare.body).unwrap();
+                let corr = declare.header.corr;
+                send(
+                    &mut stream,
+                    FrameType::Response,
+                    corr,
+                    ConfigDeclareReply::new(),
+                )
+                .await;
+                let get = read_frame(&mut stream).await.unwrap().unwrap();
+                let _: ConfigGetRequest = serde_json::from_slice(&get.body).unwrap();
+                let mut settings = config.settings.clone();
+                if !same {
+                    settings.carry_containment = !settings.carry_containment;
+                }
+                let settings = serde_json::to_value(settings).unwrap();
+                let mut approved = ConfigView::new(
+                    1,
+                    settings,
+                    Default::default(),
+                    vec![],
+                    ConfigStatus::Pending,
+                );
+                approved.attempt = Some(3);
+                let reply = ConfigGetReply::new(None, Some(approved));
+                send(&mut stream, FrameType::Response, get.header.corr, reply).await;
+                let applied = read_frame(&mut stream).await.unwrap().unwrap();
+                let report: ConfigAppliedRequest = serde_json::from_slice(&applied.body).unwrap();
+                assert_eq!((report.generation, report.attempt), (1, 3));
+                assert_eq!(report.result.is_ack(), same);
+                assert_eq!(report.reasons.is_empty(), same);
+                let corr = applied.header.corr;
+                send(
+                    &mut stream,
+                    FrameType::Response,
+                    corr,
+                    ConfigAppliedReply::new(),
+                )
+                .await;
+                ping(&mut stream).await;
+            };
+            tokio::select! {
+                _ = control.wait(Some((&config, ready))) => panic!("the module ended"),
+                () = daemon_side => {}
+            }
+        })
+        .await
+        .unwrap();
+    }
 }
 
 #[tokio::test]

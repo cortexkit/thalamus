@@ -386,7 +386,17 @@ impl<'a> Control<'a> {
 
     pub(super) async fn wait(&mut self, config: Option<(&LaunchConfig, bool)>) -> End {
         loop {
-            let ended = (&mut self.wire.task).await;
+            let replies = self.wire.replies.clone();
+            let ended = tokio::select! {
+                ended = &mut self.wire.task => ended,
+                () = replies.hinted(), if config.is_some() => {
+                    let (config, _) = config.expect("checked by the branch");
+                    match self.look_at_settings_again(config).await {
+                        Ok(()) => continue,
+                        Err(ended) => ended,
+                    }
+                }
+            };
             if let Err(end) = self
                 .after_end(ended, config.map(|(config, ready)| (config, Some(ready))))
                 .await
@@ -394,6 +404,55 @@ impl<'a> Control<'a> {
                 return end;
             }
         }
+    }
+
+    /// The daemon says that the view of the settings changed. A change that this process can't
+    /// take makes the daemon start a new one, so the view should have the settings this process
+    /// runs with, as when the person turns Settings protection on. The daemon still waits for
+    /// the answer, and takes a view without one for refused. `Err` when the connection ended
+    /// meanwhile.
+    async fn look_at_settings_again(
+        &mut self,
+        config: &LaunchConfig,
+    ) -> Result<(), Result<Result<(), Error>, tokio::task::JoinError>> {
+        let loaded = tokio::select! {
+            ended = &mut self.wire.task => return Err(ended),
+            loaded = load_settings(&self.wire.tx, &self.wire.replies, &self.ack, self.deployment, self.user) => loaded,
+        };
+        let loaded = match loaded {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                tracing::warn!(target: "settings", %error, "the changed settings couldn't be read; the running ones stay");
+                return Ok(());
+            }
+        };
+        let Some(mut report) = loaded.report else {
+            return Ok(());
+        };
+        if loaded.config.settings != config.settings {
+            tracing::warn!(target: "settings", generation = report.generation,
+                "the daemon offered other settings to a running module; they need a new start");
+            config_gate::not_applied(&mut report, "these settings need a new start of the module");
+        }
+        let reported = tokio::select! {
+            ended = &mut self.wire.task => return Err(ended),
+            reported = self.wire.replies.report(&self.wire.tx, &report) => reported,
+        };
+        match reported {
+            Ok(()) if report.result.is_ack() => {
+                tracing::info!(target: "settings", generation = report.generation, "the approved settings are the ones this process runs with");
+                // A start without approved settings said so on health; they are approved now.
+                let warnings = loaded.config.warnings.iter();
+                let warnings =
+                    warnings.map(|warning| format!("{}: {}", warning.pointer, warning.reason));
+                self.health.settings(None, "", warnings.collect());
+            }
+            Ok(()) => {}
+            Err(error) => {
+                tracing::warn!(target: "settings", %error, "the answer to the approved settings didn't arrive");
+            }
+        }
+        Ok(())
     }
 
     #[cfg(windows)]
