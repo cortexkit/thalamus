@@ -221,8 +221,8 @@ async fn send(
 }
 
 /// Send while the catalog's trust state allows `allowed` requests to the model.
-async fn send_while(
-    forward: &NativeForward<HttpConnector>,
+async fn send_while<C: Connect + Clone + Send + Sync + 'static>(
+    forward: &NativeForward<C>,
     body: &Value,
     retry: bool,
     fresh: bool,
@@ -584,4 +584,60 @@ async fn a_request_without_the_agents_user_agent_is_refused_before_any_send() {
         .unwrap_err();
     assert_eq!(refusal.status, 400);
     assert!(seen.lock().unwrap().is_empty());
+}
+
+/// The proxy may know only one of Google's hosts. When it lets nobody through, the run ends with
+/// that, also when the first question was the one for the models.
+#[test]
+fn a_request_takes_the_computers_proxy_and_the_host_it_lets_through() {
+    use crate::upstream_tls::proxy_tests::{in_a_process_of_its_own, Answers, Certificate, Proxy};
+    let name = "antigravity::gateway::native_forward::tests::\
+                a_request_takes_the_computers_proxy_and_the_host_it_lets_through";
+    const CODE: &str = "THALAMUS_TEST_EXPECTED_FAULT";
+    let (daily, other) = (
+        "daily-cloudcode-pa.googleapis.com",
+        "cloudcode-pa.googleapis.com",
+    );
+    let folder = tempfile::tempdir().unwrap();
+    let certificate = Certificate::new(folder.path(), &[daily, other]);
+    let models = r#"{"models":{"gemini-4-neon-low":{"model":"MODEL_PLACEHOLDER_M534"}}}"#;
+    for (answers, code, asked) in [
+        // The list of models, then the request itself.
+        (
+            Answers::RefusesOnly("daily-"),
+            "",
+            vec![daily, other, daily, other],
+        ),
+        (Answers::Refuses(403), "proxy_refused", vec![daily, other]),
+        (Answers::Refuses(407), "proxy_wants_sign_in", vec![daily]),
+    ] {
+        let proxy = Proxy::start(answers, certificate.server(models));
+        let url = proxy.url();
+        let settings = [("HTTPS_PROXY", &*url), certificate.trusted(), (CODE, code)];
+        if in_a_process_of_its_own(name, &settings) {
+            let asked: Vec<_> = asked.iter().map(|host| format!("{host}:443")).collect();
+            assert_eq!(proxy.asked(), asked);
+            continue;
+        }
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let answer = runtime.enable_all().build().unwrap().block_on(async {
+            let forward = NativeForward::new(Arc::new(Tokens)).unwrap();
+            send_while(&forward, &gemini_request(), false, false, usize::MAX).await
+        });
+        let code = std::env::var(CODE).unwrap();
+        if code.is_empty() {
+            assert_eq!(answer.unwrap().status(), 200);
+        } else {
+            let refusal = answer.expect_err("the proxy refused");
+            assert!(!upload::was_sent(&refusal));
+            let error = refusal.error();
+            assert_eq!(
+                (&*error.class, &*error.provider_code),
+                ("permanent", &*code)
+            );
+            let place = std::env::var("HTTPS_PROXY").unwrap();
+            assert!(error.message.contains(&place), "{error:?}");
+        }
+        return;
+    }
 }

@@ -1,7 +1,11 @@
 //! Planned replacement of the held OpenCode 2 server.
 
 use super::*;
-use crate::{holder_launch::compat::Verdict, runner::held_ends};
+use crate::{
+    holder_launch::compat::Verdict,
+    proxy_change::{self, Change},
+    runner::held_ends,
+};
 use std::sync::Weak;
 use thalamus_holder::record::HolderRecord;
 
@@ -70,12 +74,16 @@ impl Opencode2Host {
             return false;
         };
         let holder_id = self.role.holder_id();
+        let proxy = self.proxy_change();
         if runner.host_drain_deadline(holder_id).is_none() {
             self.drain_if_outdated();
+            if proxy == Some(Change::Now) {
+                self.begin_drain_with_reason(proxy_change::REASON.into());
+            }
         }
-        let Some(deadline) = runner.host_drain_deadline(holder_id) else {
+        if proxy.is_none() && runner.host_drain_deadline(holder_id).is_none() {
             return false;
-        };
+        }
         let (holder, attachment) = {
             let guard = self.server.lock().await;
             let Some(current) = guard
@@ -89,6 +97,18 @@ impl Opencode2Host {
                 current.held.record.holder.identity.clone(),
                 current.held.attachment(),
             )
+        };
+        // With no drain yet, only the proxy settings changed. The server still serves its chats,
+        // so the drain that holds them back begins only when none has a turn running.
+        let begun = runner.host_drain_deadline(holder_id).is_some()
+            || runner.begin_host_drain_if_idle(
+                holder_id,
+                self.held_host(),
+                proxy_change::REASON.into(),
+                crate::config::host_drain_max(self.config.drain_max_minutes),
+            );
+        let Some(deadline) = runner.host_drain_deadline(holder_id).filter(|_| begun) else {
+            return false;
         };
         let idle = runner.host_drain_idle(holder_id).unwrap_or(false);
         let bound = !idle && tokio::time::Instant::now() >= deadline;

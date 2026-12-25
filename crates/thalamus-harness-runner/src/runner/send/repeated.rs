@@ -54,8 +54,12 @@ impl Runner {
             (_, _, Some(sent)) => TEXT_FIELDS
                 .iter()
                 .all(|name| sent.get(*name) == fields.get(*name)),
+            // Hooks can have changed the words before the host stored them, so its text needn't
+            // be the send's: when the plan has such a hook now, or when a module that may be
+            // gone from the plan by now changed this message.
             (Some(_), Some(_), None) => {
-                super::step_transform::rewrites_prompts(&session.step_items)
+                super::step_transform::rewrites_prompts(session.accepted_items())
+                    || self.was_changed(session_ref, &message.mid)?
             }
             _ => true,
         };
@@ -78,5 +82,17 @@ impl Runner {
         Ok(Some(
             json!({"state": states::FINISHED, "delivered": delivered}),
         ))
+    }
+
+    /// Whether a module replaced text of message `mid` before it was stored.
+    fn was_changed(&self, session_ref: &str, mid: &str) -> Result<bool, Refusal> {
+        Ok(self.store.snapshot(session_ref, |tx| {
+            let moved = tx.moved_messages(&[mid])?;
+            let moved = moved.get(mid).and_then(|message| message.beside.as_ref());
+            Ok(match moved {
+                Some(beside) => !beside.changed_by.is_empty(),
+                None => !tx.message_send_facts(mid)?.changed_by.is_empty(),
+            })
+        })?)
     }
 }

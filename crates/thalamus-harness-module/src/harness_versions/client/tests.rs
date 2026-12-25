@@ -547,3 +547,23 @@ async fn shutdown_cancels_the_active_request_and_joins_the_worker() {
     time::advance(Duration::from_secs(2 * 3600)).await;
     peer.assert_no_connection();
 }
+
+#[test]
+fn the_list_comes_through_the_computers_proxy() {
+    use crate::upstream_tls::proxy_tests::{in_a_process_of_its_own, Answers, Certificate, Proxy};
+    let name = "harness_versions::client::tests::the_list_comes_through_the_computers_proxy";
+    let folder = tempfile::tempdir().unwrap();
+    let certificate = Certificate::new(folder.path(), &["models.cortexkit.io"]);
+    let proxy = Proxy::start(Answers::Connects, certificate.server("a list"));
+    let url = proxy.url();
+    if in_a_process_of_its_own(name, &[("HTTPS_PROXY", &*url), certificate.trusted()]) {
+        assert_eq!(proxy.asked(), ["models.cortexkit.io:443"]);
+        return;
+    }
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    let reply = runtime.enable_all().build().unwrap().block_on(async {
+        let transport = Transport::new(ListEndpoint::public()).unwrap();
+        transport.fetch(None).await.unwrap()
+    });
+    assert!(matches!(reply, Reply::Envelope(body) if body == "a list"));
+}

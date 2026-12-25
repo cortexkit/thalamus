@@ -903,6 +903,20 @@ impl Compaction {
     /// Erase the session's provider state, raising its history-version floor past
     /// `served`, the newest version its record served.
     pub fn erase(&self, session_ref: &str, served: u64) -> Result<(), String> {
+        self.forget_memory(session_ref);
+        self.store.erase(session_ref).map_err(|e| e.to_string())?;
+        self.store
+            .raise_history_floor(session_ref, served.saturating_add(1))
+            .map_err(|e| e.to_string())?;
+        self.recovered
+            .lock()
+            .expect("recovered set")
+            .remove(session_ref);
+        Ok(())
+    }
+
+    /// Drop what this process keeps of the session in memory, but not its stored state.
+    fn forget_memory(&self, session_ref: &str) {
         self.away.forget(session_ref);
         self.mapped.forget(session_ref);
         self.steps.forget(session_ref);
@@ -913,15 +927,13 @@ impl Compaction {
             .remove(session_ref);
         self.setups.lock().expect("setups").remove(session_ref);
         self.omitted.forget(session_ref);
-        self.store.erase(session_ref).map_err(|e| e.to_string())?;
-        self.store
-            .raise_history_floor(session_ref, served.saturating_add(1))
-            .map_err(|e| e.to_string())?;
-        self.recovered
-            .lock()
-            .expect("recovered set")
-            .remove(session_ref);
-        Ok(())
+    }
+
+    /// The session came back to this computer in a move. What this process remembers is of the
+    /// copy that stayed behind when it left, and its provider needs a new Setup.
+    pub(crate) fn returned(&self, session_ref: &str) {
+        self.forget_memory(session_ref);
+        self.store.read_anew_after(session_ref, || ());
     }
 
     /// The first history version a new record of the session may take.
