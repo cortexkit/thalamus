@@ -1,6 +1,6 @@
 //! A person stops an answer of the real Claude Code, at each point of it: neither the model
 //! nor the chat gets the unfinished part or Claude Code's sentence about the stop.
-use super::live::{answer, answer_events, streamed};
+use super::live::{answer, answer_events, streamed, Watch};
 use super::*;
 
 /// Where the stand-in model holds its answer (server-sent events sent so far), and whether the
@@ -55,6 +55,7 @@ async fn real_claude_code_leaves_a_stopped_answer_out_of_the_chat() {
             )
             .await;
         assert_eq!(first["state"], "completed", "{first}");
+        let mut live = Watch::live(&rig, &binding).await;
         let [hold] = routed.upstream.hold_next_stream([after]);
         routed.answer([streamed(&answer_events(
             &format!("msg_{point}_stopped"),
@@ -74,6 +75,33 @@ async fn real_claude_code_leaves_a_stopped_answer_out_of_the_chat() {
         assert_eq!(cancelled, "ack");
         let status = settle(&rig.runner, &binding, &run, 60).await;
         hold.notify_one();
+        // Who watched is told to drop the words right before the run's end, and hears nothing
+        // of the answer after it.
+        live.until_ended(&rig, &json!(run)).await;
+        let events = live.events();
+        let of_answer = |event: &Value| event["mid"] == format!("msg_{point}_stopped");
+        let ended = events
+            .iter()
+            .position(|event| event["type"] == "run_finished")
+            .unwrap();
+        let words = events
+            .iter()
+            .any(|event| event["type"] == "text_delta" && of_answer(event));
+        let resets = |events: &[Value]| {
+            let resets = events
+                .iter()
+                .filter(|event| event["type"] == "display_reset");
+            resets.count()
+        };
+        // An answer whose call ran is stored, and replaces its words.
+        let withdrawn = usize::from(!kept && after >= 4);
+        if words != (after >= 8)
+            || resets(events) != withdrawn
+            || resets(&events[ended - 1..=ended]) != withdrawn
+            || events[ended..].iter().any(of_answer)
+        {
+            failures.push(format!("{point}: a live reader hears {events:#?}"));
+        }
         let usage = &status["usage"];
         if status["state"] != "cancelled"
             || (&usage["steps"], &usage["stopped_steps"]) != (&json!(0), &json!(1))

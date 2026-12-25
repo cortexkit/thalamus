@@ -171,9 +171,26 @@ impl ProviderRoute {
         body: Vec<u8>,
         deadline: Duration,
     ) -> Result<Vec<u8>, subc_client_rs::CallError> {
+        let refused = crate::scope_epochs::open_refused_for_epoch;
+        self.routes
+            .upgrade
+            .scopes
+            .open(Some(&self.scope), refused, |scope| {
+                let scope = scope.unwrap_or_else(|| self.scope.clone());
+                self.attempt_under(scope, body.clone(), deadline)
+            })
+            .await
+    }
+
+    async fn attempt_under(
+        &self,
+        scope: crate::management::SessionScope,
+        body: Vec<u8>,
+        deadline: Duration,
+    ) -> Result<Vec<u8>, subc_client_rs::CallError> {
         let options = CallOptions {
             timeout: deadline,
-            scope: Some(self.scope.selector()),
+            scope: Some(scope.selector()),
             role_versions: Some(BTreeMap::from([self.role.clone()])),
             ..CallOptions::default()
         };

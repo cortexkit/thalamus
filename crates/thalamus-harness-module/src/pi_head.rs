@@ -478,6 +478,7 @@ pub struct PiHeadHost {
     held_identities: Mutex<BTreeMap<PathBuf, thalamus_harness::process_identity::ProcessIdentity>>,
     held_keys: Mutex<BTreeMap<String, thalamus_harness::process_identity::ProcessIdentity>>,
     pub(crate) catalog_trust: crate::catalog_trust::Gate,
+    pub(crate) proxy: Arc<crate::proxy_change::Changes>,
     /// Runner key to journal file; adoption verdicts remain on the hosted Pi.
     session_files: Mutex<BTreeMap<String, PathBuf>>,
     intake: Arc<open::intake::Intake>,
@@ -637,6 +638,7 @@ impl PiHeadHost {
             held_identities: Mutex::new(BTreeMap::new()),
             held_keys: Mutex::new(BTreeMap::new()),
             catalog_trust: Default::default(),
+            proxy: Default::default(),
             session_files: Mutex::new(BTreeMap::new()),
             intake: Arc::default(),
             signals: Mutex::new(BTreeMap::new()),
@@ -2658,6 +2660,13 @@ impl Host for PiHeadHost {
         self.intake
             .tool_position(reference, native, key, call)
             .await
+    }
+
+    fn connection_failed(&self, _key: &str, content: Option<&ContentLocator>) {
+        use crate::runner::held_ends::HeldHost;
+        self.proxy.connection_failed(|_, file| {
+            file.is_some_and(|file| HeldHost::PiHead(file.to_owned()).runs_on(HARNESS, content))
+        });
     }
 
     fn declares_tool_versions(&self) -> bool {
