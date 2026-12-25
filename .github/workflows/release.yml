@@ -130,6 +130,21 @@ jobs:
             *) echo "::error::$RELEASE_TARGET cannot build natively on $RUNNER_OS $RUNNER_ARCH"; exit 1 ;;
           esac
 
+      # An unoptimized test keeps more on its thread's stack on Windows than the 2 MiB that
+      # Rust gives it. The shipped program's stacks are checked on their own, in its size.
+      - name: Test native workspace packages
+        env:
+          RUST_MIN_STACK: ${{ runner.os == 'Windows' && '16777216' || '2097152' }}
+        run: cargo test --locked --workspace --lib --bins --tests --features thalamus-harness-module/test-support
+
+      # What a person's new computer does: both programs from the public version list and their
+      # publishers, each started once.
+      - name: Install Claude Code and Antigravity as a new computer does
+        # The same packages and targets as above, so that nothing is compiled again.
+        env:
+          RUST_MIN_STACK: ${{ runner.os == 'Windows' && '16777216' || '2097152' }}
+        run: cargo test --locked --workspace --lib --bins --tests --features thalamus-harness-module/test-support a_new_computer_installs_from_the_public_list -- --ignored --nocapture
+
       - name: Install pinned Linux release tools
         if: runner.os == 'Linux'
         run: |
