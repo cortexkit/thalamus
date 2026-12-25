@@ -1740,13 +1740,15 @@ impl Tx<'_> {
                 .collect::<rusqlite::Result<Vec<_>>>()?);
         }
         super::send_events::record_all(&self, sends.iter().map(String::as_str))?;
-        for event in std::mem::take(&mut self.events) {
+        for mut event in std::mem::take(&mut self.events) {
             if event["event"] == "message" {
                 super::subscribe::record_legacy_message(&mut self, event)?;
                 continue;
             }
             if event["event"] == "run_ended" {
                 super::subscribe::record_run_end(&mut self, std::slice::from_ref(&event))?;
+                // A reader that fetches late gets the run's last live words before its end.
+                event["_order"] = super::subscribe::production_clock().into();
             }
             self.events.push(event);
         }

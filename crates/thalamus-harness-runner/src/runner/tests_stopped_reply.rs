@@ -709,15 +709,14 @@ async fn an_answer_stopped_before_a_restart_is_told_by_its_missing_reason() {
 }
 
 /// A reader gets no more of the reply, and never hears that it finished. It is told to drop the
-/// words it had right before the run's end.
+/// words it had right before the run's end, also when it fetches everything only then.
 #[tokio::test]
 async fn a_live_reader_drops_the_words_before_it_hears_of_the_end() {
     let rig = Rig::start().await;
     let runner = &rig.f.runner;
-    let mut live = runner
-        .subscribe(&owner(), &json!({"from": "live"}))
-        .await
-        .unwrap();
+    let from_now = json!({"from": "live"});
+    let mut live = runner.subscribe(&owner(), &from_now).await.unwrap();
+    let mut slow = runner.subscribe(&owner(), &from_now).await.unwrap();
     let words = |text: &str| EventBatch {
         batch: vec![
             json!({"kind": "display", "event": {"type": "text_delta", "mid": REPLY,
@@ -770,6 +769,13 @@ async fn a_live_reader_drops_the_words_before_it_hears_of_the_end() {
     let last: Vec<_> = events.iter().rev().take(2).map(|e| &e["type"]).collect();
     assert_eq!(last, ["run_finished", "display_reset"], "{events:?}");
     assert_eq!(of("display_reset").len(), 1, "{events:?}");
+    let kinds = |events: &[Value]| -> Vec<String> {
+        let kinds = events.iter().filter_map(|event| event["type"].as_str());
+        kinds.map(str::to_owned).collect()
+    };
+    let fetched = runner.poll(&mut slow).unwrap();
+    let fetched: Vec<_> = fetched.iter().map(|frame| frame["event"].clone()).collect();
+    assert_eq!(kinds(&fetched), kinds(&events));
     // One that attaches now gets none of the words.
     let mut late = runner.subscribe(&owner(), &json!({})).await.unwrap();
     let shown = json!(runner.poll(&mut late).unwrap()).to_string();

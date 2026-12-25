@@ -449,7 +449,8 @@ impl Runner {
         if step.is_some() && attach.is_empty() {
             attach.push(json!({"type":"display_reset"}));
         }
-        let attach_order = state.order;
+        // Later than the end of any run that the replayed controls hold.
+        let attach_order = state.next_order();
         let attach_through = last.clone().filter(|_| block_order && !attach.is_empty());
         let restart_gap = requested_after
             && after.as_ref().is_some_and(|after| {
@@ -1033,21 +1034,9 @@ impl Runner {
             displays = rebuilt;
         }
         displays.sort_by_key(|(order, _)| *order);
-        // Unordered words were made before the end of the page's last run, so they go out
-        // before it. When another run starts after it, they can be that one's.
-        let run_event = |(_, _, control): &(Option<u64>, bool, Value)| {
-            matches!(
-                control["event"]["type"].as_str(),
-                Some("run_started" | "run_finished")
-            )
-        };
-        let last_end = controls
-            .iter()
-            .rposition(run_event)
-            .filter(|at| controls[*at].2["event"]["type"] == "run_finished");
         let mut displays = displays.into_iter().peekable();
         let mut result: Vec<Value> = Vec::new();
-        for (at, (mut order, after_attach, control)) in controls.into_iter().enumerate() {
+        for (mut order, after_attach, control) in controls {
             // The attach snapshot separates the replay from what came after it, whatever
             // order a later control was given when it was made.
             if attached_now && after_attach {
@@ -1073,13 +1062,6 @@ impl Runner {
                 while let Some((_, display)) = displays.next_if(|(made, _)| *made < order) {
                     result.push(display);
                 }
-            }
-            if last_end == Some(at) {
-                let ordered =
-                    std::iter::from_fn(|| displays.next_if(|(made, _)| *made != u64::MAX));
-                let ordered: Vec<_> = ordered.collect();
-                result.extend(displays.map(|(_, display)| display));
-                displays = ordered.into_iter().peekable();
             }
             result.push(control);
         }
@@ -1137,6 +1119,14 @@ fn take_order(event: &mut Value) -> Option<u64> {
 /// a whole step's text back until the step has finished.
 const SLOW_EVENT_INTAKE_MS: u64 = 500;
 
+/// The clock that production orders follow, in microseconds. So an event that is written
+/// without a look at the live frames, such as a run's end, still finds its place among them.
+pub(super) fn production_clock() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_micros() as u64)
+}
+
 /// Only unfinished display parts live here; finished bodies belong to history.
 pub struct DisplayState {
     sender: tokio::sync::broadcast::Sender<Value>,
@@ -1162,8 +1152,8 @@ pub struct DisplayState {
     /// `true` for one shown under the id the host stores it with, `false` for one under a
     /// `live_id`.
     withdrawn: BTreeMap<String, bool>,
-    /// The last production order given to an ordered live frame or control. It starts
-    /// from the clock in microseconds, so orders keep rising across a restart.
+    /// The last production order given to an ordered live frame or control. It is never
+    /// behind the clock ([`production_clock`]), so orders keep rising across a restart.
     pub(super) order: u64,
     /// The latest stamp control committed before the next request can stream words.
     stamp_fence: Option<Cursor>,
@@ -1171,9 +1161,7 @@ pub struct DisplayState {
 impl Default for DisplayState {
     fn default() -> Self {
         Self {
-            order: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |since| since.as_micros() as u64),
+            order: production_clock(),
             sender: tokio::sync::broadcast::channel(256).0,
             ordered_sender: tokio::sync::broadcast::channel(256).0,
             ordered: Ordered::default(),
@@ -1226,7 +1214,7 @@ impl DisplayState {
         replay
     }
     pub(super) fn next_order(&mut self) -> u64 {
-        self.order += 1;
+        self.order = production_clock().max(self.order + 1);
         self.order
     }
 

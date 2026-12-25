@@ -12,10 +12,11 @@ use std::collections::BTreeMap;
 /// The replies a subscription was sent live words or blocks of, and no end.
 #[derive(Debug, Default)]
 pub(super) struct Shown {
-    /// The run that started last.
+    /// The run that started last, while it goes on.
     run: Option<String>,
     /// By the id the words went out under (`mid`, or `live_id` until the reply has one), the
-    /// run that was going on then. `None` for a reader that attached during the run.
+    /// run that was going on then. `None` for a reader that attached during the run, and when
+    /// that run has ended.
     replies: BTreeMap<String, Option<String>>,
 }
 
@@ -52,11 +53,13 @@ impl Shown {
                         self.replies.remove(id);
                     }
                 }
-                Some("run_finished")
-                    if self.ends_with_words(event["run_id"].as_str(), &stored)? =>
-                {
-                    out.push(json!({"kind": "display", "event": {"type": "display_reset"}}));
-                    self.replies.clear();
+                Some("run_finished") => {
+                    let run = event["run_id"].as_str();
+                    if self.ends_with_words(run, &stored)? {
+                        out.push(json!({"kind": "display", "event": {"type": "display_reset"}}));
+                        self.replies.clear();
+                    }
+                    self.forget_run(run);
                 }
                 _ => {}
             }
@@ -80,6 +83,14 @@ impl Shown {
         }
         let of_run = |started: &Option<String>| started.is_none() || started.as_deref() == run;
         Ok(!self.replies.is_empty() && self.replies.values().all(of_run))
+    }
+
+    /// `run` has ended. Words of it that are still shown, because a later run's reply is
+    /// streaming, go with the next end of a run.
+    fn forget_run(&mut self, run: Option<&str>) {
+        for started in self.replies.values_mut().chain([&mut self.run]) {
+            started.take_if(|started| Some(started.as_str()) == run);
+        }
     }
 }
 
@@ -173,7 +184,11 @@ mod tests {
             words("next"),
             run("run_finished", "a"),
         ];
-        let kinds = sent(&mut Shown::default(), page, &[]);
+        let mut shown = Shown::default();
+        let kinds = sent(&mut shown, page, &[]);
         assert!(!kinds.contains(&"display_reset".to_owned()), "{kinds:?}");
+        // Both go with that run's end.
+        let kinds = sent(&mut shown, vec![run("run_finished", "b")], &[]);
+        assert_eq!(kinds, ["display_reset", "run_finished"]);
     }
 }
