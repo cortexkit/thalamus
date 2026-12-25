@@ -621,7 +621,7 @@ pub fn host_error(error: &Value) -> RunError {
 
 /// Whether this is a harness's own error about its connection to the provider: OpenCode 2 has a
 /// type for it, and Pi keeps the words "Connection error." of the provider's client in front.
-fn is_connection_error(name: &str, message: &str) -> bool {
+pub(super) fn is_connection_error(name: &str, message: &str) -> bool {
     name == "provider.transport" || message.starts_with("Connection error.")
 }
 

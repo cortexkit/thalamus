@@ -1,6 +1,7 @@
 //! The OpenCode program a server is started from, and the version it says it has.
 
 use super::*;
+use crate::proxy_env::{Asked, Harness};
 
 impl Opencode2Host {
     /// The configuration of a server started now, and what keeps its program from being
@@ -35,15 +36,24 @@ impl Opencode2Host {
     /// The proxy settings for an OpenCode started now with the plugins' variables `own`, whose
     /// own are taken out of there.
     pub(super) async fn proxy_variables(
+        &self,
         own: &mut BTreeMap<String, String>,
         providers: &Value,
     ) -> BTreeMap<String, String> {
-        let harness = crate::proxy_env::Harness {
-            own,
-            providers,
-            knows_socks: false,
-        };
-        harness.proxy_variables().await
+        let asked = proxy_asked(own, providers);
+        self.module.proxy.variables(asked).await
+    }
+
+    /// Whether the attached server was started with other proxy settings than a start now
+    /// would give it.
+    pub(super) fn proxy_change(&self) -> Option<crate::proxy_change::Change> {
+        let secrets = self.secrets().ok()?;
+        let program = self.program.lock().unwrap();
+        self.module.proxy.look(program.as_ref()?, &secrets, || {
+            let mut own = self.config.hosts.env.clone();
+            let asked = proxy_asked(&mut own, &self.config.server_providers());
+            Box::new(move || asked)
+        })
     }
 
     /// The version the configured executable reports, probed exactly as a launch probes
@@ -76,4 +86,13 @@ impl Opencode2Host {
         *self.probed.lock().unwrap() = Some((executable, version.clone()));
         Some(version)
     }
+}
+
+fn proxy_asked(own: &mut BTreeMap<String, String>, providers: &Value) -> Asked {
+    let harness = Harness {
+        own,
+        providers,
+        knows_socks: false,
+    };
+    harness.asked()
 }

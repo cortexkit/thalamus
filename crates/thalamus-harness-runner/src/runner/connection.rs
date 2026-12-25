@@ -137,6 +137,16 @@ pub fn is_code(code: &str) -> bool {
     ALL.iter().any(|fault| fault.code() == code)
 }
 
+/// Whether a run that ended with `error` had no connection to its provider. That is wider than
+/// [`is_code`]: a harness mostly has no name for a server or a proxy that doesn't answer, and a
+/// connection that broke in the middle of an answer looks the same.
+pub fn failed(error: &RunError) -> bool {
+    error.provider_code == "connection_failed"
+        || is_code(&error.provider_code)
+        || (error.status.is_none()
+            && super::read::is_connection_error(&error.provider_code, &error.message))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,7 +246,8 @@ mod tests {
             opencode("ECONNREFUSED: Unable to connect. Is the computer able to access the url?"),
             pi("connect ECONNREFUSED 203.0.113.7:3128"),
         ] {
-            assert!(!is_code(&host_error(&error).provider_code), "{error}");
+            let run = host_error(&error);
+            assert!(!is_code(&run.provider_code) && failed(&run), "{error}");
         }
     }
 
@@ -283,6 +294,7 @@ mod tests {
         ] {
             let error = host_error(&json!({"name": name, "data": data}));
             assert!(!is_code(&error.provider_code), "{name}: {error:?}");
+            assert!(!failed(&error), "{name}: {error:?}");
         }
     }
 }

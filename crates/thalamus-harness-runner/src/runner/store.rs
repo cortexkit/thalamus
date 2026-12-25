@@ -2774,6 +2774,9 @@ impl Store {
                 }
                 runner.finish_run_wait(session, run);
             }
+            if finished.values().any(crate::routing::RunEnd::unconnected) {
+                runner.note_failed_connection(session);
+            }
         }
         if let Some(relay) = self
             .routing

@@ -565,6 +565,14 @@ impl RunEnd {
         Some(self.ended_at_ms?.saturating_add(wait_ms))
     }
 
+    /// Whether the run ended because it had no connection to its provider.
+    pub(crate) fn unconnected(&self) -> bool {
+        let error = self.error.clone().filter(|_| self.state == "error");
+        error
+            .and_then(|error| serde_json::from_value(error).ok())
+            .is_some_and(|error| crate::runner::connection::failed(&error))
+    }
+
     /// Whether the run ended because the provider refused its credential: the error's
     /// class is `auth_required` and the provider said so in a structured way, with an
     /// HTTP 401 or 403 (the status Claude Code's `result` and OpenCode 2's error carry)

@@ -443,9 +443,9 @@ can't be used is never gone around.
 - **The module's own connections** (the gateways of Claude Code and Antigravity, the version list,
   downloads) look it up for each new connection. The computer's settings are read again when the
   last reading is older than 30 seconds. Neither program is told of the proxy.
-- **OpenCode 2 and Pi** get it as variables, so it counts from their next start, not for a host that
-  is kept across a module restart: `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`, each in upper case only. Without a proxy nothing is added or
-  removed. What the host's own `env` maps say about a proxy counts first.
+- **OpenCode 2 and Pi** get it as variables when they are started: `HTTPS_PROXY`, `HTTP_PROXY` and
+  `NO_PROXY`, each in upper case only. Without a proxy nothing is added or removed. What the host's
+  own `env` maps say about a proxy counts first.
   - The address has a scheme, `socks5` for SOCKS, and an encoded name and password. One that can't
     be used becomes `http://unusable-proxy-setting.invalid:80`, which leads nowhere.
   - `NO_PROXY` is the variable's value plus `localhost`, `127.0.0.1` and `::1`, plus the hosts in the
@@ -453,9 +453,21 @@ can't be used is never gone around.
     directly.
   - OpenCode 2 can't use SOCKS. One from the computer's settings isn't handed to it, so it connects
     directly; one from a variable is, and its chats fail.
-- **A changed proxy restarts nothing.** The variables are in neither the launch digest nor a
-  holder's record. A name and password stand in the host's environment alone, never in a log line,
-  an error or health.
+- **A changed proxy replaces OpenCode 2's servers and each Pi**, also one that was kept across a
+  module restart. The module compares what a host was started with to what a start now would give
+  it, at most every 15 seconds. A difference counts once it has been the same for 60 seconds, and
+  ends if the old settings come back before the replacement.
+  - The host is replaced at a moment when no turn runs on it. Until then no message waits for
+    that.
+  - Once a run ends without a connection (`proxy_*`, `tls_*`, a `provider.transport` without a
+    status, a Pi message that begins with `Connection error.`), the host is drained as for an
+    update, with `drain_max_minutes`. This drain goes on even if the old settings come back.
+  - The log names the host once for each difference, not the proxy.
+- **Nothing shows a proxy's name and password.** They stand in the host's environment alone, never
+  in a log line, an error, health, the launch digest or a holder's record. To notice a change after
+  a module restart, the module keeps a salted digest of the variables in the Credential Vault, in
+  the host's `relay.<host id>` value. A host that an older version started has none and counts as
+  unchanged until its next start.
 
 Run errors: [`proxy_unreachable`, `proxy_refused` and `proxy_wants_sign_in`](harness-llm-runner.md#a-connection-that-ends-at-a-certificate-or-a-proxy).
 

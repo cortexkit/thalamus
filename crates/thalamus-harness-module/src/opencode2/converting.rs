@@ -20,7 +20,9 @@ impl Opencode2Host {
         // it.
         let found = self.launch_config().await.map_err(refused)?;
         let stop = conversion.stop;
-        let proxy = Self::proxy_variables(&mut Default::default(), &Value::Null).await;
+        let proxy = self
+            .proxy_variables(&mut Default::default(), &Value::Null)
+            .await;
         convert::convert(
             convert::Conversion {
                 executable: found.config.executable.clone(),

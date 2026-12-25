@@ -2933,7 +2933,8 @@ impl Opencode2Host {
             paths.apply(&mut host.env);
         }
         catalog.apply_trust(&mut host.env);
-        host.proxy = Self::proxy_variables(&mut host.env, &providers).await;
+        let proxy = self.proxy_variables(&mut host.env, &providers).await;
+        host.proxy = proxy.clone();
         let vault = self.module.vault_relay.get();
         let families = vault
             .and_then(crate::vault_relay::HostVault::relay)
@@ -3073,6 +3074,7 @@ impl Opencode2Host {
                 &spec,
                 vault.zip(families.map(|(_, plugins)| plugins)),
                 catalog.paths,
+                Some(&proxy),
             )
             .await;
         let launched = match launched {
@@ -3746,6 +3748,12 @@ impl Host for Opencode2Host {
         Ok(self
             .alternate_server(server)?
             .map(|workers| &workers.adapter))
+    }
+
+    fn connection_failed(&self, _key: &str, _content: Option<&ContentLocator>) {
+        self.module
+            .proxy
+            .connection_failed(|holder, _| holder == self.role.holder_id());
     }
 
     fn declares_tool_versions(&self) -> bool {

@@ -200,7 +200,7 @@ The programs whose chats are announced to the usage count. It doesn't switch a p
 
 Some company networks let programs reach the internet only through a proxy. The chats in all four programs use it, and so do the downloads of the programs. You don't have to set anything here: the proxy is taken from the variables `HTTPS_PROXY` and `HTTP_PROXY`, or else from the network settings of macOS or Windows. Servers named in `NO_PROXY`, this computer and private addresses are reached without it.
 
-- **After a change in the network settings:** Claude Code and Antigravity use the new proxy within a minute. OpenCode and Pi use it when they start the next time. They keep running when only CortexKit restarts, so restart the computer if you don't want to wait. A changed variable counts once CortexKit has started again with it.
+- **After a change in the network settings:** Claude Code and Antigravity use the new proxy within a minute. OpenCode and Pi follow after about one or two minutes: CortexKit restarts them by itself, as soon as no answer is running. If an answer fails because the old proxy can't be reached any more, new messages wait until the restart is done. You don't have to do anything. A changed variable counts once CortexKit has started again with it.
 - **A script (PAC) that chooses the proxy isn't run.** If your network has only such a script, set the two variables.
 - **OpenCode can't use a SOCKS proxy.** It leaves out one that stands only in the network settings and connects directly. If a variable names one, its chats fail.
 - **A Windows sign-in (NTLM) isn't supported.** A name and password in the proxy's address work.

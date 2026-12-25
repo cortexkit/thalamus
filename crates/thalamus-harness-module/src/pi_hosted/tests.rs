@@ -1735,6 +1735,76 @@ done
         found.unwrap()
     }
 
+    /// A held Pi that was started at the office goes on after a module start at home: while a
+    /// turn runs on it, nothing is held back, and once none does it is stopped and a fresh one
+    /// starts with the settings of now.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_carried_over_head_with_an_old_proxy_is_replaced_once_no_turn_runs_on_it() {
+        use crate::pi_head::open::tests as open_tests;
+        use crate::proxy_change::tests::{was_started_with, Computer};
+        let (layout, bin, _home_dir, home) = head_with(SERVING_PI);
+        std::fs::write(bin.join("serve"), "").unwrap();
+        let computer = Computer::at_the_office();
+        let first = settings(&layout, &home, Some("012345678"));
+        computer.install_impatient(&first.host.proxy);
+        let hosted = start_held(first);
+        until("the head to start", || pids(&bin).len() == 1).await;
+        let pi = pids(&bin)[0];
+        let office = holder_of_pi(&layout.data, "demo", pi).await;
+        hosted.release().await;
+        assert!(was_started_with(&layout.secrets, &office, &computer.variables()).await);
+
+        let fixture = open_tests::fixture();
+        let runner = open_tests::runner(&fixture);
+        let run_is = |state: &str| {
+            let session = json!({"harness": "pi", "lineage": "l1", "host": {"id": "native"},
+                "content": {"harness": "pi", "file": layout.session_file, "session": "native"}});
+            let run = json!({"run_id": "run", "lineage": "l1", "send_id": "send", "state": state});
+            runner
+                .store_for_test()
+                .write("chat", |tx| {
+                    tx.put_session(&session, 10)?;
+                    tx.put_run("run", &run)
+                })
+                .unwrap();
+        };
+        run_is("active");
+        let mut second = settings(&layout, &home, Some("012345678"));
+        second.generation = 2;
+        second.host = open_tests::host(&fixture);
+        second.update = crate::pi_hosted::supervise::drain::Settings::new(
+            Arc::downgrade(&runner),
+            Duration::from_secs(600),
+        );
+        let (end_runs, ended) = recording();
+        second.end_runs = Some(end_runs);
+        let changes = second.host.proxy.clone();
+        computer.install_impatient(&changes);
+        crate::pi_hosted::recovering(&layout.data, &second.host);
+        let hosted = start_held(second);
+        let host = super::super::supervise::host_id("demo");
+        let mut enough = computer.readings() + 5;
+        until("the settings to be read", || computer.readings() >= enough).await;
+        assert_eq!(changes.counted(&host), None);
+
+        computer.set(None);
+        until("the change to count", || changes.counted(&host).is_some()).await;
+        enough = computer.readings() + 5;
+        until("the settings to be read", || computer.readings() >= enough).await;
+        assert!(runner.host_drain_deadline(&host).is_none());
+        assert_eq!(pids(&bin), [pi]);
+        assert!(alive(pi));
+
+        run_is("cancelled");
+        until("a fresh Pi to start", || pids(&bin).len() == 2).await;
+        assert!(!alive(pi));
+        let fresh = holder_of_pi(&layout.data, "demo", pids(&bin)[1]).await;
+        assert!(was_started_with(&layout.secrets, &fresh, &computer.variables()).await);
+        let reasons: Vec<_> = ended.lock().unwrap().iter().map(|(_, why)| *why).collect();
+        assert_eq!(reasons, ["plugin_replaced"]);
+        hosted.shutdown().await;
+    }
+
     /// A held head's runs end only from its holder's evidence, each with the reason that
     /// evidence names: Pi's own exit, which its holder reports (`host_exited`); the
     /// keeper's death, after which the holder stops Pi (`keeper_lost`); the holder's death

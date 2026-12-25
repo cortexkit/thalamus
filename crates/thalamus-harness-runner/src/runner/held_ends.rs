@@ -79,7 +79,8 @@ impl HeldHost {
         self.runs_on(&session.harness, session.content.as_ref())
     }
 
-    pub(super) fn runs_on(
+    /// Whether a session on `harness`, stored under `content`, runs on this host.
+    pub fn runs_on(
         &self,
         harness: &str,
         content: Option<&store::harness_content::ContentLocator>,

@@ -3686,6 +3686,15 @@ impl Runner {
             .unwrap_or(registered))
     }
 
+    /// Tell the host of session `reference` that a run ended without a connection.
+    fn note_failed_connection(&self, reference: &str) {
+        if let Ok(Some(session)) = self.session(reference) {
+            if let Ok(host) = self.host_for(&session) {
+                host.connection_failed(&session.key, session.content.as_ref());
+            }
+        }
+    }
+
     /// Waits until nothing holds `reference`'s send gate. A send is answered once it is
     /// saved and handed over to its host afterwards, under the gate, so a test that reads
     /// what the hand-over did waits for it here.

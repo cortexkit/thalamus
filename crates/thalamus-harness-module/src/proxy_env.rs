@@ -16,8 +16,9 @@
 //!   addresses there, such as `203.0.113.0/24`.
 //!
 //! A value may hold the name and password for the proxy, which the harness needs. Nothing here
-//! logs one, and the launch digest and a holder's record never cover them: a changed proxy
-//! restarts no harness. It counts from the harness's next start.
+//! logs one, and the launch digest and a holder's record never cover them. A harness that runs
+//! keeps the variables of its start; [`crate::proxy_change`] notices when a start now would get
+//! others.
 
 use cortexkit_tls::proxy::{for_target, ProxyKind, ProxySource};
 use hyper::Uri;
@@ -26,7 +27,7 @@ use std::collections::BTreeMap;
 
 const HTTPS: &str = "HTTPS_PROXY";
 const HTTP: &str = "HTTP_PROXY";
-const EXCEPT: &str = "NO_PROXY";
+pub(crate) const EXCEPT: &str = "NO_PROXY";
 /// Where this module and its holders listen.
 const THIS_COMPUTER: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
 /// A name that nobody makes an exception for. It is never looked up or connected to.
@@ -35,7 +36,7 @@ const ON_THE_INTERNET: &str = "internet.example";
 /// fail, as they have to: going direct would lead past the proxy. The library uses it, too.
 const UNUSABLE: &str = "http://unusable-proxy-setting.invalid:80";
 
-/// What a harness's proxy variables depend on.
+/// What a harness is started with, as far as its proxy variables depend on it.
 pub(crate) struct Harness<'a> {
     /// The variables that the person's settings give it. What they say about a proxy counts
     /// before anything else and is taken out, so that the harness finds each variable once.
@@ -48,8 +49,7 @@ pub(crate) struct Harness<'a> {
 }
 
 impl Harness<'_> {
-    /// The variables it is started with; empty where the computer has no proxy.
-    pub(crate) async fn proxy_variables(self) -> BTreeMap<String, String> {
+    pub(crate) fn asked(self) -> Asked {
         let mut own = BTreeMap::new();
         for name in [HTTPS, HTTP, EXCEPT] {
             for name in [name.to_owned(), name.to_lowercase()] {
@@ -58,13 +58,33 @@ impl Harness<'_> {
                 }
             }
         }
-        let servers = servers(self.providers);
-        let knows_socks = self.knows_socks;
-        // Reading the computer's settings can hold its thread for some seconds.
-        tokio::task::spawn_blocking(move || variables(&own, &servers, knows_socks))
-            .await
-            .unwrap_or_default()
+        Asked {
+            own,
+            servers: servers(self.providers),
+            knows_socks: self.knows_socks,
+        }
     }
+}
+
+/// Everything but the computer's settings that a harness's proxy variables depend on. `own` can
+/// hold a password, so this type can't be printed.
+#[derive(Clone, PartialEq)]
+pub(crate) struct Asked {
+    own: BTreeMap<String, String>,
+    servers: Vec<Uri>,
+    knows_socks: bool,
+}
+
+/// The variables that a harness is started with; empty where the computer has no proxy. Reading
+/// the computer's settings can hold the thread for some seconds.
+pub(crate) fn read(asked: &Asked) -> BTreeMap<String, String> {
+    variables(&asked.own, &asked.servers, asked.knows_socks)
+}
+
+/// The servers that `value`, a `NO_PROXY`, names.
+pub(crate) fn exceptions(value: &str) -> std::collections::BTreeSet<&str> {
+    let each = value.split([',', ' ']);
+    each.filter(|name| !name.is_empty()).collect()
 }
 
 fn variables(
@@ -305,9 +325,7 @@ mod tests {
             providers: &Value::Null,
             knows_socks: true,
         };
-        let mut runtime = tokio::runtime::Builder::new_current_thread();
-        let runtime = runtime.enable_all().build().unwrap();
-        let handed = runtime.block_on(harness.proxy_variables());
+        let handed = read(&harness.asked());
         assert_eq!(own.into_keys().collect::<Vec<_>>(), ["OTHER"]);
         assert_eq!(
             handed.into_iter().collect::<Vec<_>>(),
