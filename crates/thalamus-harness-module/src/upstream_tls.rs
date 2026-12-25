@@ -7,11 +7,11 @@
 //! a company network that opens encrypted connections with a certificate of its own.
 
 use crate::runner::connection::Fault;
-use cortexkit_tls::proxy::{ConnectOptions, ProxyError};
+use cortexkit_tls::proxy::{ConnectOptions, ProxyError, ProxyStream};
 use hyper::rt::{Read, ReadBufCursor, Write};
 use hyper::Uri;
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
-use hyper_util::client::legacy::connect::{Connected, Connection, HttpConnector};
+use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::TokioIo;
 use std::future::Future;
 use std::pin::Pin;
@@ -32,39 +32,32 @@ pub type Connector = HttpsConnector<Dialer>;
 
 /// Shorter than every caller waits for a connection, so that a proxy which says nothing is named
 /// as the cause.
-const PROXY_WITHIN: Duration = Duration::from_secs(25);
+const CONNECT_WITHIN: Duration = Duration::from_secs(25);
 
 /// The one way of this module to a server on the internet: `https` alone, speaking HTTP/1.1.
 /// Each new connection takes the proxy that is set at that moment, or goes direct where none
 /// is, or where the server is one the proxy is never asked for: this computer, a private
 /// address, or a name in `NO_PROXY`. A proxy that fails is never gone around.
 pub(crate) fn connector() -> std::io::Result<Connector> {
-    connector_within(PROXY_WITHIN)
+    connector_within(CONNECT_WITHIN)
 }
 
-fn connector_within(proxy_within: Duration) -> std::io::Result<Connector> {
-    let mut direct = HttpConnector::new();
-    direct.enforce_http(false);
+fn connector_within(limit: Duration) -> std::io::Result<Connector> {
     Ok(HttpsConnectorBuilder::new()
         .with_tls_config(config()?)
         .https_only()
         .enable_http1()
         .wrap_connector(Dialer {
-            direct,
-            proxied: ConnectOptions::new().proxy_tls(provider()),
-            proxy_within,
+            options: ConnectOptions::new().proxy_tls(provider()),
+            limit,
         }))
 }
 
 /// Opens the connection on which TLS to the server starts.
 #[derive(Clone)]
 pub struct Dialer {
-    /// Moves on from an IPv6 address that doesn't answer to an IPv4 one within a third of a
-    /// second. The library's own direct way tries one address after the other, each for 10
-    /// seconds.
-    direct: HttpConnector,
-    proxied: ConnectOptions,
-    proxy_within: Duration,
+    options: ConnectOptions,
+    limit: Duration,
 }
 
 impl tower_service::Service<Uri> for Dialer {
@@ -73,43 +66,23 @@ impl tower_service::Service<Uri> for Dialer {
     type Future = Pin<Box<dyn Future<Output = Result<Dialed, BoxError>> + Send>>;
 
     fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
-        // Always so for a connector to TCP.
         Poll::Ready(Ok(()))
     }
 
     fn call(&mut self, uri: Uri) -> Self::Future {
-        let Self {
-            mut direct,
-            proxied,
-            proxy_within,
-        } = self.clone();
-        let deadline = Instant::now() + proxy_within;
+        let options = self.options.clone().deadline(Instant::now() + self.limit);
         Box::pin(async move {
-            let scheme = uri.scheme_str().unwrap_or("https").to_owned();
-            let host = uri.host().ok_or("the address has no host")?.to_owned();
+            let scheme = uri.scheme_str().unwrap_or("https");
+            let host = uri.host().ok_or("the address has no host")?;
             let port = uri.port_u16().unwrap_or(443);
-            // Reading the computer's settings can hold its thread for some seconds.
-            let proxy = {
-                let (scheme, host) = (scheme.clone(), host.clone());
-                let find = move || cortexkit_tls::proxy::for_target(&scheme, &host, port);
-                tokio::task::spawn_blocking(find).await?
-            };
-            if proxy.is_none() {
-                return Ok(Dialed(Box::pin(direct.call(uri).await?)));
-            }
-            let options = proxied.deadline(deadline);
-            let stream = options.connect(&scheme, &host, port).await?;
-            Ok(Dialed(Box::pin(TokioIo::new(stream))))
+            let stream = options.connect(scheme, host, port).await?;
+            Ok(Dialed(TokioIo::new(stream)))
         })
     }
 }
 
-trait Stream: Read + Write + Send {}
-
-impl<T: Read + Write + Send> Stream for T {}
-
 /// A connection to the server, direct or through a proxy.
-pub struct Dialed(Pin<Box<dyn Stream>>);
+pub struct Dialed(TokioIo<ProxyStream>);
 
 impl Connection for Dialed {
     fn connected(&self) -> Connected {
@@ -125,7 +98,7 @@ impl Read for Dialed {
         context: &mut Context<'_>,
         buffer: ReadBufCursor<'_>,
     ) -> Poll<std::io::Result<()>> {
-        self.0.as_mut().poll_read(context, buffer)
+        Pin::new(&mut self.0).poll_read(context, buffer)
     }
 }
 
@@ -135,21 +108,21 @@ impl Write for Dialed {
         context: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        self.0.as_mut().poll_write(context, bytes)
+        Pin::new(&mut self.0).poll_write(context, bytes)
     }
 
     fn poll_flush(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
     ) -> Poll<std::io::Result<()>> {
-        self.0.as_mut().poll_flush(context)
+        Pin::new(&mut self.0).poll_flush(context)
     }
 
     fn poll_shutdown(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
     ) -> Poll<std::io::Result<()>> {
-        self.0.as_mut().poll_shutdown(context)
+        Pin::new(&mut self.0).poll_shutdown(context)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -161,7 +134,7 @@ impl Write for Dialed {
         context: &mut Context<'_>,
         buffers: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
-        self.0.as_mut().poll_write_vectored(context, buffers)
+        Pin::new(&mut self.0).poll_write_vectored(context, buffers)
     }
 }
 
