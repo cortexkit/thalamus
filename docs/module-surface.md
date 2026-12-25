@@ -921,10 +921,10 @@ Request: `{"method":"diagnostics.findings","params":{"window_ms":21600000}}`. `w
 may be omitted or null (six hours) and must be from 1 to 604,800,000. A value out of range
 and an unknown parameter are refused `invalid_request`.
 
-The caller needs a route from a reserved module whose stamp is owned by prefrontal with
-`owner_authorized: true`, and which is either a flow's (a `flow_id`, with or without an
-agent) or an agent's own (a head scope with an `agent_id` and no `run_id`). Workers, runs,
-and routes without a stamp are refused `caller_forbidden`.
+The caller needs a route from a reserved module whose stamp says `owner_authorized: true`.
+It is either a flow's (a `flow_id`, with or without an agent, whichever module owns the
+scope) or an agent's own (a head scope of prefrontal with an `agent_id` and no `run_id`).
+Workers, runs, and routes without a stamp are refused `caller_forbidden`.
 
 | `check` | `key` | Reported while | `severity` |
 |---|---|---|---|
