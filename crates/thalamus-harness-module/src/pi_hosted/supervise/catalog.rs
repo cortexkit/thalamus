@@ -17,24 +17,31 @@ use tokio::sync::{mpsc, watch};
 
 use super::{
     folder, head_facts, held_rpc, host, host_id, hosted_launch, launch_token, pi_launch_for,
-    program_facts, read_records, spawn_holder_at, stop_held, wait_gone, Halt, HostedHeadsConfig,
-    LaunchPurpose, PiRpc, Settings, STOP_BOUND,
+    program_facts, read_records, relay_plugins, spawn_holder_at, stop_held, wait_gone, Halt,
+    HostedHeadsConfig, LaunchPurpose, PiRpc, Settings, STOP_BOUND,
 };
 use crate::{
     harness_programs::NotStarted,
     holder_launch::digest,
     model_facts::Paths,
     module_secrets::Secrets,
-    pi_head::HARNESS,
+    pi_head::{ModelNames, HARNESS},
     pi_hosted::rpc::{ModelRevision, ModelRoster, RpcError},
     private_fs,
     runner::serves::{bounded_list, explicit_models, State},
+    vault_relay::{logins::Known, share::Plugin, HostVault, HostedRelay},
 };
 
 const CHECK_INPUTS: Duration = Duration::from_secs(30);
-/// How long a Pi that was started only for its catalog may take, its start and its sign-in
-/// packages included. On an overloaded computer that can be most of a minute.
+/// How long a Pi that was started only for its catalog may take, its start, its sign-in
+/// packages and its look at the online lists (pi-extension/thalamus/catalog.ts) included. On an overloaded computer that can be most of a minute.
 const FRESH_PI: Duration = Duration::from_secs(60);
+/// How long a list that no running listed head answers for holds. Then a Pi is started again
+/// for it, so that a computer on which no Pi runs learns new models too. Pi itself asks for
+/// each provider's online list at most this often.
+pub(in crate::pi_hosted) const READ_AGAIN: Duration = Duration::from_secs(4 * 60 * 60);
+/// How long the vault may take to say which logins there are before Pi starts for its list.
+const READ_LOGINS: Duration = Duration::from_secs(5);
 /// The longest pause between two attempts to read a catalog that can't be read.
 const LONGEST_RETRY: Duration = Duration::from_secs(8 * 60);
 // Listed head IDs use `pi-<name>` and can have their own launch expectations.
@@ -100,7 +107,21 @@ pub(super) async fn watch(
     let mut warned = false;
     let mut retry = Retry::default();
     let mut set_up = Retry::default();
+    let mut learned = settings.host.learned_models();
+    // What the chats' Pis had learned when a Pi was last started for the list. That Pi may not
+    // offer all of it, and another start wouldn't change that.
+    let mut asked_for = ModelNames::new();
     let mut changes = settings.persons.as_ref().map(|pi| pi.changes());
+    // A running Pi's sign-in packages see a new login themselves. Without one, the module does,
+    // and starts a Pi again for the list. `logins` are those that the last such Pi could use.
+    let relay = settings
+        .vault_relay
+        .as_ref()
+        .and_then(HostVault::relay)
+        .cloned();
+    let mut plugins = Vec::new();
+    let mut logins = Known::NotAsked;
+    let mut other_logins = false;
     'scan: while *stop.borrow_and_update() == Halt::Run {
         // Keeps the files of a Pi that is started below.
         let mut _hold = None;
@@ -181,16 +202,38 @@ pub(super) async fn watch(
             forget_other_pis_list(&state, previous.as_ref(), &inputs);
             warned = false;
             retry = Retry::default();
+            plugins = relay_plugins(&hosted);
         }
-        let mut refresh = changed || new_head || (warned && head.is_some()) || retry.is_due();
-        if new_head {
-            retry = Retry::default();
+        let mut refresh = changed
+            || new_head
+            || (warned && head.is_some())
+            || retry.is_due()
+            || std::mem::take(&mut other_logins);
+        if head.is_some() {
+            // The head says itself when its list changes.
+            retry = Retry::read(settings.catalog_every);
+            logins = Known::NotAsked;
+        } else {
+            let learned = learned.borrow_and_update();
+            let unasked = learned.difference(&asked_for);
+            refresh |= !settings.host.catalog_has(unasked);
         }
         if new_head || head.is_none() {
             selected = head.as_ref().map(SelectedHead::new);
         }
         drop(head);
         if refresh && selected.is_none() && *stop.borrow() == Halt::Run {
+            asked_for.clone_from(&learned.borrow_and_update());
+            if let Some(relay) = &relay {
+                // Read before the start, so that one added meanwhile counts as another login.
+                match tokio::time::timeout(READ_LOGINS, relay.logins(&plugins)).await {
+                    Ok(Some(now)) => logins = Known::Are(now),
+                    // Too slow this time. Forgetting the logins that led here would count the
+                    // vault's next answer as news, and start one Pi after another.
+                    _ if matches!(logins, Known::Are(_)) => {}
+                    _ => logins = Known::Unanswered,
+                }
+            }
             let result = match &inputs.0 {
                 Err(error) => Err(error.clone()),
                 Ok(_) => match settings.compat.launch_catalog().await {
@@ -204,6 +247,9 @@ pub(super) async fn watch(
             if *stop.borrow() == Halt::Run {
                 retry.after(&result);
                 if let Ok(rows) = &result {
+                    // Whether the online lists could be reached doesn't show here: without a
+                    // network Pi still lists the models it knows.
+                    retry = Retry::read(settings.catalog_every);
                     settings.host.note_catalog(rows);
                 }
                 publish(&state, result, &mut warned);
@@ -214,7 +260,8 @@ pub(super) async fn watch(
         }
         previous = Some(inputs);
 
-        let tick = tokio::time::sleep(CHECK_INPUTS);
+        let alone = selected.is_none();
+        let tick = tokio::time::sleep(retry.pause().min(CHECK_INPUTS));
         tokio::pin!(tick);
         loop {
             if *stop.borrow() != Halt::Run {
@@ -261,6 +308,11 @@ pub(super) async fn watch(
                 _ = stop.changed() => return,
                 _ = &mut tick => continue 'scan,
                 () = pi_changed(&mut changes) => continue 'scan,
+                Ok(()) = learned.changed(), if alone => continue 'scan,
+                () = new_logins(relay.as_ref(), &plugins, &mut logins), if alone => {
+                    other_logins = true;
+                    continue 'scan;
+                }
                 _ = wait_for_notice(selected.as_mut()) => {}
             }
         }
@@ -286,7 +338,8 @@ fn forget_other_pis_list(state: &State, before: Option<&Inputs>, now: &Inputs) {
     }
 }
 
-/// When a catalog that no running Pi could answer is read again.
+/// When a catalog that no running listed head answers for is read again: soon after a read
+/// that failed, and later after one that succeeded.
 #[derive(Default)]
 struct Retry {
     failures: u32,
@@ -294,6 +347,13 @@ struct Retry {
 }
 
 impl Retry {
+    fn read(again: Duration) -> Self {
+        Self {
+            failures: 0,
+            at: Some(tokio::time::Instant::now() + again),
+        }
+    }
+
     fn is_due(&self) -> bool {
         self.at.is_some_and(|at| at <= tokio::time::Instant::now())
     }
@@ -324,6 +384,14 @@ async fn pi_changed(changes: &mut Option<watch::Receiver<()>>) {
         }
     }
     std::future::pending::<()>().await;
+}
+
+/// Wakes when Pi's sign-in packages may use other logins than `known`. Never without a relay.
+async fn new_logins(relay: Option<&HostedRelay>, plugins: &[Plugin], known: &mut Known) {
+    match relay {
+        Some(relay) => relay.other_logins(plugins, known).await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn wait_for_notice(head: Option<&mut SelectedHead>) {
@@ -564,6 +632,9 @@ fn publish_entries(state: &State, result: Result<Vec<ServesEntry>, String>, warn
     }
 }
 
+#[cfg(all(unix, test))]
+pub(in crate::pi_hosted) mod repeat_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -637,7 +708,7 @@ mod tests {
         assert!(probe().err().unwrap().contains("catalog.ts is missing"));
     }
 
-    fn pi_list(state: &State) -> Value {
+    pub(super) fn pi_list(state: &State) -> Value {
         let mut description = json!({});
         state.describe(&json!({"serves": true}), &mut description);
         description["serves"]["harnesses"][HARNESS].take()
@@ -748,7 +819,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "needs real Pi 1.11.0 (PI_BIN), Node and THALAMUS_TEST_HOLDER_IMAGE; synthetic scoped auth"]
+    #[ignore = "needs real Pi 1.12.0 (PI_BIN), Node and THALAMUS_TEST_HOLDER_IMAGE; synthetic scoped auth"]
     async fn real_pi_catalog_lists_scoped_sign_in_models_and_recovers_after_timeout() {
         use crate::pi_hosted::tests::{settings, Layout};
         use crate::vault_relay::{stand_in::StandIn, vault::Service, HostVault, Relay};
@@ -910,7 +981,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "needs real Pi 1.11.0 (PI_BIN) and Node; no credentials or network"]
+    #[ignore = "needs real Pi 1.12.0 (PI_BIN) and Node; no credentials or network"]
     async fn real_pi_catalog_ready_notices_refresh_the_serves_list() {
         use std::{process::Stdio, sync::mpsc};
 

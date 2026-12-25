@@ -11,6 +11,7 @@ use crate::test_assembly::StoreAssembly as _;
 use std::sync::atomic::Ordering::SeqCst;
 
 mod arrival;
+mod places;
 
 const AGENT: &str = "agent_example";
 
@@ -63,6 +64,9 @@ impl Rig {
             agents: Arc::default(),
         };
         let mut record = rig.f.runner.session(&pattern).unwrap().unwrap();
+        let folder = rig.folder("project");
+        record.project_root.clone_from(&folder);
+        record.launch.project_root = folder;
         for (at, name) in names.iter().enumerate() {
             std::fs::write(rig.file(name), format!("{{\"chat\":\"{name}\"}}\n")).unwrap();
             record.session = (*name).to_owned();
@@ -91,6 +95,13 @@ impl Rig {
         let mut record = self.f.runner.session(&reference(name)).unwrap().unwrap();
         change(&mut record);
         self.put(name, &record);
+    }
+
+    /// The folder `name` of this computer, which is made if it isn't there.
+    fn folder(&self, name: &str) -> String {
+        let folder = self.f._dir.path().canonicalize().unwrap().join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder.to_str().unwrap().to_owned()
     }
 
     fn file(&self, name: &str) -> PathBuf {
@@ -185,6 +196,41 @@ impl Rig {
     fn residence(&self, name: &str, answer: Result<Value, DoorError>) {
         let mut answers = self.agents.answers.lock().unwrap();
         answers.insert(name.into(), answer);
+    }
+
+    /// Everything the store holds for the chat, as text, by table.
+    fn records(&self, name: &str) -> BTreeMap<String, Vec<String>> {
+        let key = reference(name);
+        self.f
+            .store
+            .with_read(|conn| {
+                let mut found = BTreeMap::new();
+                for table in crate::move_sessions::tables_of(conn)? {
+                    let columns = crate::move_sessions::columns_of(conn, &table)?;
+                    let named = ["session_ref", "session_id", "session"];
+                    let Some(column) = named.iter().find(|name| columns.iter().any(|c| c == *name))
+                    else {
+                        continue;
+                    };
+                    let mut query = conn.prepare(&format!(
+                        "SELECT * FROM {} WHERE {column}=?1",
+                        crate::move_sessions::quote(&table)
+                    ))?;
+                    let rows: Vec<String> = query
+                        .query_map([&key], |row| {
+                            let cells: Vec<_> = (0..columns.len())
+                                .map(|at| row.get::<_, rusqlite::types::Value>(at))
+                                .collect::<rusqlite::Result<_>>()?;
+                            Ok(format!("{cells:?}"))
+                        })?
+                        .collect::<rusqlite::Result<_>>()?;
+                    if !rows.is_empty() {
+                        found.insert(table, rows);
+                    }
+                }
+                Ok(found)
+            })
+            .unwrap()
     }
 
     fn streams(&self, names: &[&str]) -> Vec<(u64, Vec<u8>)> {
@@ -580,6 +626,33 @@ async fn a_chat_that_a_move_restores_is_left_to_it() {
     assert!(!rig.f.runner.is_returning(&reference("a")));
 }
 
+/// The old computer runs on after its backup was taken into use here. The chat goes on there, so
+/// it waits, and says what for.
+#[tokio::test]
+async fn a_chat_that_the_old_computer_still_uses_waits_and_says_so() {
+    let mut rig = Rig::streaming(&["a"]).await;
+    rig.lose(&["a"]);
+    let used = |used: bool| json!({"place":"free", "inUse":used});
+    rig.door.set_status(&reference("a"), used(true));
+    let worker = rig.worker();
+    assert_eq!(rig.work(&worker).await, Some(CLAIMED));
+    let refused = rig.send("a").await.unwrap_err();
+    assert_eq!(refused.code, "session_restoring");
+    assert!(
+        refused.message.contains("still uses this chat"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(refused.detail.unwrap()["reason"], "still_used");
+    assert_eq!(rig.health(&worker).failed, None);
+    assert_eq!(rig.door.calls("session.read"), 0);
+
+    rig.door.set_status(&reference("a"), used(false));
+    rig.f.clock.fetch_add(CLAIMED, SeqCst);
+    assert_eq!(rig.work(&worker).await, None);
+    assert!(rig.whole("a"));
+}
+
 /// A chat without an agent doesn't wait for a module that has nothing to say about it.
 #[tokio::test]
 async fn a_quick_chat_comes_back_without_agents_and_projects() {
@@ -703,6 +776,12 @@ async fn an_outage_is_no_failure_and_a_failure_is_named() {
         assert_eq!(rig.work(&worker).await, Some(pause));
         let named = rig.health(&worker).failed.unwrap();
         assert!(named.contains(&reference("a")), "{named}");
+        let refused = rig.f.runner.check_returning_for_test(&reference("a"));
+        assert_eq!(
+            refused.message,
+            "This chat couldn't be brought back from the backup yet. CortexKit keeps trying."
+        );
+        assert_eq!(refused.detail.unwrap()["reason"], "failing");
         // The reason stays on the record, where a restart finds it.
         let row = rig.row("a").unwrap();
         assert_eq!(row.code.as_deref(), Some("record_too_large"));

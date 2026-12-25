@@ -194,6 +194,7 @@ fn settings_for_test(
         serve_wait: Duration::from_secs(10),
         reask: Duration::from_secs(1),
         compat: Arc::default(),
+        catalog_every: supervise::catalog::READ_AGAIN,
         update: supervise::drain::Settings::new(
             runner.clone(),
             crate::config::host_drain_max(crate::config::default_drain_max_minutes()),
@@ -212,6 +213,12 @@ pub const SUBCOMMAND: &str = "pi-head";
 /// attaches (pi-extension/thalamus/head/bootstrap.ts). It isn't a credential: it ties
 /// an attach to the RPC pipe of the Pi that was started with it.
 pub const LAUNCH_ENV: &str = "THALAMUS_HEAD_LAUNCH";
+
+/// Set to `online` for a Pi whose extension may ask pi.dev for new model lists
+/// (`MODEL_LISTS` in the extension's `head/models.ts`). Every hosted Pi is started with
+/// `--offline`, so that it looks for nothing on its own, and Pi then sets `PI_OFFLINE` for
+/// itself: the extension can't tell from there whether the deployment wants no requests.
+pub(crate) const MODEL_LISTS_ENV: &str = "THALAMUS_PI_MODEL_LISTS";
 
 /// The folder of hosted-head records, under the module's data folder.
 pub fn folder(data: &Path) -> PathBuf {
