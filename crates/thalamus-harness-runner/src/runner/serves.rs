@@ -19,7 +19,7 @@ use tokio::sync::watch;
 
 pub const MAX_PROVIDERS: usize = 1_024;
 pub const MAX_MODEL_IDS: usize = 4_096;
-const CATALOG_REFRESH: Duration = Duration::from_secs(15 * 60);
+const CATALOG_REFRESH: Duration = Duration::from_secs(5 * 60);
 // Retry transient read failures sooner so a new server isn't left unlisted for a full refresh period.
 const CATALOG_READ_RETRY: Duration = Duration::from_secs(30);
 // A settled plugin can still be registering its models. Don't let one provider

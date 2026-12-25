@@ -620,6 +620,23 @@ impl ModuleStorage {
         let root = module_data_root(&descriptor)?;
         Ok(Self { descriptor, root })
     }
+
+    /// The CortexKit data folder, which holds each module's own folder. Taken from the path
+    /// that the daemon gave, because this module's folder can be a link to another place.
+    fn data_folder(&self) -> Option<PathBuf> {
+        let cortexkit_store_types::StorageBackend::Sqlite { path } = &self.descriptor.backend
+        else {
+            return None;
+        };
+        // Models and other programs read paths below this folder, so they get the spelling
+        // that every Windows program understands, with one kind of separator.
+        #[cfg(windows)]
+        let path = crate::claude_code::process::ordinary_windows_path(path);
+        #[cfg(windows)]
+        let path: &str = &path;
+        let folder = Path::new(path).parent()?.parent()?;
+        Some(folder.components().collect())
+    }
 }
 
 pub fn open_ledger(
@@ -1698,6 +1715,9 @@ async fn run_inner(
             hold.over();
             runner.set_carry_containment(carry_containment);
             runner.wait_for_steady_clock();
+            if let Some(folder) = storage.data_folder() {
+                runner.save_outputs_below(folder);
+            }
             if config.closed_history.enabled {
                 let keys = crate::archive_key::ArchiveKeys::new(resolver.clone());
                 let files = crate::runner::closed::files::ClosedFiles::new(&root, Arc::new(keys));

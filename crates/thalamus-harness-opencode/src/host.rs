@@ -87,6 +87,12 @@ fn since(version: &str, first: Release) -> bool {
     release(version).is_some_and(|release| release >= first)
 }
 
+/// Whether a running `version` takes over a changed model list from the address it was given
+/// (`OPENCODE_MODELS_URL`) when it was started with a list in a file, too.
+pub fn follows_a_model_list(version: &str) -> bool {
+    since(version, (2, 6, 7))
+}
+
 /// Whether this module starts `version`: any OpenCode 2 from [`OLDEST`] on.
 pub fn runs(version: &str) -> bool {
     accepted(version) || since(version, OLDEST) && !since(version, (3, 0, 0))

@@ -7,13 +7,14 @@ use crate::{
     neutral::opencode2::omitted,
     runner::import::{
         list::opencode2::{self, Family},
-        marked_message,
+        marked_message::{self, Lost},
     },
 };
 use cortexkit_role_compaction::{part::Seal, read::Entry};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{de, Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
+use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -100,6 +101,9 @@ struct Fingerprint {
     /// many parts, and when a message and a part of them last changed.
     #[serde(skip_serializing_if = "Option::is_none")]
     marked: Option<(i64, i64, Option<i64>)>,
+    /// The digest of the marked messages that OpenCode 2 has no row of.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lost: Option<String>,
 }
 
 fn header(conn: &Connection, native: &str) -> rusqlite::Result<Option<(Option<String>, i64)>> {
@@ -116,6 +120,7 @@ fn fingerprint(
     native: &str,
     (version, updated): (Option<String>, i64),
     has_old_tables: bool,
+    lost: &[Lost],
 ) -> rusqlite::Result<Fingerprint> {
     let (messages, seq, last_message_update) = conn.query_row(
         "SELECT COUNT(*), MAX(seq), MAX(time_updated) FROM session_message WHERE session_id=?1",
@@ -155,6 +160,13 @@ fn fingerprint(
         parts,
         last_part_update,
         marked,
+        lost: (!lost.is_empty()).then(|| {
+            let mut digest = Sha256::new();
+            for message in lost {
+                digest.update(format!("{}\n{}\n", message.id, message.data));
+            }
+            format!("{:x}", digest.finalize())
+        }),
     })
 }
 
@@ -179,9 +191,9 @@ pub(super) fn snapshot(
             .map_err(read_error)?
             .read(|conn| {
                 let tx = conn.unchecked_transaction()?;
-                let has_old_tables = marked_message::has_old_tables(&tx)?;
+                let (has_old_tables, lost) = old_messages(&tx, &native)?;
                 Ok(header(&tx, &native)?
-                    .map(|row| fingerprint(&tx, &native, row, has_old_tables))
+                    .map(|row| fingerprint(&tx, &native, row, has_old_tables, &lost))
                     .transpose()?)
             })
             .map_err(read_error)?;
@@ -218,8 +230,8 @@ fn capture(
         .ok_or_else(not_found)?;
     let family = opencode2::candidate_family(row.0.as_deref())
         .ok_or_else(|| unsupported(opencode2::unproven_version()))?;
-    let has_old_tables = marked_message::has_old_tables(&tx).map_err(host_unavailable)?;
-    let stamp = fingerprint(&tx, native, row, has_old_tables).map_err(host_unavailable)?;
+    let (has_old_tables, lost) = old_messages(&tx, native).map_err(host_unavailable)?;
+    let stamp = fingerprint(&tx, native, row, has_old_tables, &lost).map_err(host_unavailable)?;
     let (folder, mut info) = tx
         .query_row("SELECT * FROM session_v2 WHERE id=?1", [native], info)
         .map_err(host_unavailable)?;
@@ -244,7 +256,13 @@ fn capture(
         },
     };
     let ordinals = &mut source.split_ordinals;
-    let values = messages(&tx, hosts, native, has_old_tables, &mut out, ordinals)?;
+    let mut rows = Rows {
+        hosts,
+        out: &mut out,
+        values: Vec::new(),
+    };
+    messages(&tx, native, has_old_tables, lost, &mut rows, ordinals)?;
+    let values = rows.values;
     out.write_all(b"],\"location\":").map_err(internal)?;
     serde_json::to_writer(&mut out, &json!({"directory": folder})).map_err(internal)?;
     out.write_all(b"}").map_err(internal)?;
@@ -261,14 +279,82 @@ fn capture(
     ))
 }
 
+/// Whether the store has OpenCode 1's tables, and the marked messages of the person's that
+/// are only there.
+fn old_messages(conn: &Connection, native: &str) -> rusqlite::Result<(bool, Vec<Lost>)> {
+    let has_old_tables = marked_message::has_old_tables(conn)?;
+    let lost = if has_old_tables {
+        marked_message::lost(conn, native)?
+    } else {
+        Vec::new()
+    };
+    Ok((has_old_tables, lost))
+}
+
+/// The messages of a chat on their way into the file that the import installs it from.
+struct Rows<'a, W> {
+    hosts: &'a dyn MoveHosts,
+    out: &'a mut W,
+    values: Vec<Value>,
+}
+
+impl<W: Write> Rows<'_, W> {
+    /// Write the message `id`. `last_part` is the time of a reply's last part.
+    fn push(
+        &mut self,
+        id: String,
+        kind: &str,
+        data: &str,
+        parts: &[String],
+        last_part: Option<u64>,
+    ) -> Result<(), Refusal> {
+        // Splice the stored `data` into OpenCode's public message shape. Re-encoding
+        // the row would change number formatting or key order in content.
+        let message = String::from_utf8(record(&id, kind, data)).map_err(internal)?;
+        let hydrated = self
+            .hosts
+            .hydrate_opencode(&message, parts)
+            .map_err(|_| unreadable(Some(id.clone())))?;
+        let hydrated = crate::agent_streams::records::portable_row(&hydrated)
+            .map_err(|_| unreadable(Some(id.clone())))?;
+        let hydrated =
+            older_opencode2::todays_form(&hydrated).ok_or_else(|| unreadable(Some(id.clone())))?;
+        // Report an unsupported attachment even when the reply is also unfinished.
+        let parse = |raw: &str| {
+            serde_json::from_str::<Value>(raw).map_err(|_| unreadable(Some(id.clone())))
+        };
+        let mut value = parse(&hydrated)?;
+        if opencode2::references_blob(&value) {
+            return Err(unsupported(opencode2::blob_refusal(id)));
+        }
+        let hydrated = if kind == "assistant" {
+            let finished = finish_interrupted(&hydrated, last_part)
+                .ok_or_else(|| unreadable(Some(id.clone())))?;
+            if let Cow::Owned(updated) = &finished {
+                value = parse(updated)?;
+            }
+            finished
+        } else {
+            Cow::Borrowed(hydrated.as_ref())
+        };
+        if !self.values.is_empty() {
+            self.out.write_all(b",").map_err(internal)?;
+        }
+        self.out.write_all(hydrated.as_bytes()).map_err(internal)?;
+        self.values.push(value);
+        Ok(())
+    }
+}
+
+/// Write the chat's messages in their order, each of the `lost` ones where it stood.
 fn messages(
     conn: &Connection,
-    hosts: &dyn MoveHosts,
     native: &str,
     has_old_tables: bool,
-    out: &mut impl Write,
+    lost: Vec<Lost>,
+    out: &mut Rows<'_, impl Write>,
     split_ordinals: &mut HashMap<String, Vec<u64>>,
-) -> Result<Vec<Value>, Refusal> {
+) -> Result<(), Refusal> {
     let mut page = conn
         .prepare(
             "SELECT id, type, seq, data FROM session_message
@@ -283,7 +369,7 @@ fn messages(
     let ordinal_column = parts.column_index("ordinal").map_err(host_unavailable)?;
     let time_columns =
         ["time_created", "time_updated"].map(|column| parts.column_index(column).ok());
-    let mut rows = Vec::new();
+    let mut lost = lost.into_iter().peekable();
     let mut after = i64::MIN;
     loop {
         let mut batch = page
@@ -294,6 +380,10 @@ fn messages(
             let id: String = row.get(0).map_err(host_unavailable)?;
             let mut kind: String = row.get(1).map_err(host_unavailable)?;
             after = row.get(2).map_err(host_unavailable)?;
+            let earlier = |lost: &Lost| lost.before.is_some_and(|before| before <= after);
+            while let Some(message) = lost.next_if(earlier) {
+                out.push(message.id, "user", &message.data, &[], None)?;
+            }
             let mut data: String = row.get(3).map_err(host_unavailable)?;
             if has_old_tables && kind == "compaction" {
                 let original =
@@ -327,43 +417,14 @@ fn messages(
             if !ordinals.is_empty() {
                 split_ordinals.insert(id.clone(), ordinals);
             }
-            // Splice the stored `data` into OpenCode's public message shape. Re-encoding
-            // the row would change number formatting or key order in content.
-            let message = String::from_utf8(record(&id, &kind, &data)).map_err(internal)?;
-            let hydrated = hosts
-                .hydrate_opencode(&message, &parts)
-                .map_err(|_| unreadable(Some(id.clone())))?;
-            let hydrated = crate::agent_streams::records::portable_row(&hydrated)
-                .map_err(|_| unreadable(Some(id.clone())))?;
-            let hydrated = older_opencode2::todays_form(&hydrated)
-                .ok_or_else(|| unreadable(Some(id.clone())))?;
-            // Report an unsupported attachment even when the reply is also unfinished.
-            let parse = |raw: &str| {
-                serde_json::from_str::<Value>(raw).map_err(|_| unreadable(Some(id.clone())))
-            };
-            let mut value = parse(&hydrated)?;
-            if opencode2::references_blob(&value) {
-                return Err(unsupported(opencode2::blob_refusal(id)));
-            }
-            let hydrated = if kind == "assistant" {
-                let finished = finish_interrupted(&hydrated, last_part)
-                    .ok_or_else(|| unreadable(Some(id.clone())))?;
-                if let Cow::Owned(updated) = &finished {
-                    value = parse(updated)?;
-                }
-                finished
-            } else {
-                Cow::Borrowed(hydrated.as_ref())
-            };
-            if !rows.is_empty() {
-                out.write_all(b",").map_err(internal)?;
-            }
-            out.write_all(hydrated.as_bytes()).map_err(internal)?;
-            rows.push(value);
+            out.push(id, &kind, &data, &parts, last_part)?;
             seen += 1;
         }
         if seen < 128 {
-            return Ok(rows);
+            for message in lost {
+                out.push(message.id, "user", &message.data, &[], None)?;
+            }
+            return Ok(());
         }
     }
 }

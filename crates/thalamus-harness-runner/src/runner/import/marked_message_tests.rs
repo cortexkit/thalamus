@@ -145,3 +145,139 @@ fn the_parts_are_read_through_the_index_on_the_message() {
         .unwrap();
     assert!(plan.contains("part_message_id_id_idx"), "{plan}");
 }
+
+/// The marked prompts of the chat that have no row, each with its text and the place of the
+/// row it stood before.
+fn lost_prompts(conn: &Connection) -> Vec<(String, String, Option<i64>)> {
+    let lost = lost(conn, CHAT).unwrap().into_iter().map(|lost| {
+        let data: Value = serde_json::from_str(&lost.data).unwrap();
+        let text = data["text"].as_str().unwrap().to_owned();
+        (lost.id, text, lost.before)
+    });
+    lost.collect()
+}
+
+/// Three turns, each prompt marked by a release of the plugin whose summary OpenCode takes for
+/// unfinished, and the rows OpenCode 2 stores for them: the three answers, places 0 to 2.
+fn unfinished_summaries() -> Rig {
+    let rig = Rig::new();
+    store::chat(&rig.conn, CHAT, "Title", "1.19.6", 1);
+    store::turns(&rig.conn, CHAT, 3);
+    for turn in 0..3 {
+        let id = format!("msg_{CHAT}_{turn:06}_a");
+        store::compact(&rig.conn, CHAT, &id, 101 + 10 * turn, store::PLUGIN_SUMMARY);
+        store::uncompleted(&rig.conn, &id);
+        row(
+            &rig.conn,
+            &format!("msg_{CHAT}_{turn:06}_b"),
+            "assistant",
+            turn,
+            105 + 10 * turn,
+        );
+    }
+    rig
+}
+
+fn row(conn: &Connection, id: &str, kind: &str, seq: i64, at: i64) {
+    conn.execute(
+        "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5, '{}')",
+        rusqlite::params![id, CHAT, kind, seq, at],
+    )
+    .unwrap();
+}
+
+fn prompt(turn: usize) -> (String, String, Option<i64>) {
+    let id = format!("msg_{CHAT}_{turn:06}_a");
+    (id, format!("user {turn} of {CHAT}"), Some(turn as i64))
+}
+
+#[test]
+fn a_prompt_without_a_row_is_found_at_its_place() {
+    let rig = unfinished_summaries();
+    assert_eq!(lost_prompts(&rig.conn), [prompt(0), prompt(1), prompt(2)]);
+    // OpenCode 2 wrote on in the chat.
+    row(&rig.conn, "msg_new", "user", 9, 1_000);
+    assert_eq!(lost_prompts(&rig.conn), [prompt(0), prompt(1), prompt(2)]);
+
+    // One that OpenCode 2 has a row of isn't lost.
+    row(&rig.conn, &prompt(1).0, "compaction", 5, 110);
+    assert_eq!(lost_prompts(&rig.conn), [prompt(0), prompt(2)]);
+}
+
+#[test]
+fn the_newest_message_of_the_chat_comes_last() {
+    let rig = unfinished_summaries();
+    let answer = format!("msg_{CHAT}_000002_b");
+    for table in ["part", "message", "session_message"] {
+        let id = if table == "part" { "message_id" } else { "id" };
+        let gone = format!("DELETE FROM {table} WHERE {id}=?1");
+        assert_eq!(rig.conn.execute(&gone, [&answer]).unwrap(), 1);
+    }
+    let mut last = prompt(2);
+    last.2 = None;
+    assert_eq!(
+        lost_prompts(&rig.conn),
+        [prompt(0), prompt(1), last.clone()]
+    );
+    // What OpenCode 2 wrote afterwards comes after it.
+    row(&rig.conn, "msg_new", "user", 9, 1_000);
+    last.2 = Some(9);
+    assert_eq!(lost_prompts(&rig.conn), [prompt(0), prompt(1), last]);
+}
+
+/// Undoing a part of the chat deletes its rows, but not OpenCode 1's messages.
+#[test]
+fn what_the_person_undid_in_opencode_2_stays_away() {
+    let rig = unfinished_summaries();
+    let undo = "DELETE FROM session_message WHERE seq>=1";
+    assert_eq!(rig.conn.execute(undo, []).unwrap(), 2);
+    assert_eq!(lost_prompts(&rig.conn), [prompt(0)]);
+    row(&rig.conn, "msg_new", "user", 1, 1_000);
+    assert_eq!(lost_prompts(&rig.conn), [prompt(0)]);
+}
+
+#[test]
+fn a_message_that_the_plugin_had_not_marked_is_not_brought_back() {
+    let id = prompt(1).0;
+    for change in [
+        // No summary, a real one, and one that answers another message.
+        format!("DELETE FROM message WHERE id='{id}_summary'"),
+        format!("UPDATE part SET data=json_set(data, '$.text', 'The person waters roses.') WHERE message_id='{id}_summary'"),
+        format!("UPDATE message SET data=json_set(data, '$.parentID', 'msg_other') WHERE id='{id}_summary'"),
+        format!("UPDATE message SET data=json_set(data, '$.summary', json('false')) WHERE id='{id}_summary'"),
+        format!("DELETE FROM part WHERE id='prt_{id}_marker'"),
+        format!("DELETE FROM part WHERE id='prt_{id}'"),
+        format!("UPDATE message SET data='not JSON' WHERE id='{id}'"),
+    ] {
+        let rig = unfinished_summaries();
+        rig.conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        assert_eq!(rig.conn.execute(&change, []).unwrap(), 1, "{change}");
+        assert_eq!(lost_prompts(&rig.conn), [prompt(0), prompt(2)], "{change}");
+    }
+}
+
+/// A person's chat can have more than a hundred thousand messages. Only the ones without a row
+/// are read.
+#[test]
+fn the_search_for_lost_messages_uses_the_indexes() {
+    let rig = Rig::new();
+    let plan = |query: &str| {
+        let mut plan = rig
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+            .unwrap();
+        let bound = plan.parameter_count();
+        let rows = plan.query_map(rusqlite::params_from_iter(vec![CHAT; bound]), |row| {
+            row.get::<_, String>(3)
+        });
+        let rows: Vec<String> = rows.unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        rows.join("; ")
+    };
+    let unconverted = plan(UNCONVERTED);
+    assert!(
+        unconverted.contains("old USING INDEX message_session_time_created_id_idx"),
+        "{unconverted}"
+    );
+    assert!(!unconverted.contains("SCAN"), "{unconverted}");
+}
