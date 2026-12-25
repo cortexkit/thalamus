@@ -247,6 +247,9 @@ impl<'a> Talk<'a> {
             if next.is_empty() {
                 return frames;
             }
+            for frame in &next {
+                assert_ne!(frame.get("event"), Some(&Value::Null), "{frame}");
+            }
             frames.extend(next);
         }
     }

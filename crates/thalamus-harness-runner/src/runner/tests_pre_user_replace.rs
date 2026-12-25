@@ -241,6 +241,8 @@ impl Rig {
                 return events;
             }
             for frame in page {
+                // Frames without a live event don't have the member at all.
+                assert_ne!(frame.get("event"), Some(&Value::Null), "{frame}");
                 let event = &frame["event"];
                 let kind = event["type"].as_str().unwrap_or_default();
                 if kind.starts_with("message_") {

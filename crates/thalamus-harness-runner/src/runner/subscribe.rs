@@ -764,8 +764,10 @@ impl Runner {
                 }
             }
             // Looked up as the event goes out, so a replay says the same as the first time.
-            if changed_messages {
-                self.name_who_changed(&subscription.session_ref, &mut event["event"])?;
+            // `get_mut`, because indexing would give a frame without a live event an `event: null`,
+            // which a reader can take for a broken one.
+            if let Some(event) = event.get_mut("event").filter(|_| changed_messages) {
+                self.name_who_changed(&subscription.session_ref, event)?;
             }
             event["kind"] = json!(kinds::CONTROL);
             event["cursor"] = Value::Object(cursor.to_head());
