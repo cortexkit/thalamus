@@ -87,7 +87,7 @@ pub trait TokenVault: Send + Sync {
 /// Per credential: when its model list was read, and its route ids' model enums.
 type ModelLists = HashMap<String, (Instant, HashMap<String, String>)>;
 
-pub struct NativeForward<C = hyper_rustls::HttpsConnector<HttpConnector>> {
+pub struct NativeForward<C = crate::upstream_tls::Connector> {
     tokens: std::sync::Arc<dyn TokenVault>,
     hosts: Vec<Uri>,
     client: Client<C, Upload>,
@@ -100,11 +100,7 @@ pub struct NativeForward<C = hyper_rustls::HttpsConnector<HttpConnector>> {
 impl NativeForward {
     /// Fails when the TLS settings can't be made.
     pub fn new(tokens: std::sync::Arc<dyn TokenVault>) -> std::io::Result<Self> {
-        let connector = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_tls_config(crate::upstream_tls::config()?)
-            .https_only()
-            .enable_http1()
-            .build();
+        let connector = crate::upstream_tls::connector()?;
         let hosts = HOSTS
             .iter()
             .map(|host| host.parse().expect("a valid host URI"))
@@ -188,6 +184,7 @@ impl<C: Connect + Clone + Send + Sync + 'static> NativeForward<C> {
         body: &Bytes,
         catalog: Option<&super::CatalogGate<'_>>,
     ) -> Result<Response<Incoming>, Refusal> {
+        let mut unreached = upload::unreachable_host();
         for host in &self.hosts {
             let authority = host.authority().expect("hosts have an authority").as_str();
             let request = Request::builder()
@@ -209,11 +206,11 @@ impl<C: Connect + Clone + Send + Sync + 'static> NativeForward<C> {
                 catalog.clear().await?;
             }
             match upload::send(&self.client, request, body.clone(), &self.patience).await {
-                Err(refusal) if refusal.code == upload::UNREACHABLE => {}
+                Err(refusal) if upload::is_about_this_host(&refusal) => unreached = refusal,
                 answer => return answer,
             }
         }
-        Err(upload::unreachable_host())
+        Err(unreached)
     }
 
     /// The model enum Google names `route_id` by for this login, read from the login's
@@ -247,7 +244,7 @@ impl<C: Connect + Clone + Send + Sync + 'static> NativeForward<C> {
                 None,
             )
             .await
-            .map_err(|_| upload::unreachable_host())?;
+            .map_err(upload::before_the_request)?;
         // The agent's client asks once more without the project when Google refuses the
         // read with one.
         if response.status() == StatusCode::FORBIDDEN && !call.project.is_empty() {
@@ -260,7 +257,7 @@ impl<C: Connect + Clone + Send + Sync + 'static> NativeForward<C> {
                     None,
                 )
                 .await
-                .map_err(|_| upload::unreachable_host())?;
+                .map_err(upload::before_the_request)?;
         }
         if !response.status().is_success() {
             return Ok(Err(Box::new(decoded(response))));

@@ -1,4 +1,5 @@
 use serde_json::{json, Value};
+use thalamus_harness::ledger::delivery_text_sha256;
 
 /// A private-use mark that keeps a prompt from being read as a host command.
 pub const MARK: char = '\u{E000}';
@@ -53,10 +54,12 @@ pub fn stored_as(stored: &str, given: &str) -> bool {
 /// followed by a blank line and one note per image it converted, resized or left out
 /// ([`stored_as`]). Those notes tell the model how the image it sees maps to the
 /// original; they aren't the person's words, so a read shows the message without them.
-/// `sent` answers the text of the delivery that wrote the message, which tells where the
-/// sender's words end: a sender's own last paragraph can look like a note, and only what
-/// Pi added after the sent text is taken off. A message whose delivery can't be found is
-/// shown as stored. `None` when the entry has nothing to take off.
+/// `sent` answers the digest ([`delivery_text_sha256`]) of the text of the delivery that wrote
+/// the message, which tells where the sender's words end: a sender's own last paragraph can look
+/// like a note, and only what Pi added after the sent text is taken off. The digest is enough,
+/// and it is all that is kept: a landed delivery's text is erased within seconds. A message
+/// whose delivery can't be found is shown as stored. `None` when the entry has nothing to take
+/// off.
 pub fn without_image_notes(entry: &Value, sent: impl FnOnce() -> Option<String>) -> Option<Value> {
     if entry["type"] != "message" || entry["message"]["role"] != "user" {
         return None;
@@ -74,8 +77,12 @@ pub fn without_image_notes(entry: &Value, sent: impl FnOnce() -> Option<String>)
         let Some(text) = block["text"].as_str() else {
             continue;
         };
-        if text != sent && stored_as(text, &sent) {
-            block["text"] = json!(sent);
+        // Pi's notes are one paragraph, the last.
+        let Some((words, _)) = text.rsplit_once("\n\n") else {
+            continue;
+        };
+        if stored_as(text, words) && delivery_text_sha256(words) == sent {
+            block["text"] = json!(words);
             return Some(out);
         }
     }

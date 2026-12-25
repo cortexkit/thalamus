@@ -13,6 +13,7 @@ mod ordered;
 mod ordered_tests;
 #[cfg(test)]
 mod run_start_tests;
+mod withdrawn;
 use ordered::{Ordered, PartKey};
 
 /// Emit the two measured controls from a real-host test, without run-specific IDs or arguments.
@@ -258,6 +259,8 @@ pub struct Subscription {
     /// while its attach snapshot hasn't gone out: a control after it comes after the
     /// snapshot. Other subscribers keep the existing merge behaviour.
     attach_through: Option<Cursor>,
+    /// The replies it was sent live words of, and no end.
+    shown: withdrawn::Shown,
 }
 
 impl Runner {
@@ -446,7 +449,8 @@ impl Runner {
         if step.is_some() && attach.is_empty() {
             attach.push(json!({"type":"display_reset"}));
         }
-        let attach_order = state.order;
+        // Later than the end of any run that the replayed controls hold.
+        let attach_order = state.next_order();
         let attach_through = last.clone().filter(|_| block_order && !attach.is_empty());
         let restart_gap = requested_after
             && after.as_ref().is_some_and(|after| {
@@ -472,6 +476,7 @@ impl Runner {
             block_order,
             attach_order,
             attach_through,
+            shown: Default::default(),
         })
     }
 
@@ -609,6 +614,7 @@ impl Runner {
             ]));
         };
         let session_harness = session.as_ref().map(|session| session.harness.clone());
+        let changed_messages = session.as_ref().is_some_and(|s| s.changed_messages);
         let keys = session.as_ref().map_or_else(Default::default, |session| {
             super::call_identity::CallKeys::new(
                 session.session.clone(),
@@ -626,7 +632,26 @@ impl Runner {
             events: store::decode_event_rows(rows)?,
             harness: session_harness.unwrap_or_default(),
             keys,
+            changed_messages,
         }))
+    }
+
+    /// Say on the start or the finish of a stored message which modules replaced text of it.
+    fn name_who_changed(&self, session_ref: &str, event: &mut Value) -> Result<(), Error> {
+        let of_message = matches!(
+            event["type"].as_str(),
+            Some("message_started" | "message_finished")
+        );
+        let Some(mid) = event["mid"].as_str().filter(|_| of_message) else {
+            return Ok(());
+        };
+        let facts = self
+            .store
+            .snapshot(session_ref, |tx| tx.message_send_facts(mid))?;
+        if !facts.changed_by.is_empty() {
+            event["changed_by"] = json!(facts.changed_by);
+        }
+        Ok(())
     }
 
     /// One page's frames from its events and the calls of its tool events (`tools`, read
@@ -642,6 +667,7 @@ impl Runner {
             events,
             harness,
             keys,
+            changed_messages,
         } = page;
         let mut result = Vec::new();
         let tool_versions = self.tool_versions_on(&harness);
@@ -736,6 +762,12 @@ impl Runner {
                 if !typed.is_null() {
                     event["event"] = typed;
                 }
+            }
+            // Looked up as the event goes out, so a replay says the same as the first time.
+            // `get_mut`, because indexing would give a frame without a live event an `event: null`,
+            // which a reader can take for a broken one.
+            if let Some(event) = event.get_mut("event").filter(|_| changed_messages) {
+                self.name_who_changed(&subscription.session_ref, event)?;
             }
             event["kind"] = json!(kinds::CONTROL);
             event["cursor"] = Value::Object(cursor.to_head());
@@ -1061,6 +1093,8 @@ impl Runner {
             result.push(control);
         }
         result.extend(displays.map(|(_, event)| event));
+        let stored = |mid: &str| self.holds_message(&subscription.session_ref, mid);
+        let mut result = subscription.shown.withdraw_before_ends(result, stored)?;
         // Every frame of this page was read before this check: a frame made after a plan
         // change that dropped the caller is read after the change too, so the check sees
         // the change and nothing of the page goes out.
@@ -1112,6 +1146,14 @@ fn take_order(event: &mut Value) -> Option<u64> {
 /// a whole step's text back until the step has finished.
 const SLOW_EVENT_INTAKE_MS: u64 = 500;
 
+/// The clock that production orders follow, in microseconds. So an event that is written
+/// without a look at the live frames, such as a run's end, still finds its place among them.
+pub(super) fn production_clock() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_micros() as u64)
+}
+
 /// Only unfinished display parts live here; finished bodies belong to history.
 pub struct DisplayState {
     sender: tokio::sync::broadcast::Sender<Value>,
@@ -1137,8 +1179,8 @@ pub struct DisplayState {
     /// `true` for one shown under the id the host stores it with, `false` for one under a
     /// `live_id`.
     withdrawn: BTreeMap<String, bool>,
-    /// The last production order given to an ordered live frame or control. It starts
-    /// from the clock in microseconds, so orders keep rising across a restart.
+    /// The last production order given to an ordered live frame or control. It is never
+    /// behind the clock ([`production_clock`]), so orders keep rising across a restart.
     pub(super) order: u64,
     /// The latest stamp control committed before the next request can stream words.
     stamp_fence: Option<Cursor>,
@@ -1146,9 +1188,7 @@ pub struct DisplayState {
 impl Default for DisplayState {
     fn default() -> Self {
         Self {
-            order: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |since| since.as_micros() as u64),
+            order: production_clock(),
             sender: tokio::sync::broadcast::channel(256).0,
             ordered_sender: tokio::sync::broadcast::channel(256).0,
             ordered: Ordered::default(),
@@ -1201,7 +1241,7 @@ impl DisplayState {
         replay
     }
     pub(super) fn next_order(&mut self) -> u64 {
-        self.order += 1;
+        self.order = production_clock().max(self.order + 1);
         self.order
     }
 
@@ -1742,6 +1782,9 @@ struct SessionGlance {
     session: String,
     #[serde(default)]
     imported_calls: Vec<super::call_identity::ImportedCalls>,
+    /// [`SessionRecord::changed_messages`].
+    #[serde(default)]
+    changed_messages: bool,
     content: Option<store::harness_content::ContentLocator>,
 }
 
@@ -1816,6 +1859,7 @@ struct EventPage {
     events: Vec<(Cursor, Value)>,
     harness: String,
     keys: super::call_identity::CallKeys,
+    changed_messages: bool,
 }
 
 /// The first half of reading the calls of the tool events in `events` ([`tool_sources`]),
@@ -3184,7 +3228,8 @@ impl Runner {
     }
 
     /// Forget the live words of message `mid`, or of the `live_id` it streams under, which
-    /// never gets a stored copy. Subscribers hear nothing of it.
+    /// never gets a stored copy. Subscribers that have some hear of it with the run's end
+    /// ([`withdrawn`]).
     pub(super) fn drop_display(&self, session: &str, mid: &str) {
         let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(state) = states.get_mut(session) {

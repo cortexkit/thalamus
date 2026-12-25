@@ -1,0 +1,156 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_9b8ff5eb13e14b73a2dca6e3890f1bb6",
+  "messages": [
+    {
+      "changed_by": [
+        "key-guard"
+      ],
+      "delivered_as": {
+        "mode": "idle_start"
+      },
+      "message": {
+        "createdAt": 1798190107589,
+        "finishedAt": null,
+        "id": "step-0",
+        "kind": "prompt",
+        "parts": [
+          {
+            "text": "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text. The key is [taken-out-by-key-guard]."
+          }
+        ],
+        "role": "user",
+        "status": 3,
+        "stepDigest": "cd559ef57d2dadd64f1bc5c54ddb4187e938090188f21297a86a16f6efdd9870",
+        "stopReason": null,
+        "toolCallId": "",
+        "toolName": "",
+        "trajectoryId": ""
+      },
+      "mid": "step-0",
+      "ordinal": 1,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_6912c0825266b7b569e2fbdf"
+      },
+      "send_id": "first",
+      "sender": "prefrontal-core",
+      "written_at": 1798190107589
+    },
+    {
+      "message": {
+        "createdAt": 1798190107611,
+        "finishedAt": 1798190107633,
+        "id": "step-1",
+        "kind": "model",
+        "parts": [
+          {
+            "text": "I will echo the sample text."
+          },
+          {
+            "functionCall": {
+              "args": {
+                "text": "sample text",
+                "toolSummary": "Echo text"
+              },
+              "id": "ce6e5b10-81fc-470f-930d-30785077c6ff",
+              "name": "mcp_thalamus_echo"
+            },
+            "thoughtSignature": "YWd5U2lnRWNobw=="
+          }
+        ],
+        "role": "model",
+        "status": 3,
+        "stepDigest": "5501a87b98d3ff1700019c34b79fb5c240c324079a6484ef093bf9bb08cc975a",
+        "stopReason": 2,
+        "toolCallId": "",
+        "toolName": "",
+        "trajectoryId": ""
+      },
+      "mid": "step-1",
+      "ordinal": 2,
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_6912c0825266b7b569e2fbdf"
+      },
+      "tool_calls": [
+        {
+          "call_key": "g:74b87a0d-80a4-48bb-91cc-0d9ba47c40d2/step-1/ce6e5b10-81fc-470f-930d-30785077c6ff",
+          "dispatched_to": "prefrontal-core",
+          "indeterminate": false,
+          "tool_call_id": "ce6e5b10-81fc-470f-930d-30785077c6ff"
+        }
+      ],
+      "written_at": 1798190107611
+    },
+    {
+      "message": {
+        "createdAt": 1798190107632,
+        "finishedAt": 1798190107673,
+        "id": "step-2",
+        "kind": "tool",
+        "parts": [
+          {
+            "functionResponse": {
+              "id": "ce6e5b10-81fc-470f-930d-30785077c6ff",
+              "name": "mcp_thalamus_echo",
+              "response": {
+                "output": "The tool answered."
+              }
+            }
+          }
+        ],
+        "role": "user",
+        "status": 3,
+        "stepDigest": "b4f1542bca6689808bd6e63f2377562cea489ccdf505864b6d4e5ee371a03a4b",
+        "stopReason": null,
+        "toolCallId": "ce6e5b10-81fc-470f-930d-30785077c6ff",
+        "toolName": "mcp_thalamus_echo",
+        "trajectoryId": "1c43d0ab-3b50-45a6-af0d-dd1173d882d5"
+      },
+      "mid": "step-2",
+      "ordinal": 3,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_6912c0825266b7b569e2fbdf"
+      },
+      "written_at": 1798190107632
+    },
+    {
+      "message": {
+        "createdAt": 1798190107675,
+        "finishedAt": 1798190107690,
+        "id": "step-3",
+        "kind": "model",
+        "parts": [
+          {
+            "text": "The echo is complete.",
+            "thoughtSignature": "YWd5U2lnRmluYWw="
+          }
+        ],
+        "role": "model",
+        "status": 3,
+        "stepDigest": "4a4dc86dca0f0ae8a91bb06069d3d463178f1f80548553515ccf535709b5c0f9",
+        "stopReason": 2,
+        "toolCallId": "",
+        "toolName": "",
+        "trajectoryId": ""
+      },
+      "mid": "step-3",
+      "ordinal": 4,
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": true,
+        "run_id": "run_6912c0825266b7b569e2fbdf"
+      },
+      "written_at": 1798190107675
+    }
+  ]
+}

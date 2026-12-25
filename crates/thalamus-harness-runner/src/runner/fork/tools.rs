@@ -37,8 +37,9 @@ use crate::management::SessionScope;
 use crate::native_tools::{self, OpenedRoute, Outcome, Provider, Route};
 use crate::payer::report::Row;
 use crate::runner::host::ToolPosition;
+use crate::runner::in_force::RunHooks;
 use crate::runner::post_tool::{CallHooks, Called, ResultHooks, ResultKind};
-use crate::runner::pre_tool::{refusal_result, Asked, Checked, ToolHooks};
+use crate::runner::pre_tool::{refusal_result, Asked, Checked};
 use crate::runner::store::pre_tool::PreTool;
 use cortexkit_role_llm_runner::run::StepUsage;
 use cortexkit_role_tool_provider::{
@@ -164,8 +165,6 @@ pub struct FrozenCatalog {
     pub(super) bind: subc_protocol::BindIdentity,
     pub(super) scope: SessionScope,
     pub tools: HashMap<String, FrozenTool>,
-    /// The checks that the head's plan names for its tool calls. A fork's calls pass them too.
-    hooks: Option<ToolHooks>,
 }
 
 #[derive(Clone, Debug)]
@@ -175,11 +174,11 @@ pub struct FrozenTool {
     pub(super) read_only: bool,
     pub routing_arg: Option<String>,
     pub(super) schema_pin: String,
-    /// The schema the model was offered, kept only when a check may change a call of the tool.
-    schema: Option<Value>,
+    /// The schema the model was offered.
+    schema: Value,
     tool_result_v1: bool,
-    /// The hooks that the head's plan names for the tool's results. A fork's pass them too.
-    result_hooks: Option<CallHooks>,
+    /// The operations the tool accepts on its result; absent for all of them.
+    result_ops: Option<Vec<String>>,
 }
 
 #[derive(Debug)]
@@ -213,7 +212,6 @@ impl FrozenCatalog {
             .frozen
             .get(super::session_change::HOST_TOOLS)?
             .as_array()?;
-        let hooks = ToolHooks::of(session);
         let mut tools = HashMap::new();
         for definition in definitions {
             let tool: CatalogTool = serde_json::from_value(definition.clone()).ok()?;
@@ -223,17 +221,6 @@ impl FrozenCatalog {
                 .iter()
                 .find(|entry| entry.names.contains(&tool.name))?;
             let schema_pin = tool.schema_pin().encode().ok()?;
-            let result_hooks = CallHooks::of(
-                session,
-                Called {
-                    tool: &tool.name,
-                    result_ops: tool.result_ops.as_deref(),
-                    // Named for each call when it is made.
-                    step_id: "",
-                    tool_call_id: "",
-                    call_key: "",
-                },
-            );
             let tool_facts = FrozenTool {
                 provider: registration.module_id.clone(),
                 preset: registration.preset.clone(),
@@ -242,12 +229,9 @@ impl FrozenCatalog {
                     .get(&tool.name)
                     .map(|route| route.routes.argument.clone()),
                 schema_pin,
-                schema: hooks
-                    .as_ref()
-                    .filter(|hooks| hooks.cover(&tool.name))
-                    .map(|_| tool.input_schema.clone()),
+                schema: tool.input_schema.clone(),
                 tool_result_v1: tool.result_format == Some(ResultFormat::ToolResultV1),
-                result_hooks,
+                result_ops: tool.result_ops.clone(),
             };
             if tools.insert(tool.name, tool_facts).is_some() {
                 return None;
@@ -257,7 +241,6 @@ impl FrozenCatalog {
             bind: session.session_bind().identity,
             scope,
             tools,
-            hooks,
         })
     }
 }
@@ -293,7 +276,7 @@ pub struct Call {
     flight: Weak<Flight>,
     pub withdrawal: Mutex<Option<Value>>,
     /// The checks to run before the call is sent, and the schema their result must fit.
-    hooks: Option<(ToolHooks, Option<Value>)>,
+    hooks: Option<(Arc<RunHooks>, Value)>,
     checked: Mutex<Option<PreTool>>,
     /// The hooks that the call's result passes.
     result_hooks: Option<CallHooks>,
@@ -305,6 +288,9 @@ pub struct ToolRun {
     pub policy: AskPolicy,
     pub(super) deadline: Instant,
     catalog: OnceLock<Option<Arc<FrozenCatalog>>>,
+    /// The hooks of the head's latest accepted plan when the run started. A fork's calls and
+    /// results pass them like the head's own.
+    hooks: OnceLock<Arc<RunHooks>>,
     calls: Mutex<Calls>,
     pub(super) pi_reply: Mutex<Option<(u64, Value)>>,
     closed: watch::Sender<Option<RunClose>>,
@@ -319,6 +305,7 @@ impl ToolRun {
             policy,
             deadline,
             catalog: OnceLock::new(),
+            hooks: OnceLock::new(),
             calls: Mutex::default(),
             pi_reply: Mutex::default(),
             closed: watch::channel(None).0,
@@ -631,7 +618,7 @@ impl Call {
             tool: &tool,
             tool_call_id: &self.model_id,
             call_key: Some(&self.key),
-            schema: schema.as_ref(),
+            schema: Some(schema),
         };
         let checked = tokio::select! {
             biased;
@@ -969,6 +956,10 @@ impl Runner {
         };
         // Read before taking the run lock: stopping the run cannot wait on this read.
         let session = self.session(&flight.session_ref).ok().flatten();
+        if let Some(session) = &session {
+            run.hooks
+                .get_or_init(|| Arc::new(RunHooks::starting(&flight.session_ref, session)));
+        }
         run.freeze_catalog(&flight, || {
             host.forks()
                 .freeze_catalog(fork_id, generation, session.as_ref())
@@ -1007,6 +998,20 @@ impl Runner {
             return refused_tool();
         };
         let key = format!("{run_id}/{}", uuid::Uuid::new_v4().simple());
+        let hooks = run.hooks.get();
+        let step_id = position.as_ref().map(|at| &*at.message_id);
+        let result_hooks = hooks.and_then(|hooks| {
+            CallHooks::of(
+                hooks,
+                Called {
+                    step_id: step_id.unwrap_or(run_id),
+                    tool: name,
+                    tool_call_id,
+                    call_key: &key,
+                    result_ops: tool.result_ops.as_deref(),
+                },
+            )
+        });
         let body = json!({
             "name": name, "arguments": arguments, "tool_call_id": tool_call_id,
             "call_key": key, "schema_pin": tool.schema_pin, "fork_id": fork_id,
@@ -1026,16 +1031,11 @@ impl Runner {
             runner: self.self_ref.clone(),
             flight: Arc::downgrade(&flight),
             withdrawal: Mutex::new(None),
-            hooks: catalog
-                .hooks
-                .clone()
-                .filter(|hooks| hooks.cover(name))
-                .map(|hooks| (hooks, tool.schema)),
+            hooks: hooks
+                .filter(|hooks| hooks.check(name))
+                .map(|hooks| (hooks.clone(), tool.schema)),
             checked: Mutex::default(),
-            result_hooks: tool.result_hooks.map(|hooks| {
-                let step = position.as_ref().map(|at| &*at.message_id);
-                hooks.for_call(step.unwrap_or(run_id), tool_call_id, &key)
-            }),
+            result_hooks,
             position,
         });
         if !run.register(&flight, step, call.clone()) {

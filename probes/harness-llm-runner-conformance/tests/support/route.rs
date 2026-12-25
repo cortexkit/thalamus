@@ -117,6 +117,15 @@ fn a_malformed_private_read_grant_reply_never_prints_its_capability() {
     assert!(!failure.message.contains(&token));
 }
 
+/// Whether the runner refused a request only because its host hasn't listed its models yet.
+/// A Pi host lists them once its first Pi is up. The refusal writes nothing and tells the
+/// caller to ask again, which the kit leaves to its adapter.
+fn models_unread(reply: &Reply) -> bool {
+    matches!(reply, Reply::Error(refusal)
+        if refusal.code == cortexkit_role_llm_runner::errors::TRANSIENT
+            && refusal.message.contains("can't say yet which models it can select"))
+}
+
 pub struct Route {
     pub stream: Mutex<TcpStream>,
     pub channel: u16,
@@ -250,9 +259,18 @@ impl RunnerRoute for Route {
                 .is_some_and(|id| id.starts_with("cf-queued-"))
             && std::env::var_os("KIT_TRACE_PROMOTED_SEND").is_some();
         let body = json!({"method":method,"params":params});
-        let reply = match self.stream.try_lock() {
-            Ok(mut stream) => rpc(&mut stream, self.channel, self.epoch, 1000, body).await?,
-            Err(_) => self.overlapping(body).await?,
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let reply = loop {
+            let reply = match self.stream.try_lock() {
+                Ok(mut stream) => {
+                    rpc(&mut stream, self.channel, self.epoch, 1000, body.clone()).await?
+                }
+                Err(_) => self.overlapping(body.clone()).await?,
+            };
+            if !(models_unread(&reply) && Instant::now() < deadline) {
+                break reply;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
         };
         if trace_receipt {
             eprintln!("KIT_PROMOTED_SEND_RECEIPT {reply:?}");

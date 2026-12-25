@@ -94,10 +94,14 @@ impl Runner {
         Ok(())
     }
 
+    /// Commit a head start. `imported` says that `write` makes the session's first view, and
+    /// `arrived` that it puts in the records of a chat that came from another computer or
+    /// harness.
     pub(in crate::runner) fn commit_head_start(
         &self,
         reference: &str,
         imported: bool,
+        arrived: bool,
         write: impl FnOnce() -> Result<Option<Views>, crate::Error>,
     ) -> Result<(), crate::Error> {
         if imported {
@@ -108,8 +112,24 @@ impl Runner {
                 .commit_admission(reference, || {
                     write().map(|views| views.expect("import admission writes a view"))
                 })
+        } else if arrived {
+            self.commit_arrival(reference, || write().map(|_| ()))
         } else {
             write().map(|_| ())
+        }
+    }
+
+    /// Run `write`, which puts in the records of a chat that came from elsewhere, so that its
+    /// compaction state is read from them afterwards. Something may have asked for that state
+    /// before the records were there.
+    pub(in crate::runner) fn commit_arrival<R>(
+        &self,
+        reference: &str,
+        write: impl FnOnce() -> R,
+    ) -> R {
+        match self.compaction() {
+            Some(compaction) => compaction.sessions.store.read_anew_after(reference, write),
+            None => write(),
         }
     }
 }
