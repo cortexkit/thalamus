@@ -697,7 +697,9 @@ impl Worker {
         while let Some(stream) = streams.first() {
             let status = match self.door.place(&stream.container).await {
                 Ok(status) => status,
-                Err(error) if error.is_unknown_operation() => return self.probe(streams).await,
+                Err(error) if error.is_unknown_operation() => {
+                    return self.probe(streams, super::is_agent_head(record)).await
+                }
                 Err(error) => return later("unavailable", error.to_string(), AWAY),
             };
             return match status.place {
@@ -722,15 +724,26 @@ impl Worker {
     }
 
     /// The same question to an Engram without `session.status`: an empty write at an offset
-    /// that no stream has. It writes nothing and takes nothing over. On a computer that never
-    /// held the chat, Engram can't tell this way that the chat is in use elsewhere.
-    async fn probe(&self, streams: Vec<Cursor>) -> Answer {
+    /// that no stream has. It writes nothing and takes nothing over. For a stream that this
+    /// computer doesn't hold, Engram can't tell this way whether the chat goes on elsewhere. An
+    /// agent's chat follows its agent then; any other waits for a newer Engram, so that it
+    /// never goes on in two places.
+    async fn probe(&self, streams: Vec<Cursor>, follows_agent: bool) -> Answer {
         const NOWHERE: u64 = 9_007_199_254_740_991;
         for stream in &streams {
             match self.door.admit(&stream.container, NOWHERE, b"").await {
                 Ok(_) => {}
                 Err(error) => match error.code.as_str() {
-                    "offset_mismatch" => {}
+                    "offset_mismatch"
+                        if follows_agent
+                            || error
+                                .detail_u64("expectedOffset")
+                                .is_some_and(|end| end > 0) => {}
+                    "offset_mismatch" => return later(
+                        "backup_outdated",
+                        "Backup and Restore is too old to say whether the chat goes on elsewhere",
+                        REST,
+                    ),
                     "container_handed_off" | "cut_pending_handoff" | "lease_held_elsewhere" => {
                         return Answer::Elsewhere {
                             code: "stream_elsewhere",
