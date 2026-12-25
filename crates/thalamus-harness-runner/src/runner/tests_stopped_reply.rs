@@ -708,10 +708,10 @@ async fn an_answer_stopped_before_a_restart_is_told_by_its_missing_reason() {
     }
 }
 
-/// A reader keeps the words it had. It hears neither that the message finished nor that it
-/// is taken back, gets no more of it, and learns from the run's end that nothing follows.
+/// A reader gets no more of the reply, and never hears that it finished. It is told to drop the
+/// words it had right before the run's end.
 #[tokio::test]
-async fn a_live_reader_hears_only_that_the_run_ended() {
+async fn a_live_reader_drops_the_words_before_it_hears_of_the_end() {
     let rig = Rig::start().await;
     let runner = &rig.f.runner;
     let mut live = runner
@@ -763,13 +763,13 @@ async fn a_live_reader_hears_only_that_the_run_ended() {
             .collect()
     };
     assert_eq!(of("text_delta").len(), 1, "{events:?}");
-    assert!(
-        of("message_finished").is_empty() && of("display_reset").is_empty(),
-        "{events:?}"
-    );
+    assert!(of("message_finished").is_empty(), "{events:?}");
     let ended = of("run_finished");
     assert_eq!(ended.len(), 1, "{events:?}");
     assert!(ended[0].to_string().contains("cancelled"), "{events:?}");
+    let last: Vec<_> = events.iter().rev().take(2).map(|e| &e["type"]).collect();
+    assert_eq!(last, ["run_finished", "display_reset"], "{events:?}");
+    assert_eq!(of("display_reset").len(), 1, "{events:?}");
     // One that attaches now gets none of the words.
     let mut late = runner.subscribe(&owner(), &json!({})).await.unwrap();
     let shown = json!(runner.poll(&mut late).unwrap()).to_string();

@@ -363,6 +363,19 @@ async fn a_run_goes_on_when_its_scope_comes_back_after_half_a_minute() {
     }
 }
 
+/// The scope is live again, but the turn wants no route any more that would open and show it.
+/// So only the daemon's answer tells it.
+#[tokio::test(start_paused = true)]
+async fn a_run_goes_on_when_only_the_daemon_says_that_its_epoch_is_live_again() {
+    let chat = chat().await;
+    chat.daemon.live.store(0, SeqCst);
+    chat.ask_for(30).await;
+    chat.daemon.live.store(1, SeqCst);
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert_eq!(chat.run().state, "active");
+    assert_eq!(chat.f.host.session(|session| session.interrupts), 0);
+}
+
 /// The owner hasn't registered its scopes since the daemon started, so the daemon can't know
 /// whether the scope has ended.
 #[tokio::test(start_paused = true)]

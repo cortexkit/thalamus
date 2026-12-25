@@ -13,6 +13,7 @@ mod ordered;
 mod ordered_tests;
 #[cfg(test)]
 mod run_start_tests;
+mod withdrawn;
 use ordered::{Ordered, PartKey};
 
 /// Emit the two measured controls from a real-host test, without run-specific IDs or arguments.
@@ -258,6 +259,8 @@ pub struct Subscription {
     /// while its attach snapshot hasn't gone out: a control after it comes after the
     /// snapshot. Other subscribers keep the existing merge behaviour.
     attach_through: Option<Cursor>,
+    /// The replies it was sent live words of, and no end.
+    shown: withdrawn::Shown,
 }
 
 impl Runner {
@@ -472,6 +475,7 @@ impl Runner {
             block_order,
             attach_order,
             attach_through,
+            shown: Default::default(),
         })
     }
 
@@ -1029,9 +1033,21 @@ impl Runner {
             displays = rebuilt;
         }
         displays.sort_by_key(|(order, _)| *order);
+        // Unordered words were made before the end of the page's last run, so they go out
+        // before it. When another run starts after it, they can be that one's.
+        let run_event = |(_, _, control): &(Option<u64>, bool, Value)| {
+            matches!(
+                control["event"]["type"].as_str(),
+                Some("run_started" | "run_finished")
+            )
+        };
+        let last_end = controls
+            .iter()
+            .rposition(run_event)
+            .filter(|at| controls[*at].2["event"]["type"] == "run_finished");
         let mut displays = displays.into_iter().peekable();
         let mut result: Vec<Value> = Vec::new();
-        for (mut order, after_attach, control) in controls {
+        for (at, (mut order, after_attach, control)) in controls.into_iter().enumerate() {
             // The attach snapshot separates the replay from what came after it, whatever
             // order a later control was given when it was made.
             if attached_now && after_attach {
@@ -1058,9 +1074,18 @@ impl Runner {
                     result.push(display);
                 }
             }
+            if last_end == Some(at) {
+                let ordered =
+                    std::iter::from_fn(|| displays.next_if(|(made, _)| *made != u64::MAX));
+                let ordered: Vec<_> = ordered.collect();
+                result.extend(displays.map(|(_, display)| display));
+                displays = ordered.into_iter().peekable();
+            }
             result.push(control);
         }
         result.extend(displays.map(|(_, event)| event));
+        let stored = |mid: &str| self.holds_message(&subscription.session_ref, mid);
+        let mut result = subscription.shown.withdraw_before_ends(result, stored)?;
         // Every frame of this page was read before this check: a frame made after a plan
         // change that dropped the caller is read after the change too, so the check sees
         // the change and nothing of the page goes out.
@@ -3184,7 +3209,8 @@ impl Runner {
     }
 
     /// Forget the live words of message `mid`, or of the `live_id` it streams under, which
-    /// never gets a stored copy. Subscribers hear nothing of it.
+    /// never gets a stored copy. Subscribers that have some hear of it with the run's end
+    /// ([`withdrawn`]).
     pub(super) fn drop_display(&self, session: &str, mid: &str) {
         let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(state) = states.get_mut(session) {
