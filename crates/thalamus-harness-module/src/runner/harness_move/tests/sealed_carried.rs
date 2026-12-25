@@ -316,8 +316,15 @@ async fn send(from: &mut Computer, id: &str, parts: &[SealedPart], sample: &mut 
     refs
 }
 
-/// The same admission that a chat's first start on the other computer makes.
+/// The same admission that a chat's first start on the other computer makes, after a restart of
+/// the module there.
 fn admit(from: &Computer, to: &mut Computer) {
+    admit_running(from, to);
+    to.restart();
+}
+
+/// [`admit`] in the runner that took the chat in.
+fn admit_running(from: &Computer, to: &mut Computer) {
     let mut session = from.rig.runner.session(&from.rig.key).unwrap().unwrap();
     let project = to.world.root().join("project");
     session.project_root = project.to_str().unwrap().to_owned();
@@ -346,7 +353,6 @@ fn admit(from: &Computer, to: &mut Computer) {
     to.rig.provider = from.rig.provider.clone();
     to.rig.version = from.rig.version;
     to.rig.at_ms = from.rig.at_ms;
-    to.restart();
 }
 
 /// Import and activate at the receiver, and let the source go.
@@ -702,6 +708,102 @@ async fn a_move_that_is_called_off_leaves_both_computers_as_they_were() {
     go(&mut here, &mut there, &cut(2), &parts).await;
     assert_eq!(own_part(&there), grown);
     assert_eq!(there.old_messages(border).await, before);
+}
+
+/// Let the chat close more messages. They are sealed as soon as nobody holds its part.
+async fn close_more(computer: &mut Computer) {
+    let (system, tools) = surface();
+    take_turns(&mut computer.rig, 3).await;
+    computer.rig.hand_over(4).await;
+    computer.rig.step(&system, &tools).await;
+}
+
+/// The part, after the job that seals has done for the chat what it can do now.
+async fn sealed_now(computer: &Computer) -> SealedPart {
+    let root = computer.world.root().join("closed-history");
+    computer.rig.seal(&root).await
+}
+
+/// The cut names the digests of the files it copied. A seal step after the restart would change
+/// the files, and the messages in them would come from another state than the cut's.
+#[tokio::test]
+async fn a_restart_during_a_move_leaves_the_files_of_the_part_as_they_were_copied() {
+    let (mut here, _there, _, parts) = two().await;
+    // The part alone, as when the cut of the chat itself comes later: the chat goes on, and
+    // nothing but the hold on its part keeps the job from sealing.
+    let refs = json!(part_refs(&parts));
+    let mut prepare = json!({"refs": refs, "cutId": cut(1)});
+    prepare["others"] = json!([]);
+    here.prepare(prepare).await.unwrap();
+    let copied = files(&here.archive());
+    close_more(&mut here).await;
+
+    here.restart();
+    assert_eq!(sealed_now(&here).await, parts[0]);
+    assert_eq!(files(&here.archive()), copied);
+
+    // There was something to seal all the time.
+    let params = json!({"refs": refs, "cutId": cut(1)});
+    here.call("abort", params).await.unwrap();
+    let after = sealed_now(&here).await;
+    assert!(after.through.ordinal > parts[0].through.ordinal);
+}
+
+/// A chat whose move can't begin has nothing new to say, so no later view asks for its sealing.
+#[tokio::test]
+async fn a_chat_whose_move_could_not_begin_goes_on_sealing_by_itself() {
+    let (mut here, _there, _, parts) = two().await;
+    here.rig
+        .runner
+        .hold_part_for_test("test", &parts[0].locator);
+    close_more(&mut here).await;
+    // The job has given up for now. It would look again after five minutes.
+    assert_eq!(sealed_now(&here).await, parts[0]);
+    here.rig.runner.end_hold_for_test("test");
+    here.write_journal();
+    end_turn(&here.rig.runner, &here.rig.key);
+
+    // Nothing streams the chat yet. That is found out when the chat and its part are held.
+    let refs = refs_of(&here.rig.key, &parts);
+    let params = json!({"refs": refs, "cutId": cut(1), "others": []});
+    let refused = here.call("prepare", params).await.unwrap_err();
+    assert_eq!(refused.code, RefusalCode::Unavailable);
+    assert!(refused.message.contains("producer"), "{refused:?}");
+    assert!(here.rig.runner.check_move_write(&here.rig.key).is_ok());
+
+    grown(&here, &parts[0]).await;
+}
+
+/// The module here isn't restarted between the last read of the old messages and their return, so
+/// it still has the part open. The files of the part are then taken away, which tells the two
+/// apart: a part that is opened anew isn't there yet, and one that was kept open is lost.
+#[tokio::test]
+async fn old_messages_that_came_back_are_read_from_the_files_that_came() {
+    let (mut here, mut there, border, parts) = two().await;
+    let before = here.old_messages(border).await;
+    go(&mut here, &mut there, &cut(1), &parts).await;
+    let refs = send(&mut there, &cut(2), &parts, &mut Vec::new()).await;
+    let params = json!({"refs": refs, "cutId": cut(2)});
+    for op in ["import", "activate"] {
+        here.call(op, params.clone()).await.unwrap();
+    }
+    let mut released = params;
+    released["holder"] = json!("the-other-computer");
+    there.call("release", released).await.unwrap();
+    admit_running(&there, &mut here);
+    assert_eq!(parts_now(&here), parts, "the same part, read before");
+
+    let (place, away) = (here.archive(), here.world.root().join("away"));
+    std::fs::rename(&place, &away).unwrap();
+    let page = json!({"from_ordinal": 1, "limit": 3, "include_sealed": true});
+    let owner = owner_of(&here.rig);
+    let refused = dispatch(&here.reads(), &owner, "session.read", page).await;
+    let refused = refused.unwrap_err();
+    assert_eq!(refused.code, "sealed_part_unreadable");
+    assert_eq!(refused.detail.unwrap()["reason"], "io");
+    let _ = std::fs::remove_dir_all(&place);
+    std::fs::rename(&away, &place).unwrap();
+    assert_eq!(here.old_messages(border).await, before);
 }
 
 #[tokio::test]
