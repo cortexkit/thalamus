@@ -4956,6 +4956,8 @@ fn changed_plan(mut plan: Value) -> Value {
 #[ignore = "needs a real Pi install (PI_BIN) and python3"]
 async fn real_pi_head_applies_a_plan_change_at_the_next_run() {
     let f = fixture();
+    // The next message waits for the end of the first run, which only a later look may find.
+    let watcher = f.endpoint.runner.spawn_watcher();
     let mut pi = start_real_pi(&f).await;
     let port = pi.port;
     let session = pi.session.clone();
@@ -5066,6 +5068,7 @@ async fn real_pi_head_applies_a_plan_change_at_the_next_run() {
         baseline["baseline"].get("pending").is_none(),
         "the change still reads pending: {baseline}"
     );
+    watcher.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
