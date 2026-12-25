@@ -74,7 +74,7 @@ mod fork;
 pub(crate) mod held;
 mod idle;
 pub(crate) mod installed;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod proxy_tests;
 pub(crate) mod runner_hosts;
 mod servers;

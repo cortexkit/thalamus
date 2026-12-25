@@ -5,7 +5,7 @@ use crate::upstream_tls::proxy_tests::{files_naming, in_a_process_of_its_own};
 
 /// The server gets each variable once, and the server on this network that its settings name
 /// stays reachable. Another proxy makes no other launch, and the proxy's password stands in the
-/// server's variables alone.
+/// server's variables alone. The stand-in server is a shell script, so not on Windows.
 #[test]
 fn a_server_is_started_with_the_computers_proxy_which_counts_for_no_restart() {
     let name = "opencode2::proxy_tests::\
