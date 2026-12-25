@@ -234,6 +234,22 @@ fn stopped_usage_leaves_out_reasoning_that_nobody_says_how_to_count() {
     );
 }
 
+/// The report gives the output and says nothing of reasoning, which the stored reply has.
+#[test]
+fn stopped_usage_says_how_reasoning_from_the_stored_reply_is_counted() {
+    let (row, mut facts) = open_code("unknown", "", true, 11);
+    facts.usage.reasoning_tokens = Some(2);
+    let report = Reported {
+        input: Some(11),
+        output: Some(3),
+        ..Reported::default()
+    };
+    let usage = finalize(host::OPENCODE2, &row, &facts, Some(&report), || Ok(None)).unwrap();
+    let row: Value = serde_json::from_str(&usage.payer_json()).unwrap();
+    assert_eq!(row["usage"]["reasoning_tokens"], 2, "{row}");
+    assert_eq!(row["reasoning_included_in_output"], true, "{row}");
+}
+
 #[test]
 fn stopped_usage_claude_code_codec() {
     stopped_branches(host::CLAUDE_CODE, claude);
