@@ -1440,12 +1440,16 @@ impl IdleEnding {
 /// retried step, say) writes a reply first, and its own `idle` row is then the turn's
 /// last word.
 ///
-/// A failed compaction row whose id `asked` names as a marker the runner asked for, and
-/// a failed `idle` row right after it, aren't the turn's last word either. OpenCode runs
-/// such a marker (queued by the runner) only once the turn is over, in the same drain
-/// (2.5.1 and 2.6.4 `SessionRunner.drain`), and when the module refuses it because the
-/// view it was asked for is gone, that drain fails: the failure is the marker's, after a
-/// turn that had already finished. Any other failed `idle` row ends its turn as above.
+/// The compaction row of a marker the runner asked for isn't the turn's last word either. A
+/// marker that was written names its checkpoint in its metadata; any other is known by its
+/// id, which `asked` names, until the module restarts. OpenCode runs such a marker (queued
+/// by the runner) only once the turn is over (2.5.1 and 2.6.4 `SessionRunner.drain`), in
+/// the same drain or in one of its own. After a turn that failed, the marker's own drain
+/// ends with an `idle` row of `outcome: succeeded`, and the turn still ended as the `idle`
+/// row before the marker says. When the module refuses the marker because the view it was
+/// asked for is gone, the drain fails: a failed `idle` row right after a failed marker is
+/// the marker's, after a turn that had already finished. Any other failed `idle` row ends
+/// its turn as above.
 pub(crate) fn turn_ends(fresh: &[Value], asked: impl Fn(&str) -> bool) -> Vec<TurnEnd> {
     let mut ends = Vec::new();
     let mut turn = TurnEnd {
@@ -1465,9 +1469,10 @@ pub(crate) fn turn_ends(fresh: &[Value], asked: impl Fn(&str) -> bool) -> Vec<Tu
             Some("model-switched" | "location-switched") => turn.switches.extend(id),
             Some("agent-switched") => {}
             Some("compaction")
-                if row["status"] == "failed" && id.as_deref().is_some_and(&asked) =>
+                if row["metadata"]["cortexkit_checkpoint"].is_object()
+                    || id.as_deref().is_some_and(&asked) =>
             {
-                marker_failed = true;
+                marker_failed = row["status"] == "failed";
             }
             Some("idle") if marker_failed && row["outcome"] == "failed" => {
                 marker_failed = false;
@@ -3602,6 +3607,45 @@ mod tests {
         // messages' turn has no row here at all.
         assert_eq!(turn_ends(&[row("msg_new", "user")], none), Vec::new());
         assert_eq!(turn_ends(&[], none), Vec::new());
+    }
+
+    /// A turn that failed while the runner's compaction marker waited behind it, as OpenCode
+    /// 2.5.1 wrote it: the marker is written after the turn's failed `idle` row, and its own
+    /// drain ends with a succeeded one. The turn failed all the same; without that, its run
+    /// never ends.
+    #[test]
+    fn a_marker_written_after_a_failed_turn_keeps_the_failure() {
+        let error = json!({"type": "provider.transport", "message": "ECONNREFUSED"});
+        let reply = json!({"id": "msg_reply", "type": "assistant", "finish": "error"});
+        let failed = json!({"id": "msg_idle", "type": "idle", "outcome": "failed", "error": error});
+        let marker = json!({"id": "msg_marker", "type": "compaction", "status": "completed",
+            "reason": "manual"});
+        let succeeded = json!({"id": "msg_done", "type": "idle", "outcome": "succeeded"});
+        let asked = |id: &str| id == "msg_marker";
+        let end = |ended: Option<IdleEnding>| {
+            vec![TurnEnd {
+                prompt: None,
+                switches: Vec::new(),
+                ended,
+            }]
+        };
+        let rows = [
+            reply.clone(),
+            failed.clone(),
+            marker.clone(),
+            succeeded.clone(),
+        ];
+        let failure = end(Some(IdleEnding::Failed(error)));
+        assert_eq!(turn_ends(&rows, asked), failure);
+        // After a restart nobody remembers the id, and the marker says itself what it is.
+        let mut named = marker.clone();
+        named["metadata"] = json!({"cortexkit_checkpoint": {"checkpoint": 7}});
+        let restarted = [reply.clone(), failed, named, succeeded.clone()];
+        assert_eq!(turn_ends(&restarted, |_| false), failure);
+        // As read again once the runner stores the reply.
+        assert_eq!(turn_ends(&rows[1..], asked), failure);
+        // A turn that finished before the marker ends as its reply says.
+        assert_eq!(turn_ends(&[reply, marker, succeeded], asked), end(None));
     }
 
     /// OpenCode runs a compaction marker the runner asked for once the turn is over, in the

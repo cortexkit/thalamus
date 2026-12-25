@@ -58,6 +58,7 @@ mod program;
 mod prompt;
 #[cfg(test)]
 mod prompt_tests;
+pub(crate) mod resume;
 #[cfg(test)]
 pub(crate) mod retry_observation;
 mod served;
@@ -953,6 +954,8 @@ pub struct Opencode2Host {
     login_outcomes: Mutex<Arc<[launcher::LoginOutcome]>>,
     auth_plugin_failure: Mutex<Option<String>>,
     auth_plugin_trials: Mutex<Vec<auth_plugins::Trial>>,
+    /// When each cut turn's resume prompt may be posted again ([`resume`]).
+    resume_tries: resume::Tries,
     machine_config_block: Mutex<Option<(String, Value)>>,
     /// The attached server's holder record, for questions that can't wait on the server's
     /// lock.
@@ -1543,6 +1546,7 @@ impl Opencode2Host {
             login_outcomes: Mutex::new(Arc::from([])),
             auth_plugin_failure: Mutex::new(None),
             auth_plugin_trials: Mutex::default(),
+            resume_tries: resume::Tries::default(),
             machine_config_block: Mutex::new(None),
             program: Mutex::new(None),
             wanted: std::sync::atomic::AtomicBool::new(false),
@@ -4436,8 +4440,6 @@ impl Host for Opencode2Host {
         true
     }
 
-    /// Post a queue entry to resume the cut step, using the same trigger id on retries
-    /// so an entry OpenCode already stored is not posted again.
     async fn restart_turn(
         &self,
         key: &str,
@@ -4448,39 +4450,7 @@ impl Host for Opencode2Host {
         if self.session(key).as_ref() != Some(session) {
             return Ok(false);
         }
-        let Ok(client) = self.client().await else {
-            return Ok(false);
-        };
-        match client.message(&session.0, trigger).await {
-            Ok(Some(_)) => return Ok(true),
-            Ok(None) => {}
-            Err(_) => return Ok(false),
-        }
-        if let Some(driver) = self.driver.get().and_then(std::sync::Weak::upgrade) {
-            if driver.bring_in(&session.0).await.is_err() {
-                return Ok(false);
-            }
-            // The server may have finished the cut turn on its own before the restart, and
-            // the runner may have looked before this server could be read: with the
-            // history just brought in, a turn it proves finished ends from that history,
-            // and the trigger, not stored above, is never posted.
-            let runner = self.runner.get().and_then(std::sync::Weak::upgrade);
-            if let (Some(runner), Some((_, reference))) = (runner, self.hosted(&session.0)) {
-                match runner.end_finished_cut_turn(&reference, trigger).await {
-                    Ok(true) => return Ok(false),
-                    Ok(false) => {}
-                    Err(error) => {
-                        tracing::warn!(target: "opencode2", session = %session.0, %error,
-                            "couldn't check whether the cut turn had finished; it resumes");
-                    }
-                }
-            }
-        }
-        let body = json!({"id": trigger, "text": RESTART_PROMPT, "delivery": "queue"});
-        Ok(self
-            .checked_prompt(&client, client.place().await, &session.0, trigger, body)
-            .await
-            .is_ok())
+        Ok(self.resume_cut_turn(session, trigger).await)
     }
 
     /// Accept, choose and record the message id, hand over, then post. The id is
@@ -4650,7 +4620,7 @@ impl Host for Opencode2Host {
                     .blocking
                     .as_ref()
                     .and_then(|blocking| blocking.subject.as_deref())
-                    .and_then(|subject| self.delivery_for_subject(&session.0, subject));
+                    .map(|subject| self.blocker_name(&session.0, subject));
                 let receipt = self
                     .ledger
                     .lock()

@@ -1,0 +1,29 @@
+name: The program alone
+# Not for main.
+on:
+  push:
+    branches: ['prog-*']
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, name: linux-x64 }
+          - { os: macos-26, name: darwin-arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - run: |
+          set -eux
+          cargo build --release --locked -p thalamus-harness-module --bin ck-thalamus-harness
+          mkdir out; cp target/release/ck-thalamus-harness out/; strip out/ck-thalamus-harness
+          out/ck-thalamus-harness --version
+          (cd out && shasum -a 256 ck-thalamus-harness > ck-thalamus-harness.sha256)
+      - uses: actions/upload-artifact@v4
+        with: { name: 'ck-thalamus-harness-${{ matrix.name }}', path: out, retention-days: 5 }
