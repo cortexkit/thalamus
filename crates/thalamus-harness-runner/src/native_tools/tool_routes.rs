@@ -28,6 +28,11 @@ pub fn frozen(frozen: &serde_json::Map<String, Value>) -> Result<OfferedRoutes, 
         .map(Option::unwrap_or_default)
 }
 
+/// Whether the module `provider` runs on another computer, reached over the federation link.
+pub(crate) fn on_another_computer(provider: &str) -> bool {
+    provider.starts_with("fed:")
+}
+
 pub(crate) struct Dispatch {
     pub facts: DispatchFacts,
     pub args: Value,

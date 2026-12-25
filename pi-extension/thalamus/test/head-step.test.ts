@@ -527,7 +527,7 @@ async function fakePiPackage(t: TestContext, version: string) {
 // attaches from but the helpers refuse leaves every session unmanaged, with Pi's own
 // prompt and tools.
 test("pi_helpers_load_on_every_version_a_head_attaches_from", async (t) => {
-  for (const version of [...SUPPORTED_VERSIONS, "1.12.0"]) {
+  for (const version of [...SUPPORTED_VERSIONS, "1.12.1"]) {
     const helpers = await loadPiHelpers({ entry: await fakePiPackage(t, version) });
     assert.equal(typeof helpers.toMessages, "function", version);
   }

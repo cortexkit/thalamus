@@ -100,6 +100,8 @@ fn ready(source: &str) -> Value {
 enum How {
     Terminal,
     Plain,
+    /// As `Plain`, and nobody can type an answer.
+    Unattended,
     Json,
 }
 
@@ -137,6 +139,7 @@ async fn ran(
         err: &mut err,
         terminal: how == How::Terminal,
         json: how == How::Json,
+        unattended: how == How::Unattended,
     };
     let code = match action {
         Action::Status => flow::status(&stand, &mut screen).await,
@@ -697,4 +700,31 @@ async fn a_pi_that_cant_be_set_up_says_why() {
             "Pi wasn't set up. Pi was changed while CortexKit copied it. Try again.\n"
         )
     );
+}
+
+/// The daemon asks "Verify it's you" in the command's own terminal. Without one the person
+/// sees nothing of it, and the command would look stuck.
+#[tokio::test(start_paused = true)]
+async fn without_a_terminal_a_command_says_that_it_waits_for_the_person() {
+    for (remove, how, said) in [
+        (false, How::Unattended, true),
+        (false, How::Plain, false),
+        (true, How::Unattended, true),
+        (true, How::Plain, false),
+    ] {
+        let mut answers = vec![reply(json!({"state": "not_installed"}))];
+        let mut action = INSTALL_CLAUDE;
+        if remove {
+            // A removal looks first whether there is anything to remove.
+            answers.insert(0, status(ready("installed")));
+            action = REMOVE_CLAUDE;
+        }
+        let ran = ran(action, how, answers, None).await;
+        let (_, shown) = ran.calls.last().unwrap();
+        assert_eq!(
+            shown.contains(texts::WAITS_FOR_CONFIRMATION),
+            said,
+            "{shown}"
+        );
+    }
 }

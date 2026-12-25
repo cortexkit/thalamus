@@ -18,6 +18,8 @@ const RECORDED: &str = include_str!(
 );
 const ORDINARY: &str = "ses_ordinary";
 const MARKED: &str = "ses_marked";
+/// Marked by a release of the plugin whose summary OpenCode takes for unfinished.
+const LOST: &str = "ses_lost";
 /// OpenCode compacted this one itself.
 const OWN: &str = "ses_own";
 const OWN_SUMMARY: &str = "The person waters roses.";
@@ -69,6 +71,10 @@ async fn real_opencode2_import_keeps_the_prompts_that_a_plugin_marked() {
     let conn = store::create(&place.join("opencode.db"), WHOLE_SCHEMA);
     store::prompt_chat(&conn, ORDINARY, false);
     store::prompt_chat(&conn, MARKED, true);
+    store::prompt_chat(&conn, LOST, true);
+    for at in 0..store::prompts().len() {
+        store::uncompleted(&conn, &store::prompt_id(LOST, at));
+    }
     store::chat(&conn, OWN, "Compacted", "1.19.6", 1);
     store::message(&conn, OWN, "msg_own_ask", "user", 10);
     let ask = json!({"type":"text","text":"Which roses?"});
@@ -101,6 +107,12 @@ async fn real_opencode2_import_keeps_the_prompts_that_a_plugin_marked() {
         assert_eq!(row.1, "compaction");
         assert!(row.2.contains(store::PLUGIN_SUMMARY), "{}", row.2);
     }
+    let lost = stored(&conn, LOST);
+    for at in 0..store::prompts().len() {
+        let id = store::prompt_id(LOST, at);
+        assert!(lost.iter().all(|row| row.0 != id), "OpenCode stored {id}");
+    }
+    assert_eq!(lost.len(), store::prompts().len(), "the answers");
     let (by_name, different) = compare(&conn);
     drop(conn);
     if let Some(path) = std::env::var_os("THALAMUS_TEST_IMPORT_PROMPTS") {
@@ -126,7 +138,7 @@ async fn real_opencode2_import_keeps_the_prompts_that_a_plugin_marked() {
             json!({"harness":"opencode2"}),
         )
         .await;
-        for chat in [MARKED, OWN] {
+        for chat in [MARKED, LOST, OWN] {
             let mut params = json!({"request_key":format!("prepare-{chat}"), "import_id":"marked",
                 "tag_floor":FLOOR, "source":{"harness":"opencode2","session":chat}});
             let prepared = loop {
@@ -161,6 +173,9 @@ async fn real_opencode2_import_keeps_the_prompts_that_a_plugin_marked() {
                     .iter()
                     .filter(|row| row["type"] == "user" || row["type"] == "assistant")
                     .count();
+                // The list doesn't look for the prompts without a row.
+                let own = store::prompts().iter().filter(|prompt| prompt.own).count();
+                let count = if chat == LOST { count - own } else { count };
                 let sessions = listed["sessions"].as_array().unwrap();
                 let row = sessions.iter().find(|row| row["session"] == chat).unwrap();
                 assert_eq!(row["message_count"], count, "{chat}");
@@ -170,8 +185,17 @@ async fn real_opencode2_import_keeps_the_prompts_that_a_plugin_marked() {
                 assert_eq!(find("msg_own_compact")["summary"], OWN_SUMMARY);
                 continue;
             }
+            let ids: Vec<_> = landed
+                .iter()
+                .map(|row| row["id"].as_str().unwrap())
+                .collect();
+            assert!(ids.is_sorted(), "{chat}: {ids:?}");
             for (at, prompt) in store::prompts().into_iter().enumerate() {
-                let id = store::prompt_id(MARKED, at);
+                let id = store::prompt_id(chat, at);
+                if chat == LOST && !prompt.own {
+                    assert!(!ids.contains(&&*id), "{}", prompt.name);
+                    continue;
+                }
                 let row = find(&id);
                 if !prompt.own {
                     assert_eq!(row["summary"], store::PLUGIN_SUMMARY, "{}", prompt.name);

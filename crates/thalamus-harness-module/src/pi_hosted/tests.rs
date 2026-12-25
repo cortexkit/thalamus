@@ -601,6 +601,7 @@ pub(super) fn settings(layout: &Layout, home: &Path, commit: Option<&str>) -> Se
         serve_wait: Duration::from_secs(10),
         reask: Duration::from_secs(1),
         compat: Default::default(),
+        catalog_every: super::supervise::catalog::READ_AGAIN,
         end_runs: None,
         update: Default::default(),
         session_files: Default::default(),
