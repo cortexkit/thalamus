@@ -156,7 +156,7 @@ async fn real_hosted_pi_launch_update_replaces_idle_and_busy_heads_independently
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs Pi 1.11.0 in PI_BIN, THALAMUS_TEST_HOLDER_IMAGE, Node and python3"]
+#[ignore = "needs Pi 1.12.0 in PI_BIN, THALAMUS_TEST_HOLDER_IMAGE, Node and python3"]
 async fn real_hosted_pi_adopts_carried_head_with_older_model_facts() {
     use crate::{
         model_facts::{held, publish_test_version},
@@ -240,7 +240,7 @@ async fn real_hosted_pi_adopts_carried_head_with_older_model_facts() {
 /// A listed Pi whose model catalog is withdrawn is stopped and not started again until the
 /// catalog is trusted under a new id, and then holds the facts read under that one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs Pi 1.10.0 in PI_BIN, THALAMUS_TEST_HOLDER_IMAGE, Node and python3"]
+#[ignore = "needs Pi 1.12.0 in PI_BIN, THALAMUS_TEST_HOLDER_IMAGE, Node and python3"]
 async fn real_hosted_pi_stays_stopped_while_its_model_catalog_is_withdrawn() {
     use crate::catalog_trust::tests::{recover, verified, withdrawn, write_trust};
     use crate::model_facts::{held, publish_trusted_version};

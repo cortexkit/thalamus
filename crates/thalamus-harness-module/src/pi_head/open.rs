@@ -23,10 +23,10 @@ pub(crate) fn plugin_protocol() -> String {
 /// two equal.
 #[cfg(test)]
 pub(crate) const SUPPORTED_PI_VERSIONS: &[&str] = &[
-    "1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.0", "1.9.1", "1.10.0", "1.11.0",
+    "1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.0", "1.9.1", "1.10.0", "1.11.0", "1.12.0",
 ];
 /// The newest release tested, which a newer one is served like.
-pub(crate) const DEFAULT_PI_VERSION: &str = "1.11.0";
+pub(crate) const DEFAULT_PI_VERSION: &str = "1.12.0";
 /// How the module controls an attached Pi's turns, named in the attach reply. The
 /// extension attaches only when the reply names it (`RUN_CONTROL` in
 /// pi-extension/thalamus/head/bootstrap.ts), so an extension and a module that split
