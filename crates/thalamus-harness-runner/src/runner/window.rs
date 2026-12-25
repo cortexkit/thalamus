@@ -400,6 +400,34 @@ impl Runner {
             .is_some())
     }
 
+    /// Whether the runner never stored a message of `session_ref`, on any history line.
+    pub fn never_stored_a_message(&self, session_ref: &str) -> Result<bool, crate::Error> {
+        self.store.snapshot(session_ref, |tx| {
+            tx.tx.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM harness_runner_message_index WHERE session_ref=?1)",
+                [session_ref],
+                |row| row.get(0),
+            )
+        })
+    }
+
+    /// The first of `mids` that the runner has stored in `session_ref`, by its place among
+    /// them, read in one snapshot.
+    pub fn first_stored<'a>(
+        &self,
+        session_ref: &str,
+        mids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Option<usize>, crate::Error> {
+        self.store.snapshot(session_ref, |tx| {
+            for (at, mid) in mids.into_iter().enumerate() {
+                if tx.message_assignment(mid)?.is_some() {
+                    return Ok(Some(at));
+                }
+            }
+            Ok(None)
+        })
+    }
+
     /// Whether a session hosted on `harness` is recorded and not expired.
     pub fn holds_live_session(&self, harness: &str) -> Result<bool, crate::Error> {
         self.store.holds_live_session(harness)

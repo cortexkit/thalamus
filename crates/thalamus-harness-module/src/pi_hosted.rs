@@ -194,6 +194,7 @@ fn settings_for_test(
         serve_wait: Duration::from_secs(10),
         reask: Duration::from_secs(1),
         compat: Arc::default(),
+        catalog_every: supervise::catalog::READ_AGAIN,
         update: supervise::drain::Settings::new(
             runner.clone(),
             crate::config::host_drain_max(crate::config::default_drain_max_minutes()),

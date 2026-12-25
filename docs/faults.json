@@ -1,0 +1,121 @@
+[
+ {
+  "name": "control",
+  "file": "crates/thalamus-harness-runner/src/runner/window_ingest.rs",
+  "from": "so_far.and_then(ReadSoFar::turn_ended_at)",
+  "to": "so_far.and_then(ReadSoFar::turn_ended_at)",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "intake ordered window_ingest driver history step_events block_order batch returning bring_back restore_install round_tests billing agent_data places comes_back"
+ },
+ {
+  "name": "run-cut-at-a-batch",
+  "file": "crates/thalamus-harness-runner/src/runner/window_ingest.rs",
+  "from": "so_far.and_then(ReadSoFar::turn_ended_at)",
+  "to": "so_far.and_then(ReadSoFar::turn_ended_at).filter(|_| false)",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "intake ordered window_ingest driver history step_events block_order batch"
+ },
+ {
+  "name": "newest-reply-sealed",
+  "file": "crates/thalamus-harness-runner/src/runner/subscribe/ordered.rs",
+  "from": "more || nth < newest",
+  "to": "more || nth <= newest",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "intake ordered window_ingest driver history step_events block_order batch"
+ },
+ {
+  "name": "shown-reply-sealed-empty",
+  "file": "crates/thalamus-harness-runner/src/runner/subscribe/ordered.rs",
+  "from": "if followed && !shown {",
+  "to": "if followed {",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "intake ordered window_ingest driver history step_events block_order batch"
+ },
+ {
+  "name": "hint-of-an-older-record",
+  "file": "crates/thalamus-harness-runner/src/runner/store/session_usage.rs",
+  "from": ".filter(|kept| kept.raw == raw)",
+  "to": ".filter(|kept| kept.raw == raw || !raw.is_empty())",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "intake ordered window_ingest driver history step_events block_order batch hint usage"
+ },
+ {
+  "name": "last-batch-observes-nothing",
+  "file": "crates/thalamus-harness-module/src/opencode2/driver.rs",
+  "from": "None if self.observes => Then::End,",
+  "to": "None if self.observes => Then::MoreOfTheTurn,",
+  "pkgs": [
+   "thalamus-harness-module"
+  ],
+  "tests": "intake ordered window_ingest driver history step_events block_order batch"
+ },
+ {
+  "name": "left-out-reply-ends-no-turn",
+  "file": "crates/thalamus-harness-module/src/opencode2/driver.rs",
+  "from": "                    so_far.row_left_out();\n",
+  "to": "",
+  "pkgs": [
+   "thalamus-harness-module"
+  ],
+  "tests": "intake ordered window_ingest driver history step_events block_order batch stopped"
+ },
+ {
+  "name": "places-count-as-intake",
+  "file": "crates/thalamus-harness-runner/src/runner/returning.rs",
+  "from": ".write_return(reference, Stage::Places)",
+  "to": ".write_return(reference, Stage::Intake)",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "returning bring_back restore_install round_tests billing agent_data places comes_back"
+ },
+ {
+  "name": "repair-forgotten-with-the-places",
+  "file": "crates/thalamus-harness-runner/src/runner/returning.rs",
+  "from": "self.forget_chat(reference, false);",
+  "to": "self.finish_return(reference, false);",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "returning bring_back restore_install round_tests billing agent_data places comes_back"
+ },
+ {
+  "name": "arriving-chat-not-listed",
+  "file": "crates/thalamus-harness-runner/src/runner/store/retention.rs",
+  "from": "!self.cuts.gate.settling(session) && !self.cuts.gate.arriving(session)",
+  "to": "!self.cuts.gate.settling(session)",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "returning bring_back restore_install round_tests billing agent_data places comes_back"
+ },
+ {
+  "name": "old-copy-kept-in-memory",
+  "file": "crates/thalamus-harness-runner/src/runner/agent_data.rs",
+  "from": "        self.store.returned(key, rebuilt);\n        self.forget_display(key);",
+  "to": "        self.forget_display(key);",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "returning bring_back restore_install round_tests billing agent_data places comes_back"
+ }
+]
