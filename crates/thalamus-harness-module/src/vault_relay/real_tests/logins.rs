@@ -4,7 +4,7 @@
 use super::super as vault_relay;
 use serde_json::{json, Value};
 use std::path::Path;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use vault_relay::stand_in::StandIn;
 
 /// What [`TELLTALE`] prints on both streams while it loads, and says when a login fails.
