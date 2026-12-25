@@ -41,6 +41,10 @@ impl Lifecycle {
     }
 }
 
+/// How long the start of a move waits for a chat's lock. Whoever has it for longer is at work
+/// on the chat, and the caller of the move should hear that soon.
+const MOVE_LOCK_WAIT: Duration = Duration::from_secs(5);
+
 /// Why a session's process is stopped while the session goes on.
 #[derive(Clone, Copy)]
 enum Parking<'a> {
@@ -944,15 +948,28 @@ impl Runner {
     /// writes a few lines into its session file as it ends. If they came after the cut, the
     /// copy that stays here would no longer be what the cut says, and the chat could never
     /// be moved back to it. A chat that is at work goes on: its move is refused.
-    pub(super) async fn end_process_before_move(&self, reference: &str) -> Result<(), Error> {
-        let mut guard = Some(self.lock(reference).await);
-        let Some(mut session) = self.session(reference).map_err(|error| error.message)? else {
-            return Ok(());
+    ///
+    /// `false` if something else kept the chat's lock for so long that this never came to its turn.
+    pub(super) async fn end_process_before_move(&self, reference: &str) -> Result<bool, Error> {
+        let session = || self.session(reference).map_err(|error| error.message);
+        let has_its_own = |session: &SessionRecord| -> Result<bool, Error> {
+            Ok(!session.parked
+                && session.host.is_some()
+                && self.host_for(session)?.stops_idle_heads_after().is_some())
         };
-        if self.host_for(&session)?.stops_idle_heads_after().is_none()
-            || self.store.cuts.gate.check(reference).is_err()
-        {
-            return Ok(());
+        match session()? {
+            Some(session) if has_its_own(&session)? => {}
+            _ => return Ok(true),
+        }
+        let Ok(guard) = tokio::time::timeout(MOVE_LOCK_WAIT, self.lock(reference)).await else {
+            return Ok(false);
+        };
+        let mut guard = Some(guard);
+        let Some(mut session) = session()? else {
+            return Ok(true);
+        };
+        if !has_its_own(&session)? || self.store.cuts.gate.check(reference).is_err() {
+            return Ok(true);
         }
         self.park_quiescent_bound(
             reference,
@@ -962,7 +979,7 @@ impl Runner {
             Parking::BeforeMove,
         )
         .await?;
-        Ok(())
+        Ok(true)
     }
 
     /// A scheduling hint only. The claim can lose to a send; the guarded park

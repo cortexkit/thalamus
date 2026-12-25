@@ -511,6 +511,27 @@ async fn an_idle_chats_own_process_ends_before_its_history_is_cut() {
     assert_eq!(f.host.running_processes(), own);
 }
 
+/// Who moves a chat hears soon that somebody else is at work on it, and the chat stays as it was.
+#[tokio::test]
+async fn a_move_doesnt_wait_without_an_end_for_who_works_on_the_chat() {
+    let (f, _, reference) = idle_export().await;
+    *f.host.idle_heads.lock().unwrap() = Some(std::time::Duration::from_secs(1_800));
+    let _producer = stream(&f, &Arc::new(StandInDoor::new()), &reference).await;
+    let own = vec![reference.r#ref.clone()];
+
+    let work = f.runner.lock(&reference.r#ref).await;
+    tokio::time::pause();
+    let refused = cut(&f.runner, "prepare", &reference).await.unwrap_err();
+    tokio::time::resume();
+    assert_eq!(refused.code.as_str(), "unavailable");
+    assert!(!f.runner.store.cuts.gate.has_freezes());
+    assert_eq!(f.host.running_processes(), own);
+
+    drop(work);
+    cut(&f.runner, "prepare", &reference).await.unwrap();
+    assert!(f.host.running_processes().is_empty());
+}
+
 async fn start() -> (Fixture, Binding, Ref) {
     let (f, binding, reference, _) = start_with_receipt().await;
     (f, binding, reference)

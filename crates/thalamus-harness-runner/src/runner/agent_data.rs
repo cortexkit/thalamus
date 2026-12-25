@@ -575,15 +575,22 @@ impl Runner {
     }
 
     async fn move_prepare(&self, request: &Request, req: &CutRequest) -> Result<Value, ErrorBody> {
+        let mut at_work = false;
         for (key, _) in self.move_sessions(&req.refs)? {
             self.recover_restored(&key)
                 .await
                 .map_err(|refusal| data::unavailable(refusal.message))?;
-            self.end_process_before_move(&key)
+            at_work |= !self
+                .end_process_before_move(&key)
                 .await
                 .map_err(cuts::store_error)?;
         }
+        // The freeze is refused with what the chat is busy with, if it can be named.
         let heads = self.freeze_move_sessions(req)?;
+        if at_work {
+            self.store.cuts.cancel_prepare(req.cut_id.as_str())?;
+            return Err(data::unavailable("a chat was at work as its move began"));
+        }
         let covered = tokio::time::timeout(
             COVER_LIMIT,
             self.seal_move_sessions(req.cut_id.as_str(), &req.refs, heads),
