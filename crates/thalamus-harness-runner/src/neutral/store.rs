@@ -217,9 +217,10 @@ type NumberFloor =
 pub struct CompactionStore {
     store: Arc<SqliteStore>,
     number_floor: Option<Box<NumberFloor>>,
-    // The module's single-writer lease makes this the only live writer of views.
-    // Store restores restart the module; move-sessions runs offline under the same
-    // lease. Both therefore start with an empty cache.
+    // The module's single-writer lease makes this the only live writer of views, but for a
+    // chat that a move brings: its rows are written as they came, inside
+    // [`Self::read_anew_after`]. Store restores restart the module; move-sessions runs
+    // offline under the same lease. Both therefore start with an empty cache.
     //
     // Each session has its own slot, locked through that session's read or commit, so a
     // concurrent fetch cannot cache views older than a commit. Slots are per session
@@ -279,6 +280,16 @@ impl CompactionStore {
                 legacy_requests: Vec::new(),
             });
             Ok(())
+        })
+    }
+
+    /// Run `write`, which may put the rows of another copy of the session into the store, and
+    /// read its views from there afterwards. No reader keeps the views from before meanwhile.
+    pub(crate) fn read_anew_after<R>(&self, session_ref: &str, write: impl FnOnce() -> R) -> R {
+        self.with_slot(session_ref, |slot, _| {
+            let written = write();
+            slot.cached = None;
+            written
         })
     }
 

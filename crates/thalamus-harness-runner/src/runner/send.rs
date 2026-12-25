@@ -2762,7 +2762,8 @@ impl Runner {
                     Ok(views)
                 })
             };
-            let written = self.commit_head_start(session_ref, imported.is_some(), write);
+            let arrived = moving.is_some() || translated.is_some();
+            let written = self.commit_head_start(session_ref, imported.is_some(), arrived, write);
             if let Err(error) = written {
                 self.abandon_launch(session_ref, guard, selected_host, &session.key, &undo)
                     .await;
@@ -3791,15 +3792,17 @@ impl Runner {
         };
         super::send_clock::mark("prepare");
         match &base {
-            None => self.store.write(session_ref, |tx| {
-                tx.put_session(&session, now)?;
-                if session.harness == crate::runner::host::PI
-                    && crate::agent_data::receive::admission(tx.tx, session_ref)?.is_some()
-                {
-                    crate::agent_data::receive::take_pending(tx.tx, session_ref)?;
-                    session = tx.session()?.ok_or(rusqlite::Error::InvalidQuery)?;
-                }
-                record_send(tx, &session)
+            None => self.commit_arrival(session_ref, || {
+                self.store.write(session_ref, |tx| {
+                    tx.put_session(&session, now)?;
+                    if session.harness == crate::runner::host::PI
+                        && crate::agent_data::receive::admission(tx.tx, session_ref)?.is_some()
+                    {
+                        crate::agent_data::receive::take_pending(tx.tx, session_ref)?;
+                        session = tx.session()?.ok_or(rusqlite::Error::InvalidQuery)?;
+                    }
+                    record_send(tx, &session)
+                })
             })?,
             Some(base) => {
                 session = self

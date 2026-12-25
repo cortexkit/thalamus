@@ -134,12 +134,19 @@ impl Runner {
         self.returned(key);
     }
 
+    /// Drop what is kept in memory of the closed copy of a chat that came back. Its records and
+    /// its harness's file may be the arrived ones now.
     pub(crate) fn finish_return(&self, key: &str, rebuilt: bool) {
         self.store.returned(key, rebuilt);
         self.forget_display(key);
         self.forget_host_activity(key);
         self.forget_cache_facts(key);
         self.dispatched_calls.forget(key);
+        self.store.step_causes.forget(key);
+        self.store.content.forget(key);
+        if let Some(compaction) = self.compaction() {
+            compaction.sessions.returned(key);
+        }
         self.wake.notify_one();
         self.stream_discard_watch_wake.notify_one();
     }

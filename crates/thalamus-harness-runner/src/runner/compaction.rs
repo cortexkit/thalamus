@@ -3845,6 +3845,8 @@ mod notice_tests {
     }
 }
 
+#[cfg(test)]
+mod arrival_tests;
 pub(super) mod before;
 #[cfg(test)]
 mod before_tests;
