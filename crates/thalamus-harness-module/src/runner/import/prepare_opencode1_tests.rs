@@ -78,6 +78,7 @@ impl Converter {
 }
 
 /// The chat of `source` in OpenCode 2's tables, as its converter would write a chat of text.
+/// OpenCode 1's own tables stay beside them.
 fn rewrite(source: &Connection, to: &Path) {
     let conn = opencode_source(to);
     let (id, title, version): (String, String, String) = source
@@ -92,9 +93,14 @@ fn rewrite(source: &Connection, to: &Path) {
     .unwrap();
     let mut messages = source
         .prepare(
+            // The answer with a summary is taken for the summary of what it answers.
             "SELECT m.id, json_extract(m.data,'$.role'), m.time_created,
-                (SELECT json_extract(p.data,'$.text') FROM part p WHERE p.message_id=m.id)
-             FROM message m ORDER BY m.time_created, m.id",
+                (SELECT json_extract(p.data,'$.text') FROM part p
+                 WHERE p.message_id=COALESCE(s.id, m.id) AND json_extract(p.data,'$.type')='text'),
+                s.id IS NOT NULL
+             FROM message m LEFT JOIN message s ON json_extract(s.data,'$.parentID')=m.id
+                AND json_extract(s.data,'$.summary')=1
+             WHERE json_extract(m.data,'$.summary') IS NOT 1 ORDER BY m.time_created, m.id",
         )
         .unwrap();
     let mut messages = messages.query([]).unwrap();
@@ -106,7 +112,12 @@ fn rewrite(source: &Connection, to: &Path) {
             row.get(2).unwrap(),
             row.get(3).unwrap(),
         );
-        let data = if role == "user" {
+        let compaction: bool = row.get(4).unwrap();
+        let role = if compaction { "compaction" } else { &role };
+        let data = if compaction {
+            json!({"status": "completed", "reason": "auto", "summary": text,
+                   "time": {"created": at}})
+        } else if role == "user" {
             json!({"text": text, "time": {"created": at}})
         } else {
             json!({"agent": "build", "model": {"providerID": "fixture", "id": "model"},
@@ -121,6 +132,14 @@ fn rewrite(source: &Connection, to: &Path) {
         .unwrap();
         seq += 1;
     }
+    let source = source.path().unwrap();
+    conn.execute("ATTACH DATABASE ?1 AS old", [source]).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE message AS SELECT * FROM old.message;
+         CREATE TABLE part AS SELECT * FROM old.part;
+         DETACH DATABASE old",
+    )
+    .unwrap();
 }
 
 fn prepare_of(native: &str) -> Prepare {
@@ -466,4 +485,140 @@ async fn a_chat_that_the_converter_left_out_is_refused() {
     let refusal = rig.ask(CHAT).await.unwrap_err();
     assert_eq!(refusal.code, "conversion_failed");
     rig.assert_no_trace(CHAT);
+}
+
+impl Rig {
+    /// With one chat of three turns in OpenCode 1. Its first and its last prompt have the marker
+    /// of the Magic Context plugin, and OpenCode itself compacted the chat in between.
+    fn marked_prompts() -> (Self, Connection) {
+        let rig = Self::new();
+        let conn = store::create(&rig.location, store::SCHEMA_1_19);
+        store::chat(&conn, CHAT, "", "1.19.6", 1);
+        store::turns(&conn, CHAT, 3);
+        store::compact(&conn, CHAT, MARKED[0], 102, store::PLUGIN_SUMMARY);
+        store::message(&conn, CHAT, "msg_own", "user", 117);
+        store::compact(&conn, CHAT, "msg_own", 118, "The person asked twice.");
+        store::compact(&conn, CHAT, MARKED[1], 122, store::PLUGIN_SUMMARY);
+        (rig, conn)
+    }
+
+    /// Open the store with OpenCode 2, as a person can do before the import.
+    fn convert_store(&self, conn: Connection) {
+        let converted = self.root().join("converted.db");
+        rewrite(&conn, &converted);
+        drop(conn);
+        for end in ["-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{}{end}", self.location.display()));
+        }
+        fs::rename(converted, &self.location).unwrap();
+    }
+
+    fn listed(&self) -> Value {
+        let page = serde_json::to_value(list(&self.location, None, None, 5)).unwrap();
+        assert_eq!(page["source"]["state"], "ok", "{page}");
+        page["sessions"][0].clone()
+    }
+}
+
+const MARKED: [&str; 2] = ["msg_ses_one_000000_a", "msg_ses_one_000002_a"];
+
+/// The chat list, the prepared chat and the installed one name the same messages, whether the
+/// person had opened OpenCode 2 on the store or not.
+#[tokio::test(start_paused = true)]
+async fn prompts_that_a_plugin_had_marked_are_the_persons_again_everywhere() {
+    for converted in [false, true] {
+        let (rig, conn) = Rig::marked_prompts();
+        if converted {
+            rig.convert_store(conn);
+        }
+        let listed = rig.listed();
+        assert_eq!(listed["title"], "user 0 of ses_one", "{converted}");
+
+        let id = rig.ready(CHAT).await;
+        let mut install = request_of_install(CHAT);
+        install.prepare_id = Some(id);
+        let dest = rig.dest(&install);
+        rig.serve(install).await.unwrap();
+        let posted: Value = serde_json::from_str(&rig.hosts.posted.lock().unwrap()[0]).unwrap();
+        let posted = posted["messages"].as_array().unwrap();
+        let rows: Vec<_> = posted
+            .iter()
+            .map(|row| (row["id"].as_str().unwrap(), row["type"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (MARKED[0], "user"),
+                ("msg_ses_one_000000_b", "assistant"),
+                ("msg_ses_one_000001_a", "user"),
+                ("msg_ses_one_000001_b", "assistant"),
+                ("msg_own", "compaction"),
+                (MARKED[1], "user"),
+                ("msg_ses_one_000002_b", "assistant"),
+            ],
+            "{converted}"
+        );
+        assert_eq!(
+            posted[0],
+            json!({"id": MARKED[0], "type": "user", "text": "user 0 of ses_one",
+                   "time": {"created": 100}})
+        );
+        assert_eq!(posted[4]["summary"], "The person asked twice.");
+
+        let list: Value = serde_json::from_slice(&fs::read(dest.list()).unwrap()).unwrap();
+        let messages = list["messages"].as_array().unwrap();
+        let entries: Vec<_> = rows.iter().filter(|(id, _)| *id != "msg_own").collect();
+        assert_eq!(messages.len(), entries.len());
+        for (at, (message, (id, _))) in messages.iter().zip(entries).enumerate() {
+            assert_eq!(message["mid"], *id);
+            assert_eq!(message["entry"], at + 1);
+            // The caller's numbers go up to 41.
+            assert_eq!(message["numbers"], json!([{"part": 0, "number": 42 + at}]));
+        }
+        if converted {
+            assert_eq!(listed["message_count"], messages.len());
+        }
+    }
+}
+
+/// The words of such a prompt come from a table that nothing else of the chat is read from.
+#[tokio::test(start_paused = true)]
+async fn a_marked_prompt_that_changes_while_it_is_read_refuses_the_preparation() {
+    for change in [
+        "UPDATE part SET time_updated=1000 WHERE message_id='msg_ses_one_000000_a'",
+        "UPDATE message SET time_updated=1000 WHERE id='msg_ses_one_000000_a'",
+        "DELETE FROM part WHERE message_id='msg_ses_one_000000_a'",
+    ] {
+        let (rig, conn) = Rig::marked_prompts();
+        rig.convert_store(conn);
+        let location = rig.location.clone();
+        let refusal = rig
+            .serve_prepared_check(CHAT, "changed", move || {
+                let changed = Connection::open(location).unwrap().execute(change, []);
+                assert!(changed.unwrap() > 0);
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.code, "source_changed", "{change}");
+    }
+}
+
+/// OpenCode 2's own store never had OpenCode 1's tables.
+#[tokio::test(start_paused = true)]
+async fn a_store_without_the_old_tables_keeps_its_compactions() {
+    for table in ["message", "part"] {
+        let (rig, conn) = Rig::marked_prompts();
+        rig.convert_store(conn);
+        Connection::open(&rig.location)
+            .unwrap()
+            .execute(&format!("DROP TABLE {table}"), [])
+            .unwrap();
+        let listed = rig.listed();
+        assert_eq!(listed["message_count"], 4);
+        assert_eq!(listed["title"], "user 1 of ses_one");
+        rig.serve_prepared(CHAT, "own").await.unwrap();
+        let posted: Value = serde_json::from_str(&rig.hosts.posted.lock().unwrap()[0]).unwrap();
+        assert_eq!(posted["messages"][0]["type"], "compaction");
+        assert_eq!(posted["messages"][0]["summary"], store::PLUGIN_SUMMARY);
+    }
 }

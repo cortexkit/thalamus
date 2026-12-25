@@ -181,6 +181,8 @@ async fn a_session_is_expired_when_its_retention_ends_without_a_write() {
 #[tokio::test(start_paused = true)]
 async fn the_backstop_pass_visits_every_session_once_a_minute() {
     let rig = stand_in::fixture();
+    // On a computer with little memory the processes that don't fit are visited more often.
+    rig.runner.idle_processes().fit = Some(5);
     let mut sessions = Vec::new();
     for n in 1..=5 {
         sessions.push(settled(&rig, n).await);
@@ -1083,9 +1085,9 @@ async fn a_recovery_that_hangs_delays_no_other_chats_next_try() {
     watcher.abort();
 }
 
-/// An idle chat's window leaves memory after ten minutes, a working chat's stays.
+/// An idle chat's window leaves memory after two hours, a working chat's stays.
 #[tokio::test(start_paused = true)]
-async fn only_an_idle_chats_window_is_let_go_after_ten_minutes() {
+async fn only_an_idle_chats_window_is_let_go_after_two_hours() {
     let rig = stand_in::fixture();
     let idle = settled(&rig, 1).await;
     let busy = running(&rig, 2).await;
@@ -1100,6 +1102,9 @@ async fn only_an_idle_chats_window_is_let_go_after_ten_minutes() {
             sweep(&rig).await;
         }
     };
+    pass().await;
+    // A short break costs the next message no fresh read of the window.
+    rig.clock.fetch_add(110 * 60 * 1000, Ordering::SeqCst);
     pass().await;
     assert!(rig.host.let_go.lock().unwrap().is_empty());
     rig.clock.fetch_add(10 * 60 * 1000, Ordering::SeqCst);

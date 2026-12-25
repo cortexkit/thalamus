@@ -495,6 +495,9 @@ pub(super) fn start_sessions_with_models(
     )
     .unwrap();
     let host = open_tests::host(&rig.f);
+    // The module's own watcher: a message that finds Pi's state still unread waits, and
+    // only the watcher looks again. It ends with the runner.
+    open_tests::runner(&rig.f).spawn_watcher();
     let mut settings = rig.settings(host.clone());
     settings.update = crate::pi_hosted::supervise::drain::Settings::new(
         Arc::downgrade(&open_tests::runner(&rig.f)),

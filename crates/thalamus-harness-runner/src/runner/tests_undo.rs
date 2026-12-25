@@ -612,7 +612,7 @@ async fn a_cut_removes_what_only_the_removed_entries_own_and_moves_the_catalog_b
     // The side state an entry can own, for a removed entry and a kept one.
     let tables: [(&str, &str, &str); 10] = [
         ("INSERT INTO harness_runner_crash_edit(session_ref,native_mid,part_key,transition_id,content_digest,native_position) VALUES (?1,?2,'part','t',NULL,0)", "harness_runner_crash_edit", "native_mid"),
-        ("INSERT INTO harness_runner_live_call(session_ref,run_id,native_mid,position,tool_call_id,record) VALUES (?1,'run',?2,0,'call','{}')", "harness_runner_live_call", "native_mid"),
+        ("INSERT INTO harness_runner_live_call(session_ref,run_id,native_mid,position,tool_call_id,record) SELECT ?1,run_id,?2,0,'call','{}' FROM harness_runner_run WHERE session_ref=?1 ORDER BY seq LIMIT 1", "harness_runner_live_call", "native_mid"),
         ("INSERT OR IGNORE INTO harness_runner_native_pending(session_ref,mid) VALUES (?1,?2)", "harness_runner_native_pending", "mid"),
         ("INSERT OR REPLACE INTO harness_runner_model_digest(session_ref,mid,digest) VALUES (?1,?2,'d')", "harness_runner_model_digest", "mid"),
         ("INSERT INTO harness_runner_output_ref_set(session_ref,set_id,mid,call_key,descriptor,records) VALUES (?1,'set-'||?2,?2,'call','{}','[]')", "harness_runner_output_ref_set", "mid"),

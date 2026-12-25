@@ -105,6 +105,7 @@ serde_path_to_error = "0.1"
 sha2 = { workspace = true, features = ["compress"] }
 hyper-rustls = { workspace = true }
 cortexkit-tls = { workspace = true }
+tower-service = { workspace = true }
 rustls = { workspace = true }
 # Cloud Code answers Antigravity's native requests gzip-encoded, as the agent's client asks.
 flate2 = "1"
@@ -140,12 +141,19 @@ sha2 = { workspace = true, features = ["asm"] }
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
 
+[build-dependencies]
+cortexkit-windows-program-info = "0.1"
+
+[target.'cfg(windows)'.dev-dependencies]
+cortexkit-windows-program-info = "0.1"
+
 [target.'cfg(windows)'.dependencies]
-broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "cb2333032a42752566426ef00591c72e246f7546" }
+broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "6909d6ea35af8fe1bc9afa6f2148c37898540ccb" }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation"] }
 
 [dev-dependencies]
 rcgen = { workspace = true }
+tokio-rustls = { workspace = true }
 cortexkit-doctor-conformance = "=0.4.2"
 cortexkit-log-manifest = "=0.3.1"
 # The runner's test-only code and test helpers the module's tests use (test-seams). The

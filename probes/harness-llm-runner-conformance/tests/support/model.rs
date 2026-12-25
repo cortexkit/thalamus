@@ -93,7 +93,21 @@ pub struct State {
     /// By Claude Code session, the stored id and prompt of the person message sent after
     /// the citing call. The upstream request contains the prompt but not its stored id.
     pub later_tag_targets: BTreeMap<String, (String, String)>,
+    /// The Claude Code sessions given a model with compaction limits, oldest first
+    /// ([`needs_model_limits`]).
+    limited_sessions: Vec<String>,
+    /// The turns the adapter's own fixtures put into each scripted model's answers, by the
+    /// turn index each went in at ([`insert_turns`]).
+    fixture_turns: BTreeMap<String, Vec<(usize, ScriptedTurn)>>,
+    /// Scripted models whose session's compaction view cuts messages off the front of the
+    /// requests, so the replies a request holds no longer tell its place in the script
+    /// ([`turn_index`]).
+    pub cut_models: std::collections::BTreeSet<String>,
 }
+
+/// The member of a scripted tool result that the conformance provider answers verbatim as
+/// its reply (`src/provider.rs`, `MCP_RESULT`).
+const MCP_RESULT: &str = "conformance_mcp_result";
 
 /// The clearing marker a provider route puts on a turn-scoped system message it clears
 /// at the next user message, as Anthropic's `clear_at` names it.
@@ -300,7 +314,15 @@ pub fn model_id(state: &mut State, session: &str) -> String {
         state.sessions.len() < 1024,
         "scripted model catalog exhausted"
     );
-    let id = next_script_model_id(Host::selected(), session, &state.sessions);
+    let host = Host::selected();
+    let limited = needs_model_limits(host, session);
+    if limited && free_limited_model(&state.sessions).is_none() {
+        retire_oldest_limited_model(state);
+    }
+    let id = next_script_model_id(host, session, &state.sessions);
+    if limited {
+        state.limited_sessions.push(session.into());
+    }
     state.sessions.insert(session.into(), id.clone());
     if let Some(clears) = state.cleared.pending {
         state.cleared.set(&id, clears);
@@ -315,15 +337,59 @@ pub(super) fn tag_read_case(session: &str) -> bool {
 
 pub const PLAN_MID_RUN_APPLY_SESSION: &str = "cf-plan_mid_run_apply_restart";
 
+/// Whether `session`'s plan names a compaction provider on Claude Code. The module refuses
+/// every model step of such a session unless it knows the window and output limit of the
+/// session's exact model id, which it does only for the ids it lists (`MODEL_LIMITS`).
+fn needs_model_limits(host: Host, session: &str) -> bool {
+    host == Host::ClaudeCode
+        && (tag_read_case(session)
+            || session == PLAN_MID_RUN_APPLY_SESSION
+            || session.starts_with("cf-output_refs_")
+            || session.starts_with("cf-compaction_"))
+}
+
+/// A model id with compaction limits that no session of `sessions` runs on.
+fn free_limited_model(sessions: &BTreeMap<String, String>) -> Option<&'static str> {
+    thalamus_harness_module::claude_code::host::MODEL_LIMITS
+        .iter()
+        .map(|&(id, _, _)| id)
+        .find(|id| !sessions.values().any(|used| used == id))
+}
+
+/// Frees the model id of the session that got one with limits longest ago. There are
+/// fewer such ids than cases that need one, and the cases run one after another, so that
+/// session's case is over. Everything recorded for it moves to a name of its own, which
+/// keeps its observations and leaves the id with no script and no requests.
+fn retire_oldest_limited_model(state: &mut State) {
+    let session = state.limited_sessions.remove(0);
+    let id = state.sessions[&session].clone();
+    let retired = format!("{id}#{session}");
+    for request in &mut state.requests {
+        if request["model"] == id.as_str() {
+            request["model"] = json!(retired);
+        }
+    }
+    for request in &mut state.raw {
+        if request.model == id {
+            request.model.clone_from(&retired);
+        }
+    }
+    if let Some(script) = state.scripts.remove(&id) {
+        state.scripts.insert(retired.clone(), script);
+    }
+    if let Some(answered) = state.answered.remove(&id) {
+        state.answered.insert(retired.clone(), answered);
+    }
+    state.fixture_turns.remove(&id);
+    state.cut_models.remove(&id);
+    state.sessions.insert(session, retired);
+}
+
 fn next_script_model_id(host: Host, session: &str, sessions: &BTreeMap<String, String>) -> String {
-    if host == Host::ClaudeCode && (tag_read_case(session) || session == PLAN_MID_RUN_APPLY_SESSION)
-    {
-        // Compaction needs limits for the exact model id. Give each fixture a different
-        // real id so the loopback server can still select its script by model alone.
-        return thalamus_harness_module::claude_code::host::MODEL_LIMITS
-            .iter()
-            .map(|&(id, _, _)| id)
-            .find(|id| !sessions.values().any(|used| used == id))
+    if needs_model_limits(host, session) {
+        // Each session gets an id of its own, so the loopback server can still select its
+        // script by model alone.
+        return free_limited_model(sessions)
             .expect("Claude Code fixtures exhausted the models with compaction limits")
             .to_owned();
     }
@@ -338,6 +404,10 @@ fn script_model_id(host: Host, session: &str, n: usize) -> String {
         // The signed-tool-change cases need a model that binds signed reasoning to
         // the request prefix.
         bound_claude_id(n)
+    } else if host == Host::ClaudeCode && session.starts_with("cf-temperature-") {
+        // Claude Code lets every later Claude model think in each request, and Anthropic
+        // takes no temperature with thinking, so the gateway then sends none.
+        format!("claude-3-5-haiku-20241022-script-{n}")
     } else if host == Host::ClaudeCode
         || (host == Host::OpenCode2 && session.contains("plan_notes_"))
     {
@@ -358,6 +428,43 @@ fn plan_note_scripts_use_a_model_registered_for_the_host() {
         claude_id(2)
     );
     assert_eq!(script_model_id(Host::ClaudeCode, ordinary, 1), claude_id(1));
+    let temperature = "cf-temperature-7";
+    assert_eq!(
+        script_model_id(Host::ClaudeCode, temperature, 3),
+        "claude-3-5-haiku-20241022-script-3"
+    );
+    assert_eq!(script_model_id(Host::OpenCode2, temperature, 3), "script-3");
+}
+
+#[test]
+fn a_reused_limited_model_keeps_each_sessions_own_observations() {
+    use thalamus_harness_module::claude_code::host::MODEL_LIMITS;
+
+    let mut state = State::default();
+    let sessions: Vec<_> = (0..MODEL_LIMITS.len() + 2)
+        .map(|n| format!("cf-output_refs_scanning-{n}"))
+        .collect();
+    for (n, session) in sessions.iter().enumerate() {
+        if free_limited_model(&state.sessions).is_none() {
+            retire_oldest_limited_model(&mut state);
+        }
+        let id = next_script_model_id(Host::ClaudeCode, session, &state.sessions);
+        assert!(!state.scripts.contains_key(&id), "{session}");
+        state.limited_sessions.push(session.clone());
+        state.sessions.insert(session.clone(), id.clone());
+        state.scripts.insert(id.clone(), Script::default());
+        state.answered.insert(id.clone(), n);
+        state
+            .requests
+            .push(json!({"model": id, "temperature": n, "messages": []}));
+        assert!(MODEL_LIMITS.iter().any(|&(limited, _, _)| limited == id));
+    }
+    for (n, session) in sessions.iter().enumerate() {
+        let seen = observations(&state, session);
+        assert_eq!(seen.len(), 1, "{session}");
+        assert_eq!(seen[0].temperature, Some(n as f64), "{session}");
+        assert_eq!(state.answered[&state.sessions[session]], n);
+    }
 }
 
 #[test]
@@ -407,9 +514,26 @@ pub fn install(shared: &Shared, session: &str, script: Script) {
     let mut state = shared.0.lock().unwrap();
     let id = model_id(&mut state, session);
     for call in script.tool_calls() {
-        state.calls.insert(call.arguments.to_string(), call.clone());
+        let mut call = call.clone();
+        // In these cases the scripted result is the provider's whole reply, not a text.
+        if legacy_envelope_case(session) && call.result.is_object() {
+            call.result = json!({(MCP_RESULT): call.result});
+        }
+        state.calls.insert(call.arguments.to_string(), call);
+    }
+    // A case that installs its next script counts only the turns it scripted itself.
+    let mut script = script;
+    for (at, turn) in state.fixture_turns.get(&id).into_iter().flatten() {
+        let at = (*at).min(script.turns.len());
+        script.turns.insert(at, turn.clone());
     }
     state.scripts.insert(id, script);
+}
+
+/// Whether `session` belongs to the kit's program-data cases, whose scripted object results
+/// are raw replies in the form providers used before `tool-result/v1`.
+pub(super) fn legacy_envelope_case(session: &str) -> bool {
+    session.starts_with("cf-tool_result_cut_program_data_")
 }
 
 /// Adds `turns` after the turns of `session`'s script. The model picks a request's turn by
@@ -439,15 +563,102 @@ pub fn append(shared: &Shared, session: &str, turns: Vec<ScriptedTurn>) {
 /// answered from here, and the turns the case scripted after it still answer the requests
 /// the case made them for.
 pub fn insert_next(shared: &Shared, session: &str, turn: ScriptedTurn) {
+    insert_turns(shared, session, vec![turn]);
+}
+
+/// [`insert_next`] for several turns in order. They keep their places when the case
+/// installs another script for the session ([`install`]).
+pub fn insert_turns(shared: &Shared, session: &str, turns: Vec<ScriptedTurn>) {
     let mut state = shared.0.lock().unwrap();
     let id = model_id(&mut state, session);
-    let at = state.answered.get(&id).map_or(0, |last| last + 1);
-    let script = state
-        .scripts
-        .entry(id)
-        .or_insert_with(|| Script { turns: Vec::new() });
-    let at = at.min(script.turns.len());
-    script.turns.insert(at, turn);
+    let next = state.answered.get(&id).map_or(0, |last| last + 1);
+    for (offset, turn) in turns.into_iter().enumerate() {
+        for part in &turn.parts {
+            if let ScriptedPart::ToolCall(call) = part {
+                state.calls.insert(call.arguments.to_string(), call.clone());
+            }
+        }
+        let script = state
+            .scripts
+            .entry(id.clone())
+            .or_insert_with(|| Script { turns: Vec::new() });
+        let at = (next + offset).min(script.turns.len());
+        script.turns.insert(at, turn.clone());
+        state
+            .fixture_turns
+            .entry(id.clone())
+            .or_default()
+            .push((at, turn));
+    }
+}
+
+#[test]
+fn a_fixtures_turns_stay_in_place_when_the_case_installs_its_next_script() {
+    let shared = Shared::default();
+    let text = |text: &str| ScriptedTurn::new(vec![ScriptedPart::Text(text.into())]);
+    let session = "fixture-turns";
+    install(
+        &shared,
+        session,
+        Script {
+            turns: vec![text("one"), text("two")],
+        },
+    );
+    let id = shared.0.lock().unwrap().sessions[session].clone();
+    shared.0.lock().unwrap().answered.insert(id.clone(), 1);
+    insert_turns(&shared, session, vec![text("own"), text("own too")]);
+    install(
+        &shared,
+        session,
+        Script {
+            turns: vec![
+                ScriptedTurn::default(),
+                ScriptedTurn::default(),
+                text("three"),
+            ],
+        },
+    );
+    let state = shared.0.lock().unwrap();
+    assert_eq!(
+        state.scripts[&id].turns[2..],
+        [text("own"), text("own too"), text("three")]
+    );
+}
+
+#[test]
+fn program_data_results_are_the_providers_whole_reply() {
+    let shared = Shared::default();
+    let call = |id: &str, result: Value| {
+        ScriptedTurn::new(vec![ScriptedPart::ToolCall(ScriptedToolCall {
+            tool_call_id: id.into(),
+            tool: "conformance_echo".into(),
+            arguments: json!({"marker": id}),
+            result,
+            hold: false,
+        })])
+    };
+    let envelope = json!({"isError": false, "content": [{"type": "text", "text": "hello world"}]});
+    for (session, expected) in [
+        (
+            "cf-tool_result_cut_program_data_short-1",
+            json!({(MCP_RESULT): envelope}),
+        ),
+        ("cf-tool_result_cut_at_limits-1", envelope.clone()),
+    ] {
+        let turns = vec![
+            call("plain", json!("control")),
+            call("reply", envelope.clone()),
+        ];
+        install(&shared, session, Script { turns });
+        let state = shared.0.lock().unwrap();
+        let result = |id: &str| {
+            state.calls[&json!({"marker": id}).to_string()]
+                .result
+                .clone()
+        };
+        assert_eq!(result("plain"), "control", "{session}");
+        assert_eq!(result("reply"), expected, "{session}");
+    }
 }
 
 /// The request's output cap: Anthropic and older OpenAI-compatible requests name it
@@ -692,9 +903,10 @@ pub fn select<'a>(script: &'a Script, request: &Value) -> Result<&'a ScriptedTur
 /// its assistant history ([`select`]). A fork's request carries the head's history, not
 /// its own place in the script, so it takes the turn after the last one any request of
 /// the model was answered from: the kit scripts a fork's answers after the head's turns
-/// that came before it, in the order the requests are made.
+/// that came before it, in the order the requests are made. So does a head whose compaction
+/// view leaves replies out of its requests ([`State::cut_models`]).
 pub fn turn_index(state: &State, model: &str, fork: bool, request: &Value) -> Option<usize> {
-    if fork {
+    if fork || state.cut_models.contains(model) {
         return Some(state.answered.get(model).map_or(0, |last| last + 1));
     }
     let messages = request["messages"]
@@ -1138,6 +1350,9 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
                         json!({(LEGACY_ERROR_RESULT):body})
                     }
                     ScriptedToolOutcome::CutOff => json!({"cut_off":true}),
+                    ScriptedToolOutcome::ToolResultV1 { body } => {
+                        json!({"conformance_mcp_result":body})
+                    }
                     _ => unreachable!("unsupported scripted tool outcome"),
                 };
                 drop(state);
@@ -1174,7 +1389,10 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
                             .0;
                     }
                     if call_yield::ending(&state, &key) == Some(true) {
-                        Ok((call_yield::interim().to_string(), "application/json"))
+                        Ok((
+                            call_yield::interim(&state, &key).to_string(),
+                            "application/json",
+                        ))
                     } else if waits(&state) {
                         Err("held tool timed out without release".into())
                     } else {

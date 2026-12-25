@@ -12,7 +12,7 @@ use super::kept::Keeping;
 use super::payer::Attempt;
 use super::provider_error::{self, NoAnswer, Outcome};
 use super::services::{AttemptTimes, CREDENTIAL_ROTATED};
-use super::stream::Told;
+use super::stream::{EarlyEnd, Told};
 use super::{
     intake, request, run_limits, stream, upload, Account, AccountReport, Body, ForwardCall,
     ModelRequest, Receipt, ReceiptRead, Refusal, Registration, RequestClass, State, VaultReport,
@@ -322,8 +322,9 @@ async fn answer(
                 }
                 return Err(refusal);
             }
-            Err(refusal) if refusal.code == upload::CERTIFICATE => {
-                // Google got nothing of it, and another try would meet the same certificate.
+            Err(refusal) if refusal.code == upload::NO_WAY => {
+                // Google got nothing of it, and another try would meet the same certificate or
+                // the same answer of the proxy.
                 attempt.not_sent();
                 return Err(end_run(registration, &mut run, class, refusal));
             }
@@ -393,11 +394,18 @@ async fn answer(
                     times,
                 )
                 .await;
-            let cut = {
+            let early_end = {
                 let session = session.session_ref.clone();
-                move || {
-                    tracing::warn!(target: "antigravity", %session,
-                        "a reply went on with a made-up message from the other side; it ends before that")
+                let answered = std::time::Instant::now();
+                move |end: EarlyEnd| match end {
+                    EarlyEnd::MadeUpMessage => tracing::warn!(target: "antigravity", %session,
+                        "a reply went on with a made-up message from the other side; it ends before that"),
+                    EarlyEnd::BrokeOff(error) => {
+                        let after_ms = answered.elapsed().as_millis() as u64;
+                        tracing::warn!(target: "antigravity", %session, after_ms,
+                            %error, cause = error.source().map(tracing::field::display),
+                            "Google's reply broke off; the agent asks again");
+                    }
                 }
             };
             let mut kept = keeping.answering();
@@ -410,7 +418,7 @@ async fn answer(
                 }
             };
             let keeps_cut = class == RequestClass::Planner;
-            let body = stream::relay(response.into_body(), told, keeps_cut, observe, cut);
+            let body = stream::relay(response.into_body(), told, keeps_cut, observe, early_end);
             return Ok(Response::builder()
                 .header(CONTENT_TYPE, "text/event-stream")
                 .body(body)

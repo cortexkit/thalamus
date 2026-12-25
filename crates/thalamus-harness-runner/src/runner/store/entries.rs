@@ -1702,6 +1702,11 @@ impl Tx<'_> {
                 }
                 _ => self.put_message_numbers(ordinal, input.mid, through, counted)?,
             };
+            // The receipt of a send that rode a result this message holds names it from now on.
+            if input.origin == "host" {
+                let held = codec.held_results(decoded[offset].value);
+                self.name_ride_rows(lineage, ordinal, input.mid, &held)?;
+            }
             if let Some(run) = input.run_id {
                 self.count_step_facts(&crate::runner::step_events::RecordedStep {
                     lineage,
