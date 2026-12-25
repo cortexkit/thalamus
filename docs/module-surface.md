@@ -140,6 +140,12 @@ because a chat goes on when the agent is updated. A chat of a newer release is r
 migration namespace tracks the store schema for move state. This service is separate
 from the offline `move-sessions` command and the operator's `restore-agents` command.
 
+A computer that was restored from its backup lists chats whose messages are missing there. A
+move may bring such a chat only while it is known to be in use on another computer: `busy`
+then answers `idle`, `diverged` answers `at_cut`, and `activate` erases the restored records
+in the transaction that takes in the arriving ones. From the first `import` until the move is
+activated or aborted, the chat isn't brought back from the backup.
+
 What travels of an Antigravity chat, in its backup and in a move, are the rows of the
 agent's own database, the pictures the agent stored beside it for a tool's result, the
 plan text the chat started with, and the description of the steps that the agent's program

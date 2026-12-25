@@ -10,6 +10,8 @@ use crate::runner::{route_session_ref, Binding, Refusal};
 use crate::test_assembly::StoreAssembly as _;
 use std::sync::atomic::Ordering::SeqCst;
 
+mod arrival;
+
 const AGENT: &str = "agent_example";
 
 /// Agents and Projects: what it answers for each session, `not_registered` for others.
