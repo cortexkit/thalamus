@@ -411,6 +411,14 @@ impl StreamMove {
         }
         self.door().seal_for_move(RESTORE, &self.reference, end);
         self.abort_a_restore(source, end).await;
+        // The driver asks this first, and brings the chat back only when nothing is in use here.
+        assert_eq!(
+            source
+                .agent_data(busy_request(self.kind, self.wire_ref()))
+                .await
+                .unwrap(),
+            json!({"refs":[{"state":"idle"}]})
+        );
         let payload_reads = self.door().cut_payload_reads();
         for method in [
             "agent_data.diverged",

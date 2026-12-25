@@ -635,12 +635,25 @@ async fn release_turns_the_freeze_into_a_durable_hidden_tombstone() {
         &reference.r#ref,
         exported["items"][0]["endOffset"].as_u64().unwrap(),
     );
+    let busy = Request::decode("agent_data.busy", &json!({"refs":[reference]})).unwrap();
+    assert_eq!(
+        f.runner.agent_data(busy.clone()).await.unwrap()["refs"][0]["state"],
+        "busy",
+        "a frozen chat is still on its way"
+    );
     assert_eq!(
         f.runner.agent_data(request.clone()).await.unwrap(),
         json!({"enforced":true})
     );
+    let idle = json!({"refs":[{"state":"idle"}]});
+    assert_eq!(f.runner.agent_data(busy.clone()).await.unwrap(), idle);
     drop(producer);
     f.restart();
+    assert_eq!(
+        f.runner.agent_data(busy).await.unwrap(),
+        idle,
+        "the copy that stayed here isn't in use, so the chat can come back"
+    );
     assert_eq!(
         cut(&f.runner, "status", &reference).await.unwrap(),
         json!({"step":"released"})

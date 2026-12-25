@@ -457,6 +457,12 @@ impl Runner {
                 sessions
                     .iter()
                     .map(|(key, _)| {
+                        // The copy that stayed here when the chat left takes no writes, so
+                        // nothing in it is in use. The driver asks for it before it brings
+                        // the chat back.
+                        if cuts.gate.closed(key) {
+                            return Ok(BusyEntry::new(BusyState::Idle));
+                        }
                         let (durable, run_id) = durable_reason(conn, key)?;
                         let Some((code, text)) = reason(cuts.gate.blocked(key, None), durable)
                         else {
