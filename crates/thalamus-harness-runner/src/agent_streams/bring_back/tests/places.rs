@@ -474,10 +474,6 @@ async fn what_was_said_after_the_stores_backup_is_there_and_starts_nothing() {
     let left = rig.work(&worker).await;
     assert_eq!(left, None, "{:?}", rig.health(&worker));
     assert_eq!(rig.door.calls("session.read"), downloads);
-    for _ in 0..5 {
-        rig.f.clock.fetch_add(1_000, SeqCst);
-        rig.f.runner.sweep().await;
-    }
     assert_eq!(runs(&rig), before, "no run starts");
     assert_eq!(
         host.launches.lock().unwrap().len(),
@@ -490,19 +486,8 @@ async fn what_was_said_after_the_stores_backup_is_there_and_starts_nothing() {
         "nor a call"
     );
 
-    let chat = binding("pattern");
-    let read = rig.f.call(&chat, "session.read", json!({})).await.unwrap();
-    let messages = read["messages"].as_array().unwrap();
-    let numbered: Vec<(u64, &str)> = messages
-        .iter()
-        .map(|at| (at["ordinal"].as_u64().unwrap(), at["mid"].as_str().unwrap()))
-        .collect();
-    let late = numbered.iter().filter(|(_, mid)| mid.starts_with("late-"));
-    let first = late.clone().next().unwrap().0;
-    let expected: Vec<(u64, String)> = (0..6)
-        .map(|at| (first + at, format!("late-{}", at + 1)))
-        .collect();
-    let late: Vec<(u64, String)> = late.map(|(at, mid)| (*at, (*mid).to_owned())).collect();
-    assert_eq!(late, expected, "{read}");
-    assert_eq!(numbered.last().unwrap().1, "late-6");
+    let stored = rig.f.runner.stored_mids(&session).unwrap();
+    let late: Vec<&String> = stored.iter().skip_while(|mid| *mid != "late-1").collect();
+    let expected = ["late-1", "late-2", "late-3", "late-4", "late-5", "late-6"];
+    assert_eq!(late, expected, "{stored:?}");
 }

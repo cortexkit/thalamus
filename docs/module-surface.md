@@ -201,7 +201,7 @@ written:
 
 | Code | Meaning |
 |---|---|
-| `session_restoring` | It is being brought back, or waits. Repeat the call after `detail.retry_after_ms`. The message is written for the person: "This chat is being brought back from the backup." `detail.reason` says what it waits for: `restoring`, `needs_folder` (with `detail.folder`, the one it had), `still_used` (the computer that the backup is from still uses it) or `failing` (the last try to bring it back ended with an error, and the next one comes). With `needs_owner`, which only a message gets and which has no `retry_after_ms`, the chat is here and can be read, but no module on this computer has registered its scope, so a turn would get no account. The chat goes on once that module's data are here, too. |
+| `session_restoring` | It is being brought back, or waits. Repeat the call after `detail.retry_after_ms`. The message is written for the person, and `detail.reason` names the state: `restoring` ("This chat is being brought back from the backup."), `needs_folder` ("This chat comes back once its folder is chosen on this computer. It was <old folder>."; `detail.folder` holds the old folder), `still_used` ("The computer that the backup is from still uses this chat. It comes back here a few minutes after CortexKit stops there.") or `failing` ("This chat couldn't be brought back from the backup yet. CortexKit keeps trying."). With `needs_owner`, which only a message gets and which has no `retry_after_ms`, the chat is here and can be read, but no module on this computer has registered its scope, so a turn would get no account. The chat goes on once that module's data are here, too. |
 | `session_held_elsewhere` | It is in use on another computer, which the message names if it is known. It isn't brought back here while that is so. |
 | `session_not_backed_up` | Its data are missing and the backup doesn't hold them. It isn't tried again. |
 
@@ -214,7 +214,38 @@ as another computer. An Engram without this operation is asked with an empty wri
 offset that no stream has. That finds a chat that this computer handed over, but on a
 computer that never held the chat it can't tell that the chat is in use elsewhere.
 
-The work for one session is that of `agent_streams.restore` below. An OpenCode 2 stream goes
+A restored store can come from a computer whose user had other folders, so a session gets this
+computer's places before anything of it is downloaded. The folder it works in is the first of
+these that is a directory here:
+
+1. the `workdir` of its scope, as `scope.describe` gives it for the live epoch, whatever epoch
+   the session was recorded under;
+2. for an agent's chat, the one approved, bound folder of the agent's project;
+3. the recorded folder.
+
+Without any of them the session waits (`needs_folder`), and nothing is downloaded or written. It
+is looked at again every minute, when somebody calls it, and when an agent comes to this
+computer. Where the harness data belong is chosen by the harness's host, as for a session that a
+move brings: a place in the module's own data folder, and for OpenCode 2 the server with the same
+part (agents' chats or all others). A place that holds something else is refused by name
+(`receiver_journal_path_taken`). The session's record, the locator of its data and the receipt of
+an earlier move are changed in one transaction before the data are written. A session whose data
+were lost on its own computer keeps every one of them.
+
+The data can be newer than the restored store, so the messages beyond it are taken in before the
+session answers again. No harness process is started for that, except OpenCode 2's server. They
+get their numbers as any message does and belong to no run, and none of their calls is made
+again. A session whose messages can't be taken in stays on the list
+(`session_intake_failed`). Then the session is declared to the billing lists, which are in no
+backup. It gets no limit for the restore, because the reader knows a reply that it counted by the
+reply's id. The limit that an earlier move set (`imported_through_bytes`,
+`imported_through_seq`) is set again behind the same reply. In the payer store every row counts
+as written at the moment of the restore, so only a read from after that lets rows be deleted.
+
+The record of a session that was over when the backup was made keeps the old computer's paths.
+Its clean-up deletes nothing outside the module's data folder and doesn't wait for it.
+
+The data themselves are written as `agent_streams.restore` below does it. An OpenCode 2 stream goes
 only to a server that isn't older than the newest version that wrote it
 (`agent_stream_host_version_differs`). After the import every message must be readable in the
 server's database, otherwise the import is taken back (`agent_stream_import_incomplete`). A
@@ -222,7 +253,8 @@ stream that gives nothing is refused (`agent_stream_empty`), never rebuilt as an
 While Engram, the network or a server is away the module waits. After any other failure it
 tries again after a minute, and the pause doubles up to six hours. Health has the component
 `chats_from_backup`: its reason names the sessions that failed, and `chats` counts those that
-wait and names those that are in use elsewhere or not backed up.
+wait and those without a folder (`needs_folder`, which is no fault), and names those that are in
+use elsewhere or not backed up.
 
 ### 2.1 Configuration
 

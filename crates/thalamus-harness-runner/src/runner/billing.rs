@@ -257,7 +257,7 @@ impl DeclaredPart {
     }
 }
 
-type MoveCuts = BTreeMap<String, (String, u64)>;
+pub(crate) type MoveCuts = BTreeMap<String, (String, u64)>;
 
 pub(crate) type BillingSnapshot = (
     Vec<(String, SessionRecord)>,
@@ -265,7 +265,7 @@ pub(crate) type BillingSnapshot = (
     Vec<super::store::scenario_copies::Copy>,
     MoveCuts,
     MoveCuts,
-    // The chats whose data aren't here yet.
+    // The chats that a move once brought and whose data are missing here now.
     std::collections::BTreeSet<String>,
 );
 
@@ -430,8 +430,8 @@ impl Billing {
                     continue;
                 };
                 let previous = previous_shared.get(&(path, reference.as_str()));
-                // Nothing of it is on the server yet, and what was counted elsewhere is known
-                // only once it is.
+                // The limit of what was counted where the chat came from is a sequence number,
+                // and the server gives its messages new ones when they come back.
                 if previous.is_none() && awaited.contains(reference) {
                     continue;
                 }

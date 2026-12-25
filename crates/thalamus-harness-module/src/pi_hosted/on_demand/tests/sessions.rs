@@ -870,6 +870,53 @@ async fn pi_session_expiry_stops_the_holder_without_a_wake() {
     rig.close().await;
 }
 
+/// A chat that is over came with the backup of another computer, whose folder its record names.
+/// Its clean-up ends, and leaves alone what lies there on this computer.
+#[tokio::test]
+async fn pi_session_of_another_computer_is_erased_without_touching_its_folder() {
+    let rig = SessionRig::new();
+    let (generation, _, _) = rig.first_prompt().await;
+    rig.journal_prompt(&generation, true).await;
+    let elsewhere = rig
+        .layout
+        .root
+        .join("another-computers-data/pi-sessions/chat");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("session.jsonl"), "not ours").unwrap();
+    let mut old = rig.runner.session(&rig.reference).unwrap().unwrap();
+    old.session = "over".into();
+    old.key = "over".into();
+    old.lineage = "lineage-over".into();
+    old.host = None;
+    old.parked = false;
+    old.retention = Some(1);
+    old.last_activity = rig.runner.now().saturating_sub(2_000);
+    let reference = crate::runner::route_session_ref("pi", "over");
+    old.launch.session_ref.clone_from(&reference);
+    let paths = old.launch.private_host_paths.as_mut().unwrap();
+    paths.session_dir.clone_from(&elsewhere);
+    old.content = Some(crate::runner::store::harness_content::ContentLocator::Pi {
+        file: elsewhere.join("session.jsonl"),
+        session: "native-over".into(),
+    });
+    crate::runner::store::Store::open(open_tests::sqlite(&rig.fixture))
+        .unwrap()
+        .write(&reference, |tx| tx.put_session(&old, rig.runner.now()))
+        .unwrap();
+    for _ in 0..3 {
+        rig.runner.sweep().await;
+    }
+    let over = rig.runner.session(&reference).unwrap().unwrap();
+    assert!(over.expired_at.is_some());
+    assert!(rig
+        .runner
+        .cleanup_complete(&reference, "lineage-over")
+        .unwrap());
+    let left = std::fs::read_to_string(elsewhere.join("session.jsonl")).unwrap();
+    assert_eq!(left, "not ours");
+    rig.close().await;
+}
+
 #[tokio::test]
 async fn pi_session_lost_journal_fails_the_run_without_starting_a_holder() {
     let rig = SessionRig::new();

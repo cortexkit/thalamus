@@ -719,6 +719,12 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::agent_streams::real_claude_code_quick_session_comes_back_by_itself",
     # The same after the computer was lost and its user has another home folder on the new one.
     "thalamus-harness-module runner::tests_claude_code_real::agent_streams::real_claude_code_session_comes_back_on_another_computer",
+    "thalamus-harness-module runner::tests_claude_code_real::agent_streams::real_claude_code_moved_session_comes_back_on_another_computer",
+    "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_session_comes_back_on_another_computer",
+    "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_moved_session_comes_back_on_another_computer",
+    "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_session_comes_back_on_another_computer",
+    "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_moved_session_comes_back_on_another_computer",
+    "thalamus-harness-module antigravity::host::tests_real::restored_journal::real_antigravity_a_chat_comes_back_on_another_computer",
     # A GPT session admits a plan offering apply_patch and write but no edit. Its
     # apply_patch call runs in the module, and the model gets the result without a prompt.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_plan_without_edit_runs_its_apply_patch",

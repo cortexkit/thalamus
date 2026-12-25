@@ -196,6 +196,42 @@ fn restore(args: &[&std::ffi::OsStr], data: &Path) -> i32 {
     super::run_restore(args.iter().chain(&into).map(|arg| arg.to_os_string()))
 }
 
+/// What was said in chat `streamed` after its computer's last backup of the store: a question
+/// with a tool call and its answer, and one whose answer the loss of the computer cut off.
+fn said_later() -> Vec<Value> {
+    let entry = |id: &str, message: Value| {
+        json!({"type": "message", "id": id, "parentId": null,
+            "timestamp": "2026-10-31T10:00:00.000Z", "message": message})
+    };
+    let text = |text: &str| json!({"type": "text", "text": text});
+    let call = |id: &str| json!({"type": "toolCall", "id": id, "name": "read", "arguments": {}});
+    let user = |id, said| {
+        entry(
+            id,
+            json!({"role": "user", "content": [text(said)], "timestamp": 1}),
+        )
+    };
+    let assistant = |id, content: Value, stop: &str| {
+        let message = json!({"role": "assistant", "content": content, "api": "a", "provider": "p",
+            "model": "m", "usage": {}, "stopReason": stop, "timestamp": 1});
+        entry(id, message)
+    };
+    let result = json!({"role": "toolResult", "toolCallId": "call-1", "toolName": "read",
+        "content": [text("x says hello")], "isError": false, "timestamp": 1});
+    vec![
+        user("late-1", "What is in x?"),
+        assistant("late-2", json!([call("call-1")]), "toolUse"),
+        entry("late-3", result),
+        assistant("late-4", json!([text("I read it.")]), "stop"),
+        user("late-5", "And in y?"),
+        assistant(
+            "late-6",
+            json!([text("I was about to"), call("call-2")]),
+            "toolUse",
+        ),
+    ]
+}
+
 /// The start of the module on what is in `dir`, up to where it would serve.
 async fn start(dir: tempfile::TempDir, door: &Arc<StandInDoor>) -> Fixture {
     let (store, ledger, _) = crate::wire::open_ledger(&retention_ack(dir.path())).unwrap();
@@ -206,6 +242,12 @@ async fn start(dir: tempfile::TempDir, door: &Arc<StandInDoor>) -> Fixture {
     let f = stand_in::fixture_over(dir, OPENCODE2, &[OPENCODE2, PI], store.clone(), ledger);
     f.clock.store(crate::now().0, Ordering::SeqCst);
     f.runner.set_resume_after_restart(true);
+    *f.host.chat_files.lock().unwrap() = Some(f._dir.path().join("chats"));
+    f.host
+        .stored_history
+        .lock()
+        .unwrap()
+        .insert(reference("streamed"), said_later());
     crate::high_water::runner_state::settle_lost_sessions(
         &store,
         &numbers,
@@ -276,6 +318,8 @@ async fn a_backup_goes_on_on_a_new_computer_and_nothing_runs_a_second_time() {
         numbers.close().unwrap();
     }
     payer(&data);
+    let read_before_the_restore = crate::now().0 + crate::payer::store::GRACE_MS;
+    std::thread::sleep(Duration::from_millis(5));
     let before = snapshot(&data);
     assert_eq!(
         restore(
@@ -300,9 +344,30 @@ async fn a_backup_goes_on_on_a_new_computer_and_nothing_runs_a_second_time() {
     assert_ne!(anew, incarnation);
     assert_eq!(payer(&data).1, anew, "only the first start changes it");
 
+    // The reader may have been told of a time after these rows before they came here.
+    let (payers, _) = crate::payer::store::open(&crate::payer::store::path(&data)).unwrap();
+    let delete = |read: u64| crate::payer::store::delete_read(&payers, read, |_, _| true).unwrap();
+    delete(read_before_the_restore);
+    assert_eq!(
+        crate::payer::store::sessions(&payers).unwrap().len(),
+        rows as usize
+    );
+    delete(crate::now().0 + crate::payer::store::GRACE_MS + 1);
+    assert!(crate::payer::store::sessions(&payers).unwrap().is_empty());
+    drop(payers);
+
     let new = start(dir, &door).await;
     assert!(!data.join("restore-from-backup").exists());
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), whole);
+    let placed = data.join("chats/native-streamed.jsonl");
+    assert_eq!(std::fs::read_to_string(placed).unwrap(), whole);
+    assert!(!file.exists(), "the old computer's place is left alone");
+    // Its repair after the restore ran before its messages were taken in.
+    let affected = |conn: &rusqlite::Connection| {
+        conn.query_row("SELECT count(*) FROM high_water_affected", [], |row| {
+            row.get::<_, i64>(0)
+        })
+    };
+    assert_eq!(new.store.with_read(affected).unwrap(), 0);
     let user_rows = |f: &Fixture| handed(f, "");
     assert_eq!(user_rows(&new), 0, "no message was given to the host");
     assert_eq!(new.host.restart_offers.load(Ordering::SeqCst), 0);
@@ -319,6 +384,17 @@ async fn a_backup_goes_on_on_a_new_computer_and_nothing_runs_a_second_time() {
             "{name}: {runs:?}"
         );
     }
+    // What the stream had beyond the store is there, and it is over: no run belongs to it.
+    let stored = new.runner.stored_mids(&reference("streamed")).unwrap();
+    let late: Vec<&String> = stored.iter().skip_while(|mid| *mid != "late-1").collect();
+    let expected = ["late-1", "late-2", "late-3", "late-4", "late-5", "late-6"];
+    assert_eq!(late, expected, "{stored:?}");
+    assert_eq!(runs(&new, "streamed").len(), 1);
+    let called = new.provider.requests.lock().unwrap();
+    let called = called
+        .iter()
+        .any(|(_, body)| body.to_string().contains("call-"));
+    assert!(!called, "a call of the old computer was run");
     let status = json!({"send_id": "second"});
     let told = new
         .call(&chat("waiting"), "session.send_status", status)

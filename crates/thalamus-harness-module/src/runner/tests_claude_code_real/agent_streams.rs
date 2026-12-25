@@ -520,21 +520,79 @@ async fn real_claude_code_quick_session_comes_back_by_itself() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_session_comes_back_on_another_computer() {
+    comes_back_elsewhere(false).await;
+}
+
+/// The same for an agent's chat that had come to the lost computer by a move. What was counted
+/// where it came from stays behind the same limit. It can move on afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_moved_session_comes_back_on_another_computer() {
+    comes_back_elsewhere(true).await;
+}
+
+/// Start and adopt the chat that a move brought to `rig`.
+async fn adopt_moved(rig: &Rig, binding: &super::super::Binding) {
+    let start = json!({"send_id": "start-moved", "plan": plan(), "model": model()});
+    let started = rig.call(binding, "harness.host_start", start).await;
+    assert_eq!(started["started"], true, "{started}");
+    let adopt = json!({"send_id": "adopt-moved", "plan": plan()});
+    rig.call(binding, "session.adopt", adopt).await;
+}
+
+async fn comes_back_elsewhere(moved: bool) {
+    use crate::agent_data::receive::FileHost;
     use crate::agent_streams::round_trip::{
         back_up_store, backed_up, billed, comes_back_on_another_computer, whole_chat, NewComputer,
     };
+    use crate::agent_streams::round_trip::{for_agent_move, StreamMove};
+    use crate::claude_code::process::session_file;
 
     let homes = crate::tests::scratch::scratch("cc-other-computer");
     let mut old = Rig::start_at(homes.join("lost-user"), None, &json!({})).await;
-    let there = old.binding("cc-restored");
+    let bound = |rig: &Rig| match rig.binding("cc-restored") {
+        chat if moved => for_agent_move(chat),
+        chat => chat,
+    };
+    let there = bound(&old);
     let reference = there.session_ref().unwrap();
-    let first = old
-        .turn(
-            &there,
-            json!({"prompt": "First turn.", "send_id": "t1", "model": model(), "plan": plan(),
-                "retention_policy": backed_up()}),
-        )
-        .await;
+    // Where a move puts the chat of the native session `id` at `rig`.
+    let target = |rig: &Rig, folder: &std::path::Path, id: &str| {
+        let id = uuid::Uuid::parse_str(id).unwrap();
+        let sessions = rig.root.join("claude-code/sessions");
+        session_file(&sessions.join(id.to_string()), folder, id)
+    };
+    let mut first = json!({"prompt": "First turn.", "send_id": "t1"});
+    let mut limit = None;
+    let mut brought = None;
+    if moved {
+        let origin = Rig::start_at(homes.join("first-user"), None, &json!({})).await;
+        let from = bound(&origin);
+        let start = json!({"prompt": "On the first computer.", "send_id": "t0",
+            "model": model(), "plan": plan()});
+        let done = origin.turn(&from, start).await;
+        assert_eq!(done["state"], "completed", "{done}");
+        let record = origin.runner.session(&reference).unwrap().unwrap();
+        let Some(ContentLocator::ClaudeCode { file, session }) = record.content else {
+            panic!("no Claude Code locator")
+        };
+        let kind = "claude-code-session";
+        let cut = StreamMove::export(&origin.runner, &reference, None, kind, true).await;
+        let folder = there.project_root().unwrap();
+        let host = FileHost::ClaudeCode(old.host.clone());
+        let place = target(&old, folder, &session);
+        cut.receive(&old.runner, &old.root, folder, host, &place, false)
+            .await;
+        adopt_moved(&old, &there).await;
+        limit = Some(std::fs::metadata(&file).unwrap().len());
+        brought = Some(cut);
+        origin.host.shutdown().await;
+    } else {
+        first["model"] = model();
+        first["plan"] = plan();
+        first["retention_policy"] = backed_up();
+    }
+    let first = old.turn(&there, first).await;
     assert_eq!(first["state"], "completed", "{first}");
     let new_root = homes.join("new-user/data");
     back_up_store(&old.root, &new_root);
@@ -557,12 +615,17 @@ async fn real_claude_code_session_comes_back_on_another_computer() {
     let stopped = super::settle(&old.runner, &there, &run, 60).await;
     assert_ne!(stopped["state"], "completed", "{stopped}");
     old.restart().await;
-    let mut streaming = Streaming::start(
-        Listed::new(&old.runner, &[&reference]),
-        Arc::new(FileHosts(real_claude_version().into())),
-    );
-    streaming.settle().await;
-    streaming.stop();
+    let versions = Arc::new(FileHosts(real_claude_version().into()));
+    let door = match brought {
+        Some(cut) => cut.go_on(&old.runner, versions).await,
+        None => {
+            let listed = Listed::new(&old.runner, &[&reference]);
+            let mut streaming = Streaming::start(listed, versions);
+            streaming.settle().await;
+            streaming.stop();
+            streaming.door.clone()
+        }
+    };
     let said = whole_chat(&old.runner, &there).await;
     let record = old.runner.session(&reference).unwrap().unwrap();
     let Some(ContentLocator::ClaudeCode { file, .. }) = record.content else {
@@ -571,22 +634,23 @@ async fn real_claude_code_session_comes_back_on_another_computer() {
     let original = std::fs::read(&file).unwrap();
     let old_folder = record.project_root;
     old.host.shutdown().await;
+    old.watcher.abort();
     let old_root = old.root.clone();
     drop(old);
     std::fs::remove_dir_all(&old_root).unwrap();
 
     let new = Rig::start_at(new_root, None, &json!({})).await;
-    let here = new.binding("cc-restored");
+    let here = bound(&new);
     comes_back_on_another_computer(
         &new.runner,
         &here,
-        &streaming.door,
+        &door,
         &NewComputer::default(),
         &old_folder,
     )
     .await;
     let record = new.runner.session(&reference).unwrap().unwrap();
-    let Some(ContentLocator::ClaudeCode { file, .. }) = &record.content else {
+    let Some(ContentLocator::ClaudeCode { file, session }) = &record.content else {
         panic!("no Claude Code locator")
     };
     assert!(
@@ -598,7 +662,7 @@ async fn real_claude_code_session_comes_back_on_another_computer() {
     assert!(sent(&new).is_empty(), "nothing was sent to the model");
     let manifest = new.root.join("claude-code/roots.json");
     let entry = billed(&manifest, &reference).expect("the session is on the billing list");
-    assert!(entry.get("imported_through_bytes").is_none(), "{entry}");
+    assert_eq!(entry["imported_through_bytes"], json!(limit), "{entry}");
 
     let next = json!({"prompt": "Fifth turn.", "send_id": "t5"});
     let done = new.turn(&here, next).await;
@@ -617,4 +681,27 @@ async fn real_claude_code_session_comes_back_on_another_computer() {
         .unwrap();
     assert_eq!(line["cwd"], record.project_root.as_str());
     assert!(!old_root.exists());
+    if !moved {
+        return;
+    }
+
+    let next = Rig::start_at(homes.join("next-user"), None, &json!({})).await;
+    let last = bound(&next);
+    let kind = "claude-code-session";
+    let cut = StreamMove::export(&new.runner, &reference, None, kind, true).await;
+    let whole = std::fs::read(file).unwrap();
+    let folder = last.project_root().unwrap();
+    let place = target(&next, folder, session);
+    let host = FileHost::ClaudeCode(next.host.clone());
+    cut.receive(&next.runner, &next.root, folder, host, &place, false)
+        .await;
+    assert!(std::fs::read(place).unwrap() == whole);
+    adopt_moved(&next, &last).await;
+    let words = json!({"prompt": "On the last computer.", "send_id": "t6"});
+    let done = next.turn(&last, words).await;
+    assert_eq!(done["state"], "completed", "{done}");
+    let request = sent_with(&next, "On the last computer.");
+    for earlier in ["On the first computer.", "Second turn.", "Fifth turn."] {
+        assert!(request.contains(earlier), "{earlier}: {request}");
+    }
 }

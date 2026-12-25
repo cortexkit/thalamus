@@ -138,6 +138,13 @@ impl Runner {
     /// Drop what is kept in memory of the closed copy of a chat that came back. Its records and
     /// its harness's file may be the arrived ones now.
     pub(crate) fn finish_return(&self, key: &str, rebuilt: bool) {
+        // The copy that the move brought isn't the one a restore of the store left behind.
+        self.restore_pending.lock().unwrap().remove(key);
+        self.forget_chat(key, rebuilt);
+    }
+
+    /// Drop what this process holds in memory of the chat, whose records were changed below it.
+    pub(super) fn forget_chat(&self, key: &str, rebuilt: bool) {
         self.store.returned(key, rebuilt);
         self.forget_display(key);
         self.forget_host_activity(key);
@@ -148,7 +155,6 @@ impl Runner {
         if let Some(compaction) = self.compaction() {
             compaction.sessions.returned(key);
         }
-        self.restore_pending.lock().unwrap().remove(key);
         self.wake.notify_one();
         self.stream_discard_watch_wake.notify_one();
     }

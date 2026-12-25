@@ -161,7 +161,7 @@ struct State {
     returning: BTreeMap<String, Returning>,
     /// The waiting chats whose records are written now by the work that brings them back
     /// ([`Gate::write_return`]). Nobody else is let in yet.
-    settling: BTreeSet<String>,
+    settling: BTreeMap<String, Stage>,
     /// The waiting chats that a move brings here, with the cuts that do, from the first
     /// `import` of a cut until it is activated or aborted. The bring-back task leaves them alone.
     arriving: BTreeMap<String, BTreeSet<String>>,
@@ -206,7 +206,7 @@ impl State {
             Err(Frozen::Closed(detail.clone()))
         } else if let Some(cut) = self.frozen.get(session) {
             Err(Frozen::Moving(cut.clone()))
-        } else if self.settling.contains(session) {
+        } else if self.settling.contains_key(session) {
             Ok(())
         } else {
             self.check_returned(session)
@@ -281,10 +281,10 @@ impl Gate {
         }
     }
 
-    /// Whether the work that brings the chat back writes its records now.
+    /// Whether the messages of a chat that is on its way back are being taken in now.
     pub(crate) fn settling(&self, session: &str) -> bool {
         self.lock()
-            .is_some_and(|state| state.settling.contains(session))
+            .is_some_and(|state| state.settling.get(session) == Some(&Stage::Intake))
     }
 
     /// Say why a chat waits. One that isn't waited for any more, because a move brought it or
@@ -432,10 +432,10 @@ impl Gate {
 
     /// [`Self::enter_return`], which also lets the store take writes to the chat's records
     /// until the answer is dropped.
-    pub(crate) fn write_return(&self, session: &str) -> Result<ReturnWrites, Frozen> {
+    pub(crate) fn write_return(&self, session: &str, stage: Stage) -> Result<ReturnWrites, Frozen> {
         let activity = self.enter_return(session)?;
         if let Some(mut state) = self.lock() {
-            state.settling.insert(session.to_owned());
+            state.settling.insert(session.to_owned(), stage);
         }
         Ok(ReturnWrites {
             gate: self.clone(),
@@ -526,6 +526,15 @@ impl Drop for Activity {
             state.active.remove(session);
         }
     }
+}
+
+/// What the records of a waiting chat are written for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stage {
+    /// It gets its places on this computer. Its data aren't here yet.
+    Places,
+    /// Its data are here, and what they hold beyond the index is taken in.
+    Intake,
 }
 
 /// The records of a waiting chat may be written ([`Gate::write_return`]).

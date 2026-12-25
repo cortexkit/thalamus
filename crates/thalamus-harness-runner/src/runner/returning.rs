@@ -5,7 +5,7 @@
 
 use super::SessionRecord;
 use super::{ops, Binding, Refusal, Runner};
-use crate::agent_data::freeze::{Activity, Frozen, Returning};
+use crate::agent_data::freeze::{Activity, Frozen, Returning, Stage};
 use crate::agent_data::receive::named;
 use crate::agent_streams::sources::Source;
 use cortexkit_role_agent_data::errors::RefusalCode;
@@ -224,7 +224,7 @@ impl Runner {
                 .store
                 .cuts
                 .gate
-                .write_return(reference)
+                .write_return(reference, Stage::Places)
                 .map_err(|frozen| refused(frozen.into()))?;
             let now = self.now();
             self.store
@@ -260,7 +260,8 @@ impl Runner {
                 })
                 .map_err(unavailable)?;
         }
-        self.finish_return(reference, false);
+        // Its repair after the restore of the store is still to come (`settle_return`).
+        self.forget_chat(reference, false);
         let from = session
             .content
             .as_ref()
@@ -290,7 +291,7 @@ impl Runner {
             .store
             .cuts
             .gate
-            .write_return(reference)
+            .write_return(reference, Stage::Intake)
             .map_err(|frozen| refused(frozen.into()))?;
         let Some(mut session) = self.session(reference).map_err(refused)? else {
             return Ok(());

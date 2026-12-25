@@ -244,7 +244,7 @@ impl Store {
                          FROM runner_move_receive r JOIN harness_runner_session s USING(session_ref)
                          WHERE json_extract(r.metadata,'$.billing_cut.seq') IS NOT NULL",
                     )?;
-                    let received = query.query_map([], |row| {
+                    let received: super::super::billing::MoveCuts = query.query_map([], |row| {
                         Ok((row.get(0)?, (row.get(1)?, super::read_u64(row, 2)?)))
                     })?.collect::<rusqlite::Result<_>>()?;
                      let mut query = tx.prepare(
@@ -261,7 +261,12 @@ impl Store {
                      })?.collect::<rusqlite::Result<_>>()?;
                      let awaited = crate::agent_streams::bring_back::awaited(tx)?
                          .into_iter()
-                         .filter(|session| !self.cuts.gate.settling(session))
+                         .filter(|session| received.contains_key(session))
+                         // A chat that is only being taken in has its messages. The limit of
+                         // one that a move brings must be listed before its messages come.
+                         .filter(|session| {
+                             !self.cuts.gate.settling(session) && !self.cuts.gate.arriving(session)
+                         })
                          .collect();
                      Ok((sessions, forks, copies, received, pending_returns, awaited))
                 })?)

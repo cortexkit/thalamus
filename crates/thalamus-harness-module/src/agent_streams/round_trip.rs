@@ -762,6 +762,22 @@ impl StreamMove {
         assert_eq!(seeded.end, self.end);
     }
 
+    /// Stream what the chat holds at the receiver behind the cut that brought it, and answer
+    /// the door to the whole stream.
+    pub(crate) async fn go_on(
+        &self,
+        receiver: &Arc<Runner>,
+        hosts: Arc<dyn Hosts>,
+    ) -> Arc<StandInDoor> {
+        let mut driver = self.driver(receiver, hosts);
+        for _ in 0..3 {
+            super::note(&self.reference, super::Change::RunEnded);
+            driver.settle().await;
+        }
+        assert_eq!(driver.stopped(&self.reference), None);
+        self.takeover.door.clone()
+    }
+
     pub(crate) async fn file_tail(&self, receiver: &Arc<Runner>) -> Vec<u8> {
         self.continued_frames(receiver, Arc::new(FileHosts("unknown".into())))
             .await
@@ -1084,14 +1100,7 @@ impl Streaming {
 
     /// What `session_ref`'s stream replays to, read from the door's floor.
     pub(crate) fn replay(&self, session_ref: &str) -> Replay {
-        let (floor, bytes) = self.door.stream(session_ref);
-        let mut replay = Replay::default();
-        let mut decoder = Decoder::new(floor);
-        for frame in decoder.feed(&bytes).unwrap() {
-            replay.apply(frame).unwrap();
-        }
-        decoder.finish().unwrap();
-        replay
+        replay(&self.door, session_ref)
     }
 
     /// Rebuild `session_ref`'s missing harness data from its stream, as `restore-agents`
@@ -1289,6 +1298,18 @@ pub(crate) async fn check_move_cut(
     }
 }
 
+/// What `session_ref`'s stream in `door` replays to, read from its floor.
+pub(crate) fn replay(door: &StandInDoor, session_ref: &str) -> Replay {
+    let (floor, bytes) = door.stream(session_ref);
+    let mut replay = Replay::default();
+    let mut decoder = Decoder::new(floor);
+    for frame in decoder.feed(&bytes).unwrap() {
+        replay.apply(frame).unwrap();
+    }
+    decoder.finish().unwrap();
+    replay
+}
+
 /// Agents and Projects, which knows none of the chats.
 struct NoAgents;
 
@@ -1430,6 +1451,8 @@ pub(crate) async fn comes_back_on_another_computer(
     let reads = door.calls("session.read");
     assert!(super::bring_back::prepare(&store, true).unwrap());
     runner.close_returning_for_test();
+    // A start recovers its sessions beside this. A chat that comes back later is recovered then.
+    tokio::spawn(runner.background_recovery());
     let restorer = Restorer::new(store.clone(), door.clone(), runner, new.opencode2.clone())
         .unwrap()
         .with_journals(new.journals.clone())
