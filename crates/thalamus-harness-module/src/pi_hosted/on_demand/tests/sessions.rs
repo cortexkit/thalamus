@@ -1538,7 +1538,7 @@ async fn pi_session_is_replaced_after_its_turn_when_its_catalog_is_withdrawn() {
         Some(facts.clone())
     );
     #[cfg(target_os = "linux")]
-    crate::model_facts::assert_process_paths(pid, &facts);
+    crate::model_facts::assert_process_paths(pid, &crate::model_facts::server::pi_paths(&facts));
     rig.supervisor.replace_outdated().await;
     assert!(alive(pid));
     rig.close().await;

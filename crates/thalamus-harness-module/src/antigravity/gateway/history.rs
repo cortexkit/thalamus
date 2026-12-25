@@ -118,6 +118,13 @@ fn passes_over(item: &Value, step: &Step) -> bool {
         && !(item["role"] == "model" && paired_parts(item, "model", step).is_ok())
 }
 
+/// Whether the agent threw the reply in `step` away and answered anew in `next`, the step after
+/// it. It sends only the new one, and the two can ask for the same tools.
+fn tried_again(step: &Step, next: Option<&Step>) -> bool {
+    super::super::history::thrown_away(&step.body)
+        && next.is_some_and(|next| next.body["kind"] == "model")
+}
+
 impl Known {
     /// The newest stored step this item covers.
     fn last_idx(&self) -> Option<i64> {
@@ -221,8 +228,14 @@ pub fn pair(items: &[Value], all: &[Step]) -> Result<Option<Pairing>, String> {
     let mut known = Vec::with_capacity(items.len());
     let mut thrown_away = HashSet::new();
     for (at, item) in items.iter().enumerate() {
-        while let Some(step) = steps.next_if(|step| passes_over(item, step)) {
+        loop {
+            let mut ahead = steps.clone();
+            let Some(step) = ahead.next() else { break };
+            if !passes_over(item, step) && !tried_again(step, ahead.next()) {
+                break;
+            }
             thrown_away.insert(step.idx);
+            steps.next();
         }
         if is_results(item) {
             let mut results = Vec::new();

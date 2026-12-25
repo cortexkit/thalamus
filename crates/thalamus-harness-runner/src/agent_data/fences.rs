@@ -111,6 +111,26 @@ pub(crate) fn lift_all(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Run `write` with every move fence lifted, in the caller's transaction.
+pub(crate) fn lifted<T>(
+    conn: &Connection,
+    write: impl FnOnce() -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    let fenced: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='runner_move_freeze')",
+        [],
+        |row| row.get(0),
+    )?;
+    if fenced {
+        lift_all(conn)?;
+    }
+    let written = write()?;
+    if fenced {
+        restore(conn)?;
+    }
+    Ok(written)
+}
+
 fn installed(conn: &Connection) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE type='table' AND name=?1)",
