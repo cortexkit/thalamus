@@ -137,6 +137,7 @@ async fn maintenance_isolated(pass: Maintenance, race: bool) {
             c.execute("UPDATE harness_runner_entry SET raw=NULL WHERE session_ref=?1", [&reference])?;
         }
         if matches!(pass, Maintenance::Arguments) {
+            c.execute("INSERT INTO harness_runner_run VALUES (?1,'run',1,'{}','{}')", [&reference])?;
             for (slot, path) in [(0, "a"), (1, "b")] {
                 let record = json!({"args":{"path":path}}).to_string();
                 c.execute("INSERT INTO harness_runner_call(session_ref,run_id,slot,native_mid,position,tool_call_id,outcome,record)

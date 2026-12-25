@@ -2997,6 +2997,11 @@ async fn claude_safety_retry_deferred_attribution_reads_the_journal() {
         .runner
         .store
         .write(&reference, |tx| {
+            tx.tx.execute(
+                "INSERT INTO harness_runner_run(session_ref,run_id,seq,record)
+                 VALUES (?1,'facts-run',1,'{}')",
+                [&reference],
+            )?;
             tx.attribute_turn(&session.lineage, &first_mid, "facts-run", codec)
         })
         .unwrap();
