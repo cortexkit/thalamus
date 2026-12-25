@@ -557,6 +557,44 @@ async fn a_call_that_comes_after_its_run_was_stopped_is_not_sent() {
     assert_eq!(rig.sent("aft").len(), 1);
 }
 
+/// A new call belongs to the newest active run. The host can also ask for a call before its run
+/// is seen as active, and a stop that came by then counts for that call.
+#[tokio::test]
+async fn the_run_a_new_call_belongs_to_says_whether_it_was_stopped() {
+    let rig = Rig::new(vec![]).await;
+    let store = &rig.f.runner.store;
+    let first = rig.run();
+    let run = |id: &str, state: &str, stopped: bool| {
+        store
+            .write(&rig.reference, |tx| {
+                let mut run = tx.run_state::<super::RunRecord>(&first)?.unwrap();
+                run.run_id = id.into();
+                run.state = state.into();
+                run.cancel_requested = stopped;
+                tx.put_run(id, &run)
+            })
+            .unwrap();
+    };
+    for (older, newer, stopping) in [
+        (("active", false), None, false),
+        (("active", true), None, true),
+        (("pending", false), None, false),
+        (("pending", true), None, true),
+        (("completed", true), None, false),
+        (("active", true), Some(("active", false)), false),
+        (("active", false), Some(("pending", true)), false),
+    ] {
+        run(&first, older.0, older.1);
+        let newer = newer.unwrap_or(("completed", false));
+        run("newer", newer.0, newer.1);
+        assert_eq!(
+            rig.f.runner.current_run_stopping(&rig.reference),
+            stopping,
+            "{older:?} {newer:?}"
+        );
+    }
+}
+
 /// Which computer runs the call is read from the final arguments.
 #[tokio::test]
 async fn a_hook_may_choose_the_computer_or_take_the_choice_back() {
