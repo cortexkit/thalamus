@@ -3,12 +3,12 @@
 //
 // Pi can read each provider's models from pi.dev, with the wiring each one needs, and keeps
 // them in `models-store.json` in its agent folder, which every later Pi with that folder
-// reads. A headless Pi looks once as it starts (Pi 1.11.0 main.js), but each provider that a
-// sign-in package registers makes Pi read its own lists again, and that ends a running look
-// without a word and without its answer. So this extension looks again once the packages have
-// registered theirs, and then twice an hour. When
-// a request really goes out is up to Pi: it asks for a provider's list at most every four
-// hours (core/remote-catalog-provider.js).
+// reads. The module starts every Pi with `--offline`, so Pi never looks on its own and this
+// extension does. Each provider that a sign-in package registers makes Pi read its own lists
+// again, and that ends a running look without a word and without its answer. So the extension
+// looks once the packages have registered theirs, and then twice an hour. When a request
+// really goes out is up to Pi: it asks for a provider's list at most every four hours
+// (core/remote-catalog-provider.js).
 import { setTimeout as sleep } from "node:timers/promises";
 import type { ExtensionContext } from "../host.ts";
 
@@ -28,9 +28,12 @@ const GIVE_UP_MS = 30_000;
 export type ModelRegistry = Pick<ExtensionContext["modelRegistry"], "refresh" | "getAvailable" | "getProvider"
   | "getRegisteredProviderIds" | "getRegisteredProviderConfig" | "getRegisteredNativeProvider">;
 
-// Pi's own test for its switch against network use (core/model-runtime.js). A refresh that
-// asks for the network by name ignores the switch, so each caller here checks it.
-export const offline = (env: NodeJS.ProcessEnv) => env.PI_OFFLINE !== undefined;
+// Whether this Pi may ask for lists: the module says so (`MODEL_LISTS_ENV` in its
+// pi_hosted.rs) unless the deployment sets PI_OFFLINE. PI_OFFLINE itself says nothing here,
+// because Pi sets it for `--offline` too. A refresh that asks for the network by name goes out
+// all the same (core/model-runtime.js), so each caller here checks this first.
+export const MODEL_LISTS = "THALAMUS_MODEL_LISTS";
+export const offline = (env: NodeJS.ProcessEnv) => env[MODEL_LISTS] !== "online";
 
 // What the packages registered: Pi keeps a new object for each registration.
 const registered = (registry: ModelRegistry) => registry.getRegisteredProviderIds()

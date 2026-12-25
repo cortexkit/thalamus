@@ -891,6 +891,12 @@ fn a_head_preparation_drops_vault_settings_and_does_not_yet_carry_a_bearer() {
         ]
     );
     assert_eq!(env["CORTEXKIT_VAULT_HOST"], "thalamus");
+
+    // Pi is started with `--offline` either way, so only this lets its extension look for models.
+    settings.hosted.env.remove("PI_OFFLINE");
+    let launch = launch_for(&head, &settings, "the-launch-token").unwrap();
+    let online = (MODEL_LISTS_ENV.to_owned(), OsString::from("online"));
+    assert!(launch.env.contains(&online), "{:?}", launch.env);
 }
 
 /// The module process for `vault_relay::identity_tests::a_started_pi_head_holds_no_daemon_identity`:

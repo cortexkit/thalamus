@@ -6,7 +6,7 @@ import { test } from "node:test";
 import type { TestContext } from "node:test";
 import thalamus from "../index.ts";
 import catalog from "../catalog.ts";
-import { keepModelsFresh, MODELS_CHANGED, MODELS_PENDING, MODELS_READY } from "../head/models.ts";
+import { keepModelsFresh, MODEL_LISTS, MODELS_CHANGED, MODELS_PENDING, MODELS_READY } from "../head/models.ts";
 import type { FreshOptions, ModelRegistry } from "../head/models.ts";
 import type { HeadConnection } from "../head/connect.ts";
 import { fakePi, FakeSessionManager } from "./fake-pi.ts";
@@ -67,7 +67,7 @@ function rig() {
 
 function keep(t: TestContext, r: ReturnType<typeof rig>, options: Partial<FreshOptions> = {}) {
   const stop = keepModelsFresh(fake({ ui: r.ui, modelRegistry: r.registry }), {
-    env: {}, attached: Promise.resolve(true), everyMs: EVERY_MS, settleMs: 0, ...options,
+    env: { [MODEL_LISTS]: "online" }, attached: Promise.resolve(true), everyMs: EVERY_MS, settleMs: 0, ...options,
   });
   t.after(stop);
   return stop;
@@ -140,7 +140,7 @@ test("the pause between two refreshes doesn't keep the process running", () => {
     const registry = { getAvailable: () => [], getProvider: () => undefined, getRegisteredProviderIds: () => [],
       refresh: async ({ allowNetwork }) => { if (allowNetwork) console.log("asked"); return { aborted: false, errors: new Map() }; } };
     const ui = { notify() {} };
-    keepModelsFresh({ ui, modelRegistry: registry }, { env: {}, attached: Promise.resolve(true) });
+    keepModelsFresh({ ui, modelRegistry: registry }, { env: { THALAMUS_MODEL_LISTS: "online" }, attached: Promise.resolve(true) });
     ui.notify(${JSON.stringify(MODELS_READY)}, "info");`;
   const out = execFileSync(process.execPath, ["--input-type=module", "-e", script], { timeout: 20_000, encoding: "utf8" });
   assert.equal(out, "asked\n");
@@ -216,8 +216,8 @@ test("a change that the key plugin announced isn't announced again", async (t) =
   assert.equal(r.changes(), 0);
 });
 
-test("nothing is asked with PI_OFFLINE, nor by a Pi that isn't attached", async (t) => {
-  for (const options of [{ env: { PI_OFFLINE: "1" } }, { attached: Promise.resolve(false) }]) {
+test("nothing is asked unless the module lets this Pi, nor by a Pi that isn't attached", async (t) => {
+  for (const options of [{ env: {} }, { attached: Promise.resolve(false) }]) {
     const r = rig();
     keep(t, r, options);
     await pause(EVERY_MS * 3);
@@ -243,7 +243,7 @@ test("a session start returns while Pi's refresh waits, and its shutdown ends th
   let opened = false;
   Object.assign(pi, { getSettings: () => ({ compaction: { enabled: false }, cacheWarming: "off" }),
     getAllTools: () => [], getCommands: () => [], getActiveTools: () => [], registerTool() {}, setActiveTools() {} });
-  thalamus(pi, { env: {}, compose: { loadHelpers: async () => fake({}) }, headOptions: {
+  thalamus(pi, { env: { [MODEL_LISTS]: "online" }, compose: { loadHelpers: async () => fake({}) }, headOptions: {
     launch: "ab".repeat(32), holder: { link: { origin: "http://127.0.0.1:1", token: "ab".repeat(32) } }, readVersion: async () => "1.11.0",
     connect: () => fake<HeadConnection>({
       open: async () => { opened = true; return { lineage: "line", first_ordinal: 0, seq: 0, run_control: "rpc" }; },
@@ -262,7 +262,7 @@ test("a session start returns while Pi's refresh waits, and its shutdown ends th
 test("a Pi started only for its list looks for new models before its start is over", async (t) => {
   const env = process.env;
   t.after(() => { process.env = env; });
-  process.env = {};
+  process.env = { [MODEL_LISTS]: "online" };
   const r = rig();
   r.state.online = ["test/old", "test/new"];
   const start = async () => {
@@ -280,7 +280,7 @@ test("a Pi started only for its list looks for new models before its start is ov
   await start();
   assert.equal(r.asked.length, 1);
 
-  process.env = { PI_OFFLINE: "1" };
+  process.env = {};
   await start();
   assert.equal(r.asked.length, 1);
 });

@@ -618,6 +618,9 @@ fn pi_launch_for(
             hosted.auth_file(&settings.home).into(),
         ),
     ];
+    if !hosted.env.contains_key("PI_OFFLINE") {
+        env.push((super::MODEL_LISTS_ENV.into(), "online".into()));
+    }
     env.extend(
         crate::vault_relay::host_environment(&hosted.env, settings.vault_relay.as_ref())
             .into_iter()

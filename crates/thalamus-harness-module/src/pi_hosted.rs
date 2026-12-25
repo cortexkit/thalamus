@@ -214,6 +214,12 @@ pub const SUBCOMMAND: &str = "pi-head";
 /// an attach to the RPC pipe of the Pi that was started with it.
 pub const LAUNCH_ENV: &str = "THALAMUS_HEAD_LAUNCH";
 
+/// Set to `online` for a Pi whose extension may ask pi.dev for new model lists
+/// (`MODEL_LISTS` in the extension's `head/models.ts`). Every hosted Pi is started with
+/// `--offline`, so that it looks for nothing on its own, and Pi then sets `PI_OFFLINE` for
+/// itself: the extension can't tell from there whether the deployment wants no requests.
+pub(crate) const MODEL_LISTS_ENV: &str = "THALAMUS_MODEL_LISTS";
+
 /// The folder of hosted-head records, under the module's data folder.
 pub fn folder(data: &Path) -> PathBuf {
     data.join("hosted-heads")

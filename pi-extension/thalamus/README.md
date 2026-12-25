@@ -212,7 +212,9 @@ session's initial state:
   says nothing, and then every 30 minutes. Pi sends a request for a provider at most every
   four hours. When Pi offers other models afterwards, the extension tells the module with a
   notice on Pi's RPC pipe. A Pi that the module starts only for its model list looks once as
-  its session starts (`catalog.ts`). `PI_OFFLINE` in the environment turns all of this off.
+  its session starts (`catalog.ts`). The module starts every Pi with `--offline`, so that
+  Pi itself looks for nothing, and lets the extension look with `THALAMUS_MODEL_LISTS`. A
+  `PI_OFFLINE` in the deployment's variables turns all of this off.
   What the module does with it is in
   [`docs/module-surface.md`](../../docs/module-surface.md#new-models).
 - **Compaction markers.** When the module asks for a marker, the extension writes it as
