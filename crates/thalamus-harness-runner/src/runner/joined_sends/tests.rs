@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+use thalamus_harness::ledger::delivery_text_sha256;
 
 fn sent(id: &str, text: &str) -> SendFacts {
     SendFacts {
@@ -104,4 +105,25 @@ fn a_text_that_the_sends_do_not_make_up_names_none_of_them() {
     }
     let more = json!({"role": "user", "content": "one\ntwo\nhost words"});
     assert_eq!(of_joined_text(&more, &[one, sent("two", "two")]), []);
+}
+
+/// Readers see one message, so it names every module that changed any of its sends, once.
+#[test]
+fn a_joined_message_names_who_changed_any_of_its_sends() {
+    let changed = |id: &str, modules: &[&str]| SendFacts {
+        changed_by: modules.iter().map(|module| (*module).to_owned()).collect(),
+        ..sent(id, id)
+    };
+    let sends = vec![
+        changed("a", &[]),
+        changed("b", &["hide"]),
+        changed("c", &["shout", "hide"]),
+        SendFacts {
+            delivered_as: Some("tool_result".into()),
+            ..changed("ride", &["other"])
+        },
+    ];
+    let of_message = SendFacts::of_message(sends).unwrap();
+    assert_eq!(of_message.send_id.as_deref(), Some("a"));
+    assert_eq!(of_message.changed_by, ["hide", "shout"]);
 }

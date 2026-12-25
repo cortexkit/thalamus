@@ -426,8 +426,21 @@ fn tools(
 
 /// Write the chat after `after` and compare the package with the harness's rows and with what
 /// `session.entries` serves. `before` is the number of messages the index doesn't hold.
+/// The sample's last call is still running, and so is the run that its replies name.
+fn keep_running(chat: &Chat) {
+    let session = chat.runner.session(&chat.reference).unwrap().unwrap();
+    let run: crate::runner::RunRecord = serde_json::from_value(json!({
+        "run_id": "fixture-run", "lineage": session.lineage, "send_id": "fixture-send",
+        "state": "active", "started_at": 1000,
+    }))
+    .unwrap();
+    let write = |tx: &crate::runner::store::Tx<'_>| tx.put_run("fixture-run", &run);
+    chat.runner.store.write(&chat.reference, write).unwrap();
+}
+
 async fn check(harness: &'static str, chat: &Chat, after: Option<&Border>, before: u64) {
     let rows = sample(harness);
+    keep_running(chat);
     let folder = Folder::new();
     let last = rows.len() as u64;
     let last_mid = rows.last().unwrap()["id"].as_str().unwrap();

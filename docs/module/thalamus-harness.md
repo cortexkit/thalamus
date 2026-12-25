@@ -196,6 +196,16 @@ Settings for how the use of these programs is counted.
 
 The programs whose chats are announced to the usage count. It doesn't switch a program on or off. Default: all four, `["antigravity", "claude_code", "opencode", "pi"]`.
 
+## Behind a proxy
+
+Some company networks let programs reach the internet only through a proxy. The chats in all four programs use it, and so do the downloads of the programs. You don't have to set anything here: the proxy is taken from the variables `HTTPS_PROXY` and `HTTP_PROXY`, or else from the network settings of macOS or Windows. Servers named in `NO_PROXY`, this computer and private addresses are reached without it.
+
+- **After a change in the network settings:** Claude Code and Antigravity use the new proxy within a minute. OpenCode and Pi follow after about one or two minutes: CortexKit restarts them by itself, as soon as no answer is running. If an answer fails because the old proxy can't be reached any more, new messages wait until the restart is done. You don't have to do anything. A changed variable counts once CortexKit has started again with it.
+- **A script (PAC) that chooses the proxy isn't run.** If your network has only such a script, set the two variables.
+- **OpenCode can't use a SOCKS proxy.** It leaves out one that stands only in the network settings and connects directly. If a variable names one, its chats fail.
+- **A Windows sign-in (NTLM) isn't supported.** A name and password in the proxy's address work.
+- **A proxy that is set but wrong makes chats fail** until you correct it. They never go around it.
+
 ## Privacy
 
 **On your computer.** Chats are kept on the computer where CortexKit runs, in files that only your user account can open. What you write goes to the provider of the model that answers, as in every chat. CortexKit gives these programs folders and settings of their own, so your own Claude Code or Antigravity chats and settings stay as they are.
@@ -226,6 +236,8 @@ It checks CortexKit and says what is wrong and what to do. It also works while C
 - **A newer version last used this computer's chats:** update CortexKit again.
 
 **A chat says that a certificate isn't trusted, has expired or belongs to another address.** Your message wasn't sent. Usually an antivirus program or a company network looks into encrypted connections with a certificate of its own. CortexKit accepts it once it is on this computer's own list of trusted certificates, where whoever manages the network can put it. If the certificate has expired, check this computer's clock. If it belongs to another address, you may be on a Wi-Fi that wants a sign-in in the browser first.
+
+**A chat says that the proxy can't be reached, refuses the connection or wants a sign-in.** Your message wasn't sent. Check the proxy's address in the variables or in this computer's network settings. If it is right, ask whoever manages the network to let CortexKit reach the provider of the model, or to give you a name and password for the proxy. For OpenCode and Pi, a proxy that can't be reached sometimes looks like a provider that can't be reached. See [Behind a proxy](#behind-a-proxy).
 
 **A chat asks you to sign in.** The account's sign-in has ended. Sign in again in the Alfonso app, then send the message again.
 

@@ -489,3 +489,63 @@ async fn real_claude_code_required_refresh_relaunches_only_its_session_without_r
     sample("refresh-history-before", &history_before);
     sample("refresh-history-after", &history_after);
 }
+
+/// Messages that wait in line start one after the other, each as soon as the turn before it
+/// is over. Every run ends as completed with its own answer: the start of the next one is
+/// never taken for the end of a run whose answer the runner hasn't read yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_a_waiting_message_never_cuts_the_run_before_it() {
+    const MESSAGES: usize = 12;
+    let rig = Rig::start("real-claude-code-waiting-messages").await;
+    let routed = rig.route_through_gateway().await;
+    routed.answer((0..MESSAGES).map(|n| {
+        let mut reply = text_reply(&format!("Answer {n}."));
+        reply.body = String::from_utf8(reply.body)
+            .unwrap()
+            .replace("msg_routed", &format!("msg_waiting_{n}"))
+            .into_bytes();
+        reply
+    }));
+    let binding = rig.binding("cc-waiting-messages");
+    for n in 0..MESSAGES {
+        let mut send = json!({"prompt": format!("question {n}"), "send_id": format!("wait-{n}"),
+            "model": model(), "delivery": ["idle_start"]});
+        if n == 0 {
+            send["plan"] = plan();
+        }
+        rig.call(&binding, "session.send", send).await;
+    }
+    let mut ended = Vec::new();
+    for n in 0..MESSAGES {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+        let run = loop {
+            let send = rig
+                .call(
+                    &binding,
+                    "send.status",
+                    json!({"send_id": format!("wait-{n}")}),
+                )
+                .await;
+            if send["run_id"].is_string() {
+                break send["run_id"].clone();
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{send}");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        let status = settle(&rig.runner, &binding, &run, 120).await;
+        let result = rig
+            .call(&binding, "run.result", json!({"run_id": run}))
+            .await;
+        ended.push(json!([
+            n,
+            status["state"],
+            status["reason"],
+            result["final_message"]["text"]
+        ]));
+    }
+    let wanted: Vec<Value> = (0..MESSAGES)
+        .map(|n| json!([n, "completed", null, format!("Answer {n}.")]))
+        .collect();
+    assert_eq!(ended, wanted);
+}
