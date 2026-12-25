@@ -748,7 +748,16 @@ there is one, and otherwise places the note according to the provider's message-
 - **Receipts.** Each send is a delivery in the module's ledger (see the
   [delivery receipt contract](delivery-receipt-contract.md)). `delivered` reports `turn`
   for a send that started its own run and `step` for one that joined a running turn;
-  `unknown` means the host's history can't confirm it landed.
+  `unknown` means the host's history can't confirm it landed. With `step`, `ref` is the `mid`
+  that `session.read` serves for the stored message: the send's own, or, for a send that went
+  out with a tool result, the message that holds the result, beside `call_key`. OpenCode 2
+  keeps a result in the reply that made the call. Pi, Claude Code and Antigravity store it in
+  a message after that reply. A send can land before that message is stored. The receipt and
+  the live `delivered` event then have no `ref`; the receipt gets it in the transaction that
+  stores the message, without another `delivered` event, and it never changes again. If an
+  undo or a compaction takes the message away before, the receipt stays without `ref`.
+  Receipts that builds before this rule gave for a send on a tool result keep the call's key
+  as their `ref`.
 - **Provider retry waits.** The run stays `active` in `run.status` and `session.head`
   while its host waits at least one second to retry a model request. `awaits` has
   `party: "runner"`, `since_ms` and `attempt`, with `next_ms` only while the scheduled

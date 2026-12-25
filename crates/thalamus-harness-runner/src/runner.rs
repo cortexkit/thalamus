@@ -209,6 +209,8 @@ mod tests_reply_method;
 #[cfg(test)]
 mod tests_result_cut;
 #[cfg(test)]
+mod tests_ride_refs;
+#[cfg(test)]
 mod tests_steer_before_start;
 #[cfg(test)]
 mod tests_stopped_reply;

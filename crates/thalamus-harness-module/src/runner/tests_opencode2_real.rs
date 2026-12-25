@@ -5233,11 +5233,7 @@ async fn real_opencode2_tool_result_send_rides_the_next_tool_result() {
     // delivered with the call it rode.
     let again = rig.call(&provider, "session.send", reminder).await;
     assert_eq!(again["delivered"]["as"], "step", "{again}");
-    let call_key = again["delivered"]["ref"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
-    assert!(call_key.contains('/'), "{again}");
+    assert!(again["delivered"]["call_key"].is_string(), "{again}");
     let page = rig
         .call(
             &binding,
@@ -5257,6 +5253,70 @@ async fn real_opencode2_tool_result_send_rides_the_next_tool_result() {
         own.is_none(),
         "the reminder became a message of its own: {own:?}"
     );
+    rig.running.shutdown().await;
+}
+
+/// OpenCode 2 keeps a call's result in the reply that made the call, and the receipt of a
+/// send that went out with the result names that reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_rides_receipt_names_the_message_that_holds_the_result() {
+    let rig = Rig::start("real-opencode2-ride-receipt").await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+    );
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let binding = rig.binding("ses_ridereceipt00001");
+    let mut named = plan(&["aft", "prefrontal-core"]);
+    named["senders"] = json!([{"module": "magic-context"}]);
+    let started = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "TOOL_TURN with a reminder.", "send_id": "turn-1",
+                "model": model(), "plan": named}),
+        )
+        .await;
+    let run_id = started["run_id"].clone();
+    assert!(!run_id.is_null(), "{started}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let called = || {
+        let requests = rig.provider.requests.lock().unwrap();
+        let mut calls = requests.iter();
+        calls.any(|(module, body)| module == "aft" && body["name"] == "bash")
+    };
+    while !called() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the tool call never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let mut sender = binding.clone();
+    sender.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    let ride = json!({"prompt": "REMINDER_TEXT", "send_id": "ride-1",
+        "delivery": ["tool_result"]});
+    let accepted = rig.call(&sender, "session.send", ride).await;
+    assert!(accepted.get("code").is_none(), "{accepted}");
+    gate.add_permits(1);
+    let ended = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(ended["state"], "completed", "{ended}");
+    let status = rig
+        .call(&sender, "session.send_status", json!({"send_id": "ride-1"}))
+        .await;
+    let page = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true}),
+        )
+        .await;
+    let message = super::tests_ride_receipt::named_message(&status, &page, "ride-1", "PROBE_TOOL");
+    assert_eq!(message["type"], "assistant", "{message}");
     rig.running.shutdown().await;
 }
 
@@ -5364,12 +5424,7 @@ async fn real_opencode2_a_send_rides_the_result_of_a_request_that_goes_out_witho
     // The send reads back delivered with the call it rode.
     let again = rig.call(&provider, "session.send", reminder).await;
     assert_eq!(again["delivered"]["as"], "step", "{again}");
-    assert!(
-        again["delivered"]["ref"]
-            .as_str()
-            .is_some_and(|call_key| call_key.contains('/')),
-        "{again}"
-    );
+    assert!(again["delivered"]["call_key"].is_string(), "{again}");
     let asked = reports();
     let carrying = requests[2].join("\n");
     assert!(

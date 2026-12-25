@@ -7111,6 +7111,57 @@ async fn real_pi_head_a_two_step_turn_publishes_a_step_hint_per_step() {
     assert_eq!(hints[1].finish_reason.as_deref(), Some("stop"));
 }
 
+/// Pi stores a call's result as an entry of its own after the reply that made the call, and
+/// the receipt of a send that went out with the result names that entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_head_a_rides_receipt_names_the_message_that_holds_the_result() {
+    let f = fixture();
+    f.source.senders.store(true, Ordering::SeqCst);
+    f.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content":[{"type":"text","text":"PROBE_TOOL"}]}),
+    );
+    let mut pi = start_real_pi(&f).await;
+    let runner = f.endpoint.runner.clone();
+    let core = head_binding(&pi.session, "prefrontal-core");
+    let notifier = head_binding(&pi.session, "notifier");
+    let plan = head_plan(false, false, true);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+    let ride = json!({"send_id": "ride-1", "prompt": "RIDE_REMINDER", "delivery": ["tool_result"]});
+    call_as(&runner, &notifier, "session.send", ride)
+        .await
+        .unwrap_or_else(|refusal| panic!("the reminder was refused: {refusal:?}"));
+    core_turn(&runner, &core, &mut pi, "tool", "TOOL_TURN go").await;
+    let status = call_as(
+        &runner,
+        &notifier,
+        "session.send_status",
+        json!({"send_id": "ride-1"}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.send_status refused: {refusal:?}"));
+    let page = call_as(
+        &runner,
+        &core,
+        "session.read",
+        json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.read refused: {refusal:?}"));
+    let message =
+        crate::runner::tests_ride_receipt::named_message(&status, &page, "ride-1", "PROBE_TOOL");
+    assert_eq!(message["message"]["role"], "toolResult", "{message}");
+}
+
 /// Real Pi with a plan-named sender, under a compaction provider (a stand-in Magic
 /// Context). A send whose delivery list is `tool_result` waits while Pi is idle, then
 /// goes out with the first request that sends a tool result: its text follows that
@@ -7191,11 +7242,7 @@ async fn real_pi_head_sends_a_reminder_with_the_next_tool_result() {
         .await
         .unwrap_or_else(|refusal| panic!("the reminder's status was refused: {refusal:?}"));
     assert_eq!(again["delivered"]["as"], "step", "{again}");
-    let call_key = again["delivered"]["ref"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
-    assert!(!call_key.is_empty(), "{again}");
+    assert!(again["delivered"]["call_key"].is_string(), "{again}");
     let page = call_as(
         &runner,
         &core,

@@ -122,6 +122,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module antigravity::host::tests_real::parity::send_limits::real_antigravity_a_sends_temperature_reaches_its_own_run_only",
     "thalamus-harness-module antigravity::host::tests_real::notes::real_antigravity_crash_neither_loses_nor_repeats_a_note",
     "thalamus-harness-module antigravity::host::tests_real::notes::real_antigravity_note_rides_a_plan_tools_result",
+    "thalamus-harness-module antigravity::host::tests_real::notes::real_antigravity_a_rides_receipt_names_the_message_that_holds_the_result",
     "thalamus-harness-module antigravity::host::tests_real::notes::real_antigravity_note_without_room_and_a_persons_words_are_messages",
     "thalamus-harness-module antigravity::host::tests_real::notes::real_antigravity_notice_yield_hands_back_a_waiting_call_for_an_urgent_notice",
     "thalamus-harness-module antigravity::host::tests_real::pre_tool::real_antigravity_a_denied_and_a_rewritten_tool_call",
@@ -400,6 +401,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_head::open::tests::real_pi_head_pages_carry_a_steps_reasoning_estimate",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_a_large_inventory_does_not_stop_a_non_default_models_step",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_sends_a_reminder_with_the_next_tool_result",
+    "thalamus-harness-module pi_head::open::tests::real_pi_head_a_rides_receipt_names_the_message_that_holds_the_result",
     # The same Pi: a turn of two model steps queues one step hint per step, with the
     # token counts Pi stored, ahead of the turn's end.
     "thalamus-harness-module pi_head::open::tests::real_pi_head_a_two_step_turn_publishes_a_step_hint_per_step",
@@ -868,6 +870,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_honours_run_limits",
     "thalamus-harness-module runner::tests_opencode2_real::abandoned_reply::real_opencode2_cut_call_continues_and_three_cut_steps_end_run",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_tool_result_send_rides_the_next_tool_result",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_rides_receipt_names_the_message_that_holds_the_result",
     # The same server: a head held and idle is exported for its move to Broca, as the
     # server's own export beside a side file of its sends; a waiting send or a running
     # turn refuses the export with nothing written.
@@ -1372,6 +1375,7 @@ LOCAL_HOST_BINARY = {
     # change applied at the run's start there), and notes riding their results after a
     # switch to such a model.
     "thalamus-harness-module runner::tests_claude_code_real::notices::real_claude_code_a_ride_and_a_turn_note_reach_the_model_with_their_result",
+    "thalamus-harness-module runner::tests_claude_code_real::notices::real_claude_code_a_rides_receipt_names_the_message_that_holds_the_result",
     "thalamus-harness-module runner::tests_claude_code_real::notices::real_claude_code_on_a_model_without_a_note_form_a_note_rides_and_a_change_waits",
     "thalamus-harness-module runner::tests_claude_code_real::notices::real_claude_code_after_a_switch_to_a_model_without_a_note_form_notes_ride_their_results",
     # Plan changes to the tools: an added tool taken through list_changed with no restart;

@@ -3536,7 +3536,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(again["delivered"]["as"], "step", "{again}");
-        assert_eq!(again["delivered"]["ref"], "m0900/call-1", "{again}");
+        assert_eq!(again["delivered"]["call_key"], "m0900/call-1", "{again}");
+        // The host hasn't finished the message that will hold the call's result.
+        assert!(again["delivered"].get("ref").is_none(), "{again}");
         // The call's answer, asked for again, carries the same send.
         let (_, repeated) = endpoint
             .exchange(endpoint.token(), TOOLS_EXECUTE, call("call-1"))
@@ -3602,7 +3604,8 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{answer}");
         assert!(!f.runner.send_waits_for_a_result(&reference).unwrap());
         let again = f.call(&owner(), "session.send", send).await.unwrap();
-        assert_eq!(again["delivered"]["ref"], "m0900/call-1", "{again}");
+        assert_eq!(again["delivered"]["call_key"], "m0900/call-1", "{again}");
+        assert_eq!(again["delivered"]["ref"], "m0900", "{again}");
     }
 
     /// In a session with no compaction plan, a send riding the tool result of a message the

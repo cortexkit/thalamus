@@ -283,6 +283,7 @@ pub(crate) mod projections;
 pub(crate) mod provider_notice_keys;
 pub mod records;
 pub mod refusal_health;
+mod ride_refs;
 pub mod scenario_copies;
 pub(crate) mod sealed_moves;
 mod step_pictures;
