@@ -95,7 +95,7 @@ test("the Pi catalog entry installs vault access without leaving relay secrets i
     THALAMUS_VAULT_RELAY: "/unused/catalog-relay.sock",
     THALAMUS_VAULT_RELAY_TOKEN: "fixture-not-a-secret",
   };
-  catalog();
+  catalog(fakePi().api);
   assert.equal(typeof shared[ACCESSOR], "function");
   assert.deepEqual(process.env, { CORTEXKIT_VAULT_HOST: "thalamus" });
 });

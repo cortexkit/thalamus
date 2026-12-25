@@ -157,7 +157,7 @@ impl Arrival {
             Ok(json!({"state":"elsewhere", "agent_id":MOVED_AGENT, "holder_name":"Example"})),
         );
         let root = rig.f._dir.path().canonicalize().unwrap();
-        std::fs::create_dir(root.join("project")).unwrap();
+        std::fs::create_dir_all(root.join("project")).unwrap();
         let journals = Arc::new(Journals {
             root,
             cuts: Mutex::default(),
@@ -232,40 +232,8 @@ impl Arrival {
             .unwrap();
     }
 
-    /// Everything the store holds for the chat, as text, by table.
     fn records(&self) -> BTreeMap<String, Vec<String>> {
-        let key = reference("pattern");
-        self.rig
-            .f
-            .store
-            .with_read(|conn| {
-                let mut found = BTreeMap::new();
-                for table in move_sessions::tables_of(conn)? {
-                    let columns = move_sessions::columns_of(conn, &table)?;
-                    let named = ["session_ref", "session_id", "session"];
-                    let Some(column) = named.iter().find(|name| columns.iter().any(|c| c == *name))
-                    else {
-                        continue;
-                    };
-                    let mut query = conn.prepare(&format!(
-                        "SELECT * FROM {} WHERE {column}=?1",
-                        move_sessions::quote(&table)
-                    ))?;
-                    let rows: Vec<String> = query
-                        .query_map([&key], |row| {
-                            let cells: Vec<_> = (0..columns.len())
-                                .map(|at| row.get::<_, rusqlite::types::Value>(at))
-                                .collect::<rusqlite::Result<_>>()?;
-                            Ok(format!("{cells:?}"))
-                        })?
-                        .collect::<rusqlite::Result<_>>()?;
-                    if !rows.is_empty() {
-                        found.insert(table, rows);
-                    }
-                }
-                Ok(found)
-            })
-            .unwrap()
+        self.rig.records("pattern")
     }
 
     /// Give the old record a row in every table that keeps something of a chat, as a busy chat

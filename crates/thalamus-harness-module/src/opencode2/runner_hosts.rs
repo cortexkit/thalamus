@@ -172,6 +172,14 @@ impl ImportHost for Opencode2Host {
         })
     }
 
+    async fn folder(&self, server: &str, native: &str) -> Result<Option<String>, String> {
+        let info = client(server)?
+            .session(native)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(info.and_then(|info| Some(info["location"]["directory"].as_str()?.to_owned())))
+    }
+
     async fn remove(&self, server: &str, native: &str) -> Result<(), String> {
         client(server)?
             .remove(native)
