@@ -465,6 +465,24 @@ Reader samples: [`thalamus-tag-read-history-v1`](../crates/thalamus-harness-modu
   prevent attaching to an existing OpenCode 2 native session. Claude Code requires the
   folder to resolve when registering the session with the host. A folder refusal is
   `invalid_params {field: "scope", problem: "workdir_missing"}`.
+- **A scope that ends.** A scope can end and be registered again under a later epoch, and the
+  daemon opens no route under the earlier one. The session and its live runs take the later
+  epoch from any call of the owner. They also take it from the daemon: when a route of the
+  session is refused with `scope_ended` or `scope_not_live`, the runner asks the daemon
+  `scope.describe`, and opens that route once more if a later epoch is live. Nothing was
+  sent on the refused route. The runner asks once at a time for each scope, and never on a
+  turn whose routes open. While no epoch is live it asks again after 1, 2, 4 and 8 seconds,
+  then every 15 seconds, as long as something wants a route or a run is live. Each answer is
+  logged as `asked the daemon which epoch of a scope is live`. A later epoch whose stamp
+  names a flow, a run or another agent isn't followed. If the daemon doesn't list
+  `scope.describe`, the session waits for its owner's next call.
+- **A run whose scope is gone.** A live run ends `error` once the daemon has named no live
+  epoch for 60 seconds, with class `permanent`, `provider_code: "scope_ended"` and the
+  message "This chat's access has ended. Send a new message to go on." The host's turn is
+  stopped as `run.cancel` stops it, and the log line is
+  `a run ended because its scope has ended`. The 60 seconds count only while the answers say
+  `owner_synced: true`. An answer that says otherwise, or none, starts them again, so a run
+  waits for an owner that hasn't registered its scopes since the daemon started.
 - **OpenCode 2 workers.** The first `session.send` admits the session: the runner checks
   and fetches the plan (below), creates the native session and freezes the plan in its
   record. A send that would start a run is refused as `invalid_params` on `model` unless

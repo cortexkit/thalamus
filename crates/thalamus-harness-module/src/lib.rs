@@ -106,6 +106,7 @@ pub use runner_assembly::{RunnerAssembly, StoreAssembly};
 pub use thalamus_harness_runner::runner_snapshot;
 mod proxy_change;
 mod proxy_env;
+pub use thalamus_harness_runner::scope_epochs;
 pub mod runtime_trees;
 pub(crate) mod scenario_copy;
 pub use thalamus_harness_runner::session_events;

@@ -285,6 +285,7 @@ pub mod records;
 pub mod refusal_health;
 mod ride_refs;
 pub mod scenario_copies;
+pub(super) mod scope_sessions;
 pub(crate) mod sealed_moves;
 mod step_pictures;
 mod stopped_steps;

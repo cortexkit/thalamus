@@ -59,6 +59,8 @@ mod hook_times;
 pub mod host;
 pub(crate) mod host_drain;
 pub use host_drain::CALLS_SETTLE_WITHIN;
+mod ended_scope;
+pub(crate) use send::newer_scope;
 pub mod host_journal;
 pub mod host_parts;
 pub mod host_retry;
@@ -3105,7 +3107,8 @@ impl Runner {
         };
         let commands_started = clock();
         let lifecycle = lifecycle::Lifecycle::from_env()?;
-        Ok(Arc::new_cyclic(|weak| Self {
+        let scopes = daemon_upgrade.scopes.clone();
+        let runner = Arc::new_cyclic(|weak| Self {
             self_ref: weak.clone(),
             store: store.with_discovery_runner(weak.clone()),
             ledger,
@@ -3221,7 +3224,10 @@ impl Runner {
             transcript_reads_from_start: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(test, feature = "test-seams"))]
             legacy_host_frames: std::sync::atomic::AtomicBool::new(false),
-        }))
+        });
+        let sessions: Arc<dyn crate::scope_epochs::Sessions> = runner.clone();
+        scopes.attach_sessions(Arc::downgrade(&sessions));
+        Ok(runner)
     }
 
     /// Whether this runner's OpenCode 2 and Pi sessions name their turn notes

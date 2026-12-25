@@ -4512,7 +4512,7 @@ pub(super) fn delivered_for(
 /// same epoch counts too when the owner's name changed to another name of the same module
 /// ([`crate::module_identity::same_principal`]): a provider matches a route's owner exactly
 /// against the runs it sees, so routes must open under the name the owner uses now.
-pub(super) fn newer_scope(
+pub(crate) fn newer_scope(
     recorded: Option<&crate::management::SessionScope>,
     stamp: Option<&subc_protocol::scope::ScopeStamp>,
 ) -> Option<crate::management::SessionScope> {
