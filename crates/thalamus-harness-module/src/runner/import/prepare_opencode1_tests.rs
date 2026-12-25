@@ -93,14 +93,17 @@ fn rewrite(source: &Connection, to: &Path) {
     .unwrap();
     let mut messages = source
         .prepare(
-            // The answer with a summary is taken for the summary of what it answers.
+            // The answer with a summary is taken for the summary of what it answers. When it
+            // isn't completed, neither of the two is stored.
             "SELECT m.id, json_extract(m.data,'$.role'), m.time_created,
                 (SELECT json_extract(p.data,'$.text') FROM part p
                  WHERE p.message_id=COALESCE(s.id, m.id) AND json_extract(p.data,'$.type')='text'),
                 s.id IS NOT NULL
              FROM message m LEFT JOIN message s ON json_extract(s.data,'$.parentID')=m.id
                 AND json_extract(s.data,'$.summary')=1
-             WHERE json_extract(m.data,'$.summary') IS NOT 1 ORDER BY m.time_created, m.id",
+             WHERE json_extract(m.data,'$.summary') IS NOT 1
+                AND (s.id IS NULL OR json_extract(s.data,'$.time.completed') IS NOT NULL)
+             ORDER BY m.time_created, m.id",
         )
         .unwrap();
     let mut messages = messages.query([]).unwrap();
@@ -526,13 +529,21 @@ const MARKED: [&str; 2] = ["msg_ses_one_000000_a", "msg_ses_one_000002_a"];
 /// person had opened OpenCode 2 on the store or not.
 #[tokio::test(start_paused = true)]
 async fn prompts_that_a_plugin_had_marked_are_the_persons_again_everywhere() {
-    for converted in [false, true] {
+    let lost: [&[&str]; 4] = [&[], &MARKED[..1], &MARKED[1..], &MARKED];
+    for (converted, lost) in [false, true]
+        .into_iter()
+        .flat_map(|on| lost.map(|lost| (on, lost)))
+    {
         let (rig, conn) = Rig::marked_prompts();
+        // OpenCode 2 stores nothing at all of these.
+        for id in lost {
+            store::uncompleted(&conn, id);
+        }
         if converted {
             rig.convert_store(conn);
         }
         let listed = rig.listed();
-        assert_eq!(listed["title"], "user 0 of ses_one", "{converted}");
+        assert_eq!(listed["title"], "user 0 of ses_one", "{converted} {lost:?}");
 
         let id = rig.ready(CHAT).await;
         let mut install = request_of_install(CHAT);
@@ -556,7 +567,7 @@ async fn prompts_that_a_plugin_had_marked_are_the_persons_again_everywhere() {
                 (MARKED[1], "user"),
                 ("msg_ses_one_000002_b", "assistant"),
             ],
-            "{converted}"
+            "{converted} {lost:?}"
         );
         assert_eq!(
             posted[0],
@@ -576,7 +587,8 @@ async fn prompts_that_a_plugin_had_marked_are_the_persons_again_everywhere() {
             assert_eq!(message["numbers"], json!([{"part": 0, "number": 42 + at}]));
         }
         if converted {
-            assert_eq!(listed["message_count"], messages.len());
+            // The list doesn't look for the ones without a row.
+            assert_eq!(listed["message_count"], messages.len() - lost.len());
         }
     }
 }
@@ -588,8 +600,12 @@ async fn a_marked_prompt_that_changes_while_it_is_read_refuses_the_preparation()
         "UPDATE part SET time_updated=1000 WHERE message_id='msg_ses_one_000000_a'",
         "UPDATE message SET time_updated=1000 WHERE id='msg_ses_one_000000_a'",
         "DELETE FROM part WHERE message_id='msg_ses_one_000000_a'",
+        // This one has no row in OpenCode 2's table.
+        "UPDATE part SET data=json_set(data,'$.text','Other') WHERE message_id='msg_ses_one_000002_a'",
+        "DELETE FROM message WHERE id='msg_ses_one_000002_a'",
     ] {
         let (rig, conn) = Rig::marked_prompts();
+        store::uncompleted(&conn, MARKED[1]);
         rig.convert_store(conn);
         let location = rig.location.clone();
         let refusal = rig

@@ -322,6 +322,7 @@ impl Rig {
                 token_variable: PLUGIN_TOKEN.into(),
                 token_fd_variable: None,
                 withhold_token: false,
+                model_list: None,
             }),
             control: Some(ControlSpec {
                 username: "opencode".into(),
@@ -363,6 +364,7 @@ impl Rig {
                 token_variable: String::new(),
                 token_fd_variable: Some("THALAMUS_HOLDER_TOKEN_FD".into()),
                 withhold_token: true,
+                model_list: None,
             }),
             inventory: Some(thalamus_holder::process::InventorySpec {
                 path: self.root.join("inventory.json"),
