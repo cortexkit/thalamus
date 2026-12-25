@@ -214,7 +214,10 @@ async fn real_hosted_pi_adopts_carried_head_with_older_model_facts() {
         Some(old.clone())
     );
     #[cfg(target_os = "linux")]
-    crate::model_facts::assert_process_paths(first.pid, &old);
+    crate::model_facts::assert_process_paths(
+        first.pid,
+        &crate::model_facts::server::pi_paths(&old),
+    );
 
     assert!(thalamus_harness::process_identity::signal_process(&first, libc::SIGKILL).unwrap());
     until("a new Pi to attach", 60, &rig.stderr, || {
@@ -227,7 +230,10 @@ async fn real_hosted_pi_adopts_carried_head_with_older_model_facts() {
     assert_ne!(fresh.launch_digest, before.launch_digest);
     assert_eq!(held::read(&holders, &fresh), Some(new.clone()));
     #[cfg(target_os = "linux")]
-    crate::model_facts::assert_process_paths(fresh.host.unwrap().identity.pid, &new);
+    crate::model_facts::assert_process_paths(
+        fresh.host.unwrap().identity.pid,
+        &crate::model_facts::server::pi_paths(&new),
+    );
     hosted.shutdown().await;
 }
 
@@ -258,7 +264,10 @@ async fn real_hosted_pi_stays_stopped_while_its_model_catalog_is_withdrawn() {
     let first = before.host.as_ref().unwrap().identity.clone();
     assert_eq!(held::read(&holders, &before), Some(old.clone()));
     #[cfg(target_os = "linux")]
-    crate::model_facts::assert_process_paths(first.pid, &old);
+    crate::model_facts::assert_process_paths(
+        first.pid,
+        &crate::model_facts::server::pi_paths(&old),
+    );
 
     write_trust(&rig.data, &withdrawn());
     until(
@@ -283,7 +292,10 @@ async fn real_hosted_pi_stays_stopped_while_its_model_catalog_is_withdrawn() {
     let fresh = head_holder(&rig.data);
     assert_eq!(held::read(&holders, &fresh), Some(new.clone()));
     #[cfg(target_os = "linux")]
-    crate::model_facts::assert_process_paths(fresh.host.unwrap().identity.pid, &new);
+    crate::model_facts::assert_process_paths(
+        fresh.host.unwrap().identity.pid,
+        &crate::model_facts::server::pi_paths(&new),
+    );
     hosted.shutdown().await;
 }
 

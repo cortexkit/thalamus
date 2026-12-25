@@ -429,6 +429,15 @@ impl Chat {
                 ] {
                     tx.execute(sql, params![reference, lineage])?;
                 }
+                // The finished runs come first: a row that names a run is refused without it.
+                tx.execute(
+                    "INSERT INTO harness_runner_run(session_ref,run_id,seq,record,summary)
+                     SELECT ?1,run,round+100,
+                         json_set(record,'$.run_id',run,'$.send_id',run,'$.state','completed','$.ended_at',n),
+                         json_set(summary,'$.run_id',run,'$.send_id',run,'$.state','completed','$.ended_at',n)
+                     FROM seed,harness_runner_run r WHERE r.session_ref=?1 AND r.run_id=?2 AND pos=0 AND run<>?2",
+                    params![reference, run],
+                )?;
                 // A record of every call, under its run and under its durable key. Most
                 // results are in the journal, so only the call's tombstone is left.
                 for sql in [
@@ -457,11 +466,6 @@ impl Chat {
                 }
                 // Each finished run has its send, its delivery and its prompt's owner.
                 for sql in [
-                    "INSERT INTO harness_runner_run(session_ref,run_id,seq,record,summary)
-                     SELECT ?1,run,round+100,
-                         json_set(record,'$.run_id',run,'$.send_id',run,'$.state','completed','$.ended_at',n),
-                         json_set(summary,'$.run_id',run,'$.send_id',run,'$.state','completed','$.ended_at',n)
-                     FROM seed,harness_runner_run r WHERE r.session_ref=?1 AND r.run_id=?2 AND pos=0 AND run<>?2",
                     "INSERT INTO harness_delivery
                      SELECT 'delivery-'||run,d.session,d.state,
                          json_set(d.receipt,'$.request.delivery_id','delivery-'||run,'$.host_metadata.message_id',mid),

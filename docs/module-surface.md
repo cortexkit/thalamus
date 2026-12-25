@@ -22,7 +22,9 @@ successful reply is `{"result": ...}`; a refusal is an error frame whose body is
 | `ck-thalamus-harness doctor manifest` | Print the diagnostics manifest used by `ck doctor`. |
 | `ck-thalamus-harness model-facts render --catalog <dir> --base <file> --out <dir> [--diff]` | Render the [model facts and OpenCode model list](model-facts.md) from saved catalog replies, without starting hosts or contacting Fusiform. |
 | `ck-thalamus-harness --help`, `-h` | Print usage and exit. |
-| `ck-thalamus-harness restore-install <restored-db> [--into <dir>] [--from-backup or --rollback-snapshot]` | Place a restored copy over the stopped module's store. Use `--from-backup` for an Engram restore or `--rollback-snapshot` for a local rollback copy. One is required when the copy contains sessions marked `backup: false`. See [the module README](../crates/thalamus-harness-module/README.md#operator-placing-a-restored-store). |
+| `ck-thalamus-harness restore <folder> [--check] [--json] [--replace] [--into <dir>]` | Take the backup that Engram restored to `<folder>` into use, with the module stopped: the store, the removals journal, the closed messages and the payer store, all of them or none. Also on a computer whose module has made an empty store of its own. If that store has chats, the command refuses with `live-store-has-chats`; with `--replace` they are set aside in an undo folder and are gone from this computer until `--undo`. `--check` only says whether it would work, how many chats come back and how many are here. `--json` prints the answer as one object on the last line. Afterwards nothing that waited or ran in the backup runs a second time. See [the module README](../crates/thalamus-harness-module/README.md#a-whole-backup). |
+| `ck-thalamus-harness restore --undo <undo folder> [--json] [--into <dir>]` | Put the files of an undo folder back in place, with the module stopped. What is there now moves to an undo folder of its own. |
+| `ck-thalamus-harness restore-install <restored-db> [--into <dir>] [--from-backup or --rollback-snapshot]` | Place one restored store file over the stopped module's store. For a whole backup use `restore`. Use `--from-backup` for a file from an Engram restore or `--rollback-snapshot` for a local rollback copy. One is required when the copy contains sessions marked `backup: false`. See [the module README](../crates/thalamus-harness-module/README.md#operator-placing-a-restored-store). |
 | `ck-thalamus-harness session-rows --holder <holder-record> --session <id> [--head]` | Refused: holder secrets live in the module's private vault space, which an offline command cannot read. Use the saved-rows source with rows from a private copy of the server's store instead. |
 | `ck-thalamus-harness session-rows --harness pi --file <journal> --session <id> [--head]` | Read a Pi session journal, read-only, and print its active branch as JSON lines `{"mid", "entry", "pi"}`. With `--head`, print the newest entry and the branch's latest model with its provider rules; a journal holds no context window. |
 | `ck-thalamus-harness session-rows --rows <rows.jsonl> [--head --holder <holder-record> --model <provider>/<id> --directory <folder>]` | Read a moved OpenCode 2 session's input JSONL one row at a time, oldest first. Validate and collect all projected rows before printing; no server is contacted. The `--head` mode is refused too: its live model-limits lookup needs the holder's vault-only secret. |
@@ -492,7 +494,8 @@ The store's folder, which the daemon's storage descriptor names; by default
 |---|---|
 | `store.db` | The store, at the path the daemon's descriptor names. |
 | `store.high-water`, `removals/` | Restore detection and the removals journal; see [data model](data-model.md). |
-| `closed-history/` | The encrypted old messages of chats that changed their harness, copied after `store.db` into every backup, all but its `leases/`, which belong to this computer. `restore-install --from-backup` places it together with the store. A backup of an older version doesn't have it: the store is placed alone, and a chat whose sealed part is missing refuses those messages with `sealed_part_unreadable`. The key is in the vault and comes back with the vault's own backup. |
+| `closed-history/` | The encrypted old messages of chats that changed their harness, copied after `store.db` into every backup, all but its `leases/`, which belong to this computer. `restore` and `restore-install --from-backup` place it together with the store. A backup of an older version doesn't have it: the store is placed alone, and a chat whose sealed part is missing refuses those messages with `sealed_part_unreadable`. The key is in the vault and comes back with the vault's own backup. |
+| `closed-history-arriving/` | The sealed parts of chats that are moving here from another computer, in a folder for each move, until `agent_data.activate` puts them into `closed-history/`. A move that ends or is refused deletes its folder, and a start deletes the ones that no move owns. No backup holds it. |
 | `engram-catalog.json` | What Engram backs up: `store.db`, `payer/payer.db`, `removals/` and `closed-history/`. |
 | `harness-sign-ins.json` | For `ck doctor`: whether the vault holds a login that Claude Code, Antigravity or OpenCode would run on; see [data model](data-model.md#7-which-programs-the-sign-ins-need). |
 | `login-path.json` | The folders of the `PATH` that the person has in their terminal; see [programs that only the terminal finds](#programs-that-only-the-persons-terminal-finds). |
@@ -519,6 +522,21 @@ The store's folder, which the daemon's storage descriptor names; by default
 | `hosted-heads-processes/` | Process records of running hosted heads. |
 | `hosts/pi/` | The person's own Pi as CortexKit runs it ([§3.5](#35-a-persons-own-pi)): `set-up.json`, a folder `own-<version>-<digest>` per copy and `sign-ins-<revision>-<digest>` per set of sign-in plugins. Absent until something needs Pi. |
 | `pi-extension-<commit>/` | The Pi extension placed for a build, named by the first nine hex digits of its commit. |
+
+#### Saved tool outputs
+
+The whole text of a tool result that was cut lies beside the module's own folder, in
+`<data home>/cortexkit/tool-outputs/thalamus-harness/<session folder>/<file>`. Both names are
+digests: the folder's of the harness and session that the call's tool route carries, the
+file's of the call's key. The same call again replaces its own file. Folders are 0700 and
+files 0600; on Windows only the person's account can open them.
+
+A file isn't encrypted, because the tool that reads it can't decrypt it, also when the
+deployment keeps sealed history. It is no store: the backup catalog doesn't name it, and no
+move carries it. The module removes a file after seven days, and the oldest ones earlier when
+its folder is over 200,000,000 bytes. It looks at its start and after each file it writes. A
+session's folder goes when the session's rows are erased. If that fails, the module logs a
+warning, and the files go by their age.
 
 After an `agent-data/v1` move, a received OpenCode 2 session's item in the shared
 store's `sessions` array has the optional `imported_through_seq`: the largest native
@@ -903,10 +921,10 @@ Request: `{"method":"diagnostics.findings","params":{"window_ms":21600000}}`. `w
 may be omitted or null (six hours) and must be from 1 to 604,800,000. A value out of range
 and an unknown parameter are refused `invalid_request`.
 
-The caller needs a route from a reserved module whose stamp is owned by prefrontal with
-`owner_authorized: true`, and which is either a flow's (a `flow_id`, with or without an
-agent) or an agent's own (a head scope with an `agent_id` and no `run_id`). Workers, runs,
-and routes without a stamp are refused `caller_forbidden`.
+The caller needs a route from a reserved module whose stamp says `owner_authorized: true`.
+It is either a flow's (a `flow_id`, with or without an agent, whichever module owns the
+scope) or an agent's own (a head scope of prefrontal with an `agent_id` and no `run_id`).
+Workers, runs, and routes without a stamp are refused `caller_forbidden`.
 
 | `check` | `key` | Reported while | `severity` |
 |---|---|---|---|

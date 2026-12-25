@@ -19,14 +19,15 @@ use std::sync::{Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use thalamus_harness_archive::{
-    normalize, ArchiveError, ClosedMessage, SealedPart, SealedThrough, Writer,
+    normalize, part_address, ArchiveError, ClosedMessage, SealedPart, SealedThrough, Writer,
 };
 
 #[cfg(test)]
 pub(super) mod tests;
 
-use super::files::{blocking, ClosedFiles};
+use super::files::{blocking, part_name, ClosedFiles};
 use super::{closed_message_digest, message_size, ClosedBase, ClosedHistory};
+use crate::agent_data::parts::hold::Turn;
 use crate::runner::store::closed_parts::ClosedPart;
 use crate::runner::{Refusal, Runner};
 use cortexkit_role_llm_runner::errors::sealed_part_reasons as reasons;
@@ -330,6 +331,10 @@ impl Runner {
         };
         for part in parts {
             let _writing = self.seals.writing.lock().await;
+            // The files of a part that a move takes or brings are looked at again after it.
+            let Some(_turn) = self.part_turn(&part) else {
+                continue;
+            };
             let collected = match files.collect(&part, now).await {
                 Ok(next) => self
                     .store
@@ -356,7 +361,7 @@ impl Runner {
         let _ = self.closed_files.set(files);
     }
 
-    pub(in crate::runner) fn closed_files(&self) -> Option<&ClosedFiles> {
+    pub(crate) fn closed_files(&self) -> Option<&ClosedFiles> {
         self.closed_files.get()
     }
 
@@ -367,6 +372,12 @@ impl Runner {
         }
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(collector(self.self_ref.clone()));
+            let runner = self.self_ref.clone();
+            runtime.spawn(async move {
+                if let Some(runner) = runner.upgrade() {
+                    runner.sweep_arriving().await;
+                }
+            });
         }
         match self.store.sealing_sessions() {
             Ok(sessions) => {
@@ -378,6 +389,13 @@ impl Runner {
                 tracing::warn!(target: "closed", %error, "the chats to seal couldn't be listed; each is sealed when its next view applies");
             }
         }
+    }
+
+    /// The right to change the files of part `name`. `None` while a move to or from another
+    /// computer needs them as they are.
+    fn part_turn(&self, name: &str) -> Option<Turn> {
+        let address = part_address(&part_name(name)).ok()?;
+        self.store.cuts.parts.enter(&address)
     }
 
     /// Seal `reference` up to its border, soon. `hurried` is for a change of harness that waits
@@ -488,6 +506,9 @@ impl Runner {
         }
         tracing::warn!(target: "closed", session = reference, part = name, %why,
             "a chat's sealed files are written again from the start");
+        let Some(_turn) = self.part_turn(&name) else {
+            return false;
+        };
         if let Err(error) = files.remove(&name).await {
             tracing::warn!(target: "closed", session = reference, %error, "a part's files couldn't be deleted");
             return false;
@@ -563,6 +584,8 @@ impl Runner {
         }
         let started = Instant::now();
         let from = end(&part);
+        // Taken before the writer, so that a move finds the files at rest once it is given back.
+        let turn = self.part_turn(&part.part).ok_or(Stop::Held)?;
         let mut writer = files
             .writer(&part.part, part.first, part.tag_before)
             .await?;
@@ -577,9 +600,10 @@ impl Runner {
                     None => (from, self.step_end(&history, from, border).await?),
                 };
                 writer = self
-                    .write_step(reference, &history, writer, first, last, &mut digests)
+                    .write_step(&turn, &history, writer, (first, last), &mut digests)
                     .await?;
             }
+            go_on(&turn)?;
             let (kept, sealed) = blocking(move || async move {
                 let sealed = match writer.pending_step() {
                     Some(_) => writer.seal(crate::now().0).await?,
@@ -589,7 +613,7 @@ impl Runner {
             })
             .await?;
             writer = kept;
-            self.compare(files, &history, &sealed, from, digests)
+            self.compare(&turn, files, &history, (&sealed, from), digests)
                 .await?;
             history.current(self)?;
             let moved = self
@@ -804,11 +828,10 @@ impl Runner {
     /// `digests` gets the digest of each one as the harness has it.
     async fn write_step(
         &self,
-        reference: &str,
+        turn: &Turn,
         history: &ClosedHistory,
         mut writer: Writer,
-        first: u64,
-        last: u64,
+        (first, last): (u64, u64),
         digests: &mut HashMap<u64, String>,
     ) -> Result<Writer, Stop> {
         let Some(mids) = history.mids(self, first, last)? else {
@@ -827,8 +850,11 @@ impl Runner {
         let mut base = None;
         while writer.next_ordinal() <= last {
             let at = writer.next_ordinal();
-            let (messages, next) = self.read_to(history, (at, last), WRITE_BYTES, base).await?;
+            let (messages, next) = self
+                .read_to(turn, history, (at, last), WRITE_BYTES, base)
+                .await?;
             base = next;
+            go_on(turn)?;
             let started = Instant::now();
             let (kept, written) = blocking(move || async move {
                 let messages = messages
@@ -846,7 +872,7 @@ impl Runner {
             writer = kept;
             digests.extend(written);
             self.seals.progress.notify_waiters();
-            self.rest(reference, started.elapsed()).await;
+            self.rest(turn, &history.reference, started.elapsed()).await;
         }
         Ok(writer)
     }
@@ -856,6 +882,7 @@ impl Runner {
     /// on. The checkpoint for the message after them is answered too.
     async fn read_to(
         &self,
+        turn: &Turn,
         history: &ClosedHistory,
         (at, last): (u64, u64),
         bytes: usize,
@@ -869,7 +896,7 @@ impl Runner {
             if next > last {
                 return Ok((messages, base));
             }
-            self.wait_for_turn(reference).await?;
+            self.wait_for_turn(turn, reference).await?;
             let started = Instant::now();
             let room = usize::try_from(last - next + 1).unwrap_or(PAGE).min(PAGE);
             let page = self
@@ -892,7 +919,7 @@ impl Runner {
             messages.extend(page.messages);
             base = page.next;
             self.seals.progress.notify_waiters();
-            self.rest(reference, started.elapsed()).await;
+            self.rest(turn, reference, started.elapsed()).await;
         };
         // They can end between a call and its result. The last message that carries no result
         // starts a turn that may go on, so it goes with the next write.
@@ -915,15 +942,16 @@ impl Runner {
     /// Read messages `from` to the end of `sealed` back and compare each with the harness's.
     async fn compare(
         &self,
+        turn: &Turn,
         files: &ClosedFiles,
         history: &ClosedHistory,
-        sealed: &SealedPart,
-        from: u64,
+        (sealed, from): (&SealedPart, u64),
         mut digests: HashMap<u64, String>,
     ) -> Result<(), Stop> {
         let reader = files.reader(sealed).await?;
         let mut at = from;
         while at <= sealed.through.ordinal {
+            go_on(turn)?;
             let started = Instant::now();
             let source = reader.clone();
             let stored = blocking(move || async move { source.page(at, PAGE).await }).await;
@@ -956,13 +984,14 @@ impl Runner {
                 }
                 at += 1;
             }
-            self.rest(&history.reference, started.elapsed()).await;
+            self.rest(turn, &history.reference, started.elapsed()).await;
         }
         Ok(())
     }
 
     /// Wait while the chat runs a turn, unless its change of harness waits for the job.
-    async fn wait_for_turn(&self, reference: &str) -> Result<(), Stop> {
+    async fn wait_for_turn(&self, turn: &Turn, reference: &str) -> Result<(), Stop> {
+        go_on(turn)?;
         while !self.seals.hurried(reference) {
             if self.seals.other_hurried(reference) {
                 return Err(Stop::Yield);
@@ -971,14 +1000,29 @@ impl Runner {
                 break;
             }
             tokio::time::sleep(TURN).await;
+            go_on(turn)?;
         }
         Ok(())
     }
 
-    async fn rest(&self, reference: &str, worked: Duration) {
+    async fn rest(&self, turn: &Turn, reference: &str, worked: Duration) {
         if !self.seals.hurried(reference) {
-            tokio::time::sleep((worked * REST).min(LONGEST_REST)).await;
+            let rest = tokio::time::sleep((worked * REST).min(LONGEST_REST));
+            tokio::select! {
+                () = rest => {}
+                () = turn.wanted() => {}
+            }
         }
+    }
+}
+
+/// Stop when a move waits for the part's files. What is written so far stays: the next step
+/// goes on from there.
+fn go_on(turn: &Turn) -> Result<(), Stop> {
+    if turn.is_wanted() {
+        Err(Stop::Held)
+    } else {
+        Ok(())
     }
 }
 
