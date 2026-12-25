@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+use thalamus_harness::ledger::delivery_text_sha256;
 
 fn sent(id: &str, text: &str) -> SendFacts {
     SendFacts {

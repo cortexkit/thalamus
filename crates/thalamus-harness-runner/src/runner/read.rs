@@ -2065,9 +2065,9 @@ impl Runner {
                 && gemini_body(&message)
                 && store::entry_codec::clean_gemini_answer(&mut message);
             // A Pi photo message shows its sender's words without the image notes Pi added
-            // for the model, told apart by the text its delivery handed Pi. Blocks and
-            // descriptors reads identify parts by the digests taken at intake, so they
-            // serve the message as stored.
+            // for the model, told apart by the digest of the text its delivery handed Pi.
+            // Blocks and descriptors reads identify parts by the digests taken at intake, so
+            // they serve the message as stored.
             let shown = match media {
                 MediaMode::Inline | MediaMode::MediaRefs
                     if session.harness == crate::runner::host::PI =>
@@ -2076,7 +2076,7 @@ impl Runner {
                         self.store
                             .snapshot(session_ref, |tx| tx.message_send_facts(&row.id))
                             .ok()
-                            .and_then(|facts| facts.sent_text())
+                            .and_then(|facts| facts.sent_text_sha256())
                     })
                 }
                 _ => None,

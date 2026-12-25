@@ -5,6 +5,7 @@ use crate::sqlite_integer::{optional_sql_i64, read_optional_u64, read_u64, read_
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use thalamus_harness::ledger::delivery_text_sha256;
 
 type LiveRunRows = Vec<(String, String)>;
 
@@ -317,13 +318,11 @@ impl SendFacts {
         self
     }
 
-    /// The text handed to the host, as far as it is still known. A scrubbed receipt keeps
-    /// only the text's digest, which still tells a send without words.
-    pub(crate) fn sent_text(&self) -> Option<String> {
-        self.text.clone().or_else(|| {
-            let empty = thalamus_harness::ledger::delivery_text_sha256("");
-            (self.text_sha256.as_ref() == Some(&empty)).then(String::new)
-        })
+    /// The digest of the text handed to the host: the recorded one, or on a receipt that still
+    /// has its text the digest of that. A scrubbed receipt's text is empty.
+    pub(crate) fn sent_text_sha256(&self) -> Option<String> {
+        let recorded = self.text_sha256.clone();
+        recorded.or_else(|| self.text.as_deref().map(delivery_text_sha256))
     }
 
     pub(crate) fn from_delivery(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
@@ -2117,4 +2116,47 @@ pub(crate) fn live_call_run_open() -> String {
         "NOT EXISTS(SELECT 1 FROM harness_runner_run r WHERE r.session_ref=l.session_ref
          AND r.run_id=l.run_id AND json_extract(r.summary,'$.state') IN ({ENDED_RUN_STATES}))"
     )
+}
+
+#[cfg(test)]
+mod sent_text_tests {
+    use super::*;
+    use crate::runner::stand_in::{fixture, owner};
+
+    /// What tells Pi's image notes from the sender's words in a read has to work for good, and
+    /// a landed text is erased within seconds.
+    #[tokio::test]
+    async fn the_digest_of_a_sent_text_is_known_after_the_text_is_erased() {
+        let f = fixture();
+        let send = crate::runner::tests::send("Look at this.", "first");
+        f.call(&owner(), "session.send", send).await.unwrap();
+        let reference = owner().session_ref().unwrap();
+        f.handover_finished(&reference).await;
+        f.host.answer(&f.host.only(), "done");
+        f.observe(&reference).await;
+        let facts = || {
+            let mids: Vec<String> = f
+                .store
+                .with_read(|conn| {
+                    conn.prepare(
+                        "SELECT json_extract(receipt,'$.host_metadata.message_id') FROM harness_delivery",
+                    )?
+                    .query_map([], |row| row.get(0))?
+                    .collect()
+                })
+                .unwrap();
+            let [mid] = mids.as_slice() else {
+                panic!("{mids:?}");
+            };
+            let store = &f.runner.store;
+            store
+                .snapshot(&reference, |tx| tx.message_send_facts(mid))
+                .unwrap()
+        };
+        let sent = Some(delivery_text_sha256("Look at this."));
+        assert_eq!(facts().sent_text_sha256(), sent);
+        assert_eq!(f.runner.store.scrub_landed_receipt_text().unwrap(), 1);
+        assert_eq!(facts().text.as_deref(), Some(""), "the text is erased");
+        assert_eq!(facts().sent_text_sha256(), sent);
+    }
 }
