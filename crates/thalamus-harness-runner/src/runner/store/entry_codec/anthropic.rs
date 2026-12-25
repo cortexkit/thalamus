@@ -251,6 +251,18 @@ impl EntryCodec for Anthropic {
             .collect()
     }
 
+    /// The calls that a user message's `tool_result` blocks answer.
+    fn held_results<'a>(&self, value: &'a Value) -> super::HeldResults<'a> {
+        super::HeldResults {
+            calls: self
+                .result_parts(value)
+                .into_iter()
+                .map(|result| result.tool_call_id)
+                .collect(),
+            own: false,
+        }
+    }
+
     fn exposed(&self, value: &Value, _tag_rendered: bool) -> Value {
         value.clone()
     }

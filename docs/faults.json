@@ -1,0 +1,18 @@
+[
+ {
+  "name": "empty-event-on-the-wire",
+  "file": "crates/thalamus-harness-runner/src/runner/subscribe.rs",
+  "pkg": "thalamus-harness-runner",
+  "tests": "tests_pre_user_replace",
+  "from": "if let Some(event) = event.get_mut(\"event\").filter(|_| changed_messages) {",
+  "to": "if let Some(event) = Some(&mut event[\"event\"]).filter(|_| changed_messages) {"
+ },
+ {
+  "name": "old-deletion-check-stays-2",
+  "file": "crates/thalamus-harness-runner/src/runner/agent_data.rs",
+  "pkg": "thalamus-harness-runner",
+  "tests": "bring_back",
+  "from": "            \"DELETE FROM harness_runner_stream_discard WHERE session_ref=?1\",\n            [key],\n        )?;\n        Ok(())",
+  "to": "            \"DELETE FROM harness_runner_stream_discard WHERE session_ref=?1 AND 0\",\n            [key],\n        )?;\n        Ok(())"
+ }
+]

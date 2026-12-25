@@ -176,7 +176,7 @@ fn is_answer_text(part: &Value) -> bool {
 /// Observe usage before emitting each event. The observer is dropped on EOF, stream
 /// error, or reader cancellation, even if the agent never polls the response body. The agent
 /// reads the prompt tokens of `told`; the observer sees the upstream's own counts. A reply ends where the model makes up the next
-/// message ([`AnswerText`]), and `cut` is told so.
+/// message ([`AnswerText`]). `on_early_end` is told of that, and of a reply that broke off.
 ///
 /// The agent throws away a reply that Google ended at its output limit, and asks again. With
 /// `keeps_cut`, a reply that says something reaches it as one that ended normally, so it keeps
@@ -187,22 +187,25 @@ pub(super) fn relay(
     told: Told,
     keeps_cut: bool,
     observe: impl FnMut(&Value, bool) + Send + 'static,
-    on_cut: impl Fn() + Send + 'static,
+    on_early_end: impl Fn(EarlyEnd) + Send + 'static,
 ) -> Body {
     let lines = Lines::new(body);
-    let state = Some((lines, observe, on_cut, AnswerText::new()));
+    let state = Some((lines, observe, on_early_end, AnswerText::new()));
     let frames = futures_util::stream::unfold(state, move |state| async move {
-        let (mut lines, mut observe, on_cut, mut text) = state?;
+        let (mut lines, mut observe, on_early_end, mut text) = state?;
         loop {
             let mut response = match next_response(&mut lines).await {
                 Ok(response) => response,
-                Err(error) => return Some((Err(error), None)),
+                Err(error) => {
+                    on_early_end(EarlyEnd::BrokeOff(&error));
+                    return Some((Err(error), None));
+                }
             };
             let finish = finishes(&response);
             let (sends, cut) = text.pass(&mut response, finish);
             observe(&response, finish || cut);
             if cut {
-                on_cut();
+                on_early_end(EarlyEnd::MadeUpMessage);
             }
             if !sends {
                 continue;
@@ -214,11 +217,20 @@ pub(super) fn relay(
             let mut event = b"data: ".to_vec();
             serde_json::to_writer(&mut event, &response).expect("a JSON value writes to Vec");
             event.extend_from_slice(b"\n\n");
-            let next = (!finish && !cut).then_some((lines, observe, on_cut, text));
+            let next = (!finish && !cut).then_some((lines, observe, on_early_end, text));
             return Some((Ok(Frame::data(Bytes::from(event))), next));
         }
     });
     StreamBody::new(frames).boxed_unsync()
+}
+
+/// Why a reply reaches the agent only in part.
+pub(super) enum EarlyEnd<'a> {
+    /// The model went on with a made-up message from the other side.
+    MadeUpMessage,
+    /// The connection or Google's own words ended it. The agent throws away what came, and asks
+    /// again.
+    BrokeOff(&'a BoxError),
 }
 
 fn finishes(response: &Value) -> bool {
@@ -259,11 +271,16 @@ async fn next_response(lines: &mut Lines) -> Result<Value, BoxError> {
             continue;
         }
         let mut envelope: Value = serde_json::from_slice(data)?;
-        return envelope
-            .get_mut("response")
-            .filter(|value| value.is_object())
-            .map(Value::take)
-            .ok_or_else(|| io::Error::other("the SSE envelope has no response object").into());
+        if let Some(response) = envelope.get_mut("response").filter(|v| v.is_object()) {
+            return Ok(response.take());
+        }
+        // Google can also say in the middle of a reply that it can't go on.
+        let error = &envelope["error"];
+        return Err(io::Error::other(format!(
+            "the SSE envelope has no response object; its error is {} {}",
+            error["code"], error["status"]
+        ))
+        .into());
     }
     Err(io::Error::new(
         io::ErrorKind::UnexpectedEof,
@@ -343,7 +360,7 @@ mod answer_tests {
             Told::AsCounted,
             true,
             move |_, finish| *done.lock().unwrap() |= finish,
-            move || *told.lock().unwrap() += 1,
+            move |_| *told.lock().unwrap() += 1,
         );
         let read = body.collect().await.unwrap().to_bytes();
         let (mut parts, mut reason) = (Vec::<Value>::new(), Value::Null);
@@ -465,9 +482,43 @@ mod answer_tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let told = seen.clone();
         let observe = move |event: &Value, _| told.lock().unwrap().push(event.clone());
-        let relayed = relay(body, Told::AsCounted, true, observe, || ());
+        let relayed = relay(body, Told::AsCounted, true, observe, |_| ());
         relayed.collect().await.unwrap();
         assert_eq!(*seen.lock().unwrap(), [sent]);
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_breaks_off_fails_and_says_why() {
+        let begun = json!({"response": event(json!([{"thought": true, "text": "Hm."}]), None)});
+        let refused = json!({"error": {"code": 503, "status": "UNAVAILABLE", "message": "m"}});
+        for (then, why) in [
+            (String::new(), "the upstream ended without a finish reason"),
+            (
+                format!("data: {refused}\n\n"),
+                "the SSE envelope has no response object; its error is 503 \"UNAVAILABLE\"",
+            ),
+        ] {
+            let sent = format!("data: {begun}\n\n{then}");
+            let body = http_body_util::Full::new(Bytes::from(sent))
+                .map_err(|never| match never {})
+                .boxed_unsync();
+            let told = Arc::new(Mutex::new(Vec::new()));
+            let ends = told.clone();
+            let relayed = relay(
+                body,
+                Told::AsCounted,
+                true,
+                |_, _| (),
+                move |end| {
+                    let EarlyEnd::BrokeOff(error) = end else {
+                        panic!("nothing was made up");
+                    };
+                    ends.lock().unwrap().push(error.to_string());
+                },
+            );
+            assert!(relayed.collect().await.is_err());
+            assert_eq!(*told.lock().unwrap(), [why]);
+        }
     }
 
     #[test]

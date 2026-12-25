@@ -32,6 +32,10 @@ pub struct MovedMessage {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Beside {
     pub facts: EntryFacts,
+    /// The modules that changed the message before it was first stored. It stands here and not
+    /// in `facts`, which decode only as a whole: a build from before it would refuse the row.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_by: Vec<String>,
     /// The calls that never ran because their arguments arrived incomplete. The contract's facts
     /// have no member for this reason, which a read gives beside the call's times.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
