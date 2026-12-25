@@ -118,11 +118,6 @@ const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
         "a plan change reaches these agents without a new process, on Claude Code a run later",
     ),
     (
-        "saved_output",
-        "OPCA",
-        "the runner doesn't save the whole text of a cut result yet",
-    ),
-    (
         "service_tier",
         "CA",
         "the sign-ins that these agents use here offer none",

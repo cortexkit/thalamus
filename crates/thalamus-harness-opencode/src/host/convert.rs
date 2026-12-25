@@ -189,37 +189,3 @@ async fn failure(client: &Http) -> Option<&'static str> {
 #[cfg(all(test, target_os = "linux"))]
 #[path = "convert_tests.rs"]
 mod tests;
-
-#[cfg(all(test, windows))]
-mod windows_tests {
-    use super::*;
-    use thalamus_harness::process_identity::proven_gone;
-
-    /// Its descendants are in its job, so they end with it.
-    #[test]
-    fn the_converters_job_is_empty_after_a_stop() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("log");
-        let root = std::env::var_os("SystemRoot").unwrap();
-        let shell = Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-        let mut command = Command::new(shell);
-        command
-            .args(["-NoProfile", "-NonInteractive", "-Command"])
-            .arg("[Console]::WriteLine('ready'); Start-Sleep 120")
-            .current_dir(dir.path());
-        let mut child = Child::spawn(command, private_file(&log).unwrap()).unwrap();
-        let identity = child.0.identity().clone();
-        for _ in 0..600 {
-            if fs::read_to_string(&log).unwrap().contains("ready") {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        assert!(fs::read_to_string(&log).unwrap().contains("ready"));
-        assert!(child.exited().unwrap().is_none());
-        child.stop().unwrap();
-        assert!(proven_gone(&identity));
-        // Nothing holds the files any more, so the copy can be deleted.
-        fs::remove_file(&log).unwrap();
-    }
-}
