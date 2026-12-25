@@ -167,7 +167,15 @@ pub fn open(store: Arc<SqliteStore>, path: &Path) -> Result<Arc<HighWater>, crat
         &store,
         &thalamus_high_water::Config::new(crate::MODULE_ID, path, FAMILIES),
     )?
-    .finish(store, repair)?;
+    .finish(store.clone(), repair)?;
+    // Moves' fences last only as long as the store is open. An offline command that writes to
+    // the store opens it here and never opens a runner, which sets them up too.
+    store.with_conn_fenced(|tx| {
+        if exists(tx, "runner_move_freeze")? {
+            crate::agent_data::fences::restore(tx)?;
+        }
+        Ok(())
+    })?;
     if handle.report().is_warning() {
         tracing::warn!(target: "high_water", path = %path.display(), report = ?handle.report(), "store high-water repaired or anomalous");
     }

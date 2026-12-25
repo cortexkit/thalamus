@@ -4,9 +4,12 @@ pub(super) mod admission;
 pub mod app;
 pub mod install;
 pub mod list;
+mod marked_message;
 #[cfg(test)]
 mod opencode1_store;
 pub mod store;
 pub mod view;
 
+#[cfg(any(test, feature = "test-seams"))]
+pub use marked_message::ordinary_for_test;
 pub use store::{MIGRATIONS, PREPARE_MIGRATIONS};

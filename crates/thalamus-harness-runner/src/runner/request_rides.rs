@@ -857,7 +857,6 @@ impl Runner {
             r.lineage == session.lineage && matches!(r.state.as_str(), "active" | "pending")
         });
         let mut changed = Vec::new();
-        let mut landed = Vec::new();
         for (index, mode) in waiting {
             let mut send = sends[index].clone();
             let running = carrying.map_or_else(Default::default, super::temperature::Terms::of);
@@ -888,14 +887,11 @@ impl Runner {
             ordered.tool_result = Some(landing);
             send.delivery = mode.as_str().into();
             // The receipt names the carrying call by the key the call is served under.
-            let mut delivered = Delivered::new(delivered_as::STEP)
-                .with_ref(&call_key)
-                .with_call_key(&served.key);
+            let mut delivered = Delivered::new(delivered_as::STEP).with_call_key(&served.key);
             if let Some(carrier) = &served.carrier {
                 delivered = delivered.with_call_carrier(carrier);
             }
-            send.delivered = Some(delivered.clone());
-            landed.push(json!({"event": "delivered", "send_id": send.send_id, "as": delivered.r#as, "ref": delivered.r#ref}));
+            send.delivered = Some(delivered);
             changed.push(send);
         }
         if changed.is_empty() {
@@ -945,9 +941,12 @@ impl Runner {
         // message of its own, so nothing is added to the transcript.
         self.store.write(session_ref, |tx| {
             tx.put_session(&*session, now)?;
+            if let Some((result, _)) = &result_at {
+                tx.name_stored_result(&session.lineage, result, &mut changed)?;
+            }
             tx.put_ride_sends(carrying.map(|run| run.run_id.as_str()), &mut changed)?;
-            for delivered in landed {
-                tx.event(delivered);
+            for send in &changed {
+                tx.event(super::notices::receipt_event(send));
             }
             for notice in notices {
                 tx.event(notice);

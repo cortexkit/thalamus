@@ -12,6 +12,7 @@ import sys
 
 CASE = r"[A-Za-z_][A-Za-z_0-9]*"
 PACKET = "KIT_SHARD_EVIDENCE "
+HOSTS = ("opencode2", "claude-code", "pi")
 OUTCOMES = ("PASS", "FAIL", "SKIP", "N/A")
 # Cases that replace the module with a crash on purpose (`RestartMode::Crash`, in
 # tests/support/plan_mid_run.rs), so the daemon logs one abnormal exit each run.
@@ -37,18 +38,26 @@ def split_cases(names, shards):
     return [names[index::shards] for index in range(shards)]
 
 
-def known_gaps(text):
+def known_gaps(text, host="opencode2"):
+    """The known gaps of a run on `host`. A name written `<host>:<case>` counts for that
+    host alone."""
     gaps = {}
+    seen = set()
     for number, line in enumerate(text.splitlines(), 1):
         name, separator, reason = line.partition("#")
         name = name.strip()
         if not name:
             continue
-        if not re.fullmatch(CASE, name) or not separator or not reason.strip():
-            raise ValueError(f"known gaps line {number}: expected case # reason")
-        if name in gaps:
+        only, _, case = name.rpartition(":")
+        if (only not in ("", *HOSTS) or not re.fullmatch(CASE, case)
+                or not separator or not reason.strip()):
+            raise ValueError(f"known gaps line {number}: expected [host:]case # reason")
+        if {name, case} & seen or (not only and any(
+                f"{other}:{case}" in seen for other in HOSTS)):
             raise ValueError(f"duplicate known gap: {name}")
-        gaps[name] = reason.strip()
+        seen.add(name)
+        if only in ("", host):
+            gaps[case] = reason.strip()
     return gaps
 
 
@@ -258,7 +267,9 @@ def main():
             shard["job_exit"] = int((root / f"shard-{index}.exit").read_text())
             shards.append(shard)
         summaries, errors = decide(plan["cases"], plan["shards"],
-                                   known_gaps(Path(gaps_path).read_text()), shards, sha)
+                                   known_gaps(Path(gaps_path).read_text(),
+                                              os.environ.get("KIT_HOST") or "opencode2"),
+                                   shards, sha)
         print("\n".join(summaries))
         if errors:
             print("\n".join("ERROR: " + error for error in errors))

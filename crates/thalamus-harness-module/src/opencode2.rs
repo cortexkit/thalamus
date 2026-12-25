@@ -74,6 +74,8 @@ mod fork;
 pub(crate) mod held;
 mod idle;
 pub(crate) mod installed;
+#[cfg(all(test, unix))]
+mod proxy_tests;
 pub(crate) mod runner_hosts;
 mod servers;
 mod tool_step;
@@ -1388,7 +1390,7 @@ impl Opencode2Host {
             .unwrap_or_else(|p| p.into_inner());
         let mut failures: Vec<_> = outcomes
             .iter()
-            .filter(|outcome| !outcome.signed_in)
+            .filter(|outcome| !outcome.signed_in())
             .map(|outcome| {
                 format!(
                     "auth plugin {} failed to sign in ({}, {}) on the OpenCode 2 server",
@@ -2931,11 +2933,13 @@ impl Opencode2Host {
             paths.apply(&mut host.env);
         }
         catalog.apply_trust(&mut host.env);
+        let proxy = self.proxy_variables(&mut host.env, &providers).await;
+        host.proxy = proxy.clone();
         let vault = self.module.vault_relay.get();
         let families = vault
             .and_then(crate::vault_relay::HostVault::relay)
             .map(|relay| (relay, auth_plugins::relay_plugins(&base)));
-        // The standalone logins run before the holder exists. Their token stops working
+        // The logins run on a server of their own before the holder exists. Its token stops working
         // when preparation ends, and is never passed on to the held server.
         let login_grant = if !host.logins.is_empty() {
             families.as_ref().map(|(relay, plugins)| {
@@ -3070,6 +3074,7 @@ impl Opencode2Host {
                 &spec,
                 vault.zip(families.map(|(_, plugins)| plugins)),
                 catalog.paths,
+                Some(&proxy),
             )
             .await;
         let launched = match launched {
@@ -3743,6 +3748,12 @@ impl Host for Opencode2Host {
         Ok(self
             .alternate_server(server)?
             .map(|workers| &workers.adapter))
+    }
+
+    fn connection_failed(&self, _key: &str, _content: Option<&ContentLocator>) {
+        self.module
+            .proxy
+            .connection_failed(|holder, _| holder == self.role.holder_id());
     }
 
     fn declares_tool_versions(&self) -> bool {

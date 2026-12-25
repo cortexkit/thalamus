@@ -16,7 +16,7 @@ const TEST: &str = "runner::import::tests_real::opencode2::from_opencode1::real_
 const LONG: &str = "runner::import::tests_real::opencode2::from_opencode1::real_opencode2_imports_a_long_open_code_1_chat";
 const API_CHAT: &str = "ses_made_through_the_newer_api";
 
-fn copy_store(from: &Path, to: &Path) {
+pub(super) fn copy_store(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for file in ["opencode.db", "opencode.db-wal", "opencode.db-shm"] {
         if from.join(file).exists() || file == "opencode.db" {
@@ -109,7 +109,7 @@ fn without_conversion_times(
     rows
 }
 
-fn converted(store: &Path) -> bool {
+pub(super) fn converted(store: &Path) -> bool {
     Connection::open(store)
         .and_then(|conn| {
             conn.query_row(

@@ -1,6 +1,7 @@
 //! `session.send` (admission and the three delivery modes), `session.adopt`,
 //! `session.retract` and `run.cancel`.
 use super::record_patch::RecordPatch;
+use super::step_transform::pre_user::Prompt;
 use super::*;
 
 #[cfg(any(test, feature = "test-seams"))]
@@ -1525,12 +1526,12 @@ impl Runner {
                 record = None;
             }
         }
-        // An existing session's prompt passes its admitted hooks before the send is
+        // An existing session's prompt passes the hooks of its latest accepted plan before the send is
         // written. A creating send does the same in admission, once its plan is known.
         // A retried send was answered from its record above.
         super::send_clock::mark("checks");
         let prompt = match &record {
-            Some(session) if !session.step_items.is_empty() => {
+            Some(session) if !session.accepted_items().is_empty() => {
                 self.session_io_host(
                     &session_ref,
                     &mut _guard,
@@ -1538,7 +1539,7 @@ impl Runner {
                 )
                 .await??
             }
-            _ => prompt,
+            _ => prompt.into(),
         };
         super::send_clock::mark("hook");
         match record {
@@ -1863,7 +1864,7 @@ impl Runner {
         binding: &'a Binding,
         session_ref: &'a str,
         object: Map<String, Value>,
-        prompt: String,
+        prompt: Prompt,
         send_id: String,
         delivery: String,
         retention: Option<u64>,
@@ -1895,7 +1896,7 @@ impl Runner {
         binding: &Binding,
         session_ref: &str,
         object: Map<String, Value>,
-        prompt: String,
+        prompt: Prompt,
         send_id: String,
         delivery: String,
         retention: Option<u64>,
@@ -2657,6 +2658,7 @@ impl Runner {
             stopped_message_ids: Default::default(),
             // Set by the store when it writes a new record (`Tx::put_session`).
             serves_server_fallback: false,
+            changed_messages: false,
         };
         if head.is_some() {
             // Until the record is written, a refusal undoes the launch, so a refused start
@@ -2760,7 +2762,8 @@ impl Runner {
                     Ok(views)
                 })
             };
-            let written = self.commit_head_start(session_ref, imported.is_some(), write);
+            let arrived = moving.is_some() || translated.is_some();
+            let written = self.commit_head_start(session_ref, imported.is_some(), arrived, write);
             if let Err(error) = written {
                 self.abandon_launch(session_ref, guard, selected_host, &session.key, &undo)
                     .await;
@@ -2782,7 +2785,7 @@ impl Runner {
                 .session_io_host(
                     session_ref,
                     guard,
-                    self.pre_user_prompt(&session, prompt, Some(delivery.as_str())),
+                    self.pre_user_prompt(&session, prompt.text, Some(delivery.as_str())),
                 )
                 .await
                 .map_err(Refusal::from)
@@ -2840,7 +2843,7 @@ impl Runner {
         session_ref: &'a str,
         session: SessionRecord,
         object: Map<String, Value>,
-        prompt: String,
+        prompt: Prompt,
         send_id: String,
         delivery: String,
         retention: Option<u64>,
@@ -2944,7 +2947,7 @@ impl Runner {
         session_ref: &str,
         mut session: SessionRecord,
         object: Map<String, Value>,
-        prompt: String,
+        prompt: Prompt,
         send_id: String,
         delivery: String,
         retention: Option<u64>,
@@ -3051,7 +3054,7 @@ impl Runner {
         &'a self,
         session_ref: &'a str,
         session: SessionRecord,
-        prompt: String,
+        prompt: Prompt,
         send_id: String,
         delivery: String,
         fields: BTreeMap<String, String>,
@@ -3274,7 +3277,7 @@ impl Runner {
         &self,
         session_ref: &str,
         mut session: SessionRecord,
-        prompt: String,
+        prompt: Prompt,
         send_id: String,
         delivery: String,
         fields: BTreeMap<String, String>,
@@ -3546,6 +3549,7 @@ impl Runner {
         } else {
             None
         };
+        session.changed_messages |= !prompt.changed_by.is_empty();
         let send = SendRecord {
             directives: directives.clone(),
             send_id: send_id.clone(),
@@ -3563,7 +3567,8 @@ impl Runner {
             reconcile_deadline_ms: None,
             host_wait: None,
             send_awaits: None,
-            prompt: Some(prompt.clone()),
+            prompt: Some(prompt.text.clone()),
+            changed_by: prompt.changed_by.clone(),
             client_message_id,
             route_decision_id: route_decision_id.clone(),
             requested_tier: tier,
@@ -3719,6 +3724,7 @@ impl Runner {
                         effort_change_cache: None,
                         // The run never starts.
                         cache: None,
+                        hook_generation: None,
                         catalog: None,
                     },
                 )?;
@@ -3772,6 +3778,7 @@ impl Runner {
                         effort_change_cache: None,
                         // Provisional like the stamp: landing fixes it as the run starts.
                         cache: super::cache_policy::of_frozen(&session.frozen),
+                        hook_generation: session.hook_generation(),
                         catalog: self.run_catalog_period(session),
                     },
                 )?;
@@ -3785,15 +3792,17 @@ impl Runner {
         };
         super::send_clock::mark("prepare");
         match &base {
-            None => self.store.write(session_ref, |tx| {
-                tx.put_session(&session, now)?;
-                if session.harness == crate::runner::host::PI
-                    && crate::agent_data::receive::admission(tx.tx, session_ref)?.is_some()
-                {
-                    crate::agent_data::receive::take_pending(tx.tx, session_ref)?;
-                    session = tx.session()?.ok_or(rusqlite::Error::InvalidQuery)?;
-                }
-                record_send(tx, &session)
+            None => self.commit_arrival(session_ref, || {
+                self.store.write(session_ref, |tx| {
+                    tx.put_session(&session, now)?;
+                    if session.harness == crate::runner::host::PI
+                        && crate::agent_data::receive::admission(tx.tx, session_ref)?.is_some()
+                    {
+                        crate::agent_data::receive::take_pending(tx.tx, session_ref)?;
+                        session = tx.session()?.ok_or(rusqlite::Error::InvalidQuery)?;
+                    }
+                    record_send(tx, &session)
+                })
             })?,
             Some(base) => {
                 session = self
@@ -3905,7 +3914,7 @@ impl Runner {
             self.interrupt_host(session_ref, guard, &session).await?;
         }
         if let Some(request) = (starts_now && decision_ready && interrupt_ready)
-            .then(|| self.delivery_request(&session, &send, &prompt))
+            .then(|| self.delivery_request(&session, &send, &prompt.text))
             .flatten()
         {
             // A delivery refusal is not a send refusal: the send is durable and its
@@ -4309,7 +4318,7 @@ impl Runner {
             binding,
             &session_ref,
             object,
-            String::new(),
+            Prompt::default(),
             send_id.clone(),
             String::new(),
             None,
@@ -4512,7 +4521,7 @@ pub(super) fn delivered_for(
 /// same epoch counts too when the owner's name changed to another name of the same module
 /// ([`crate::module_identity::same_principal`]): a provider matches a route's owner exactly
 /// against the runs it sees, so routes must open under the name the owner uses now.
-pub(super) fn newer_scope(
+pub(crate) fn newer_scope(
     recorded: Option<&crate::management::SessionScope>,
     stamp: Option<&subc_protocol::scope::ScopeStamp>,
 ) -> Option<crate::management::SessionScope> {
