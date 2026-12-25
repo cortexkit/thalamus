@@ -165,11 +165,13 @@ impl Forward for NeverAnswers {
 
 /// Without a connection nothing was sent, so nothing is billed. A connection that broke is
 /// tried again, but each send may have cost something, and nobody knows what. After a silence
-/// the request isn't sent a second time, and neither is one that ended at a certificate.
+/// the request isn't sent a second time, and neither is one that ended at a certificate or
+/// that the proxy refused.
 #[tokio::test]
 async fn a_request_without_an_answer_is_billed_as_unknown_and_never_repeated_after_a_silence() {
     let refusal = |code| Refusal::new(StatusCode::BAD_GATEWAY, code, "no answer");
-    let untrusted = upload::untrusted_host(crate::runner::certificate::Fault::Untrusted);
+    use crate::runner::connection::Fault;
+    let faulty = |fault| upload::faulty(fault, None);
     for (refusal, sends, rows, class, provider_code) in [
         (
             refusal(upload::UNREACHABLE),
@@ -186,7 +188,28 @@ async fn a_request_without_an_answer_is_billed_as_unknown_and_never_repeated_aft
             "transient",
             "response_deadline",
         ),
-        (untrusted, 1, 0, "permanent", "tls_untrusted"),
+        (faulty(Fault::Untrusted), 1, 0, "permanent", "tls_untrusted"),
+        (
+            faulty(Fault::ProxyUnreachable),
+            9,
+            0,
+            "transient",
+            "proxy_unreachable",
+        ),
+        (
+            faulty(Fault::ProxyRefused),
+            1,
+            0,
+            "permanent",
+            "proxy_refused",
+        ),
+        (
+            faulty(Fault::ProxyWantsSignIn),
+            1,
+            0,
+            "permanent",
+            "proxy_wants_sign_in",
+        ),
     ] {
         let code = refusal.code;
         let sent = Arc::<std::sync::atomic::AtomicUsize>::default();

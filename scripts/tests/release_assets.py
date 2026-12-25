@@ -20,7 +20,11 @@ from scripts.release import assets, check_windows_pe
 
 BINARY = "ck-thalamus-harness"
 VERSION = "0.1.0"
-UNIX_TARGETS = ["darwin-arm64", "linux-x64", "linux-arm64"]
+MACOS = "darwin-arm64"
+APP = "Code Tools.app"
+APP_BINARY = f"{APP}/Contents/MacOS/{BINARY}"
+APP_NOTICES = f"{APP}/Contents/Resources/THIRD-PARTY-NOTICES.md"
+UNIX_TARGETS = [MACOS, "linux-x64", "linux-arm64"]
 WINDOWS_TARGETS = ["windows-x64", "windows-arm64"]
 WASM = "opencode2-plugin/thalamus/vendor/compaction-view/compaction_view.wasm"
 PE_OPTIONAL = 0x98
@@ -161,6 +165,50 @@ print({reported!r})
                                        notices=listed))
         return self.built / f"{BINARY}-{target}.zip"
 
+    def app_zip(self, defect=None):
+        version = f"{BINARY} {VERSION} (commit {self.revision})"
+        if defect == "wrong commit":
+            version = f"{BINARY} {VERSION} (commit {'b' * 40})"
+        program = f'''#!/usr/bin/env python3
+from pathlib import Path
+import sys
+path = Path(sys.argv[0])
+assert path.name == {BINARY!r}
+assert path.parent.parent.parent.name == {APP!r}
+assert path.parent.parent.joinpath("Resources", "THIRD-PARTY-NOTICES.md").is_file()
+assert sys.argv[1:] == ["--version"]
+print({version!r})
+'''
+        executable = stat.S_IFREG | (0o644 if defect == "not executable" else 0o755)
+        notices = " \n" if defect == "empty notices" else "License texts\n"
+        regular = stat.S_IFREG | 0o644
+        entries = [
+            (f"{APP}/", "", stat.S_IFDIR | 0o755),
+            (APP_BINARY, program, executable),
+            (f"{APP}/Contents/Info.plist", "plist", regular),
+            (f"{APP}/Contents/Resources/CortexKit.icns", "icon", regular),
+            (f"{APP}/Contents/_CodeSignature/CodeResources", "signature", regular),
+            (f"{APP}/Contents/CodeResources", "ticket", regular),
+        ]
+        if defect != "missing notices":
+            mode = stat.S_IFLNK | 0o777 if defect == "linked notices" else regular
+            entries.append((APP_NOTICES, notices, mode))
+        if defect == "file beside app":
+            entries.append(("extra.txt", "unexpected", regular))
+        if defect == "bare program":
+            entries = [(BINARY, program, executable)]
+        if defect == "wrong app":
+            entries = [(name.replace(APP, "Wrong.app"), data, mode) for name, data, mode in entries]
+        self.built.mkdir(exist_ok=True)
+        archive = self.built / f"{BINARY}-{MACOS}.zip"
+        with ZipFile(archive, "w") as zipped:
+            for name, data, mode in entries:
+                entry = ZipInfo(name)
+                entry.create_system = 3
+                entry.external_attr = mode << 16
+                zipped.writestr(entry, data)
+        return archive
+
     def verify(self, target="linux-x64"):
         assets.verify_target(argparse.Namespace(directory=self.built, target=target, revision=self.revision,
                                                version=VERSION))
@@ -171,7 +219,7 @@ print({reported!r})
 
     def make_inventory(self, targets):
         for target in targets:
-            archive = self.pack(target)
+            archive = self.app_zip() if target == MACOS else self.pack(target)
             archive.with_suffix(".zip.sha256").write_text(self.sidecar(archive))
 
     def assemble(self, *, publish_windows=False):
@@ -202,6 +250,48 @@ print({reported!r})
             self.verify()
         host_probe.assert_called_once()
         self.assertEqual(archive.with_suffix(".zip.sha256").read_text(), self.sidecar(archive))
+
+    def test_macos_zip_runs_the_program_from_its_app(self):
+        archive = self.app_zip()
+        sidecar = archive.with_suffix(".zip.sha256")
+        sidecar.write_text(self.sidecar(archive))
+        with patch.object(assets, "probe_host_files") as host_probe:
+            self.verify(MACOS)
+        host_probe.assert_not_called()
+        self.assertEqual(sidecar.read_text(), self.sidecar(archive))
+
+    def test_macos_verification_refuses_wrong_revision_or_checksum(self):
+        archive = self.app_zip("wrong commit")
+        sidecar = archive.with_suffix(".zip.sha256")
+        with self.assertRaisesRegex(ValueError, "unexpected --version"):
+            self.verify(MACOS)
+        self.assertFalse(sidecar.exists())
+        self.app_zip()
+        sidecar.write_text("wrong checksum\n")
+        with self.assertRaisesRegex(ValueError, "checksum does not match the ZIP"):
+            self.verify(MACOS)
+        self.assertEqual(sidecar.read_text(), "wrong checksum\n")
+
+    def test_macos_verification_and_assembly_refuse_wrong_app_layout(self):
+        for defect, message in (
+            ("bare program", r"only Code Tools\.app; found .*ck-thalamus-harness"),
+            ("file beside app", r"only Code Tools\.app; found .*extra\.txt"),
+            ("wrong app", r"only Code Tools\.app; found .*Wrong\.app"),
+            ("missing notices", r"missing .*Resources/THIRD-PARTY-NOTICES\.md"),
+            ("empty notices", r"Resources/THIRD-PARTY-NOTICES\.md must be nonempty"),
+            ("linked notices", r"Resources/THIRD-PARTY-NOTICES\.md must be a regular file"),
+            ("not executable", r"MacOS/ck-thalamus-harness must be executable"),
+        ):
+            with self.subTest(defect=defect):
+                archive = self.app_zip(defect)
+                sidecar = archive.with_suffix(".zip.sha256")
+                sidecar.write_text(self.sidecar(archive))
+                with self.assertRaisesRegex(ValueError, message):
+                    self.verify(MACOS)
+                with self.assertRaisesRegex(ValueError, message):
+                    assets.assemble(argparse.Namespace(directory=self.built, output=self.output,
+                                                        revision=self.revision, targets=[MACOS]))
+                self.assertFalse(self.output.exists())
 
     def test_failed_host_load_leaves_no_checksum(self):
         archive = self.pack()

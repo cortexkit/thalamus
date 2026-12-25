@@ -74,6 +74,15 @@ class Reports(unittest.TestCase):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 kit.parse_packet(text)
 
+    def test_a_gap_named_with_a_host_counts_for_that_host_alone(self):
+        text = "pi:one # Pi only\nboth # every host\nclaude-code:one # another reason\n"
+        self.assertEqual(kit.known_gaps(text), {"both": "every host"})
+        self.assertEqual(kit.known_gaps(text, "pi"), {"one": "Pi only", "both": "every host"})
+        for bad in ("windows:one # x\n", "pi: # x\n", "one # x\npi:one # x\n",
+                    "pi:one # x\none # x\n", "pi:one # x\npi:one # x\n"):
+            with self.assertRaises(ValueError):
+                kit.known_gaps(bad)
+
     def test_known_gaps_require_unique_names_and_reasons(self):
         self.assertEqual(kit.known_gaps(""), {})
         self.assertEqual(kit.known_gaps("# No unjudgeable adapter cases\n\n"), {})

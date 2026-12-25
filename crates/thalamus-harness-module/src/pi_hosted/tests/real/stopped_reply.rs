@@ -185,10 +185,9 @@ async fn real_pi_a_stopped_reply_is_neither_shown_nor_sent() {
                 .any(|event| event["type"] == "run_finished" && event["run_id"] == next["run_id"])
         })
         .await;
+        crate::runner_tests::assert_withdrawn_before_its_end(&events, run, &mid);
         assert!(
-            !events
-                .iter()
-                .any(|event| event["type"] == "display_reset" || event["mid"] == mid.as_str()),
+            !events.iter().any(|event| event["mid"] == mid.as_str()),
             "{events:#?}"
         );
         // The rig's own first turn, and then two prompts and one answer of each round.

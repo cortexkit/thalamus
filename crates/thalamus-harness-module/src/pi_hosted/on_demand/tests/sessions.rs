@@ -1494,14 +1494,14 @@ async fn pi_session_is_replaced_after_its_turn_when_its_catalog_is_withdrawn() {
     let compat = rig.supervisor.settings.compat.clone();
     let (first, pid, _) = rig.first_prompt().await;
     rig.journal_prompt(&first, false).await;
-    rig.supervisor.replace_untrusted().await;
+    rig.supervisor.replace_outdated().await;
     let host = &first.request.paths.host_id;
     assert!(rig.runner.host_drain_deadline(host).is_none());
 
     write_trust(root, &withdrawn());
     compat.trust.expire();
-    rig.supervisor.replace_untrusted().await;
-    rig.supervisor.replace_untrusted().await;
+    rig.supervisor.replace_outdated().await;
+    rig.supervisor.replace_outdated().await;
     assert!(rig.runner.host_drain_deadline(host).is_some());
     assert!(alive(pid), "the withdrawal cut the turn in progress");
     let refused = async |send_id: &str| {
@@ -1519,7 +1519,7 @@ async fn pi_session_is_replaced_after_its_turn_when_its_catalog_is_withdrawn() {
     rig.journal_prompt(&first, true).await;
     let end = open_tests::run_end(&rig.runner, &rig.binding, &run).await;
     assert_eq!(end["state"], "completed", "{end}");
-    rig.supervisor.replace_untrusted().await;
+    rig.supervisor.replace_outdated().await;
     assert!(!alive(pid), "the Pi with withdrawn facts still runs");
     assert!(rig.runner.host_drain_deadline(host).is_none());
     refused("after").await;
@@ -1539,7 +1539,76 @@ async fn pi_session_is_replaced_after_its_turn_when_its_catalog_is_withdrawn() {
     );
     #[cfg(target_os = "linux")]
     crate::model_facts::assert_process_paths(pid, &facts);
-    rig.supervisor.replace_untrusted().await;
+    rig.supervisor.replace_outdated().await;
+    assert!(alive(pid));
+    rig.close().await;
+}
+
+/// A Pi that was started at the office goes on at home while its turn runs, and nothing is held
+/// back for its replacement. A turn that ends without a connection is noted for this Pi. The next
+/// message starts one with the settings of now, which stays.
+#[tokio::test]
+async fn pi_session_with_an_old_proxy_is_replaced_once_its_turn_is_over() {
+    use crate::proxy_change::tests::{was_started_with, Computer};
+
+    let computer = Computer::at_the_office();
+    let rig = SessionRig::with(|settings| computer.install_impatient(&settings.host.proxy));
+    let changes = &rig.host.proxy;
+    let secrets = &rig.supervisor.settings.secrets;
+    let (first, pid, _) = rig.first_prompt().await;
+    rig.journal_prompt(&first, false).await;
+    let host = &first.request.paths.host_id;
+    let passes = async |count: usize| {
+        let enough = computer.readings() + count;
+        while computer.readings() < enough {
+            rig.supervisor.replace_outdated().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    passes(6).await;
+    assert_eq!(changes.counted(host), None);
+    assert!(was_started_with(secrets, first.holder.get().unwrap(), &computer.variables()).await);
+
+    computer.set(None);
+    let counting = async {
+        while changes.counted(host).is_none() {
+            passes(1).await;
+        }
+    };
+    tokio::time::timeout(WAIT, counting).await.unwrap();
+    passes(6).await;
+    assert_eq!(changes.counted(host), Some(false));
+    assert!(rig.runner.host_drain_deadline(host).is_none());
+    assert!(alive(pid), "the change cut the turn in progress");
+
+    let run = rig.status("first").await["run_id"].clone();
+    let at = crate::now().0;
+    let timestamp = crate::runner::store::entry_codec::pi::timestamp(at);
+    append_journal_entry(
+        &first,
+        &json!({"type":"message", "id":"reply", "parentId":"user", "timestamp":timestamp,
+        "message":{"role":"assistant", "content":[], "timestamp":at, "stopReason":"error",
+            "errorMessage":"Connection error.: connect ECONNREFUSED 203.0.113.7:3128",
+            "provider":"mock", "model":"stand-in"}}),
+    );
+    rig.journal_prompt(&first, false).await;
+    let end = open_tests::run_end(&rig.runner, &rig.binding, &run).await;
+    assert_eq!(end["state"], "error", "{end}");
+    assert_eq!(changes.counted(host), Some(true), "{end}");
+    let waiting = async {
+        while alive(pid) {
+            rig.supervisor.replace_outdated().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(WAIT, waiting).await.unwrap();
+    assert!(rig.runner.host_drain_deadline(host).is_none());
+
+    let next = rig.send(json!({"send_id":"next", "prompt":"again"}), None);
+    let (second, pid, _) = rig.attach_send(next, Some(first.id())).await;
+    assert!(was_started_with(secrets, second.holder.get().unwrap(), &computer.variables()).await);
+    passes(20).await;
+    assert_eq!(changes.counted(host), None);
     assert!(alive(pid));
     rig.close().await;
 }
