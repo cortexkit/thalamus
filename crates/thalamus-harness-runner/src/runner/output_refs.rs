@@ -775,6 +775,15 @@ impl Runner {
         let keys = self.store.snapshot(session_ref, |tx| {
             call_keys(tx, session, mid, message, &reply)
         })?;
+        // Most replies name no number. Their sets don't depend on the request that wrote
+        // them, so it isn't looked up.
+        let unresolved = reply.sets(&keys, catalog, &BTreeMap::new());
+        if unresolved
+            .iter()
+            .all(|(_, resolution)| resolution.records.iter().all(|record| record.tag.is_none()))
+        {
+            return Ok(Some(unresolved));
+        }
         if work.created.is_none() {
             let written = super::compaction::RowFacts(&[row]).replies(&session.harness);
             work.created = written.first().map(|(_, at)| *at);
@@ -791,8 +800,7 @@ impl Runner {
         }
         let mut targets = BTreeMap::new();
         if let (Some((rendered_at, shown)), Some(compaction)) = (&work.writing, &compaction) {
-            let wanted: std::collections::BTreeSet<u64> = reply
-                .sets(&keys, catalog, &BTreeMap::new())
+            let wanted: std::collections::BTreeSet<u64> = unresolved
                 .iter()
                 .flat_map(|(_, resolution)| resolution.records.iter().take(wire::MAX_REFERENCES))
                 .filter_map(|record| record.tag.as_deref()?.parse().ok())

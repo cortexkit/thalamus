@@ -112,11 +112,16 @@ async fn a_sealed_window_write_and_live_intake_never_wait_on_each_other() {
     let (runner, session) = (f.runner.clone(), reference.clone());
     std::thread::spawn(move || {
         pause::on(Point::WriteCommitted, a_committed_hook);
-        let written =
-            runner.write_sealed_window(&session, crate::runner::host::OPENCODE2, Some(1), |tx| {
+        let written = runner.write_sealed_window(
+            &session,
+            crate::runner::host::OPENCODE2,
+            Some(1),
+            WindowRows::Live,
+            |tx| {
                 tx.event(json!({"event":"run_started", "run_id":run}));
                 Ok(((), window_seal(&run)))
-            });
+            },
+        );
         let _ = a_done_tx.send(written.map_err(|error| error.to_string()));
     });
     a_committed.wait("the sealed window write");
@@ -179,8 +184,12 @@ async fn a_sealed_window_write_that_ends_a_waiting_run_finishes() {
     let (done_tx, done) = mpsc::channel();
     let (runner, session, ended) = (f.runner.clone(), reference.clone(), run.clone());
     std::thread::spawn(move || {
-        let written =
-            runner.write_sealed_window(&session, crate::runner::host::OPENCODE2, Some(1), |tx| {
+        let written = runner.write_sealed_window(
+            &session,
+            crate::runner::host::OPENCODE2,
+            Some(1),
+            WindowRows::Live,
+            |tx| {
                 let mut record = tx
                     .run_state::<RunRecord>(&ended)?
                     .expect("the run's record");
@@ -188,7 +197,8 @@ async fn a_sealed_window_write_that_ends_a_waiting_run_finishes() {
                 tx.put_run_state(&ended, &record)?;
                 tx.event(json!({"event":"run_ended", "run_id":ended, "state":"completed"}));
                 Ok(((), window_seal(&ended)))
-            });
+            },
+        );
         let _ = done_tx.send(written.map_err(|error| error.to_string()));
     });
     done.recv_timeout(STUCK)

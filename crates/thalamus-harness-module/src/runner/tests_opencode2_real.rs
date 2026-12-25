@@ -10561,8 +10561,18 @@ impl CostHead {
 
     /// [`Self::start`], with the head running on `model`.
     async fn start_on(rig: &Rig, id: &str, size: usize, model: Value) -> (Self, u64) {
+        Self::start_planned(rig, id, size, model, plan(&["prefrontal-core"])).await
+    }
+
+    /// [`Self::start_on`], with the head on `managed` and the provider's compaction item.
+    async fn start_planned(
+        rig: &Rig,
+        id: &str,
+        size: usize,
+        model: Value,
+        mut managed: Value,
+    ) -> (Self, u64) {
         let binding = rig.binding(id);
-        let mut managed = plan(&["prefrontal-core"]);
         managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
         let started = rig
             .call(
@@ -10589,7 +10599,8 @@ impl CostHead {
         // The runner takes the history in as the server reports it: wait until it holds
         // the newest message, timing the whole intake.
         let cpu = process_cpu_us();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(900);
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(900.max(size as u64 / 20));
         loop {
             let read = rig
                 .call(

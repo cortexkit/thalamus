@@ -29,6 +29,11 @@ use tokio::sync::watch;
 // passes report at info (see `WriterTiming::at_open`).
 const LONG_WRITER_CALL: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// How many prepared statements a connection of the store keeps for its next use. Storing
+/// one message runs some forty different ones; with rusqlite's default of 16, each would
+/// push the others out and be prepared again for every message.
+const STATEMENTS_KEPT: usize = 256;
+
 struct WriterTiming<'a> {
     session: &'a str,
     caller: &'static std::panic::Location<'static>,
@@ -109,6 +114,15 @@ impl Drop for WriterTiming<'_> {
     fn drop(&mut self) {
         let finished = writer_now();
         let elapsed = finished - self.started;
+        #[cfg(any(test, feature = "test-seams"))]
+        if let Some((began, ended)) = self.callback.get() {
+            super::tests_intake_cost::wrote(
+                self.caller,
+                began - self.started,
+                ended - began,
+                finished - ended,
+            );
+        }
         if WATCHING.load(Ordering::Relaxed) > 0 && !self.session.is_empty() {
             let mut watched = WATCHED_WRITES.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(longest) = watched.get_mut(self.session) {
@@ -582,6 +596,12 @@ pub struct Tx<'a> {
     /// messages, for one it stores again.
     cut_moved: moved_messages::CutMoved,
     block_order_mismatches: std::cell::RefCell<std::collections::BTreeMap<String, &'static str>>,
+    /// The session's window transport row as this transaction last decoded it, with its
+    /// sequence number ([`Tx::transport_shared`]).
+    transport: std::cell::RefCell<Option<(u64, std::rc::Rc<Value>)>>,
+    /// The session's record as this transaction last decoded it for a step's hint, with the
+    /// text it was decoded from ([`Tx::hinted_session`]).
+    hinted_session: std::cell::RefCell<Option<std::rc::Rc<HintedSession>>>,
     /// Set when this transaction ended or retired the session's lifetime. The writer
     /// signals the session's watchers after the commit even when no event was appended,
     /// so a waiting window watch can publish the tool gate's denial without delay.
@@ -597,6 +617,16 @@ pub struct Tx<'a> {
     /// The payer store, on a write the store opened while it is open: a session record
     /// written declares its session there, and a stored step is matched to its payer row.
     payer: Option<&'a crate::payer::Payer>,
+}
+
+/// What a step's hint takes from the session's record, kept for the next step the same
+/// transaction stores.
+struct HintedSession {
+    raw: String,
+    session: super::SessionRecord,
+    /// The digests of the tools and of the system text the session applies, worked out
+    /// once they are needed: they hash every tool definition and the whole system text.
+    surface: std::cell::OnceCell<(String, String)>,
 }
 
 /// Run, provider, model and whether the finished step completed successfully.
@@ -679,6 +709,8 @@ impl<'a> Tx<'a> {
             fresh: Default::default(),
             cut_moved: Default::default(),
             block_order_mismatches: Default::default(),
+            transport: Default::default(),
+            hinted_session: Default::default(),
             payer: None,
         }
     }
@@ -768,11 +800,8 @@ impl Tx<'_> {
     pub fn session<T: DeserializeOwned>(&self) -> rusqlite::Result<Option<T>> {
         let record = self
             .tx
-            .query_row(
-                "SELECT record FROM harness_runner_session WHERE session_ref=?1",
-                [self.session_ref],
-                |r| r.get::<_, String>(0),
-            )
+            .prepare_cached("SELECT record FROM harness_runner_session WHERE session_ref=?1")?
+            .query_row([self.session_ref], |r| r.get::<_, String>(0))
             .optional()?;
         #[cfg(any(test, feature = "test-seams"))]
         if let Some(record) = &record {
@@ -1603,11 +1632,11 @@ impl Tx<'_> {
     }
 
     fn next_event_batch(&self) -> rusqlite::Result<i64> {
-        self.tx.query_row(
-            "SELECT COALESCE(MAX(wal_seq),0)+1 FROM harness_runner_event WHERE session_ref=?1",
-            [self.session_ref],
-            |r| r.get(0),
-        )
+        self.tx
+            .prepare_cached(
+                "SELECT COALESCE(MAX(wal_seq),0)+1 FROM harness_runner_event WHERE session_ref=?1",
+            )?
+            .query_row([self.session_ref], |r| r.get(0))
     }
 
     fn has_event_anchor(&self) -> bool {
@@ -1717,11 +1746,12 @@ impl Tx<'_> {
         let Some(session) = self.session::<super::SessionRecord>()? else {
             return Ok(Vec::new());
         };
-        let log_seq: i64 = self.tx.query_row(
-            "SELECT COALESCE(MAX(wal_seq),0)+1 FROM harness_runner_event WHERE session_ref=?1",
-            [self.session_ref],
-            |r| r.get(0),
-        )?;
+        let log_seq: i64 = self
+            .tx
+            .prepare_cached(
+                "SELECT COALESCE(MAX(wal_seq),0)+1 FROM harness_runner_event WHERE session_ref=?1",
+            )?
+            .query_row([self.session_ref], |r| r.get(0))?;
         Ok(super::turn_events::notices(
             &session,
             &self.events,
@@ -1771,9 +1801,8 @@ impl Tx<'_> {
         }
         let wal_seq = self.next_event_batch()?;
         for (index, event) in self.events.iter().enumerate() {
-            self.tx.execute(
-                "INSERT INTO harness_runner_event(session_ref,wal_seq,sub_index,event) VALUES (?1,?2,?3,?4)",
-                params![self.session_ref, wal_seq, index as i64, encode(event)?],
+            self.tx.prepare_cached("INSERT INTO harness_runner_event(session_ref,wal_seq,sub_index,event) VALUES (?1,?2,?3,?4)")?
+                .execute(params![self.session_ref, wal_seq, index as i64, encode(event)?],
             )?;
         }
         Ok(true)
@@ -1793,6 +1822,10 @@ impl Store {
     ) -> Result<Self, Error> {
         let _timing = WriterTiming::at_open();
         crate::store_schema::migrate_main(&store)?;
+        store.with_conn(|conn| {
+            conn.set_prepared_statement_cache_capacity(STATEMENTS_KEPT);
+            Ok(())
+        })?;
         let content = Arc::new(harness_content::ContentSources::new(adapters));
         store.with_conn(|conn| {
             let invalid: bool = conn.query_row("SELECT EXISTS(
@@ -1839,6 +1872,8 @@ impl Store {
                     fresh: Default::default(),
                     cut_moved: Default::default(),
                     block_order_mismatches: Default::default(),
+                    transport: Default::default(),
+                    hinted_session: Default::default(),
                     payer: None,
                 }
                 .rebuild_projections(&lineage, count)
@@ -2149,6 +2184,8 @@ impl Store {
                     fresh: Default::default(),
                     cut_moved: Default::default(),
                     block_order_mismatches: Default::default(),
+                    transport: Default::default(),
+                    hinted_session: Default::default(),
                     payer: payer.as_deref(),
                 };
                 let result = if harness_release {
@@ -2370,6 +2407,8 @@ impl Store {
                     fresh: Default::default(),
                     cut_moved: Default::default(),
                     block_order_mismatches: Default::default(),
+                    transport: Default::default(),
+                    hinted_session: Default::default(),
                     payer: payer.as_deref(),
                 };
                 let value = f(&mut handle)?;
@@ -2695,12 +2734,16 @@ impl Store {
         f: impl FnOnce(&Tx<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, Error> {
         #[cfg(any(test, feature = "test-seams"))]
-        let _cost = super::tests_sweep_cost::read();
+        let _cost = (
+            super::tests_sweep_cost::read(),
+            super::tests_intake_cost::read(),
+        );
         let changed = std::cell::RefCell::new(None);
         self.db
             .with_read(|connection| {
                 #[cfg(any(test, feature = "test-seams"))]
                 let _holding = Holding::pool();
+                connection.set_prepared_statement_cache_capacity(STATEMENTS_KEPT);
                 // `with_read` runs this inside a read transaction it opened, but a `Tx`
                 // is built over a `rusqlite::Transaction`, which only opening one yields.
                 // Its transaction has read nothing yet, so it is ended and this one is
@@ -2744,6 +2787,8 @@ impl Store {
             fresh: Default::default(),
             cut_moved: Default::default(),
             block_order_mismatches: Default::default(),
+            transport: Default::default(),
+            hinted_session: Default::default(),
             payer: None,
         }
     }
