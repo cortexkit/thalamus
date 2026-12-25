@@ -3375,7 +3375,9 @@ impl Host for PiHeadHost {
     /// last list answers if Pi did not invalidate it, so a send isn't refused for the
     /// moments no Pi is attached. If an attached Pi can't give a valid list, the module
     /// reports [`ModelsUnknown`] rather than reviving a detached Pi's list or permanently
-    /// refusing a model it can't check yet. Each head has its own list, and this check
+    /// refusing a model it can't check yet. Where no Pi has listed its models since the module
+    /// started, a model in the list that the module publishes for Pi can be selected, so that a
+    /// chat whose Pi has stopped can change its model. Each head has its own list, and this check
     /// names only a folder. If two heads in one folder differ, Pi can still refuse a
     /// model the other head listed when the run starts.
     async fn model_route(
@@ -3426,12 +3428,17 @@ impl Host for PiHeadHost {
             .filter(runs_there)
             .filter_map(Attached::rpc)
             .peekable();
-        self.models
-            .lock()
-            .unwrap()
-            .get(directory)
-            .filter(|roster| sources.peek().is_none() || sources.any(|rpc| roster.belongs_to(&rpc)))
-            .and_then(|roster| roster.while_current(named))
+        let rosters = self.models.lock().unwrap();
+        let Some(roster) = rosters.get(directory) else {
+            let published = sources.peek().is_none().then(|| self.catalog_route(model));
+            return published
+                .flatten()
+                .map(Some)
+                .ok_or(ModelsUnknown::Unavailable);
+        };
+        (sources.peek().is_none() || sources.any(|rpc| roster.belongs_to(&rpc)))
+            .then(|| roster.while_current(named))
+            .flatten()
             .ok_or(ModelsUnknown::Unavailable)
     }
 
