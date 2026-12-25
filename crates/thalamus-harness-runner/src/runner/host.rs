@@ -1264,6 +1264,16 @@ pub trait Host: std::any::Any + Send + Sync {
     fn unavailable_cause(&self, _key: &str, _session: &SessionId) -> Option<&'static str> {
         None
     }
+    /// A run of session `key`, stored under `content`, has ended because it had no connection
+    /// to its provider ([`super::connection::failed`]). For a host whose program keeps the
+    /// network settings of its start: they may be out of date. Called once the end is stored,
+    /// possibly under the session's lock, so it only notes the fact.
+    fn connection_failed(
+        &self,
+        _key: &str,
+        _content: Option<&super::store::harness_content::ContentLocator>,
+    ) {
+    }
     /// Why the program that serves the session under `content` can't start a turn now
     /// because of the model catalog's trust state, or why none could be launched for it.
     /// Asked under the session's lock on every observation, so it reads local state only.

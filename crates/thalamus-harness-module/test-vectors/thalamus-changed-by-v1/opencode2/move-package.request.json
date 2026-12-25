@@ -1,0 +1,10 @@
+{
+  "method": "harness_move.export",
+  "params": {
+    "move_id": "move-1",
+    "reader": "another-runner",
+    "request_key": "move-1/export",
+    "sealed": true,
+    "through_mid": "msg_2aae576cd001ZHsCQbYbQC2ZMr"
+  }
+}

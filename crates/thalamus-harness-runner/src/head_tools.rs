@@ -6,6 +6,7 @@
 use crate::bridge::shim_v4::Transport;
 use crate::management::SharedLedger;
 use crate::native_tools::{CallIdentity, Lane, LanePlan, NoticeTarget, OfferedTools, Outcome};
+use crate::runner::in_force::RunHooks;
 use crate::runner::post_tool::{CallHooks, Called, ResultHooks};
 use crate::runner::{Runner, SessionRecord, HOST_TOOLS};
 use cortexkit_role_tool_provider::catalog::CatalogTool;
@@ -708,15 +709,13 @@ impl HeadTools {
             self.unclaim(&running_key, &settled, &answer, reply.clone());
             return Ok(reply);
         }
-        let (lane, tool, handle, hooks, record) = match self.admit(reference, session, value).await
-        {
+        let (lane, tool, handle, hooks) = match self.admit(reference, session, value).await {
             Ok(Admitted::Run {
                 lane,
                 tool,
                 handle,
                 hooks,
-                record,
-            }) => (lane, tool, handle, hooks, record),
+            }) => (lane, tool, handle, hooks),
             Ok(Admitted::Answer(reply)) => {
                 self.unclaim(&running_key, &settled, &answer, reply.clone());
                 return Ok(reply);
@@ -742,8 +741,8 @@ impl HeadTools {
             cancelled,
             activity: move_activity,
         };
-        match hooks {
-            Some(hooks) => {
+        match hooks.check(&tool) {
+            true => {
                 let loop_ticket = match self.begin_loop_call(reference, &tool, &starting.args, None)
                 {
                     Ok(ticket) => ticket,
@@ -752,11 +751,11 @@ impl HeadTools {
                         return Ok(reply);
                     }
                 };
-                self.check_unkeyed(starting, lane, tool, handle, hooks, record, loop_ticket);
+                self.check_unkeyed(starting, lane, tool, handle, hooks, loop_ticket);
             }
-            None => {
+            false => {
                 let args = starting.args.clone();
-                self.send_unkeyed(starting, lane, tool, handle, &record, args, None);
+                self.send_unkeyed(starting, lane, tool, handle, &hooks, args, None);
             }
         }
         Ok(self.settle(running_key, answer).await)
@@ -772,7 +771,7 @@ impl HeadTools {
         lane: Arc<Lane>,
         tool: String,
         handle: thalamus_harness::contract::SessionHandle,
-        record: &SessionRecord,
+        run_hooks: &RunHooks,
         args: Value,
         loop_ticket: Option<Option<loops::Ticket>>,
     ) {
@@ -801,7 +800,7 @@ impl HeadTools {
             },
         };
         let hooks = CallHooks::of(
-            record,
+            run_hooks,
             Called {
                 step_id: &starting.key,
                 tool: &tool,
@@ -1035,16 +1034,15 @@ impl HeadTools {
                 "a call's provider is unreachable and the call can't wait for it; it is refused");
             return Ok(Admitted::Answer(tools_unavailable(Some(module))));
         }
-        // A tool the lane doesn't offer is refused before it goes out, so no hook is asked.
-        let hooks = crate::runner::pre_tool::ToolHooks::of(&record)
-            .filter(|hooks| hooks.cover(&tool) && lane.offers(&tool))
-            .map(Box::new);
+        let hooks = self
+            .runner
+            .run_hooks(reference, &record)
+            .map_err(|_| "shim_unavailable")?;
         Ok(Admitted::Run {
             lane,
             tool,
             handle,
-            hooks,
-            record: Box::new(record),
+            hooks: Arc::new(hooks),
         })
     }
 
@@ -1095,10 +1093,8 @@ enum Admitted {
         lane: Arc<Lane>,
         tool: String,
         handle: thalamus_harness::contract::SessionHandle,
-        /// The plan's `pre_tool` hooks for this call, when it names any.
-        hooks: Option<Box<crate::runner::pre_tool::ToolHooks>>,
-        /// The session as it was admitted, whose plan the call is sent under.
-        record: Box<SessionRecord>,
+        /// The hooks of the run that makes the call.
+        hooks: Arc<RunHooks>,
     },
     /// Don't run it: the host is answered this.
     Answer(Value),

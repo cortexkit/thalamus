@@ -1066,6 +1066,8 @@ fn made_by_hand(package: &Package) -> Package {
     entries[9]["parts"] = json!([{"kind": "reasoning", "id": "r", "text": "Blue is missing."},
         {"kind": "reasoning", "id": "s", "summary": "Looked at the list"}, entries[9]["parts"][0]]);
     entries[8]["facts"].as_object_mut().unwrap().remove("run");
+    // A module of the other runner replaced a word in the last question.
+    entries[8]["facts"]["changed_by"] = json!(["hide-phones"]);
     entries[9]["facts"]
         .as_object_mut()
         .unwrap()
@@ -1156,13 +1158,27 @@ async fn a_package_made_by_hand_goes_to_every_harness_with_its_facts() {
             "{to}"
         );
         assert_eq!(rows.last().unwrap(), last, "{to}");
+        // The messages taken from the contract's sample have a changed one, too.
+        let changed = ["Only the warm ones.", "And blue?"];
+        for row in &rows {
+            let said = row["message"].to_string();
+            let by = if changed.iter().any(|text| said.contains(text)) {
+                json!(["hide-phones"])
+            } else {
+                Value::Null
+            };
+            assert_eq!(row["changed_by"], by, "{to}: {row}");
+        }
+        for text in changed {
+            of(text);
+        }
         // Which model wrote it, on the read page and on the display row.
         let told = json!({"provider": "acme", "model": "large-1"});
         assert_eq!(last["reply_model"], told, "{to}");
         let sample = json!({"provider": "sample-provider", "model": "sample-model"});
         assert_eq!(reply["reply_model"], sample, "{to}");
         assert!(first.get("reply_model").is_none(), "{to}");
-        let page = json!({"form": "display", "limit": 1});
+        let page = json!({"form": "display", "limit": 2});
         let page = super::sealed_calls::dispatch(
             &second.runner,
             &super::border::owner_of(&second),
@@ -1171,10 +1187,10 @@ async fn a_package_made_by_hand_goes_to_every_harness_with_its_facts() {
         )
         .await;
         let page = page.unwrap();
-        assert_eq!(
-            page["messages"][0]["row"]["model"], "acme/large-1",
-            "{to}: {page}"
-        );
+        let shown = page["messages"].as_array().unwrap();
+        assert_eq!(shown[1]["row"]["model"], "acme/large-1", "{to}: {page}");
+        let by = &shown[0]["row"]["changed_by"];
+        assert_eq!(*by, json!(["hide-phones"]), "{to}: {page}");
     }
 }
 

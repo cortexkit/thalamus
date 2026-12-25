@@ -180,9 +180,8 @@ impl Runner {
         if entry.run_facts.step {
             self.dispatched_calls.forget_before(session_ref, read_at);
         }
-        // Readers are told nothing: they may keep showing the words they had, and the end
-        // of the run says that no stored message follows. One that attaches from now on
-        // gets none of them.
+        // A reader that was sent some of the words is told to drop them right before the
+        // run's end (`subscribe::withdrawn`). One that attaches from now on gets none.
         self.drop_display(session_ref, mid);
         tracing::info!(target: "runner", session = session_ref, mid,
             "the unfinished reply of a stopped run is left out of the session");
@@ -230,6 +229,22 @@ impl Runner {
                 None => false,
             })
         })
+    }
+
+    /// Whether a person stopped reply `mid`, whose stream was cut. The harness may write the
+    /// reply only with its next request, so before that the run of the newest stored message
+    /// tells it.
+    pub fn is_stopped_reply(&self, session_ref: &str, mid: &str) -> Result<bool, super::Error> {
+        let left_out = self.store.snapshot(session_ref, |tx| {
+            let record = tx.session_projection::<(
+                Option<std::collections::BTreeSet<String>>,
+                serde::de::IgnoredAny,
+            )>(&["$.stopped_message_ids", "$.lineage"])?;
+            Ok(record
+                .and_then(|(ids, _)| ids)
+                .is_some_and(|ids| ids.contains(mid)))
+        })?;
+        Ok(left_out || self.follows_a_stop(session_ref)?)
     }
 
     /// Leave message `id` of the harness's store, its own sentence about a stop, out of the

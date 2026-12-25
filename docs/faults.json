@@ -1,0 +1,66 @@
+[
+ {
+  "name": "task-saves-over-an-arrival",
+  "file": "crates/thalamus-harness-runner/src/agent_streams/bring_back.rs",
+  "pkg": "thalamus-harness-runner",
+  "tests": "bring_back agent_data journal returning moves",
+  "from": "            if runner.is_arriving(&row.session) {\n                return Ok(false);\n            }\n            tx.execute(\n                \"UPDATE harness_runner_bring_back SET state=?2",
+  "to": "            tx.execute(\n                \"UPDATE harness_runner_bring_back SET state=?2"
+ },
+ {
+  "name": "restore-writes-into-an-arrival",
+  "file": "crates/thalamus-harness-runner/src/agent_data/freeze.rs",
+  "pkg": "thalamus-harness-runner",
+  "tests": "bring_back agent_data journal returning moves",
+  "from": "            return Err(Frozen::Moving(cut.clone()));",
+  "to": "            tracing::debug!(cut, \"arriving\");"
+ },
+ {
+  "name": "abort-loses-the-old-receipt",
+  "file": "crates/thalamus-harness-runner/src/agent_data/receive.rs",
+  "pkg": "thalamus-harness-runner",
+  "tests": "bring_back agent_data journal returning moves",
+  "from": "        if let Some(previous) = pending.previous {",
+  "to": "        if let Some(previous) = pending.previous.filter(|_| false) {"
+ },
+ {
+  "name": "data-here-is-overlooked",
+  "file": "crates/thalamus-harness-runner/src/agent_streams/bring_back.rs",
+  "pkg": "thalamus-harness-runner",
+  "tests": "bring_back agent_data journal returning moves",
+  "from": "    Ok(!source.is_some_and(|(source, _)| present(&source, &mut HashMap::new())))",
+  "to": "    Ok(!source.is_some_and(|(source, _)| present(&source, &mut HashMap::new())) || true)"
+ },
+ {
+  "name": "released-chat-is-let-in",
+  "file": "crates/thalamus-harness-runner/src/agent_streams/bring_back.rs",
+  "pkg": "thalamus-harness-runner",
+  "tests": "bring_back agent_data journal returning moves",
+  "from": "           AND json_extract(s.record,'$.released') IS NULL\n           AND json_extract(s.record,'$.expired_at') IS NULL\n           AND NOT EXISTS(SELECT 1 FROM runner_move_freeze",
+  "to": "           AND json_extract(s.record,'$.expired_at') IS NULL\n           AND NOT EXISTS(SELECT 1 FROM runner_move_freeze"
+ },
+ {
+  "name": "old-deletion-check-stays",
+  "file": "crates/thalamus-harness-runner/src/runner/agent_data.rs",
+  "pkg": "thalamus-harness-runner",
+  "tests": "bring_back agent_data journal returning moves",
+  "from": "            \"DELETE FROM harness_runner_stream_discard WHERE session_ref=?1\",\n            [key],\n        )?;\n        Ok(())",
+  "to": "            \"DELETE FROM harness_runner_stream_discard WHERE session_ref=?1 AND 0\",\n            [key],\n        )?;\n        Ok(())"
+ },
+ {
+  "name": "moving-closes-the-way",
+  "file": "crates/thalamus-harness-runner/src/agent_streams/bring_back.rs",
+  "pkg": "thalamus-harness-runner",
+  "tests": "bring_back agent_data journal returning moves",
+  "from": "if next.state == ELSEWHERE && code == MOVING {",
+  "to": "if next.state == ELSEWHERE && code == MOVING && next.due == 0 {"
+ },
+ {
+  "name": "arrival-forgotten-at-restart",
+  "file": "crates/thalamus-harness-runner/src/agent_data/freeze.rs",
+  "pkg": "thalamus-harness-runner",
+  "tests": "bring_back agent_data journal returning moves",
+  "from": "            arriving: cuts::arriving(store)?,",
+  "to": "            arriving: cuts::arriving(store).map(|_| Default::default())?,"
+ }
+]

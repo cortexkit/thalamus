@@ -4,6 +4,7 @@ use super::{
 };
 use crate::{
     agent_streams::{
+        bring_back,
         door::{Digest, Door, DoorError, Transport},
         frame::FRAME_VERSION,
     },
@@ -107,6 +108,9 @@ pub struct Receiver {
     pi: Option<FileHost>,
     claude_code: Option<FileHost>,
     chats: Option<chat::ChatHost>,
+    /// Why each harness names no version, as it was logged last: a move that waits asks again
+    /// every few seconds.
+    unknown_versions: std::sync::Mutex<BTreeMap<&'static str, String>>,
     #[cfg(feature = "test-seams")]
     after_return_cutoff: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -134,6 +138,19 @@ pub struct Pending {
     /// closed, which lies in the folder the chat had here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_chat: Option<PathBuf>,
+    /// What this table held for a chat that waits here while another computer has it: the
+    /// receipt of the move that once brought it. An abort puts it back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<Receipt>,
+}
+
+/// A row of `runner_move_receive`, without the chat's name.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Receipt {
+    cut: String,
+    native: String,
+    metadata: String,
+    started: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -159,6 +176,7 @@ impl Receiver {
             pi: None,
             claude_code: None,
             chats: None,
+            unknown_versions: Default::default(),
             #[cfg(feature = "test-seams")]
             after_return_cutoff: Default::default(),
         }
@@ -292,9 +310,12 @@ impl Receiver {
                     return Err(held(&reference.r#ref));
                 }
             }
+            let keys: Vec<_> = refs.iter().map(|(_, _, key)| key.as_str()).collect();
+            cuts.begin_arrival(id, &req.refs, &keys)?;
             for (reference, kind, key) in &refs {
                 let kind = *kind;
                 let raw = &reference.r#ref;
+                let waits = arrives_at_waiting(cuts, key, raw)?;
                 let host = self.host(kind)?.connect().await?;
                 let version = host.version().await?;
                 let path = self.path(id, key);
@@ -304,6 +325,9 @@ impl Receiver {
                     .map_err(cuts::store_error)?;
                 let pi_paths = if kind == Kind::Pi && closed.is_some() {
                     Some(closed_pi_paths(runner, key, raw)?)
+                } else if kind == Kind::Pi && waits {
+                    // The billing list may still name the chat's folder, and takes one per chat.
+                    closed_pi_paths(runner, key, raw).ok()
                 } else {
                     None
                 };
@@ -350,6 +374,7 @@ impl Receiver {
                             pi_paths,
                             billing_cut: None,
                             closed_chat,
+                            previous: None,
                         };
                         if !host.target(key, &pending)?.present().await? {
                             return Err(held(raw));
@@ -393,6 +418,7 @@ impl Receiver {
                     pi_paths,
                     billing_cut: None,
                     closed_chat,
+                    previous: None,
                 };
                 let target = host.target(key, &pending)?;
                 let present = target.present().await?;
@@ -433,6 +459,9 @@ impl Receiver {
             for (key, _, pending) in &staged {
                 // While a return is staged, billing still describes the local copy.
                 let mut metadata = value(pending);
+                if bring_back::waits_elsewhere(tx, key)? {
+                    metadata["previous"] = value(receipt(tx, key)?);
+                }
                 if let Some((true, previous)) = admission(tx, key)? {
                     if previous.native == pending.native && previous.kind == pending.kind {
                         if let Some(cut) = previous.billing_cut {
@@ -582,7 +611,19 @@ impl Receiver {
                     None if present && !started => return Err(held(&raw)),
                     None => false,
                 };
-                let expected_seq = if kind == Kind::OpenCode && mode == Some(Return::Rebuild) {
+                // Once the cut's data are being written they may lie where the record says.
+                let waits = if started {
+                    cuts.db
+                        .with_read(|conn| bring_back::waits_elsewhere(conn, &key))
+                        .map_err(cuts::store_error)?
+                } else {
+                    arrives_at_waiting(cuts, &key, &raw)?
+                };
+                // The billing list can name the chat already, from the copy that was closed or
+                // from the restored record. The history that arrives was billed where it was
+                // written, so the list says how much of it there is before the harness has it.
+                let listed = waits || mode == Some(Return::Rebuild);
+                let expected_seq = if kind == Kind::OpenCode && listed {
                     let records = loaded.records().clone();
                     Some(stage::blocking(move || spool::lock(&records).return_import_seq()).await?)
                 } else {
@@ -619,6 +660,27 @@ impl Receiver {
                             }
                             Some(bytes)
                         }
+                        (false, host::Target::File(path, host)) if waits => {
+                            let (path, host, key, native) = (
+                                path.clone(),
+                                host.clone(),
+                                key.clone(),
+                                pending.native.clone(),
+                            );
+                            let bytes = loaded.journal().len();
+                            stage::blocking(move || {
+                                if let Err(why) =
+                                    host.advance_return_billing_cut(&path, &key, &native, bytes)
+                                {
+                                    // The list usually went with the lost computer. The chat's
+                                    // first start adds it with the same limit.
+                                    tracing::debug!(session_ref = key, %why, "no billing entry to raise for the arriving journal");
+                                }
+                                Ok(())
+                            })
+                            .await?;
+                            None
+                        }
                         _ => None,
                     };
                     // This intent survives a lost reply. A repeat verifies an existing
@@ -647,8 +709,12 @@ impl Receiver {
                         if let Some(seq) = expected_seq {
                             // The old copy's billing watermark was checked before stop.
                             // Refuse to touch the rows until the new cutoff is on disk.
-                            runner.publish_return_billing_cut(&key, &pending.native, seq)
-                                .map_err(|why| failed("return_billing_unavailable", why.to_string()))?;
+                            let published = if waits {
+                                runner.publish_billing(None).map(drop)
+                            } else {
+                                runner.publish_return_billing_cut(&key, &pending.native, seq)
+                            };
+                            published.map_err(|why| failed("return_billing_unavailable", why.to_string()))?;
                         }
                         Ok(())
                     }).await;
@@ -678,7 +744,9 @@ impl Receiver {
                                 .map_err(|why| failed("stream_source_mismatch", why))
                         })
                         .await?;
-                        if let Some(expected) = expected_seq {
+                        if let Some(expected) = expected_seq.filter(|_| waits) {
+                            Some(BillingCut::Seq(actual.max(expected)))
+                        } else if let Some(expected) = expected_seq {
                             if actual != expected {
                                 tracing::warn!(session_ref = key, cut = id, expected, actual,
                                     "OpenCode returned a different sequence than the published billing cutoff");
@@ -693,11 +761,13 @@ impl Receiver {
                 let seed =
                     handoff::prepare(&key, &pending, &loaded, &target, receiver_host).await?;
                 pending.billing_cut = billing_cut;
+                pending.previous = None;
                 snapshots.push((key, raw, loaded.stream.state, pending, mode, Some(seed)));
             }
         }
         let reply = value(EmptyReply::new());
         let mut rejected = None;
+        let mut replaced = Vec::new();
         let written = cuts.db.with_conn_fenced(|tx| {
             for (key, raw, state, pending, mode, seed) in &snapshots {
                 if !current_target(tx, key, pending)? {
@@ -721,7 +791,15 @@ impl Receiver {
                         runner.drop_closed_for_rebuild(tx, key)?;
                         runner_snapshot::apply(tx, &bytes)
                     }
-                    None => runner_snapshot::apply(tx, &bytes),
+                    None => {
+                        if bring_back::waits_elsewhere(tx, key)? {
+                            // Everything the restored store knew of the chat, the wait for its
+                            // data included. The snapshot says how the chat is now.
+                            runner.drop_waiting_for_arrival(tx, key)?;
+                            replaced.push(key.as_str());
+                        }
+                        runner_snapshot::apply(tx, &bytes)
+                    }
                 } {
                     rejected = Some(snapshot_error(error));
                     return Err(rusqlite::Error::InvalidQuery);
@@ -739,6 +817,7 @@ impl Receiver {
                     _ => return Err(rusqlite::Error::InvalidQuery),
                 }
             }
+            cuts::forget_arrivals(tx, Some(id))?;
             cuts::finish(tx, request, Step::Activated, &reply)
         });
         if let Some(error) = rejected {
@@ -751,6 +830,10 @@ impl Receiver {
                 cuts.gate.thaw(&closed.cut, [key.as_str()]);
             }
         }
+        for key in replaced {
+            runner.finish_arrival(key);
+        }
+        cuts.gate.arrival_ended(id, None);
         drop(snapshots);
         self.remove_files(id).await;
         Ok(reply)
@@ -1190,9 +1273,68 @@ fn runner_held(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
 }
 
 fn current_target(conn: &Connection, key: &str, pending: &Pending) -> rusqlite::Result<bool> {
+    let replaceable = pending.closed.is_some() || bring_back::waits_elsewhere(conn, key)?;
     Ok(cuts::closed(conn, key)? == pending.closed
-        && runner_held(conn, key)? == pending.closed.is_some()
+        && runner_held(conn, key)? == replaceable
         && !retiring(conn, key)?)
+}
+
+/// Whether the move comes for a chat that waits here while another computer has it. It is
+/// refused when the harness holds something where the chat's record says.
+fn arrives_at_waiting(cuts: &Cuts, key: &str, raw: &str) -> Result<bool, ErrorBody> {
+    let (waits, nothing) = cuts
+        .db
+        .with_read(|conn| {
+            let waits = bring_back::waits_elsewhere(conn, key)?;
+            Ok((waits, waits && bring_back::nothing_here(conn, key)?))
+        })
+        .map_err(cuts::store_error)?;
+    if waits && !nothing {
+        return Err(held(raw));
+    }
+    Ok(waits)
+}
+
+fn receipt(conn: &Connection, key: &str) -> rusqlite::Result<Option<Receipt>> {
+    conn.query_row(
+        "SELECT cut_id, native_session, metadata, started FROM runner_move_receive
+         WHERE session_ref=?1",
+        [key],
+        |row| {
+            Ok(Receipt {
+                cut: row.get(0)?,
+                native: row.get(1)?,
+                metadata: row.get(2)?,
+                started: row.get(3)?,
+            })
+        },
+    )
+    .optional()
+}
+
+/// Forget what cut `id` staged, and put back the receipts that it had replaced.
+pub(super) fn unstage(conn: &Connection, id: &str) -> rusqlite::Result<()> {
+    let staged: Vec<(String, Pending)> = conn
+        .prepare("SELECT session_ref, metadata FROM runner_move_receive WHERE cut_id=?1")?
+        .query_map([id], |row| Ok((row.get(0)?, cuts::read_json(row, 1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    conn.execute("DELETE FROM runner_move_receive WHERE cut_id=?1", [id])?;
+    for (key, pending) in staged {
+        if let Some(previous) = pending.previous {
+            conn.execute(
+                "INSERT INTO runner_move_receive(session_ref,cut_id,native_session,metadata,started)
+                 VALUES (?1,?2,?3,?4,?5)",
+                params![
+                    key,
+                    previous.cut,
+                    previous.native,
+                    previous.metadata,
+                    previous.started
+                ],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn retiring(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
@@ -1200,12 +1342,12 @@ fn retiring(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
 }
 
 fn unavailable_target(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
-    let closed = cuts::closed(conn, key)?.is_some();
+    let replaceable = cuts::closed(conn, key)?.is_some() || bring_back::waits_elsewhere(conn, key)?;
     let held = runner_held(conn, key)?;
-    Ok(closed != held || retiring(conn, key)? || conn.query_row(
+    Ok(replaceable != held || retiring(conn, key)? || conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM runner_move_receive r JOIN runner_move_cut c ON c.cut_id=r.cut_id
          WHERE r.session_ref=?1 AND (NOT ?2 OR c.step<>'activated'))",
-        params![key, closed], |r| r.get::<_, bool>(0),
+        params![key, replaceable], |r| r.get::<_, bool>(0),
     )?)
 }
 
@@ -1411,15 +1553,29 @@ fn release(version: &str) -> Option<Vec<u64>> {
 /// refusal here would stop them all.
 pub(crate) async fn formats(receiver: Option<&Receiver>) -> Formats {
     let mut versions = Vec::new();
-    let mut take = |kind: Kind, version: Result<Option<String>, ErrorBody>| match version {
-        Ok(version) => versions.extend(version.map(|version| (kind, version))),
-        Err(error) => tracing::info!(
-            harness = kind.harness(),
-            reason = %error.message,
-            "chats of this harness can't move here now: its version isn't known"
-        ),
-    };
     if let Some(receiver) = receiver {
+        let mut take = |kind: Kind, version: Result<Option<String>, ErrorBody>| {
+            let mut unknown = receiver
+                .unknown_versions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            match version {
+                Ok(version) => {
+                    unknown.remove(kind.harness());
+                    versions.extend(version.map(|version| (kind, version)));
+                }
+                Err(error) => {
+                    if unknown.get(kind.harness()) != Some(&error.message) {
+                        tracing::info!(
+                            harness = kind.harness(),
+                            reason = %error.message,
+                            "chats of this harness can't move here now: its version isn't known"
+                        );
+                        unknown.insert(kind.harness(), error.message);
+                    }
+                }
+            }
+        };
         take(Kind::OpenCode, receiver.opencode_version().await);
         if let Some(pi) = &receiver.pi {
             take(Kind::Pi, pi.version().await.map(Some));
@@ -1539,7 +1695,10 @@ pub(crate) async fn diverged(
         let key = local_key(cuts, kind, reference)?;
         let (closed, held) = cuts
             .db
-            .with_read(|conn| Ok((cuts::closed(conn, &key)?, runner_held(conn, &key)?)))
+            .with_read(|conn| {
+                let held = runner_held(conn, &key)? && !bring_back::nothing_here(conn, &key)?;
+                Ok((cuts::closed(conn, &key)?, held))
+            })
             .map_err(cuts::store_error)?;
         let state = match (closed, held) {
             (Some(closed), true) => {
