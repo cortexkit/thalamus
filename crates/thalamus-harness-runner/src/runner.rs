@@ -596,6 +596,9 @@ pub const GROUPS_PI: &[&str] = &[
     // Either message also lets go a call that its provider holds, for example until a person
     // approves it (`native_tools::held_release`).
     groups::HELD_RELEASE,
+    // A run whose session's scope has ended waits a minute for a later epoch of it, and then
+    // ends with a reason of its own (`crate::scope_epochs`).
+    groups::SCOPE_END_WAIT,
     // `session.stop_all` ends the turn as an immediate Stop does, then asks every tool
     // provider of the plan to stop what it runs for the session (`runner::stop_all`).
     groups::STOP_ALL,
@@ -929,6 +932,9 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // Either message also lets go a call that its provider holds, for example until a person
     // approves it (`native_tools::held_release`).
     groups::HELD_RELEASE,
+    // A run whose session's scope has ended waits a minute for a later epoch of it, and then
+    // ends with a reason of its own (`crate::scope_epochs`).
+    groups::SCOPE_END_WAIT,
     // `session.stop_all` ends the turn as an immediate Stop does, then asks every tool
     // provider of the plan to stop what it runs for the session (`runner::stop_all`).
     groups::STOP_ALL,
@@ -1018,6 +1024,9 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     // Either message also lets go a call that its provider holds, for example until a person
     // approves it (`native_tools::held_release`).
     groups::HELD_RELEASE,
+    // A run whose session's scope has ended waits a minute for a later epoch of it, and then
+    // ends with a reason of its own (`crate::scope_epochs`).
+    groups::SCOPE_END_WAIT,
     groups::STRUCTURED_OUTPUT,
     groups::SUBMIT_STREAMED_SIBLINGS,
     groups::PLANS,
@@ -1338,6 +1347,9 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     // Either message also lets go a call that its provider holds, for example until a person
     // approves it (`native_tools::held_release`).
     groups::HELD_RELEASE,
+    // A run whose session's scope has ended waits a minute for a later epoch of it, and then
+    // ends with a reason of its own (`crate::scope_epochs`).
+    groups::SCOPE_END_WAIT,
     groups::CLIENT_MESSAGE_ID,
     // The shared runner serves these on every host; each is proven on the real agent
     // (`antigravity::host::tests_real::parity`).

@@ -118,6 +118,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "call_yield",
         "notice_yield",
         "held_release",
+        "scope_end_wait",
         "stop_all",
         "admission_reports",
         "interrupt_reason",

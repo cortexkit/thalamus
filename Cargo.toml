@@ -78,13 +78,13 @@ subc-client-rs = "=0.50.4"
 subc-config = "=0.2.3"
 subc-jsonc = "=0.1.5"
 subc-os = "=0.1.62"
-cortexkit-role-tool-provider = "=0.15.42"
+cortexkit-role-tool-provider = "=0.15.43"
 cortexkit-role-step-transform-provider = "=0.6.0"
 cortexkit-role-agent-data = "0.4.2"
 # The Claude Code gateway uses this protocol to serve history reads with message tags
 # it assigns.
 # `saved-output-files`: the writer of the files that keep a cut tool result whole.
-cortexkit-role-llm-runner = { version = "=0.10.73", features = ["saved-output-files"] }
+cortexkit-role-llm-runner = { version = "=0.10.78", features = ["saved-output-files"] }
 cortexkit-role-budget = "=0.1.11"
 fusiform-protocol = "=0.110.0"
 # The daemon's own project-root canonicalization: the spelling every route bind presents.

@@ -2976,6 +2976,7 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
         "held_calls",
         "run_awaits",
         "held_release",
+        "scope_end_wait",
     ] {
         assert!(
             capabilities.iter().any(|c| c == declared),
