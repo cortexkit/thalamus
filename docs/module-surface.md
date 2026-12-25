@@ -871,6 +871,11 @@ connection, that it runs the released app. Subconscious stamps who opened a rout
 proof (`peer-build/v1`), so nothing a phone sends counts for it. The person confirms an
 install on the phone, as the computer's safety level says: with a tap, or with "Verify it's
 you". `harness.remove` stays with the computer, and every other paired device or app gets
+`harness.status`, `harness.install` and `harness.remove` answer any program of the person on a
+management route without a scope. An app may name itself in its route's identity (`harness` and
+`session`). A route with a scope is a chat's, and is refused `caller_forbidden`, like another
+module's route.
+
 `caller_forbidden`.
 
 At most one question for each operation, and four in all, wait for the person at a time. A

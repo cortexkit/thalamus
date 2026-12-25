@@ -2390,19 +2390,38 @@ type RouteBinding = (
     Option<subc_protocol::BindIdentity>,
 );
 
+/// Admit the operator to an operation of the management surface that only `ck` calls: on a
+/// route that names no session.
 fn admit_operator_management(
     operation: &str,
     binding: Option<&RouteBinding>,
 ) -> Result<(), (&'static str, String)> {
-    let principal = binding.and_then(|(principal, target, stamp, identity)| match target {
-        subc_protocol::RouteTarget::ManagementSurface { .. }
-            if stamp.is_none() && identity.as_ref().is_none_or(|id| id.session.is_empty()) =>
-        {
-            principal.as_ref()
-        }
-        _ => None,
-    });
-    crate::agent_streams::admit_operator(operation, principal, false)
+    if binding
+        .is_some_and(|(.., identity)| identity.as_ref().is_some_and(|id| !id.session.is_empty()))
+    {
+        return Err((
+            "caller_forbidden",
+            format!("{operation} is the operator's: call it on a route that names no session"),
+        ));
+    }
+    admit_person(operation, binding)
+}
+
+/// Admit any program of the person, such as `ck` or the desktop app. An app names itself in its
+/// route's identity (`session` holds a name of the app's own), so that name isn't a chat's and
+/// refuses nobody. A chat's own route has a scope, and the daemon stamps it.
+fn admit_person(
+    operation: &str,
+    binding: Option<&RouteBinding>,
+) -> Result<(), (&'static str, String)> {
+    let Some((principal, subc_protocol::RouteTarget::ManagementSurface { .. }, stamp, _)) = binding
+    else {
+        return Err((
+            "caller_forbidden",
+            format!("{operation} is served on the management surface"),
+        ));
+    };
+    crate::agent_streams::admit_operator(operation, principal.as_ref(), stamp.is_some())
 }
 
 /// Serve the control channel, `events_get`, `diagnostics.findings`, and the `llm-runner/v1`
@@ -3250,9 +3269,12 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         let phone = binding.is_some()
                             && phones.contains(&(frame.header.channel, frame.header.epoch))
                             && paired_phone::may_ask(op);
-                        if let Err((code, message)) = admit_operator_management(op, binding.as_ref()).or_else(|refused| {
+                        if let Err((code, message)) = admit_person(op, binding.as_ref()).or_else(|refused| {
                             phone.then_some(()).ok_or(refused)
                         }) {
+                            let caller = binding.as_ref().and_then(|(principal, ..)| principal.as_ref());
+                            let scoped = binding.as_ref().is_some_and(|(_, _, stamp, _)| stamp.is_some());
+                            tracing::warn!(target: "harness_ops", operation = op, ?caller, scoped, "refused a request about the agent programs");
                             send(tx, error(&frame, code, &message)?).await?;
                             continue;
                         }
