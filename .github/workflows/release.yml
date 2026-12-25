@@ -1,7 +1,11 @@
 name: Release
 
+# A version is built once. Pushing a commit to `release/v<version>` makes its final files,
+# signed and with Apple's ticket, and publishes nothing: people install and try those files.
+# Pushing the tag `v<version>` on the same commit builds nothing and publishes exactly them.
 on:
   push:
+    branches: ['release/v[0-9]*']
     tags: ['v[0-9]*']
   # Rehearse the build, signing and verification without writing a release.
   workflow_dispatch:
@@ -16,10 +20,11 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  # A newer commit on the release branch replaces the one before it. A tag is never stopped.
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
 
 env:
-  # A tag publishes all five targets. A rehearsal can leave out Windows, whose native test
+  # A version has all five targets. A rehearsal can leave out Windows, whose native test
   # suite takes the longest.
   THALAMUS_PUBLISH_WINDOWS: ${{ github.event_name == 'push' || inputs.windows == true }}
   # The oldest CortexKit core whose settings and update steps this module works with.
@@ -45,7 +50,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@1.100.1
 
-      - name: Compare the tag against the ck-thalamus-harness crate version
+      - name: Compare the branch or tag against the ck-thalamus-harness crate version
         id: source
         shell: bash
         run: |
@@ -53,15 +58,15 @@ jobs:
           [[ "$revision" == "$(git rev-parse --verify "${GITHUB_SHA}^{commit}")" ]]
           version=$(cargo metadata --locked --no-deps --format-version 1 \
             | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "thalamus-harness-module"))')
-          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" != "v$version" ]]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match the ck-thalamus-harness crate version $version"
+          if [[ "$GITHUB_EVENT_NAME" == push && "${GITHUB_REF_NAME#release/}" != "v$version" ]]; then
+            echo "::error::$GITHUB_REF_NAME does not match the ck-thalamus-harness crate version $version"
             exit 1
           fi
           matrix=$(python3 scripts/release/assets.py matrix "$THALAMUS_PUBLISH_WINDOWS")
           printf 'revision=%s\nversion=%s\nmatrix=%s\n' "$revision" "$version" "$matrix" >> "$GITHUB_OUTPUT"
 
       - name: Require green push CI for a publishable tag
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         shell: bash
         env:
           REVISION: ${{ steps.source.outputs.revision }}
@@ -89,6 +94,7 @@ jobs:
 
   build:
     name: Build ${{ matrix.target }}
+    if: github.ref_type == 'branch'
     needs: verify
     runs-on: ${{ matrix.runner }}
     # The macOS build alone takes about an hour on a hosted runner, before notarization.
@@ -296,8 +302,10 @@ jobs:
           name: release-assets
           path: release-assets/
           if-no-files-found: error
+          # A version's files wait for their tag.
+          retention-days: ${{ github.event_name == 'push' && 30 || 7 }}
 
-      # A rehearsal writes the text, too, so a missing sentence or version shows before a tag.
+      # The tag writes the text again. This one shows a missing sentence or version earlier.
       - name: Write the release's title and text
         uses: cortexkit/commons/.github/actions/release-text@fb38d47a94ec9b57926f247efc2aab981f929244
         with:
@@ -316,30 +324,71 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Verify uploaded draft and publish release
+    name: Publish the files of the release branch
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [verify, assemble]
+    needs: verify
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
+      actions: read
       contents: write
+    env:
+      RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    defaults:
+      run:
+        shell: bash
     steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.verify.outputs.revision }}
+          persist-credentials: false
+
+      # The files that people tried, never new ones: those of the newest green run of this
+      # workflow for this very commit on this version's branch.
+      - name: Find the run that made this version's files
+        id: files
+        run: |
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?head_sha=$RELEASE_REVISION&event=push&status=success&per_page=100" \
+            --jq "[.workflow_runs[] | select(.head_branch == \"release/$GITHUB_REF_NAME\")] | first | .id // empty")
+          if [[ -z "$run" ]]; then
+            echo "::error::no green run on release/$GITHUB_REF_NAME made files from $RELEASE_REVISION; push that branch first"
+            exit 1
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "The files are those of run $run." >> "$GITHUB_STEP_SUMMARY"
+
       - uses: actions/download-artifact@v4
         with:
           name: release-assets
           path: release-assets
+          run-id: ${{ steps.files.outputs.run }}
+          github-token: ${{ github.token }}
 
-      - uses: actions/download-artifact@v4
+      - name: Check that the files are whole and of this commit
+        run: |
+          cd release-assets
+          for target in darwin-arm64 linux-x64 linux-arm64 windows-x64 windows-arm64; do
+            sha256sum --check "ck-thalamus-harness-$target.zip.sha256"
+          done
+          sha256sum --check module-thalamus-harness.md.sha256
+          [[ $(jq --raw-output '.binaries["ck-thalamus-harness"].reports' release-manifest.json) == "$RELEASE_REVISION" ]]
+          { echo '```'; cat ./*.zip.sha256; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      # Written with the tag, because its link has to lead to a page that is online by now.
+      - name: Write the release's title and text
+        uses: cortexkit/commons/.github/actions/release-text@fb38d47a94ec9b57926f247efc2aab981f929244
         with:
-          name: release-text
-          path: release-text
+          module-id: thalamus-harness
+          module-name: Thalamus
+          version: ${{ needs.verify.outputs.version }}
+          page: docs/module/thalamus-harness.md
+          manifest: release-assets/release-manifest.json
+          first-version: 0.1.0
+          changes: .cortexkit/release-notes/v${{ needs.verify.outputs.version }}.md
 
       - name: Upload to a draft, verify remote bytes, then publish
-        shell: bash
-        env:
-          RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
         run: |
           gh release create "$GITHUB_REF_NAME" release-assets/* --draft --verify-tag \
             --title "$(cat release-text/title.txt)" --notes-file release-text/text.md
