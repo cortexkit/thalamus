@@ -308,6 +308,8 @@ mod export;
 mod fork;
 mod moved;
 #[cfg(any(unix, windows))]
+pub(crate) use moved::ModelNames;
+#[cfg(any(unix, windows))]
 mod on_demand;
 pub mod open;
 pub(crate) mod structured;
@@ -1366,6 +1368,7 @@ impl PiHeadHost {
                 runner.observe_retry(&retry_reference, event);
             }
         }));
+        self.follow_models(&rpc, &reference, cwd);
         attach.send_replace(AttachState::Attached);
         // Pi reads its stdin only once its extensions have started, and the attach is
         // part of that start, so the answers are awaited apart from the attach. The
@@ -1376,17 +1379,7 @@ impl PiHeadHost {
             if let Err(error) = rpc.get_state().await {
                 tracing::warn!(target: "pi_head", session = %reference, %error, "the attached Pi head's state could not be read");
             }
-            match rpc.model_roster().await {
-                Ok(listed) => {
-                    let mut models = models.lock().unwrap();
-                    if listed.while_current(|_| ()).is_some() {
-                        models.insert(folder, listed);
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(target: "pi_head", session = %reference, %error, "the attached Pi head's models could not be read");
-                }
-            }
+            moved::read_models(&models, &rpc, &reference, folder).await;
         });
         Ok(())
     }

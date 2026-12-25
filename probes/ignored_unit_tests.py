@@ -605,6 +605,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::supervise::catalog::tests::real_pi_catalog_lists_scoped_sign_in_models_and_recovers_after_timeout",
     "thalamus-harness-module pi_hosted::tests::real::sign_in_plugins::real_hosted_pi_catalog_probe_stops_while_models_are_pending",
     "thalamus-harness-module pi_hosted::supervise::catalog::tests::real_pi_catalog_ready_notices_refresh_the_serves_list",
+    # New models from the online lists: in a running head, and in a Pi started only for its
+    # list. A file stands in for pi.dev.
+    "thalamus-harness-module pi_hosted::tests::real::online_models::real_hosted_pi_learns_a_new_model_and_the_module_lists_it",
+    "thalamus-harness-module pi_hosted::supervise::catalog::repeat_tests::real_pi_started_for_its_list_offers_a_model_released_after_it",
     "thalamus-harness-module pi_hosted::tests::real::sign_in_plugins::real_hosted_pi_paid_platform_serves_lists_the_exact_catalog_models",
     "thalamus-harness-module pi_hosted::tests::real::sign_in_plugins::real_hosted_pi_runs_google_models_on_claustrums_google_platform_provider",
     # The same setup with a stand-in auth plugin that reports a 429 as `exhausted` through

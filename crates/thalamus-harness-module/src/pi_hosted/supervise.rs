@@ -109,6 +109,8 @@ pub(crate) struct Settings {
     /// What this build serves of a head an earlier instance left under its holder; a
     /// holder whose record fails it at `hello` stays Unknown and unattached.
     pub compat: Arc<crate::holder_launch::compat::Compat>,
+    /// How often a Pi is started again for the model catalog while no listed head runs.
+    pub catalog_every: Duration,
     pub update: drain::Settings,
     /// Ends the runs on a head's Pi, by the session file Pi ran on, with a run-ending
     /// reason; whether they were ended. `None` ends nothing (no runner, as in a test).
@@ -125,7 +127,7 @@ pub(crate) struct Settings {
     pub stdin_unknown: Option<Arc<tokio::sync::Notify>>,
 }
 
-mod catalog;
+pub(super) mod catalog;
 #[path = "drain.rs"]
 pub(super) mod drain;
 #[path = "on_demand.rs"]
@@ -314,6 +316,7 @@ pub(crate) fn start(
             reask: thalamus_holder::reask_every(),
             serve_wait: thalamus_holder::hello_wait(),
             compat,
+            catalog_every: catalog::READ_AGAIN,
             update: drain::Settings::new(
                 runner.clone(),
                 crate::config::host_drain_max(drain_max_minutes),

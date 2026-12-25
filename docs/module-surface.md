@@ -682,6 +682,29 @@ it, and sends every request to the module through that listener with the token a
 bearer. The holder checks the token and passes each request to the attached module
 instance; with none attached it answers `503 recovering`.
 
+#### New models
+
+Hosted Pis ask `https://pi.dev/api/models/providers/<provider>` for their model lists, so that
+a model released after the installed Pi is offered without a restart and without a newer Pi.
+Pi asks for each provider it has a login for; the vault's placeholders count as logins. It
+keeps the answers in `models-store.json` in its agent folder. All on-demand Pis share one such
+folder, and each listed head has its own.
+
+- A running Pi looks after its sign-in packages have registered their providers, and then
+  every 30 minutes. Pi itself sends a request for a provider at most every four hours. It does
+  not limit OpenRouter's list, so the extension asks for that one only after each four hours
+  of a Pi's life. When Pi offers other models after a look, the extension tells the module, and
+  the module reads the list again.
+- When no listed head runs, the module starts a Pi only to read its list. That Pi looks for
+  at most ten seconds first. The module starts it again every four hours, and once when an
+  on-demand Pi has learned a model that the module doesn't list. A read that fails keeps the
+  list that was published.
+
+`PI_OFFLINE`, set to anything in `pi.env` or `pi.hosted_heads.env`, turns all of these requests
+off. Pi then offers the models it was built with and the ones in its `models-store.json`.
+Without a network the lists stay as they are, and the extension says so in the log once until
+a look succeeds again.
+
 A listed head whose Pi exits is started again after one second, doubling with each start
 that fails or exits within a minute, to at most a minute, and only once the old holder,
 keeper and Pi are proven gone. If a listed head this module instance launched hasn't
