@@ -17,12 +17,15 @@ The [Release workflow](../.github/workflows/release.yml) uses
 rigs stop the runner or its host supervisor. Each supported target must pass its
 native tests before packaging. On Linux, x86-64 and arm64 each build on their own
 architecture with pinned cargo-zigbuild and Zig, targeting glibc 2.28. Before
-packaging, the workflow rejects binaries that require a newer glibc. macOS uses
-Developer ID Application signing with the hardened runtime and no entitlements,
-then submits the ZIP for notarization. The workflow verifies the extracted
-executable and loads the host code in a fresh folder, then writes a SHA-256
-sidecar for each final ZIP and `release-manifest.json` for the installer. It also
-attaches the module's page for the documentation site,
+packaging, the workflow rejects binaries that require a newer glibc. On macOS,
+the shared `macos-module-app` action signs `Code Tools.app` (`io.cortexkit.code-tools`)
+with a Developer ID Application certificate, the hardened runtime and no
+entitlements. It notarizes the app, staples the ticket and checks the finished ZIP.
+The workflow checks third-party notices and runs the extracted executable on every
+target. It loads the separately packaged host code on Linux and Windows. Each ZIP
+has a SHA-256 sidecar. The installer reads `release-manifest.json`, whose `requires_core`
+comes from `THALAMUS_REQUIRES_CORE` in the Release workflow's top-level `env`.
+The workflow also attaches the module's page for the documentation site,
 `docs/module/thalamus-harness.md` as committed, under the
 name `module-thalamus-harness.md` with its own SHA-256 sidecar.
 
@@ -33,12 +36,21 @@ what changed for people who use the module into
 `.cortexkit/release-notes/v<version>.md`; without that file, or while the page isn't
 public, a tag publishes nothing.
 
-Each ZIP has the executable at its root alongside `opencode2-plugin/thalamus/`,
-`pi-extension/thalamus/` and `claude-code-plugin/thalamus/`. The OpenCode and Pi
+The Linux and Windows ZIPs have the executable at the root alongside
+`opencode2-plugin/thalamus/`, `pi-extension/thalamus/` and `claude-code-plugin/thalamus/`. The OpenCode and Pi
 trees include their vendored Wasm. Stage the host folders as described in §3.1;
 if configuring a loader, copy it from the plugin's nested `loader/` folder
 (`opencode2-plugin/thalamus/loader/` or `pi-extension/thalamus/loader/`) to the
 configured loader path. No `node_modules` or test data ships in the ZIP.
+
+`ck-thalamus-harness-darwin-arm64.zip` contains only `Code Tools.app`. Its executable
+is at `Code Tools.app/Contents/MacOS/ck-thalamus-harness` and its notices at
+`Code Tools.app/Contents/Resources/THIRD-PARTY-NOTICES.md`. The executable carries
+the three host trees and writes them out for automatically managed hosts when needed.
+For a manually configured host, stage its tree from the release commit (§3.1).
+Use the intact app to stage, install or roll back the macOS release: copying out,
+renaming or hard-linking just the executable breaks the signature. A path in `bin/`,
+including `ck-harness` for the `ck harness` command, can be a symbolic link into the app.
 
 To rehearse without publishing, manually dispatch the workflow. To publish,
 use a `v<crate version>` tag on a commit that landed on the default branch (`main`) and passed push
@@ -140,8 +152,8 @@ A schema-2 rollback build reads and writes the same database, leaving the new co
 NULL on rows it writes. Before placing a build that writes those columns, check Astrocyte's
 join with the [payer Runs sample](../crates/thalamus-harness-module/test-vectors/payer-runs-v1/).
 
-Keep the currently placed binary as the rollback copy, then run, for the module's
-live store:
+Keep the currently placed binary as the rollback copy (the whole app for a bundled
+macOS release), then run, for the module's live store:
 
 ```sh
 python3 probes/rollback_floor_check.py \
@@ -170,8 +182,8 @@ The check opens the store read-only, so it is safe against a live store. Its rul
 
 ### 2.2 The live hosts' compatibility
 
-First place the host code the staged build expects (§3.1), then ask the staged build
-what it would do with each host the running module keeps:
+First place any manually configured host code the staged build expects (§3.1), then
+ask the staged build what it would do with each host the running module keeps:
 
 ```sh
 THALAMUS_HARNESS_CONFIG=<deployment file the staged build will start with> \
@@ -179,7 +191,10 @@ THALAMUS_HARNESS_CONFIG=<deployment file the staged build will start with> \
   --holders <module data folder>/holders --data <module data folder>
 ```
 
-It reads the holders' records and the configuration: the deployment file that
+For a bundled macOS candidate or rollback, pass the path to the executable inside
+the intact app to either check.
+
+The compatibility check reads the holders' records and the configuration: the deployment file that
 `THALAMUS_HARNESS_CONFIG` names (`config.json` in the `--data` folder without it), and
 the user settings file `<config home>/cortexkit/thalamus-harness.jsonc` as it is on disk,
 not the settings the daemon's config gate ([module
@@ -274,9 +289,9 @@ terminal (§3.3).
    holds only what is installed, and the module refuses a file with any other key and
    doesn't start. Never enable the module's setting alone: it would leave hosts for the
    daemon to stop while their turns are still recorded as running.
-2. Place the host code the build expects beside what the running module uses, never
-   over it: a running OpenCode 2 server reloads its plugin when the plugin's files
-   change.
+2. If you configure a host manually, place the host code the build expects beside
+   what the running module uses, never over it: a running OpenCode 2 server reloads
+   its plugin when the plugin's files change.
 
    - The OpenCode 2 plugin: a new folder, named in `opencode2.plugin` of the deployment
      file the staged build will start with.
@@ -314,7 +329,8 @@ module read its own at start.
 ### 3.2 When §2.2 answers `restart`
 
 1. Put the deployment file §2.2 judged in place, and copy the staged binary to
-   `<placed binary>`.
+   `<placed binary>`. For a macOS app, place the whole app and replace the link at
+   `<placed binary>` to point into it; do not copy the executable over the link.
 2. Have the daemon restart the module. The hosts stay up, and the new instance adopts
    them, only while both settings say the daemon carries the module's containment
    across a restart (§3.1): `carry_containment: true` in the daemon's module entry in
@@ -366,7 +382,8 @@ build starts with no host left from the old one:
    `<module data folder>/holders/*.json` names its holder, keeper and host by pid and
    start time, and none of those processes may still be running.
 4. Place the build while the module is stopped: copy the staged binary to
-   `<placed binary>`, with its host code and configuration (§3.1). Don't restart the
+   `<placed binary>` (or place the intact app and its link as in §3.2), with its
+   configuration and any manually configured host code (§3.1). Don't restart the
    module in between.
 5. Enable the module again. It starts fresh and launches new hosts.
 
@@ -487,7 +504,7 @@ for orphan sidecars, including ones whose fork record already marks cleanup comp
 A Pi fork used by an older extension needs a fresh fork after upgrading: a used fork
 cannot rebuild a missing base or use a saved model object from an older format.
 
-Copying the rollback copy over `<placed binary>` and restarting, without these checks,
+Putting the rollback build at `<placed binary>` and restarting, without these checks,
 is not a planned rollback: the store may be past what the copy can open, and what
 happens to the hosts is left to the outgoing module's check when its control connection
 ends (§3.2): the copy is another image, so the check runs the copy's

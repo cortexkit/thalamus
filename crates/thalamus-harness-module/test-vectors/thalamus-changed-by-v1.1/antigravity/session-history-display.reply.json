@@ -1,0 +1,102 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_9b8ff5eb13e14b73a2dca6e3890f1bb6",
+  "messages": [
+    {
+      "mid": "step-0",
+      "ordinal": 1,
+      "row": {
+        "changed_by": [
+          "key-guard"
+        ],
+        "parts": [
+          {
+            "part": "0",
+            "text": "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text. The key is [taken-out-by-key-guard].",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text. The key is [taken-out-by-key-guard]."
+      },
+      "written_at": 1798190107589
+    },
+    {
+      "mid": "step-1",
+      "ordinal": 2,
+      "row": {
+        "model": "antigravity-gemini-4-neon",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "step-1",
+          "set_id": "empty-reply:step-1"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "I will echo the sample text.",
+            "type": "text"
+          },
+          {
+            "arguments": "{\"text\":\"sample text\",\"toolSummary\":\"Echo text\"}",
+            "call_key": "g:74b87a0d-80a4-48bb-91cc-0d9ba47c40d2/step-1/ce6e5b10-81fc-470f-930d-30785077c6ff",
+            "finished_at": 1798190107671,
+            "name": "echo",
+            "part": "1",
+            "schema_pin": "tp1:echo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+            "started_at": 1798190107669,
+            "tool_call_id": "ce6e5b10-81fc-470f-930d-30785077c6ff",
+            "type": "tool_call"
+          }
+        ],
+        "role": "assistant",
+        "text": "I will echo the sample text."
+      },
+      "written_at": 1798190107611
+    },
+    {
+      "mid": "step-2",
+      "ordinal": 3,
+      "row": {
+        "parts": [
+          {
+            "content": "The tool answered.",
+            "part": "0",
+            "tool_call_id": "ce6e5b10-81fc-470f-930d-30785077c6ff",
+            "type": "tool_result"
+          }
+        ],
+        "role": "tool",
+        "text": ""
+      },
+      "written_at": 1798190107632
+    },
+    {
+      "mid": "step-3",
+      "ordinal": 4,
+      "row": {
+        "model": "antigravity-gemini-4-neon",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "step-3",
+          "set_id": "empty-reply:step-3"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "The echo is complete.",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "The echo is complete."
+      },
+      "written_at": 1798190107675
+    }
+  ]
+}

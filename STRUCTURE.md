@@ -12,11 +12,11 @@ A map of the repository, where new code belongs, and the checks a change must pa
 | `pi-extension/thalamus/` | The extension Pi heads load. TypeScript that Pi loads as it is, with no build step; `npm run typecheck` checks it against Pi 1.11.0's own declarations. `head/` is the head path: attach, step rendering, tools, markers, live events. `shim/` holds the live-event batcher and the deadline helper. The npm and Bun lockfiles pin the same dependencies for tests that use Pi itself. |
 | `claude-code-plugin/thalamus/` | The plugin each Claude Code session loads: hooks that strip Claude Code's injected text, handle compaction markers, and apply the run's selected model and effort. |
 | `probes/` | Repository guards, operator checks and opt-in measurement rigs (below). |
-| `scripts/` | Serial and parallel landing checks (`gate.sh`, `gate-parallel.sh`, `gate_parallel.py`), `check-cortexkit-layout.sh`, placement and pinned-tree helpers (`stage-compatibility.sh`, `extract-pinned-tree.sh`), `test-only-markers.txt` (strings only test code leaves in the binary; staging, the landing gate and the release build refuse them), and `release/` (release build, Linux glibc floor check, macOS signing/notarization, ZIP asset packaging). CI checks the release assets and the glibc gate with `tests/release_assets.py` in this directory. |
+| `scripts/` | Serial and parallel landing checks (`gate.sh`, `gate-parallel.sh`, `gate_parallel.py`), `check-cortexkit-layout.sh`, placement and pinned-tree helpers (`stage-compatibility.sh`, `extract-pinned-tree.sh`), `test-only-markers.txt` (strings only test code leaves in the binary; staging, the landing gate and the release build refuse them), and `release/` (release build, Linux glibc floor check, Linux and Windows packaging, and release ZIP verification). CI checks the release assets and the glibc gate with `tests/release_assets.py` in this directory. |
 | `tests/support/` | Test helpers shared across crates. |
 | `docs/` | Public contracts and operator guides, one topic per file. |
 | `.github/workflows/ci.yml` | The CI job. |
-| `.github/workflows/release.yml` | The GitHub release workflow (builds, signs/notarizes on macOS, packages, and publishes release assets; see [deploy and roll back](docs/deploy-and-rollback.md#github-releases)). |
+| `.github/workflows/release.yml` | The GitHub release workflow (builds, uses the shared `macos-module-app` action to package and check the signed and notarized `Code Tools.app`, and publishes release assets; see [deploy and roll back](docs/deploy-and-rollback.md#github-releases)). |
 
 ## Crates
 

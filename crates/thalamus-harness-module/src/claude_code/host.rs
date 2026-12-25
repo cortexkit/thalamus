@@ -4047,6 +4047,13 @@ impl Host for ClaudeCodeHost {
         true
     }
 
+    /// Claude Code is idle a moment before the runner holds the turn's last rows and hears
+    /// how it ended. A prompt handed over in that moment starts a run that the runner takes
+    /// for the end of the one before, which then counts as cut although its answer is whole.
+    fn needs_settled_predecessor(&self) -> bool {
+        true
+    }
+
     /// What the gate recorded refusing each call of the session's newest run at its step
     /// limit, kept with the run's steps ([`RunSteps::refused`]).
     fn step_limit_refusals(

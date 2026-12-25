@@ -30,12 +30,13 @@ use crate::runner::{Refusal, Runner};
 
 /// The members that a row has on every read. The others are answered when the caller asks
 /// for them, as on the runner's own rows.
-const ALWAYS: [&str; 5] = [
+const ALWAYS: [&str; 6] = [
     "written_at",
     "delivered_as",
     "tool_calls",
     "run",
     "completed_at",
+    "changed_by",
 ];
 
 /// Which optional members a read asks for, and how it wants media and large payloads: the same

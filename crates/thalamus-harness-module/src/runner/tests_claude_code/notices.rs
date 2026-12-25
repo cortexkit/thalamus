@@ -157,7 +157,6 @@ async fn a_send_rides_the_result_a_request_first_sends_and_reads_serve_it_as_a_n
         assert_eq!(send(&rig, id).delivery, mode, "{id}");
         let receipt = receipt(&rig, id);
         assert_eq!(receipt["as"], "step", "{id}: {receipt}");
-        assert_eq!(receipt["ref"], CALL_KEY, "{id}: {receipt}");
         assert_eq!(receipt["call_key"], CALL_KEY, "{id}: {receipt}");
     }
 
@@ -183,6 +182,9 @@ async fn a_send_rides_the_result_a_request_first_sends_and_reads_serve_it_as_a_n
         result_mid,
         crate::claude_code::journal::message_hash(&haiku["messages"][2])
     );
+    for id in ["ride-1", "note-1"] {
+        assert_eq!(receipt(&rig, id)["ref"], result_mid, "{id}");
+    }
     let mut live = rig
         .runner
         .subscribe(&rig.binding, &json!({"from": "start"}))
@@ -269,7 +271,7 @@ async fn on_a_model_without_turn_notes_a_send_takes_its_lists_next_mode() {
         [on_the_call("NOTE TEXT", false)]
     );
     assert_eq!(send(&rig, "note-1").delivery, "tool_result");
-    assert_eq!(receipt(&rig, "note-1")["ref"], CALL_KEY);
+    assert_eq!(receipt(&rig, "note-1")["call_key"], CALL_KEY);
     assert_eq!(send(&rig, "only-1").delivery, "");
     assert_eq!(
         read_notices(&rig).await.1,

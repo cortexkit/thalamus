@@ -249,21 +249,19 @@ impl Runner {
             }
         };
         let run = landed.first().and_then(|(_, (given, _))| given.run.clone());
-        let mut events = Vec::new();
+        // The message the agent stores this call's result as.
+        let result = landed.first().map(|(_, (given, _))| given.result.clone());
+        let mut notices = Vec::new();
         let mut landed: Vec<SendRecord> = landed
             .into_iter()
             .zip(served.iter().cycle())
             .map(|((_, (given, mut send)), served)| {
                 let text = send.prompt.take().unwrap_or_default();
                 let entry_mid = entry_mid(&send.send_id);
-                let mut delivered = Delivered::new(delivered_as::STEP)
-                    .with_ref(&given.call_key)
-                    .with_call_key(&served.key);
+                let mut delivered = Delivered::new(delivered_as::STEP).with_call_key(&served.key);
                 if let Some(carrier) = &served.carrier {
                     delivered = delivered.with_call_carrier(carrier);
                 }
-                events.push(json!({"event": "delivered", "send_id": send.send_id,
-                    "as": delivered.r#as, "ref": delivered.r#ref}));
                 send.delivered = Some(delivered);
                 let ordered = send.ordered.as_mut().expect("only an ordered send rides");
                 let landing = Landing {
@@ -287,12 +285,13 @@ impl Runner {
                 ordered.in_answer = None;
                 ordered.tool_result = Some(landing.clone());
                 let fact = super::notices::fact(&send, &landing, 0, served);
-                events.push(super::notices::delivered_event(&fact, &given.result));
+                notices.push(super::notices::delivered_event(&fact, &given.result));
                 send
             })
             .collect();
         self.store.write(session_ref, |tx| {
-            if !landed.is_empty() {
+            if let Some(result) = &result {
+                tx.name_stored_result(&session.lineage, result, &mut landed)?;
                 tx.put_ride_sends(run.as_deref(), &mut landed)?;
             }
             for (_, (_, mut send)) in lost {
@@ -303,8 +302,9 @@ impl Runner {
                 send.delivery.clear();
                 tx.put_send(&send.send_id, &send)?;
             }
-            for event in events {
-                tx.event(event);
+            for (send, notice) in landed.iter().zip(notices) {
+                tx.event(super::notices::receipt_event(send));
+                tx.event(notice);
             }
             Ok(())
         })?;
@@ -444,7 +444,9 @@ mod tests {
         for id in ["first", "second"] {
             let landed = status(&f, id).await;
             assert_eq!(landed["delivered"]["as"], "step", "{landed}");
-            assert_eq!(landed["delivered"]["ref"], CALL, "{landed}");
+            assert_eq!(landed["delivered"]["call_key"], CALL, "{landed}");
+            // The runner hasn't taken in the message that holds the result yet.
+            assert!(landed["delivered"].get("ref").is_none(), "{landed}");
             assert!(landed["run_id"].is_string(), "{landed}");
         }
         assert_eq!(status(&f, "third").await["state"], "pending");

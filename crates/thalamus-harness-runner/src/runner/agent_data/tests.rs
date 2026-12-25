@@ -15,6 +15,8 @@ use std::sync::Arc;
 #[cfg(test)]
 mod export_recovery;
 #[cfg(test)]
+mod fences;
+#[cfg(test)]
 mod registered_names;
 
 const CUT: &str = "0123456789abcdef0123456789abcdef";
@@ -1122,17 +1124,18 @@ async fn freeze_backstops_runner_ledger_compaction_shim_and_tag_writers() {
         .unwrap();
     assert_eq!(refused["sessions"][0]["refused"]["code"], "session_moving");
     cut(&f.runner, "abort", &reference).await.unwrap();
-    let triggers = f
-        .store
-        .with_read(|conn| {
-            conn.query_row(
-                "SELECT COUNT(*) FROM sqlite_schema WHERE name GLOB 'runner_move_block_*'",
-                [],
-                |r| r.get::<_, i64>(0),
+    f.store
+        .with_conn_fenced(|tx| {
+            tx.execute(
+                "INSERT INTO harness_shim_cursor (session) VALUES (?1)",
+                [&record.session],
             )
         })
-        .unwrap();
-    assert_eq!(triggers, 0);
+        .map(drop)
+        .unwrap_or_else(|error| {
+            let error = error.to_string();
+            assert!(!error.contains("session_moving"), "still fenced: {error}");
+        });
 }
 
 #[tokio::test]
@@ -1389,6 +1392,31 @@ async fn prepare_preserves_snapshot_refusal_reasons() {
         assert_eq!(door.calls("session.admit"), admits);
         assert_eq!(cut(&f.runner, "status", &reference).await.unwrap(), json!({"step":"none"}));
         f.runner.check_move_write(&reference.r#ref).unwrap();
+    }
+}
+
+/// A cut carries the harness's own messages. A chat that changed its harness has older ones in
+/// sealed files alone, so it is refused before anything is frozen; one whose own messages are
+/// sealed as well has them all in the harness, and moves.
+#[tokio::test]
+async fn a_chat_with_messages_in_sealed_files_alone_doesnt_move() {
+    for (first, moves) in [(1, true), (4, false)] {
+        let (f, _, reference) = idle_export().await;
+        f.runner
+            .store
+            .write(&reference.r#ref, |tx| {
+                tx.start_closed_part("part_of_a_chat", first, 0, &[], 1)
+            })
+            .unwrap();
+        let door = Arc::new(StandInDoor::new());
+        let _producer = stream(&f, &door, &reference).await;
+        let prepared = cut(&f.runner, "prepare", &reference).await;
+        assert_eq!(prepared.is_ok(), moves, "{first}: {prepared:?}");
+        if let Err(error) = prepared {
+            let detail = error.participant_failed_detail().unwrap().unwrap();
+            assert_eq!(detail.reason.as_deref(), Some("sealed_history_not_carried"));
+            f.runner.check_move_write(&reference.r#ref).unwrap();
+        }
     }
 }
 

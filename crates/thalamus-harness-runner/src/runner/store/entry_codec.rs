@@ -166,6 +166,11 @@ pub trait EntryCodec: Sync {
     fn result_parts<'a>(&self, _value: &'a Value) -> Vec<ResultPart<'a>> {
         Vec::new()
     }
+
+    /// The calls whose results this stored message holds. A host keeps a result with its call,
+    /// in the reply that made it, or in a later message, in which case the call is one of the
+    /// reply stored last before it.
+    fn held_results<'a>(&self, value: &'a Value) -> HeldResults<'a>;
 }
 
 /// A tool result as a stored message holds it apart from its call, and the display part
@@ -175,6 +180,15 @@ pub struct ResultPart<'a> {
     /// The model's id of the call the result answers.
     pub tool_call_id: &'a str,
     pub part: String,
+}
+
+/// The calls whose results a stored message holds ([`EntryCodec::held_results`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldResults<'a> {
+    /// The model's ids of the calls.
+    pub calls: Vec<&'a str>,
+    /// Whether the message made these calls itself. Otherwise the reply before it did.
+    pub own: bool,
 }
 
 /// A result entry the host chained after the reply making its call ([`EntryCodec::chained_result`]).

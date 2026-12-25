@@ -10,6 +10,8 @@ use crate::runner::{route_session_ref, Binding, Refusal};
 use crate::test_assembly::StoreAssembly as _;
 use std::sync::atomic::Ordering::SeqCst;
 
+mod arrival;
+
 const AGENT: &str = "agent_example";
 
 /// Agents and Projects: what it answers for each session, `not_registered` for others.
@@ -445,24 +447,40 @@ async fn a_waiting_chat_can_be_deleted_and_only_our_own_stream_goes() {
     assert_eq!(owed(), [reference("ours")].into());
 }
 
+/// An Engram without `session.status` is asked by an empty write. It can't say who has a stream
+/// that isn't on this computer, so only an agent's chat comes back then.
 #[tokio::test]
-async fn an_engram_without_the_question_is_asked_by_an_empty_write() {
-    let mut rig = Rig::streaming(&["a", "b"]).await;
-    rig.lose(&["a", "b"]);
-    let before = rig.streams(&["a", "b"]);
+async fn an_older_engram_brings_back_only_what_cannot_go_on_elsewhere() {
+    let names = ["agent", "here", "unknown", "theirs"];
+    let mut rig = Rig::streaming(&names).await;
+    rig.change("agent", |record| {
+        record.launch.agent = Some(AGENT.into());
+        record.retention_policy = None;
+    });
+    rig.lose(&["agent", "unknown", "theirs"]);
+    // This computer still holds the stream of a chat whose own file is gone.
+    std::fs::remove_file(rig.file("here")).unwrap();
+    assert!(rig.start(true));
+    let before = rig.streams(&names);
+    let here = json!({"state":"here", "epoch":4, "agent_id":AGENT});
+    rig.residence("agent", Ok(here));
     rig.door.forget_status_operation();
+    // The first question is about the newest chat.
     rig.door
         .refuse_next("session.admit", "container_handed_off", Value::Null);
     let worker = rig.worker();
     assert_eq!(rig.work(&worker).await, Some(REST));
-    // The first question was about the newest chat.
-    assert!(!rig.file("b").exists());
-    assert_eq!(
-        rig.send("b").await.unwrap_err().code,
-        "session_held_elsewhere"
-    );
-    assert!(rig.whole("a"));
-    assert_eq!(rig.streams(&["a", "b"]), before);
+    for (name, code) in [
+        ("theirs", "session_held_elsewhere"),
+        ("unknown", "session_restoring"),
+    ] {
+        assert!(!rig.file(name).exists(), "{name}");
+        assert_eq!(rig.send(name).await.unwrap_err().code, code, "{name}");
+    }
+    let failed = rig.health(&worker).failed.unwrap();
+    assert!(failed.contains("backup_outdated"), "{failed}");
+    assert!(rig.whole("here") && rig.whole("agent"));
+    assert_eq!(rig.streams(&names), before);
 }
 
 /// An agent's chat follows its agent. After its computer was lost, the agent still lives
