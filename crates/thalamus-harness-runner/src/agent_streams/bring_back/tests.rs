@@ -294,6 +294,40 @@ async fn the_newest_chat_comes_first_and_the_one_that_is_asked_for_before_it() {
     }
 }
 
+/// The first start on a new computer has read nothing of the restored store yet, so the parts
+/// that a record names are in the store alone.
+#[tokio::test]
+async fn a_chat_is_listed_before_anything_of_the_store_was_read() {
+    use crate::runner::store::session_parts::{digests_in, forget_in_memory};
+    let rig = Rig::streaming(&["chat"]).await;
+    let parts = |rig: &Rig| {
+        let record: String = rig
+            .f
+            .store
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT record FROM harness_runner_session WHERE session_ref=?1",
+                    [reference("chat")],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        digests_in(&record)
+    };
+    let before = parts(&rig);
+    // Words that no other test's chat has, whose parts this process may still use.
+    let only_here = format!("system text {}", uuid::Uuid::new_v4());
+    rig.change("chat", |record| {
+        record.launch.bootstrap.make_mut().system = Some(only_here)
+    });
+    let own: std::collections::BTreeSet<_> = parts(&rig).difference(&before).cloned().collect();
+    assert!(!own.is_empty());
+    std::fs::remove_file(rig.file("chat")).unwrap();
+    forget_in_memory(&own);
+    assert!(prepare(&rig.f.store, true).unwrap());
+    assert!(rig.row("chat").is_some());
+}
+
 /// Chats that are over here, or that nobody backs up.
 #[tokio::test]
 async fn only_living_chats_that_are_backed_up_are_listed() {

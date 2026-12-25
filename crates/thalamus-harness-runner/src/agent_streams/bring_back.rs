@@ -21,6 +21,7 @@ use super::sources::Source;
 use crate::agent_data::freeze::{Frozen, Returning};
 use crate::runner::harness_move::state::{hold_at_source, is_left};
 use crate::runner::retention::Wanted;
+use crate::runner::store::session_parts::decode_record_row;
 use crate::runner::{Runner, SessionRecord};
 use cortexkit_store::SqliteStore;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -99,27 +100,35 @@ pub fn prepare(store: &SqliteStore, restored: bool) -> Result<bool, crate::Error
 }
 
 fn list(store: &SqliteStore) -> Result<(), crate::Error> {
-    let sessions: Option<Vec<(String, String)>> = store.with_read(|conn| {
-        let owed: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM harness_runner_bring_back_owed)",
-            [],
-            |row| row.get(0),
-        )?;
-        if !owed {
-            return Ok(None);
-        }
-        conn.prepare("SELECT session_ref, record FROM harness_runner_session")?
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()
-            .map(Some)
-    })?;
+    let sessions: Option<Vec<(String, rusqlite::Result<SessionRecord>)>> =
+        store.with_read(|conn| {
+            let owed: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM harness_runner_bring_back_owed)",
+                [],
+                |row| row.get(0),
+            )?;
+            if !owed {
+                return Ok(None);
+            }
+            // The runner hasn't loaded the parts that records share yet, so each record is read
+            // together with its own.
+            conn.prepare("SELECT session_ref, record FROM harness_runner_session")?
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        decode_record_row(conn, row.get_ref(1)?.as_str()?),
+                    ))
+                })?
+                .collect::<rusqlite::Result<_>>()
+                .map(Some)
+        })?;
     let Some(sessions) = sessions else {
         return Ok(());
     };
     let mut databases = HashMap::new();
     let mut missing = Vec::new();
     for (session, record) in sessions {
-        let record: SessionRecord = match serde_json::from_str(&record) {
+        let record = match record {
             Ok(record) => record,
             Err(error) => {
                 tracing::warn!(target: "agent_streams", %session, %error, "a restored session's record can't be read");
@@ -247,8 +256,7 @@ pub(crate) fn nothing_here(conn: &Connection, session: &str) -> rusqlite::Result
         [session],
         |row| row.get(0),
     )?;
-    let record: SessionRecord = serde_json::from_str(&record)
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    let record: SessionRecord = decode_record_row(conn, &record)?;
     let source = record.content.as_ref().and_then(Source::of);
     Ok(!source.is_some_and(|(source, _)| present(&source, &mut HashMap::new())))
 }
