@@ -492,7 +492,8 @@ async fn an_idle_chats_own_process_ends_before_its_history_is_cut() {
         })
         .unwrap();
     let _producer = stream(&f, &Arc::new(StandInDoor::new()), &reference).await;
-    assert_eq!(f.host.running_processes(), [reference.r#ref.clone()]);
+    let own = vec![reference.r#ref.clone()];
+    assert_eq!(f.host.running_processes(), own);
     let (host, running) = (f.host.clone(), Arc::new(std::sync::Mutex::new(None)));
     let at_cut = running.clone();
     on_gate_edge(GateEdge::PrepareWaiting, move || {
@@ -507,7 +508,7 @@ async fn an_idle_chats_own_process_ends_before_its_history_is_cut() {
         .await
         .unwrap();
     f.handover_finished(&reference.r#ref).await;
-    assert_eq!(f.host.running_processes(), [reference.r#ref.clone()]);
+    assert_eq!(f.host.running_processes(), own);
 }
 
 async fn start() -> (Fixture, Binding, Ref) {
