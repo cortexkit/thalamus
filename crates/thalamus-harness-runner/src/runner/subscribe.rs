@@ -341,6 +341,7 @@ impl Runner {
                 return Err(Refusal::expired(at));
             }
         }
+        self.follow_later_scope(&session_ref).await?;
         let _guard = self.lock(&session_ref).await;
         // A session never written has no lineage and no events yet. As its reads answer
         // an empty page (llm-runner §4.2), its subscription is accepted and waits: it

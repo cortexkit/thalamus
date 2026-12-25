@@ -170,3 +170,45 @@ async fn routing_scope_runs_keep_their_carrier_for_interleaved_asks_and_replayed
         .drain(tokio::time::Instant::now() + Duration::from_secs(3))
         .await;
 }
+
+/// The daemon opens no route under an epoch that has ended. A turn that is under way takes the
+/// later one from whatever its owner asks next, and reaches an account again.
+#[tokio::test]
+async fn a_running_turn_takes_the_later_epoch_of_its_scope_from_any_route_of_the_owner() {
+    let (f, owner, session, fake) = started(false).await;
+    f.runner.set_account_reuse(false);
+    let at = |epoch: u64| {
+        let mut binding = owner.clone();
+        binding.stamp.as_mut().unwrap().scope_epoch = epoch;
+        binding
+    };
+    let ask = || async {
+        let ask = json!({"op": "account_for", "provider": "anthropic", "model": "opus"});
+        f.runner.route_account_reply(&session, &ask).await;
+        let calls = fake.scoped_calls.lock().unwrap();
+        let mut asked = calls.iter().filter(|call| call.1 == "route.account_for");
+        asked.next_back().unwrap().0.epoch
+    };
+    let recorded = || {
+        let run = f.runner.admitted_run(&session).unwrap().unwrap();
+        let session = f.runner.session(&session).unwrap().unwrap();
+        [run.scope, session.launch.scope].map(|scope| scope.unwrap().epoch)
+    };
+    assert_eq!((ask().await, recorded()), (1, [1, 1]));
+
+    f.runner
+        .subscribe(&at(2), &json!({"from": "live"}))
+        .await
+        .unwrap();
+    assert_eq!((ask().await, recorded()), (2, [2, 2]), "a subscription");
+
+    f.call(&at(3), "session.head", json!({})).await.unwrap();
+    assert_eq!((ask().await, recorded()), (3, [3, 3]), "a read");
+
+    // An earlier epoch has ended, and another module's scope says nothing of this one.
+    f.call(&at(2), "session.head", json!({})).await.unwrap();
+    let mut other = at(4);
+    other.stamp.as_mut().unwrap().scope_ref = "another-scope".into();
+    f.call(&other, "session.head", json!({})).await.unwrap();
+    assert_eq!((ask().await, recorded()), (3, [3, 3]));
+}

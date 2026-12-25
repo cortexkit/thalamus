@@ -65,6 +65,7 @@ pub mod host_retry;
 mod host_wait;
 mod idle_processes;
 pub mod io_phase;
+mod later_scope;
 mod lifecycle;
 pub mod lineage;
 mod live_waits;
@@ -2710,6 +2711,7 @@ pub struct Runner {
     /// Sessions whose recorded scope moved since their tool lane was frozen
     /// ([`Runner::rescoped`]).
     rescoped: Mutex<std::collections::BTreeSet<String>>,
+    later_scopes: later_scope::LaterScopes,
     /// The providers whose auth plugin reads a session's cache policy, and each session's
     /// cache clock as that plugin reported it ([`cache_policy`]).
     effort_catalog: std::sync::OnceLock<Arc<effort_catalog::Catalog>>,
@@ -3172,6 +3174,7 @@ impl Runner {
             move_fallbacks,
             pi_move_versions: Default::default(),
             rescoped: Default::default(),
+            later_scopes: Default::default(),
             effort_catalog: Default::default(),
             budget_release_worker: Default::default(),
             media_starts: Default::default(),
@@ -3900,6 +3903,9 @@ impl Runner {
                 .contains(&method)
                 .then_some(&params),
         )?;
+        if method != ops::ROLE_DESCRIBE {
+            self.follow_later_scope(&binding.session_ref()?).await?;
+        }
         // Refuse a reasoning mode that the harness doesn't serve before recovery or send
         // replay can touch the store, even when the caller supplied no send_id.
         if method == ops::SESSION_SEND {

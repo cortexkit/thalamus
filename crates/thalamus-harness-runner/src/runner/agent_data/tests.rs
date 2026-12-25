@@ -147,6 +147,26 @@ async fn recovery_of_a_session_a_move_freezes_waits_for_the_move() {
     assert_eq!(error.to_string(), "session_moving");
 }
 
+/// Nothing is written of a session while it is being moved. The later epoch that its owner's
+/// route carries meanwhile counts as soon as the move was given up, whoever asks next.
+#[tokio::test]
+async fn a_later_epoch_that_came_during_a_move_counts_once_the_move_was_given_up() {
+    let (f, owner, reference) = idle().await;
+    let epoch = || {
+        let session = f.runner.session(&reference.r#ref).unwrap().unwrap();
+        session.launch.scope.unwrap().epoch
+    };
+    let before = epoch();
+    freeze_opencode2_head(&f.runner, &reference.r#ref);
+    let mut later = owner.clone();
+    later.stamp.as_mut().unwrap().scope_epoch = before + 1;
+    f.call(&later, "session.head", json!({})).await.unwrap();
+    assert_eq!(epoch(), before);
+    cut(&f.runner, "abort", &reference).await.unwrap();
+    f.call(&owner, "session.head", json!({})).await.unwrap();
+    assert_eq!(epoch(), before + 1);
+}
+
 /// A store found after a machine crash is repaired at the open: every session's counters
 /// are raised, a session a move freezes included. The open neither fails on the move's
 /// write fences nor leaves them lifted, and the frozen session's own repair waits for its

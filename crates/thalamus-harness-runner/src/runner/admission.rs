@@ -178,6 +178,7 @@ impl Runner {
             Ok(())
         };
         if session.owner.admits(binding) {
+            self.note_later_scope(&reference, session.scope.as_ref(), binding);
             return window();
         }
         // A retract is authorized by the sender of this submission, not by the session's
