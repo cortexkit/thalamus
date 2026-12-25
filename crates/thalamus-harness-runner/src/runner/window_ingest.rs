@@ -1449,6 +1449,7 @@ fn person_run(
         effort_change_cache,
         // It starts now, under the session's latest accepted cache policy.
         cache: super::cache_policy::of_frozen(&session.frozen),
+        hook_generation: session.hook_generation(),
         catalog,
     }
 }

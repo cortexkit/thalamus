@@ -81,6 +81,11 @@ provider but no preset, so the module must forward it unchanged or refuse it whe
 provider doesn't declare a system-text default, and it reports each catalog request; the case's durable-state observation is the session's rows in the module's
 store.
 
+The temperature cases run with a stand-in for the model catalog (module `fusiform`), which
+says that the scripted model takes 0 to 2; without that the runner sends at most 1. Every
+other case runs without a catalog. In the `tool_result_cut_program_data_*` cases a scripted
+object is the provider's whole reply, in the form used before `tool-result/v1`.
+
 For the call-yield and notice-yield cases `conformance-tools` is a provider that can hand
 a held call back. Their sessions' plans tag `conformance_echo` `call.yield/v1` and name
 the provider as a sender, so the runner may send its notices. The provider declares
@@ -106,6 +111,21 @@ item to an uncompacted session from its next run and refuses removing or switchi
 prefix, `tests/support/shown.rs`). A part no request has shown yet, such as a run's
 final reply, takes its number from `session.entries`, read over a route the daemon
 attests as `conformance-compaction`, as the session's compaction provider would read it.
+
+## Hooks that a person allows and takes back
+
+The `pre_user_replace_`, `post_tool_replace_`, `hooks_at_acceptance_` and `hook_structured_`
+cases put scripted step-transform providers into a session's plan. The kit makes their module
+ids up while a case runs, so each provider connects to the daemon by itself, as a module that
+the daemon doesn't start (`tests/support/step_hooks.rs`). `pre_user_replace_picture` is N/A:
+the adapter has no way to bring in a message with a picture between two texts, because
+`session.send` can't carry one. `pre_user_replace_restart` is N/A, too, because the adapter
+has no way to kill the module while a hook is out. Run the cases with:
+
+```sh
+KIT_CASES_MAX=25 KIT_CASES=pre_user_replace_everywhere,pre_user_replace_queued,pre_user_replace_steer,pre_user_replace_restart,pre_user_replace_reduction_owner,pre_user_replace_ungranted_plan,pre_user_replace_ungranted_answer,pre_user_replace_picture,post_tool_replace_asked_last,hooks_at_acceptance_removed,hooks_at_acceptance_added,hooks_at_acceptance_run_removed,hooks_at_acceptance_run_added,hooks_at_acceptance_run_grant_removed,hooks_at_acceptance_run_ops_narrowed,hooks_at_acceptance_run_tools_narrowed,hook_structured_replaced,hook_structured_not_asked_for,hook_structured_array_refused,hook_structured_null_refused \
+  probes/harness-llm-runner-conformance/filtered-kit.sh
+```
 
 ## Output bounds and cut tool arguments
 
@@ -269,6 +289,22 @@ menu from the Markdown command files Claude Code reads. A headless Claude Code s
 takes no turn a person types and has no undo, so the cases that need either report
 N/A.
 
+Some cases need a certain model id. A session whose plan names a compaction provider
+(the output-reference, tag-read and compaction plan-change cases) runs on one of the
+real ids for which the module knows a window and an output limit (`MODEL_LIMITS`), since
+the module refuses such a session's model steps on any other; when all of them are taken,
+the oldest is reused. The temperature cases run on a Claude 3.5 id, because Claude Code
+lets later models think in every request, and Anthropic takes no temperature with thinking.
+
+`output_refs_compaction` hands the runner a view that cuts the first turn, as the
+session's compaction provider would, and waits until Claude Code has written its own
+compaction boundary. `output_refs_held_placeholder` has the tools provider hand a call back
+while a person's message waits (`tests/support/output_ref_fixtures.rs`). Claude Code puts
+words of its own in place of an empty tool answer, so `tool_result_cut_program_data_empty`
+first takes that text from a Claude Code started without the module, and compares the
+content the module's tool server handed over (`tests/support/native_empty.rs`). It does the
+same with Pi, whose own words for an empty answer are "(no tool output)".
+
 ```sh
 KIT_HOST=claude-code KIT_CASES=run_result_completed_final_text,notices_stored_output_unchanged \
   probes/harness-llm-runner-conformance/filtered-kit.sh
@@ -391,8 +427,9 @@ Reports and logs for the full run go under
 commit captures or logs containing conversation data.
 
 `known-adapter-gaps.txt` records the only allowed failures, with reasons; a passing
-gap must be removed before the sharded check can pass. The standalone shard tests
-need no build server:
+gap must be removed before the sharded check can pass. A name written
+`<host>:<case>`, such as `opencode2:some_case`, counts for that host (`KIT_HOST`) alone.
+The standalone shard tests need no build server:
 `python3 -m unittest discover -s probes/harness-llm-runner-conformance -p test_kit_shards.py -v`.
 
 To run a named subset of cases, use `filtered-kit.sh`:

@@ -30,6 +30,7 @@ pub(super) fn native_adopt_case(case: &str) -> bool {
             | "adopt_same_owner_readopts"
             | "adopt_send_id_reuse_names_plan"
             | "adopt_then_owner_sends"
+            | "session_retention_adopt_policy"
     )
 }
 
@@ -159,6 +160,7 @@ pub fn model_provider(case: &str) -> &'static str {
             | "block_order_announcements"
             | "block_order_storage"
             | "block_order_reset_and_attach"
+            | "output_refs_shared_samples"
     ) {
         MESSAGES_PROVIDER
     } else {
@@ -197,6 +199,14 @@ pub(super) fn journal(root: &Path, session: &Value) -> Result<Vec<Value>, Harnes
     text.lines()
         .map(|line| serde_json::from_str(line).map_err(error))
         .collect()
+}
+
+/// The entry `mid` of kit session `name`'s Pi journal.
+pub(super) fn stored_entry(root: &Path, name: &str, mid: &str) -> Result<Value, HarnessError> {
+    journal(root, &super::native::session(root, name)?)?
+        .into_iter()
+        .find(|row| row["id"] == mid)
+        .ok_or_else(|| error(format!("Pi's journal holds no entry {mid}")))
 }
 
 pub(super) fn journal_path(root: &Path, session: &Value) -> Result<PathBuf, HarnessError> {
@@ -500,7 +510,16 @@ pub fn config(pi: &Path) -> Value {
     }}})
 }
 
-pub fn stage(root: &Path, repo: &Path, address: &str) -> Result<(), HarnessError> {
+/// How many scripts Pi's catalog lists for a run that has assigned `sessions` models so far:
+/// more than any one case opens, and the same number again after a restart within a case. Pi
+/// answers the module with its whole list on one line, which is read only up to 1 MiB, about
+/// 700 scripts with their twins. While a longer list can't be read, a send that names a
+/// model is refused `transient`.
+fn listed_scripts(sessions: usize) -> usize {
+    ((sessions / 128 + 2) * 128).min(1024)
+}
+
+pub fn stage(root: &Path, repo: &Path, address: &str, sessions: usize) -> Result<(), HarnessError> {
     let identity = thalamus_harness_module::supervisor_build_identity();
     let mut parts = identity.rsplit(':');
     let state = parts.next();
@@ -510,10 +529,22 @@ pub fn stage(root: &Path, repo: &Path, address: &str) -> Result<(), HarnessError
             "hosted Pi needs a clean build to select its staged extension",
         ));
     };
-    stage_build(root, repo, address, &revision[..9])
+    stage_build(
+        root,
+        repo,
+        address,
+        &revision[..9],
+        listed_scripts(sessions),
+    )
 }
 
-fn stage_build(root: &Path, repo: &Path, address: &str, commit: &str) -> Result<(), HarnessError> {
+fn stage_build(
+    root: &Path,
+    repo: &Path,
+    address: &str,
+    commit: &str,
+    scripts: usize,
+) -> Result<(), HarnessError> {
     let data = root.join("data/cortexkit/thalamus-harness");
     let agent = data.join("pi-sessions-agent");
     private_dir(&agent)?;
@@ -534,7 +565,7 @@ fn stage_build(root: &Path, repo: &Path, address: &str, commit: &str) -> Result<
     let model_count = if super::rig::speed_fixture() {
         16
     } else {
-        1024
+        scripts
     };
     let user_agent = root.join("home/.pi/agent");
     private_dir(&auth)?;
@@ -578,13 +609,6 @@ fn stage_build(root: &Path, repo: &Path, address: &str, commit: &str) -> Result<
         }),
     )?;
     json_file(&agent.join("settings.json"), &loopback_settings("script-0"))?;
-    let loopback_model = |id: String, input: &[&str]| {
-        // Pi's loopback requests carry the session id so the rig can distinguish
-        // a fork's request from its head's without looking at either prompt.
-        json!({"id":id, "name":id, "input":input, "reasoning":false,
-            "contextWindow":1048576, "maxTokens":32768,
-            "compat":{"sendSessionAffinityHeaders":true}})
-    };
     // The attachment cases switch the scripted request to a media or text-only twin.
     let models: Vec<_> = (0..model_count)
         .flat_map(|n| {
@@ -611,6 +635,97 @@ fn stage_build(root: &Path, repo: &Path, address: &str, commit: &str) -> Result<
     )
 }
 
+fn loopback_model(id: String, input: &[&str]) -> Value {
+    // Pi's loopback requests carry the session id so the rig can distinguish
+    // a fork's request from its head's without looking at either prompt.
+    json!({"id":id, "name":id, "input":input, "reasoning":false,
+        "contextWindow":1048576, "maxTokens":32768,
+        "compat":{"sendSessionAffinityHeaders":true}})
+}
+
+/// Pi started on the scripted `model` with no module and no session file of its own. Its
+/// only extension offers `tool`, which answers every call with `content`. It takes one
+/// prompt, runs it to the end and exits.
+pub(super) fn plain_pi(
+    pi: &Path,
+    dir: &Path,
+    address: &str,
+    model: &str,
+    tool: &str,
+    content: &Value,
+) -> Result<Command, HarnessError> {
+    use cortexkit_role_llm_runner_conformance::call_identity::DISPATCHED_DEFINITION;
+    let (home, agent, project) = (dir.join("home"), dir.join("agent"), dir.join("project"));
+    for folder in [&home, &agent, &project] {
+        private_dir(folder)?;
+    }
+    json_file(&agent.join("settings.json"), &loopback_settings(model))?;
+    json_file(
+        &agent.join("models.json"),
+        &json!({"providers":{"conformance":{"baseUrl":format!("http://{address}/v1"),
+            "api":"openai-completions", "apiKey":"local-test-only",
+            "models":[loopback_model(model.to_owned(), &["text"])]}}}),
+    )?;
+    let extension = dir.join("tool.mjs");
+    let definition = json!({"name":tool, "label":tool,
+        "description":"Return the scripted conformance result",
+        "parameters":DISPATCHED_DEFINITION.input_schema()});
+    std::fs::write(
+        &extension,
+        format!(
+            "export default (pi) => pi.registerTool({{...{definition}, \
+             execute: async () => ({{content: {content}, details: undefined}})}});\n"
+        ),
+    )
+    .map_err(error)?;
+    let mut command = Command::new(pi);
+    command
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", home)
+        .env("PI_CODING_AGENT_DIR", agent)
+        .env("PI_OFFLINE", "1")
+        .env("PI_SKIP_VERSION_CHECK", "1")
+        .env("PI_TELEMETRY", "0")
+        .current_dir(project)
+        .args(["--mode", "json", "--no-session", "--no-extensions", "-e"])
+        .arg(extension)
+        .args([
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-context-files",
+            "--offline",
+            "--provider",
+            "conformance",
+            "--model",
+            model,
+            "--print",
+            "run the scripted call once",
+        ]);
+    Ok(command)
+}
+
+/// The content that the plan's tool answered call `call` of kit session `name` with, as Pi's
+/// `tool_result` event carried it (`pi-plan-notes-auth.mjs` records each).
+pub(super) fn tool_answer(root: &Path, name: &str, call: &str) -> Result<Value, HarnessError> {
+    let session = super::native::session(root, name)?;
+    let native = session["launch"]["native_id"]
+        .as_str()
+        .ok_or_else(|| error("recorded Pi session has no native id"))?;
+    let file = root
+        .join(AUTH_STATE)
+        .join(format!("{native}.tool-results.jsonl"));
+    let recorded = std::fs::read_to_string(file).map_err(error)?;
+    let mut answers = recorded
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|answer| answer["tool_call_id"] == call);
+    match (answers.next(), answers.next()) {
+        (Some(mut answer), None) => Ok(answer["content"].take()),
+        _ => Err(error("Pi did not take exactly one answer to the call")),
+    }
+}
+
 fn loopback_settings(model: &str) -> Value {
     json!({"defaultProvider":"conformance", "defaultModel":model,
         "compaction":{"enabled":false}, "cacheWarming":"off", "retry":{"enabled":false}})
@@ -628,7 +743,7 @@ fn pi_largest_first_fixture_uses_messages_to_preserve_text_blocks() {
 fn pi_stages_on_demand_settings_and_no_listed_heads() {
     let dir = tempfile::tempdir().unwrap();
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    stage_build(dir.path(), &repo, "127.0.0.1:8172", "012345678").unwrap();
+    stage_build(dir.path(), &repo, "127.0.0.1:8172", "012345678", 256).unwrap();
     let data = dir.path().join("data/cortexkit/thalamus-harness");
     assert!(!data.join("hosted-heads").exists());
     assert!(data.join("pi-extension-012345678/index.ts").is_file());
@@ -664,10 +779,19 @@ fn pi_stages_on_demand_settings_and_no_listed_heads() {
 }
 
 #[test]
+fn pi_lists_more_scripts_than_a_case_opens_and_few_enough_to_read() {
+    assert_eq!(listed_scripts(0), 256);
+    assert_eq!(listed_scripts(127), listed_scripts(3));
+    for sessions in 0..1024 {
+        assert!(listed_scripts(sessions) >= (sessions + 128).min(1024));
+    }
+}
+
+#[test]
 fn pi_stages_both_attachment_model_variants() {
     let dir = tempfile::tempdir().unwrap();
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    stage_build(dir.path(), &repo, "127.0.0.1:8172", "012345678").unwrap();
+    stage_build(dir.path(), &repo, "127.0.0.1:8172", "012345678", 256).unwrap();
     let file = dir
         .path()
         .join("data/cortexkit/thalamus-harness/pi-sessions-agent/models.json");
@@ -688,7 +812,7 @@ fn pi_stages_both_attachment_model_variants() {
 fn pi_photo_fixture_lists_only_the_models_its_head_uses() {
     let dir = tempfile::tempdir().unwrap();
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    stage_build(dir.path(), &repo, "127.0.0.1:8172", "012345678").unwrap();
+    stage_build(dir.path(), &repo, "127.0.0.1:8172", "012345678", 1024).unwrap();
     keep_photo_models(dir.path(), "script-997").unwrap();
     let file = dir
         .path()

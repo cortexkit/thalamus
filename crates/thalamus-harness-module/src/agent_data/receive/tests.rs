@@ -38,6 +38,7 @@ struct Server {
     messages: Mutex<Vec<String>>,
     imports: AtomicUsize,
     stop_after_write: AtomicBool,
+    before_import: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     written: tokio::sync::Notify,
 }
 
@@ -73,6 +74,9 @@ impl host::Server for Server {
             messages: Vec<Box<RawValue>>,
         }
         assert_eq!(file.metadata().unwrap().len(), len);
+        if let Some(look) = self.before_import.lock().unwrap().take() {
+            look();
+        }
         let body: Body = serde_json::from_reader(std::io::BufReader::new(file)).unwrap();
         self.imports.fetch_add(1, Ordering::SeqCst);
         let mut info = body.info;
@@ -134,6 +138,18 @@ impl Fixture {
     }
 
     async fn with_name(version: &str, trimmed: bool, frame: u64, name: &str) -> Self {
+        let reply =
+            json!({"id":"m2","type":"assistant","text":"done","credentialID":"cred_source"});
+        Self::with_reply(version, trimmed, frame, name, reply).await
+    }
+
+    async fn with_reply(
+        version: &str,
+        trimmed: bool,
+        frame: u64,
+        name: &str,
+        reply: Value,
+    ) -> Self {
         let local = crate::runner::stand_in::fixture();
         let reference = crate::move_sessions::session_ref(crate::MODULE_ID, "opencode2", name);
         let mut source_db = Connection::open_in_memory().unwrap();
@@ -168,8 +184,7 @@ impl Fixture {
         let transport = Door::new(door.clone());
         let header = json!({"format":frame, "harness":"opencode2", "session_ref":reference,"native_session":NATIVE,"host_version":version});
         let info = json!({"id":NATIVE, "location":{"directory":"/sender"}});
-        let messages = json!([{"id":"m1","type":"user","text":"hi"},
-            {"id":"m2","type":"assistant","text":"done","credentialID":"cred_source"}]);
+        let messages = json!([{"id":"m1","type":"user","text":"hi"}, reply]);
         let frames = [
             encode(Kind::Header, &serde_json::to_vec(&header).unwrap()),
             encode(
@@ -484,6 +499,83 @@ async fn agent_data_activation_checks_the_account_neutral_rows_it_installs() {
         assistant,
         json!({"id":"m2","type":"assistant","text":"done"})
     );
+}
+
+/// Give the receiver the record of a chat that its restored store lists as in use elsewhere,
+/// with its data missing at `content`.
+async fn restored_elsewhere(
+    local: &crate::runner::stand_in::Fixture,
+    reference: &str,
+    name: &str,
+    content: crate::runner::store::harness_content::ContentLocator,
+) {
+    let owner = crate::runner::stand_in::owner();
+    let start = json!({"prompt":"hello", "send_id":"first"});
+    local.call(&owner, "session.send", start).await.unwrap();
+    let like = owner.session_ref().unwrap();
+    local.handover_finished(&like).await;
+    local
+        .runner
+        .restore_elsewhere_for_test(&like, reference, name, content);
+}
+
+/// What the move's driver asks before it moves a chat to this computer.
+async fn lets_a_move_in(
+    local: &crate::runner::stand_in::Fixture,
+    kind: &str,
+    reference: &str,
+) -> bool {
+    let refs = json!([{"ref_kind":kind,"ref":reference}]);
+    let ask = async |op: &str, params: Value| {
+        let request = Request::decode(op, &params).unwrap();
+        local.runner.agent_data(request).await.unwrap()["refs"][0]["state"].clone()
+    };
+    let diverged = ask("agent_data.diverged", json!({"cutId":CUT,"refs":refs})).await;
+    let busy = ask("agent_data.busy", json!({"refs":refs})).await;
+    diverged == "at_cut" && busy == "idle"
+}
+
+/// Astrocyte's list names the restored chat. It learns how much of the chat was billed
+/// elsewhere before OpenCode has a message of it.
+#[tokio::test]
+async fn a_move_to_a_restored_computer_replaces_the_record_that_waits() {
+    let reply = json!({"id":"m2","type":"assistant","text":"done","time":{"completed":2}});
+    let rig = Fixture::with_reply(VERSION, false, FRAME_VERSION, NATIVE, reply).await;
+    let root = rig.local._dir.path().to_owned();
+    let server = root.join("opencode2-server");
+    fs::create_dir_all(server.join("data/opencode")).unwrap();
+    let content = crate::runner::store::harness_content::ContentLocator::Opencode2 {
+        session: NATIVE.into(),
+        server: server.to_str().unwrap().into(),
+    };
+    restored_elsewhere(&rig.local, &rig.reference, NATIVE, content).await;
+    rig.local.runner.enable_billing(&root, None).unwrap();
+    let listed = move || {
+        let roots = fs::read(root.join("opencode-sessions/roots.json")).unwrap();
+        let roots: Value = serde_json::from_slice(&roots).unwrap();
+        let stores = roots["roots"].as_array().unwrap().clone();
+        let sessions = stores
+            .iter()
+            .flat_map(|store| store["sessions"].as_array().unwrap());
+        let item = sessions.into_iter().find(|item| item["session"] == NATIVE);
+        item.expect("the restored chat is listed")["imported_through_seq"].clone()
+    };
+    assert!(listed().is_null());
+    assert!(lets_a_move_in(&rig.local, "opencode2-session", &rig.reference).await);
+    let imported = rig.call("import").await.unwrap();
+    assert_eq!(rig.writes(), (false, true));
+    let seen = Arc::new(Mutex::new(Value::Null));
+    let told = seen.clone();
+    *rig.server.before_import.lock().unwrap() =
+        Some(Box::new(move || *told.lock().unwrap() = listed()));
+    assert_eq!(rig.call("activate").await.unwrap(), json!({}));
+    assert_eq!(*seen.lock().unwrap(), json!(2));
+    assert_eq!(rig.writes(), (true, false));
+    assert!(!rig.local.runner.is_returning(&rig.reference));
+    assert_eq!(billing_cut(&rig.local, &rig.reference), json!({"seq":49}));
+    assert_eq!(rig.call("import").await.unwrap(), imported);
+    assert_eq!(rig.call("activate").await.unwrap(), json!({}));
+    assert_eq!(rig.server.imports.load(Ordering::SeqCst), 1);
 }
 
 fn billing_cut(local: &crate::runner::stand_in::Fixture, reference: &str) -> Value {

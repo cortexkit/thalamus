@@ -16,3 +16,4 @@ THALAMUS_RESTART_HANDOFF_DIR|runner handoff barrier folder
 runner-model-inputs.jsonl|runner model-input capture
 runner-close-control.trigger|runner close-control trigger
 THALAMUS_TEST_EXIT_BEFORE_EXEC_ACK|keeper exit before its start acknowledgement
+THALAMUS_TEST_MCP_ANSWERS|Claude Code tool answer recorder
