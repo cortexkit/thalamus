@@ -14,17 +14,18 @@ use crate::{
     runner::{
         export::ExportFile,
         host::{
-            ExportCount, ExportError, Host, HostExport, HostState, Launch, Launched, ModelsUnknown,
-            TurnEnding,
+            ChatPlace, ExportCount, ExportError, Host, HostExport, HostState, Launch, Launched,
+            ModelsUnknown, TurnEnding,
         },
         store::{harness_content::ContentLocator, Store},
+        SessionRecord,
     },
 };
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, value::RawValue, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -478,16 +479,18 @@ pub struct PiHeadHost {
     held_identities: Mutex<BTreeMap<PathBuf, thalamus_harness::process_identity::ProcessIdentity>>,
     held_keys: Mutex<BTreeMap<String, thalamus_harness::process_identity::ProcessIdentity>>,
     pub(crate) catalog_trust: crate::catalog_trust::Gate,
+    pub(crate) proxy: Arc<crate::proxy_change::Changes>,
     /// Runner key to journal file; adoption verdicts remain on the hosted Pi.
     session_files: Mutex<BTreeMap<String, PathBuf>>,
     intake: Arc<open::intake::Intake>,
     signals: Mutex<BTreeMap<String, tokio::sync::watch::Sender<u64>>>,
     liveness: std::sync::RwLock<Option<Arc<dyn open::Liveness>>>,
+    /// The session files of listed heads that this instance hasn't started a Pi on yet.
+    starting: Mutex<BTreeSet<PathBuf>>,
     /// Told the runner session reference whose Pi changed state, so the runner looks
     /// again: a run starts, ends or is cancelled from what it sees.
     listener: std::sync::RwLock<Option<StateListener>>,
     retry_runner: std::sync::RwLock<std::sync::Weak<crate::runner::Runner>>,
-    interrupt_tools: std::sync::OnceLock<std::sync::Weak<crate::head_tools::HeadTools>>,
     /// The models the Pi of a head in each folder last listed, by folder: a send's model
     /// is checked against them while that Pi is starting again.
     models: Arc<Mutex<BTreeMap<String, ModelRoster>>>,
@@ -637,13 +640,14 @@ impl PiHeadHost {
             held_identities: Mutex::new(BTreeMap::new()),
             held_keys: Mutex::new(BTreeMap::new()),
             catalog_trust: Default::default(),
+            proxy: Default::default(),
             session_files: Mutex::new(BTreeMap::new()),
+            starting: Mutex::default(),
             intake: Arc::default(),
             signals: Mutex::new(BTreeMap::new()),
             liveness: std::sync::RwLock::new(None),
             listener: std::sync::RwLock::new(None),
             retry_runner: Default::default(),
-            interrupt_tools: std::sync::OnceLock::new(),
             models: Arc::new(Mutex::new(BTreeMap::new())),
             catalog: Default::default(),
             replays_closed: Arc::default(),
@@ -716,10 +720,6 @@ impl PiHeadHost {
 
     pub fn set_liveness(&self, liveness: Arc<dyn open::Liveness>) {
         *self.liveness.write().unwrap() = Some(liveness);
-    }
-
-    pub(crate) fn set_interrupt_tools(&self, tools: &Arc<crate::head_tools::HeadTools>) {
-        let _ = self.interrupt_tools.set(Arc::downgrade(tools));
     }
 
     /// Let Pi's context hook unwind once the holder has written the abort. Pi 1.6.0's
@@ -948,12 +948,34 @@ impl PiHeadHost {
                 classification: crate::runner::host::HeldClassification::NotClassified,
                 identity,
                 rpc: Some(rpc),
-                session_file,
+                session_file: session_file.clone(),
                 attach,
                 taken_on_at: Some(std::time::Instant::now()),
             },
         );
+        self.starting.lock().unwrap().remove(&session_file);
         state
+    }
+
+    /// The supervisor is about to start a Pi on each of `files`. The runner may ask about their
+    /// sessions before it has, and must not take them for sessions without a Pi: that would end
+    /// the runs that the restart cut, which go on once Pi attaches.
+    pub(crate) fn will_start(&self, files: impl IntoIterator<Item = PathBuf>) {
+        let files = files.into_iter();
+        let files = files.map(|file| std::fs::canonicalize(&file).unwrap_or(file));
+        self.starting.lock().unwrap().extend(files);
+    }
+
+    /// Of the files given to [`Self::will_start`], only those in `listed` still get a Pi.
+    pub(crate) fn still_listed(&self, listed: impl IntoIterator<Item = PathBuf>) {
+        let mut starting = self.starting.lock().unwrap();
+        if !starting.is_empty() {
+            let listed = listed.into_iter();
+            let listed: BTreeSet<_> = listed
+                .map(|file| std::fs::canonicalize(&file).unwrap_or(file))
+                .collect();
+            starting.retain(|file| listed.contains(file));
+        }
     }
 
     /// The RPC pipe of every Pi this host drives, attached or not: a test reaches a Pi
@@ -2660,6 +2682,13 @@ impl Host for PiHeadHost {
             .await
     }
 
+    fn connection_failed(&self, _key: &str, content: Option<&ContentLocator>) {
+        use crate::runner::held_ends::HeldHost;
+        self.proxy.connection_failed(|_, file| {
+            file.is_some_and(|file| HeldHost::PiHead(file.to_owned()).runs_on(HARNESS, content))
+        });
+    }
+
     fn declares_tool_versions(&self) -> bool {
         true
     }
@@ -2823,7 +2852,7 @@ impl Host for PiHeadHost {
         self.holder_managed(content) && self.held_identity(content).is_some()
     }
 
-    fn interrupt_waits_for_calls(&self) -> bool {
+    fn fences_interrupted_turn(&self) -> bool {
         true
     }
 
@@ -2876,15 +2905,6 @@ impl Host for PiHeadHost {
         let stops = self
             .stops_of(key, &rpc)
             .ok_or(InterruptError::TransportUnavailable)?;
-        if op_id.starts_with("interrupt-send:") {
-            if let Some(tools) = self
-                .interrupt_tools
-                .get()
-                .and_then(std::sync::Weak::upgrade)
-            {
-                tools.wait_before_interrupt(&reference, &session.0).await;
-            }
-        }
         let mut handled = stops.lock().await;
         rpc.stop_turn_keyed(op_id, &session.0, || {
             abort_written.send_replace(Some(op_id.to_owned()));
@@ -2896,8 +2916,9 @@ impl Host for PiHeadHost {
         self.state_changed(&reference);
         Ok(())
     }
-    /// A session whose entries live in the session file of a Pi this module hosts, adopted
-    /// or still recovering: that Pi runs under its holder. A Pi the person runs is not.
+    /// A session whose entries live in the session file of a Pi this module hosts, adopted,
+    /// still recovering or about to be started: that Pi runs under its holder. A Pi the person
+    /// runs is not.
     fn holder_managed(
         &self,
         content: Option<&crate::runner::store::harness_content::ContentLocator>,
@@ -2912,6 +2933,11 @@ impl Host for PiHeadHost {
             .unwrap()
             .values()
             .any(|pi| &pi.session_file == file || canonical.as_ref() == Some(&pi.session_file))
+            || self
+                .starting
+                .lock()
+                .unwrap()
+                .contains(canonical.as_ref().unwrap_or(file))
     }
 
     /// A session kept in a Pi session file: its Pi may be one this module hosts under a
@@ -3224,6 +3250,109 @@ impl Host for PiHeadHost {
         true
     }
 
+    /// Every chat gets a folder of the module's own, also one that ran on a session file of
+    /// the person's: that file was on the other computer.
+    #[cfg(any(unix, windows))]
+    async fn place_here(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        project: &Path,
+    ) -> Result<ChatPlace, (String, String)> {
+        use crate::agent_data::receive::{journal, named, JournalHost, Kind};
+        let Some(ContentLocator::Pi {
+            file,
+            session: native,
+        }) = &session.content
+        else {
+            return Err((
+                "agent_stream_no_session_record".into(),
+                "the record names no Pi session file".into(),
+            ));
+        };
+        let supervisor = self.session_supervisor().ok_or_else(|| {
+            (
+                "agent_stream_host_unavailable".to_owned(),
+                "Pi can't be started on this computer".to_owned(),
+            )
+        })?;
+        let place = journal::returned(
+            supervisor.as_ref(),
+            Kind::Pi,
+            (reference, native),
+            file,
+            (&session.project_root, project),
+        )
+        .map_err(named)?;
+        let private_host_paths = if place == *file {
+            session.launch.private_host_paths.clone()
+        } else {
+            Some(JournalHost::pi_paths(supervisor.as_ref(), reference).map_err(named)?)
+        };
+        Ok(ChatPlace {
+            content: ContentLocator::Pi {
+                file: place,
+                session: native.clone(),
+            },
+            private_host_paths,
+        })
+    }
+
+    /// Pi works in the folder that the first line of its session file names.
+    fn fit_to_folder(&self, data: &mut Vec<u8>, folder: &str) {
+        let Some(end) = data.iter().position(|byte| *byte == b'\n') else {
+            return;
+        };
+        let mut header = data[..=end].to_vec();
+        match crate::agent_data::receive::journal::pi_header(&header, folder) {
+            Ok(edit) => {
+                edit.apply(&mut header);
+                data.splice(..=end, header);
+            }
+            Err(error) => {
+                tracing::warn!(target: "pi_head", why = %error.message, "a Pi session file's folder stays as it is");
+            }
+        }
+    }
+
+    /// The endpoint reads the journal that the record names, whether a Pi is attached or not.
+    #[cfg(any(unix, windows))]
+    async fn take_in_stored(
+        &self,
+        _runner: &crate::runner::Runner,
+        reference: &str,
+        _session: &SessionRecord,
+    ) -> Result<(), crate::Error> {
+        let endpoint = self
+            .session_supervisor()
+            .and_then(|supervisor| supervisor.endpoint()?.upgrade())
+            .ok_or("the Pi attach endpoint doesn't run")?;
+        Ok(endpoint.take_in(reference, false).await?)
+    }
+
+    #[cfg(any(unix, windows))]
+    async fn declare_returned(
+        &self,
+        _runner: &crate::runner::Runner,
+        _reference: &str,
+        session: &SessionRecord,
+    ) -> Result<(), crate::Error> {
+        let supervisor = self
+            .session_supervisor()
+            .ok_or("no Pi supervisor runs to declare the chat's session folder")?;
+        Ok(supervisor.declare_returned(&session.launch)?)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn names_nothing_here(&self, session: &SessionRecord) -> bool {
+        session
+            .launch
+            .private_host_paths
+            .as_ref()
+            .zip(self.session_supervisor())
+            .is_some_and(|(paths, supervisor)| !supervisor.keeps(&paths.session_dir))
+    }
+
     async fn prepare_ids(
         &self,
         key: &str,
@@ -3350,7 +3479,9 @@ impl Host for PiHeadHost {
     /// last list answers if Pi did not invalidate it, so a send isn't refused for the
     /// moments no Pi is attached. If an attached Pi can't give a valid list, the module
     /// reports [`ModelsUnknown`] rather than reviving a detached Pi's list or permanently
-    /// refusing a model it can't check yet. Each head has its own list, and this check
+    /// refusing a model it can't check yet. Where no Pi has listed its models since the module
+    /// started, a model in the list that the module publishes for Pi can be selected, so that a
+    /// chat whose Pi has stopped can change its model. Each head has its own list, and this check
     /// names only a folder. If two heads in one folder differ, Pi can still refuse a
     /// model the other head listed when the run starts.
     async fn model_route(
@@ -3401,12 +3532,17 @@ impl Host for PiHeadHost {
             .filter(runs_there)
             .filter_map(Attached::rpc)
             .peekable();
-        self.models
-            .lock()
-            .unwrap()
-            .get(directory)
-            .filter(|roster| sources.peek().is_none() || sources.any(|rpc| roster.belongs_to(&rpc)))
-            .and_then(|roster| roster.while_current(named))
+        let rosters = self.models.lock().unwrap();
+        let Some(roster) = rosters.get(directory) else {
+            let published = sources.peek().is_none().then(|| self.catalog_route(model));
+            return published
+                .flatten()
+                .map(Some)
+                .ok_or(ModelsUnknown::Unavailable);
+        };
+        (sources.peek().is_none() || sources.any(|rpc| roster.belongs_to(&rpc)))
+            .then(|| roster.while_current(named))
+            .flatten()
             .ok_or(ModelsUnknown::Unavailable)
     }
 

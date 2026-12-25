@@ -259,7 +259,11 @@ impl Store {
                      let pending_returns = query.query_map([], |row| {
                          Ok((row.get(0)?, (row.get(1)?, super::read_u64(row, 2)?)))
                      })?.collect::<rusqlite::Result<_>>()?;
-                     Ok((sessions, forks, copies, received, pending_returns))
+                     let awaited = crate::agent_streams::bring_back::awaited(tx)?
+                         .into_iter()
+                         .filter(|session| !self.cuts.gate.settling(session))
+                         .collect();
+                     Ok((sessions, forks, copies, received, pending_returns, awaited))
                 })?)
             },
             |temporary| {
@@ -532,20 +536,11 @@ const RUN_ROWS: [&str; 5] = [
 /// Write the rows of a session that comes from another store. Its messages still name the runs
 /// that wrote them, but no record of a finished run comes along, so for this one transaction the
 /// fences of [`RUN_ROWS`] are taken away. They come back before it ends, and a rollback brings
-/// them back too. A store that never erased a session has no fences yet.
+/// them back too.
 pub(crate) fn past_run_fences<T, E: From<rusqlite::Error>>(
     tx: &Transaction<'_>,
     write: impl FnOnce() -> Result<T, E>,
 ) -> Result<T, E> {
-    let fenced: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master
-         WHERE type='trigger' AND name='retention_harness_runner_mid_owner_INSERT')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !fenced {
-        return write();
-    }
     for table in RUN_ROWS {
         for op in FENCED_OPS {
             tx.execute_batch(&format!("DROP TRIGGER IF EXISTS retention_{table}_{op};"))?;

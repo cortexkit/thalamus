@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{
     holder_launch::compat::Verdict,
+    proxy_change::{self, Change},
     runner::{
         held_ends::{self, HeldHost},
         Runner,
@@ -81,7 +82,7 @@ pub(super) fn begin(settings: &super::Settings, listed: &HeadRecord, found: &Hol
 }
 
 pub(super) struct Watch<'a> {
-    pub settings: &'a super::Settings,
+    pub settings: &'a Arc<super::Settings>,
     pub listed: &'a HeadRecord,
     pub launched: bool,
 }
@@ -106,20 +107,26 @@ impl Watch<'_> {
     pub(super) fn outcome(&self, rpc: &Arc<PiRpc>, found: &HolderRecord) -> Option<RunEnd> {
         let runner = self.settings.update.runner.upgrade()?;
         let id = host_id(&self.listed.name);
-        // The model catalog this Pi was launched with can lose its trust at any time.
+        let proxy = super::proxy_change(self.settings, found, &self.listed.agent_dir);
+        let head = || HeldHost::PiHead(ran_on(found, self.listed));
+        let max = self.settings.update.max;
+        let quiet = || self.settings.host.quiet_for_update(rpc);
         if runner.host_drain_deadline(&id).is_none() {
-            if let Some(why) = self.settings.compat.untrusted(found) {
-                runner.begin_host_drain(
-                    &id,
-                    HeldHost::PiHead(ran_on(found, self.listed)),
-                    why,
-                    self.settings.update.max,
-                );
+            // The model catalog this Pi was launched with can lose its trust at any time.
+            let untrusted = self.settings.compat.untrusted(found);
+            let failed = || (proxy == Some(Change::Now)).then(|| proxy_change::REASON.into());
+            if let Some(why) = untrusted.or_else(failed) {
+                runner.begin_host_drain(&id, head(), why, max);
             }
         }
-        let deadline = runner.host_drain_deadline(&id)?;
-        if self.settings.host.quiet_for_update(rpc) && runner.host_drain_idle(&id).unwrap_or(false)
-        {
+        let Some(deadline) = runner.host_drain_deadline(&id) else {
+            // A changed proxy alone holds nothing back while a turn runs.
+            let begun = proxy.is_some()
+                && quiet()
+                && runner.begin_host_drain_if_idle(&id, head(), proxy_change::REASON.into(), max);
+            return begun.then_some(RunEnd::Replace { bound: false });
+        };
+        if quiet() && runner.host_drain_idle(&id).unwrap_or(false) {
             Some(RunEnd::Replace { bound: false })
         } else if Instant::now() >= deadline {
             Some(RunEnd::Replace { bound: true })

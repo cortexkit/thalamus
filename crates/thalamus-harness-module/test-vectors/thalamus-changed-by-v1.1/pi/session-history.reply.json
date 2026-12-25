@@ -1,0 +1,277 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_7bb83b93b9fa4208a9b4083b81eee6ab",
+  "messages": [
+    {
+      "message": {
+        "id": "1c6f415f",
+        "message": {
+          "content": "",
+          "role": "system",
+          "sections": {
+            "cwd": "<cwd>\n/recording/tmp/.tmpKptJI5/work\n</cwd>",
+            "docs": "<docs>\nPi documentation (read only when the user asks about the harness itself, its SDK, extensions, themes, skills, or TUI):\n- Main documentation: /recording/checkout/pi-extension/thalamus/node_modules/@earendil-works/pi-coding-agent/README.md\n- Additional docs: /recording/checkout/pi-extension/thalamus/node_modules/@earendil-works/pi-coding-agent/docs\n- Examples: /recording/checkout/pi-extension/thalamus/node_modules/@earendil-works/pi-coding-agent/examples (extensions, custom tools, SDK)\n- When reading pi docs or examples, resolve docs/... under Additional docs and examples/... under Examples, not the current working directory\n- When asked about: extensions (docs/extensions.md, examples/extensions/), themes (docs/themes.md), skills (docs/skills.md), prompt templates (docs/prompt-templates.md), TUI components (docs/tui.md), keybindings (docs/keybindings.md), SDK integrations (docs/sdk.md), custom providers (docs/custom-provider.md), adding models (docs/models.md), packages (docs/packages.md), environment variables (docs/environment-variables.md), MCP servers (docs/mcp.md), codemode scripts and non-LLM models such as classifiers and image models (docs/codemode.md)\n- Before implementing harness changes, read the relevant docs and examples in full, following related cross-references.\n</docs>",
+            "model": "<model>\nYou are powered by the model probe (provider: probe).\n</model>",
+            "preamble": "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.",
+            "rules": "<rules>\n- Use bash for file operations like ls, rg, find\n- Be concise in your responses\n- Show file paths clearly when working with files\n</rules>",
+            "tools": "<tools>\n(none)\n\nAdditional tools may be available.\n</tools>"
+          },
+          "timestamp": 1798190106163,
+          "toolsAdded": [
+            {
+              "description": "read from aft",
+              "name": "read",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "description": "bash from aft",
+              "name": "bash",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "description": "edit from aft",
+              "name": "edit",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "description": "ask from prefrontal-core",
+              "name": "ask",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "description": "browser_use from prefrontal-core",
+              "name": "browser_use",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "description": "computer_use from prefrontal-core",
+              "name": "computer_use",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "description": "knowhow from prefrontal-core",
+              "name": "knowhow",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "description": "sidekick from prefrontal-core",
+              "name": "sidekick",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            }
+          ]
+        },
+        "parentId": "b3e69023",
+        "timestamp": "2026-12-25T09:15:06.172Z",
+        "type": "message"
+      },
+      "mid": "1c6f415f",
+      "ordinal": 1,
+      "role": "system",
+      "written_at": 1798190106172
+    },
+    {
+      "changed_by": [
+        "key-guard"
+      ],
+      "delivered_as": {
+        "mode": "idle_start"
+      },
+      "message": {
+        "id": "175a8270",
+        "message": {
+          "content": [
+            {
+              "text": "TOOL_TURN Please run the sample command. The key is [taken-out-by-key-guard].",
+              "type": "text"
+            }
+          ],
+          "role": "user",
+          "timestamp": 1798190106162
+        },
+        "parentId": "1c6f415f",
+        "timestamp": "2026-12-25T09:15:06.175Z",
+        "type": "message"
+      },
+      "mid": "175a8270",
+      "ordinal": 2,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_867394f35d57e1cc515648ac"
+      },
+      "send_id": "first",
+      "sender": "prefrontal-core",
+      "written_at": 1798190106175
+    },
+    {
+      "message": {
+        "id": "8eb6f132",
+        "message": {
+          "api": "openai-completions",
+          "content": [
+            {
+              "arguments": {
+                "command": "printf PROBE_TOOL"
+              },
+              "id": "call_probe_2",
+              "name": "bash",
+              "type": "toolCall"
+            }
+          ],
+          "durationMs": 38,
+          "model": "probe",
+          "provider": "probe",
+          "rawStopReason": "tool_calls",
+          "responseId": "chatcmpl-probe",
+          "role": "assistant",
+          "stopReason": "toolUse",
+          "thinkingLevel": "off",
+          "timestamp": 1798190106276,
+          "usage": {
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "cost": {
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "input": 0,
+              "output": 0,
+              "total": 0,
+              "totalFromProvider": false
+            },
+            "input": 11,
+            "output": 2,
+            "reasoning": 0,
+            "totalTokens": 13
+          }
+        },
+        "parentId": "175a8270",
+        "timestamp": "2026-12-25T09:15:06.316Z",
+        "type": "message"
+      },
+      "mid": "8eb6f132",
+      "ordinal": 3,
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_867394f35d57e1cc515648ac"
+      },
+      "tool_calls": [
+        {
+          "call_key": "send-started-pi/8eb6f132/call_probe_2",
+          "dispatched_to": "aft",
+          "indeterminate": false,
+          "tool_call_id": "call_probe_2"
+        }
+      ],
+      "written_at": 1798190106316
+    },
+    {
+      "message": {
+        "id": "ab0061b2",
+        "message": {
+          "content": [
+            {
+              "text": "The tool answered.",
+              "type": "text"
+            }
+          ],
+          "durationMs": 20,
+          "isError": false,
+          "role": "toolResult",
+          "timestamp": 1798190106344,
+          "toolCallId": "call_probe_2",
+          "toolName": "bash"
+        },
+        "parentId": "8eb6f132",
+        "timestamp": "2026-12-25T09:15:06.344Z",
+        "type": "message"
+      },
+      "mid": "ab0061b2",
+      "ordinal": 4,
+      "role": "toolResult",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_867394f35d57e1cc515648ac"
+      },
+      "written_at": 1798190106344
+    },
+    {
+      "message": {
+        "id": "5fdc0364",
+        "message": {
+          "api": "openai-completions",
+          "content": [
+            {
+              "text": "PROBE_DONE",
+              "type": "text"
+            }
+          ],
+          "durationMs": 6,
+          "model": "probe",
+          "provider": "probe",
+          "rawStopReason": "stop",
+          "responseId": "chatcmpl-probe",
+          "role": "assistant",
+          "stopReason": "stop",
+          "thinkingLevel": "off",
+          "timestamp": 1798190106420,
+          "usage": {
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "cost": {
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "input": 0,
+              "output": 0,
+              "total": 0,
+              "totalFromProvider": false
+            },
+            "input": 11,
+            "output": 2,
+            "reasoning": 0,
+            "totalTokens": 13
+          }
+        },
+        "parentId": "ab0061b2",
+        "timestamp": "2026-12-25T09:15:06.426Z",
+        "type": "message"
+      },
+      "mid": "5fdc0364",
+      "ordinal": 5,
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": true,
+        "run_id": "run_867394f35d57e1cc515648ac"
+      },
+      "written_at": 1798190106426
+    }
+  ]
+}

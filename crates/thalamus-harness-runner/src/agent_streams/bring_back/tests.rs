@@ -10,6 +10,9 @@ use crate::runner::{route_session_ref, Binding, Refusal};
 use crate::test_assembly::StoreAssembly as _;
 use std::sync::atomic::Ordering::SeqCst;
 
+mod arrival;
+mod places;
+
 const AGENT: &str = "agent_example";
 
 /// Agents and Projects: what it answers for each session, `not_registered` for others.
@@ -61,6 +64,9 @@ impl Rig {
             agents: Arc::default(),
         };
         let mut record = rig.f.runner.session(&pattern).unwrap().unwrap();
+        let folder = rig.folder("project");
+        record.project_root.clone_from(&folder);
+        record.launch.project_root = folder;
         for (at, name) in names.iter().enumerate() {
             std::fs::write(rig.file(name), format!("{{\"chat\":\"{name}\"}}\n")).unwrap();
             record.session = (*name).to_owned();
@@ -89,6 +95,13 @@ impl Rig {
         let mut record = self.f.runner.session(&reference(name)).unwrap().unwrap();
         change(&mut record);
         self.put(name, &record);
+    }
+
+    /// The folder `name` of this computer, which is made if it isn't there.
+    fn folder(&self, name: &str) -> String {
+        let folder = self.f._dir.path().canonicalize().unwrap().join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder.to_str().unwrap().to_owned()
     }
 
     fn file(&self, name: &str) -> PathBuf {
@@ -183,6 +196,41 @@ impl Rig {
     fn residence(&self, name: &str, answer: Result<Value, DoorError>) {
         let mut answers = self.agents.answers.lock().unwrap();
         answers.insert(name.into(), answer);
+    }
+
+    /// Everything the store holds for the chat, as text, by table.
+    fn records(&self, name: &str) -> BTreeMap<String, Vec<String>> {
+        let key = reference(name);
+        self.f
+            .store
+            .with_read(|conn| {
+                let mut found = BTreeMap::new();
+                for table in crate::move_sessions::tables_of(conn)? {
+                    let columns = crate::move_sessions::columns_of(conn, &table)?;
+                    let named = ["session_ref", "session_id", "session"];
+                    let Some(column) = named.iter().find(|name| columns.iter().any(|c| c == *name))
+                    else {
+                        continue;
+                    };
+                    let mut query = conn.prepare(&format!(
+                        "SELECT * FROM {} WHERE {column}=?1",
+                        crate::move_sessions::quote(&table)
+                    ))?;
+                    let rows: Vec<String> = query
+                        .query_map([&key], |row| {
+                            let cells: Vec<_> = (0..columns.len())
+                                .map(|at| row.get::<_, rusqlite::types::Value>(at))
+                                .collect::<rusqlite::Result<_>>()?;
+                            Ok(format!("{cells:?}"))
+                        })?
+                        .collect::<rusqlite::Result<_>>()?;
+                    if !rows.is_empty() {
+                        found.insert(table, rows);
+                    }
+                }
+                Ok(found)
+            })
+            .unwrap()
     }
 
     fn streams(&self, names: &[&str]) -> Vec<(u64, Vec<u8>)> {
@@ -290,6 +338,40 @@ async fn the_newest_chat_comes_first_and_the_one_that_is_asked_for_before_it() {
         assert_eq!(worker.step().await.unwrap(), Some(0));
         assert!(rig.whole(back), "{back}");
     }
+}
+
+/// The first start on a new computer has read nothing of the restored store yet, so the parts
+/// that a record names are in the store alone.
+#[tokio::test]
+async fn a_chat_is_listed_before_anything_of_the_store_was_read() {
+    use crate::runner::store::session_parts::{digests_in, forget_in_memory};
+    let rig = Rig::streaming(&["chat"]).await;
+    let parts = |rig: &Rig| {
+        let record: String = rig
+            .f
+            .store
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT record FROM harness_runner_session WHERE session_ref=?1",
+                    [reference("chat")],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        digests_in(&record)
+    };
+    let before = parts(&rig);
+    // Words that no other test's chat has, whose parts this process may still use.
+    let only_here = format!("system text {}", uuid::Uuid::new_v4());
+    rig.change("chat", |record| {
+        record.launch.bootstrap.make_mut().system = Some(only_here)
+    });
+    let own: std::collections::BTreeSet<_> = parts(&rig).difference(&before).cloned().collect();
+    assert!(!own.is_empty());
+    std::fs::remove_file(rig.file("chat")).unwrap();
+    forget_in_memory(&own);
+    assert!(prepare(&rig.f.store, true).unwrap());
+    assert!(rig.row("chat").is_some());
 }
 
 /// Chats that are over here, or that nobody backs up.
@@ -445,24 +527,40 @@ async fn a_waiting_chat_can_be_deleted_and_only_our_own_stream_goes() {
     assert_eq!(owed(), [reference("ours")].into());
 }
 
+/// An Engram without `session.status` is asked by an empty write. It can't say who has a stream
+/// that isn't on this computer, so only an agent's chat comes back then.
 #[tokio::test]
-async fn an_engram_without_the_question_is_asked_by_an_empty_write() {
-    let mut rig = Rig::streaming(&["a", "b"]).await;
-    rig.lose(&["a", "b"]);
-    let before = rig.streams(&["a", "b"]);
+async fn an_older_engram_brings_back_only_what_cannot_go_on_elsewhere() {
+    let names = ["agent", "here", "unknown", "theirs"];
+    let mut rig = Rig::streaming(&names).await;
+    rig.change("agent", |record| {
+        record.launch.agent = Some(AGENT.into());
+        record.retention_policy = None;
+    });
+    rig.lose(&["agent", "unknown", "theirs"]);
+    // This computer still holds the stream of a chat whose own file is gone.
+    std::fs::remove_file(rig.file("here")).unwrap();
+    assert!(rig.start(true));
+    let before = rig.streams(&names);
+    let here = json!({"state":"here", "epoch":4, "agent_id":AGENT});
+    rig.residence("agent", Ok(here));
     rig.door.forget_status_operation();
+    // The first question is about the newest chat.
     rig.door
         .refuse_next("session.admit", "container_handed_off", Value::Null);
     let worker = rig.worker();
     assert_eq!(rig.work(&worker).await, Some(REST));
-    // The first question was about the newest chat.
-    assert!(!rig.file("b").exists());
-    assert_eq!(
-        rig.send("b").await.unwrap_err().code,
-        "session_held_elsewhere"
-    );
-    assert!(rig.whole("a"));
-    assert_eq!(rig.streams(&["a", "b"]), before);
+    for (name, code) in [
+        ("theirs", "session_held_elsewhere"),
+        ("unknown", "session_restoring"),
+    ] {
+        assert!(!rig.file(name).exists(), "{name}");
+        assert_eq!(rig.send(name).await.unwrap_err().code, code, "{name}");
+    }
+    let failed = rig.health(&worker).failed.unwrap();
+    assert!(failed.contains("backup_outdated"), "{failed}");
+    assert!(rig.whole("here") && rig.whole("agent"));
+    assert_eq!(rig.streams(&names), before);
 }
 
 /// An agent's chat follows its agent. After its computer was lost, the agent still lives
@@ -651,6 +749,12 @@ async fn an_outage_is_no_failure_and_a_failure_is_named() {
         assert_eq!(rig.work(&worker).await, Some(pause));
         let named = rig.health(&worker).failed.unwrap();
         assert!(named.contains(&reference("a")), "{named}");
+        let refused = rig.f.runner.check_returning_for_test(&reference("a"));
+        assert_eq!(
+            refused.message,
+            "This chat couldn't be brought back from the backup yet. CortexKit keeps trying."
+        );
+        assert_eq!(refused.detail.unwrap()["reason"], "failing");
         // The reason stays on the record, where a restart finds it.
         let row = rig.row("a").unwrap();
         assert_eq!(row.code.as_deref(), Some("record_too_large"));

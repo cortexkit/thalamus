@@ -699,6 +699,7 @@ async fn tool_result_late_notice_reads_negotiated_content_not_an_opaque_result_m
                     failed: None,
                     succeeded: None,
                     reserve: 0,
+                    saving: None,
                 },
                 &ResultHooks::default(),
             )
@@ -714,6 +715,7 @@ async fn tool_result_late_notice_reads_negotiated_content_not_an_opaque_result_m
                     failed: None,
                     succeeded: None,
                     reserve: 0,
+                    saving: None,
                 },
                 &ResultHooks::default(),
             )

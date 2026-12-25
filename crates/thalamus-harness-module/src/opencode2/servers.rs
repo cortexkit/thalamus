@@ -99,6 +99,65 @@ impl Opencode2Host {
         })
     }
 
+    /// Whether `server`, which a chat's record names, is a server folder of this module. Its
+    /// server may still be switched off.
+    pub(super) fn names_our_server(&self, server: &str) -> bool {
+        let server = std::path::Path::new(server);
+        server.starts_with(&self.data_root)
+            || std::fs::canonicalize(&self.data_root).is_ok_and(|root| server.starts_with(root))
+    }
+
+    /// The server of this module that plays the part `server` played in the module that wrote
+    /// a chat's record: the one for agents' chats, or the one for all others.
+    pub(super) fn same_server_here(&self, server: &str) -> Result<String, (String, String)> {
+        if self.names_our_server(server) {
+            return Ok(server.to_owned());
+        }
+        let missing = |why: &str| ("agent_stream_host_unavailable".to_owned(), why.to_owned());
+        let part = std::path::Path::new(server).file_name();
+        let is = |role: ServerRole| part.is_some_and(|name| name == role.handle_id());
+        if is(ServerRole::Workers) {
+            return self
+                .workers
+                .as_ref()
+                .map(|workers| workers.server.server_key())
+                .ok_or_else(|| missing("the OpenCode server for workers is switched off here"));
+        }
+        if is(ServerRole::Heads) {
+            return Ok(self.server_key());
+        }
+        Err(missing("the chat's record names no OpenCode server"))
+    }
+
+    /// Attach the chat for as long as its messages are read from the server.
+    pub(super) async fn take_in_history(
+        &self,
+        reference: &str,
+        session: &crate::runner::SessionRecord,
+        native: &str,
+    ) -> Result<(), crate::Error> {
+        // The driver reads through a client that is already there.
+        drop(self.client().await.map_err(|error| error.to_string())?);
+        let id = SessionId(native.to_owned());
+        let attached = self.session(&session.key).as_ref() == Some(&id);
+        if !attached {
+            self.attach_session(
+                &session.key,
+                Attached {
+                    session: id.clone(),
+                    reference: reference.to_owned(),
+                    directory: session.project_root.clone(),
+                },
+                true,
+            );
+        }
+        let taken = self.bring_in(native).await;
+        if !attached {
+            self.detach(&session.key, &id).await;
+        }
+        taken.map(drop)
+    }
+
     pub(super) fn launch_server(
         &self,
         server: Option<&str>,
@@ -267,6 +326,7 @@ pub(super) struct Module {
     pub(super) health: OnceLock<Arc<crate::health::Health>>,
     health_reasons: Mutex<HealthReasons>,
     pub(super) installed: installed::follow::State,
+    pub(super) proxy: Arc<crate::proxy_change::Changes>,
 }
 
 #[derive(Default)]
@@ -296,6 +356,7 @@ impl Module {
             health: OnceLock::new(),
             health_reasons: Mutex::default(),
             installed: Default::default(),
+            proxy: Default::default(),
         }
     }
 

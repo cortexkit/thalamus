@@ -117,11 +117,7 @@ async fn real_antigravity_a_stopped_reply_is_neither_shown_nor_sent() {
             event["type"] == "run_finished" && event["run_id"] == next
         })
         .await;
-        assert!(
-            !events.iter().any(|event| event["type"] == "display_reset"
-                || (event["type"] == "message_finished" && event["mid"] == mid.as_str())),
-            "{events:#?}"
-        );
+        crate::runner_tests::assert_withdrawn_before_its_end(&events, &run, &mid);
         // The next prompt's own request, and the answer it got.
         let request = planners_from(&rig, from)
             .into_iter()

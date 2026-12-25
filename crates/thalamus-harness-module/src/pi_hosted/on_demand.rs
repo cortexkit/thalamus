@@ -693,6 +693,34 @@ impl Supervisor {
         self.billing.advance_return_cut(journal, key, native, bytes)
     }
 
+    /// Whether the session folder `stored`, which a chat's record names, is one of this
+    /// module's, there or not.
+    pub(crate) fn keeps(&self, stored: &Path) -> bool {
+        crate::pi_hosted::sessions::launch_dir(self.data(), stored).is_some()
+    }
+
+    /// Declare the session folder of a chat whose journal was written back before a Pi ran on
+    /// it here. A move that brought the chat to its earlier computer limits what counts.
+    pub(crate) fn declare_returned(
+        &self,
+        launch: &crate::runner::host::Launch,
+    ) -> Result<(), String> {
+        let Some(paths) = &launch.private_host_paths else {
+            return Ok(());
+        };
+        let runner = self.runner().ok_or("the runner isn't attached")?;
+        let (_, imported_through_bytes) = runner
+            .pi_move_billing_at(launch, paths)
+            .map_err(|why| why.to_string())?;
+        self.billing
+            .declare_imported(paths, launch, imported_through_bytes)
+            .map_err(|why| format!("the chat's session folder couldn't be declared: {why:?}"))?;
+        match &launch.native_id {
+            Some(native) => self.billing.bind(launch, &native.0, false),
+            None => Ok(()),
+        }
+    }
+
     fn declare_session_root(
         &self,
         paths: &crate::runner::host::PrivateHostPaths,
@@ -963,7 +991,7 @@ impl Supervisor {
             self.maintain_billing();
             tokio::select! {
                 _ = halt.wait_for(|halt| *halt != Halt::Run) => break,
-                _ = self.replace_untrusted() => {},
+                _ = self.replace_outdated() => {},
             }
             let minutes = self.settings.idle_stop_minutes;
             tokio::select! {
@@ -1169,11 +1197,18 @@ impl Supervisor {
         })
     }
 
-    /// Replace the Pis whose model catalog data is no longer trusted. Each takes no new
+    /// Replace the Pis whose model catalog data is no longer trusted, and those that found no
+    /// connection since the computer's proxy settings changed. Each takes no new
     /// turn from here on, finishes the one it runs, and is stopped. Its session's next
     /// turn, one that waits already included, starts a new Pi once one may be launched.
-    async fn replace_untrusted(&self) {
-        use crate::runner::held_ends::HeldHost;
+    ///
+    /// A Pi for which only the proxy settings changed goes on taking turns, and is stopped at a
+    /// moment when it runs none.
+    async fn replace_outdated(&self) {
+        use crate::{
+            proxy_change::{Change, REASON},
+            runner::held_ends::HeldHost,
+        };
         let Some(runner) = self.runner() else { return };
         let generations: Vec<_> = self
             .room
@@ -1189,18 +1224,27 @@ impl Supervisor {
                 continue;
             };
             let host = &found.host_id;
+            let proxy = super::proxy_change(&self.settings, found, &generation.agent_dir);
+            let quiet = || {
+                generation
+                    .rpc()
+                    .is_none_or(|rpc| self.host().quiet_for_update(&rpc))
+            };
             let Some(deadline) = runner.host_drain_deadline(host) else {
-                if let Some(why) = self.settings.compat.untrusted(found) {
-                    let file = generation.request.paths.session_file.clone();
-                    let max = self.settings.update.max();
-                    runner.begin_host_drain(host, HeldHost::PiHead(file), why, max);
+                let head = HeldHost::PiHead(generation.request.paths.session_file.clone());
+                let max = self.settings.update.max();
+                let failed = || (proxy == Some(Change::Now)).then(|| REASON.into());
+                if let Some(why) = self.settings.compat.untrusted(found).or_else(failed) {
+                    runner.begin_host_drain(host, head, why, max);
+                } else if proxy.is_some()
+                    && quiet()
+                    && runner.begin_host_drain_if_idle(host, head, REASON.into(), max)
+                {
+                    self.replace_generation(&runner, &generation, false).await;
                 }
                 continue;
             };
-            let idle = runner.host_drain_idle(host).unwrap_or(false)
-                && generation
-                    .rpc()
-                    .is_none_or(|rpc| self.host().quiet_for_update(&rpc));
+            let idle = runner.host_drain_idle(host).unwrap_or(false) && quiet();
             let bound = !idle && tokio::time::Instant::now() >= deadline;
             if idle || bound {
                 self.replace_generation(&runner, &generation, bound).await;

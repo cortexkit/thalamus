@@ -1530,9 +1530,9 @@ impl Task {
                 let position = cursor.position.clone();
                 let edits = match (stream.full_scan, stream.compared) {
                     (true, last) => Edits::All {
-                        // This module start hasn't compared the session yet. The one before it
-                        // compared all rows at least once in this time, so older ones need no
-                        // second look.
+                        // The module hasn't compared this session since it started. Before the
+                        // restart it compared all rows at least once in this time, so older
+                        // ones need no second look.
                         since: last.map_or_else(
                             || {
                                 let Position::Records { time_updated, .. } = &position else {
@@ -1916,7 +1916,7 @@ impl Task {
 
 /// The runner's backed-up sessions, read from its store. A session record is decoded again only
 /// when its row changed.
-pub(crate) struct RunnerHeads {
+pub struct RunnerHeads {
     store: Arc<SqliteStore>,
     runner: Weak<crate::runner::Runner>,
     cache: Arc<Mutex<HeadCache>>,
@@ -1934,7 +1934,7 @@ struct HeadCache {
 }
 
 impl RunnerHeads {
-    pub(crate) fn new(store: Arc<SqliteStore>, runner: &Arc<crate::runner::Runner>) -> Self {
+    pub fn new(store: Arc<SqliteStore>, runner: &Arc<crate::runner::Runner>) -> Self {
         Self {
             store,
             runner: Arc::downgrade(runner),

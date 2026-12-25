@@ -577,6 +577,7 @@ async fn a_write_that_is_full_ends_at_a_whole_turn() {
     };
     // From room for a whole turn on, a write may end behind any message of the next one: also
     // behind a call, and behind a call's result.
+    let hold = runner.store.cuts.parts.enter("files").unwrap();
     let turn = 5;
     for more in 0..=turn {
         let limit = size(&native[..turn + more + 1]) - 1;
@@ -584,7 +585,7 @@ async fn a_write_that_is_full_ends_at_a_whole_turn() {
         while (read.len() as u64) < border {
             let at = read.len() as u64 + 1;
             let (messages, next) = runner
-                .read_to(&history, (at, border), limit, base)
+                .read_to(&hold, &history, (at, border), limit, base)
                 .await
                 .unwrap();
             assert!(size(&messages) <= limit && !messages.is_empty());
@@ -603,7 +604,9 @@ async fn a_write_that_is_full_ends_at_a_whole_turn() {
     let limit = size(&native[calls - 1..=calls]) - 1;
     assert!(limit > first);
     let at = calls as u64;
-    let refused = runner.read_to(&history, (at, border), limit, None).await;
+    let refused = runner
+        .read_to(&hold, &history, (at, border), limit, None)
+        .await;
     assert!(
         matches!(&refused, Err(Stop::Never(why)) if why.contains("byte limit")),
         "{:?}",

@@ -221,12 +221,74 @@ fn version_and_migration_chains_are_offline() {
                 ("thalamus_journal_position", 1_u32),
                 ("thalamus_bring_back", 1_u32),
                 ("thalamus_open_turn_notes", 1_u32),
+                ("thalamus_ride_refs", 1_u32),
             ]
             .into_iter()
             .map(|(name, version)| (name.to_owned(), serde_json::Value::from(version)))
             .collect()
         )
     );
+}
+
+/// The answers that the backup service reads: one object on the last line, and the exit code.
+#[test]
+fn restore_answers_in_json_and_goes_back() {
+    let binary = staged_harness();
+    let root = tempfile::tempdir().unwrap();
+    let (folder, data) = (root.path().join("backup"), root.path().join("data"));
+    let run = |args: &[&std::ffi::OsStr]| {
+        let output = Command::new(&binary)
+            .arg("restore")
+            .args(args)
+            .args(["--json".as_ref(), "--into".as_ref(), data.as_os_str()])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let last = stdout.lines().last().unwrap_or_default();
+        let answer: serde_json::Value = serde_json::from_str(last).unwrap();
+        assert!(!answer["sentence"].as_str().unwrap().is_empty());
+        (output.status.code().unwrap(), answer)
+    };
+    let (code, answer) = run(&[]);
+    assert_eq!((code, &answer["code"]), (2, &"usage".into()));
+    std::fs::create_dir(&folder).unwrap();
+    let (code, answer) = run(&[folder.as_ref()]);
+    assert_eq!(code, 1);
+    assert_eq!(answer["result"], "refused");
+    assert_eq!(answer["code"], "backup-without-store");
+    assert_eq!(answer["comes_back"], serde_json::json!([]));
+    assert!(answer.get("undo").is_none());
+
+    let store = folder.join("thalamus-harness_store/store.db");
+    std::fs::create_dir(store.parent().unwrap()).unwrap();
+    rusqlite::Connection::open(&store)
+        .unwrap()
+        .execute_batch(include_str!("../test-vectors/store-schema-baseline.sql"))
+        .unwrap();
+    let none = serde_json::json!([{"what": "chats", "count": 0}]);
+    let (code, answer) = run(&[folder.as_ref(), "--check".as_ref()]);
+    assert_eq!((code, &answer["result"]), (0, &"would_place".into()));
+    assert_eq!((&answer["comes_back"], &answer["here_now"]), (&none, &none));
+    assert_eq!(answer["code"], "would_place_waiting_not_sent");
+    let size = std::fs::metadata(&store).unwrap().len();
+    assert_eq!(answer["needs_bytes"], size);
+    assert!(answer.get("undo").is_none());
+    assert!(!data.join("store.db").exists());
+
+    let (code, answer) = run(&[folder.as_ref()]);
+    assert_eq!((code, &answer["result"]), (0, &"placed".into()));
+    assert_eq!(answer["code"], "placed_waiting_not_sent");
+    assert!(data.join("store.db").exists());
+    let undo = std::path::PathBuf::from(answer["undo"].as_str().unwrap());
+    let (code, answer) = run(&["--undo".as_ref(), undo.as_ref()]);
+    assert_eq!((code, &answer["result"]), (0, &"placed".into()));
+    assert_eq!(
+        (&answer["code"], &answer["needs_bytes"]),
+        (&"undone".into(), &0.into())
+    );
+    assert!(!data.join("store.db").exists());
+    let (code, answer) = run(&["--undo".as_ref(), undo.as_ref()]);
+    assert_eq!((code, &answer["code"]), (1, &"undo-folder-used".into()));
 }
 
 #[test]
@@ -315,6 +377,7 @@ fn restore_install_accepts_the_squash_point_but_refuses_an_older_backup() {
             ("thalamus_post_tool".into(), 1),
             ("thalamus_pre_tool".into(), 1),
             ("thalamus_retirement_erase".into(), 1),
+            ("thalamus_ride_refs".into(), 1),
             ("thalamus_routing_admissions".into(), 1),
             ("thalamus_step_pictures".into(), 1),
             ("thalamus_stopped_steps".into(), 1),

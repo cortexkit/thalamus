@@ -2,10 +2,12 @@
 //! the module (`head_tools`, [`store::tool_call_records`]).
 use super::*;
 use crate::native_tools::result_intake::{CutSettings, Format};
+use crate::native_tools::saved_outputs::{may_save, Keeper, Saving};
 use cortexkit_role_llm_runner::tool_result_limit::ResultCut;
 use store::entry_codec::{CallState as HostCallState, EntryCodec};
 use store::tool_call_records::{TombstonePrune, ToolCallRecord};
 use store::tool_result::ResultDispatch;
+use subc_protocol::BindIdentity;
 
 /// A durable answer plus runner metadata that is never serialized into the provider body.
 #[derive(Clone, Copy)]
@@ -294,12 +296,15 @@ impl Runner {
     }
 
     /// How the runner's cut applies to a tool answer of the session `reference` names:
-    /// the switch, and the session host's own limits for text-only results.
-    pub(crate) fn cut_settings(&self, reference: &str) -> CutSettings {
-        let (failed, succeeded) = self
-            .session(reference)
-            .ok()
-            .flatten()
+    /// the switch, the session host's own limits for text-only results, and, for the result
+    /// of call `key`, where its whole text goes when it is cut.
+    pub(crate) fn cut_settings(&self, reference: &str, key: Option<&str>) -> CutSettings {
+        let session = self.session(reference).ok().flatten();
+        let saving = session
+            .as_ref()
+            .zip(key)
+            .and_then(|(session, key)| self.saving(session, key));
+        let (failed, succeeded) = session
             .and_then(|session| self.host_for(&session).ok())
             .map(|host| (host.failed_results(), host.successful_results()))
             .unwrap_or_default();
@@ -308,17 +313,51 @@ impl Runner {
             failed,
             succeeded,
             reserve: 0,
+            saving,
+        }
+    }
+
+    /// Where the whole text of call `key`'s result goes, or `None` when `session` has no saved
+    /// outputs. Its tool routes are bound to its own identity.
+    fn saving(&self, session: &SessionRecord, key: &str) -> Option<Saving> {
+        may_save(session)
+            .then(|| self.saving_on(&session.session_bind().identity, key))
+            .flatten()
+    }
+
+    /// The same for a call on a route bound to `bind`, of a session that has saved outputs.
+    pub(crate) fn saving_on(&self, bind: &BindIdentity, key: &str) -> Option<Saving> {
+        let keeper = self.saved_outputs.get()?;
+        Some(Saving::new(keeper.clone(), bind, key))
+    }
+
+    /// Keep the whole text of cut tool results below `data_folder`, the CortexKit data folder,
+    /// and remove the old ones in the background. Until then a cut result has no file.
+    pub fn save_outputs_below(&self, data_folder: std::path::PathBuf) {
+        match Keeper::below(data_folder) {
+            Ok(keeper) => {
+                keeper.clean_soon();
+                let _ = self.saved_outputs.set(keeper);
+            }
+            Err(error) => tracing::warn!(target: "runner", kind = ?error.kind(),
+                "cut tool results are not saved: the data folder can't hold them"),
         }
     }
 
     /// The cut for a late result the runner hands the session as a notice: the notice
-    /// is not a tool result passed through the host, so the shared limits apply.
-    pub(crate) fn notice_cut_settings(&self) -> CutSettings {
+    /// is not a tool result passed through the host, so the shared limits apply. It is the
+    /// result of call `key`, though, and its whole text is saved like any other's.
+    pub(crate) fn notice_cut_settings(
+        &self,
+        session: Option<&SessionRecord>,
+        key: &str,
+    ) -> CutSettings {
         CutSettings {
             cut: self.cut_tool_results(),
             failed: None,
             succeeded: None,
             reserve: 0,
+            saving: session.and_then(|session| self.saving(session, key)),
         }
     }
 
@@ -540,6 +579,14 @@ impl Runner {
             .ok()
             .flatten()
             .is_some_and(|run| run.terminal() || run.cancel_requested)
+    }
+
+    /// Whether the run that the session's host runs now was asked to stop
+    /// ([`store::Tx::current_run_stopping`]). An unreadable store says no.
+    pub(crate) fn current_run_stopping(&self, session_ref: &str) -> bool {
+        self.store
+            .snapshot(session_ref, |tx| tx.current_run_stopping())
+            .unwrap_or_default()
     }
 
     /// The provider holds call `key` ([`store::Tx::tool_call_held`]).

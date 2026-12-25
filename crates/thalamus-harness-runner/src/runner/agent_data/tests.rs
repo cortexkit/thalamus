@@ -15,6 +15,8 @@ use std::sync::Arc;
 #[cfg(test)]
 mod export_recovery;
 #[cfg(test)]
+mod fences;
+#[cfg(test)]
 mod registered_names;
 
 const CUT: &str = "0123456789abcdef0123456789abcdef";
@@ -130,10 +132,10 @@ fn prepare_request(reference: &Ref) -> CutRequest {
 
 pub fn freeze_opencode2_head(runner: &Runner, session_ref: &str) {
     runner
-        .freeze_move_sessions(&prepare_request(&Ref::new(
-            "opencode2-session",
-            session_ref,
-        )))
+        .freeze_move_sessions(
+            &prepare_request(&Ref::new("opencode2-session", session_ref)),
+            None,
+        )
         .unwrap();
 }
 
@@ -377,7 +379,7 @@ async fn writer_first_prepare_sees_committed_work_and_other_activity_stays_open(
         let req = prepare_request(&reference);
         let prepare = scope.spawn(move || {
             on_gate_edge(GateEdge::PrepareWaiting, move || waiting.send(()).unwrap());
-            runner.freeze_move_sessions(&req)
+            runner.freeze_move_sessions(&req, None)
         });
         waited.recv().unwrap();
         // A separate session can enter and leave while SQLite's writer is occupied.
@@ -408,7 +410,7 @@ async fn prepare_first_refuses_a_queued_writer_before_its_callback_runs() {
                 holding.send(()).unwrap();
                 blocked.recv().unwrap();
             });
-            runner.freeze_move_sessions(&req)
+            runner.freeze_move_sessions(&req, None)
         });
         held.recv().unwrap();
         assert!(
@@ -445,7 +447,7 @@ async fn a_rolled_back_freeze_reopens_admission() {
         .unwrap();
     let refusal = f
         .runner
-        .freeze_move_sessions(&prepare_request(&reference))
+        .freeze_move_sessions(&prepare_request(&reference), None)
         .unwrap_err();
     assert_eq!(refusal.code.as_str(), "unavailable");
     assert!(!f.runner.store.cuts.gate.has_freezes());
@@ -1032,6 +1034,37 @@ async fn a_restore_on_the_computer_that_wrote_the_archive_reopens_its_closed_cop
         .await
         .unwrap();
     assert_eq!(imported["items"][0]["endOffset"], end);
+    // The computer lost power while the chat was away. The start after it put off the repair of
+    // the closed copy, and the mark keeps every chat that has it from moving.
+    let marked = |count: i64| {
+        let sql = "SELECT COUNT(*) FROM high_water_affected WHERE owner='runner' AND subject=?1";
+        let found: i64 = f
+            .store
+            .with_read(|conn| conn.query_row(sql, [key], |row| row.get(0)))
+            .unwrap();
+        assert_eq!(found, count);
+        assert_eq!(f.runner.restore_waits(key), count == 1);
+    };
+    f.store
+        .with_conn_fenced(|tx| {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS high_water_affected (owner TEXT NOT NULL,
+                 subject TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY(owner,subject))",
+            )?;
+            tx.execute(
+                "INSERT INTO high_water_affected VALUES ('runner',?1,6)",
+                [key],
+            )
+        })
+        .unwrap();
+    let lost = crate::high_water::runner_state::LostSession {
+        session: key.to_owned(),
+        generation: 6,
+        tag_floor: 0,
+        notice_seq_floor: 0,
+    };
+    f.runner.restore_lost(&lost).unwrap();
+    marked(1);
     assert_eq!(
         f.runner
             .agent_data(step("activate", Some(CUT)))
@@ -1055,6 +1088,7 @@ async fn a_restore_on_the_computer_that_wrote_the_archive_reopens_its_closed_cop
     };
     assert_eq!(status(&restore).await.unwrap(), json!({"step":"activated"}));
     assert_eq!(status(CUT).await.unwrap(), json!({"step":"released"}));
+    marked(0);
     assert!(!f
         .store
         .with_read(|conn| cuts::is_closed(conn, key))
@@ -1122,17 +1156,18 @@ async fn freeze_backstops_runner_ledger_compaction_shim_and_tag_writers() {
         .unwrap();
     assert_eq!(refused["sessions"][0]["refused"]["code"], "session_moving");
     cut(&f.runner, "abort", &reference).await.unwrap();
-    let triggers = f
-        .store
-        .with_read(|conn| {
-            conn.query_row(
-                "SELECT COUNT(*) FROM sqlite_schema WHERE name GLOB 'runner_move_block_*'",
-                [],
-                |r| r.get::<_, i64>(0),
+    f.store
+        .with_conn_fenced(|tx| {
+            tx.execute(
+                "INSERT INTO harness_shim_cursor (session) VALUES (?1)",
+                [&record.session],
             )
         })
-        .unwrap();
-    assert_eq!(triggers, 0);
+        .map(drop)
+        .unwrap_or_else(|error| {
+            let error = error.to_string();
+            assert!(!error.contains("session_moving"), "still fenced: {error}");
+        });
 }
 
 #[tokio::test]
@@ -1341,6 +1376,7 @@ async fn an_unfinished_runner_state_frame_keeps_the_freeze_until_it_is_finished(
         .finish_abort(
             &request("abort", std::slice::from_ref(&reference)),
             &json!({}),
+            0,
         )
         .unwrap_err();
     assert_eq!(
@@ -1351,7 +1387,7 @@ async fn an_unfinished_runner_state_frame_keeps_the_freeze_until_it_is_finished(
         })
     );
     // A refused prepare must not thaw either: harness bytes cannot follow a partial frame.
-    cuts.cancel_prepare(CUT).unwrap();
+    cuts.cancel_prepare(CUT, 0).unwrap();
     assert_eq!(cuts.status(CUT).unwrap(), Step::None);
     assert!(journal.unfinished(CUT, &reference.r#ref).unwrap());
     assert_send_refused(&f, &binding).await;
@@ -1389,6 +1425,31 @@ async fn prepare_preserves_snapshot_refusal_reasons() {
         assert_eq!(door.calls("session.admit"), admits);
         assert_eq!(cut(&f.runner, "status", &reference).await.unwrap(), json!({"step":"none"}));
         f.runner.check_move_write(&reference.r#ref).unwrap();
+    }
+}
+
+/// A cut carries the harness's own messages. A chat that changed its harness has older ones in
+/// sealed files alone, so it is refused before anything is frozen; one whose own messages are
+/// sealed as well has them all in the harness, and moves.
+#[tokio::test]
+async fn a_chat_with_messages_in_sealed_files_alone_doesnt_move() {
+    for (first, moves) in [(1, true), (4, false)] {
+        let (f, _, reference) = idle_export().await;
+        f.runner
+            .store
+            .write(&reference.r#ref, |tx| {
+                tx.start_closed_part("part_of_a_chat", first, 0, &[], 1)
+            })
+            .unwrap();
+        let door = Arc::new(StandInDoor::new());
+        let _producer = stream(&f, &door, &reference).await;
+        let prepared = cut(&f.runner, "prepare", &reference).await;
+        assert_eq!(prepared.is_ok(), moves, "{first}: {prepared:?}");
+        if let Err(error) = prepared {
+            let detail = error.participant_failed_detail().unwrap().unwrap();
+            assert_eq!(detail.reason.as_deref(), Some("sealed_history_not_carried"));
+            f.runner.check_move_write(&reference.r#ref).unwrap();
+        }
     }
 }
 

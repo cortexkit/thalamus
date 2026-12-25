@@ -52,6 +52,7 @@ mod drain;
 pub mod driver;
 pub mod endpoint;
 mod fetch_budget;
+mod learned_models;
 mod loader;
 pub(crate) mod machine_config;
 mod program;
@@ -74,6 +75,8 @@ mod fork;
 pub(crate) mod held;
 mod idle;
 pub(crate) mod installed;
+#[cfg(all(test, unix))]
+mod proxy_tests;
 pub(crate) mod runner_hosts;
 mod servers;
 mod tool_step;
@@ -1388,7 +1391,7 @@ impl Opencode2Host {
             .unwrap_or_else(|p| p.into_inner());
         let mut failures: Vec<_> = outcomes
             .iter()
-            .filter(|outcome| !outcome.signed_in)
+            .filter(|outcome| !outcome.signed_in())
             .map(|outcome| {
                 format!(
                     "auth plugin {} failed to sign in ({}, {}) on the OpenCode 2 server",
@@ -1630,114 +1633,6 @@ impl Opencode2Host {
             provider: provider.to_owned(),
             id: model.id.clone(),
         })
-    }
-
-    /// Learn from a folder's catalog only after its plugins have settled. The private
-    /// launch file describes the server we reached, including when a failed sign-in plugin
-    /// update left the earlier configuration in place. The read waits until one of
-    /// `providers` has models in the catalog, unless the server was started with none of
-    /// them: then none can ever appear, and nothing is learned.
-    async fn learn_models(
-        &self,
-        directory: &str,
-        providers: &[&str],
-    ) -> Result<(), crate::runner::host::ModelsUnknown> {
-        use crate::runner::host::ModelsUnknown;
-
-        let client = self.client().await.map_err(|error| {
-            if machine_config::is_refusal(&error) {
-                ModelsUnknown::LaunchRefused(error)
-            } else {
-                tracing::warn!(target: "opencode2", %directory, ?providers, %error,
-                    "the server's model list couldn't be read");
-                ModelsUnknown::Unavailable
-            }
-        })?;
-        let read = async {
-            let settings = self.catalog_settings()?;
-            if !can_offer_one_of(&settings, providers) {
-                return Ok(Vec::new());
-            }
-            let plugins = settings["plugin"]
-                .as_array()
-                .ok_or("no launch plugin list")?;
-            let mut models = read_models(
-                &client,
-                directory,
-                plugins,
-                providers,
-                thalamus_harness_opencode::v2::MODEL_READ_BUDGET,
-            )
-            .await?;
-            // A saved plan can name a model the published list leaves out.
-            catalog_compat::check_rows(&mut models, &client, directory, &settings).await;
-            Ok::<_, String>(models)
-        };
-        let models = read.await.map_err(|error| {
-            tracing::warn!(target: "opencode2", %directory, ?providers, %error,
-                "the server's model list couldn't be read");
-            ModelsUnknown::Unavailable
-        })?;
-        let mut limits = self.limits.lock().unwrap();
-        let mut inputs = self.inputs.lock().unwrap();
-        let mut listed = self.listed.lock().unwrap();
-        for info in models {
-            let Some(provider) = info["providerID"].as_str() else {
-                continue;
-            };
-            let ids = [info["id"].as_str(), info["modelID"].as_str()];
-            for id in ids.into_iter().flatten() {
-                let wanted = ModelInFolder::new(directory, provider, id);
-                listed.insert(wanted.clone());
-                if let (Some(context), Some(output)) = (
-                    info["limit"]["context"].as_u64(),
-                    info["limit"]["output"].as_u64(),
-                ) {
-                    limits.insert(wanted.clone(), (context, output));
-                }
-                if let Some(input) = info["capabilities"]["input"].as_array() {
-                    let input = input
-                        .iter()
-                        .filter_map(|kind| kind.as_str().map(str::to_owned))
-                        .collect();
-                    inputs.insert(wanted, input);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn catalog_settings(&self) -> Result<Value, String> {
-        let bytes = std::fs::read(self.state_dir.join("opencode.json"))
-            .map_err(|error| error.to_string())?;
-        serde_json::from_slice(&bytes).map_err(|error| error.to_string())
-    }
-
-    /// Wait for this server's plugins in a module-owned directory. The launcher disables
-    /// project config, so the catalog doesn't depend on the session's working directory.
-    pub(crate) async fn settle_served_models<'a>(
-        &'a self,
-        client: &Client,
-    ) -> Result<(&'a str, Value), String> {
-        let settings = self.catalog_settings()?;
-        let plugins = settings["plugin"]
-            .as_array()
-            .ok_or("no launch plugin list")?;
-        let directory = self
-            .state_dir
-            .to_str()
-            .ok_or("server directory is not UTF-8")?;
-        let settle = async {
-            while !plugins_settled(client, directory, plugins).await? {
-                tokio::time::sleep(MODEL_POLL).await;
-            }
-            Ok::<_, thalamus_harness_opencode::http::ClientError>(())
-        };
-        tokio::time::timeout(thalamus_harness_opencode::v2::MODEL_READ_BUDGET, settle)
-            .await
-            .map_err(|_| "the server's plugins didn't settle within the model read budget")?
-            .map_err(|error| error.to_string())?;
-        Ok((directory, settings))
     }
 
     /// The attached session `key`'s folder, when it is attached as `session`.
@@ -2931,11 +2826,13 @@ impl Opencode2Host {
             paths.apply(&mut host.env);
         }
         catalog.apply_trust(&mut host.env);
+        let proxy = self.proxy_variables(&mut host.env, &providers).await;
+        host.proxy = proxy.clone();
         let vault = self.module.vault_relay.get();
         let families = vault
             .and_then(crate::vault_relay::HostVault::relay)
             .map(|relay| (relay, auth_plugins::relay_plugins(&base)));
-        // The standalone logins run before the holder exists. Their token stops working
+        // The logins run on a server of their own before the holder exists. Its token stops working
         // when preparation ends, and is never passed on to the held server.
         let login_grant = if !host.logins.is_empty() {
             families.as_ref().map(|(relay, plugins)| {
@@ -3070,6 +2967,7 @@ impl Opencode2Host {
                 &spec,
                 vault.zip(families.map(|(_, plugins)| plugins)),
                 catalog.paths,
+                Some(&proxy),
             )
             .await;
         let launched = match launched {
@@ -3745,6 +3643,12 @@ impl Host for Opencode2Host {
             .map(|workers| &workers.adapter))
     }
 
+    fn connection_failed(&self, _key: &str, _content: Option<&ContentLocator>) {
+        self.module
+            .proxy
+            .connection_failed(|holder, _| holder == self.role.holder_id());
+    }
+
     fn declares_tool_versions(&self) -> bool {
         true
     }
@@ -3944,6 +3848,64 @@ impl Host for Opencode2Host {
 
     fn renders_compaction(&self) -> bool {
         true
+    }
+
+    async fn place_here(
+        &self,
+        _reference: &str,
+        session: &crate::runner::SessionRecord,
+        _project: &std::path::Path,
+    ) -> Result<crate::runner::host::ChatPlace, (String, String)> {
+        let Some(ContentLocator::Opencode2 {
+            session: native,
+            server,
+        }) = &session.content
+        else {
+            return Err((
+                "agent_stream_no_session_record".into(),
+                "the record names no OpenCode session".into(),
+            ));
+        };
+        Ok(crate::runner::host::ChatPlace {
+            content: ContentLocator::Opencode2 {
+                session: native.clone(),
+                server: self.same_server_here(server)?,
+            },
+            private_host_paths: session.launch.private_host_paths.clone(),
+        })
+    }
+
+    async fn take_in_stored(
+        &self,
+        _runner: &crate::runner::Runner,
+        reference: &str,
+        session: &crate::runner::SessionRecord,
+    ) -> Result<(), crate::Error> {
+        let Some(ContentLocator::Opencode2 {
+            session: native, ..
+        }) = &session.content
+        else {
+            return Err("the record names no OpenCode session".into());
+        };
+        self.server_for_content(session.content.as_ref())?
+            .take_in_history(reference, session, native)
+            .await
+    }
+
+    async fn declare_returned(
+        &self,
+        runner: &crate::runner::Runner,
+        _reference: &str,
+        _session: &crate::runner::SessionRecord,
+    ) -> Result<(), crate::Error> {
+        runner.publish_billing(None).map(drop)
+    }
+
+    fn names_nothing_here(&self, session: &crate::runner::SessionRecord) -> bool {
+        match &session.content {
+            Some(ContentLocator::Opencode2 { server, .. }) => !self.names_our_server(server),
+            _ => false,
+        }
     }
 
     /// The driver learns of the server's changes from its event stream, which can trail

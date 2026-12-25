@@ -166,6 +166,35 @@ impl Tx<'_> {
             .optional()
     }
 
+    /// No side question of the session carries on by itself: each one that was being asked
+    /// reads as one whose attempt was refused, and is asked again only if somebody asks.
+    pub(in crate::runner) fn end_fork_flights(&self) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "UPDATE harness_runner_fork_ask SET record=json_remove(record,'$.flight')
+             WHERE json_type(record,'$.flight')='object' AND fork_id IN
+                 (SELECT fork_id FROM harness_runner_fork WHERE session_ref=?1)",
+            [self.session_ref],
+        )?;
+        Ok(())
+    }
+
+    /// The side questions of the session's old record end, because a move brings the session
+    /// in the state it has elsewhere. An unanswered one would make the arrived session look at
+    /// work. The forks' own rows stay until the fork retention has removed their private files
+    /// and child sessions, which it finds only through them.
+    pub(crate) fn end_forks_for_arrival(&self) -> rusqlite::Result<()> {
+        for sql in [
+            "DELETE FROM harness_runner_fork_ask WHERE fork_id IN
+                 (SELECT fork_id FROM harness_runner_fork WHERE session_ref=?1)",
+            "UPDATE harness_runner_fork SET record=json_set(record,'$.revoked',json('true'))
+             WHERE session_ref=?1",
+            "DELETE FROM harness_runner_fork_callers WHERE session_ref=?1",
+        ] {
+            self.tx.execute(sql, [self.session_ref])?;
+        }
+        Ok(())
+    }
+
     /// Remove fork `fork_id` and every question asked on it.
     pub(crate) fn remove_fork(&self, fork_id: &str) -> rusqlite::Result<()> {
         self.tx.execute(

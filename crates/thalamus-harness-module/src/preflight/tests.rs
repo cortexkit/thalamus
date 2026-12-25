@@ -292,6 +292,7 @@ async fn preflight_drains_a_relay_host_without_its_own_saved_capability() {
                 bearer: capability::hash("test relay bearer"),
                 holder: hash,
                 plugins: vec![Plugin::Anthropic],
+                proxy: None,
             };
             secrets
                 .put(&name, &serde_json::to_vec(&saved).unwrap(), None)

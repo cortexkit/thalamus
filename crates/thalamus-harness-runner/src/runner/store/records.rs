@@ -5,6 +5,7 @@ use crate::sqlite_integer::{optional_sql_i64, read_optional_u64, read_u64, read_
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use thalamus_harness::ledger::delivery_text_sha256;
 
 type LiveRunRows = Vec<(String, String)>;
 
@@ -292,6 +293,8 @@ pub struct SendFacts {
     pub send_id: Option<String>,
     pub client_message_id: Option<String>,
     pub marks: cortexkit_role_llm_runner::message_marks::MessageMarks,
+    /// The modules that replaced text of the message ([`crate::runner::SendRecord::changed_by`]).
+    pub changed_by: Vec<String>,
     /// The text handed to the host, kept on receipts that have not been scrubbed.
     pub text: Option<String>,
     /// Exact UTF-8 text's SHA-256 digest on a scrubbed landed receipt.
@@ -315,13 +318,11 @@ impl SendFacts {
         self
     }
 
-    /// The text handed to the host, as far as it is still known. A scrubbed receipt keeps
-    /// only the text's digest, which still tells a send without words.
-    pub(crate) fn sent_text(&self) -> Option<String> {
-        self.text.clone().or_else(|| {
-            let empty = thalamus_harness::ledger::delivery_text_sha256("");
-            (self.text_sha256.as_ref() == Some(&empty)).then(String::new)
-        })
+    /// The digest of the text handed to the host: the recorded one, or on a receipt that still
+    /// has its text the digest of that. A scrubbed receipt's text is empty.
+    pub(crate) fn sent_text_sha256(&self) -> Option<String> {
+        let recorded = self.text_sha256.clone();
+        recorded.or_else(|| self.text.as_deref().map(delivery_text_sha256))
     }
 
     pub(crate) fn from_delivery(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
@@ -344,6 +345,32 @@ impl SendFacts {
             text: row.get(4)?,
             delivered_as: row.get(5)?,
             text_sha256: row.get(6)?,
+            changed_by: row
+                .get::<_, Option<String>>(7)?
+                .map(|modules| decode(&modules))
+                .transpose()?
+                .unwrap_or_default(),
+        })
+    }
+
+    /// The facts of a message that `sends` wrote together: the first one's, and every module
+    /// that changed one of them. What rode a tool's result in the message isn't part of its
+    /// words.
+    pub(crate) fn of_message(sends: Vec<Self>) -> Option<Self> {
+        let rides = cortexkit_role_llm_runner::delivery_order::Mode::ToolResult.as_str();
+        let mut changed_by: Vec<String> = Vec::new();
+        let words = sends
+            .iter()
+            .filter(|send| send.delivered_as.as_deref() != Some(rides));
+        for module in words.flat_map(|send| &send.changed_by) {
+            if !changed_by.contains(module) {
+                changed_by.push(module.clone());
+            }
+        }
+        let first = sends.into_iter().next()?;
+        Some(Self {
+            changed_by,
+            ..first
         })
     }
 
@@ -357,6 +384,7 @@ impl SendFacts {
             text: None,
             text_sha256: delivery.text_sha256,
             delivered_as: delivery.delivered_as,
+            changed_by: delivery.changed_by,
         }
     }
 }
@@ -451,13 +479,17 @@ pub(super) fn view_encoded(bytes: usize) {
     let _ = bytes;
 }
 
+/// The kind of the imported display fact that names who changed a message.
+pub(crate) const CHANGED_BY: &str = "changed_by";
+
 /// [`Tx::message_send_facts`]'s query: the send behind the delivery that wrote `?2`,
 /// found from that delivery, as [`DELIVERED_MESSAGE`] is. Driven from the sends instead,
 /// it reads every send of the session for each message.
 pub(crate) const MESSAGE_SEND_FACTS: &str = "SELECT COALESCE(json_extract(s.record,'$.sender'),json_extract(s.record,'$.ordered.sender')), \
      json_extract(s.record,'$.client_message_id'), json_extract(s.record,'$.marks'), \
      json_extract(s.record,'$.send_id'), json_extract(d.receipt,'$.request.text'), \
-     json_extract(s.record,'$.delivered.as'), json_extract(d.receipt,'$.request.text_sha256') \
+     json_extract(s.record,'$.delivered.as'), json_extract(d.receipt,'$.request.text_sha256'), \
+     json_extract(s.record,'$.changed_by') \
      FROM harness_delivery d INDEXED BY harness_delivery_message \
      CROSS JOIN harness_runner_send s INDEXED BY harness_runner_send_delivery \
      WHERE json_extract(d.receipt,'$.host_metadata.message_id')=?2 \
@@ -1227,6 +1259,30 @@ impl Tx<'_> {
     pub(crate) fn unsettled_sends<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
         self.record_rows("SELECT record FROM harness_runner_send WHERE session_ref=?1 AND json_extract(record,'$.state')='accepted' AND (COALESCE(json_extract(record,'$.delivered.as'),'pending')='pending' OR json_extract(record,'$.reconcile_deadline_ms') IS NOT NULL) ORDER BY seq",Kind::Send)
     }
+    /// The ids of the sends [`Self::unsettled_sends`] reads and of the runs that haven't
+    /// ended, on every history line that wasn't retired, oldest first.
+    pub(in crate::runner) fn unsettled_ids(&self) -> rusqlite::Result<(Vec<String>, Vec<String>)> {
+        let ids = |sql: &str| {
+            self.tx
+                .prepare(sql)?
+                .query_map([self.session_ref], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()
+        };
+        Ok((
+            ids("SELECT s.send_id FROM harness_runner_send s INDEXED BY harness_runner_live_send
+                 WHERE s.session_ref=?1 AND json_extract(s.record,'$.state')='accepted'
+                   AND (COALESCE(json_extract(s.record,'$.delivered.as'),'pending')='pending'
+                        OR json_extract(s.record,'$.reconcile_deadline_ms') IS NOT NULL)
+                   AND NOT EXISTS(SELECT 1 FROM harness_runner_tombstone t WHERE t.session_ref=?1
+                        AND t.lineage=json_extract(s.record,'$.lineage'))
+                 ORDER BY s.seq")?,
+            ids("SELECT r.run_id FROM harness_runner_run r INDEXED BY harness_runner_live_run
+                 WHERE r.session_ref=?1 AND json_extract(r.summary,'$.state') IN ('active','pending')
+                   AND NOT EXISTS(SELECT 1 FROM harness_runner_tombstone t WHERE t.session_ref=?1
+                        AND t.lineage=json_extract(r.summary,'$.lineage'))
+                 ORDER BY r.seq")?,
+        ))
+    }
     /// Send and delivery IDs in flight across all lineages, oldest send first.
     pub(crate) fn in_flight_sends(&self) -> rusqlite::Result<Vec<(String, String)>> {
         let mut query = self.tx.prepare_cached(IN_FLIGHT_SENDS)?;
@@ -1253,6 +1309,25 @@ impl Tx<'_> {
             )?
             .query_row([self.session_ref], |row| row.get(0))
             .optional()
+    }
+
+    /// Whether the run that the session's host runs now was asked to stop: its newest active
+    /// run, or, while none is active yet, one that was stopped once the host had its prompt.
+    /// It reads only the session's few live runs through their own index, and never the
+    /// session's large record, because every new tool call asks it.
+    pub(crate) fn current_run_stopping(&self) -> rusqlite::Result<bool> {
+        self.tx
+            .prepare_cached(
+                "SELECT COALESCE(json_extract(summary,'$.cancel_requested'),0)
+                 FROM harness_runner_run INDEXED BY harness_runner_live_run
+                 WHERE session_ref=?1 AND json_extract(summary,'$.state') IN ('active','pending')
+                   AND (json_extract(summary,'$.state')='active'
+                        OR json_extract(summary,'$.cancel_requested')=1)
+                 ORDER BY json_extract(summary,'$.state')='active' DESC, seq DESC LIMIT 1",
+            )?
+            .query_row([self.session_ref], |row| row.get(0))
+            .optional()
+            .map(Option::unwrap_or_default)
     }
 
     /// [`Self::live_sends`] narrowed to `send_ids`, in the same order: for a caller that
@@ -1581,20 +1656,19 @@ impl Tx<'_> {
     pub fn message_send_facts(&self, mid: &str) -> rusqlite::Result<SendFacts> {
         // A steer may join another principal's run. Read the send from its delivery
         // receipt, not from the run owner, and keep the facts outside the message.
-        let found = self.tx.query_row(
-            MESSAGE_SEND_FACTS,
-            params![self.session_ref, mid],
-            SendFacts::from_delivery,
-        );
-        if let Some(found) = found.optional()? {
+        let own = self.recorded_deliveries(mid)?;
+        if let Some(found) = SendFacts::of_message(own) {
             return Ok(found);
         }
-        Ok(self
-            .imported_deliveries(mid)?
-            .into_iter()
-            .next()
-            .map(SendFacts::from_import)
-            .unwrap_or_default())
+        let imported = self.imported_deliveries(mid)?;
+        let imported = imported.into_iter().map(SendFacts::from_import).collect();
+        Ok(SendFacts::of_message(imported).unwrap_or_default())
+    }
+
+    fn recorded_deliveries(&self, mid: &str) -> rusqlite::Result<Vec<SendFacts>> {
+        let mut statement = self.tx.prepare_cached(MESSAGE_SEND_FACTS)?;
+        let rows = statement.query_map(params![self.session_ref, mid], SendFacts::from_delivery)?;
+        rows.collect()
     }
 
     pub(crate) fn imported_display<T: serde::de::DeserializeOwned>(
@@ -1613,15 +1687,24 @@ impl Tx<'_> {
         &self,
         mid: &str,
     ) -> rusqlite::Result<Vec<crate::runner_snapshot::display::Delivery>> {
-        Ok(self.imported_display("message", mid)?.unwrap_or_default())
+        let deliveries: Option<Vec<crate::runner_snapshot::display::Delivery>> =
+            self.imported_display("message", mid)?;
+        let Some(mut deliveries) = deliveries else {
+            return Ok(Vec::new());
+        };
+        // Kept as a fact of its own, which a build from before it doesn't look for. The message
+        // may have had several sends, and it isn't known which of them was changed.
+        if let Some(first) = deliveries.first_mut() {
+            let changed: Option<Vec<String>> = self.imported_display(CHANGED_BY, mid)?;
+            first.changed_by = changed.unwrap_or_default();
+        }
+        Ok(deliveries)
     }
 
     /// More than one send can land in the same host message. Read every receipt
     /// naming that message so each framed text must match a different delivery.
     pub(crate) fn message_send_deliveries(&self, mid: &str) -> rusqlite::Result<Vec<SendFacts>> {
-        let mut statement = self.tx.prepare_cached(MESSAGE_SEND_FACTS)?;
-        let rows = statement.query_map(params![self.session_ref, mid], SendFacts::from_delivery)?;
-        let mut facts = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut facts = self.recorded_deliveries(mid)?;
         facts.extend(
             self.imported_deliveries(mid)?
                 .into_iter()
@@ -2076,4 +2159,47 @@ pub(crate) fn live_call_run_open() -> String {
         "NOT EXISTS(SELECT 1 FROM harness_runner_run r WHERE r.session_ref=l.session_ref
          AND r.run_id=l.run_id AND json_extract(r.summary,'$.state') IN ({ENDED_RUN_STATES}))"
     )
+}
+
+#[cfg(test)]
+mod sent_text_tests {
+    use super::*;
+    use crate::runner::stand_in::{fixture, owner};
+
+    /// What tells Pi's image notes from the sender's words in a read has to work for good, and
+    /// a landed text is erased within seconds.
+    #[tokio::test]
+    async fn the_digest_of_a_sent_text_is_known_after_the_text_is_erased() {
+        let f = fixture();
+        let send = crate::runner::tests::send("Look at this.", "first");
+        f.call(&owner(), "session.send", send).await.unwrap();
+        let reference = owner().session_ref().unwrap();
+        f.handover_finished(&reference).await;
+        f.host.answer(&f.host.only(), "done");
+        f.observe(&reference).await;
+        let facts = || {
+            let mids: Vec<String> = f
+                .store
+                .with_read(|conn| {
+                    conn.prepare(
+                        "SELECT json_extract(receipt,'$.host_metadata.message_id') FROM harness_delivery",
+                    )?
+                    .query_map([], |row| row.get(0))?
+                    .collect()
+                })
+                .unwrap();
+            let [mid] = mids.as_slice() else {
+                panic!("{mids:?}");
+            };
+            let store = &f.runner.store;
+            store
+                .snapshot(&reference, |tx| tx.message_send_facts(mid))
+                .unwrap()
+        };
+        let sent = Some(delivery_text_sha256("Look at this."));
+        assert_eq!(facts().sent_text_sha256(), sent);
+        assert_eq!(f.runner.store.scrub_landed_receipt_text().unwrap(), 1);
+        assert_eq!(facts().text.as_deref(), Some(""), "the text is erased");
+        assert_eq!(facts().sent_text_sha256(), sent);
+    }
 }

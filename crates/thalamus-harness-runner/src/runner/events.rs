@@ -612,7 +612,7 @@ impl Runner {
     /// data are still being brought back.
     fn has_moving_index(&self, session_ref: &str) -> bool {
         matches!(
-            self.store.cuts.gate.check(session_ref),
+            self.store.cuts.gate.check_served(session_ref),
             Err(crate::agent_data::freeze::Frozen::Moving(_)
                 | crate::agent_data::freeze::Frozen::Returning(_))
         )
@@ -925,7 +925,7 @@ impl Runner {
         guard: &mut Option<super::session_lock::SessionGuard>,
         holds_send_gate: bool,
     ) -> Result<host::HostState, Error> {
-        self.store.cuts.gate.check(session_ref)?;
+        self.store.cuts.gate.check_served(session_ref)?;
         #[cfg(any(test, feature = "test-seams"))]
         let load = super::tests_sweep_cost::work("observe initial full record load");
         let resume = self.resume_after_restart();
@@ -1564,6 +1564,7 @@ impl Runner {
                         effort_change_cache: None,
                         // Provisional like the stamp: landing fixes it as the run starts.
                         cache: super::cache_policy::of_frozen(&session.frozen),
+                        hook_generation: session.hook_generation(),
                         catalog: self.run_catalog_period(&session),
                     });
                     changed_runs.insert(send.run_id.clone());
@@ -2693,6 +2694,7 @@ impl Runner {
                             // So is its cache policy: a refresh accepted since the send
                             // reaches this run, and none accepted from now on does.
                             run.cache = super::cache_policy::of_frozen(&session.frozen);
+                            run.hook_generation = session.hook_generation();
                             changed_runs.insert(run.run_id.clone());
                             events.push(run.started_event());
                         }
@@ -3733,6 +3735,7 @@ impl Runner {
                 model: send.model.clone(),
                 effort_change_cache: None,
                 cache: super::cache_policy::of_frozen(&session.frozen),
+                hook_generation: session.hook_generation(),
                 catalog: self.run_catalog_period(&session),
             });
             changed_runs.insert(send.run_id.clone());
@@ -4726,6 +4729,7 @@ pub(super) fn pending_ordered_run(
         model: send.model.clone(),
         effort_change_cache: None,
         cache: super::cache_policy::of_frozen(&session.frozen),
+        hook_generation: session.hook_generation(),
         catalog,
     }
 }
@@ -4744,7 +4748,7 @@ const MEDIA_BACKFILL_RETRY: std::time::Duration = std::time::Duration::from_secs
 /// ([`Runner::sweep`]): the longest a duty only that pass finds waits.
 const SWEEP_PASS: std::time::Duration = std::time::Duration::from_secs(60);
 /// How long an idle session's window is kept in memory after its last read.
-const WINDOW_KEPT_IDLE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const WINDOW_KEPT_IDLE: std::time::Duration = std::time::Duration::from_secs(2 * 60 * 60);
 /// When a visit can't tell when a session next has something to do, it is visited again
 /// this many milliseconds on, a backstop pass's length.
 const UNTIMED_MS: u64 = 60_000;

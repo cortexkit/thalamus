@@ -217,6 +217,14 @@ fn mutate() -> Value {
     json!({"answer": "mutate", "input": rewritten(), "note": "uses the trash"})
 }
 
+/// The request for another call of the same step.
+pub(super) fn call(number: u32) -> Value {
+    let mut request = written();
+    request["call_id"] = json!(format!("call_{number}"));
+    request["call_key"] = json!(format!("msg_a/call_{number}"));
+    request
+}
+
 /// The arguments of every call in `page`, wherever its form keeps them.
 fn arguments_in(page: &Value, found: &mut Vec<Value>) {
     match page {
@@ -505,6 +513,88 @@ async fn a_call_whose_turn_is_stopped_during_its_hooks_is_not_sent() {
     }
 }
 
+/// Once a run was asked to stop, a call of it that comes only then is never sent, though its
+/// plan names no hooks and its host still ends the turn. The next run's calls go out again.
+#[tokio::test]
+async fn a_call_that_comes_after_its_run_was_stopped_is_not_sent() {
+    let rig = Rig::new(vec![]).await;
+    let (entered, stopping) = oneshot::channel();
+    let (end_turn, ended) = oneshot::channel();
+    *rig.f.host.pause_next_interrupt.lock().unwrap() = Some((entered, ended));
+    let run = rig.run();
+    let stop = tokio::spawn({
+        let runner = rig.f.runner.clone();
+        let request = json!({"method": "run.cancel", "params": {"run_id": run}}).to_string();
+        async move { runner.dispatch(&owner(), request.as_bytes()).await }
+    });
+    stopping.await.unwrap();
+    assert_eq!(rig.run(), run, "the host has not ended the turn yet");
+    let mut unkeyed = call(2);
+    unkeyed.as_object_mut().unwrap().remove("call_key");
+    for request in [written(), unkeyed] {
+        // The host may cancel a call before the call's own request arrives. The runner doesn't
+        // know the call then, and still refuses the request that follows.
+        let unknown = rig.ask(ToolOp::Cancel, request.clone()).await.unwrap();
+        for _ in 0..2 {
+            let answer = rig.settle(request.clone()).await;
+            assert_eq!(
+                answer["result"]["code"], "call_not_run",
+                "{answer} {unknown}"
+            );
+        }
+    }
+    assert!(rig.sent("aft").is_empty() && rig.record().is_none());
+
+    end_turn.send(()).unwrap();
+    stop.await.unwrap().unwrap();
+    rig.read("session.send", json!({"prompt": "again", "send_id": "b"}))
+        .await;
+    rig.f.handover_finished(&rig.reference).await;
+    rig.f.observe(&rig.reference).await;
+    assert_ne!(rig.run(), run);
+    let answer = rig.settle(call(3)).await;
+    assert_eq!(answer["result"]["outcome"], "completed", "{answer}");
+    assert_eq!(rig.sent("aft").len(), 1);
+}
+
+/// A new call belongs to the newest active run. The host can also ask for a call before its run
+/// is seen as active, and a stop that came by then counts for that call.
+#[tokio::test]
+async fn the_run_a_new_call_belongs_to_says_whether_it_was_stopped() {
+    let rig = Rig::new(vec![]).await;
+    let store = &rig.f.runner.store;
+    let first = rig.run();
+    let run = |id: &str, state: &str, stopped: bool| {
+        store
+            .write(&rig.reference, |tx| {
+                let mut run = tx.run_state::<super::RunRecord>(&first)?.unwrap();
+                run.run_id = id.into();
+                run.state = state.into();
+                run.cancel_requested = stopped;
+                tx.put_run(id, &run)
+            })
+            .unwrap();
+    };
+    for (older, newer, stopping) in [
+        (("active", false), None, false),
+        (("active", true), None, true),
+        (("pending", false), None, false),
+        (("pending", true), None, true),
+        (("completed", true), None, false),
+        (("active", true), Some(("active", false)), false),
+        (("active", false), Some(("pending", true)), false),
+    ] {
+        run(&first, older.0, older.1);
+        let newer = newer.unwrap_or(("completed", false));
+        run("newer", newer.0, newer.1);
+        assert_eq!(
+            rig.f.runner.current_run_stopping(&rig.reference),
+            stopping,
+            "{older:?} {newer:?}"
+        );
+    }
+}
+
 /// Which computer runs the call is read from the final arguments.
 #[tokio::test]
 async fn a_hook_may_choose_the_computer_or_take_the_choice_back() {
@@ -616,9 +706,10 @@ async fn cost(rig: &Rig) -> (usize, usize) {
     (profile.unwrap().read_calls(), STATEMENTS.get())
 }
 
-/// What one call of a plan without `pre_tool` costs the store. The numbers were taken on the
-/// build before the hooks were served.
-const COST_WITHOUT_HOOKS: (usize, usize) = (10, 33);
+/// What one call of a plan without `pre_tool` costs the store: the call's own statements, and one
+/// for each of the four write fences that its rows pass. Hooks that the plan lacks add none.
+/// One of the reads is whether the call's run was stopped.
+const COST_WITHOUT_HOOKS: (usize, usize) = (11, 33 + 4);
 
 #[tokio::test]
 async fn a_plan_without_these_hooks_costs_no_request_and_no_store_access_more() {
