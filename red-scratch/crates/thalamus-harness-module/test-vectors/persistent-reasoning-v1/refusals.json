@@ -1,0 +1,92 @@
+{
+  "chatgpt-sign-in": {
+    "error": {
+      "code": "reasoning_mode_unsupported",
+      "detail": {
+        "class": "permanent",
+        "reasoning_mode": "persistent"
+      }
+    },
+    "send": {
+      "model": {
+        "model": "gpt-6.3-astra",
+        "provider": "openai"
+      },
+      "prompt": "refused",
+      "reasoning_mode": "persistent",
+      "send_id": "refused"
+    }
+  },
+  "model-without-the-mode": {
+    "error": {
+      "code": "reasoning_mode_unsupported",
+      "detail": {
+        "class": "permanent",
+        "reasoning_mode": "persistent"
+      }
+    },
+    "send": {
+      "model": {
+        "model": "gpt-6.3-astra",
+        "provider": "openai-platform"
+      },
+      "prompt": "refused",
+      "reasoning_mode": "persistent",
+      "send_id": "refused"
+    }
+  },
+  "unknown-mode": {
+    "error": {
+      "code": "reasoning_mode_unsupported",
+      "detail": {
+        "class": "permanent",
+        "reasoning_mode": "later"
+      }
+    },
+    "send": {
+      "model": {
+        "model": "gpt-6.3-astra",
+        "provider": "openai-platform"
+      },
+      "prompt": "refused",
+      "reasoning_mode": "later",
+      "send_id": "refused"
+    }
+  },
+  "with-effort": {
+    "error": {
+      "code": "invalid_params",
+      "detail": {
+        "field": "reasoning_mode"
+      }
+    },
+    "send": {
+      "model": {
+        "model": "gpt-6.3-astra",
+        "provider": "openai-platform",
+        "variant": "high"
+      },
+      "prompt": "refused",
+      "reasoning_mode": "persistent",
+      "send_id": "refused"
+    }
+  },
+  "without-tools": {
+    "error": {
+      "code": "invalid_params",
+      "detail": {
+        "field": "reasoning_mode"
+      }
+    },
+    "send": {
+      "model": {
+        "model": "gpt-6.3-astra",
+        "provider": "openai-platform"
+      },
+      "prompt": "refused",
+      "reasoning_mode": "persistent",
+      "send_id": "refused",
+      "tools": []
+    }
+  }
+}

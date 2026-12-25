@@ -168,9 +168,11 @@ impl Tx<'_> {
         media: &[MediaPart],
     ) -> rusqlite::Result<()> {
         for part in media {
-            self.tx.execute(
-                "INSERT OR IGNORE INTO harness_runner_media VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                params![
+            self.tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO harness_runner_media VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                )?
+                .execute(params![
                     self.session_ref,
                     lineage,
                     part.sha256,
@@ -178,8 +180,7 @@ impl Tx<'_> {
                     part.path,
                     part.mime,
                     sql_i64(part.size)?
-                ],
-            )?;
+                ])?;
         }
         Ok(())
     }
@@ -213,19 +214,20 @@ impl Tx<'_> {
     ) -> rusqlite::Result<()> {
         let payloads = encode(&described.stored())?;
         let parts = encode(&parts)?;
-        self.tx.execute(
-            "INSERT OR IGNORE INTO harness_runner_entry_media
+        self.tx
+            .prepare_cached(
+                "INSERT OR IGNORE INTO harness_runner_entry_media
                 (session_ref,lineage,ordinal,digest,parts,payloads)
              VALUES (?1,?2,?3,?4,?5,?6)",
-            params![
+            )?
+            .execute(params![
                 self.session_ref,
                 lineage,
                 sql_i64(ordinal)?,
                 described.digest,
                 parts,
                 payloads
-            ],
-        )?;
+            ])?;
         Ok(())
     }
 

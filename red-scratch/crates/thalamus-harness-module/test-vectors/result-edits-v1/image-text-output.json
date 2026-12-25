@@ -1,0 +1,36 @@
+{
+  "name": "image-text-output",
+  "stored": {
+    "status": "completed",
+    "content": [
+      {
+        "type": "image",
+        "media_type": "image/png",
+        "data": "aW1hZ2UtMQ=="
+      },
+      {
+        "type": "text",
+        "text": "first"
+      }
+    ]
+  },
+  "edits": [
+    {
+      "field": "output",
+      "value": "summary"
+    }
+  ],
+  "rendered": {
+    "content": [
+      {
+        "type": "image",
+        "media_type": "image/png",
+        "data": "aW1hZ2UtMQ=="
+      },
+      {
+        "type": "text",
+        "text": "summary"
+      }
+    ]
+  }
+}

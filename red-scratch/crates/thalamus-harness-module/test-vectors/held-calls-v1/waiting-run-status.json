@@ -1,0 +1,23 @@
+{
+  "awaits": {
+    "party": "runner",
+    "reason": "tool_held",
+    "since_ms": 1000000
+  },
+  "held_calls": [
+    {
+      "call_key": "msg_1/call_1",
+      "held_at_ms": 1000000,
+      "provider": "aft",
+      "reason": "consent",
+      "tool": "bash"
+    }
+  ],
+  "reason": "tool_held",
+  "state": "active",
+  "usage": {
+    "by_model": [],
+    "steps": 0,
+    "unreported_steps": 0
+  }
+}

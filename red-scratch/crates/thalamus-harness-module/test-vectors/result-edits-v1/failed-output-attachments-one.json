@@ -1,0 +1,22 @@
+{
+  "name": "failed-output-attachments-one",
+  "stored": {
+    "status": "error",
+    "content": "first"
+  },
+  "edits": [
+    {
+      "field": "output",
+      "value": "summary"
+    },
+    {
+      "field": "attachments",
+      "value": [
+        "0"
+      ]
+    }
+  ],
+  "rendered": {
+    "refused": "unknown_attachment"
+  }
+}

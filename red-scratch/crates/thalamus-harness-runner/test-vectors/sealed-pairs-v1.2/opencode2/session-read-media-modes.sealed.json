@@ -1,0 +1,1382 @@
+[
+  {
+    "answer": {
+      "head": {
+        "session": "00e01c18b76c0892",
+        "sub_index": 1,
+        "wal_seq": 1
+      },
+      "history_version": 1,
+      "incarnation": "inc_fixture",
+      "messages": [
+        {
+          "file_names": [
+            {
+              "name": "fixture.png",
+              "part": 1
+            }
+          ],
+          "message": {
+            "content": [
+              {
+                "text": "A fixture question",
+                "type": "text"
+              },
+              {
+                "text": "[media not shown: kind=image mime=image/png bytes=69 sha256=b1ff9c8ea3a7 reason=not_requested]",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "mid": "msg_00000000",
+          "ordinal": 1,
+          "role": "user",
+          "tool_calls": [],
+          "written_at": 1000
+        },
+        {
+          "completed_at": 1002,
+          "message": {
+            "content": [
+              {
+                "text": "Checking",
+                "type": "reasoning"
+              },
+              {
+                "text": "## Fixture reply\n\nThe sample **check** passed.",
+                "type": "text"
+              },
+              {
+                "input": {
+                  "sample": true
+                },
+                "tool_call_id": "call_1",
+                "tool_name": "echo",
+                "type": "tool_call"
+              },
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "text",
+                  "text": "fixture output"
+                },
+                "tool_call_id": "call_1",
+                "type": "tool_result"
+              }
+            ],
+            "role": "assistant"
+          },
+          "mid": "msg_00000001",
+          "ordinal": 2,
+          "role": "assistant",
+          "run": {
+            "episode": "1",
+            "final": false,
+            "run_id": "fixture-run"
+          },
+          "tool_calls": [
+            {
+              "call_carrier": "thalamus-harness",
+              "call_key": "msg_00000001/call_1",
+              "dispatched_to": "fixture-tools",
+              "indeterminate": false,
+              "tool_call_id": "call_1"
+            }
+          ],
+          "written_at": 1001
+        },
+        {
+          "completed_at": 1003,
+          "message": {
+            "content": [
+              {
+                "text": "Checking",
+                "type": "reasoning"
+              },
+              {
+                "text": "## Fixture reply\n\nThe sample **check** passed.",
+                "type": "text"
+              },
+              {
+                "input": {
+                  "sample": true
+                },
+                "tool_call_id": "call_2",
+                "tool_name": "structured",
+                "type": "tool_call"
+              },
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "text",
+                  "text": "{\"ok\":true}"
+                },
+                "tool_call_id": "call_2",
+                "type": "tool_result"
+              }
+            ],
+            "role": "assistant"
+          },
+          "mid": "msg_00000002",
+          "ordinal": 3,
+          "role": "assistant",
+          "run": {
+            "episode": "1",
+            "final": false,
+            "run_id": "fixture-run"
+          },
+          "tool_calls": [
+            {
+              "call_carrier": "thalamus-harness",
+              "call_key": "msg_00000002/call_2",
+              "indeterminate": false,
+              "tool_call_id": "call_2"
+            }
+          ],
+          "written_at": 1002
+        },
+        {
+          "completed_at": 1004,
+          "message": {
+            "content": [
+              {
+                "text": "Checking",
+                "type": "reasoning"
+              },
+              {
+                "text": "## Fixture reply\n\nThe sample **check** passed.",
+                "type": "text"
+              },
+              {
+                "input": {
+                  "sample": true
+                },
+                "tool_call_id": "call_3",
+                "tool_name": "photo",
+                "type": "tool_call"
+              },
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "text",
+                  "text": "fixture photo\n[media not shown: kind=image mime=image/png bytes=69 sha256=b1ff9c8ea3a7 reason=not_requested]"
+                },
+                "tool_call_id": "call_3",
+                "type": "tool_result"
+              }
+            ],
+            "role": "assistant"
+          },
+          "mid": "msg_00000003",
+          "ordinal": 4,
+          "role": "assistant",
+          "run": {
+            "episode": "1",
+            "final": false,
+            "run_id": "fixture-run"
+          },
+          "tool_calls": [
+            {
+              "call_carrier": "thalamus-harness",
+              "call_key": "msg_00000003/call_3",
+              "indeterminate": false,
+              "tool_call_id": "call_3"
+            }
+          ],
+          "written_at": 1003
+        }
+      ],
+      "next_from_ordinal": 5,
+      "row_shape": "broca"
+    },
+    "request": {
+      "from_ordinal": 1,
+      "include_sealed": true,
+      "limit": 4
+    }
+  },
+  {
+    "answer": {
+      "head": {
+        "session": "00e01c18b76c0892",
+        "sub_index": 1,
+        "wal_seq": 1
+      },
+      "history_version": 1,
+      "incarnation": "inc_fixture",
+      "messages": [
+        {
+          "file_names": [
+            {
+              "name": "fixture.png",
+              "part": 1
+            }
+          ],
+          "message": {
+            "content": [
+              {
+                "text": "A fixture question",
+                "type": "text"
+              },
+              {
+                "text": "[media not shown: kind=image mime=image/png bytes=69 sha256=b1ff9c8ea3a7 reason=not_requested]",
+                "type": "text"
+              }
+            ],
+            "role": "user"
+          },
+          "mid": "msg_00000000",
+          "ordinal": 1,
+          "role": "user",
+          "tool_calls": [],
+          "written_at": 1000
+        },
+        {
+          "completed_at": 1002,
+          "message": {
+            "content": [
+              {
+                "text": "Checking",
+                "type": "reasoning"
+              },
+              {
+                "text": "## Fixture reply\n\nThe sample **check** passed.",
+                "type": "text"
+              },
+              {
+                "input": {
+                  "sample": true
+                },
+                "tool_call_id": "call_1",
+                "tool_name": "echo",
+                "type": "tool_call"
+              },
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "text",
+                  "text": "fixture output"
+                },
+                "tool_call_id": "call_1",
+                "type": "tool_result"
+              }
+            ],
+            "role": "assistant"
+          },
+          "mid": "msg_00000001",
+          "ordinal": 2,
+          "role": "assistant",
+          "run": {
+            "episode": "1",
+            "final": false,
+            "run_id": "fixture-run"
+          },
+          "tool_calls": [
+            {
+              "call_carrier": "thalamus-harness",
+              "call_key": "msg_00000001/call_1",
+              "dispatched_to": "fixture-tools",
+              "indeterminate": false,
+              "tool_call_id": "call_1"
+            }
+          ],
+          "written_at": 1001
+        },
+        {
+          "completed_at": 1003,
+          "message": {
+            "content": [
+              {
+                "text": "Checking",
+                "type": "reasoning"
+              },
+              {
+                "text": "## Fixture reply\n\nThe sample **check** passed.",
+                "type": "text"
+              },
+              {
+                "input": {
+                  "sample": true
+                },
+                "tool_call_id": "call_2",
+                "tool_name": "structured",
+                "type": "tool_call"
+              },
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "text",
+                  "text": "{\"ok\":true}"
+                },
+                "tool_call_id": "call_2",
+                "type": "tool_result"
+              }
+            ],
+            "role": "assistant"
+          },
+          "mid": "msg_00000002",
+          "ordinal": 3,
+          "role": "assistant",
+          "run": {
+            "episode": "1",
+            "final": false,
+            "run_id": "fixture-run"
+          },
+          "tool_calls": [
+            {
+              "call_carrier": "thalamus-harness",
+              "call_key": "msg_00000002/call_2",
+              "indeterminate": false,
+              "tool_call_id": "call_2"
+            }
+          ],
+          "written_at": 1002
+        },
+        {
+          "completed_at": 1004,
+          "message": {
+            "content": [
+              {
+                "text": "Checking",
+                "type": "reasoning"
+              },
+              {
+                "text": "## Fixture reply\n\nThe sample **check** passed.",
+                "type": "text"
+              },
+              {
+                "input": {
+                  "sample": true
+                },
+                "tool_call_id": "call_3",
+                "tool_name": "photo",
+                "type": "tool_call"
+              },
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "text",
+                  "text": "fixture photo\n[media not shown: kind=image mime=image/png bytes=69 sha256=b1ff9c8ea3a7 reason=not_requested]"
+                },
+                "tool_call_id": "call_3",
+                "type": "tool_result"
+              }
+            ],
+            "role": "assistant"
+          },
+          "mid": "msg_00000003",
+          "ordinal": 4,
+          "role": "assistant",
+          "run": {
+            "episode": "1",
+            "final": false,
+            "run_id": "fixture-run"
+          },
+          "tool_calls": [
+            {
+              "call_carrier": "thalamus-harness",
+              "call_key": "msg_00000003/call_3",
+              "indeterminate": false,
+              "tool_call_id": "call_3"
+            }
+          ],
+          "written_at": 1003
+        }
+      ],
+      "next_from_ordinal": 5,
+      "row_shape": "broca"
+    },
+    "request": {
+      "from_ordinal": 1,
+      "include_sealed": true,
+      "limit": 4,
+      "media": "inline"
+    }
+  },
+  {
+    "answer": {
+      "head": {
+        "session": "00e01c18b76c0892",
+        "sub_index": 1,
+        "wal_seq": 1
+      },
+      "history_version": 1,
+      "incarnation": "inc_fixture",
+      "messages": [
+        {
+          "digest": "7fd4efeab35b5b17277cb73313b9b78afdbd237a41d3f26be9846bc9b308f64b",
+          "file_names": [
+            {
+              "name": "fixture.png",
+              "part": 1
+            }
+          ],
+          "message": {
+            "content": [
+              {
+                "text": "A fixture question",
+                "type": "text"
+              },
+              {
+                "byte_size": 69,
+                "height": 1,
+                "kind": "image",
+                "mime": "image/png",
+                "sha256": "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640",
+                "type": "media",
+                "width": 1
+              }
+            ],
+            "role": "user"
+          },
+          "mid": "msg_00000000",
+          "ordinal": 1,
+          "part_digests": [
+            {
+              "digest": "06ca7f910f7530f4dd28f2e735128564961077f5a6011402f419408b722b73f0",
+              "part": "m0#0"
+            },
+            {
+              "digest": "8ad626d15d4733f2bd61631fde7abe7a571849d761a9a562b9f22088b460cbe9",
+              "part": "m0#1"
+            }
+          ],
+          "role": "user",
+          "tool_calls": [],
+          "written_at": 1000
+        },
+        {
+          "completed_at": 1002,
+          "message": {
+            "content": [
+              {
+                "text": "Checking",
+                "type": "reasoning"
+              },
+              {
+                "text": "## Fixture reply\n\nThe sample **check** passed.",
+                "type": "text"
+              },
+              {
+                "input": {
+                  "sample": true
+                },
+                "tool_call_id": "call_1",
+                "tool_name": "echo",
+                "type": "tool_call"
+              },
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "text",
+                  "text": "fixture output"
+                },
+                "tool_call_id": "call_1",
+                "type": "tool_result"
+              }
+            ],
+            "role": "assistant"
+          },
+          "mid": "msg_00000001",
+          "ordinal": 2,
+          "role": "assistant",
+          "run": {
+            "episode": "1",
+            "final": false,
+            "run_id": "fixture-run"
+          },
+          "tool_calls": [
+            {
+              "call_carrier": "thalamus-harness",
+              "call_key": "msg_00000001/call_1",
+              "dispatched_to": "fixture-tools",
+              "indeterminate": false,
+              "tool_call_id": "call_1"
+            }
+          ],
+          "written_at": 1001
+        },
+        {
+          "completed_at": 1003,
+          "message": {
+            "content": [
+              {
+                "text": "Checking",
+                "type": "reasoning"
+              },
+              {
+                "text": "## Fixture reply\n\nThe sample **check** passed.",
+                "type": "text"
+              },
+              {
+                "input": {
+                  "sample": true
+                },
+                "tool_call_id": "call_2",
+                "tool_name": "structured",
+                "type": "tool_call"
+              },
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "text",
+                  "text": "{\"ok\":true}"
+                },
+                "tool_call_id": "call_2",
+                "type": "tool_result"
+              }
+            ],
+            "role": "assistant"
+          },
+          "mid": "msg_00000002",
+          "ordinal": 3,
+          "role": "assistant",
+          "run": {
+            "episode": "1",
+            "final": false,
+            "run_id": "fixture-run"
+          },
+          "tool_calls": [
+            {
+              "call_carrier": "thalamus-harness",
+              "call_key": "msg_00000002/call_2",
+              "indeterminate": false,
+              "tool_call_id": "call_2"
+            }
+          ],
+          "written_at": 1002
+        },
+        {
+          "completed_at": 1004,
+          "digest": "0466a603fdb44e76c15d41d54e6a36f2ce7ccf9ade7a6789944f2596cbe3f44f",
+          "message": {
+            "content": [
+              {
+                "text": "Checking",
+                "type": "reasoning"
+              },
+              {
+                "text": "## Fixture reply\n\nThe sample **check** passed.",
+                "type": "text"
+              },
+              {
+                "input": {
+                  "sample": true
+                },
+                "tool_call_id": "call_3",
+                "tool_name": "photo",
+                "type": "tool_call"
+              },
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "parts",
+                  "parts": [
+                    {
+                      "kind": "text",
+                      "text": "fixture photo"
+                    },
+                    {
+                      "kind": "media",
+                      "media": {
+                        "byte_size": 69,
+                        "height": 1,
+                        "kind": "image",
+                        "mime": "image/png",
+                        "sha256": "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640",
+                        "width": 1
+                      }
+                    }
+                  ]
+                },
+                "tool_call_id": "call_3",
+                "type": "tool_result"
+              }
+            ],
+            "role": "assistant"
+          },
+          "mid": "msg_00000003",
+          "ordinal": 4,
+          "part_digests": [
+            {
+              "digest": "2267ba6519b9de976df37996be84c57d31dd0553667db296bca77e6628f04ca5",
+              "part": "m3#0"
+            },
+            {
+              "digest": "98d7df2cfbc99c6f6b52eea4f615699b4839e158a44b7484b7e3e3e2eeed1349",
+              "part": "m3#1"
+            },
+            {
+              "digest": "ca21f7ea1cf6da3eef070bfc9c82575f7911ceba71f8c9ee655e88d589dddf08",
+              "part": "m3#2"
+            },
+            {
+              "digest": "d76af2ce38ddad10c600c46f73e18149a868a9cb6b2b6bed29caf982a59ae69b",
+              "part": "m3#3"
+            }
+          ],
+          "role": "assistant",
+          "run": {
+            "episode": "1",
+            "final": false,
+            "run_id": "fixture-run"
+          },
+          "tool_calls": [
+            {
+              "call_carrier": "thalamus-harness",
+              "call_key": "msg_00000003/call_3",
+              "indeterminate": false,
+              "tool_call_id": "call_3"
+            }
+          ],
+          "written_at": 1003
+        }
+      ],
+      "next_from_ordinal": 5,
+      "row_shape": "broca"
+    },
+    "request": {
+      "from_ordinal": 1,
+      "include_sealed": true,
+      "limit": 4,
+      "media": "blocks"
+    }
+  },
+  {
+    "answer": {
+      "head": {
+        "session": "00e01c18b76c0892",
+        "sub_index": 1,
+        "wal_seq": 1
+      },
+      "history_version": 1,
+      "incarnation": "inc_fixture",
+      "messages": [
+        {
+          "digest": "7fd4efeab35b5b17277cb73313b9b78afdbd237a41d3f26be9846bc9b308f64b",
+          "file_names": [
+            {
+              "name": "fixture.png",
+              "part": 1
+            }
+          ],
+          "message": {
+            "content": [
+              {
+                "text": "A fixture question",
+                "type": "text"
+              },
+              {
+                "byte_size": 69,
+                "height": 1,
+                "kind": "image",
+                "mime": "image/png",
+                "part": "m0#1",
+                "sha256": "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640",
+                "type": "media_ref",
+                "width": 1
+              }
+            ],
+            "role": "user"
+          },
+          "mid": "msg_00000000",
+          "ordinal": 1,
+          "part_digests": [
+            {
+              "digest": "06ca7f910f7530f4dd28f2e735128564961077f5a6011402f419408b722b73f0",
+              "part": "m0#0"
+            },
+            {
+              "digest": "8ad626d15d4733f2bd61631fde7abe7a571849d761a9a562b9f22088b460cbe9",
+              "part": "m0#1"
+            }
+          ],
+          "role": "user",
+          "tool_calls": [],
+          "written_at": 1000
+        },
+        {
+          "completed_at": 1002,
+          "message": {
+            "content": [
+              {
+                "text": "Checking",
+                "type": "reasoning"
+              },
+              {
+                "text": "## Fixture reply\n\nThe sample **check** passed.",
+                "type": "text"
+              },
+              {
+                "input": {
+                  "sample": true
+                },
+                "tool_call_id": "call_1",
+                "tool_name": "echo",
+                "type": "tool_call"
+              },
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "text",
+                  "text": "fixture output"
+                },
+                "tool_call_id": "call_1",
+                "type": "tool_result"
+              }
+            ],
+            "role": "assistant"
+          },
+          "mid": "msg_00000001",
+          "ordinal": 2,
+          "role": "assistant",
+          "run": {
+            "episode": "1",
+            "final": false,
+            "run_id": "fixture-run"
+          },
+          "tool_calls": [
+            {
+              "call_carrier": "thalamus-harness",
+              "call_key": "msg_00000001/call_1",
+              "dispatched_to": "fixture-tools",
+              "indeterminate": false,
+              "tool_call_id": "call_1"
+            }
+          ],
+          "written_at": 1001
+        },
+        {
+          "completed_at": 1003,
+          "message": {
+            "content": [
+              {
+                "text": "Checking",
+                "type": "reasoning"
+              },
+              {
+                "text": "## Fixture reply\n\nThe sample **check** passed.",
+                "type": "text"
+              },
+              {
+                "input": {
+                  "sample": true
+                },
+                "tool_call_id": "call_2",
+                "tool_name": "structured",
+                "type": "tool_call"
+              },
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "text",
+                  "text": "{\"ok\":true}"
+                },
+                "tool_call_id": "call_2",
+                "type": "tool_result"
+              }
+            ],
+            "role": "assistant"
+          },
+          "mid": "msg_00000002",
+          "ordinal": 3,
+          "role": "assistant",
+          "run": {
+            "episode": "1",
+            "final": false,
+            "run_id": "fixture-run"
+          },
+          "tool_calls": [
+            {
+              "call_carrier": "thalamus-harness",
+              "call_key": "msg_00000002/call_2",
+              "indeterminate": false,
+              "tool_call_id": "call_2"
+            }
+          ],
+          "written_at": 1002
+        },
+        {
+          "completed_at": 1004,
+          "message": {
+            "content": [
+              {
+                "text": "Checking",
+                "type": "reasoning"
+              },
+              {
+                "text": "## Fixture reply\n\nThe sample **check** passed.",
+                "type": "text"
+              },
+              {
+                "input": {
+                  "sample": true
+                },
+                "tool_call_id": "call_3",
+                "tool_name": "photo",
+                "type": "tool_call"
+              },
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "text",
+                  "text": "fixture photo\n[media not shown: kind=image mime=image/png bytes=69 sha256=b1ff9c8ea3a7 reason=not_requested]"
+                },
+                "tool_call_id": "call_3",
+                "type": "tool_result"
+              }
+            ],
+            "role": "assistant"
+          },
+          "mid": "msg_00000003",
+          "ordinal": 4,
+          "role": "assistant",
+          "run": {
+            "episode": "1",
+            "final": false,
+            "run_id": "fixture-run"
+          },
+          "tool_calls": [
+            {
+              "call_carrier": "thalamus-harness",
+              "call_key": "msg_00000003/call_3",
+              "indeterminate": false,
+              "tool_call_id": "call_3"
+            }
+          ],
+          "written_at": 1003
+        }
+      ],
+      "next_from_ordinal": 5,
+      "row_shape": "broca"
+    },
+    "request": {
+      "from_ordinal": 1,
+      "include_sealed": true,
+      "limit": 4,
+      "media": "media_refs"
+    }
+  },
+  {
+    "answer": {
+      "head": {
+        "session": "00e01c18b76c0892",
+        "sub_index": 1,
+        "wal_seq": 1
+      },
+      "history_version": 1,
+      "incarnation": "inc_fixture",
+      "messages": [
+        {
+          "digest": "7fd4efeab35b5b17277cb73313b9b78afdbd237a41d3f26be9846bc9b308f64b",
+          "file_names": [
+            {
+              "name": "fixture.png",
+              "part": 1
+            }
+          ],
+          "message": {
+            "content": [
+              {
+                "text": "A fixture question",
+                "type": "text"
+              },
+              {
+                "byte_size": 69,
+                "height": 1,
+                "kind": "image",
+                "mime": "image/png",
+                "part": "m0#1",
+                "sha256": "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640",
+                "type": "media_ref",
+                "width": 1
+              }
+            ],
+            "role": "user"
+          },
+          "mid": "msg_00000000",
+          "ordinal": 1,
+          "part_digests": [
+            {
+              "digest": "06ca7f910f7530f4dd28f2e735128564961077f5a6011402f419408b722b73f0",
+              "part": "m0#0"
+            },
+            {
+              "digest": "8ad626d15d4733f2bd61631fde7abe7a571849d761a9a562b9f22088b460cbe9",
+              "part": "m0#1"
+            }
+          ],
+          "role": "user",
+          "tool_calls": [],
+          "written_at": 1000
+        },
+        {
+          "completed_at": 1002,
+          "message": {
+            "content": [
+              {
+                "text": "Checking",
+                "type": "reasoning"
+              },
+              {
+                "text": "## Fixture reply\n\nThe sample **check** passed.",
+                "type": "text"
+              },
+              {
+                "input": {
+                  "sample": true
+                },
+                "tool_call_id": "call_1",
+                "tool_name": "echo",
+                "type": "tool_call"
+              },
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "text",
+                  "text": "fixture output"
+                },
+                "tool_call_id": "call_1",
+                "type": "tool_result"
+              }
+            ],
+            "role": "assistant"
+          },
+          "mid": "msg_00000001",
+          "ordinal": 2,
+          "role": "assistant",
+          "run": {
+            "episode": "1",
+            "final": false,
+            "run_id": "fixture-run"
+          },
+          "tool_calls": [
+            {
+              "call_carrier": "thalamus-harness",
+              "call_key": "msg_00000001/call_1",
+              "dispatched_to": "fixture-tools",
+              "indeterminate": false,
+              "tool_call_id": "call_1"
+            }
+          ],
+          "written_at": 1001
+        },
+        {
+          "completed_at": 1003,
+          "message": {
+            "content": [
+              {
+                "text": "Checking",
+                "type": "reasoning"
+              },
+              {
+                "text": "## Fixture reply\n\nThe sample **check** passed.",
+                "type": "text"
+              },
+              {
+                "input": {
+                  "sample": true
+                },
+                "tool_call_id": "call_2",
+                "tool_name": "structured",
+                "type": "tool_call"
+              },
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "text",
+                  "text": "{\"ok\":true}"
+                },
+                "tool_call_id": "call_2",
+                "type": "tool_result"
+              }
+            ],
+            "role": "assistant"
+          },
+          "mid": "msg_00000002",
+          "ordinal": 3,
+          "role": "assistant",
+          "run": {
+            "episode": "1",
+            "final": false,
+            "run_id": "fixture-run"
+          },
+          "tool_calls": [
+            {
+              "call_carrier": "thalamus-harness",
+              "call_key": "msg_00000002/call_2",
+              "indeterminate": false,
+              "tool_call_id": "call_2"
+            }
+          ],
+          "written_at": 1002
+        },
+        {
+          "completed_at": 1004,
+          "message": {
+            "content": [
+              {
+                "text": "Checking",
+                "type": "reasoning"
+              },
+              {
+                "text": "## Fixture reply\n\nThe sample **check** passed.",
+                "type": "text"
+              },
+              {
+                "input": {
+                  "sample": true
+                },
+                "tool_call_id": "call_3",
+                "tool_name": "photo",
+                "type": "tool_call"
+              },
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "parts",
+                  "parts": [
+                    {
+                      "kind": "text",
+                      "text": "fixture photo"
+                    },
+                    {
+                      "kind": "media",
+                      "media": {
+                        "byte_size": 69,
+                        "height": 1,
+                        "kind": "image",
+                        "mime": "image/png",
+                        "sha256": "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640",
+                        "width": 1
+                      }
+                    }
+                  ]
+                },
+                "tool_call_id": "call_3",
+                "type": "tool_result"
+              }
+            ],
+            "role": "assistant"
+          },
+          "mid": "msg_00000003",
+          "ordinal": 4,
+          "role": "assistant",
+          "run": {
+            "episode": "1",
+            "final": false,
+            "run_id": "fixture-run"
+          },
+          "tool_calls": [
+            {
+              "call_carrier": "thalamus-harness",
+              "call_key": "msg_00000003/call_3",
+              "indeterminate": false,
+              "tool_call_id": "call_3"
+            }
+          ],
+          "written_at": 1003
+        }
+      ],
+      "next_from_ordinal": 5,
+      "row_shape": "broca"
+    },
+    "request": {
+      "from_ordinal": 1,
+      "include_sealed": true,
+      "limit": 4,
+      "media": "media_refs",
+      "tool_media": "refs"
+    }
+  },
+  {
+    "answer": {
+      "head": {
+        "session": "00e01c18b76c0892",
+        "sub_index": 1,
+        "wal_seq": 1
+      },
+      "history_version": 1,
+      "incarnation": "inc_fixture",
+      "messages": [
+        {
+          "digest": "7fd4efeab35b5b17277cb73313b9b78afdbd237a41d3f26be9846bc9b308f64b",
+          "file_names": [
+            {
+              "name": "fixture.png",
+              "part": 1
+            }
+          ],
+          "message": {
+            "content": [
+              {
+                "text": "A fixture question",
+                "type": "text"
+              },
+              {
+                "byte_size": 69,
+                "height": 1,
+                "kind": "image",
+                "mime": "image/png",
+                "part": "m0#1",
+                "sha256": "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640",
+                "type": "media_ref",
+                "width": 1
+              }
+            ],
+            "role": "user"
+          },
+          "mid": "msg_00000000",
+          "ordinal": 1,
+          "part_digests": [
+            {
+              "digest": "06ca7f910f7530f4dd28f2e735128564961077f5a6011402f419408b722b73f0",
+              "part": "m0#0"
+            },
+            {
+              "digest": "8ad626d15d4733f2bd61631fde7abe7a571849d761a9a562b9f22088b460cbe9",
+              "part": "m0#1"
+            }
+          ],
+          "role": "user",
+          "tool_calls": [],
+          "written_at": 1000
+        },
+        {
+          "completed_at": 1002,
+          "digest": "6f1fc4da7bf069f547385baa41ff5845f8f2b73114965cf5d60226ce801f226a",
+          "message": {
+            "content": [
+              {
+                "text": "Checking",
+                "type": "reasoning"
+              },
+              {
+                "text": "## Fixture reply\n\nThe sample **check** passed.",
+                "type": "text"
+              },
+              {
+                "input": {
+                  "sample": true
+                },
+                "tool_call_id": "call_1",
+                "tool_name": "echo",
+                "type": "tool_call"
+              },
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "text",
+                  "text": "fixture output"
+                },
+                "tool_call_id": "call_1",
+                "type": "tool_result"
+              }
+            ],
+            "role": "assistant"
+          },
+          "mid": "msg_00000001",
+          "ordinal": 2,
+          "part_digests": [
+            {
+              "digest": "2267ba6519b9de976df37996be84c57d31dd0553667db296bca77e6628f04ca5",
+              "part": "m1#0"
+            },
+            {
+              "digest": "98d7df2cfbc99c6f6b52eea4f615699b4839e158a44b7484b7e3e3e2eeed1349",
+              "part": "m1#1"
+            },
+            {
+              "digest": "f433685cd9e178a40355ca38ef6e79b44c12353574189f3fe4f355b510595e35",
+              "part": "m1#2"
+            },
+            {
+              "digest": "8bbb74cd778cf2cc34ecb27e5429b086d3d8c915df72c6cee35fdf435c17c563",
+              "part": "m1#3"
+            }
+          ],
+          "role": "assistant",
+          "run": {
+            "episode": "1",
+            "final": false,
+            "run_id": "fixture-run"
+          },
+          "tool_calls": [
+            {
+              "call_carrier": "thalamus-harness",
+              "call_key": "msg_00000001/call_1",
+              "dispatched_to": "fixture-tools",
+              "indeterminate": false,
+              "tool_call_id": "call_1"
+            }
+          ],
+          "written_at": 1001
+        },
+        {
+          "completed_at": 1003,
+          "digest": "85b93837776317b8070bdc2579b44656b10787305fa385b79cab78b0e2a96e05",
+          "message": {
+            "content": [
+              {
+                "text": "Checking",
+                "type": "reasoning"
+              },
+              {
+                "text": "## Fixture reply\n\nThe sample **check** passed.",
+                "type": "text"
+              },
+              {
+                "input": {
+                  "sample": true
+                },
+                "tool_call_id": "call_2",
+                "tool_name": "structured",
+                "type": "tool_call"
+              },
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "text",
+                  "text": "{\"ok\":true}"
+                },
+                "tool_call_id": "call_2",
+                "type": "tool_result"
+              }
+            ],
+            "role": "assistant"
+          },
+          "mid": "msg_00000002",
+          "ordinal": 3,
+          "part_digests": [
+            {
+              "digest": "2267ba6519b9de976df37996be84c57d31dd0553667db296bca77e6628f04ca5",
+              "part": "m2#0"
+            },
+            {
+              "digest": "98d7df2cfbc99c6f6b52eea4f615699b4839e158a44b7484b7e3e3e2eeed1349",
+              "part": "m2#1"
+            },
+            {
+              "digest": "fdea2088afdeb27b08bd96d82ef618a4ecf3309da545ea2cc58ff1c0f58107ca",
+              "part": "m2#2"
+            },
+            {
+              "digest": "d80e790f8877bcfd1c43b5b2a7574ee1e599e3e5d70d97b75382c515575436ca",
+              "part": "m2#3"
+            }
+          ],
+          "role": "assistant",
+          "run": {
+            "episode": "1",
+            "final": false,
+            "run_id": "fixture-run"
+          },
+          "tool_calls": [
+            {
+              "call_carrier": "thalamus-harness",
+              "call_key": "msg_00000002/call_2",
+              "indeterminate": false,
+              "tool_call_id": "call_2"
+            }
+          ],
+          "written_at": 1002
+        },
+        {
+          "completed_at": 1004,
+          "digest": "0466a603fdb44e76c15d41d54e6a36f2ce7ccf9ade7a6789944f2596cbe3f44f",
+          "message": {
+            "content": [
+              {
+                "text": "Checking",
+                "type": "reasoning"
+              },
+              {
+                "text": "## Fixture reply\n\nThe sample **check** passed.",
+                "type": "text"
+              },
+              {
+                "input": {
+                  "sample": true
+                },
+                "tool_call_id": "call_3",
+                "tool_name": "photo",
+                "type": "tool_call"
+              },
+              {
+                "is_error": false,
+                "output": {
+                  "kind": "parts",
+                  "parts": [
+                    {
+                      "kind": "text",
+                      "text": "fixture photo"
+                    },
+                    {
+                      "kind": "media",
+                      "media": {
+                        "byte_size": 69,
+                        "height": 1,
+                        "kind": "image",
+                        "mime": "image/png",
+                        "sha256": "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640",
+                        "type": "media_ref",
+                        "width": 1
+                      }
+                    }
+                  ]
+                },
+                "tool_call_id": "call_3",
+                "type": "tool_result"
+              }
+            ],
+            "role": "assistant"
+          },
+          "mid": "msg_00000003",
+          "ordinal": 4,
+          "part_digests": [
+            {
+              "digest": "2267ba6519b9de976df37996be84c57d31dd0553667db296bca77e6628f04ca5",
+              "part": "m3#0"
+            },
+            {
+              "digest": "98d7df2cfbc99c6f6b52eea4f615699b4839e158a44b7484b7e3e3e2eeed1349",
+              "part": "m3#1"
+            },
+            {
+              "digest": "ca21f7ea1cf6da3eef070bfc9c82575f7911ceba71f8c9ee655e88d589dddf08",
+              "part": "m3#2"
+            },
+            {
+              "digest": "d76af2ce38ddad10c600c46f73e18149a868a9cb6b2b6bed29caf982a59ae69b",
+              "part": "m3#3"
+            }
+          ],
+          "role": "assistant",
+          "run": {
+            "episode": "1",
+            "final": false,
+            "run_id": "fixture-run"
+          },
+          "tool_calls": [
+            {
+              "call_carrier": "thalamus-harness",
+              "call_key": "msg_00000003/call_3",
+              "indeterminate": false,
+              "tool_call_id": "call_3"
+            }
+          ],
+          "written_at": 1003
+        }
+      ],
+      "next_from_ordinal": 5,
+      "row_shape": "broca"
+    },
+    "request": {
+      "from_ordinal": 1,
+      "include_sealed": true,
+      "limit": 4,
+      "media": "descriptors"
+    }
+  }
+]

@@ -1,0 +1,33 @@
+{
+  "result": {
+    "harnesses": [
+      {
+        "download_bytes": 4,
+        "harness": "claude-code",
+        "sign_ins": [
+          "oauth:anthropic"
+        ],
+        "state": "not_installed"
+      },
+      {
+        "harness": "antigravity",
+        "sign_ins": [
+          "antigravity:google"
+        ],
+        "state": "not_installed"
+      },
+      {
+        "harness": "opencode",
+        "sign_ins": [
+          "apikey:opencode-zen"
+        ],
+        "state": "not_installed"
+      },
+      {
+        "harness": "pi",
+        "sign_ins": [],
+        "state": "not_installed"
+      }
+    ]
+  }
+}

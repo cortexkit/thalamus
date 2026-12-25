@@ -225,9 +225,7 @@ impl Tx<'_> {
         }
         let row: Option<(String, Option<u64>)> = self
             .tx
-            .query_row(
-                "SELECT mid, high FROM harness_runner_message_numbers WHERE session_ref=?1 AND ordinal=?2",
-                params![self.session_ref, sql_i64(ordinal)?],
+            .prepare_cached("SELECT mid, high FROM harness_runner_message_numbers WHERE session_ref=?1 AND ordinal=?2")?.query_row(params![self.session_ref, sql_i64(ordinal)?],
                 |r| Ok((r.get(0)?, read_optional_u64(r, 1)?)),
             )
             .optional()?;
@@ -237,9 +235,7 @@ impl Tx<'_> {
         };
         let names_it = match mid {
             Some(mid) => stored == mid,
-            None => self.tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM harness_runner_message_index WHERE session_ref=?1 AND mid=?2 AND ordinal=?3)",
-                params![self.session_ref, stored, sql_i64(ordinal)?],
+            None => self.tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM harness_runner_message_index WHERE session_ref=?1 AND mid=?2 AND ordinal=?3)")?.query_row(params![self.session_ref, stored, sql_i64(ordinal)?],
                 |r| r.get(0),
             )?,
         };
@@ -251,18 +247,17 @@ impl Tx<'_> {
         }
         let (from, through): (u64, u64) = self
             .tx
-            .query_row(
+            .prepare_cached(
                 "SELECT ordinal, high FROM harness_runner_message_numbers
                  WHERE session_ref=?1 AND ordinal<?2 AND high IS NOT NULL
                  ORDER BY ordinal DESC LIMIT 1",
-                params![self.session_ref, sql_i64(ordinal)?],
-                |r| Ok((read_u64(r, 0)?, read_u64(r, 1)?)),
-            )
+            )?
+            .query_row(params![self.session_ref, sql_i64(ordinal)?], |r| {
+                Ok((read_u64(r, 0)?, read_u64(r, 1)?))
+            })
             .optional()?
             .map_or_else(|| self.numbering_start(), Ok)?;
-        let held: u64 = self.tx.query_row(
-            "SELECT COUNT(*) FROM harness_runner_message_numbers WHERE session_ref=?1 AND ordinal>?2 AND ordinal<=?3",
-            params![self.session_ref, sql_i64(from)?, sql_i64(ordinal)?],
+        let held: u64 = self.tx.prepare_cached("SELECT COUNT(*) FROM harness_runner_message_numbers WHERE session_ref=?1 AND ordinal>?2 AND ordinal<=?3")?.query_row(params![self.session_ref, sql_i64(from)?, sql_i64(ordinal)?],
             |r| read_u64(r, 0),
         )?;
         Ok((held == ordinal - from).then_some(through))
@@ -337,15 +332,11 @@ impl Tx<'_> {
                 Some(through + count),
             )
         } else {
-            self.tx.execute(
-                "DELETE FROM harness_runner_message_numbers WHERE session_ref=?1 AND ordinal=?2",
-                params![self.session_ref, sql_i64(ordinal)?],
+            self.tx.prepare_cached("DELETE FROM harness_runner_message_numbers WHERE session_ref=?1 AND ordinal=?2")?.execute(params![self.session_ref, sql_i64(ordinal)?],
             )?;
             return Ok(None);
         };
-        self.tx.execute(
-            "INSERT OR REPLACE INTO harness_runner_message_numbers(session_ref,ordinal,mid,low,high) VALUES (?1,?2,?3,?4,?5)",
-            params![
+        self.tx.prepare_cached("INSERT OR REPLACE INTO harness_runner_message_numbers(session_ref,ordinal,mid,low,high) VALUES (?1,?2,?3,?4,?5)")?.execute(params![
                 self.session_ref,
                 sql_i64(ordinal)?,
                 mid,

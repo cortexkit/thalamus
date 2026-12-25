@@ -1,0 +1,24 @@
+{
+  "account_id": "7c4e2a91-3b5d-4f60-8e17-a2c9d04b6f35",
+  "attempt": 1,
+  "attempt_id": "03445d5a-d41a-484b-bea4-fd6dc407d031",
+  "cache": {
+    "ttl_ms": 300000
+  },
+  "charge_basis": "subscription_included",
+  "credential_id": "[\"local\",\"8ca06dd51aa216f991453e493346a4ba688ffca0f470c33c1fa478cc14623238\",\"115e0194-9103-d098-40e0-43f1a963aeef\",1]",
+  "kind": "billing",
+  "model": "claude-opus-5-5",
+  "outcome": "completed",
+  "provider": "anthropic",
+  "provider_request_id": "req_bill_acted_on",
+  "provider_response_id": "msg_9bfd84ce-806d-414e-8641-c31bb95c2b25",
+  "request_kind": "primary",
+  "status": 200,
+  "usage": {
+    "cache_read": 5,
+    "cache_write": 222,
+    "input": 11,
+    "output": 17
+  }
+}

@@ -1,0 +1,42 @@
+{
+  "records": [
+    {
+      "bytes": 14,
+      "call_key": "g:6b86d2af-3ad8-4cab-b7a3-d7847261f191/step-1/8997d2f1-de97-41d0-8c34-2f7ebf7ee047",
+      "format": "text",
+      "part": "1",
+      "provider": "prefrontal-core",
+      "ref_id": "24e9c2c2-a042-4bd7-8119-387b2e5ad1e9",
+      "sha256": "473bf899121ef76ccc09868e4f764450c982fa156b5f4343945e789e8bd29b11",
+      "state": "resolved",
+      "tag": "3",
+      "tool": "echo"
+    },
+    {
+      "bytes": null,
+      "call_key": null,
+      "format": null,
+      "part": "0",
+      "provider": null,
+      "reason": "not_a_tool_output",
+      "ref_id": "1fdee344-3923-4108-85a1-448d2f44fad8",
+      "sha256": null,
+      "state": "unresolved",
+      "tag": "1",
+      "tool": null
+    },
+    {
+      "bytes": null,
+      "call_key": null,
+      "format": null,
+      "part": null,
+      "provider": null,
+      "reason": "unknown_tag",
+      "ref_id": "a501ee8e-c752-40d7-acb5-044dc006d1b5",
+      "sha256": null,
+      "state": "unresolved",
+      "tag": "9999",
+      "tool": null
+    }
+  ]
+}

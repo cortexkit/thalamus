@@ -1,0 +1,89 @@
+{
+  "claude_code": {
+    "executable": "/example/hosts/claude-code-fixture/claude",
+    "plugin": "/example/plugins/claude-code-plugin-fixture",
+    "version": "2.1.328"
+  },
+  "format": 2,
+  "opencode2": {
+    "executable": "/example/hosts/opencode-fixture/opencode",
+    "hosts": {
+      "cache_policy": [
+        "openai",
+        "anthropic"
+      ],
+      "env": {
+        "OPENCODE_ANTIGRAVITY_AUTH_VAULT_DIR": "/example/state/antigravity-auth",
+        "OPENCODE_CLAUSTRUM_AUTH_STATE_DIR": "/example/state/claustrum-auth",
+        "OPENCODE_OPENAI_AUTH_FILE": "/example/state/openai-auth.json",
+        "OPENCODE_OPENAI_AUTH_STATE_FILE": "/example/state/openai-auth-state.json"
+      },
+      "logins": [
+        {
+          "method": "native-claude-vault",
+          "plugin": "anthropic-auth",
+          "provider": "anthropic"
+        },
+        {
+          "method": "openai-auth-vault",
+          "plugin": "openai-auth",
+          "provider": "openai"
+        },
+        {
+          "method": "antigravity-vault",
+          "plugin": "antigravity-auth",
+          "provider": "google"
+        },
+        {
+          "method": "claustrum-auth",
+          "plugin": "claustrum-auth",
+          "provider": "deepseek"
+        },
+        {
+          "method": "claustrum-auth",
+          "plugin": "claustrum-auth",
+          "provider": "cerebras"
+        },
+        {
+          "method": "claustrum-auth",
+          "plugin": "claustrum-auth",
+          "provider": "openrouter"
+        },
+        {
+          "method": "claustrum-auth",
+          "plugin": "claustrum-auth",
+          "provider": "meta"
+        },
+        {
+          "method": "claustrum-auth",
+          "plugin": "claustrum-auth",
+          "provider": "opencode-go"
+        },
+        {
+          "method": "claustrum-auth",
+          "plugin": "claustrum-auth",
+          "provider": "ollama-cloud"
+        }
+      ],
+      "plugins": [
+        "/example/plugins/anthropic-auth",
+        "/example/plugins/openai-auth",
+        "/example/plugins/claustrum-auth",
+        "/example/plugins/antigravity-auth"
+      ]
+    },
+    "loader": "/example/plugins/opencode2-loader-fixture",
+    "plugin": "/example/plugins/opencode2-plugin-fixture"
+  },
+  "pi": {
+    "hosted_heads": {
+      "cache_policy": [
+        "anthropic"
+      ],
+      "env": {},
+      "loader": "/example/plugins/pi-loader-fixture",
+      "node": "/example/bin",
+      "pi": "/example/hosts/pi-fixture/bin/pi"
+    }
+  }
+}

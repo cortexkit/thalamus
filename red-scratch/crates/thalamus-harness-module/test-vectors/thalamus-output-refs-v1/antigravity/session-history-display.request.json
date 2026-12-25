@@ -1,0 +1,7 @@
+{
+  "method": "session.history",
+  "params": {
+    "form": "display",
+    "limit": 50
+  }
+}

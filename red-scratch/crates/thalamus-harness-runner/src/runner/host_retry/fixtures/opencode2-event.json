@@ -1,0 +1,18 @@
+{
+  "data": {
+    "assistantMessageID": "msg_231578a9d001BdoVctDHUEmOYy",
+    "at": 1796124153480,
+    "attempt": 2,
+    "error": {
+      "message": "stand-in overloaded",
+      "response": {
+        "body": "{\"error\":{\"message\":\"stand-in overloaded\",\"type\":\"overloaded_error\"}}"
+      },
+      "retryAfterMs": 3000,
+      "status": 529,
+      "type": "provider.internal"
+    },
+    "sessionID": "ses_34f9f3bd5ee8449e9315c536066dba74"
+  },
+  "type": "session.retry.scheduled"
+}

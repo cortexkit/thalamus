@@ -1,0 +1,9 @@
+{
+  "op": "route.account_observe",
+  "params": {
+    "admission_id": "48a22d92-303d-4d5b-bf47-38fae52b5ead",
+    "event_id": "48a22d92-303d-4d5b-bf47-38fae52b5ead:end:run_finished",
+    "kind": "run_finished",
+    "run_id": "run_3e23cafd5945de8e60b80dbb"
+  }
+}

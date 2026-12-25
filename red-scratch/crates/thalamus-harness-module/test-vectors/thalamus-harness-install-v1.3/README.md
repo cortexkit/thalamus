@@ -1,0 +1,203 @@
+# thalamus-harness-install-v1.3
+
+What changed since `thalamus-harness-install-v1.2`, which stays as it was. A reader of v1.2
+can read these bodies, except for the first point.
+
+## New: `not_installed` with `source`, `path` and `version`
+
+A row can be `not_installed` and still name a program: the person's own copy, which works
+and which CortexKit doesn't use yet. It then has `source: "person"`, `path`, `version` and
+`label`. With `can_install: true`, `harness.install` takes that copy into use. An app offers
+"Use my Pi" there, not "Install Pi". Without those members `not_installed` means what it
+always meant.
+
+## Changes by program
+
+### OpenCode
+
+- CortexKit finds an OpenCode 2 (2.3.2 or later) that the person installed. So
+  `source: "person"` can stand on an `opencode` row. Its README said for v1.2 that this never
+  happens.
+- `sign_ins` of `opencode` is an empty list: no key needs OpenCode any more.
+- It starts and downloads nothing until OpenCode is needed: by a chat or an import in it, or
+  by `harness.install`. It then downloads the four sign-in plugins, never a second OpenCode.
+  `download_bytes`, `received_bytes` and
+  `total_bytes` count the plugins alone then, and `version` is the same before and after.
+- A computer with only an OpenCode 1 has a `needs_update` row with a `reason` meant for the
+  person. `can_install` and `download_bytes` are about a copy of CortexKit's own there.
+- A chat that is sent while the plugins are being downloaded waits for them for up to a
+  minute. A download that fails leaves a `failed` row and is tried again.
+- An import from OpenCode is refused with `harness_broken` when only an OpenCode 1 is there,
+  and its message says what to do first. Don't offer an install for that refusal.
+
+New cases: all `opencode-own-` ones, and `opencode-1-only`.
+
+### Pi
+
+- `harness.install` and `harness.remove` take `pi`. Up to v1.2 they refused it with
+  `unsupported_harness`. That code is gone from these replies, since no program is refused
+  with it any more; older builds still send it. The case `refusal-unsupported-harness` is
+  therefore not in this set.
+- CortexKit installs no Pi. `harness.install` sets the person's own up: it copies the
+  package, downloads the sign-in plugins that the version list names for Pi, and asks Pi for
+  its models. `download_bytes`, `received_bytes` and `total_bytes` count the plugins alone.
+- While a set-up runs, the row is `installing`. It can lack the counts: before the download
+  begins, and while Pi is asked for its models after it.
+- `source` stays `person` when Pi is `ready`, and `path` stays the person's own `pi`.
+- `harness.remove` deletes CortexKit's copy. The row is then `not_installed` with the
+  person's own Pi, as before the set-up.
+- `needs_update` for a version that is too old has a `reason` meant for the person.
+- Without any Pi, `harness.install` is refused with `harness_not_installed`.
+
+New cases: all `pi-` ones, and `refusal-harness-not-installed`.
+
+## How the samples are made
+
+Management replies for Desktop and `ck setup`, recorded on Linux x86-64 from
+Thalamus's real `harness.status`, `harness.install` and `harness.remove` wire handlers.
+Each case has a `.params.json` request and a `.reply.json` body: `{"result": ...}`
+for a RESPONSE frame or `{"code": ..., "message": ...}` for an ERROR frame.
+The recorder sends the requests over the module control connection as a direct
+operator, the caller that a person's own tools are, and approves confirmation when asked. These files omit frame headers and
+the intervening confirmation exchange. The recorder pretty-prints JSON and maps
+the test's temporary directory to `/fixture`, including inside messages. The
+other reply values and omissions are unchanged.
+
+The list reader verifies synthetic envelopes using its existing public test
+signer and test root. Artifact requests go only to a loopback test server. Probe
+executables are fixture scripts, install records and configuration live in
+temporary directories, and no real host, user's installation or setting, or
+live signing key is used.
+
+## Status and explicit paths
+
+| Case | Method | Reply |
+|---|---|---|
+| `status-not-installed` | `harness.status` | No candidate for any of the four harnesses. |
+| `status-ready` | `harness.status` | Ready private Claude Code, personal Antigravity, and a Pi that is configured without a program for the module to start. |
+| `status-no-list` | `harness.status` | The version list has expired: nothing can be installed. |
+| `explicit-missing` | `harness.status` | The configured Claude Code executable does not exist. |
+| `explicit-not-a-file` | `harness.status` | The configured executable path is a directory. |
+| `explicit-probe-failed` | `harness.status` | The configured executable exists but its version probe fails. |
+| `explicit-known-broken` | `harness.status` | The probe works, but the verified list labels the version `known_broken`. |
+
+## One install, a join, and a retry
+
+Claude Code starts with a known-broken personal copy. The first server response
+is held before headers, then held again after sending half of a four-byte body.
+The completed body fails the artifact digest check. The retry gets HTTP 503
+before it receives artifact bytes. A job's failure is a status row, not an ERROR
+reply to `harness.install`.
+
+| Case (in order) | Method | Reply |
+|---|---|---|
+| `download-start` | `harness.install` | Starts a job, with `received_bytes: 0` and no `total_bytes`. |
+| `download-before-headers` | `harness.status` | Polls the job while response headers are still held. |
+| `download-joined` | `harness.install` | Returns the same running job row, without starting another transfer. |
+| `download-in-progress` | `harness.status` | Polls at `received_bytes: 2` of `total_bytes: 4`. |
+| `download-failed` | `harness.status` | The digest mismatch leaves a `failed` row with the last counts and the path and label of the known-broken personal copy. |
+| `download-failed-poll` | `harness.status` | Another poll sees the same failure. |
+| `download-retry` | `harness.install` | Starts a new job, clearing the failure and resetting the counts. |
+| `download-failed-before-transfer` | `harness.status` | The retry fails with zero bytes and no `total_bytes`. |
+| `download-too-long-start` | `harness.install` | Starts another job. |
+| `download-too-long` | `harness.status` | The response announces five bytes and the list says four, so it is refused before its body: `checksum_mismatch`. |
+
+## OpenCode and its sign-in plugins
+
+The list names one program of 129,000,000 bytes and eight packages of 2,000,000 bytes each,
+some of them for several plugins. The test server sends smaller files than that. In the first run the
+program is one of the listed digest and the second download is held after 100 bytes, then
+goes on with a wrong file. The second run ends well, and the third installs the same program
+with newer plugins.
+
+| Case (in order) | Method | Reply |
+|---|---|---|
+| `opencode-before` | `harness.status` | `not_installed`, with `can_install` and the size of all downloads. |
+| `opencode-install` | `harness.install` | Starts a job, with `received_bytes: 0` of all bytes. |
+| `opencode-in-progress` | `harness.status` | The program is there and a part of the first package. |
+| `opencode-failed` | `harness.status` | The package isn't the listed one: `checksum_mismatch`. |
+| `opencode-ready` | `harness.status` | Installed, in a folder named after the version and the set of plugins. |
+| `opencode-install-kept` | `harness.install` | Nothing newer is listed, so the installed copy is the answer. |
+| `opencode-update-available` | `harness.status` | A newer list has the same version with newer plugins. |
+| `opencode-update` | `harness.install` | Starts the update. The installed copy stays usable. |
+| `opencode-remove` | `harness.remove` | Removes the new copy and the one before it. |
+| `opencode-refusal-update-required` | `harness.install` | The list names only an OpenCode this build doesn't know. |
+| `opencode-too-new` | `harness.status` | The same list: OpenCode has `can_install: false`, the others don't. |
+
+## A person's own OpenCode
+
+The list is that of the section above. The person's program is called `opencode.exe` on Linux
+too, because the test searches with the file names of Windows, which keeps the folders of the
+computer that runs it out of the search.
+
+| Case (in order) | Method | Reply |
+|---|---|---|
+| `opencode-own-found` | `harness.status` | OpenCode 2.6.7 can run and isn't used yet: `not_installed` with `source`, `path`, `version` and `label`. |
+| `opencode-own-install` | `harness.install` | Starts the download of the plugins. |
+| `opencode-own-installing` | `harness.status` | The first package has arrived in part. |
+| `opencode-own-ready` | `harness.status` | CortexKit uses the person's copy. |
+| `opencode-own-remove` | `harness.remove` | The plugins are gone, and the row is that of `opencode-own-found` again. |
+| `opencode-1-only` | `harness.status` | Only an OpenCode 1 is there: `needs_update`, with the reason. |
+
+## A person's own Pi
+
+A script stands in for Node. The list names eight packages of 2,000,000 bytes each for the
+four plugins; the test server sends smaller files. The first run holds the first download
+after 100 bytes and then goes on with a wrong file. The second run ends well.
+
+| Case (in order) | Method | Reply |
+|---|---|---|
+| `pi-found` | `harness.status` | `not_installed` with the person's own Pi, `can_install` and the size of the plugins. |
+| `pi-install` | `harness.install` | Starts the set-up, with `received_bytes: 0` of all bytes. |
+| `pi-in-progress` | `harness.status` | A part of the first package is there. |
+| `pi-failed` | `harness.status` | The package isn't the listed one: `checksum_mismatch`. |
+| `pi-ready` | `harness.status` | Set up. |
+| `pi-install-kept` | `harness.install` | It is set up already, so its row is the answer. |
+| `pi-remove` | `harness.remove` | CortexKit's copy is gone, the person's own is named again. |
+| `pi-too-old` | `harness.status` | The person's own is Pi 1.5.2: `needs_update` with the reason. |
+
+## Failed rows
+
+| Case | Method | Reply |
+|---|---|---|
+| `failed-disk-full` | `harness.status` | The last job ended with a full disk. The test sets the job's outcome to the error a real download into `/dev/full` returned. |
+| `failed-unsafe-path` | `harness.status` | A recorded executable is a symlink. |
+| `failed-internal` | `harness.status` | The private install state is unreadable. |
+
+## Refusals and remove
+
+| Case | Method | Condition |
+|---|---|---|
+| `refusal-invalid-params` | `harness.install` | Unknown harness name. |
+| `refusal-harness-not-installed` | `harness.install` | Pi is asked for, and there is none on the computer. |
+| `refusal-harness-broken` | `harness.install` | Authoritative explicit path has a known-broken version. |
+| `refusal-list-damaged` | `harness.install` | The on-disk record of the highest accepted list sequence is unreadable. |
+| `refusal-install-state-damaged` | `harness.install` | The private install state is unreadable. |
+| `refusal-unsafe-path` | `harness.install` | A recorded executable is a symlink. |
+| `refusal-no-list` | `harness.install` | The synthetic list has expired. |
+| `refusal-not-listed` | `harness.install` | The current list omits the requested harness. |
+| `refusal-update-required` | `harness.install` | The default requires a newer reader. |
+| `refusal-unsupported-platform` | `harness.install` | The default has no artifact for Linux x86-64. |
+| `refusal-busy` | `harness.remove` | A selected private version is pinned; confirmation is not requested. |
+| `remove-recorded` | `harness.remove` | The pin is gone. Removes the selected and rollback copies, then returns the resulting row. |
+| `remove-nothing-recorded` | `harness.remove` | A second remove finds nothing recorded and returns the same row. |
+
+## Verify or record
+
+On the Linux build server, from the repository root, compare the live wire bodies
+with the pinned samples and check the checksums:
+
+```sh
+cargo test --locked -p thalamus-harness-module --features test-support --lib harness_management_install_vectors_match_recorded_wire_bodies
+(cd crates/thalamus-harness-module/test-vectors/thalamus-harness-install-v1.3 && sha256sum -c SHA256SUMS)
+```
+
+To capture again, point the same test at a new scratch directory (its parent must
+exist). Do not write over a pinned set. To pin a new set, copy its README into
+the capture directory and then run `sha256sum README.md *.json > SHA256SUMS` there.
+
+```sh
+mkdir -p target/scratch
+THALAMUS_HARNESS_INSTALL_VECTOR_OUTPUT="$PWD/target/scratch/harness-install-wire" \
+  cargo test --locked -p thalamus-harness-module --features test-support --lib harness_management_install_vectors_match_recorded_wire_bodies
+```

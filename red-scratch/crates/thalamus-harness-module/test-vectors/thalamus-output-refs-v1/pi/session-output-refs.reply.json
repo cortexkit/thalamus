@@ -1,0 +1,42 @@
+{
+  "records": [
+    {
+      "bytes": 17,
+      "call_key": "01a2a935-a822-7095-b460-ca2cdcdcd602/dfb367ad/call_probe_1",
+      "format": "text",
+      "part": "0",
+      "provider": "aft",
+      "ref_id": "09850de5-f875-4e1d-9e61-74a77076d146",
+      "sha256": "9603af63f726b3c117ecf8e8ecf89126edc7fe7bd4213a2424b2fb9d923c4dc4",
+      "state": "resolved",
+      "tag": "2",
+      "tool": "bash"
+    },
+    {
+      "bytes": null,
+      "call_key": null,
+      "format": null,
+      "part": "0",
+      "provider": null,
+      "reason": "not_a_tool_output",
+      "ref_id": "d71f3024-152f-486a-9684-ce917391d257",
+      "sha256": null,
+      "state": "unresolved",
+      "tag": "1",
+      "tool": null
+    },
+    {
+      "bytes": null,
+      "call_key": null,
+      "format": null,
+      "part": null,
+      "provider": null,
+      "reason": "unknown_tag",
+      "ref_id": "42d02d4b-b6e6-4252-b8de-2df452e71446",
+      "sha256": null,
+      "state": "unresolved",
+      "tag": "9999",
+      "tool": null
+    }
+  ]
+}

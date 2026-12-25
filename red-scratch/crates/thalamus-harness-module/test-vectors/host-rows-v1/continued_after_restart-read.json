@@ -1,0 +1,25 @@
+{
+  "created_at": 1794557812971,
+  "host_parts": [
+    {
+      "host_code": "continued_after_restart",
+      "part": "text"
+    }
+  ],
+  "message": {
+    "id": "msg_1d3fb20cb001R6VRn4bBvG2E64",
+    "text": "The server restarted while you were working. Continue from where you left off without repeating completed work.",
+    "time": {
+      "created": 1794557812971
+    },
+    "type": "synthetic"
+  },
+  "mid": "msg_1d3fb20cb001R6VRn4bBvG2E64",
+  "ordinal": 5,
+  "role": "user",
+  "time": {
+    "created": 1794557812971
+  },
+  "tool_calls": [],
+  "written_at": 1794557812971
+}

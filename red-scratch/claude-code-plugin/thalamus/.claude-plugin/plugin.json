@@ -1,0 +1,5 @@
+{
+  "name": "thalamus",
+  "version": "0.1.0",
+  "description": "Keeps a Thalamus-hosted Claude Code session's model requests to the plan's system text, the plan's tools and the conversation."
+}

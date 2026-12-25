@@ -1,0 +1,23 @@
+{
+  // Type checking only: Pi loads the .ts sources directly (through jiti), and the tests
+  // run them on Node with its type stripping, so nothing is ever emitted. Node strips
+  // types without transforming code, which allows only erasable syntax (no enums,
+  // namespaces or parameter properties) and needs the `.ts` extension on every relative
+  // import.
+  "compilerOptions": {
+    "target": "es2023",
+    "lib": ["es2023"],
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "types": ["node"],
+    "strict": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "erasableSyntaxOnly": true,
+    "verbatimModuleSyntax": true,
+    "resolveJsonModule": true,
+    "skipLibCheck": true
+  },
+  "include": ["**/*.ts", "**/*.d.mts"],
+  "exclude": ["node_modules"]
+}

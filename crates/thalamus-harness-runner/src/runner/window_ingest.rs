@@ -14,10 +14,55 @@ pub use opencode_steers::OpencodeOrder;
 pub enum Observe<'a> {
     Default,
     Publish(PiHostFacts<'a>),
-    Opencode(&'a OpencodeOrder),
-    /// Store the messages and leave it to the caller to have the runs observed: more of
-    /// what the host wrote for the turn has to be taken in first.
-    Later(Option<&'a OpencodeOrder>),
+    /// One of the batches a read of the host's history is stored in.
+    Part(PartOfRead<'a>),
+}
+
+/// One batch of a read of the host's history that is stored in several.
+#[derive(Clone, Copy)]
+pub struct PartOfRead<'a> {
+    /// The rows' places in OpenCode's ordered history. It may also name messages already
+    /// stored, as witnesses, not as writes.
+    pub order: Option<&'a OpencodeOrder>,
+    /// The same one for every batch of the read, in the order they are stored.
+    pub so_far: &'a ReadSoFar,
+    /// What the read goes on with after this batch.
+    pub then: Then,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Then {
+    /// Nothing: the runs are observed.
+    End,
+    /// The person's next prompt. The runs are observed if the turn before it is over, so
+    /// that a long history's runs end as it is taken in, and not all in one write.
+    Prompt,
+    /// More of the same turn, or a reply the caller has yet to look at. The runs are not
+    /// observed: they would be seen without the rest of the turn's replies.
+    MoreOfTheTurn,
+}
+
+/// What the batches of a read stored so far say about the rows after them, so that how a
+/// read is cut into batches doesn't decide which of its turns are runs of their own.
+#[derive(Default)]
+pub struct ReadSoFar {
+    /// When the turn of the last row stored ended, by the reply that ended it.
+    turn_ended_at: std::sync::Mutex<Option<u64>>,
+}
+
+impl ReadSoFar {
+    fn turn_ended_at(&self) -> Option<u64> {
+        *self.turn_ended_at.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn set_turn_ended_at(&self, at: Option<u64>) {
+        *self.turn_ended_at.lock().unwrap_or_else(|p| p.into_inner()) = at;
+    }
+
+    /// The next row follows one that isn't stored.
+    pub fn row_left_out(&self) {
+        self.set_turn_ended_at(None);
+    }
 }
 
 impl Runner {
@@ -81,43 +126,21 @@ impl Runner {
             .await
     }
 
-    /// Take in a batch read from OpenCode's ordered native history. `order` may also
-    /// include already stored messages from the same read as witnesses, not as writes.
-    pub async fn batch_opencode_read_at(
+    /// Take in one batch of a read of the host's history that is stored in several. When
+    /// the last of them says [`Then::MoreOfTheTurn`], the caller reports the host once it
+    /// has dealt with what follows ([`Runner::host_reported`]).
+    pub async fn batch_of_read(
         &self,
         session_ref: &str,
         batch: Batch,
         read_at: DispatchMark,
-        order: &OpencodeOrder,
+        part: PartOfRead<'_>,
     ) -> Result<BatchAck, &'static str> {
         let mut guard = Some(self.bridge_lock(session_ref).await?);
         Box::pin(self.batch_locked_inner(
             session_ref,
             batch,
-            Some(Observe::Opencode(order)),
-            &mut guard,
-            None,
-            read_at,
-        ))
-        .await
-    }
-
-    /// Take in the messages before a reply that the host wrote as stopped. No run ends
-    /// here, so that the runner has the reply's usage before its run's end
-    /// ([`Runner::drop_stopped_reply`]). The caller reports the host once it is done
-    /// ([`Runner::host_reported`]). `order` is as for [`Self::batch_opencode_read_at`].
-    pub async fn batch_before_stopped_reply(
-        &self,
-        session_ref: &str,
-        batch: Batch,
-        read_at: DispatchMark,
-        order: Option<&OpencodeOrder>,
-    ) -> Result<BatchAck, &'static str> {
-        let mut guard = Some(self.bridge_lock(session_ref).await?);
-        Box::pin(self.batch_locked_inner(
-            session_ref,
-            batch,
-            Some(Observe::Later(order)),
+            Some(Observe::Part(part)),
             &mut guard,
             None,
             read_at,
@@ -333,6 +356,8 @@ impl Runner {
         {
             return Err("invalid_message");
         }
+        #[cfg(any(test, feature = "test-seams"))]
+        let part = super::tests_intake_cost::part("batch: decode");
         let now = self.now();
         let codec = store::entry_codec::for_session(&session).map_err(unreadable!())?;
         let mut decoded: Vec<_> = batch
@@ -407,6 +432,10 @@ impl Runner {
             }
             return Err("invalid_message");
         }
+        #[cfg(any(test, feature = "test-seams"))]
+        drop(part);
+        #[cfg(any(test, feature = "test-seams"))]
+        let part = super::tests_intake_cost::part("batch: attribute before the write");
         // A turn stored earlier without an owner may have one by now. Settle it first, so
         // the entries below follow its run (a rewrite settled it before planning its cut or copy).
         if moving.is_none() {
@@ -463,11 +492,9 @@ impl Runner {
             _ => None,
         };
         let native_order = match observe {
-            Some(Observe::Opencode(order) | Observe::Later(Some(order)))
-                if opencode && moving.is_none() =>
-            {
-                Some(order)
-            }
+            Some(Observe::Part(PartOfRead {
+                order: Some(order), ..
+            })) if opencode && moving.is_none() => Some(order),
             _ => None,
         };
         let (mut current, fresh_users, mut active_run, limit_stop, promotion_owners) = self
@@ -569,7 +596,11 @@ impl Runner {
         // completed is a new loop, and so a new run, not part of the active one. A turn
         // typed before it completed was folded into the running loop and joins it.
         let mut latest_user: Option<String> = None;
-        let mut loop_ended_at: Option<u64> = None;
+        let so_far = match observe {
+            Some(Observe::Part(part)) => Some(part.so_far),
+            _ => None,
+        };
+        let mut loop_ended_at = so_far.and_then(ReadSoFar::turn_ended_at);
         // Whether the newest user turn came after the loop before it ended.
         let mut new_loop = false;
         // Turns that would start or join a person's run while a delivery handed to the host
@@ -785,9 +816,18 @@ impl Runner {
         } else {
             self.person_effort_fact(&session)
         };
+        #[cfg(any(test, feature = "test-seams"))]
+        drop(part);
         let harness = session.harness.clone();
+        let rows = if self.intake_running(session_ref) {
+            super::subscribe::WindowRows::History {
+                more: matches!(observe, Some(Observe::Part(part)) if part.then != Then::End),
+            }
+        } else {
+            super::subscribe::WindowRows::Live
+        };
         let (assigned, commit_seq, cut_ready) = self
-            .write_sealed_window(session_ref, &harness, block_order_at, |tx| {
+            .write_sealed_window(session_ref, &harness, block_order_at, rows, |tx| {
                 if let Some((moving, earlier)) = &moving {
                     moving.write(tx, now)?;
                     super::lineage::rewrite_step(session_ref, super::lineage::RewriteStep::Moved)?;
@@ -1226,12 +1266,29 @@ impl Runner {
             #[cfg(feature = "runner-crash-hooks")]
             super::crash_hook::reached(cortexkit_role_llm_runner::points::TOOL_RESULT_RECORDED);
         }
+        if let Some(so_far) = so_far {
+            so_far.set_turn_ended_at(loop_ended_at);
+        }
         let observes = match observe {
-            None | Some(Observe::Later(_)) => false,
+            None => false,
             Some(Observe::Publish(facts)) => facts.observes,
-            Some(Observe::Default | Observe::Opencode(_)) => true,
+            Some(Observe::Default) => true,
+            Some(Observe::Part(PartOfRead { then, .. })) => match then {
+                Then::End => true,
+                Then::MoreOfTheTurn => false,
+                Then::Prompt => {
+                    loop_ended_at.is_some()
+                        && !self
+                            .store
+                            .snapshot(session_ref, |tx| tx.live_runs::<super::RunRecord>())
+                            .map_err(unreadable!())?
+                            .is_empty()
+                }
+            },
         };
         if observes {
+            #[cfg(any(test, feature = "test-seams"))]
+            let _part = super::tests_intake_cost::part("batch: observe the runs");
             Box::pin(self.observe_locked(session_ref, guard)).await;
         }
         self.settle_output_refs(&session, session_ref);

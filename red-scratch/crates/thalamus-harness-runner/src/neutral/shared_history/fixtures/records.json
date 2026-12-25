@@ -1,0 +1,196 @@
+[
+  {
+    "position": 0,
+    "entry": {
+      "source_entry": 1,
+      "source_mid": "m0",
+      "at_ms": 1797760000000,
+      "role": "user",
+      "parts": [
+        {
+          "kind": "text",
+          "id": "p1",
+          "text": "Earlier question."
+        }
+      ]
+    },
+    "tags": [
+      {
+        "part_id": "p1",
+        "number": 30
+      }
+    ],
+    "display": null
+  },
+  {
+    "position": 1,
+    "entry": {
+      "source_entry": 2,
+      "source_mid": "m1",
+      "at_ms": 1797760000001,
+      "role": "user",
+      "parts": [
+        {
+          "id": "p1",
+          "kind": "text",
+          "text": "Check this file."
+        },
+        {
+          "id": "p2",
+          "kind": "text",
+          "host_written": true,
+          "text": "File attached."
+        },
+        {
+          "id": "p3",
+          "kind": "file",
+          "media_ref": "f1",
+          "mime": "text/plain",
+          "bytes": 3,
+          "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        }
+      ]
+    },
+    "tags": [
+      {
+        "part_id": "p1",
+        "number": 32
+      },
+      {
+        "part_id": "p2",
+        "number": 33
+      },
+      {
+        "part_id": "p3",
+        "number": 34
+      }
+    ],
+    "display": null
+  },
+  {
+    "position": 2,
+    "entry": {
+      "source_entry": 3,
+      "source_mid": "m2",
+      "at_ms": 1797760000002,
+      "role": "assistant",
+      "parts": [
+        {
+          "id": "p1",
+          "kind": "reasoning",
+          "seal": "encrypted",
+          "signature": {
+            "provider": "example",
+            "model": "m1",
+            "data": "AQID"
+          }
+        },
+        {
+          "id": "p2",
+          "kind": "tool",
+          "call_id": "a",
+          "name": "read",
+          "input": {
+            "path": "demo.txt"
+          },
+          "seal": "signed",
+          "signature": {
+            "provider": "example",
+            "model": "m1",
+            "data": "BAUG"
+          },
+          "status": "completed",
+          "output_format": "text",
+          "output": "abc\n[The runner cut this result: 1 more line (4 bytes) was left out.]",
+          "cut": {
+            "lines_omitted": 1,
+            "bytes_omitted": 4
+          },
+          "result_entry": 4,
+          "result_index": 1
+        },
+        {
+          "id": "p3",
+          "kind": "tool",
+          "call_id": "b",
+          "name": "read",
+          "input": {
+            "path": "missing.txt"
+          },
+          "status": "error",
+          "output_format": "text",
+          "output": "File not found",
+          "result_entry": 4,
+          "result_index": 0
+        }
+      ]
+    },
+    "tags": [
+      {
+        "part_id": "p2",
+        "number": 36
+      },
+      {
+        "part_id": "p3",
+        "number": 37
+      }
+    ],
+    "display": null
+  },
+  {
+    "position": 3,
+    "entry": {
+      "source_entry": 4,
+      "source_mid": "m3",
+      "at_ms": 1797760000003,
+      "role": "tool",
+      "parts": []
+    },
+    "tags": [],
+    "display": null
+  },
+  {
+    "position": 4,
+    "entry": {
+      "source_entry": 5,
+      "source_mid": "m4",
+      "at_ms": 1797760000004,
+      "role": "assistant",
+      "parts": [
+        {
+          "id": "p2",
+          "kind": "tool",
+          "call_id": "a",
+          "name": "read",
+          "input": {
+            "path": "other.txt"
+          },
+          "status": "completed",
+          "output_format": "text",
+          "output": "def",
+          "result_entry": 6,
+          "result_index": 0
+        }
+      ]
+    },
+    "tags": [
+      {
+        "part_id": "p2",
+        "number": 40
+      }
+    ],
+    "display": null
+  },
+  {
+    "position": 5,
+    "entry": {
+      "source_entry": 6,
+      "source_mid": "m5",
+      "at_ms": 1797760000005,
+      "role": "tool",
+      "parts": []
+    },
+    "tags": [],
+    "display": null
+  }
+]

@@ -1,0 +1,76 @@
+{
+  "run_result": {
+    "final_message": {
+      "mid": "msg_text_passed",
+      "ordinal": 3,
+      "text": "{\"n\":3}"
+    },
+    "finish": "stop",
+    "run_id": "run_74a4625381ade728ba0ef802",
+    "state": "completed",
+    "structured_output": {
+      "enforcement": "best_effort",
+      "mode": "final_text",
+      "reason": "host_unsupported",
+      "validation": "passed",
+      "value": {
+        "n": 3
+      }
+    },
+    "usage": {
+      "by_model": [
+        {
+          "cache_write_tokens": 0,
+          "cached_input_tokens": 0,
+          "input_tokens": 10,
+          "model": "claude-haiku-5-5",
+          "output_tokens": 5,
+          "provider": "anthropic",
+          "steps": 1,
+          "unreported_steps": 0
+        }
+      ],
+      "cache_write_tokens": 0,
+      "cached_input_tokens": 0,
+      "input_tokens": 10,
+      "output_tokens": 5,
+      "steps": 1,
+      "unreported_steps": 0
+    }
+  },
+  "run_status": {
+    "final_step_finish_reason": "end_turn",
+    "finish": "stop",
+    "state": "completed",
+    "structured_output": {
+      "enforcement": "best_effort",
+      "mode": "final_text",
+      "reason": "host_unsupported",
+      "validation": "passed",
+      "value": {
+        "n": 3
+      }
+    },
+    "undelivered_steers": [],
+    "usage": {
+      "by_model": [
+        {
+          "cache_write_tokens": 0,
+          "cached_input_tokens": 0,
+          "input_tokens": 10,
+          "model": "claude-haiku-5-5",
+          "output_tokens": 5,
+          "provider": "anthropic",
+          "steps": 1,
+          "unreported_steps": 0
+        }
+      ],
+      "cache_write_tokens": 0,
+      "cached_input_tokens": 0,
+      "input_tokens": 10,
+      "output_tokens": 5,
+      "steps": 1,
+      "unreported_steps": 0
+    }
+  }
+}

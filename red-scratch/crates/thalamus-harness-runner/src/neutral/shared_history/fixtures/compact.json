@@ -1,0 +1,113 @@
+[
+  {
+    "ordinal": 2,
+    "mid": "m1",
+    "role": "user",
+    "host_parts": [
+      {
+        "part": "p2"
+      }
+    ],
+    "written_at": 1797760000001,
+    "digest": "4c2f4fa841098437aca2e9ab09e5ddf703c620af5c7ffda6f36bbe77abd93f3d",
+    "parts": [
+      {
+        "id": "p1",
+        "tag": 32,
+        "digest": "b7d321a0acbed2386039b2e21df612c10f4f8cd95db7952d6ae33ad2dfd2d48a",
+        "kind": "text",
+        "text": "Check this file."
+      },
+      {
+        "id": "p2",
+        "tag": 33,
+        "digest": "c24d363e19c4532ec45152ae5fcd4e54546ed9ed8bacea38b24ff385d855ecda",
+        "kind": "text",
+        "text": "File attached."
+      },
+      {
+        "id": "p3",
+        "tag": 34,
+        "digest": "41567787274606faefa8f08823432fa3b608ab6697ce28e2328a2f0192dc6bc3",
+        "kind": "file",
+        "mime": "text/plain",
+        "transport": "inline",
+        "size": 3
+      }
+    ]
+  },
+  {
+    "ordinal": 3,
+    "mid": "m2",
+    "role": "assistant",
+    "written_at": 1797760000002,
+    "digest": "67a5d55cfffa7ca0dca192fece1333a6dc0fd901ebb48c4ed830d1579e474b4e",
+    "parts": [
+      {
+        "id": "p1",
+        "seal": "encrypted",
+        "digest": "cfbf041aa9ec084eddee5b97ca296a77dc6d4d0ea628bb1adde33387d9002b47",
+        "kind": "reasoning"
+      },
+      {
+        "id": "p2",
+        "tag": 36,
+        "seal": "signed",
+        "digest": "6a7e3d61203f0fbad68c3e472a9c02f037cc7ee20e4bee4ab30d966f3308e045",
+        "kind": "tool",
+        "call_id": "a",
+        "name": "read",
+        "input": {"path":"demo.txt"},
+        "status": "completed",
+        "output_bytes": 69
+      },
+      {
+        "id": "p3",
+        "tag": 37,
+        "digest": "ff1e9750491aade22506d4c3bd4a0f8322107a8a99ce9f3932b28d5c280f4f00",
+        "kind": "tool",
+        "call_id": "b",
+        "name": "read",
+        "input": {"path":"missing.txt"},
+        "status": "error",
+        "output_bytes": 14
+      }
+    ]
+  },
+  {
+    "ordinal": 4,
+    "mid": "m3",
+    "role": "tool",
+    "written_at": 1797760000003,
+    "digest": "69af1a4e36365eadd24dd1712298472ccc613e81d6152a1e01ab4312c9ecafd8",
+    "parts": []
+  },
+  {
+    "ordinal": 5,
+    "mid": "m4",
+    "role": "assistant",
+    "written_at": 1797760000004,
+    "digest": "b2c65741f736ba21c152afd1537628e5a2033638f44853bfab6b6c15b400b9e6",
+    "parts": [
+      {
+        "id": "p2",
+        "tag": 40,
+        "digest": "40edaa22393a627b367d9a39d3d15214e157e350c338f9b57e65162796770689",
+        "kind": "tool",
+        "call_id": "a",
+        "name": "read",
+        "input": {"path":"other.txt"},
+        "status": "completed",
+        "output_bytes": 3
+      }
+    ]
+  },
+  {
+    "ordinal": 6,
+    "mid": "m5",
+    "role": "tool",
+    "written_at": 1797760000005,
+    "digest": "69af1a4e36365eadd24dd1712298472ccc613e81d6152a1e01ab4312c9ecafd8",
+    "parts": []
+  }
+]

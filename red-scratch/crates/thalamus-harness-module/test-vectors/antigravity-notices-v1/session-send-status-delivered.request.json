@@ -1,0 +1,6 @@
+{
+  "method": "session.send_status",
+  "params": {
+    "send_id": "reminder"
+  }
+}

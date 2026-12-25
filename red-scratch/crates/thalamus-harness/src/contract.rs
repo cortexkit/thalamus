@@ -1,0 +1,317 @@
+//! Shared harness identities, delivery errors, and session events.
+//! Session facts qualify behavior that depends on launch settings or the current model.
+use serde::{Deserialize, Serialize};
+
+macro_rules! id {
+    ($($name:ident),+ $(,)?) => {$ (
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(pub String);
+    )+};
+}
+id!(
+    HostId,
+    SessionId,
+    NativeSessionId,
+    DeliveryId,
+    MessageId,
+    TurnId,
+    ProviderId,
+    ScopeId,
+    RequestId
+);
+
+/// Keep the harness names providers already use to namespace tasks and undo history.
+/// MCP (Model Context Protocol) is only a tool transport; an `mcp:*` identity would
+/// orphan work previously stored under the harness's name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HarnessIdentity {
+    Opencode,
+    Opencode2,
+    Pi,
+    Omp,
+    ClaudeCode,
+    Antigravity,
+    Codex,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostHandle {
+    pub id: HostId,
+    pub harness: HarnessIdentity,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionHandle {
+    pub id: SessionId,
+    pub host: HostHandle,
+    pub native_id: NativeSessionId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryClass {
+    Steer,
+    Queue,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryOrigin {
+    Person,
+    SystemNotice,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LandedVia {
+    Native,
+    Emulated,
+    InterruptRestart,
+}
+pub type SteerMode = LandedVia;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Quality {
+    None,
+    Weak,
+    Strong,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FactSource {
+    Protocol,
+    Hook,
+    Wire,
+    Heuristic,
+}
+
+/// A value can be measured for a session, rather than claimed for all launches of a host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "basis", rename_all = "snake_case")]
+pub enum Capability<T> {
+    Host {
+        value: T,
+    },
+    SessionFact {
+        value: T,
+        session: SessionId,
+        fact: String,
+        sequence: u64,
+    },
+}
+/// Workers identify their own scope and its parent head (the supervising agent's scope),
+/// not an agent id. Ephemeral runs identify both the agent whose policy applies and the
+/// run whose temporary authority is being used.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScopeKind {
+    Head { agent_id: String },
+    Worker { parent: ScopeId },
+    Ephemeral { agent_id: String, run_id: String },
+}
+/// Attribution supplied by the authenticated CortexKit daemon. A provider transport must
+/// verify that provenance; these fields alone do not turn a host's claim into credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeFacts {
+    pub scope: ScopeId,
+    pub authority_owner: String,
+    pub owner_authorized: bool,
+    pub kind: ScopeKind,
+}
+// Separate enums prevent an operation from returning a refusal that has no meaning for it.
+macro_rules! errors {
+    ($name:ident { $($variant:ident),+ $(,)? }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name { $($variant),+ }
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{self:?}") }
+        }
+        impl std::error::Error for $name {}
+    };
+}
+errors!(DeliverError {
+    SteerUnsupported,
+    QueueUnsupported,
+    StartTurnIdleUnsupported,
+    SystemNoticeUnsupported,
+    HostBusy,
+    SessionGone,
+    NotAdmitted,
+    DeliveryIdReuse,
+    TransportUnavailable,
+    OutcomeUnknown,
+    NoAdapter
+});
+errors!(InterruptError {
+    InterruptUnsupported,
+    SessionGone,
+    NotAdmitted,
+    TransportUnavailable
+});
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOutcome {
+    Succeeded,
+    Interrupted,
+    Failed,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum AdapterEventKind {
+    TurnStarted {
+        turn_id: TurnId,
+    },
+    TurnEnded {
+        turn_id: TurnId,
+        outcome: TurnOutcome,
+    },
+    MessageAppended {
+        message_id: MessageId,
+        usage: Option<ProviderUsage>,
+    },
+    ToolStarted {
+        call_id: String,
+        tool: String,
+    },
+    ToolEnded {
+        call_id: String,
+        succeeded: bool,
+    },
+    DeliveryLanded {
+        delivery_id: DeliveryId,
+    },
+    Idle,
+    HostExited {
+        reason: ExitReason,
+    },
+}
+
+/// The known causes of a host exit, also used by session-events v1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExitReason {
+    /// The harness module stopped the host on purpose.
+    Stopped,
+    /// A signal from outside the harness module ended the host.
+    Killed,
+    /// The host exited by itself with any exit code.
+    Exited,
+    /// The connection to a still-running host was lost.
+    TransportLost,
+    /// The harness module failed to attach to the host.
+    AttachFailed,
+    /// The adapter could not determine the exit reason.
+    Unknown,
+}
+
+/// The ingest sequence is monotonic within one session, across all source kinds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdapterEvent {
+    pub session: SessionId,
+    pub sequence: u64,
+    pub quality: Quality,
+    pub source: FactSource,
+    pub kind: AdapterEventKind,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn harness_names_are_closed_and_keep_provider_namespaces() {
+        for name in ["opencode", "pi", "omp", "claude-code", "codex"] {
+            let identity: HarnessIdentity = serde_json::from_str(&format!("\"{name}\"")).unwrap();
+            assert_eq!(
+                serde_json::to_string(&identity).unwrap(),
+                format!("\"{name}\"")
+            );
+        }
+        assert!(serde_json::from_str::<HarnessIdentity>("\"mcp:opencode\"").is_err());
+        for name in ["oh-my-pi", "mcp:omp"] {
+            assert!(serde_json::from_str::<HarnessIdentity>(&format!("\"{name}\"")).is_err());
+        }
+        assert_eq!(
+            crate::session_events::Harness::for_identity(HarnessIdentity::Omp),
+            None
+        );
+    }
+    #[test]
+    fn host_exit_reason_is_closed_and_round_trips() {
+        for reason in [
+            ExitReason::Stopped,
+            ExitReason::Killed,
+            ExitReason::Exited,
+            ExitReason::TransportLost,
+            ExitReason::AttachFailed,
+            ExitReason::Unknown,
+        ] {
+            let bytes = serde_json::to_vec(&reason).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<ExitReason>(&bytes).unwrap(),
+                reason
+            );
+        }
+        assert!(serde_json::from_str::<ExitReason>("\"other\"").is_err());
+    }
+    #[test]
+    fn measured_session_capabilities_and_worker_attribution_round_trip() {
+        let capability = Capability::SessionFact {
+            value: SteerMode::Emulated,
+            session: SessionId("s".into()),
+            fact: "launch disabled user settings".into(),
+            sequence: 4,
+        };
+        let bytes = serde_json::to_vec(&capability).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Capability<SteerMode>>(&bytes).unwrap(),
+            capability
+        );
+        let scope = ScopeFacts {
+            scope: ScopeId("worker".into()),
+            authority_owner: "reserved:prefrontal-core".into(),
+            owner_authorized: true,
+            kind: ScopeKind::Worker {
+                parent: ScopeId("head".into()),
+            },
+        };
+        let serialized = serde_json::to_string(&scope).unwrap();
+        assert!(!serialized.contains("agent_id"));
+        assert_eq!(
+            serde_json::from_str::<ScopeFacts>(&serialized).unwrap(),
+            scope
+        );
+    }
+    #[test]
+    fn canonical_turn_events_keep_identity_quality_source_and_sequence() {
+        for kind in [
+            AdapterEventKind::TurnStarted {
+                turn_id: TurnId("t".into()),
+            },
+            AdapterEventKind::TurnEnded {
+                turn_id: TurnId("t".into()),
+                outcome: TurnOutcome::Succeeded,
+            },
+        ] {
+            let event = AdapterEvent {
+                session: SessionId("s".into()),
+                sequence: 8,
+                quality: Quality::Strong,
+                source: FactSource::Wire,
+                kind,
+            };
+            assert_eq!(
+                serde_json::from_slice::<AdapterEvent>(&serde_json::to_vec(&event).unwrap())
+                    .unwrap(),
+                event
+            );
+        }
+    }
+}

@@ -1,0 +1,1 @@
+{"code":"transient","detail":{"cause":"index_mismatch","retry_after_ms":600000},"message":"the session's history before its window can't be read now: the host doesn't hold a message the index names"}

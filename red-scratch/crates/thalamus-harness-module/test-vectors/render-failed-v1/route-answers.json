@@ -1,0 +1,23 @@
+[
+  {
+    "answer": {
+      "accepted": true,
+      "retry": true
+    },
+    "request": {
+      "edit": {
+        "mid": "msg_00000020"
+      },
+      "view_version": 2
+    }
+  },
+  {
+    "answer": {
+      "accepted": true,
+      "retry": false
+    },
+    "request": {
+      "view_version": 2
+    }
+  }
+]

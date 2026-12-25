@@ -623,9 +623,7 @@ impl Tx<'_> {
             .as_str()
             .is_some_and(|state| !matches!(state, "pending" | "active"))
         {
-            let (previous, ended_at, error) = self.tx.query_row(
-                "SELECT json_extract(summary,'$.state'),CAST(json_extract(summary,'$.ended_at') AS INTEGER),CAST(json_extract(summary,'$.error') AS TEXT) FROM harness_runner_run WHERE session_ref=?1 AND run_id=?2",
-                params![self.session_ref, id],
+            let (previous, ended_at, error) = self.tx.prepare_cached("SELECT json_extract(summary,'$.state'),CAST(json_extract(summary,'$.ended_at') AS INTEGER),CAST(json_extract(summary,'$.error') AS TEXT) FROM harness_runner_run WHERE session_ref=?1 AND run_id=?2")?.query_row(params![self.session_ref, id],
                 |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<i64>>(1)?, row.get::<_, Option<String>>(2)?)),
             ).optional()?.unwrap_or_default();
             // Rewriting an already ended run is not another ending. Keep the first
@@ -654,16 +652,14 @@ impl Tx<'_> {
         }
         // The caller can hold a snapshot from before intake stored the first reply.
         // A later run-state write must not erase or replace that reference.
-        self.tx.execute(
-            "INSERT INTO harness_runner_run(session_ref,run_id,seq,record,summary)
+        self.tx.prepare_cached("INSERT INTO harness_runner_run(session_ref,run_id,seq,record,summary)
              VALUES (?1,?2,COALESCE((SELECT seq FROM harness_runner_run WHERE session_ref=?1 AND run_id=?2),
                (SELECT COALESCE(MAX(seq),0)+1 FROM harness_runner_run WHERE session_ref=?1)),?3,?3)
              ON CONFLICT(session_ref,run_id) DO UPDATE SET
                record=CASE WHEN json_extract(record,'$.first_reply') IS NULL THEN excluded.record
                  ELSE json_set(excluded.record,'$.first_reply',json_extract(record,'$.first_reply')) END,
                summary=CASE WHEN json_extract(summary,'$.first_reply') IS NULL THEN excluded.summary
-                 ELSE json_set(excluded.summary,'$.first_reply',json_extract(summary,'$.first_reply')) END",
-            params![self.session_ref, id, raw],
+                 ELSE json_set(excluded.summary,'$.first_reply',json_extract(summary,'$.first_reply')) END")?.execute(params![self.session_ref, id, raw],
         )?;
         written(Kind::Run);
         if value["state"] != "pending" {
@@ -682,11 +678,9 @@ impl Tx<'_> {
             // Every run ending uses this write, including cancellation and host loss.
             // Retire the promotion marker with its successor, not during intake.
             if let Some(send_id) = value["send_id"].as_str().filter(|id| !id.is_empty()) {
-                let cleared = self.tx.execute(
-                    "UPDATE harness_runner_send SET record=json_remove(record,'$.ordered.pi_resume')
+                let cleared = self.tx.prepare_cached("UPDATE harness_runner_send SET record=json_remove(record,'$.ordered.pi_resume')
                      WHERE session_ref=?1 AND send_id=?2 AND json_extract(record,'$.run_id')=?3
-                       AND json_type(record,'$.ordered.pi_resume')='object'",
-                    params![self.session_ref, send_id, id],
+                       AND json_type(record,'$.ordered.pi_resume')='object'")?.execute(params![self.session_ref, send_id, id],
                 )?;
                 if cleared != 0 {
                     self.notice_sends.borrow_mut().insert(send_id.to_owned());
@@ -739,7 +733,7 @@ impl Tx<'_> {
         // A run that completes with no assistant row of its host's still names an answer,
         // as llm-runner §6 requires of every completed run: an empty assistant entry,
         // marked `runner_entry` so readers tell it from a model's own empty reply.
-        if newly_completed {
+        if newly_completed && !self.names_final_assistant(run)? {
             let session = self
                 .session::<crate::runner::SessionRecord>()?
                 .ok_or(rusqlite::Error::InvalidQuery)?;
@@ -859,10 +853,11 @@ impl Tx<'_> {
     }
 
     pub(crate) fn clear_live_message(&self, mid: &str) -> rusqlite::Result<()> {
-        self.tx.execute(
-            "DELETE FROM harness_runner_live_call WHERE session_ref=?1 AND native_mid=?2",
-            params![self.session_ref, mid],
-        )?;
+        self.tx
+            .prepare_cached(
+                "DELETE FROM harness_runner_live_call WHERE session_ref=?1 AND native_mid=?2",
+            )?
+            .execute(params![self.session_ref, mid])?;
         Ok(())
     }
 
@@ -1138,11 +1133,11 @@ impl Tx<'_> {
         call: &cortexkit_role_llm_runner::tool_calls::RunToolCall,
     ) -> rusqlite::Result<bool> {
         let position = call.position.unwrap_or(0);
-        let old=self.tx.query_row("SELECT slot,outcome FROM harness_runner_call WHERE session_ref=?1 AND run_id=?2 AND native_mid=?3 AND position=?4",params![self.session_ref,id,mid,position],|row| Ok((read_u64(row, 0)?,row.get::<_,String>(1)?))).optional()?;
+        let old=self.tx.prepare_cached("SELECT slot,outcome FROM harness_runner_call WHERE session_ref=?1 AND run_id=?2 AND native_mid=?3 AND position=?4")?.query_row(params![self.session_ref,id,mid,position],|row| Ok((read_u64(row, 0)?,row.get::<_,String>(1)?))).optional()?;
         if old.is_some() {
             decoded(Kind::Call);
         }
-        let slot=match &old { Some((slot,_)) => *slot, None => self.tx.query_row("SELECT COALESCE(MAX(slot)+1,0) FROM harness_runner_call WHERE session_ref=?1 AND run_id=?2",params![self.session_ref,id],|row| read_u64(row, 0))? };
+        let slot=match &old { Some((slot,_)) => *slot, None => self.tx.prepare_cached("SELECT COALESCE(MAX(slot)+1,0) FROM harness_runner_call WHERE session_ref=?1 AND run_id=?2")?.query_row(params![self.session_ref,id],|row| read_u64(row, 0))? };
         encoded(Kind::Call);
         let call_record = serde_json::to_value(call)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
@@ -1151,7 +1146,7 @@ impl Tx<'_> {
         } else {
             call_record
         };
-        self.tx.execute("INSERT INTO harness_runner_call(session_ref,run_id,slot,native_mid,position,tool_call_id,outcome,record) VALUES (?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(session_ref,run_id,slot) DO UPDATE SET native_mid=excluded.native_mid,position=excluded.position,tool_call_id=excluded.tool_call_id,outcome=excluded.outcome,record=excluded.record",params![self.session_ref,id,sql_i64(slot)?,mid,position,call.tool_call_id,call.outcome,encode(&call_record)?])?;
+        self.tx.prepare_cached("INSERT INTO harness_runner_call(session_ref,run_id,slot,native_mid,position,tool_call_id,outcome,record) VALUES (?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(session_ref,run_id,slot) DO UPDATE SET native_mid=excluded.native_mid,position=excluded.position,tool_call_id=excluded.tool_call_id,outcome=excluded.outcome,record=excluded.record")?.execute(params![self.session_ref,id,sql_i64(slot)?,mid,position,call.tool_call_id,call.outcome,encode(&call_record)?])?;
         written(Kind::Call);
         Ok(
             !matches!(call.outcome.as_str(), "pending" | "indeterminate")
@@ -1565,17 +1560,16 @@ impl Tx<'_> {
     }
     pub fn run_state<T: DeserializeOwned>(&self, id: &str) -> rusqlite::Result<Option<T>> {
         self.tx
-            .query_row(
+            .prepare_cached(
                 "SELECT summary FROM harness_runner_run WHERE session_ref=?1 AND run_id=?2",
-                params![self.session_ref, id],
-                |row| row.get::<_, String>(0),
-            )
+            )?
+            .query_row(params![self.session_ref, id], |row| row.get::<_, String>(0))
             .optional()?
             .map(|raw| parse(&raw, Kind::Run))
             .transpose()
     }
     pub fn mid_owner(&self, mid: &str) -> rusqlite::Result<Option<(String, Option<String>)>> {
-        self.tx.query_row("SELECT run_id,delivered_as FROM harness_runner_mid_owner WHERE session_ref=?1 AND mid=?2",params![self.session_ref,mid],|row| Ok((row.get(0)?,row.get(1)?))).optional()
+        self.tx.prepare_cached("SELECT run_id,delivered_as FROM harness_runner_mid_owner WHERE session_ref=?1 AND mid=?2")?.query_row(params![self.session_ref,mid],|row| Ok((row.get(0)?,row.get(1)?))).optional()
     }
 
     /// The promotion marker belonging to this run's own send, if still retained.
@@ -1724,11 +1718,9 @@ impl Tx<'_> {
     /// message it wrote. Until it is, a user message the host just stored may be that
     /// delivery's, so its sender isn't known yet (runner contract `message_senders`).
     pub(crate) fn delivery_awaiting_binding(&self) -> rusqlite::Result<bool> {
-        self.tx.query_row(
-            DELIVERY_AWAITING_BINDING,
-            params![self.session_ref],
-            |row| row.get(0),
-        )
+        self.tx
+            .prepare_cached(DELIVERY_AWAITING_BINDING)?
+            .query_row(params![self.session_ref], |row| row.get(0))
     }
     /// Where the plugin's window was last acknowledged: the newest host entry's id,
     /// ordinal, served digest and last part id, read from the index alone. It never

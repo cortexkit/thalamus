@@ -1,0 +1,33 @@
+{
+  "baseline": {
+    "accepted_generation": 0,
+    "applied_generation": 0,
+    "composition_digest": "d72f478c12a458e42b11b9361ce9e04e3a1aeac832e2e334a64c5aa62278a2e6",
+    "items": [
+      {
+        "item": "tools",
+        "item_digest": "catalog-prefrontal-core",
+        "provider": "prefrontal-core"
+      },
+      {
+        "item": "system_text",
+        "item_digest": "549b44d9a89cab3024a8e1a11c633e1b1de4894ec3c263dc81a09303bcb0d8b9",
+        "preflight_digest": "preflight-prefrontal-core",
+        "provider": "prefrontal-core"
+      }
+    ],
+    "rungs": {
+      "system_text": [
+        "immediately"
+      ],
+      "tools": [
+        "immediately"
+      ]
+    },
+    "tool_names": [
+      "echo",
+      "gone"
+    ]
+  },
+  "state": "ready"
+}

@@ -1,0 +1,30 @@
+{
+  "entry": {
+    "created_at": 1794557813120,
+    "host_parts": [
+      {
+        "host_code": "continued_after_output_limit",
+        "part": "text"
+      }
+    ],
+    "message": {
+      "id": "msg_1d3fb2180001uu17UBZdn2e46B",
+      "text": "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces.",
+      "time": {
+        "created": 1794557813120
+      },
+      "type": "synthetic"
+    },
+    "mid": "msg_1d3fb2180001uu17UBZdn2e46B",
+    "ordinal": 9,
+    "role": "user",
+    "time": {
+      "created": 1794557813120
+    },
+    "tool_calls": [],
+    "written_at": 1794557813120
+  },
+  "host": true,
+  "host_code": "continued_after_output_limit",
+  "part": 0
+}

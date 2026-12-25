@@ -1,0 +1,874 @@
+//! Chats come back by themselves after the store was restored from a backup.
+//!
+//! The restored store lists every chat, but the harnesses' own data are gone. A start that
+//! finds its store restored ([`super::restore_reported`]) writes down which streamed chats
+//! miss their data ([`prepare`]), before anything is served. From then on each of them is
+//! closed: reads and sends are refused, no run starts, nothing is recovered, and the producer
+//! leaves its stream alone ([`crate::agent_data::freeze::Returning`]). An ordinary start
+//! lists nothing: data that a person deleted by hand stay missing.
+//!
+//! One background task ([`Service`]) then takes one chat after the other, the one somebody
+//! asked for first and the most recently used before the others. It asks whether the chat may
+//! come back here (`Worker::may_return`) and rebuilds its data as the operator's restore
+//! does ([`super::restore::Restorer::bring_back`]). The list is durable, and a chat leaves it
+//! only when its data are there or nobody wants them any more, so a stop at any point goes on
+//! at the next start.
+
+use super::cursor::Cursor;
+use super::door::{Door, DoorError, Place, Transport};
+use super::restore::Restorer;
+use super::sources::Source;
+use crate::agent_data::freeze::{Frozen, Returning};
+use crate::runner::harness_move::state::{hold_at_source, is_left};
+use crate::runner::retention::Wanted;
+use crate::runner::store::session_parts::decode_record_row;
+use crate::runner::{Runner, SessionRecord};
+use cortexkit_store::SqliteStore;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+use tokio::sync::Notify;
+
+#[cfg(test)]
+mod tests;
+
+const SECOND: u64 = 1_000;
+/// The first pause after a try that failed, doubled after each further one.
+const FIRST_PAUSE: u64 = 60 * SECOND;
+const LONGEST_PAUSE: u64 = 6 * 60 * 60 * SECOND;
+/// The pause while something is away that comes back by itself: the network, a server.
+const AWAY: u64 = 30 * SECOND;
+/// The pause while the last holder's claim on the chat still runs, or a move goes on.
+const CLAIMED: u64 = 5 * 60 * SECOND;
+/// How often a chat that is in use elsewhere, or isn't backed up, is looked at again.
+const REST: u64 = 60 * 60 * SECOND;
+/// A chat that somebody asks for isn't tried more often than this.
+const HURRY: Duration = Duration::from_secs(30);
+
+const WAITING: &str = "waiting";
+/// An import into the harness was started and hasn't been checked yet.
+const IMPORTING: &str = "importing";
+const ELSEWHERE: &str = "elsewhere";
+const NOT_BACKED_UP: &str = "not_backed_up";
+
+/// A chat in use elsewhere that was deleted here keeps its row until the session's own rows
+/// are erased: it says that the stream isn't ours to discard. Nobody waits for it.
+const PARKED: i64 = i64::MAX;
+
+/// Codes that begin so come from the question where an agent lives.
+const RESIDENCE: &str = "residence_";
+/// The agent is on its way from one computer to another.
+const MOVING: &str = "residence_moving";
+
+fn sql(ms: u64) -> i64 {
+    i64::try_from(ms).unwrap_or(i64::MAX)
+}
+
+fn has_tables(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+         WHERE type='table' AND name='harness_runner_bring_back')",
+        [],
+        |row| row.get(0),
+    )
+}
+
+/// The store was restored: the next [`prepare`] looks for chats without their data.
+pub(crate) fn owe(conn: &Connection) -> rusqlite::Result<()> {
+    if has_tables(conn)? {
+        conn.execute(
+            "INSERT OR IGNORE INTO harness_runner_bring_back_owed(id) VALUES (1)",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+/// Before the runner opens: write down the chats without their data if the store is a
+/// `restored` one, now or at a start that stopped before it got this far. Answers whether
+/// chats are listed, from now or from an earlier start.
+pub fn prepare(store: &SqliteStore, restored: bool) -> Result<bool, crate::Error> {
+    if restored {
+        store.with_conn_fenced(|tx| owe(tx))?;
+    }
+    list(store)?;
+    Ok(!waiting(store)?.is_empty())
+}
+
+fn list(store: &SqliteStore) -> Result<(), crate::Error> {
+    let sessions: Option<Vec<(String, rusqlite::Result<SessionRecord>)>> =
+        store.with_read(|conn| {
+            let owed: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM harness_runner_bring_back_owed)",
+                [],
+                |row| row.get(0),
+            )?;
+            if !owed {
+                return Ok(None);
+            }
+            // The runner hasn't loaded the parts that records share yet, so each record is read
+            // together with its own.
+            conn.prepare("SELECT session_ref, record FROM harness_runner_session")?
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        decode_record_row(conn, row.get_ref(1)?.as_str()?),
+                    ))
+                })?
+                .collect::<rusqlite::Result<_>>()
+                .map(Some)
+        })?;
+    let Some(sessions) = sessions else {
+        return Ok(());
+    };
+    let mut databases = HashMap::new();
+    let mut missing = Vec::new();
+    for (session, record) in sessions {
+        let record = match record {
+            Ok(record) => record,
+            Err(error) => {
+                tracing::warn!(target: "agent_streams", %session, %error, "a restored session's record can't be read");
+                continue;
+            }
+        };
+        if record.released.is_some() || !super::backs_up(&record) {
+            continue;
+        }
+        let Some((source, _)) = record.content.as_ref().and_then(Source::of) else {
+            continue;
+        };
+        if present(&source, &mut databases) {
+            continue;
+        }
+        // Its newest record decides where a chat is: it may have gone to another computer
+        // or go on in another session.
+        let gone = store.with_read(|conn| {
+            Ok(crate::agent_data::cuts::is_closed(conn, &session)? || is_left(conn, &session)?)
+        })?;
+        if !gone {
+            missing.push((session, record.last_activity));
+        }
+    }
+    store.with_conn_fenced(|tx| {
+        // The rows that came with the store describe the computer it was copied from.
+        tx.execute("DELETE FROM harness_runner_bring_back", [])?;
+        crate::agent_data::cuts::forget_arrivals(tx, None)?;
+        for (session, used) in &missing {
+            tx.execute(
+                "INSERT INTO harness_runner_bring_back(session_ref, state, used_at_ms)
+                 VALUES (?1, ?2, ?3)",
+                params![session, WAITING, sql(*used)],
+            )?;
+        }
+        tx.execute("DELETE FROM harness_runner_bring_back_owed", [])?;
+        Ok(())
+    })?;
+    if !missing.is_empty() {
+        tracing::info!(target: "agent_streams", chats = missing.len(),
+            "the store was restored; chats without their data are brought back from the backup");
+    }
+    Ok(())
+}
+
+type Databases = HashMap<PathBuf, Option<crate::host_db::Reader>>;
+
+/// Whether the harness holds something for the chat, told from its files alone: no server
+/// runs yet at the start.
+fn present(source: &Source, databases: &mut Databases) -> bool {
+    match source {
+        Source::File { path } => path.exists(),
+        Source::Journal { file, .. } => file.exists(),
+        Source::Records {
+            database, native, ..
+        } => databases
+            .entry(database.clone())
+            .or_insert_with(|| crate::host_db::open_readonly(database).ok())
+            .as_ref()
+            .is_some_and(|reader| {
+                let held = reader.read(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM session_message WHERE session_id=?1)",
+                        [native],
+                        |row| row.get(0),
+                    )?)
+                });
+                held.unwrap_or(false)
+            }),
+    }
+}
+
+/// The listed chats, each with what its callers are told.
+pub(crate) fn waiting(store: &SqliteStore) -> Result<BTreeMap<String, Returning>, crate::Error> {
+    Ok(rows(store)?
+        .into_iter()
+        .map(|row| {
+            let why = match row.state.as_str() {
+                ELSEWHERE => Returning::Elsewhere(row.reason),
+                NOT_BACKED_UP => Returning::NotBackedUp,
+                _ => Returning::Restoring,
+            };
+            (row.session, why)
+        })
+        .collect())
+}
+
+/// Whether the session is in use on another computer, which now writes its stream.
+pub(crate) fn is_elsewhere(conn: &Connection, session: &str) -> rusqlite::Result<bool> {
+    Ok(has_tables(conn)?
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM harness_runner_bring_back
+             WHERE session_ref=?1 AND state=?2)",
+            params![session, ELSEWHERE],
+            |row| row.get(0),
+        )?)
+}
+
+/// Whether the chat waits here while another computer has it, so that a move may put its own
+/// copy in the place of the records here. Read in the caller's transaction, never from the
+/// gate's memory. A chat that is over, or that another move or a change of its harness holds,
+/// isn't one of these.
+pub(crate) fn waits_elsewhere(conn: &Connection, session: &str) -> rusqlite::Result<bool> {
+    let waits: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM harness_runner_bring_back b
+           JOIN harness_runner_session s USING(session_ref)
+         WHERE b.session_ref=?1 AND b.state=?2 AND b.due_at_ms<?3
+           AND json_extract(s.record,'$.released') IS NULL
+           AND json_extract(s.record,'$.expired_at') IS NULL
+           AND NOT EXISTS(SELECT 1 FROM runner_move_freeze WHERE session_ref=?1))",
+        params![session, ELSEWHERE, PARKED],
+        |row| row.get(0),
+    )?;
+    Ok(waits && !is_left(conn, session)? && hold_at_source(conn, session)?.is_none())
+}
+
+/// Whether an arriving move finds nothing here: the chat [`waits_elsewhere`], and its harness
+/// holds nothing of it where the record says.
+pub(crate) fn nothing_here(conn: &Connection, session: &str) -> rusqlite::Result<bool> {
+    if !waits_elsewhere(conn, session)? {
+        return Ok(false);
+    }
+    let record: String = conn.query_row(
+        "SELECT record FROM harness_runner_session WHERE session_ref=?1",
+        [session],
+        |row| row.get(0),
+    )?;
+    let record: SessionRecord = decode_record_row(conn, &record)?;
+    let source = record.content.as_ref().and_then(Source::of);
+    Ok(!source.is_some_and(|(source, _)| present(&source, &mut HashMap::new())))
+}
+
+/// Whether an import of the chat was started and never found whole.
+pub(crate) fn importing(store: &SqliteStore, session: &str) -> Result<bool, crate::Error> {
+    let state: Option<String> = store.with_read(|conn| {
+        conn.query_row(
+            "SELECT state FROM harness_runner_bring_back WHERE session_ref=?1",
+            [session],
+            |row| row.get(0),
+        )
+        .optional()
+    })?;
+    Ok(state.as_deref() == Some(IMPORTING))
+}
+
+pub(crate) fn begin_import(store: &SqliteStore, session: &str) -> Result<(), crate::Error> {
+    store.with_conn_fenced(|tx| {
+        tx.execute(
+            "UPDATE harness_runner_bring_back SET state=?2 WHERE session_ref=?1",
+            params![session, IMPORTING],
+        )
+    })?;
+    Ok(())
+}
+
+/// Take the chat from the list, and let its callers in. A chat that a move brings here stays
+/// on it: the move ends its wait.
+pub(crate) fn finish(
+    store: &SqliteStore,
+    runner: &Runner,
+    session: &str,
+) -> Result<(), crate::Error> {
+    let done = store.with_conn_fenced(|tx| {
+        if runner.is_arriving(session) {
+            return Ok(false);
+        }
+        tx.execute(
+            "DELETE FROM harness_runner_bring_back WHERE session_ref=?1",
+            [session],
+        )?;
+        Ok(true)
+    })?;
+    if done {
+        runner.returned(session);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Row {
+    session: String,
+    state: String,
+    used: u64,
+    attempts: u32,
+    due: u64,
+    code: Option<String>,
+    reason: Option<String>,
+}
+
+impl Row {
+    /// It isn't in use elsewhere, and the backup may hold it.
+    fn waits(&self) -> bool {
+        [WAITING, IMPORTING].contains(&self.state.as_str())
+    }
+}
+
+fn rows(store: &SqliteStore) -> Result<Vec<Row>, crate::Error> {
+    Ok(store.with_read(|conn| {
+        conn.prepare(
+            "SELECT session_ref, state, used_at_ms, attempts, due_at_ms, code, reason
+             FROM harness_runner_bring_back WHERE due_at_ms < ?1",
+        )?
+        .query_map([PARKED], |row| {
+            Ok(Row {
+                session: row.get(0)?,
+                state: row.get(1)?,
+                used: row.get::<_, i64>(2)?.max(0) as u64,
+                attempts: row.get(3)?,
+                due: row.get::<_, i64>(4)?.max(0) as u64,
+                code: row.get(5)?,
+                reason: row.get(6)?,
+            })
+        })?
+        .collect()
+    })?)
+}
+
+/// Where an agent's chat lives, as Agents and Projects knows it.
+#[async_trait::async_trait]
+pub trait Residence: Send + Sync {
+    /// `agent.session_residence` for `session` of this module.
+    async fn residence(&self, session: &str) -> Result<Value, DoorError>;
+
+    /// Give a notice whenever an agent may have come to this computer or left it.
+    async fn watch(&self, _changed: &Notify) -> Result<(), DoorError> {
+        std::future::pending().await
+    }
+}
+
+/// Whether a chat may come back on this computer now.
+#[derive(Debug)]
+enum Answer {
+    /// From one of these streams, the best one first.
+    Yes(Vec<Cursor>),
+    /// Ask again after so many milliseconds.
+    Later {
+        code: String,
+        reason: String,
+        after: u64,
+    },
+    Elsewhere {
+        code: &'static str,
+        name: Option<String>,
+    },
+    NotBackedUp,
+}
+
+fn later(code: &str, reason: impl Into<String>, after: u64) -> Answer {
+    Answer::Later {
+        code: code.into(),
+        reason: reason.into(),
+        after,
+    }
+}
+
+/// Whether the try only has to wait until something is there again.
+fn passes(code: &str) -> bool {
+    code.starts_with(RESIDENCE)
+        || [
+            "unavailable",
+            "busy",
+            "lease_acquiring",
+            "lease_unavailable",
+            "stream_claimed",
+            "opencode2_unavailable",
+            crate::agent_data::freeze::CODE,
+        ]
+        .contains(&code)
+}
+
+/// What health says about the listed chats.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Status {
+    /// Names each chat that couldn't be brought back, unless something is only away.
+    pub failed: Option<String>,
+    pub chats: Value,
+}
+
+pub struct Service {
+    task: tokio::task::JoinHandle<()>,
+    pub status: Arc<Mutex<Status>>,
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Service {
+    /// Start once the hosts run. The task ends when no chat is listed any more.
+    pub fn start(
+        store: Arc<SqliteStore>,
+        door: Arc<dyn Transport>,
+        residence: Arc<dyn Residence>,
+        restorer: Arc<Restorer>,
+        runner: &Arc<Runner>,
+    ) -> Self {
+        let worker = Worker::new(store, door, residence, restorer, runner);
+        let status = worker.status.clone();
+        let asked = runner.returning_wake();
+        Self {
+            task: tokio::spawn(async move {
+                tokio::select! {
+                    _ = worker.run(&asked) => {}
+                    _ = worker.watch() => {}
+                }
+            }),
+            status,
+        }
+    }
+}
+
+struct Worker {
+    store: Arc<SqliteStore>,
+    door: Door<dyn Transport>,
+    residence: Arc<dyn Residence>,
+    restorer: Arc<Restorer>,
+    runner: Weak<Runner>,
+    status: Arc<Mutex<Status>>,
+    /// When each chat was tried last in this run.
+    tried: Mutex<HashMap<String, tokio::time::Instant>>,
+    /// An agent may have come here since the last look.
+    moved: AtomicBool,
+    changed: Notify,
+}
+
+impl Worker {
+    fn new(
+        store: Arc<SqliteStore>,
+        door: Arc<dyn Transport>,
+        residence: Arc<dyn Residence>,
+        restorer: Arc<Restorer>,
+        runner: &Arc<Runner>,
+    ) -> Self {
+        Self {
+            store,
+            door: Door::new(door),
+            residence,
+            restorer,
+            runner: Arc::downgrade(runner),
+            status: Arc::default(),
+            tried: Mutex::default(),
+            moved: AtomicBool::new(false),
+            changed: Notify::new(),
+        }
+    }
+
+    async fn run(&self, asked: &Notify) {
+        loop {
+            let pause = match self.step().await {
+                Ok(Some(0)) => {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+                Ok(Some(pause)) => pause,
+                Ok(None) => return,
+                Err(error) => {
+                    tracing::warn!(target: "agent_streams", %error, "the chats to bring back can't be read");
+                    AWAY
+                }
+            };
+            tokio::select! {
+                _ = asked.notified() => {}
+                _ = self.changed.notified() => self.moved.store(true, Ordering::Relaxed),
+                _ = tokio::time::sleep(Duration::from_millis(pause)) => {}
+            }
+        }
+    }
+
+    /// Hear of agents that come to this computer, while a chat waits for that.
+    async fn watch(&self) {
+        loop {
+            let asks = |row: &Row| {
+                let code = row.code.as_deref();
+                code.is_some_and(|code| code.starts_with(RESIDENCE))
+            };
+            if rows(&self.store).is_ok_and(|rows| rows.iter().any(asks)) {
+                if let Err(error) = self.residence.watch(&self.changed).await {
+                    tracing::debug!(target: "agent_streams", %error, "the watch for agents that come here ended");
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(AWAY)).await;
+        }
+    }
+
+    /// Take the next chat. Answers how long to wait before another can be taken, `None` when
+    /// no chat is listed.
+    async fn step(&self) -> Result<Option<u64>, crate::Error> {
+        let Some(runner) = self.runner.upgrade() else {
+            return Ok(None);
+        };
+        if self.moved.swap(false, Ordering::Relaxed) {
+            self.store.with_conn_fenced(|tx| {
+                tx.execute(
+                    "UPDATE harness_runner_bring_back SET due_at_ms=0
+                     WHERE code GLOB ?1 AND due_at_ms < ?2",
+                    params![format!("{RESIDENCE}*"), PARKED],
+                )
+            })?;
+        }
+        let rows = rows(&self.store)?;
+        self.report(&rows);
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let now = runner.now();
+        let asked = runner.returning_asked();
+        let place = |row: &Row| asked.iter().position(|asked| *asked == row.session);
+        let next = rows
+            .iter()
+            .filter(|row| !runner.is_arriving(&row.session))
+            .filter(|row| row.due <= now || (place(row).is_some() && self.rested(&row.session)))
+            .min_by_key(|row| {
+                (
+                    place(row).unwrap_or(usize::MAX),
+                    std::cmp::Reverse(row.used),
+                )
+            });
+        let Some(row) = next else {
+            let due = rows
+                .iter()
+                .map(|row| match runner.is_arriving(&row.session) {
+                    // The move brings the data, or gives the chat back to this list.
+                    true => AWAY,
+                    false => row.due.saturating_sub(now),
+                })
+                .min();
+            let hurry = (!asked.is_empty()).then_some(HURRY.as_millis() as u64);
+            return Ok(due.into_iter().chain(hurry).min().map(|pause| pause.max(1)));
+        };
+        self.tried
+            .lock()
+            .unwrap()
+            .insert(row.session.clone(), tokio::time::Instant::now());
+        runner.returning_taken(&row.session);
+        self.visit(&runner, row, now).await?;
+        Ok(Some(0))
+    }
+
+    fn rested(&self, session: &str) -> bool {
+        let tried = self.tried.lock().unwrap();
+        tried.get(session).is_none_or(|at| at.elapsed() >= HURRY)
+    }
+
+    async fn visit(&self, runner: &Runner, row: &Row, now: u64) -> Result<(), crate::Error> {
+        let session = &row.session;
+        let Some(record) = runner.session(session).map_err(|why| why.message)? else {
+            return self.unwanted(runner, row);
+        };
+        match runner.still_wanted(session, &record) {
+            Wanted::Yes => {}
+            Wanted::AskAgain(at) => return self.put_off(runner, row, at.max(now + 1)),
+            Wanted::No => return self.unwanted(runner, row),
+        }
+        match runner.moves(session) {
+            None => {}
+            // It went to another computer, which its own record says.
+            Some(Frozen::Closed(_)) => return self.unwanted(runner, row),
+            // A move or a restore out of the archive goes on, and brings the data itself.
+            Some(_) => return self.put_off(runner, row, now + AWAY),
+        }
+        if self.store.with_read(|conn| is_left(conn, session))? {
+            return self.unwanted(runner, row);
+        }
+        if crate::agent_data::receive::handoff::fenced(&self.store, session, true)? {
+            return self.put_off(runner, row, now + AWAY);
+        }
+        let source = record.content.as_ref().and_then(Source::of);
+        let there = tokio::task::spawn_blocking(move || {
+            source.is_some_and(|(source, _)| present(&source, &mut HashMap::new()))
+        })
+        .await?;
+        if there && row.state != IMPORTING {
+            // Somebody else brought it back, or the start couldn't read its host's files.
+            return finish(&self.store, runner, session);
+        }
+        if row.state == NOT_BACKED_UP {
+            return self.put_off(runner, row, now + REST);
+        }
+        let mut next = row.clone();
+        let streams = match self.may_return(session, &record).await {
+            Answer::Yes(streams) => streams,
+            Answer::Later {
+                code,
+                reason,
+                after,
+            } => {
+                next.due = now + after;
+                if next.state == ELSEWHERE && code == MOVING {
+                    // Its agent is under way, perhaps to this computer. Until it is here the
+                    // chat is as much elsewhere as before, and the move must find it so.
+                    next.code = Some(code);
+                    return self.save(runner, &next).map(drop);
+                }
+                (next.code, next.reason) = (Some(code), Some(reason));
+                if next.state == ELSEWHERE {
+                    next.state = WAITING.into();
+                }
+                if self.save(runner, &next)? {
+                    runner.set_returning(session, Returning::Restoring);
+                }
+                return Ok(());
+            }
+            Answer::Elsewhere { code, name } => {
+                if row.state != ELSEWHERE {
+                    tracing::info!(target: "agent_streams", %session, computer = name.as_deref(),
+                        "a chat isn't brought back: it is in use on another computer");
+                }
+                next.state = ELSEWHERE.into();
+                next.due = now + REST;
+                (next.code, next.reason) = (Some(code.into()), name.clone());
+                if self.save(runner, &next)? {
+                    runner.set_returning(session, Returning::Elsewhere(name));
+                }
+                return Ok(());
+            }
+            Answer::NotBackedUp => return self.not_backed_up(runner, next, now),
+        };
+        // A move that brings the chat may have begun since the question was asked. Saved as one
+        // that is being brought back, the chat takes no move until the next answer.
+        if next.state == ELSEWHERE {
+            next.state = WAITING.into();
+            if !self.save(runner, &next)? {
+                return Ok(());
+            }
+        }
+        runner.set_returning(session, Returning::Restoring);
+        match self.restorer.bring_back(&streams).await {
+            Ok(()) => finish(&self.store, runner, session),
+            Err(refused) if refused.nothing_backed_up => self.not_backed_up(runner, next, now),
+            // A move that brings the chat has begun: its data are the ones that count.
+            Err(_) if runner.is_arriving(session) => Ok(()),
+            Err(refused) => {
+                // The import may have begun since the row was read.
+                if importing(&self.store, session)? {
+                    next.state = IMPORTING.into();
+                }
+                next.attempts = row.attempts.saturating_add(1);
+                next.due = now
+                    + if passes(&refused.code) {
+                        AWAY
+                    } else {
+                        FIRST_PAUSE
+                            .saturating_mul(1 << row.attempts.min(20))
+                            .min(LONGEST_PAUSE)
+                    };
+                tracing::warn!(target: "agent_streams", %session, code = %refused.code, why = %refused.message,
+                    pause_ms = next.due - now, "a chat couldn't be brought back from the backup yet");
+                (next.code, next.reason) = (Some(refused.code), Some(refused.message));
+                self.save(runner, &next).map(drop)
+            }
+        }
+    }
+
+    fn not_backed_up(&self, runner: &Runner, mut row: Row, now: u64) -> Result<(), crate::Error> {
+        tracing::warn!(target: "agent_streams", session = %row.session,
+            "a chat's data are missing, and the backup doesn't hold them");
+        row.state = NOT_BACKED_UP.into();
+        row.due = now + REST;
+        (row.code, row.reason) = (None, None);
+        if self.save(runner, &row)? {
+            runner.set_returning(&row.session, Returning::NotBackedUp);
+        }
+        Ok(())
+    }
+
+    /// The chat is over, so nothing is brought back.
+    fn unwanted(&self, runner: &Runner, row: &Row) -> Result<(), crate::Error> {
+        if row.state != ELSEWHERE {
+            return finish(&self.store, runner, &row.session);
+        }
+        let parked = self.store.with_conn_fenced(|tx| {
+            if runner.is_arriving(&row.session) {
+                return Ok(false);
+            }
+            tx.execute(
+                "UPDATE harness_runner_bring_back SET due_at_ms=?2 WHERE session_ref=?1",
+                params![row.session, PARKED],
+            )?;
+            Ok(true)
+        })?;
+        if parked {
+            runner.returned(&row.session);
+        }
+        Ok(())
+    }
+
+    fn put_off(&self, runner: &Runner, row: &Row, due: u64) -> Result<(), crate::Error> {
+        self.save(runner, &Row { due, ..row.clone() }).map(drop)
+    }
+
+    /// Answers whether the row was written. The row of a chat that a move brings here isn't:
+    /// what was read or asked about the chat before the move began no longer counts.
+    fn save(&self, runner: &Runner, row: &Row) -> Result<bool, crate::Error> {
+        Ok(self.store.with_conn_fenced(|tx| {
+            if runner.is_arriving(&row.session) {
+                return Ok(false);
+            }
+            tx.execute(
+                "UPDATE harness_runner_bring_back SET state=?2, attempts=?3, due_at_ms=?4,
+                 code=?5, reason=?6 WHERE session_ref=?1",
+                params![
+                    row.session,
+                    row.state,
+                    row.attempts,
+                    sql(row.due),
+                    row.code,
+                    row.reason
+                ],
+            )?;
+            Ok(true)
+        })?)
+    }
+
+    /// Whether the chat may come back on this computer now. The one place that decides it:
+    /// a chat that goes on elsewhere must never come back a second time.
+    ///
+    /// An agent's chat follows its agent. After a computer is lost, its agents still live
+    /// there until the person brings them over, and the chat waits for that. While an agent
+    /// moves, the move brings the chat. Then Engram says who writes the chat's stream.
+    async fn may_return(&self, session: &str, record: &SessionRecord) -> Answer {
+        match self.residence.residence(&record.session).await {
+            Ok(found) => match found["state"].as_str() {
+                Some("here" | "not_registered") => {}
+                Some("unclaimed") if found["epoch"].as_u64() == Some(0) => {}
+                Some("elsewhere") => {
+                    return Answer::Elsewhere {
+                        code: "residence_elsewhere",
+                        name: found["holder_name"].as_str().map(str::to_owned),
+                    }
+                }
+                Some("moving") => return later(MOVING, "the agent is being moved", CLAIMED),
+                _ => {
+                    return later(
+                        "residence_unknown",
+                        "it isn't known yet on which computer the agent lives",
+                        CLAIMED,
+                    )
+                }
+            },
+            // Without an answer only an agent's own chat has to wait.
+            Err(error) if super::is_agent_head(record) => {
+                return later("residence_unknown", error.to_string(), CLAIMED)
+            }
+            Err(_) => {}
+        }
+        let mut streams = match self.restorer.streams(session) {
+            Ok(streams) => streams,
+            Err(refused) => return later(&refused.code, refused.message, AWAY),
+        };
+        while let Some(stream) = streams.first() {
+            let status = match self.door.place(&stream.container).await {
+                Ok(status) => status,
+                Err(error) if error.is_unknown_operation() => {
+                    return self.probe(streams, super::is_agent_head(record)).await
+                }
+                Err(error) => return later("unavailable", error.to_string(), AWAY),
+            };
+            return match status.place {
+                Place::Free if status.in_use => later(
+                    "stream_claimed",
+                    "the computer that had the chat last still holds it",
+                    CLAIMED,
+                ),
+                Place::ThisComputer | Place::Free => Answer::Yes(streams),
+                Place::AnotherComputer | Place::MovedAway => Answer::Elsewhere {
+                    code: "stream_elsewhere",
+                    name: status.computer_name,
+                },
+                Place::None => {
+                    streams.remove(0);
+                    continue;
+                }
+                Place::Unavailable => later("unavailable", "the backup can't be reached", AWAY),
+            };
+        }
+        Answer::NotBackedUp
+    }
+
+    /// The same question to an Engram without `session.status`: an empty write at an offset
+    /// that no stream has. It writes nothing and takes nothing over. For a stream that this
+    /// computer doesn't hold, Engram can't tell this way whether the chat goes on elsewhere. An
+    /// agent's chat follows its agent then; any other waits for a newer Engram, so that it
+    /// never goes on in two places.
+    async fn probe(&self, streams: Vec<Cursor>, follows_agent: bool) -> Answer {
+        const NOWHERE: u64 = 9_007_199_254_740_991;
+        for stream in &streams {
+            match self.door.admit(&stream.container, NOWHERE, b"").await {
+                Ok(_) => {}
+                Err(error) => match error.code.as_str() {
+                    "offset_mismatch"
+                        if follows_agent
+                            || error
+                                .detail_u64("expectedOffset")
+                                .is_some_and(|end| end > 0) => {}
+                    "offset_mismatch" => return later(
+                        "backup_outdated",
+                        "Backup and Restore is too old to say whether the chat goes on elsewhere",
+                        REST,
+                    ),
+                    "container_handed_off" | "cut_pending_handoff" | "lease_held_elsewhere" => {
+                        return Answer::Elsewhere {
+                            code: "stream_elsewhere",
+                            name: None,
+                        }
+                    }
+                    _ => return later("unavailable", error.to_string(), AWAY),
+                },
+            }
+        }
+        Answer::Yes(streams)
+    }
+
+    fn report(&self, rows: &[Row]) {
+        let failed: Vec<String> = rows
+            .iter()
+            .filter(|row| row.waits())
+            .filter_map(|row| {
+                let code = row.code.as_deref().filter(|code| !passes(code))?;
+                let why = row.reason.as_deref().unwrap_or_default();
+                Some(format!("{} ({code}: {why})", row.session))
+            })
+            .collect();
+        let elsewhere: Vec<Value> = rows
+            .iter()
+            .filter(|row| row.state == ELSEWHERE)
+            .map(|row| json!({"session": row.session, "computer": row.reason}))
+            .collect();
+        let lost: Vec<&str> = rows
+            .iter()
+            .filter(|row| row.state == NOT_BACKED_UP)
+            .map(|row| row.session.as_str())
+            .collect();
+        let status = Status {
+            failed: (!failed.is_empty())
+                .then(|| format!("not back from the backup yet: {}", failed.join("; "))),
+            chats: json!({"waiting": rows.iter().filter(|row| row.waits()).count(),
+                "in_use_elsewhere": elsewhere, "not_backed_up": lost}),
+        };
+        *self.status.lock().unwrap_or_else(|p| p.into_inner()) = status;
+    }
+}

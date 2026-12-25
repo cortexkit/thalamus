@@ -1,0 +1,13 @@
+{
+  "code": "reply_too_large",
+  "message": "the message does not fit one transport frame",
+  "detail": {
+    "bytes": 4194453,
+    "limit": 4194304,
+    "subject": {
+      "kind": "message",
+      "ordinal": 11,
+      "session": "s1"
+    }
+  }
+}

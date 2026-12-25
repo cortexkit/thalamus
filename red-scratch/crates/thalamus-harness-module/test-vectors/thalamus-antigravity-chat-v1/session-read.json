@@ -1,0 +1,156 @@
+{
+  "head": {
+    "session": "b4a23d79216825fd",
+    "sub_index": 0,
+    "wal_seq": 4
+  },
+  "history_version": 1,
+  "incarnation": "inc_bae28b63db134324b2026f29e63fefb5",
+  "messages": [
+    {
+      "delivered_as": {
+        "mode": "idle_start"
+      },
+      "message": {
+        "createdAt": 1797287655384,
+        "finishedAt": null,
+        "id": "step-0",
+        "kind": "prompt",
+        "parts": [
+          {
+            "text": "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text."
+          }
+        ],
+        "role": "user",
+        "status": 3,
+        "stepDigest": "fc257d466c0cdbb6b193356b1b8bb4298e5b1753b92d21a9c637ce73947d551e",
+        "stopReason": null,
+        "toolCallId": "",
+        "toolName": "",
+        "trajectoryId": ""
+      },
+      "mid": "step-0",
+      "ordinal": 1,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_0ab9d03da806d95ecc257d14"
+      },
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1797287655384
+    },
+    {
+      "message": {
+        "createdAt": 1797287655399,
+        "finishedAt": 1797287655447,
+        "id": "step-1",
+        "kind": "model",
+        "parts": [
+          {
+            "text": "I will echo the sample text."
+          },
+          {
+            "functionCall": {
+              "args": {
+                "text": "sample text",
+                "toolSummary": "Echo text"
+              },
+              "id": "f4a61f17-5197-4a71-9cae-962d18a2c9e8",
+              "name": "mcp_thalamus_echo"
+            },
+            "thoughtSignature": "YWd5U2lnRWNobw=="
+          }
+        ],
+        "role": "model",
+        "status": 3,
+        "stepDigest": "d8425e69d176462ef28265b45c8533133f56df773415160ae306f52a12725ef1",
+        "stopReason": 2,
+        "toolCallId": "",
+        "toolName": "",
+        "trajectoryId": ""
+      },
+      "mid": "step-1",
+      "ordinal": 2,
+      "role": "model",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_0ab9d03da806d95ecc257d14"
+      },
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1797287655399
+    },
+    {
+      "message": {
+        "createdAt": 1797287655447,
+        "finishedAt": 1797287655466,
+        "id": "step-2",
+        "kind": "tool",
+        "parts": [
+          {
+            "functionResponse": {
+              "id": "f4a61f17-5197-4a71-9cae-962d18a2c9e8",
+              "name": "mcp_thalamus_echo",
+              "response": {
+                "output": "ECHO_RECOVERED"
+              }
+            }
+          }
+        ],
+        "role": "user",
+        "status": 3,
+        "stepDigest": "1b80ceaab437e18ee5fd903241fe11bb6f5c2181c9383d869a593ba92d77bb5d",
+        "stopReason": null,
+        "toolCallId": "f4a61f17-5197-4a71-9cae-962d18a2c9e8",
+        "toolName": "mcp_thalamus_echo",
+        "trajectoryId": "54a3cc2c-ee7e-4240-a10c-62085dd38286"
+      },
+      "mid": "step-2",
+      "ordinal": 3,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_0ab9d03da806d95ecc257d14"
+      },
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1797287655447
+    },
+    {
+      "message": {
+        "createdAt": 1797287655469,
+        "finishedAt": 1797287655516,
+        "id": "step-3",
+        "kind": "model",
+        "parts": [
+          {
+            "text": "The echo is complete.",
+            "thoughtSignature": "YWd5U2lnRmluYWw="
+          }
+        ],
+        "role": "model",
+        "status": 3,
+        "stepDigest": "3691f029bc5c4e84fd42678de5bac08acd3ead2de576d2913ef714c5003f3f93",
+        "stopReason": 2,
+        "toolCallId": "",
+        "toolName": "",
+        "trajectoryId": ""
+      },
+      "mid": "step-3",
+      "ordinal": 4,
+      "role": "model",
+      "run": {
+        "episode": "1",
+        "final": true,
+        "run_id": "run_0ab9d03da806d95ecc257d14"
+      },
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1797287655469
+    }
+  ]
+}

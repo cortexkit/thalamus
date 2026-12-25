@@ -1,0 +1,27 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_5b41e8255d1d4e35b5f68c61ae200f80",
+  "messages": [
+    {
+      "message": {
+        "content": [
+          {
+            "text": "AROUND_MESSAGE_REPLY_TWO",
+            "type": "text"
+          }
+        ],
+        "role": "assistant"
+      },
+      "mid": "msg_conformance_3",
+      "ordinal": 6,
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": true,
+        "run_id": "run_7529243c4e06391897119571"
+      },
+      "written_at": 1797280033249
+    }
+  ],
+  "older": "eyJzZXNzaW9uIjoiMjI2M2E2YWY1ZWMxZWFmNGQ2YjMyNTU1MjcwODBhOWUiLCJoaXN0b3J5X3ZlcnNpb24iOjAsImZvcndhcmQiOmZhbHNlLCJhdCI6NiwiYW5jaG9yIjp7Im9yZGluYWwiOjYsIm1pZCI6Im1zZ19jb25mb3JtYW5jZV8zIiwiZGlnZXN0IjoiZWJjNmEyNzg3YmVhYzg2NTE2OTBiZjY0ODJjMGJkODMxMTU4ODY4NDIxYzM0ZjcwMzk2NGE3ZGY1MjZmOGZiMCJ9fQ"
+}

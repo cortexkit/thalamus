@@ -1,0 +1,535 @@
+{
+  "schema": "claustrum-auth-providers/v1",
+  "version": "0.7.0",
+  "providers": [
+    {
+      "service": "cerebras",
+      "provider_ids": [
+        "cerebras"
+      ],
+      "credential_ids": [],
+      "api_key_only": false,
+      "origins": [
+        "https://api.cerebras.ai"
+      ],
+      "hosts": {
+        "opencode1": {
+          "provider": "cerebras",
+          "models": {
+            "refused_packages": []
+          }
+        },
+        "opencode2": {
+          "provider": "cerebras",
+          "models": {
+            "refused_packages": []
+          }
+        },
+        "pi": {
+          "provider": "cerebras",
+          "models": {
+            "api": "openai-completions"
+          }
+        }
+      }
+    },
+    {
+      "service": "cline-pass",
+      "provider_ids": [
+        "cline-pass"
+      ],
+      "credential_ids": [
+        "apikey:cline-pass"
+      ],
+      "api_key_only": false,
+      "origins": [
+        "https://api.cline.bot"
+      ],
+      "hosts": {
+        "opencode1": {
+          "provider": "cline-pass",
+          "models": {
+            "refused_packages": []
+          }
+        },
+        "opencode2": {
+          "provider": "cline-pass",
+          "models": {
+            "refused_packages": []
+          }
+        }
+      }
+    },
+    {
+      "service": "deepseek",
+      "provider_ids": [
+        "deepseek"
+      ],
+      "credential_ids": [],
+      "api_key_only": false,
+      "origins": [
+        "https://api.deepseek.com"
+      ],
+      "hosts": {
+        "opencode1": {
+          "provider": "deepseek",
+          "models": {
+            "refused_packages": []
+          }
+        },
+        "opencode2": {
+          "provider": "deepseek",
+          "models": {
+            "refused_packages": []
+          }
+        },
+        "pi": {
+          "provider": "deepseek",
+          "models": {
+            "api": "openai-completions"
+          }
+        }
+      }
+    },
+    {
+      "service": "fireworks",
+      "provider_ids": [
+        "fireworks-ai"
+      ],
+      "credential_ids": [],
+      "api_key_only": false,
+      "origins": [
+        "https://api.fireworks.ai",
+        "https://us.api.fireworks.ai"
+      ],
+      "hosts": {
+        "opencode1": {
+          "provider": "fireworks-ai",
+          "models": {
+            "refused_packages": []
+          }
+        },
+        "opencode2": {
+          "provider": "fireworks-ai",
+          "models": {
+            "refused_packages": []
+          }
+        },
+        "pi": {
+          "provider": "fireworks",
+          "models": {
+            "api": "openai-completions"
+          }
+        }
+      }
+    },
+    {
+      "service": "inception",
+      "provider_ids": [
+        "inception"
+      ],
+      "credential_ids": [],
+      "api_key_only": false,
+      "origins": [
+        "https://api.inceptionlabs.ai"
+      ],
+      "hosts": {
+        "opencode1": {
+          "provider": "inception",
+          "models": {
+            "refused_packages": []
+          }
+        },
+        "opencode2": {
+          "provider": "inception",
+          "models": {
+            "refused_packages": []
+          }
+        }
+      }
+    },
+    {
+      "service": "kimi-coding",
+      "provider_ids": [
+        "kimi-code-plan-global"
+      ],
+      "credential_ids": [],
+      "api_key_only": false,
+      "origins": [
+        "https://api.kimi.com",
+        "https://api.kimi.ai"
+      ],
+      "hosts": {
+        "opencode1": {
+          "provider": "kimi-code-plan-global",
+          "models": {
+            "refused_packages": []
+          }
+        },
+        "opencode2": {
+          "provider": "kimi-code-plan-global",
+          "models": {
+            "refused_packages": []
+          }
+        },
+        "pi": {
+          "provider": "kimi-coding",
+          "models": {
+            "api": "openai-completions"
+          }
+        }
+      }
+    },
+    {
+      "service": "minimax-coding-plan",
+      "provider_ids": [
+        "minimax-coding-plan"
+      ],
+      "credential_ids": [],
+      "api_key_only": false,
+      "origins": [
+        "https://api.minimax.io"
+      ],
+      "hosts": {
+        "opencode2": {
+          "provider": "minimax-coding-plan",
+          "models": {
+            "refused_packages": []
+          }
+        }
+      }
+    },
+    {
+      "service": "ollama-cloud",
+      "provider_ids": [
+        "ollama-cloud"
+      ],
+      "credential_ids": [],
+      "api_key_only": false,
+      "origins": [
+        "https://ollama.com"
+      ],
+      "hosts": {
+        "opencode1": {
+          "provider": "ollama-cloud",
+          "models": {
+            "refused_packages": []
+          }
+        },
+        "opencode2": {
+          "provider": "ollama-cloud",
+          "models": {
+            "refused_packages": []
+          }
+        }
+      }
+    },
+    {
+      "service": "openrouter",
+      "provider_ids": [
+        "openrouter"
+      ],
+      "credential_ids": [],
+      "api_key_only": false,
+      "origins": [
+        "https://openrouter.ai"
+      ],
+      "hosts": {
+        "opencode1": {
+          "provider": "openrouter",
+          "models": {
+            "refused_packages": []
+          }
+        },
+        "opencode2": {
+          "provider": "openrouter",
+          "models": {
+            "refused_packages": []
+          }
+        },
+        "pi": {
+          "provider": "openrouter",
+          "models": {
+            "api": "openai-completions"
+          }
+        }
+      }
+    },
+    {
+      "service": "synthetic",
+      "provider_ids": [
+        "synthetic"
+      ],
+      "credential_ids": [],
+      "api_key_only": false,
+      "origins": [
+        "https://api.synthetic.new"
+      ],
+      "hosts": {
+        "opencode1": {
+          "provider": "synthetic",
+          "models": {
+            "refused_packages": []
+          }
+        },
+        "opencode2": {
+          "provider": "synthetic",
+          "models": {
+            "refused_packages": []
+          }
+        }
+      }
+    },
+    {
+      "service": "typesafe",
+      "provider_ids": [
+        "typesafe"
+      ],
+      "credential_ids": [],
+      "api_key_only": false,
+      "origins": [
+        "https://api.typesafe.ai"
+      ],
+      "hosts": {
+        "opencode1": {
+          "provider": "typesafe",
+          "models": {
+            "refused_packages": []
+          }
+        },
+        "opencode2": {
+          "provider": "typesafe",
+          "models": {
+            "refused_packages": []
+          }
+        }
+      }
+    },
+    {
+      "service": "meta",
+      "provider_ids": [
+        "meta"
+      ],
+      "credential_ids": [],
+      "api_key_only": false,
+      "origins": [
+        "https://api.meta.ai"
+      ],
+      "hosts": {
+        "opencode1": {
+          "provider": "meta",
+          "models": {
+            "refused_packages": []
+          }
+        },
+        "opencode2": {
+          "provider": "meta",
+          "models": {
+            "refused_packages": []
+          }
+        },
+        "pi": {
+          "provider": "meta",
+          "models": {
+            "api": "openai-responses"
+          }
+        }
+      }
+    },
+    {
+      "service": "xai",
+      "provider_ids": [
+        "xai"
+      ],
+      "credential_ids": [],
+      "api_key_only": false,
+      "origins": [
+        "https://api.x.ai"
+      ],
+      "hosts": {
+        "opencode1": {
+          "provider": "xai",
+          "models": {
+            "refused_packages": []
+          }
+        },
+        "opencode2": {
+          "provider": "xai",
+          "models": {
+            "refused_packages": []
+          }
+        },
+        "pi": {
+          "provider": "xai",
+          "models": {
+            "api": "openai-responses"
+          }
+        }
+      }
+    },
+    {
+      "service": "opencode-go",
+      "provider_ids": [
+        "opencode-go"
+      ],
+      "credential_ids": [],
+      "api_key_only": false,
+      "origins": [
+        "https://opencode.ai"
+      ],
+      "hosts": {
+        "opencode1": {
+          "provider": "opencode-go",
+          "models": {
+            "refused_packages": [
+              "@ai-sdk/anthropic",
+              "@ai-sdk/google"
+            ]
+          }
+        },
+        "opencode2": {
+          "provider": "opencode-go",
+          "models": {
+            "refused_packages": [
+              "@ai-sdk/google"
+            ]
+          }
+        },
+        "pi": {
+          "provider": "opencode-go",
+          "models": {
+            "api": "openai-completions"
+          }
+        }
+      }
+    },
+    {
+      "service": "opencode-zen",
+      "provider_ids": [
+        "opencode"
+      ],
+      "credential_ids": [],
+      "api_key_only": false,
+      "origins": [
+        "https://opencode.ai"
+      ],
+      "hosts": {
+        "opencode1": {
+          "provider": "opencode",
+          "models": {
+            "refused_packages": [
+              "@ai-sdk/anthropic",
+              "@ai-sdk/google"
+            ]
+          }
+        },
+        "pi": {
+          "provider": "opencode",
+          "models": {
+            "api": "openai-responses"
+          }
+        }
+      }
+    },
+    {
+      "service": "google-platform",
+      "provider_ids": [
+        "google"
+      ],
+      "credential_ids": [],
+      "api_key_only": true,
+      "origins": [
+        "https://generativelanguage.googleapis.com"
+      ],
+      "hosts": {
+        "opencode1": {
+          "provider": "google-platform",
+          "models": {
+            "mirror_of": "google",
+            "skip_prefixes": [
+              "antigravity-",
+              "deep-research-"
+            ],
+            "refused_packages": []
+          }
+        },
+        "opencode2": {
+          "provider": "google-platform",
+          "models": {
+            "mirror_of": "google",
+            "skip_prefixes": [
+              "antigravity-",
+              "deep-research-"
+            ],
+            "refused_packages": []
+          }
+        },
+        "pi": {
+          "provider": "google-platform",
+          "models": {
+            "mirror_of": "google",
+            "skip_prefixes": [
+              "antigravity-",
+              "deep-research-"
+            ],
+            "api": "google-generative-ai"
+          }
+        }
+      }
+    },
+    {
+      "service": "openai-platform",
+      "provider_ids": [
+        "openai-platform"
+      ],
+      "credential_ids": [],
+      "api_key_only": true,
+      "origins": [
+        "https://api.openai.com"
+      ],
+      "hosts": {
+        "opencode2": {
+          "provider": "openai-platform",
+          "models": {
+            "mirror_of": "openai",
+            "refused_packages": []
+          }
+        },
+        "pi": {
+          "provider": "openai-platform",
+          "models": {
+            "mirror_of": "openai",
+            "api": "openai-responses"
+          }
+        }
+      }
+    },
+    {
+      "service": "anthropic-platform",
+      "provider_ids": [
+        "anthropic-platform"
+      ],
+      "credential_ids": [],
+      "api_key_only": true,
+      "origins": [
+        "https://api.anthropic.com"
+      ],
+      "hosts": {
+        "opencode2": {
+          "provider": "anthropic-platform",
+          "models": {
+            "mirror_of": "anthropic",
+            "refused_packages": []
+          }
+        },
+        "pi": {
+          "provider": "anthropic-platform",
+          "models": {
+            "mirror_of": "anthropic",
+            "api": "anthropic-messages"
+          }
+        }
+      }
+    }
+  ]
+}

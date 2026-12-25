@@ -1,0 +1,12 @@
+{
+  "source": "models.dev",
+  "next_page_token": "fixture-page-two",
+  "catalog_version": 42,
+  "resolved_at_ms": 1786532400000,
+  "models": {
+    "anthropic/claude-example": {"model.name": "Claude Example", "limit.context": 200000, "limit.input": null, "capability.preserved_reasoning": true}
+  },
+  "curated": [
+    {"model": "anthropic/claude-example", "auth_methods": ["oauth"], "source_ref": "fixture", "review_by_ms": 1786532500000}
+  ]
+}

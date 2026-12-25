@@ -1,0 +1,7 @@
+{
+ "type": "provider.quota",
+ "message": "The usage limit has been reached",
+ "response": {
+  "body": "{\"type\":\"error\",\"error\":{\"type\":\"usage_limit_reached\",\"message\":\"The usage limit has been reached\",\"plan_type\":\"promax\",\"resets_at\":1797653100,\"eligible_promo\":null,\"limit_window_minutes\":10080,\"resets_in_seconds\":319256},\"status_code\":429,\"headers\":{\"X-Codex-Active-Limit\":\"premium\",\"X-Codex-Plan-Type\":\"promax\",\"X-Codex-Primary-Used-Percent\":\"100\",\"X-Codex-Secondary-Used-Percent\":\"0\",\"X-Codex-Primary-Window-Minutes\":\"10080\",\"X-Codex-Primary-Over-Secondary-Limit-Percent\":\"0\",\"X-Codex-Secondary-Window-Minutes\":\"0\",\"X-Codex-Primary-Reset-After-Seconds\":\"319257\",\"X-Codex-Secondary-Reset-After-Seconds\":\"0\",\"X-Codex-Primary-Reset-At\":\"1797653101\",\"X-Codex-Secondary-Reset-At\":\"\",\"X-Codex-Credits-Has-Credits\":\"False\",\"X-Codex-Credits-Balance\":\"0\",\"X-Codex-Credits-Unlimited\":\"False\"}}"
+ }
+}

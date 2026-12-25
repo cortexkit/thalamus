@@ -1,0 +1,42 @@
+{
+  "result": {
+    "harnesses": [
+      {
+        "can_install": true,
+        "download_bytes": 4,
+        "harness": "claude-code",
+        "sign_ins": [
+          "oauth:anthropic"
+        ],
+        "state": "not_installed"
+      },
+      {
+        "can_install": true,
+        "harness": "antigravity",
+        "sign_ins": [
+          "antigravity:google"
+        ],
+        "state": "not_installed"
+      },
+      {
+        "can_install": true,
+        "download_bytes": 145000000,
+        "harness": "opencode",
+        "reason": "package \"@cortexkit/opencode-anthropic-auth\": downloaded artifact SHA-256 does not match the list",
+        "reason_code": "checksum_mismatch",
+        "received_bytes": 4608,
+        "sign_ins": [
+          "apikey:opencode-zen"
+        ],
+        "state": "failed",
+        "total_bytes": 145000000
+      },
+      {
+        "can_install": false,
+        "harness": "pi",
+        "sign_ins": [],
+        "state": "not_installed"
+      }
+    ]
+  }
+}

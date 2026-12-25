@@ -1,0 +1,39 @@
+{
+  "head": {
+    "session": "6d3765af3186509a",
+    "sub_index": 0,
+    "wal_seq": 11
+  },
+  "history_version": 0,
+  "incarnation": "inc_6009f682e88d4945b8a80b2aff9bb7b6",
+  "messages": [
+    {
+      "delivered_as": {
+        "mode": "idle_start"
+      },
+      "message": {
+        "content": "[[script:attest-call]] a relayed agent notice",
+        "role": "user"
+      },
+      "mid": "426eebe18e10df3840266c63208552a09c9b7a3846fab10b4fd33ad54c10e3de",
+      "notice": true,
+      "ordinal": 4,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_2686c3b6e743827b2d0dcac3"
+      },
+      "send_id": "agent-notice",
+      "sender": "prefrontal-core",
+      "speaks_for": {
+        "agent_id": "agent-a",
+        "name": "Ada"
+      },
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1794878185749
+    }
+  ],
+  "next_from_ordinal": 5
+}

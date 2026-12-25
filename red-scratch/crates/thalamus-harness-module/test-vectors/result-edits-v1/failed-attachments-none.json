@@ -1,0 +1,21 @@
+{
+  "name": "failed-attachments-none",
+  "stored": {
+    "status": "error",
+    "content": "first"
+  },
+  "edits": [
+    {
+      "field": "attachments",
+      "value": []
+    }
+  ],
+  "rendered": {
+    "content": [
+      {
+        "type": "text",
+        "text": "first"
+      }
+    ]
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "result": {
+    "harnesses": [
+      {
+        "harness": "claude-code",
+        "label": "known_broken",
+        "path": "/fixture/bin/claude.exe",
+        "received_bytes": 0,
+        "source": "person",
+        "state": "installing",
+        "update_available": true,
+        "version": "2.1.9"
+      },
+      {
+        "harness": "antigravity",
+        "state": "not_installed"
+      },
+      {
+        "harness": "opencode",
+        "state": "not_installed"
+      },
+      {
+        "harness": "pi",
+        "state": "not_installed"
+      }
+    ]
+  }
+}

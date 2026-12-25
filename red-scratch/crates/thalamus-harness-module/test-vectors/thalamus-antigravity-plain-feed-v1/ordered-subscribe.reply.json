@@ -1,0 +1,7 @@
+{
+  "code": "invalid_params",
+  "detail": {
+    "field": "block_order"
+  },
+  "message": "invalid or unsupported parameter block_order"
+}

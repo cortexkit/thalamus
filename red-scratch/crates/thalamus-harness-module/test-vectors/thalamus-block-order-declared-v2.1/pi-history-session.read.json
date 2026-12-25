@@ -1,0 +1,212 @@
+{
+  "head": {
+    "session": "421c04e85b841593",
+    "sub_index": 0,
+    "wal_seq": 8
+  },
+  "history_version": 0,
+  "incarnation": "inc_d17c928531a546f5b7bc35205f929ebc",
+  "messages": [
+    {
+      "completed_at": 1797315076378,
+      "created_at": 1797315076355,
+      "digest": "6aebd6b71787ce5a380c744a463343e3c5d079f226057e01afb328a97e91d272",
+      "message": {
+        "id": "e6600c2a",
+        "message": {
+          "api": "openai-completions",
+          "content": [
+            {
+              "text": "Reply from moved history.",
+              "type": "text"
+            }
+          ],
+          "durationMs": 22,
+          "model": "script-2",
+          "provider": "conformance",
+          "rawStopReason": "stop",
+          "responseId": "conformance",
+          "role": "assistant",
+          "stopReason": "stop",
+          "thinkingLevel": "off",
+          "timestamp": 1797315076355,
+          "usage": {
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "cost": {
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "input": 0,
+              "output": 0,
+              "total": 0
+            },
+            "input": 0,
+            "output": 0,
+            "totalTokens": 0
+          }
+        },
+        "parentId": "6d975c36",
+        "timestamp": "2026-12-15T06:11:16.378Z",
+        "type": "message"
+      },
+      "mid": "e6600c2a",
+      "ordinal": 3,
+      "part_digests": [
+        {
+          "digest": "7b51ee8d0b4bafd3c9bb660e0c0359e65ff27ba2886a043867b238cbb5ebecad",
+          "part": "0"
+        }
+      ],
+      "role": "assistant",
+      "time": {
+        "created": 1797315076378
+      },
+      "tool_calls": [],
+      "written_at": 1797315076378
+    },
+    {
+      "created_at": 1797315096712,
+      "digest": "63eaf2a399b876556a27e404424a4bfdcc2d1e3ad547af28fce33060851d51df",
+      "message": {
+        "id": "9305ef32",
+        "message": {
+          "content": "",
+          "role": "system",
+          "sections": {
+            "cwd": "<cwd>\n/tmp/bounded-kit.3VaHE7/scratch/run-nhHbdC/suite/main/project\n</cwd>"
+          },
+          "timestamp": 1797315096712
+        },
+        "parentId": "4d203dcf",
+        "timestamp": "2026-12-15T06:11:36.715Z",
+        "type": "message"
+      },
+      "mid": "9305ef32",
+      "ordinal": 4,
+      "part_digests": [
+        {
+          "digest": "12ae32cb1ec02d01eda3581b127c1fee3b0dc53572ed6baf239721a03d82e126",
+          "part": "0"
+        }
+      ],
+      "role": "system",
+      "time": {
+        "created": 1797315096715
+      },
+      "tool_calls": [],
+      "written_at": 1797315096715
+    },
+    {
+      "created_at": 1797315096711,
+      "delivered_as": {
+        "mode": "idle_start"
+      },
+      "digest": "37b2828316d7a43916e690dc2c49ec8d8de59f5eb073022f92ca067fd2988dea",
+      "message": {
+        "id": "f65b9091",
+        "message": {
+          "content": [
+            {
+              "text": "Write a new reply.",
+              "type": "text"
+            }
+          ],
+          "role": "user",
+          "timestamp": 1797315096711
+        },
+        "parentId": "9305ef32",
+        "timestamp": "2026-12-15T06:11:36.716Z",
+        "type": "message"
+      },
+      "mid": "f65b9091",
+      "ordinal": 5,
+      "part_digests": [
+        {
+          "digest": "64d9a55d2f0e8255b7c6bbde7627b944d2afbeee86507d75834692c013f60871",
+          "part": "0"
+        }
+      ],
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_3ae3763b94f99ca62fb8f2ee"
+      },
+      "send_id": "live",
+      "sender": "conformance-owner",
+      "time": {
+        "created": 1797315096716
+      },
+      "tool_calls": [],
+      "written_at": 1797315096716
+    },
+    {
+      "completed_at": 1797315096815,
+      "created_at": 1797315096784,
+      "digest": "bed6f1fbe10955919767a205290142cb30ce2ad12c996e850033f587680afef4",
+      "message": {
+        "id": "42c20702",
+        "message": {
+          "api": "openai-completions",
+          "content": [
+            {
+              "text": "Reply from the live turn.",
+              "type": "text"
+            }
+          ],
+          "durationMs": 29,
+          "model": "script-2",
+          "provider": "conformance",
+          "rawStopReason": "stop",
+          "responseId": "conformance",
+          "role": "assistant",
+          "stopReason": "stop",
+          "thinkingLevel": "off",
+          "timestamp": 1797315096784,
+          "usage": {
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "cost": {
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "input": 0,
+              "output": 0,
+              "total": 0
+            },
+            "input": 0,
+            "output": 0,
+            "totalTokens": 0
+          }
+        },
+        "parentId": "f65b9091",
+        "timestamp": "2026-12-15T06:11:36.815Z",
+        "type": "message"
+      },
+      "mid": "42c20702",
+      "ordinal": 6,
+      "part_digests": [
+        {
+          "digest": "58aa195d3cc442d35c911b7fce3bb4e50d0b67d533e35660a00bcf9632c63359",
+          "part": "0"
+        }
+      ],
+      "part_orders": [
+        {
+          "order": 0,
+          "part": "0"
+        }
+      ],
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": true,
+        "run_id": "run_3ae3763b94f99ca62fb8f2ee"
+      },
+      "time": {
+        "created": 1797315096815
+      },
+      "tool_calls": [],
+      "written_at": 1797315096815
+    }
+  ]
+}

@@ -14,6 +14,7 @@ mod ordered_tests;
 #[cfg(test)]
 mod run_start_tests;
 mod withdrawn;
+pub(super) use ordered::WindowRows;
 use ordered::{Ordered, PartKey};
 
 /// Emit the two measured controls from a real-host test, without run-specific IDs or arguments.
@@ -1652,8 +1653,16 @@ pub(super) fn record_stored_opencode2(
     if tx.source_retired(mid)? {
         return Ok(());
     }
-    // A reply whose text streamed live already started then (`opencode2::driver`).
-    let (_, mut state) = tx.transport()?;
+    // A reply whose text streamed live already started then (`opencode2::driver`). A
+    // message of a history the runner takes in has nothing recorded, and then the state,
+    // which grows with the replies stored before it, is neither copied nor written.
+    let (_, state) = tx.transport_shared()?;
+    let mut state = if state["canonical_controls"][mid].is_null() && !call_times::any_waits(&state)
+    {
+        json!({})
+    } else {
+        std::rc::Rc::unwrap_or_clone(state)
+    };
     let live = state["canonical_controls"]
         .as_object_mut()
         .and_then(|controls| controls.remove(mid));
@@ -2302,7 +2311,7 @@ fn sender_settled(tx: &mut store::Tx<'_>, mid: &str) -> rusqlite::Result<bool> {
 /// right after a run's start. A user message's start stays held while a delivery handed to
 /// the host is still waiting to be matched to the message it wrote.
 pub(super) fn release_held_starts(tx: &mut store::Tx<'_>) -> rusqlite::Result<bool> {
-    let (_, mut state) = tx.transport()?;
+    let (_, state) = tx.transport_shared()?;
     let held: Vec<String> = state["canonical_controls"]
         .as_object()
         .map(|controls| {
@@ -2313,6 +2322,10 @@ pub(super) fn release_held_starts(tx: &mut store::Tx<'_>) -> rusqlite::Result<bo
                 .collect()
         })
         .unwrap_or_default();
+    if held.is_empty() {
+        return Ok(false);
+    }
+    let mut state = std::rc::Rc::unwrap_or_clone(state);
     let mut changed = false;
     for mid in held {
         let after_run = state["canonical_controls"][&mid]["held"]["after_run"]
@@ -3665,7 +3678,15 @@ pub(super) fn record_run_end(tx: &mut store::Tx<'_>, endings: &[Value]) -> rusql
     if endings.is_empty() {
         return Ok(());
     }
-    let (_, mut state) = tx.transport()?;
+    // A write that takes a history in can end hundreds of runs, none with anything live.
+    let (_, state) = tx.transport_shared()?;
+    let live = ["canonical_controls", ANTHROPIC_CALLS, DISPLAY_ACTIVE]
+        .iter()
+        .any(|member| state.get(member).is_some());
+    if !live && !call_times::any_waits(&state) {
+        return Ok(());
+    }
+    let mut state = std::rc::Rc::unwrap_or_clone(state);
     let mut changed = false;
     for ending in endings {
         let Some(run) = ending["run_id"].as_str() else {

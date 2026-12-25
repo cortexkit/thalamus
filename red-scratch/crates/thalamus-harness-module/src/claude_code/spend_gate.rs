@@ -1,0 +1,27 @@
+//! Pre-send spend checks for Claude Code main-thread requests.
+use crate::runner::Runner;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+/// Hash the incoming request's `messages` array, before rendering or injecting anything.
+/// Account selection and the spend check must use the same digest.
+pub fn messages_digest(messages: &Value) -> String {
+    let bytes = serde_json::to_vec(messages).expect("JSON messages serialize");
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+pub use crate::runner::spend_check::Answer;
+
+/// Check the request after lease selection, including on refusal with no credential. `run_id`
+/// is the run captured before selection, not the live run looked up anew on refusal.
+pub async fn spend_gate(
+    runner: &Runner,
+    session: &str,
+    run_id: &str,
+    messages_digest: &str,
+    credential_id: Option<&str>,
+) -> Answer {
+    runner
+        .check_claude_spend(session, run_id, messages_digest, credential_id)
+        .await
+}

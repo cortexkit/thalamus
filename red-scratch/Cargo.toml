@@ -1,0 +1,208 @@
+[workspace]
+resolver = "2"
+members = ["crates/thalamus-harness", "crates/thalamus-harness-archive", "crates/thalamus-host-supervisor", "crates/thalamus-harness-module", "crates/thalamus-harness-opencode", "crates/thalamus-harness-pi", "crates/thalamus-harness-runner", "crates/thalamus-harness-support", "crates/thalamus-high-water", "crates/thalamus-holder"]
+
+# This workspace builds `ck-thalamus-harness`, the CortexKit runner for OpenCode 2, Pi and Claude Code.
+#
+# Wire contract crates are the subc releases on crates.io, taken from the crate that
+# defines each symbol rather than from the daemon library that re-exports it.
+# Panic behaviour is stated rather than inherited, because containment depends on it.
+#
+# Every connection is served in its own task, so unwinding confines a panic to the
+# request that caused it: that task dies, and every other in-flight request continues.
+# Aborting would turn each one into an outage of every hosted session at once.
+#
+# These are the same values cargo uses by default. They are written down because the
+# alternative is a plausible-looking build-tuning change -- aborting produces smaller,
+# marginally faster binaries -- that would silently convert a contained failure into a
+# module-wide one, with no test able to observe the difference.
+[profile.release]
+panic = "unwind"
+
+[profile.dev]
+panic = "unwind"
+# No debug info in development and test builds. The Linux build servers keep each
+# worktree's `target/` on a 96 GiB disk and delete its incremental state when a job starts
+# with the disk over about 62 GiB, so one small build shape keeps every job warm. Panics
+# still report their file and line; only backtraces lose line numbers.
+debug = 0
+
+# Large unit-test fixtures spend most of their time in hashing, JSON and SQLite.
+# Optimise dependencies without slowing rebuilds of the workspace crates we edit.
+[profile.dev.package."*"]
+opt-level = 2
+
+# Compatibility checks hash complete host binaries while debug hooks remain enabled.
+# Keep SHA-256 at shipping optimization in development and inherited test builds.
+[profile.dev.package.sha2]
+opt-level = 3
+
+[workspace.package]
+license = "MIT"
+repository = "https://github.com/cortexkit/thalamus"
+
+[workspace.dependencies]
+# Sibling contract crates are git-rev dependencies pinned to a specific pushed
+# commit, not local relative paths. Relative `../sibling` paths only resolve when
+# the siblings sit adjacent to this repo, so they break in an isolated worktree. A git rev
+# fetches the whole sibling workspace and resolves its internal path deps inside the
+# fetched tree, so it is reproducible from any location.
+#
+# The subc wire group comes from crates.io and shares one protocol line across
+# the workspace. Two lines link incompatible copies of the wire types; two copies
+# of subc-os also split its cached launch nonce, whose pipe can be read only once
+# per process. probes/no_duplicate_subc.py refuses duplicate subc package versions.
+#
+# Take the versions as a set. subc-client-rs states which subc-protocol it speaks,
+# so moving one without the others either fails to resolve or splits the types.
+# The newest release of each that agree is what belongs here.
+#
+# The daemon the integration tests run against is a separate fact, recorded in
+# `[workspace.metadata.subc-test-daemon]` below: a subconscious commit on the
+# production daemon line, which may be newer than these releases, as production is.
+#
+# A git rev (the `broca-owner-only` pin in the module and high-water crates, and that
+# daemon commit) is only as
+# durable as the upstream history containing it. If that history is rewritten, the
+# old commit stops being reachable from any branch and a fresh clone no longer
+# carries it. The failure is cold-build only: machines that already fetched the
+# object keep building, so local work and warm CI stay green while anyone cloning
+# for the first time cannot build at all. `probes/pin_reachability.py` checks this
+# from a fresh clone. When re-pinning after such a rewrite, compare the `crates/`
+# tree hash at the old and new revs rather than the full tree, since the consumed
+# code can be identical while docs differ.
+#
+subc-protocol = "=0.40.1"
+subc-transport = "=0.20.0"
+subc-client-rs = "=0.50.4"
+subc-config = "=0.2.3"
+subc-jsonc = "=0.1.5"
+subc-os = "=0.1.62"
+cortexkit-role-tool-provider = "=0.15.42"
+cortexkit-role-step-transform-provider = "=0.6.0"
+cortexkit-role-agent-data = "0.4.2"
+# The Claude Code gateway uses this protocol to serve history reads with message tags
+# it assigns.
+cortexkit-role-llm-runner = "=0.10.73"
+cortexkit-role-budget = "=0.1.11"
+fusiform-protocol = "=0.110.0"
+# The daemon's own project-root canonicalization: the spelling every route bind presents.
+cortexkit-paths = "=0.1.3"
+# The host step keys Astrocyte records (`pi_step_ref`, `claude_code_step_ref`). Step
+# hints carry these as `harness_step_ref`, so live and recorded rows join; both sides
+# must derive the keys with the same release.
+cortexkit-usage-steps = "=0.2.11"
+
+cortexkit-anthropic-policy = "=0.1.5"
+cortexkit-length-refusal = "=0.1.0"
+cortexkit-claustrum-client = "=0.22.0"
+
+# The compaction wire contract and the library that renders replacement history views.
+cortexkit-role-compaction = "=0.5.6"
+cortexkit-tokens = "=0.2.1"
+cortexkit-compaction-view = "=0.7.0"
+
+# Managed storage crates share a crates.io source so the daemon's HELLO_ACK
+# descriptor and the leased store opener use the same StorageDescriptor type.
+# cortexkit-store makes the store directory and its files owner-only, including existing
+# roots. From cortexkit-store 0.2.4 and cortexkit-lease 0.1.2 that holds on Windows too
+# (an owner-only DACL); earlier releases left Windows files with the parent's access.
+# From 0.3.0 a writer open records the database's owner (module id and storage
+# namespace) inside the file and refuses any other owner, so one database can't be
+# opened by two writers under different namespaces, through a link or otherwise.
+# From 0.3.1 a clean close checkpoints the write-ahead log into the database file, so a
+# stopped module leaves only store.db, and a restore that renames a copy over it can't
+# have a stale log replayed on top.
+# From 0.4.1 `SqliteStore::remove` is a fenced write: a superseded writer is refused
+# before its removal reaches the journal, and the erase runs in the same fenced
+# transaction. The harness module's journaled removals rely on that and add no fence
+# check of their own, so this must not go back to 0.4.0.
+# From 0.4.2 `read_schema_versions` reads each namespace's recorded version through a
+# read-only open, with no lease, epoch, migration or journal replay. A start's
+# compatibility preflight uses it before it takes the store lease, so a refused start
+# changes nothing in the store.
+# From 0.5.0 the bundled SQLite includes the WAL-reset fix.
+cortexkit-store = "=0.5.4"
+cortexkit-store-types = "0.2.4"
+
+# Fleet log format from crates.io. Disabling default features drops the optional
+# cortexkit-store-types dependency and its data-directory helper; the module
+# already resolves its own data directory from the daemon's descriptor.
+# 0.3.5 makes log directories and files owner-only on Windows as well as Unix.
+cortexkit-log = { version = "0.3.8", default-features = false }
+# The emission API. cortexkit-log installs the subscriber; call sites use `tracing`
+# directly, so it is a direct dependency here rather than a re-export.
+tracing = "0.1"
+
+# Message-identity hashing and the SQLite backend cortexkit-store uses (bundled,
+# version-aligned with commons).
+sha2 = "0.10"
+rusqlite = { version = "0.43", features = ["bundled"] }
+rand = "0.8"
+tempfile = "3"
+libc = "0.2"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "fs"] }
+async-trait = "0.1"
+
+# HTTP stack for the proxy listener + upstream forwarding. hyper (not a higher-
+# level framework): the proxy must be byte-honest — raw body bytes in, raw body
+# bytes out, streaming SSE passthrough without buffering — which wants the
+# low-level request/response surface, not a router's abstractions.
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "client-legacy", "http1"] }
+http-body-util = "0.1"
+bytes = "1"
+# The interface through which hyper takes our own connector, in the version hyper-util uses.
+tower-service = "0.3"
+# Upstream TLS prefers hybrid X25519MLKEM768 key exchange. cortexkit-tls checks certificates,
+# with the computer's own list where the built-in one doesn't know an issuer, and connects
+# through the computer's proxy.
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "tls12"] }
+cortexkit-tls = { version = "=0.1.3", features = ["tokio"] }
+# Lets a test's plain stand-in server answer under a public name over TLS.
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
+# Makes the certificates of the tests that connect to a server nobody should trust.
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum"] }
+
+# The subc daemon the real-daemon integration tests build and run (`ck-subc`). Cargo
+# ignores this table; it exists so the fact has one written home. It tracks the
+# production daemon line: production runs this module's subc crates against a daemon
+# that is usually newer than them, so the tests run against the same pairing. That
+# makes the daemon at this commit required to be at least as new as every subc crate
+# Cargo.lock links, never older. Two other places hold the same commit and must move
+# with it: the sibling checkout in `.github/workflows/ci.yml` and any local checkout
+# named by `THALAMUS_SUBCONSCIOUS_ROOT`. `probes/pin_reachability.py` refuses a tree
+# where the workflow disagrees with this table, or where the daemon source at this
+# commit lacks a linked subc crate or declares an older version of it than Cargo.lock.
+#
+# The daemon at this commit is subc-daemon 0.64.18. Since 0.41.0 it carries a module's
+# containment (its process group and the hosted processes in it)
+# across a restart when `subc.jsonc` sets `carry_containment` for it, and sends
+# `module.draining {reason, deadline_ms}` before every stop. The module's own
+# `carry_containment` setting (`crates/thalamus-harness-module/src/drain.rs`) mirrors
+# that daemon setting, so the tests need a daemon at least this new. Since 0.54.3 an
+# in-place upgrade also resumes a module that carries its containment without a cgroup,
+# as every macOS module does; the in-place upgrade test with carry on needs that.
+# Since 0.56.23, opt-in modules receive `daemon_shutdown` instead of `restart` at
+# a daemon-wide cut inside a declared shutdown window. Since 0.57.6, v2 modules can
+# settle tool calls before the daemon closes forwarding admission.
+# 0.59.4 applies the safety level to operator.confirm on direct routes.
+# `subc-daemon` below records the version beside the commit; move both together. The
+# daemon's `place-module.sh --terminal` stops a module and everything in
+# its containment before it places a new build: the way a rollback to a build from
+# before the containment change is placed.
+[workspace.metadata.subc-test-daemon]
+repository = "cortexkit/subconscious"
+rev = "e94cd97aefcee9f05c7c2b8e742baf69a0a9403c"
+subc-daemon = "0.64.18"
+
+# The production build this line's first card (a staged executable/configuration
+# deployment) rolls back to. Update when production moves; the ancestry boundary,
+# not this rollback target, identifies holder-era builds.
+[workspace.metadata.restart-survival]
+pre-slice-2-rev = "482e64a6b16cedc3120891c1488f12bb3c02a458"
+slice-2-first-rev = "7d5228391fb1f8df2e42f01768b0fe2c23bf10f4"

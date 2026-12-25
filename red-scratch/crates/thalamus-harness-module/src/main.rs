@@ -1,0 +1,140 @@
+#![forbid(unsafe_code)]
+
+use thalamus_harness_module::{
+    cli::{parse, Command},
+    wire, Error,
+};
+
+fn help_text() -> String {
+    thalamus_harness_module::cli::top_usage()
+}
+
+fn main() -> std::process::ExitCode {
+    use std::process::Termination;
+
+    let args = thalamus_harness_module::cli::arguments(std::env::args_os());
+    if args.first().is_some_and(|arg| arg == "doctor") {
+        return thalamus_harness_module::doctor::run(&args[1..]);
+    }
+    run(args.into_iter()).report()
+}
+
+fn run(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), Error> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let started = std::time::Instant::now();
+    if let Some(code) = thalamus_harness_module::supervisor_entry() {
+        std::process::exit(code);
+    }
+    if let Some(code) = thalamus_harness_module::holder_launch::holder_entry() {
+        std::process::exit(code);
+    }
+    // Parse the entire argument list before even creating the runtime: an unknown
+    // flag must not consume the inherited nonce or touch the daemon's files.
+    match parse(args)? {
+        Command::Version => println!("{}", thalamus_harness_module::cli::version()),
+        Command::MigrationChains => {
+            println!("{}", thalamus_harness_module::cli::migration_chains())
+        }
+        Command::Manifest => println!("{}", thalamus_harness_module::cli::printed_manifest()?),
+        Command::Help => println!("{}", help_text()),
+        Command::RestoreInstall(args) => {
+            std::process::exit(thalamus_harness_module::restore_install::run(args))
+        }
+        Command::SessionRows(args) => {
+            std::process::exit(thalamus_harness_module::session_rows::run(args))
+        }
+        Command::InstallMovedView(args) => {
+            std::process::exit(thalamus_harness_module::moved_view::run(args))
+        }
+        Command::InstallMovedRows(args) => {
+            std::process::exit(thalamus_harness_module::moved_rows::run(args))
+        }
+        Command::PiHead(args) => std::process::exit(thalamus_harness_module::pi_hosted::run(args)),
+        Command::MoveSessions(args) => {
+            std::process::exit(thalamus_harness_module::move_sessions::run(args))
+        }
+        Command::LaunchDigests(args) => {
+            std::process::exit(thalamus_harness_module::holder_launch::digest::run(
+                args,
+                &thalamus_harness_module::user_path(),
+            ))
+        }
+        Command::ModelFacts(args) => {
+            std::process::exit(thalamus_harness_module::model_facts::run(args))
+        }
+        Command::StageCompatibility(args) => std::process::exit(
+            thalamus_harness_module::staging::run(args, &thalamus_harness_module::user_path()),
+        ),
+        Command::RestoreAgents(args) => {
+            std::process::exit(thalamus_harness_module::agent_streams::command::run(args))
+        }
+        Command::RetentionApply(args) => {
+            std::process::exit(thalamus_harness_module::retention_apply_command::run(args))
+        }
+        Command::HarnessMove(args) => {
+            std::process::exit(thalamus_harness_module::harness_move_command::run(args))
+        }
+        Command::Harness(args) => {
+            std::process::exit(thalamus_harness_module::harness_command::run(args))
+        }
+        Command::ReclaimLines(args) => {
+            std::process::exit(thalamus_harness_module::reclaim_lines::run(args))
+        }
+        Command::RepairHiddenPiReplies(args) => {
+            std::process::exit(thalamus_harness_module::repair_hidden_pi_replies::run(args))
+        }
+        Command::AntigravityPreToolUse(args) => {
+            thalamus_harness_module::antigravity::hook::run(args)?
+        }
+        Command::Run(path) => {
+            // Keep the writer alive until the frame loop and all shutdown work finish.
+            let _log = thalamus_harness_module::logging::install();
+            tracing::info!(target: "lifecycle", reason = "module_start", "harness module starting");
+            let result = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?
+                .block_on(wire::run_started(
+                    path,
+                    thalamus_harness_module::user_path(),
+                    started.into(),
+                ));
+            if let Err(error) = &result {
+                tracing::error!(target: "lifecycle", reason = "module_run_failed", %error, "harness module stopped");
+            } else {
+                tracing::info!(target: "lifecycle", reason = "module_stop", "harness module stopped");
+            }
+            result?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn move_sessions_help_lists_the_harness_option() {
+        let help = super::help_text();
+        let form = help
+            .lines()
+            .find(|line| line.starts_with("ck-thalamus-harness move-sessions "))
+            .expect("move-sessions help");
+        assert!(form.contains("[--harness <name>]"), "{form}");
+    }
+
+    #[test]
+    fn session_rows_help_lists_only_working_offline_forms() {
+        let help = super::help_text();
+        let forms: Vec<_> = help
+            .lines()
+            .filter_map(|line| line.strip_prefix("ck-thalamus-harness session-rows "))
+            .collect();
+        assert_eq!(
+            forms,
+            [
+                "--harness pi --file <journal> --session <id> [--head]",
+                "--rows <rows.jsonl>",
+            ]
+        );
+        assert!(help.contains("offline commands cannot read the module's holder credentials"));
+    }
+}

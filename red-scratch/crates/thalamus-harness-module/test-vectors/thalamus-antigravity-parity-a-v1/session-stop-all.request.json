@@ -1,0 +1,7 @@
+{
+  "method": "session.stop_all",
+  "params": {
+    "request_id": "stop-1",
+    "run_id": "run_baf4b582ef8a14da2f528fbd"
+  }
+}

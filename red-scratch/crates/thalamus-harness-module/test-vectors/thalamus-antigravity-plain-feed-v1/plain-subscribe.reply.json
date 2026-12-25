@@ -1,0 +1,104 @@
+[
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 0,
+      "wal_seq": 1
+    },
+    "kind": "control",
+    "lineage_id": "lin_4cee4a80cbc4dfb94a1c2833",
+    "runner_event": "admitted",
+    "seq": 1
+  },
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 1,
+      "wal_seq": 1
+    },
+    "delivery": "queue",
+    "kind": "control",
+    "run_id": "run_a6390e42d879ef9ad1401e3a",
+    "runner_event": "send_accepted",
+    "send_id": "[\"prefrontal-core\",\"plain-feed\"]",
+    "seq": 2
+  },
+  {
+    "event": {
+      "delta": "I will echo the streamed text.",
+      "message_id": "",
+      "mid": "step-1",
+      "part": "0",
+      "type": "text_delta"
+    },
+    "kind": "display",
+    "seq": 3
+  },
+  {
+    "as": "turn",
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 0,
+      "wal_seq": 2
+    },
+    "kind": "control",
+    "ref": "run_a6390e42d879ef9ad1401e3a",
+    "runner_event": "delivered",
+    "send_id": "[\"prefrontal-core\",\"plain-feed\"]",
+    "seq": 4
+  },
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 1,
+      "wal_seq": 2
+    },
+    "event": {
+      "run_id": "run_a6390e42d879ef9ad1401e3a",
+      "type": "run_started"
+    },
+    "kind": "control",
+    "run_id": "run_a6390e42d879ef9ad1401e3a",
+    "runner_event": "run_started",
+    "seq": 5
+  },
+  {
+    "event": {
+      "delta": "\n\nThe streamed echo",
+      "message_id": "",
+      "mid": "step-3",
+      "part": "0",
+      "type": "text_delta"
+    },
+    "kind": "display",
+    "seq": 6
+  },
+  {
+    "event": {
+      "delta": " is complete.",
+      "message_id": "",
+      "mid": "step-3",
+      "part": "0",
+      "type": "text_delta"
+    },
+    "kind": "display",
+    "seq": 7
+  },
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 0,
+      "wal_seq": 3
+    },
+    "event": {
+      "reason": "completed",
+      "run_id": "run_a6390e42d879ef9ad1401e3a",
+      "type": "run_finished"
+    },
+    "kind": "control",
+    "run_id": "run_a6390e42d879ef9ad1401e3a",
+    "runner_event": "run_ended",
+    "seq": 8,
+    "state": "completed"
+  }
+]

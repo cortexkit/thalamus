@@ -1,0 +1,12 @@
+{
+  "method": "import.install",
+  "params": {
+    "import_id": "sample-unproven",
+    "request_key": "sample-unproven",
+    "source": {
+      "harness": "opencode2",
+      "session": "ses_00000000000000000000000000000002"
+    },
+    "tag_floor": 100
+  }
+}

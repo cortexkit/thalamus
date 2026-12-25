@@ -1,0 +1,636 @@
+//! What stands beside the messages in use, read before a switch, after it and after the way
+//! back: who sent them, when they were written, which run they belong to, their calls' keys.
+use super::*;
+
+const RUN: &str = "run_before_the_switch";
+
+fn row_id(row: &Value) -> String {
+    row["id"].as_str().unwrap().to_owned()
+}
+
+/// A delivered send that wrote message `mid`, or rode on one of its calls. `extra` are members
+/// of its record.
+fn delivered(world: &World, rig: &Rig, mid: &str, sender: &str, id: &str, extra: Value) {
+    let receipt = json!({"state":{"state":"landed"},"host_metadata":{"message_id":mid}});
+    let rides = extra["ordered"].is_object();
+    if !rides {
+        let row = rusqlite::params![format!("delivery_{id}"), rig.key, receipt.to_string()];
+        world
+            .store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO harness_delivery(id,session,state,receipt,caller_namespace,
+                        caller_id) VALUES (?1,?2,'landed',?3,'rig',?1)",
+                    row,
+                )
+                .map(drop)
+            })
+            .unwrap();
+    }
+    let session = rig.runner.session(&rig.key).unwrap().unwrap();
+    let mut send = json!({"send_id":id,"lineage":session.lineage,"fields":{},"delivery":"prompt",
+        "ordered":{"modes":[],"sender":sender,"dedupe_key":null,"expires_at_ms":null,
+            "landed_as":null,"tool_result":null},
+        "run_id":RUN,"delivery_id":format!("delivery_{id}"),"state":"accepted","first":false,
+        "accepted_at":1});
+    let own = send.as_object_mut().unwrap();
+    own.extend(extra.as_object().unwrap().clone());
+    rig.runner
+        .store
+        .write(&rig.key, |tx| tx.put_send(id, &send))
+        .unwrap();
+}
+
+/// The calls of `row`: each one's id and the position of its block.
+fn calls_of(row: &Value) -> Vec<(String, u64)> {
+    let blocks = row["message"]["content"]
+        .as_array()
+        .or(row["content"].as_array());
+    blocks
+        .into_iter()
+        .flatten()
+        .zip(0u64..)
+        .filter(|(block, _)| matches!(block["type"].as_str(), Some("tool" | "tool_use")))
+        .map(|(block, at)| (block["id"].as_str().unwrap().to_owned(), at))
+        .collect()
+}
+
+/// Two turns in use after the border. A module wrote the first one's prompt, which has a photo.
+/// An app sent the second one's, in which a module replaced a word; it is one ended run, whose second call failed, and a module's
+/// notice went out with the result of its first.
+async fn chat_with_records(shape: Shape) -> (World, Rig) {
+    let turn = per_turn(shape);
+    let mut rows = chat(shape, 9);
+    for row in &mut rows[8 * turn..] {
+        if let Some(blocks) = row["content"].as_array_mut() {
+            for block in blocks.iter_mut().filter(|block| block["type"] == "tool") {
+                block["time"] = json!({"created":7,"ran":8,"completed":9});
+            }
+        }
+    }
+    // The last call of the newest turn failed.
+    if shape == Shape::ClaudeCode {
+        rows[9 * turn - 2]["message"]["content"][0]["is_error"] = json!(true);
+    } else {
+        rows[9 * turn - 2]["content"][2]["state"] = json!({"status":"error",
+            "input":{"command":"false"},"error":{"type":"tool.error","message":"It failed."}});
+    }
+    let (world, rig) = world(shape, rows, 2 * turn).await;
+    let rows = rig.host.rows.lock().unwrap().clone();
+    let marks = json!({"speaks_for":{"agent_id":"other-agent","name":"Other"},"notice":true,
+        "keep":true});
+    delivered(
+        &world,
+        &rig,
+        &row_id(&rows[7 * turn]),
+        "report-module",
+        "report",
+        json!({"marks":marks,"notice_maps":true}),
+    );
+    let asked = &rows[8 * turn..];
+    delivered(
+        &world,
+        &rig,
+        &row_id(&asked[0]),
+        "prefrontal-core",
+        "typed",
+        json!({"client_message_id":"typed-1","changed_by":["hide-phones"]}),
+    );
+    let mid = row_id(&asked[1]);
+    let (call, at) = calls_of(&asked[1]).remove(0);
+    let landing = json!({"mid":mid,"part":at,"call_key":format!("{mid}/{call}"),
+        "rendered":"A note.","entry_mid":"ride-entry","entry":"{}","at":5});
+    delivered(
+        &world,
+        &rig,
+        &mid,
+        "room-module",
+        "ride",
+        json!({"delivery":"tool_result","delivered":{"as":"step","ref":landing["call_key"]},
+            "ordered":{"modes":["tool_result"],"sender":"room-module","dedupe_key":"ride",
+                "landed_as":"tool_result","tool_result":landing}}),
+    );
+    for row in asked {
+        for (call, _) in calls_of(row) {
+            let key = format!("{}/{call}", row_id(row));
+            called(&rig, &key, 6);
+            let answered = json!({"outcome":"completed"});
+            rig.runner
+                .store
+                .write(&rig.key, |tx| {
+                    tx.settle_tool_call(&key, "incarnation", 1, &answered, 9)
+                })
+                .unwrap();
+        }
+    }
+    let stamp = json!({"dialect":"1.0","catalog_digest":"c".repeat(64)});
+    let lineage = rig.runner.session(&rig.key).unwrap().unwrap().lineage;
+    let run = json!({"run_id":RUN,"send_id":"typed","lineage":lineage,"state":"completed",
+        "rich_ui":stamp,"reply_method":"say"});
+    rig.runner
+        .store
+        .write(&rig.key, |tx| {
+            // Accepting a send whose message was changed marks the session so.
+            tx.tx.execute(
+                "UPDATE harness_runner_session
+                 SET record=json_set(record,'$.changed_messages',json('true'))
+                 WHERE session_ref=?1",
+                [&rig.key],
+            )?;
+            tx.tx.execute(
+                "INSERT INTO harness_runner_run(session_ref,run_id,seq,record,summary)
+                 VALUES (?1,?2,1000,?3,?3)",
+                rusqlite::params![rig.key, RUN, run.to_string()],
+            )?;
+            for (nth, row) in asked.iter().enumerate() {
+                let delivery = (nth == 0).then_some(r#"{"mode":"idle_start"}"#);
+                // The rig indexes every message as a user's, and a move looks for the notes
+                // that went out with results only on replies.
+                let role = match &row["message"]["role"] {
+                    Value::Null => &row["type"],
+                    role => role,
+                };
+                tx.tx.execute(
+                    "UPDATE harness_runner_entry SET run_id=?3,delivered_as=?4,role=?5
+                     WHERE session_ref=?1 AND mid=?2",
+                    rusqlite::params![rig.key, row_id(row), RUN, delivery, role.as_str()],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    (world, rig)
+}
+
+/// The three ways an app and the provider read the messages from number `from` on.
+struct Reading {
+    rows: Vec<Value>,
+    shown: Vec<Value>,
+    entries: Vec<Value>,
+}
+
+async fn reading(rig: &Rig, from: u64) -> Reading {
+    let owner = owner_of(rig);
+    let params = json!({"from_ordinal":from,"limit":100,"include_sealed":true,
+        "include_display_facts":true,"include_rich_ui":true,"include_reply_method":true});
+    let read = dispatch(&rig.runner, &owner, "session.read", params)
+        .await
+        .unwrap();
+    let shown = dispatch(
+        &rig.runner,
+        &owner,
+        "session.history",
+        json!({"from_ordinal":from,"limit":100,"include_sealed":true,"form":"display"}),
+    )
+    .await
+    .unwrap();
+    let entries = dispatch(
+        &rig.runner,
+        &rig.provider,
+        "session.entries",
+        json!({"select":{"by":"after","after_ordinal":from - 1},"detail":"compact"}),
+    )
+    .await
+    .unwrap();
+    let list = |page: &Value, name: &str| page[name].as_array().unwrap().clone();
+    let own = Reading {
+        rows: list(&read, "messages"),
+        shown: list(&shown, "messages"),
+        entries: list(&entries, "entries"),
+    };
+    assert_eq!(own.rows.len(), own.shown.len());
+    own
+}
+
+/// Name the runner that recorded each call. A session's own rows leave it out where it is the
+/// runner that serves them, and a row that came from another harness always names it.
+fn with_carriers(mut row: Value) -> Value {
+    fn name(value: &mut Value) {
+        match value {
+            Value::Object(members) => {
+                if members.contains_key("call_key") {
+                    let carrier = json!("thalamus-harness");
+                    members.entry("call_carrier").or_insert(carrier);
+                }
+                members.values_mut().for_each(name);
+            }
+            Value::Array(items) => items.iter_mut().for_each(name),
+            _ => {}
+        }
+    }
+    name(&mut row);
+    row
+}
+
+/// What stands beside a read row. The message and the ways to name it are the harness's, and so
+/// is `time`, its own clock.
+fn beside(row: &Value) -> Value {
+    let mut row = with_carriers(row.clone());
+    let members = row.as_object_mut().unwrap();
+    for name in ["message", "ordinal", "mid", "role", "time"] {
+        members.remove(name);
+    }
+    row
+}
+
+/// The same facts without what depends on how the harness divides a message: which part a fact
+/// names, on which row a run ends and a notice stands, and which reasoning is no part there and
+/// stands beside the message instead.
+fn undivided(mut row: Value) -> Value {
+    let members = row.as_object_mut().unwrap();
+    for name in [
+        "notices",
+        "host_parts",
+        "part_orders",
+        "file_names",
+        "display_reasoning",
+    ] {
+        members.remove(name);
+    }
+    if let Some(run) = members.get_mut("run") {
+        run["final"] = Value::Null;
+    }
+    row
+}
+
+/// The marks of a display row, and of each call in it.
+fn shown(row: &Value) -> Value {
+    let row = with_carriers(row.clone());
+    let parts = row["row"]["parts"].as_array().or(row["parts"].as_array());
+    let calls: Vec<Value> = parts
+        .into_iter()
+        .flatten()
+        .filter(|part| part["call_key"].is_string())
+        .map(|call| {
+            json!([
+                call["tool_call_id"],
+                call["call_key"],
+                call["call_carrier"],
+                call["schema_pin"],
+                call["started_at"],
+                call["finished_at"],
+                call["unanswered"]
+            ])
+        })
+        .collect();
+    let mark = |name: &str| match &row["row"][name] {
+        Value::Null => row[name].clone(),
+        mark => mark.clone(),
+    };
+    let marks = [
+        "sender",
+        "client_message_id",
+        "speaks_for",
+        "notice",
+        "keep",
+        "rich_ui",
+        "reply_method",
+        "changed_by",
+        "run",
+        "written_at",
+    ];
+    json!({"calls":calls,"marks":marks.map(mark)})
+}
+
+fn only_results(row: &Value) -> bool {
+    let blocks = row["message"]["content"].as_array();
+    row["message"]["role"] == "user"
+        && blocks.is_some_and(|blocks| {
+            !blocks.is_empty() && blocks.iter().all(|block| block["type"] == "tool_result")
+        })
+}
+
+fn notices(rows: &[Value]) -> Vec<Value> {
+    let rows = rows.iter().map(beside).collect::<Vec<_>>();
+    let notices = rows.iter().filter_map(|row| row["notices"].as_array());
+    notices.flatten().cloned().collect()
+}
+
+/// [`notices`] without the part that holds the result.
+fn without_part(rows: &[Value]) -> Vec<Value> {
+    let mut notices = notices(rows);
+    for notice in &mut notices {
+        notice.as_object_mut().unwrap().remove("part");
+    }
+    notices
+}
+
+/// The notice names the block with the result it went out with.
+fn assert_facts_name_their_parts(case: &str, rows: &[Value]) {
+    let carrier = rows.iter().find(|row| row["notices"].is_array());
+    let carrier = carrier.unwrap_or_else(|| panic!("{case}: no message has the notice"));
+    let notice = &carrier["notices"][0];
+    let blocks = carrier["message"]["content"].as_array().unwrap();
+    let block = &blocks[notice["part"].as_u64().unwrap() as usize];
+    let call = notice["call_key"].as_str().unwrap().rsplit('/').next();
+    let id = block["tool_use_id"].as_str().or(block["id"].as_str());
+    assert_eq!(id, call, "{case}: {block}");
+}
+
+/// The model sees a module's note once: in the result's own text, and not also as a note that
+/// the entry names, which a request would add to it.
+fn assert_one_note(case: &str, reading: &Reading) {
+    let messages: Vec<&Value> = reading.rows.iter().map(|row| &row["message"]).collect();
+    let answered: Vec<_> = messages
+        .iter()
+        .filter(|message| message.to_string().contains("call_again"))
+        .collect();
+    let count = json!(messages).to_string().matches("A note.").count();
+    assert_eq!(count, 1, "{case}: {}", json!(answered));
+    let entries = json!(reading.entries).to_string();
+    assert!(!entries.contains("\"delivered\""), "{case}: {entries}");
+}
+
+/// Every message of `before` says the same at the other harness, where it can be several rows.
+fn assert_same_there(case: &str, before: &Reading, there: &Reading) {
+    let used = there.rows.len();
+    for row in before.rows.iter().filter(|row| !only_results(row)) {
+        let pieces: Vec<&Value> = there
+            .rows
+            .iter()
+            .filter(|other| other["written_at"] == row["written_at"])
+            .collect();
+        assert!(!pieces.is_empty(), "{case}: {row} has no counterpart");
+        let (own, mut other) = (undivided(beside(row)), undivided(beside(pieces[0])));
+        if own.get("tool_times").is_none() {
+            // Claude Code reports no start of these calls, so its own row leaves them out.
+            other.as_object_mut().unwrap().remove("tool_times");
+        }
+        assert_eq!(other, own, "{case}");
+    }
+    let ends = |rows: &[Value]| -> Vec<bool> {
+        let runs = rows.iter().filter(|row| row["run"]["run_id"] == RUN);
+        runs.map(|row| row["run"]["final"] == true).collect()
+    };
+    for reading in [before, there] {
+        let ends = ends(&reading.rows);
+        let last = ends.len() - 1;
+        assert!(
+            ends[last] && !ends[..last].contains(&true),
+            "{case}: {ends:?}"
+        );
+    }
+    assert_eq!(without_part(&before.rows).len(), 1, "{case}");
+    assert_eq!(
+        without_part(&before.rows),
+        without_part(&there.rows),
+        "{case}"
+    );
+    assert_facts_name_their_parts(case, &there.rows);
+    // The provider's entries and an app's rows have one time for a message.
+    for (entry, row) in there.entries.iter().zip(&there.rows) {
+        assert_eq!(entry["written_at"], row["written_at"], "{case}");
+        assert_eq!(entry["mid"], row["mid"], "{case}");
+    }
+    assert_eq!(there.shown.len(), used);
+}
+
+fn moved_rows(world: &World, session: &str) -> i64 {
+    world
+        .store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT count(*) FROM harness_runner_moved_message WHERE session_ref=?1",
+                [session],
+                |row| row.get(0),
+            )
+        })
+        .unwrap()
+}
+
+/// The messages in use read alike on the other harness and back on the first, also once they
+/// are sealed there.
+#[tokio::test]
+async fn the_messages_in_use_keep_what_stands_beside_them_there_and_back() {
+    let (system, tools) = surface();
+    for (from, to) in [
+        (Shape::Opencode2, Shape::ClaudeCode),
+        (Shape::ClaudeCode, Shape::Opencode2),
+    ] {
+        let case = format!("{from:?} to {to:?}");
+        let (mut world, mut first) = chat_with_records(from).await;
+        first.runner = world.runner();
+        let owner = owner_of(&first);
+        let frozen = freeze(&first.runner, &owner, "one", to.harness())
+            .await
+            .unwrap();
+        let used = border_of(&frozen) + 1;
+        let before = reading(&first, used).await;
+        assert!(
+            before
+                .rows
+                .iter()
+                .any(|row| row["client_message_id"] == "typed-1")
+                && before
+                    .rows
+                    .iter()
+                    .any(|row| row["changed_by"] == json!(["hide-phones"]))
+                && before.rows.iter().any(|row| row["keep"] == true)
+                && before.rows.iter().any(|row| row["rich_ui"].is_object()),
+            "{case}: the source has too little to compare"
+        );
+
+        let moved = move_chat(&mut world, &mut first, "one", to.harness()).await;
+        let mut second = chat_at(&world, &first, to, &moved.intent, &moved.view);
+        second.step(&system, &tools).await;
+        let there = reading(&second, used).await;
+        assert_same_there(&case, &before, &there);
+        // Claude Code stores a note with its result itself, and this chat's stand-in doesn't.
+        if from == Shape::Opencode2 {
+            assert_one_note(&format!("{case}, there"), &there);
+        }
+        assert_eq!(moved_rows(&world, &second.key), there.rows.len() as i64);
+
+        // Nothing closes there, so the same messages go back.
+        take_turns(&mut second, 1).await;
+        let back = move_chat(&mut world, &mut second, "two", from.harness()).await;
+        assert_eq!(border_of(&back.frozen) + 1, used, "{case}");
+        let mut third = chat_at(&world, &second, from, &back.intent, &back.view);
+        third.step(&system, &tools).await;
+        let again = reading(&third, used).await;
+        if from == Shape::Opencode2 {
+            assert_one_note(&format!("{case}, back"), &again);
+        }
+        // Reasoning without a signature isn't carried, so a fact can name another part now.
+        assert_facts_name_their_parts(&case, &again.rows);
+        assert_eq!(
+            without_part(&again.rows),
+            without_part(&before.rows),
+            "{case}"
+        );
+        for (nth, row) in before.rows.iter().enumerate() {
+            let (own, mut other) = (undivided(beside(row)), undivided(beside(&again.rows[nth])));
+            if own.get("tool_times").is_none() {
+                other.as_object_mut().unwrap().remove("tool_times");
+            }
+            assert_eq!(other, own, "{case}: message {nth}");
+            assert_eq!(
+                again.rows[nth]["run"]["final"], row["run"]["final"],
+                "{case}: message {nth}"
+            );
+            assert_eq!(
+                shown(&again.shown[nth]),
+                shown(&before.shown[nth]),
+                "{case}: message {nth}"
+            );
+        }
+
+        // Sealed later, they still say it.
+        take_turns(&mut third, 4).await;
+        third.hand_over(4).await;
+        third.step(&system, &tools).await;
+        let on = move_chat(&mut world, &mut third, "three", to.harness()).await;
+        let last = border_of(&on.frozen);
+        assert!(last >= used + before.rows.len() as u64 - 1, "{case}");
+        let mut fourth = chat_at(&world, &third, to, &on.intent, &on.view);
+        fourth.step(&system, &tools).await;
+        let sealed = reading(&fourth, used).await;
+        let of_display = |reading: &Reading| -> Vec<Value> {
+            let rows = reading.shown.iter().map(|row| &row["row"]["changed_by"]);
+            rows.filter(|by| !by.is_null()).cloned().collect()
+        };
+        for reading in [&before, &there, &again, &sealed] {
+            assert_eq!(of_display(reading), [json!(["hide-phones"])], "{case}");
+        }
+        for (own, other) in before.rows.iter().zip(&sealed.rows) {
+            let (own, other) = (undivided(beside(own)), undivided(beside(other)));
+            for name in [
+                "written_at",
+                "created_at",
+                "completed_at",
+                "delivered_as",
+                "sender",
+                "send_id",
+                "client_message_id",
+                "speaks_for",
+                "notice",
+                "keep",
+                "rich_ui",
+                "changed_by",
+                "run",
+            ] {
+                assert_eq!(other[name], own[name], "{case}: {name}");
+            }
+            let key = |row: &Value| -> Vec<Value> {
+                let calls = row["tool_calls"].as_array().into_iter().flatten();
+                calls.map(|call| call["call_key"].clone()).collect()
+            };
+            assert_eq!(key(&other), key(&own), "{case}");
+        }
+    }
+}
+
+/// The rows are the staged session's: nothing of them is left after an abort, and an undo takes
+/// the rows of the messages it removes.
+#[tokio::test]
+async fn what_stands_beside_moved_messages_goes_with_an_abort_and_an_undo() {
+    let (system, tools) = surface();
+    let (mut world, mut first) = chat_with_records(Shape::Opencode2).await;
+    first.runner = world.runner();
+    let owner = owner_of(&first);
+    let count = |sql: &str| -> i64 {
+        world
+            .store
+            .with_read(|conn| conn.query_row(sql, [], |row| row.get(0)))
+            .unwrap()
+    };
+    let staged = "SELECT count(*) FROM harness_runner_pending_import
+        WHERE instr(CAST(snapshot AS TEXT),'harness_runner_moved_message')>0";
+    let frozen = freeze(&first.runner, &owner, "zero", CLAUDE_CODE)
+        .await
+        .unwrap();
+    let request = export_request("zero", &frozen);
+    let package = call(&first.runner, &owner, "harness_move.export", request)
+        .await
+        .unwrap();
+    let route = destination_route(&owner, CLAUDE_CODE, "chat-zero");
+    let import = import_request("zero", CLAUDE_CODE, &frozen, &package);
+    call(&first.runner, &route, "harness_move.import", import)
+        .await
+        .unwrap();
+    assert_eq!(count(staged), 1, "they are published with the session");
+    let abort = json!({"move_id":"zero","request_key":"abort"});
+    call(&first.runner, &owner, ABORT, abort).await.unwrap();
+    assert_eq!(
+        count("SELECT count(*) FROM harness_runner_pending_import"),
+        0
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM harness_runner_moved_message"),
+        0
+    );
+
+    let moved = move_chat(&mut world, &mut first, "one", CLAUDE_CODE).await;
+    let shape = Shape::ClaudeCode;
+    let mut second = chat_at(&world, &first, shape, &moved.intent, &moved.view);
+    second.step(&system, &tools).await;
+    let all = moved_rows(&world, &second.key);
+    undo(&second, 1).await;
+    assert_eq!(moved_rows(&world, &second.key), all - 1);
+}
+
+/// Claude Code's messages, given out as the reader of its session file does.
+struct Served(Arc<WindowHost>);
+
+impl HarnessContent for Served {
+    fn profile(&self) -> &'static str {
+        crate::compaction::ANTHROPIC_SERIALIZER_PROFILE
+    }
+    fn messages(&self, mids: &[&str]) -> Result<std::collections::HashMap<String, Value>, String> {
+        let rows = self.0.rows.lock().unwrap();
+        let wanted = rows
+            .iter()
+            .filter(|row| mids.contains(&row["id"].as_str().unwrap()));
+        Ok(wanted
+            .map(|row| (row_id(row), row["message"].clone()))
+            .collect())
+    }
+}
+
+/// A chat whose messages came from another harness keeps what stands beside them when it goes to
+/// another computer: the rows are part of its runner state.
+#[tokio::test]
+async fn a_moved_chats_runner_state_carries_what_stands_beside_its_messages() {
+    let (system, tools) = surface();
+    let (mut world, mut first) = chat_with_records(Shape::Opencode2).await;
+    first.runner = world.runner();
+    let moved = move_chat(&mut world, &mut first, "one", CLAUDE_CODE).await;
+    let from = border_of(&moved.frozen) + 1;
+    let shape = Shape::ClaudeCode;
+    let mut second = chat_at(&world, &first, shape, &moved.intent, &moved.view);
+    second.step(&system, &tools).await;
+    let before = reading(&second, from).await;
+
+    let session = second.runner.session(&second.key).unwrap().unwrap();
+    let now = second.runner.now();
+    second
+        .runner
+        .store
+        .write(&second.key, |tx| {
+            let state = runner_snapshot::snapshot(tx.tx, &second.key).unwrap();
+            for (table, ..) in thalamus_harness_runner::move_sessions::TABLES {
+                let own = tx.tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name='session_ref')",
+                    [table],
+                    |row| row.get::<_, bool>(0),
+                )?;
+                // The sealed files stay where they are in this test.
+                if own && !table.starts_with("harness_runner_closed_") {
+                    let delete = format!("DELETE FROM {table} WHERE session_ref=?1");
+                    tx.tx.execute(&delete, [&second.key])?;
+                }
+            }
+            runner_snapshot::apply(tx.tx, &state).unwrap();
+            tx.put_session(&session, now)?;
+            assert!(runner_snapshot::take_pending(tx.tx, &second.key).unwrap());
+            Ok(())
+        })
+        .unwrap();
+    // The bodies didn't come along: the harness of the other computer has them.
+    second.runner = world.runner();
+    let reader = Arc::new(Served(second.host.clone()));
+    second.runner.store.install_test_reader(&second.key, reader);
+    let after = reading(&second, from).await;
+    let facts = |reading: &Reading| reading.rows.iter().map(beside).collect::<Vec<_>>();
+    assert_eq!(facts(&after), facts(&before));
+}

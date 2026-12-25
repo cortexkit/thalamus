@@ -1,0 +1,63 @@
+{
+  "first_ordinal": 1,
+  "head": {
+    "session": "1049638fb24c7f8f",
+    "sub_index": 1,
+    "wal_seq": 7
+  },
+  "history_version": 0,
+  "incarnation": "inc_13ede21a61884f5984f0c29931f80e90",
+  "input": {
+    "attachments": "no",
+    "mime_types": [
+      "image/png",
+      "image/jpeg",
+      "image/jpg",
+      "image/gif",
+      "image/webp"
+    ],
+    "modalities": [
+      "text"
+    ]
+  },
+  "last_ordinal": 6,
+  "last_run_state": {
+    "awaits": {
+      "attempt": 1,
+      "next_ms": 1796126035507,
+      "party": "runner",
+      "reason": "provider_retry",
+      "since_ms": 1796126033507
+    },
+    "run_id": "run_b1279420c0f9a1cc7b1b28f7",
+    "state": "active"
+  },
+  "model": {
+    "model": "probe",
+    "provider": "probe"
+  },
+  "sender": {
+    "interrupt": true,
+    "modes": [
+      "tool_result",
+      "turn_system_cleared",
+      "steer",
+      "idle_start"
+    ],
+    "owner": true
+  },
+  "updated_at": 1796126032188,
+  "usage": {
+    "by_model": [
+      {
+        "model": "probe",
+        "provider": "probe",
+        "steps": 1,
+        "unreported_steps": 1
+      }
+    ],
+    "since": "run_b1279420c0f9a1cc7b1b28f7",
+    "steps": 1,
+    "unreported_steps": 1
+  }
+}

@@ -18,13 +18,16 @@
 use super::Opencode2Host;
 use crate::bridge::shim_v4::{Batch, Message};
 use crate::runner::store::entry_codec::opencode2::model_role;
-use crate::runner::window_ingest::OpencodeOrder;
+use crate::runner::window_ingest::{OpencodeOrder, PartOfRead, ReadSoFar, Then};
 use crate::runner::{Runner, Undo, UndoWitness};
 use schedule::{Activity, Failure, Note, Schedule};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 use thalamus_harness_opencode::v2::Client;
+
+#[cfg(test)]
+use crate::runner::tests_intake_cost as cost;
 
 mod gaps;
 mod late;
@@ -33,13 +36,21 @@ pub(crate) mod provisional;
 mod schedule;
 mod steer_order;
 
-/// Messages per page read from the server, and per batch handed to the runner.
+/// Messages per page read from the server.
 const PAGE: u32 = 100;
 /// The first page of a pass, newest first. Most passes find the newest message already
 /// stored, and an operation starts one on every call, so the first read asks for only a
 /// few messages; a later page asks for [`PAGE`].
 const FIRST_PAGE: u32 = 8;
+/// The most messages one batch hands the runner, and how many an intake's first batch does.
 const BATCH: usize = 500;
+const FIRST_BATCH: usize = moved::BATCH;
+/// The most JSON one batch hands the runner; a single longer message is a batch of its own.
+const BATCH_BYTES: usize = 2 << 20;
+/// How long storing one batch should take. A batch is one transaction on the store's only
+/// writer, which every session shares and which no write of an intake may hold longer
+/// than 250 ms, so this leaves room for a computer that is suddenly busier.
+const BATCH_TIME: std::time::Duration = std::time::Duration::from_millis(80);
 
 /// The reason a session's running turn ends with when the driver can't take in the
 /// session's messages: the one the runner already gives a transcript it can't read
@@ -810,6 +821,8 @@ impl Driver {
                     rows.iter().map(super::json_size).sum::<usize>() + super::json_size(&cursors);
                 Some((rows, cursors, bytes))
             } else {
+                #[cfg(test)]
+                let _part = cost::part("list: page from the server");
                 match client
                     .messages_bounded(native, order, cursor.as_deref(), size, budget.bytes_left())
                     .await
@@ -836,13 +849,23 @@ impl Driver {
                     next_catch_up = Some(("asc", cursor));
                     break;
                 }
+                // Walking on to the oldest message only looks for one the runner stores. A
+                // chat it never stored a message of has none, and starts at its oldest.
+                let (order, cursor) = if runner
+                    .never_stored_a_message(&reference)
+                    .map_err(|error| stored(error.to_string()))?
+                {
+                    ("asc", None)
+                } else {
+                    ("desc", cursor)
+                };
                 self.save_catch_up(
                     native,
                     CatchUp {
                         launched_at_ms,
                         lineage: record.lineage,
                         held: newest_held,
-                        order: "desc",
+                        order,
                         cursor,
                     },
                 );
@@ -857,25 +880,38 @@ impl Driver {
                     .or_default()
                     .1 += rows.len() as u64;
             }
+            #[cfg(test)]
+            let _part = cost::part("list: look for the newest stored message");
+            let met = if ascending {
+                None
+            } else {
+                let ids = rows
+                    .iter()
+                    .map(|row| row["id"].as_str().unwrap_or_default());
+                runner
+                    .first_stored(&reference, ids)
+                    .map_err(|error| stored(error.to_string()))?
+            };
+            if rows
+                .iter()
+                .take(met.unwrap_or(rows.len()))
+                .any(|row| !row["id"].is_string())
+            {
+                return Err(stored("message without an id".into()));
+            }
             let mut listing = rows.into_iter();
-            while let Some(row) = listing.next() {
-                let id = row["id"]
-                    .as_str()
-                    .ok_or_else(|| stored("message without an id".into()))?;
-                if !ascending
-                    && runner
-                        .message_stored(&reference, id)
-                        .map_err(|error| stored(error.to_string()))?
-                {
-                    survivor = Some(id.to_owned());
-                    survivor_row = Some(row);
-                    older = listing.collect();
-                    older_next = cursors["next"].as_str().map(str::to_owned);
-                    break 'pages;
-                }
-                if !seeking {
-                    fresh.push(row);
-                }
+            let unstored = listing.by_ref().take(met.unwrap_or(usize::MAX));
+            if seeking {
+                unstored.for_each(drop);
+            } else {
+                fresh.extend(unstored);
+            }
+            if let Some(row) = listing.next() {
+                survivor = row["id"].as_str().map(str::to_owned);
+                survivor_row = Some(row);
+                older = listing.collect();
+                older_next = cursors["next"].as_str().map(str::to_owned);
+                break 'pages;
             }
             match continuation(&cursors, &mut seen)
                 .map_err(|reason| Failure::Read(reason.into()))?
@@ -954,6 +990,8 @@ impl Driver {
         // messages from it, in the same pass that cuts them from the runner's line.
         // Both are boxed so that the pass's own future, already large in a debug build,
         // doesn't grow by theirs.
+        #[cfg(test)]
+        let part = cost::part("keep: the host's window");
         let rewritten = Box::pin(self.read_rewritten(&client, native, &fresh, ascending)).await;
         if seeking || ascending {
             self.host.events_missed(native).await;
@@ -969,6 +1007,8 @@ impl Driver {
         } else {
             self.host.events_missed(native).await;
         }
+        #[cfg(test)]
+        drop(part);
         let mut edited = false;
         if let Some(rows) = rewritten.as_deref() {
             match Box::pin(runner.refresh_opencode2_edits(&reference, rows, retry_free_seals)).await
@@ -983,10 +1023,14 @@ impl Driver {
                 runner.compaction_wrote(&reference);
             }
         }
+        #[cfg(test)]
+        let part = cost::part("keep: hash the rows");
         let hashes: HashMap<String, u64> = fresh
             .iter()
             .filter_map(|row| Some((row["id"].as_str()?.to_owned(), row_hash(row))))
             .collect();
+        #[cfg(test)]
+        drop(part);
         let handed = Handed {
             hashes,
             launched_at_ms,
@@ -1566,6 +1610,8 @@ async fn ingest_ordered(
     order: Option<&OpencodeOrder>,
     land: impl Fn(&str, &str) -> Result<(), crate::Error>,
 ) -> Result<Stored, crate::Error> {
+    #[cfg(test)]
+    let part = cost::part("store: rows");
     let stored = store_rows_inner(
         runner,
         reference,
@@ -1580,7 +1626,15 @@ async fn ingest_ordered(
         },
     )
     .await?;
+    #[cfg(test)]
+    drop(part);
+    #[cfg(test)]
+    let part = cost::part("store: output references");
     settle_replies(runner, reference, &stored.replies).await;
+    #[cfg(test)]
+    drop(part);
+    #[cfg(test)]
+    let _part = cost::part("store: observe after the intake");
     after_intake(runner, reference, stored.wrote).await;
     Ok(stored)
 }
@@ -1669,6 +1723,11 @@ async fn store_rows_inner(
             }
         }
     }
+    // Nothing this intake leaves out later comes up again among its own rows, and each
+    // batch checks the list again as it is stored.
+    let excluded = runner.excluded_host_messages(reference)?;
+    let so_far = ReadSoFar::default();
+    let mut pace = Pace::default();
     let mut messages = Vec::new();
     let mut wrote = false;
     let mut replies = Vec::new();
@@ -1681,6 +1740,7 @@ async fn store_rows_inner(
         historical,
         launched_at_ms,
         order,
+        so_far: &so_far,
         observes: true,
     };
     let mut abandoned = std::collections::HashSet::new();
@@ -1690,7 +1750,7 @@ async fn store_rows_inner(
             continue;
         }
         if let Some(mid) = row["id"].as_str() {
-            if runner.excluded_host_message(reference, mid)? {
+            if excluded.contains(mid) {
                 continue;
             }
         }
@@ -1736,12 +1796,12 @@ async fn store_rows_inner(
                     ..intake
                 };
                 before
-                    .store(std::mem::take(&mut messages), &mut abandoned)
+                    .store(std::mem::take(&mut messages), &mut abandoned, &mut pace)
                     .await?;
                 let mid = id.ok_or("message without an id")?.to_owned();
                 let reply = crate::runner::StoppedReply {
                     lineage,
-                    message: message(row.clone())?,
+                    message: message(row.clone())?.0,
                     facts: None,
                     run: None,
                     ids: vec![mid.clone()],
@@ -1749,6 +1809,7 @@ async fn store_rows_inner(
                 if runner.drop_stopped_reply(reference, reply, read_at).await? {
                     abandoned.remove(&mid);
                     abandoned_order.retain(|abandoned| *abandoned != mid);
+                    so_far.row_left_out();
                     continue;
                 }
             }
@@ -1765,13 +1826,49 @@ async fn store_rows_inner(
         messages.push(message(row)?);
     }
     wrote |= !messages.is_empty();
-    intake.store(messages, &mut abandoned).await?;
+    intake.store(messages, &mut abandoned, &mut pace).await?;
     Ok(Stored {
         wrote,
         replies,
         stopped_at,
         abandoned: abandoned_order,
     })
+}
+
+/// How many messages an intake's next batch may hold: as many as the last one's time says
+/// fit in [`BATCH_TIME`].
+struct Pace {
+    rows: usize,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self { rows: FIRST_BATCH }
+    }
+}
+
+impl Pace {
+    /// How many of `sizes`, the bytes of the messages still to store, the next batch takes.
+    fn next(&self, sizes: &[usize]) -> usize {
+        let mut bytes = 0;
+        let fit = sizes
+            .iter()
+            .take(self.rows)
+            .take_while(|size| {
+                bytes += **size;
+                bytes <= BATCH_BYTES
+            })
+            .count();
+        fit.max(1).min(sizes.len())
+    }
+
+    /// A batch of `rows` messages took `took`. The next one grows to at most twice what
+    /// was allowed, since the messages after these may be longer.
+    fn took(&mut self, rows: usize, took: std::time::Duration) {
+        let each = took.as_secs_f64() / rows.max(1) as f64;
+        let fit = (BATCH_TIME.as_secs_f64() / each.max(1e-6)) as usize;
+        self.rows = fit.min(self.rows * 2).clamp(1, BATCH);
+    }
 }
 
 /// How [`store_rows_inner`] hands messages to the runner.
@@ -1784,17 +1881,21 @@ struct Intake<'a> {
     historical: bool,
     launched_at_ms: Option<u64>,
     order: Option<&'a OpencodeOrder>,
-    /// Whether the runner looks at the session's runs after each batch.
+    so_far: &'a ReadSoFar,
+    /// Whether the runner looks at the session's runs after the last batch. Without it, a
+    /// stopped reply that the caller has yet to deal with follows.
     observes: bool,
 }
 
 impl Intake<'_> {
-    /// Store `messages`, oldest first, in batches of [`BATCH`], taking the replies among
-    /// them that `abandoned` names off it.
+    /// Store `messages`, each with its JSON's length, oldest first, in batches as `pace`
+    /// says, taking the replies among them that `abandoned` names off it. Other sessions'
+    /// writes and tasks get their turn between two batches.
     async fn store(
         self,
-        mut messages: Vec<Message>,
+        messages: Vec<(Message, usize)>,
         abandoned: &mut std::collections::HashSet<String>,
+        pace: &mut Pace,
     ) -> Result<(), crate::Error> {
         let Self {
             runner,
@@ -1803,9 +1904,16 @@ impl Intake<'_> {
             launched_at_ms,
             ..
         } = self;
-        while !messages.is_empty() {
-            let rest = messages.split_off(messages.len().min(BATCH));
-            let abandoned_in_batch: Vec<String> = messages
+        let (messages, sizes): (Vec<Message>, Vec<usize>) = messages.into_iter().unzip();
+        let mut messages = messages.into_iter().peekable();
+        let mut stored = 0;
+        while stored < sizes.len() {
+            let taken = pace.next(&sizes[stored..]);
+            stored += taken;
+            let batch: Vec<Message> = messages.by_ref().take(taken).collect();
+            // Whether a message follows this batch, and whether that is a person's prompt.
+            let following = messages.peek().map(|next| next.message["type"] == "user");
+            let abandoned_in_batch: Vec<String> = batch
                 .iter()
                 .filter(|message| abandoned.remove(&message.mid))
                 .map(|message| message.mid.clone())
@@ -1814,28 +1922,34 @@ impl Intake<'_> {
                 historical: self.historical,
                 lineage: self.lineage.to_owned(),
                 base: None,
-                messages,
+                messages: batch,
                 steps: Vec::new(),
                 refusal: None,
             };
-            match self.order {
-                order if !self.observes => {
-                    runner
-                        .batch_before_stopped_reply(reference, batch, read_at, order)
-                        .await?
-                }
-                Some(order) => {
-                    runner
-                        .batch_opencode_read_at(reference, batch, read_at, order)
-                        .await?
-                }
-                None => runner.batch_read_at(reference, batch, read_at).await?,
+            #[cfg(test)]
+            let _part = cost::part("store: batch");
+            let started = std::time::Instant::now();
+            let then = match following {
+                Some(true) => Then::Prompt,
+                None if self.observes => Then::End,
+                _ => Then::MoreOfTheTurn,
             };
+            let part = PartOfRead {
+                order: self.order,
+                so_far: self.so_far,
+                then,
+            };
+            runner
+                .batch_of_read(reference, batch, read_at, part)
+                .await?;
+            pace.took(taken, started.elapsed());
             for mid in abandoned_in_batch {
                 tracing::warn!(target: "opencode2", session = %reference, message_id = %mid,
                     launched_at_ms, "stored an unfinished reply as abandoned: it predates the current server launch and its streaming server is gone");
             }
-            messages = rest;
+            if following.is_some() {
+                tokio::task::yield_now().await;
+            }
         }
         Ok(())
     }
@@ -1869,8 +1983,10 @@ pub(crate) async fn after_intake(runner: &Arc<Runner>, reference: &str, wrote: b
     }
 }
 
-fn message(row: Value) -> Result<Message, crate::Error> {
-    Ok(Message {
+/// `row` as a batch hands it over, and the length of its JSON.
+fn message(row: Value) -> Result<(Message, usize), crate::Error> {
+    let (digest, bytes) = crate::runner::store::transcript::digest_and_len(&row);
+    let message = Message {
         mid: row["id"]
             .as_str()
             .ok_or("message without an id")?
@@ -1878,11 +1994,12 @@ fn message(row: Value) -> Result<Message, crate::Error> {
         live: false,
         point_read: false,
         tag_rendered: None,
-        digest: crate::runner::store::transcript::digest(&row),
+        digest,
         edit: None,
         tags: Vec::new(),
         message: row,
-    })
+    };
+    Ok((message, bytes))
 }
 
 /// The session an event concerns, wherever the event shape keeps it.
@@ -3443,6 +3560,8 @@ impl TestDriver {
     }
 }
 
+#[cfg(test)]
+mod history_intake_tests;
 #[cfg(test)]
 mod marker_refused_tests;
 

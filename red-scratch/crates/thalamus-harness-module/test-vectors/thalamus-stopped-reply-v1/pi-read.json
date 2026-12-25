@@ -1,0 +1,493 @@
+{
+  "head": {
+    "session": "aedaa0bb6b7b6604",
+    "sub_index": 0,
+    "wal_seq": 12
+  },
+  "history_version": 0,
+  "incarnation": "inc_66e2990eb8ea4ed6bc2860af929a9818",
+  "messages": [
+    {
+      "created_at": 1798149444492,
+      "message": {
+        "id": "b9ae0546",
+        "message": {
+          "content": "",
+          "role": "system",
+          "sections": {
+            "cwd": "<cwd>\n/motor-home/tmp/.tmptqz8vB/work\n</cwd>",
+            "docs": "<docs>\nPi documentation (read only when the user asks about the harness itself, its SDK, extensions, themes, skills, or TUI):\n- Main documentation: /w/acct-01KXJJHK4V6DB42W1YAN2XD9QN/cf59575c7ffe72b41e68483b7c1212c8980ece802c3dfe134d1c129146734713/thalamus/pi-extension/thalamus/node_modules/@earendil-works/pi-coding-agent/README.md\n- Additional docs: /w/acct-01KXJJHK4V6DB42W1YAN2XD9QN/cf59575c7ffe72b41e68483b7c1212c8980ece802c3dfe134d1c129146734713/thalamus/pi-extension/thalamus/node_modules/@earendil-works/pi-coding-agent/docs\n- Examples: /w/acct-01KXJJHK4V6DB42W1YAN2XD9QN/cf59575c7ffe72b41e68483b7c1212c8980ece802c3dfe134d1c129146734713/thalamus/pi-extension/thalamus/node_modules/@earendil-works/pi-coding-agent/examples (extensions, custom tools, SDK)\n- When reading pi docs or examples, resolve docs/... under Additional docs and examples/... under Examples, not the current working directory\n- When asked about: extensions (docs/extensions.md, examples/extensions/), themes (docs/themes.md), skills (docs/skills.md), prompt templates (docs/prompt-templates.md), TUI components (docs/tui.md), keybindings (docs/keybindings.md), SDK integrations (docs/sdk.md), custom providers (docs/custom-provider.md), adding models (docs/models.md), packages (docs/packages.md), environment variables (docs/environment-variables.md), MCP servers (docs/mcp.md), codemode scripts and non-LLM models such as classifiers and image models (docs/codemode.md)\n- Before implementing harness changes, read the relevant docs and examples in full, following related cross-references.\n</docs>",
+            "model": "<model>\nYou are powered by the model probe (provider: probe).\n</model>",
+            "preamble": "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.",
+            "rules": "<rules>\n- Use bash for file operations like ls, rg, find\n- Use read to examine files instead of cat or sed.\n- You can inspect PI_* environment variables for current model and session details.\n- Use edit for targeted changes. Batch changes to one file in a single call.\n- Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.\n- Use write only for new files or complete rewrites.\n- Be concise in your responses\n- Show file paths clearly when working with files\n</rules>",
+            "tools": "<tools>\n- read: Read file contents\n- bash: Execute bash commands (ls, grep, find, etc.)\n- edit: Make precise file edits with exact text replacement, including multiple disjoint edits in one call\n- write: Create or overwrite files\n\nAdditional tools may be available.\n</tools>"
+          },
+          "timestamp": 1798149444492,
+          "toolsAdded": [
+            {
+              "constrainedSampling": {
+                "strict": "prefer",
+                "type": "json_schema"
+              },
+              "description": "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.",
+              "name": "read",
+              "parameters": {
+                "properties": {
+                  "limit": {
+                    "description": "Maximum number of lines to read",
+                    "type": "number"
+                  },
+                  "offset": {
+                    "description": "Line number to start reading from (1-indexed)",
+                    "type": "number"
+                  },
+                  "path": {
+                    "description": "Path to the file to read (relative or absolute)",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path"
+                ],
+                "type": "object"
+              }
+            },
+            {
+              "constrainedSampling": {
+                "strict": "prefer",
+                "type": "json_schema"
+              },
+              "description": "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.",
+              "name": "bash",
+              "parameters": {
+                "properties": {
+                  "command": {
+                    "description": "Shell command to execute",
+                    "type": "string"
+                  },
+                  "timeout": {
+                    "description": "Timeout in seconds (optional, no default timeout)",
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "command"
+                ],
+                "type": "object"
+              }
+            },
+            {
+              "constrainedSampling": {
+                "strict": "prefer",
+                "type": "json_schema"
+              },
+              "description": "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.",
+              "name": "edit",
+              "parameters": {
+                "properties": {
+                  "edits": {
+                    "description": "One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead.",
+                    "items": {
+                      "properties": {
+                        "newText": {
+                          "description": "Replacement text for this targeted edit.",
+                          "type": "string"
+                        },
+                        "oldText": {
+                          "description": "Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call.",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "oldText",
+                        "newText"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "path": {
+                    "description": "Path to the file to edit (relative or absolute)",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path",
+                  "edits"
+                ],
+                "type": "object"
+              }
+            },
+            {
+              "constrainedSampling": {
+                "strict": "prefer",
+                "type": "json_schema"
+              },
+              "description": "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically creates parent directories.",
+              "name": "write",
+              "parameters": {
+                "properties": {
+                  "content": {
+                    "description": "Content to write to the file",
+                    "type": "string"
+                  },
+                  "path": {
+                    "description": "Path to the file to write (relative or absolute)",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path",
+                  "content"
+                ],
+                "type": "object"
+              }
+            }
+          ]
+        },
+        "parentId": "a10e345b",
+        "timestamp": "2026-12-24T21:57:24.494Z",
+        "type": "message"
+      },
+      "mid": "b9ae0546",
+      "ordinal": 1,
+      "role": "system",
+      "time": {
+        "created": 1798149444494
+      },
+      "tool_calls": [],
+      "written_at": 1798149444494
+    },
+    {
+      "created_at": 1798149444491,
+      "message": {
+        "id": "8e260285",
+        "message": {
+          "content": [
+            {
+              "text": "FIRST_CONTACT",
+              "type": "text"
+            }
+          ],
+          "role": "user",
+          "timestamp": 1798149444491
+        },
+        "parentId": "b9ae0546",
+        "timestamp": "2026-12-24T21:57:24.494Z",
+        "type": "message"
+      },
+      "mid": "8e260285",
+      "ordinal": 2,
+      "role": "user",
+      "time": {
+        "created": 1798149444494
+      },
+      "tool_calls": [],
+      "written_at": 1798149444494
+    },
+    {
+      "completed_at": 1798149444557,
+      "created_at": 1798149444510,
+      "message": {
+        "id": "1ed911e8",
+        "message": {
+          "api": "openai-completions",
+          "content": [
+            {
+              "text": "PROBE_DONE",
+              "type": "text"
+            }
+          ],
+          "durationMs": 46,
+          "model": "probe",
+          "provider": "probe",
+          "rawStopReason": "stop",
+          "responseId": "chatcmpl-probe",
+          "role": "assistant",
+          "stopReason": "stop",
+          "thinkingLevel": "off",
+          "timestamp": 1798149444510,
+          "usage": {
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "cost": {
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "input": 0,
+              "output": 0,
+              "total": 0,
+              "totalFromProvider": false
+            },
+            "input": 11,
+            "output": 2,
+            "reasoning": 0,
+            "totalTokens": 13
+          }
+        },
+        "parentId": "8e260285",
+        "timestamp": "2026-12-24T21:57:24.557Z",
+        "type": "message"
+      },
+      "mid": "1ed911e8",
+      "ordinal": 3,
+      "reply_model": {
+        "model": "probe",
+        "provider": "probe"
+      },
+      "role": "assistant",
+      "time": {
+        "created": 1798149444557
+      },
+      "tool_calls": [],
+      "written_at": 1798149444557
+    },
+    {
+      "created_at": 1798149448906,
+      "message": {
+        "id": "7198e5bc",
+        "message": {
+          "content": "",
+          "role": "system",
+          "sections": {
+            "rules": "<rules>\n- Use bash for file operations like ls, rg, find\n- Be concise in your responses\n- Show file paths clearly when working with files\n</rules>",
+            "tools": "<tools>\n(none)\n\nAdditional tools may be available.\n</tools>"
+          },
+          "timestamp": 1798149448906,
+          "toolsAdded": [
+            {
+              "description": "read from aft",
+              "name": "read",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "description": "bash from aft",
+              "name": "bash",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "description": "edit from aft",
+              "name": "edit",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "description": "ask from prefrontal-core",
+              "name": "ask",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "description": "browser_use from prefrontal-core",
+              "name": "browser_use",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "description": "computer_use from prefrontal-core",
+              "name": "computer_use",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "description": "knowhow from prefrontal-core",
+              "name": "knowhow",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "description": "sidekick from prefrontal-core",
+              "name": "sidekick",
+              "parameters": {
+                "properties": {},
+                "type": "object"
+              }
+            }
+          ],
+          "toolsRemoved": [
+            {
+              "name": "read"
+            },
+            {
+              "name": "bash"
+            },
+            {
+              "name": "edit"
+            },
+            {
+              "name": "write"
+            }
+          ]
+        },
+        "parentId": "48569659",
+        "timestamp": "2026-12-24T21:57:28.909Z",
+        "type": "message"
+      },
+      "mid": "7198e5bc",
+      "ordinal": 4,
+      "role": "system",
+      "time": {
+        "created": 1798149448909
+      },
+      "tool_calls": [],
+      "written_at": 1798149448909
+    },
+    {
+      "created_at": 1798149448905,
+      "delivered_as": {
+        "mode": "idle_start"
+      },
+      "message": {
+        "id": "f4331f26",
+        "message": {
+          "content": [
+            {
+              "text": "STOP_HALF_WAY first",
+              "type": "text"
+            }
+          ],
+          "role": "user",
+          "timestamp": 1798149448905
+        },
+        "parentId": "7198e5bc",
+        "timestamp": "2026-12-24T21:57:28.910Z",
+        "type": "message"
+      },
+      "mid": "f4331f26",
+      "ordinal": 5,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": true,
+        "run_id": "run_5f4456592c34c592185e7253"
+      },
+      "send_id": "stop-0",
+      "sender": "prefrontal-core",
+      "time": {
+        "created": 1798149448910
+      },
+      "tool_calls": [],
+      "written_at": 1798149448910
+    },
+    {
+      "created_at": 1798149449368,
+      "delivered_as": {
+        "mode": "idle_start"
+      },
+      "message": {
+        "id": "722b40e8",
+        "message": {
+          "content": [
+            {
+              "text": "Another way 0.",
+              "type": "text"
+            }
+          ],
+          "role": "user",
+          "timestamp": 1798149449368
+        },
+        "parentId": "1f8a7ddf",
+        "timestamp": "2026-12-24T21:57:29.369Z",
+        "type": "message"
+      },
+      "mid": "722b40e8",
+      "ordinal": 6,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_263d4ae396231a1f3173f734"
+      },
+      "send_id": "next-0",
+      "sender": "prefrontal-core",
+      "time": {
+        "created": 1798149449369
+      },
+      "tool_calls": [],
+      "written_at": 1798149449369
+    },
+    {
+      "completed_at": 1798149449449,
+      "created_at": 1798149449440,
+      "live_id": "live-3cf2c2c0-0616-4714-ad41-c37cca8e9213",
+      "message": {
+        "id": "6d70771a",
+        "message": {
+          "api": "openai-completions",
+          "content": [
+            {
+              "text": "PROBE_DONE",
+              "type": "text"
+            }
+          ],
+          "durationMs": 9,
+          "model": "probe",
+          "provider": "probe",
+          "rawStopReason": "stop",
+          "responseId": "chatcmpl-probe",
+          "role": "assistant",
+          "stopReason": "stop",
+          "thinkingLevel": "off",
+          "timestamp": 1798149449440,
+          "usage": {
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "cost": {
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "input": 0,
+              "output": 0,
+              "total": 0,
+              "totalFromProvider": false
+            },
+            "input": 11,
+            "output": 2,
+            "reasoning": 0,
+            "totalTokens": 13
+          }
+        },
+        "parentId": "722b40e8",
+        "timestamp": "2026-12-24T21:57:29.449Z",
+        "type": "message"
+      },
+      "mid": "6d70771a",
+      "ordinal": 7,
+      "part_orders": [
+        {
+          "order": 0,
+          "part": "0"
+        }
+      ],
+      "reply_model": {
+        "model": "probe",
+        "provider": "probe"
+      },
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": true,
+        "run_id": "run_263d4ae396231a1f3173f734"
+      },
+      "time": {
+        "created": 1798149449449
+      },
+      "tool_calls": [],
+      "written_at": 1798149449449
+    }
+  ]
+}

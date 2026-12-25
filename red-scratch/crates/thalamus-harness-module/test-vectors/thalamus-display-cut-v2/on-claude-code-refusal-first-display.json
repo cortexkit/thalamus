@@ -1,0 +1,100 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_73ed5ad056d64a389aa3c0e0bd43040b",
+  "messages": [
+    {
+      "mid": "9399972a93426e32f3d3e5e2a644219faf539940386e3dc2033d298a653afbde",
+      "ordinal": 1,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "Call echo.",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": "Call echo."
+      },
+      "written_at": 1797655891213
+    },
+    {
+      "mid": "d43ab0e0b8ec9db790a6459cb2f4bc4ffce02825ca05063162023be60912ced9",
+      "ordinal": 2,
+      "row": {
+        "parts": [],
+        "role": "system",
+        "text": ""
+      },
+      "written_at": 1797655891213
+    },
+    {
+      "mid": "msg_tool",
+      "ordinal": 3,
+      "row": {
+        "model": "claude-haiku-5-5",
+        "parts": [
+          {
+            "part": "0",
+            "text": "Calling echo.",
+            "type": "text"
+          },
+          {
+            "arguments": "{\"text\":\"hello\"}",
+            "call_key": "msg_tool/toolu_limit",
+            "finished_at": 1797655891381,
+            "name": "echo",
+            "part": "1",
+            "schema_pin": "tp1:echo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+            "started_at": 1797655891380,
+            "tool_call_id": "toolu_limit",
+            "type": "tool_call"
+          }
+        ],
+        "role": "assistant",
+        "text": "Calling echo."
+      },
+      "written_at": 1797655891394
+    },
+    {
+      "mid": "a453d3c26e890ffd18546c6be78b71b597d9421451a3d71b97cf301ace80e25c",
+      "ordinal": 4,
+      "row": {
+        "parts": [
+          {
+            "content": "{\"code\":\"echo_refused\",\"detail\":{\"raw\":\"tab\\there\"},\"message\":\"ab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\nab\\\"c\\u0007d\\n[The runner cut this result: 2225 more lines (15575 bytes) were left out.]\",\"outcome\":\"provider_error\"}",
+            "cut": {
+              "bytes_omitted": 15575,
+              "lines_omitted": 2225
+            },
+            "is_error": true,
+            "part": "0",
+            "tool_call_id": "toolu_limit",
+            "type": "tool_result"
+          }
+        ],
+        "role": "user",
+        "text": ""
+      },
+      "written_at": 1797655891425
+    },
+    {
+      "mid": "msg_first",
+      "ordinal": 5,
+      "row": {
+        "model": "claude-haiku-5-5",
+        "parts": [
+          {
+            "part": "0",
+            "text": "Done.",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "Done."
+      },
+      "written_at": 1797655891425
+    }
+  ]
+}

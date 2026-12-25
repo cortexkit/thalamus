@@ -1,0 +1,344 @@
+use cortexkit_role_harness::HarnessError;
+use cortexkit_role_llm_runner_conformance::{Reply, RouteFailure, RunnerRoute, SubscribeOutcome};
+use serde_json::{json, Value};
+use std::{path::Path, time::Duration};
+use subc_protocol::{Flags, Frame, FrameType, Priority};
+use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
+use tokio::{
+    net::TcpStream,
+    sync::Mutex,
+    time::{timeout, Instant},
+};
+
+use super::tool_result_cut;
+
+fn failure(error: impl std::fmt::Display) -> RouteFailure {
+    RouteFailure::new(error.to_string())
+}
+pub async fn connect(path: &Path) -> Result<TcpStream, HarnessError> {
+    let config = connection_file::read(path).map_err(|e| HarnessError::new(e.to_string()))?;
+    let endpoint = &config.endpoints[0];
+    if endpoint.host != "127.0.0.1" && endpoint.host != "localhost" {
+        return Err(HarnessError::new("private daemon must use loopback"));
+    }
+    let mut stream = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
+        .await
+        .map_err(|e| HarnessError::new(e.to_string()))?;
+    authenticate_client(&mut stream, &config, Duration::from_secs(3))
+        .await
+        .map_err(|e| HarnessError::new(e.to_string()))?;
+    Ok(stream)
+}
+pub async fn send(
+    stream: &mut TcpStream,
+    ty: FrameType,
+    channel: u16,
+    epoch: u32,
+    corr: u64,
+    body: Value,
+) -> Result<(), RouteFailure> {
+    let flags = Flags::new(false, Priority::Interactive, false);
+    // CANCEL, PING, PONG and GOODBYE are header-only frames: the daemon rejects any body.
+    let body = if ty.is_pure_header() {
+        Vec::new()
+    } else {
+        serde_json::to_vec(&body).map_err(failure)?
+    };
+    let frame = Frame::build(ty, flags, channel, epoch, corr, body).map_err(failure)?;
+    write_frame(stream, &frame).await.map_err(failure)
+}
+async fn receive(stream: &mut TcpStream, corr: u64) -> Result<Frame, RouteFailure> {
+    loop {
+        let frame = read_frame(stream)
+            .await
+            .map_err(failure)?
+            .ok_or_else(|| failure("daemon EOF"))?;
+        if frame.header.ty == FrameType::Ping {
+            send(
+                stream,
+                FrameType::Pong,
+                frame.header.channel,
+                frame.header.epoch,
+                frame.header.corr,
+                Value::Null,
+            )
+            .await?;
+        } else if frame.header.corr == corr {
+            return Ok(frame);
+        }
+    }
+}
+pub async fn rpc(
+    stream: &mut TcpStream,
+    channel: u16,
+    epoch: u32,
+    corr: u64,
+    body: Value,
+) -> Result<Reply, RouteFailure> {
+    send(stream, FrameType::Request, channel, epoch, corr, body).await?;
+    let frame = timeout(Duration::from_secs(90), receive(stream, corr))
+        .await
+        .map_err(failure)??;
+    match frame.header.ty {
+        FrameType::Response => Ok(Reply::Response(
+            serde_json::from_slice(&frame.body).map_err(failure)?,
+        )),
+        FrameType::Error => Ok(Reply::Error(
+            serde_json::from_slice(&frame.body).map_err(failure)?,
+        )),
+        ty => Err(failure(format!("unexpected RPC frame {ty:?}"))),
+    }
+}
+/// The answer inside an llm-runner role RESPONSE body, which must be exactly
+/// `{"result": <answer>}`. The kit checks typed answers, so the envelope is removed
+/// here by the contract's reader, and any other body shape (a bare answer, extra
+/// members) fails the call by name rather than reaching the kit. Refusals are ERROR
+/// frames and never get here.
+fn role_answer(method: &str, body: Value) -> Result<Value, RouteFailure> {
+    let bytes = serde_json::to_vec(&body).map_err(failure)?;
+    cortexkit_role_llm_runner::wire::read_reply(&bytes).map_err(|error| {
+        if method == "harness.test_read_grant" {
+            return failure(format!(
+                "private read-grant reply has an invalid envelope ({})",
+                error.name()
+            ));
+        }
+        failure(format!(
+            "{method} reply is not exactly {{\"result\": <answer>}} ({}): {body}",
+            error.name()
+        ))
+    })
+}
+
+#[test]
+fn a_malformed_private_read_grant_reply_never_prints_its_capability() {
+    let token = thalamus_holder::secret::random_hex(32);
+    let failure = role_answer("harness.test_read_grant", json!({"token":token})).unwrap_err();
+    assert!(!failure.message.contains(&token));
+}
+
+/// Whether the runner refused a request only because its host hasn't listed its models yet.
+/// A Pi host lists them once its first Pi is up. The refusal writes nothing and tells the
+/// caller to ask again, which the kit leaves to its adapter.
+fn models_unread(reply: &Reply) -> bool {
+    matches!(reply, Reply::Error(refusal)
+        if refusal.code == cortexkit_role_llm_runner::errors::TRANSIENT
+            && refusal.message.contains("can't say yet which models it can select"))
+}
+
+pub struct Route {
+    pub stream: Mutex<TcpStream>,
+    pub channel: u16,
+    pub epoch: u32,
+    /// The daemon's connection file and the `route.open` request this route was opened
+    /// with, so a call made while another is still waiting for its reply can open a route
+    /// of its own ([`Route::overlapping`]).
+    connection: std::path::PathBuf,
+    open: Value,
+    cut_reads: Option<tool_result_cut::Capture>,
+}
+impl Route {
+    pub async fn open(path: &Path, request: Value) -> Result<Self, HarnessError> {
+        let mut stream = connect(path).await?;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut corr = 1;
+        loop {
+            let reply = rpc(&mut stream, 0, 0, corr, request.clone())
+                .await
+                .map_err(|e| HarnessError::new(e.message))?;
+            match reply {
+                Reply::Response(value) => {
+                    return Ok(Self {
+                        connection: path.to_path_buf(),
+                        open: request,
+                        cut_reads: None,
+                        stream: Mutex::new(stream),
+                        channel: value["route_channel"]
+                            .as_u64()
+                            .ok_or_else(|| HarnessError::new(format!("bad route.open: {value}")))?
+                            as u16,
+                        epoch: value["route_epoch"]
+                            .as_u64()
+                            .ok_or_else(|| HarnessError::new("missing route epoch"))?
+                            as u32,
+                    })
+                }
+                Reply::Error(value)
+                    if ["target_unavailable", "module_warming"].contains(&value.code.as_str())
+                        && Instant::now() < deadline =>
+                {
+                    corr += 1;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                reply => return Err(HarnessError::new(format!("route.open: {reply:?}"))),
+            }
+        }
+    }
+
+    pub(super) fn observe_cut_reads(&mut self, capture: tool_result_cut::Capture) {
+        self.cut_reads = Some(capture);
+    }
+
+    /// Make the call `body` over a new route opened like this one. One connection carries
+    /// one call at a time, so a call made while another is still waiting for its reply
+    /// (a fork's question held at the model while the case asks something else of the
+    /// fork) would otherwise wait for it, and the held call waits for the case.
+    async fn overlapping(&self, body: Value) -> Result<Reply, RouteFailure> {
+        let route = Route::open(&self.connection, self.open.clone())
+            .await
+            .map_err(|error| failure(format!("{error:?}")))?;
+        let mut stream = route.stream.lock().await;
+        rpc(&mut stream, route.channel, route.epoch, 1000, body).await
+    }
+
+    /// Dedicated reader for cases that need one subscription to span a model hold.
+    /// Read complete transport frames in the task; a timed wait for the next event
+    /// must not cancel a partially read frame.
+    pub async fn record(self, params: Value) -> Result<Recording, HarnessError> {
+        let mut stream = self.stream.into_inner();
+        send(
+            &mut stream,
+            FrameType::Request,
+            self.channel,
+            self.epoch,
+            1001,
+            json!({"method":"session.subscribe","params":params}),
+        )
+        .await
+        .map_err(|error| HarnessError::new(error.message))?;
+        let (sender, events) = tokio::sync::mpsc::channel(128);
+        let task = tokio::spawn(async move {
+            loop {
+                let result = match receive(&mut stream, 1001).await {
+                    Ok(frame) if frame.header.ty == FrameType::StreamData => {
+                        serde_json::from_slice(&frame.body).map_err(failure)
+                    }
+                    Ok(frame) => Err(failure(format!(
+                        "subscription ended with {:?}: {}",
+                        frame.header.ty,
+                        String::from_utf8_lossy(&frame.body)
+                    ))),
+                    Err(error) => Err(error),
+                };
+                let ended = result.is_err();
+                if sender.send(result).await.is_err() || ended {
+                    break;
+                }
+            }
+        });
+        Ok(Recording { events, task })
+    }
+}
+
+pub struct Recording {
+    events: tokio::sync::mpsc::Receiver<Result<Value, RouteFailure>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Recording {
+    pub async fn next(&mut self) -> Result<Value, HarnessError> {
+        self.events
+            .recv()
+            .await
+            .ok_or_else(|| HarnessError::new("subscription reader closed"))?
+            .map_err(|error| HarnessError::new(error.message))
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+#[async_trait::async_trait]
+impl RunnerRoute for Route {
+    async fn request(&self, method: &str, params: Value) -> Result<Reply, RouteFailure> {
+        let trace_receipt = method == "session.send"
+            && params["send_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("cf-queued-"))
+            && std::env::var_os("KIT_TRACE_PROMOTED_SEND").is_some();
+        let body = json!({"method":method,"params":params});
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let reply = loop {
+            let reply = match self.stream.try_lock() {
+                Ok(mut stream) => {
+                    rpc(&mut stream, self.channel, self.epoch, 1000, body.clone()).await?
+                }
+                Err(_) => self.overlapping(body.clone()).await?,
+            };
+            if !(models_unread(&reply) && Instant::now() < deadline) {
+                break reply;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
+        if trace_receipt {
+            eprintln!("KIT_PROMOTED_SEND_RECEIPT {reply:?}");
+        }
+        match reply {
+            Reply::Response(body) => {
+                let answer = role_answer(method, body)?;
+                if method == cortexkit_role_llm_runner::ops::SESSION_READ {
+                    if let Some(capture) = &self.cut_reads {
+                        capture.read_page(&answer);
+                    }
+                }
+                Ok(Reply::Response(answer))
+            }
+            refusal => Ok(refusal),
+        }
+    }
+    async fn subscribe(&self, params: Value) -> Result<SubscribeOutcome, RouteFailure> {
+        let mut stream = self.stream.lock().await;
+        send(
+            &mut stream,
+            FrameType::Request,
+            self.channel,
+            self.epoch,
+            1001,
+            json!({"method":"session.subscribe","params":params}),
+        )
+        .await?;
+        let mut events = Vec::new();
+        loop {
+            match timeout(Duration::from_millis(500), receive(&mut stream, 1001)).await {
+                Err(_) => break,
+                Ok(Err(error)) => return Err(error),
+                Ok(Ok(frame)) => match frame.header.ty {
+                    FrameType::Error => {
+                        return Ok(SubscribeOutcome::Refused(
+                            serde_json::from_slice(&frame.body).map_err(failure)?,
+                        ))
+                    }
+                    FrameType::StreamData => {
+                        events.push(serde_json::from_slice(&frame.body).map_err(failure)?)
+                    }
+                    FrameType::StreamEnd => break,
+                    FrameType::Response => {}
+                    ty => return Err(failure(format!("unexpected subscription frame {ty:?}"))),
+                },
+            }
+        }
+        send(
+            &mut stream,
+            FrameType::Cancel,
+            self.channel,
+            self.epoch,
+            1001,
+            Value::Null,
+        )
+        .await?;
+        // Every subscription here uses correlation 1001, so read the cancelled stream's
+        // own end before the next one starts: a runner answers a CANCEL with a terminal
+        // frame, which the next subscription would otherwise take as its own. A runner
+        // that answers nothing lets this wait run out.
+        while let Ok(Ok(frame)) =
+            timeout(Duration::from_millis(500), receive(&mut stream, 1001)).await
+        {
+            if matches!(frame.header.ty, FrameType::StreamEnd | FrameType::Error) {
+                break;
+            }
+        }
+        Ok(SubscribeOutcome::Events(events))
+    }
+}

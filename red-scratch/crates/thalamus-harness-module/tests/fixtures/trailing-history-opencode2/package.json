@@ -1,0 +1,6 @@
+{
+  "name": "trailing-history-stand-in",
+  "private": true,
+  "type": "module",
+  "main": "./index.mjs"
+}

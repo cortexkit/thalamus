@@ -1,0 +1,11 @@
+{
+  "op": "route.account_observe",
+  "params": {
+    "admission_id": "48a22d92-303d-4d5b-bf47-38fae52b5ead",
+    "event_id": "48a22d92-303d-4d5b-bf47-38fae52b5ead:end:account_limit_exhausted",
+    "kind": "account_limit_exhausted",
+    "limit_window": "seven_day",
+    "resets_at_ms": 1797653100000,
+    "resets_at_source": "body"
+  }
+}

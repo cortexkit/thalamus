@@ -1,0 +1,170 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_381a3fdc2b5f440794a8f7456d147a77",
+  "messages": [
+    {
+      "mid": "step-0",
+      "ordinal": 1,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "Hello.",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": "Hello."
+      },
+      "written_at": 1798131333352
+    },
+    {
+      "mid": "step-1",
+      "ordinal": 2,
+      "row": {
+        "model": "antigravity-gemini-4-neon",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "step-1",
+          "set_id": "empty-reply:step-1"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "Stand-in final response.",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "Stand-in final response."
+      },
+      "written_at": 1798131333423
+    },
+    {
+      "mid": "step-2",
+      "ordinal": 3,
+      "row": {
+        "parts": [
+          {
+            "media": {
+              "byte_size": 73,
+              "height": 2,
+              "kind": "image",
+              "mime": "image/png",
+              "sha256": "6e559f2daeb4e45546f808456db3aac64e14154870058b54fc9d9319d7e5dc30",
+              "type": "media_ref",
+              "width": 2
+            },
+            "mime": "image/png",
+            "part": "0",
+            "type": "file"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": ""
+      },
+      "written_at": 1798131334453
+    },
+    {
+      "mid": "step-3",
+      "ordinal": 4,
+      "row": {
+        "model": "antigravity-gemini-4-neon",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "step-3",
+          "set_id": "empty-reply:step-3"
+        },
+        "parts": [
+          {
+            "arguments": "{\"text\":\"a photo\",\"toolSummary\":\"Echo text\"}",
+            "call_key": "g:5cc2f5ef-9255-4e9d-99b1-0b2224c249c5/step-3/72d3925a-9086-4961-819b-af5a5d326e14",
+            "finished_at": 1798131334763,
+            "name": "echo",
+            "part": "0",
+            "schema_pin": "tp1:echo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+            "started_at": 1798131334615,
+            "tool_call_id": "72d3925a-9086-4961-819b-af5a5d326e14",
+            "type": "tool_call"
+          }
+        ],
+        "role": "assistant",
+        "text": ""
+      },
+      "written_at": 1798131334478
+    },
+    {
+      "mid": "step-4",
+      "ordinal": 5,
+      "row": {
+        "parts": [
+          {
+            "content": "ECHO_RECOVERED",
+            "part": "0",
+            "tool_call_id": "72d3925a-9086-4961-819b-af5a5d326e14",
+            "type": "tool_result"
+          }
+        ],
+        "role": "tool",
+        "text": ""
+      },
+      "written_at": 1798131334547
+    },
+    {
+      "mid": "step-5",
+      "ordinal": 6,
+      "row": {
+        "parts": [
+          {
+            "media": {
+              "byte_size": 73,
+              "height": 2,
+              "kind": "image",
+              "mime": "image/png",
+              "sha256": "45868f1e527751c668c906f6c543b253f8626613bb3ff8a3250b5317c267920b",
+              "type": "media_ref",
+              "width": 2
+            },
+            "mime": "image/png",
+            "part": "0",
+            "type": "file"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": ""
+      },
+      "written_at": 1798131334882
+    },
+    {
+      "mid": "step-6",
+      "ordinal": 7,
+      "row": {
+        "model": "antigravity-gemini-4-neon",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "step-6",
+          "set_id": "empty-reply:step-6"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "Stand-in final response.",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "Stand-in final response."
+      },
+      "written_at": 1798131334921
+    }
+  ]
+}

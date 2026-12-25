@@ -1,0 +1,21 @@
+{
+  "name": "failed-output",
+  "stored": {
+    "status": "error",
+    "content": "first"
+  },
+  "edits": [
+    {
+      "field": "output",
+      "value": "summary"
+    }
+  ],
+  "rendered": {
+    "content": [
+      {
+        "type": "text",
+        "text": "summary"
+      }
+    ]
+  }
+}

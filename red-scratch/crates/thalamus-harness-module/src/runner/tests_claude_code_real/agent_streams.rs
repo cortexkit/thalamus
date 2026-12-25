@@ -1,0 +1,515 @@
+//! Agent streams on real Claude Code: a session's file streamed to a stand-in
+//! session door while it runs turns with a plan tool call and an edit, then, with Claude
+//! Code stopped, deleted and rebuilt from the stream for Claude Code to resume.
+use super::{model, plan, real_claude_version, Rig};
+use crate::agent_streams::round_trip::{FileHosts, Listed, Streaming};
+use crate::runner::store::harness_content::ContentLocator;
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+const EDIT: &str = "mcp__thalamus__edit";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_agent_data_freeze_blocks_send_until_abort() {
+    let rig = Rig::start_with("move-freeze-claude-code", None, &json!({})).await;
+    let binding = rig.binding("cc-move-freeze");
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt":"First turn", "send_id":"first", "model":model(), "plan":plan()}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    crate::agent_streams::round_trip::check_move_cut(
+        &rig.runner,
+        &binding,
+        "claude-code-session",
+        Arc::new(FileHosts(real_claude_version().into())),
+    )
+    .await;
+    let after = rig
+        .turn(&binding, json!({"prompt":"After abort", "send_id":"after"}))
+        .await;
+    assert_eq!(after["state"], "completed", "{after}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_move_preserves_next_request_except_device_id() {
+    claude_move_and_return(false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a move-proven Claude Code in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_move_with_registered_name_preserves_next_request() {
+    claude_move_and_return(false, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_rebuilds_after_return_preserving_request_except_device_id() {
+    claude_move_and_return(true, false).await;
+}
+
+async fn claude_move_and_return(rebuild: bool, named: bool) {
+    use crate::agent_data::receive::FileHost;
+    use crate::agent_streams::round_trip::{
+        change_cwd_for_measurement, check_move_ride, check_running_move, for_agent_move,
+        queue_move_ride, StreamMove, MOVE_RIDE,
+    };
+    use crate::claude_code::process::session_file;
+    use crate::runner::host::Host;
+
+    let a = Rig::start_with("cc-move-source", None, &json!({})).await;
+    let b = Rig::start_with("cc-move-receiver", None, &json!({})).await;
+    let c = Rig::start_with("cc-move-cwd-control", None, &json!({})).await;
+    let with_ride = !rebuild && !named;
+    let _gateways = if with_ride {
+        Some((
+            a.through_gateway().await,
+            b.through_gateway().await,
+            c.through_gateway().await,
+        ))
+    } else {
+        None
+    };
+    let from = for_agent_move(a.binding("cc-cross-folder"));
+    let to = for_agent_move(b.binding("cc-cross-folder"));
+    let reference = from.session_ref().unwrap();
+    let name = named.then_some(from.identity.session.as_str());
+    assert_eq!(to.session_ref().unwrap(), reference);
+    let old_folder = from.project_root().unwrap();
+    let new_folder = to.project_root().unwrap();
+    let mut control = c.binding("cc-cross-folder");
+    control.set_folder(new_folder);
+    let control = for_agent_move(control);
+    assert_ne!(old_folder, new_folder);
+    let mut surface = plan();
+    if with_ride {
+        surface["senders"] = json!([{"module":"magic-context"}]);
+    }
+    for (send, prompt) in [
+        ("t1", "Start the conversation."),
+        ("t2", "Keep this context."),
+    ] {
+        let mut params = json!({"send_id":send,"prompt":prompt});
+        if send == "t1" {
+            params["model"] = model();
+            params["plan"] = surface.clone();
+        } else if with_ride {
+            queue_move_ride(&a.runner, &from, "move-ride", MOVE_RIDE).await;
+            params["prompt"] = json!("[[script:cc-echo]] Call echo before the move.");
+        }
+        let done = if !rebuild && send == "t1" {
+            // Hold a plain answer so the refusal names the run rather than a tool call.
+            params["prompt"] = json!(format!("[[script:slowfinal]] {prompt}"));
+            let run = a.start_run(&from, params).await;
+            a.wait_for_request(prompt).await;
+            check_running_move(
+                &a.runner,
+                "claude-code-session",
+                name.unwrap_or(&reference),
+                &run,
+            )
+            .await;
+            a.release("release");
+            super::settle(&a.runner, &from, &run, 120).await
+        } else {
+            a.turn(&from, params).await
+        };
+        assert_eq!(done["state"], "completed", "{done}");
+    }
+    if with_ride {
+        check_move_ride(&a.runner, &from, "move-ride").await;
+    }
+    let before = a.runner.session(&reference).unwrap().unwrap();
+    assert!(crate::agent_streams::is_agent_head(&before));
+    let ends = run_ends(&a, &from).await;
+    let Some(ContentLocator::ClaudeCode { file, session }) = before.content.as_ref() else {
+        panic!("missing source journal")
+    };
+    let id = uuid::Uuid::parse_str(session).unwrap();
+    let target = session_file(
+        &b.root.join("claude-code/sessions").join(id.to_string()),
+        new_folder,
+        id,
+    );
+    let mut cut =
+        StreamMove::export(&a.runner, &reference, name, "claude-code-session", rebuild).await;
+    // Claude Code has written the lines it adds as it ends, so its file stays as it was cut.
+    assert!(a.host.running_processes().is_empty());
+    let original = std::fs::read(file).unwrap();
+    assert!(String::from_utf8_lossy(&original).contains(old_folder.to_str().unwrap()));
+    cut.receive(
+        &b.runner,
+        &b.root,
+        new_folder,
+        FileHost::ClaudeCode(b.host.clone()),
+        &target,
+        true,
+    )
+    .await;
+    assert!(std::fs::read(&target).unwrap() == original);
+    cut.restart_receiver(&b.runner).await;
+
+    let control_target = session_file(
+        &c.root.join("claude-code/sessions").join(id.to_string()),
+        new_folder,
+        id,
+    );
+    cut.receive(
+        &c.runner,
+        &c.root,
+        new_folder,
+        FileHost::ClaudeCode(c.host.clone()),
+        &control_target,
+        false,
+    )
+    .await;
+    change_cwd_for_measurement(&control_target, old_folder, new_folder);
+    advance_mock_ids(&a, &[&b, &c]).await;
+
+    for (rig, binding) in [(&b, &to), (&c, &control)] {
+        let started = rig
+            .call(
+                binding,
+                "harness.host_start",
+                json!({"send_id":"start-moved","plan":surface,"model":model()}),
+            )
+            .await;
+        assert_eq!(started["started"], true, "{started}");
+        rig.call(
+            binding,
+            "session.adopt",
+            json!({"send_id":"adopt-moved","plan":surface}),
+        )
+        .await;
+    }
+    let after = b.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(after.lineage, before.lineage);
+    assert_eq!(run_ends(&b, &to).await, ends);
+    assert_eq!(after.project_root, new_folder.to_str().unwrap());
+    assert_eq!(
+        after.host.unwrap().native_id,
+        before.host.unwrap().native_id
+    );
+
+    if rebuild {
+        for (rig, binding) in [(&b, &to), (&c, &control)] {
+            let done = rig
+                .turn(
+                    binding,
+                    json!({"send_id":"away","prompt":"A turn on the other computer."}),
+                )
+                .await;
+            assert_eq!(done["state"], "completed", "{done}");
+        }
+        let appended = std::fs::read(&target).unwrap();
+        assert_eq!(
+            cut.file_tail(&b.runner).await,
+            appended.strip_prefix(original.as_slice()).unwrap()
+        );
+        advance_mock_ids(&b, &[&a]).await;
+    }
+    cut.return_copy(
+        &a.runner,
+        &from,
+        &a.root,
+        FileHost::ClaudeCode(a.host.clone()),
+        file,
+        rebuild.then_some((b.runner.as_ref(), target.as_path())),
+    )
+    .await;
+    if rebuild {
+        let started = a
+            .call(
+                &from,
+                "harness.host_start",
+                json!({"send_id":"start-returned","plan":surface,"model":model()}),
+            )
+            .await;
+        assert_eq!(started["started"], true, "{started}");
+        a.call(
+            &from,
+            "session.adopt",
+            json!({"send_id":"adopt-returned","plan":surface}),
+        )
+        .await;
+    }
+    let next = "What comes after the move?";
+    for (rig, binding) in [(&a, &from), (&b, &to), (&c, &control)] {
+        let done = rig
+            .turn(binding, json!({"send_id":"after-move","prompt":next}))
+            .await;
+        assert_eq!(done["state"], "completed", "{done}");
+    }
+    assert!(std::fs::metadata(&target).unwrap().len() > original.len() as u64);
+    crate::agent_streams::round_trip::check_move_billing_root(
+        &b.host.billing().roots_file(),
+        "claude-code",
+        &reference,
+        original.len() as u64,
+        named,
+    );
+    let actual = sent_with(&b, next);
+    if with_ride {
+        assert_eq!(actual.matches(MOVE_RIDE).count(), 1, "{actual}");
+    }
+    assert!(
+        !actual.contains(old_folder.to_str().unwrap()),
+        "the source working folder reached the model"
+    );
+    assert_only_device_id_differs(&actual, &sent_with(&a, next));
+    assert_only_device_id_differs(&actual, &sent_with(&c, next));
+}
+
+/// Which message ends which run, as a reader is told.
+async fn run_ends(rig: &Rig, binding: &super::super::Binding) -> Vec<(Value, Value)> {
+    let page = rig
+        .call(binding, "session.read", json!({"limit": 50}))
+        .await;
+    let rows = page["messages"].as_array().unwrap().iter();
+    let ends: Vec<_> = rows
+        .filter(|row| row["run"]["final"] == true)
+        .map(|row| (row["mid"].clone(), row["run"]["run_id"].clone()))
+        .collect();
+    assert_eq!(ends.len(), 2, "{page}");
+    ends
+}
+
+async fn advance_mock_ids(source: &Rig, receivers: &[&Rig]) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // The stand-in generates message IDs from its HTTP request counter. Even a GET
+    // that returns 404 advances that counter without adding messages to a session.
+    // This keeps a resumed turn from reusing an ID already in the imported journal.
+    let sent = std::fs::read_to_string(source.out.join("requests.jsonl")).unwrap();
+    for receiver in receivers {
+        for _ in sent.lines() {
+            let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", receiver.port))
+                .await
+                .unwrap();
+            socket
+                .write_all(b"GET /reserve-message-id HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut reply = Vec::new();
+            socket.read_to_end(&mut reply).await.unwrap();
+            assert!(reply.starts_with(b"HTTP/1.1 404"));
+        }
+    }
+}
+
+fn assert_only_device_id_differs(left: &str, right: &str) {
+    fn split(body: &str) -> (&str, &str, String) {
+        let parsed: Value = serde_json::from_str(body).unwrap();
+        let user: Value =
+            serde_json::from_str(parsed["metadata"]["user_id"].as_str().unwrap()).unwrap();
+        let id = user["device_id"].as_str().unwrap();
+        assert_eq!(id.len(), 64);
+        assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let marker = format!(r#"\"device_id\":\"{id}\""#);
+        let (prefix, suffix) = body
+            .split_once(&marker)
+            .expect("CLI device_id field in the raw request");
+        assert!(!suffix.contains(&marker));
+        (prefix, suffix, id.to_owned())
+    }
+    let (left_before, left_after, left_id) = split(left);
+    let (right_before, right_after, right_id) = split(right);
+    assert_ne!(
+        left_id, right_id,
+        "each isolated device has its own CLI metadata"
+    );
+    assert_eq!(
+        (left_before, left_after),
+        (right_before, right_after),
+        "all other request bytes must match"
+    );
+}
+
+/// [`plan`] offering `edit` beside `echo`, both served by the plan's provider.
+fn edit_plan() -> Value {
+    let mut plan = plan();
+    let tools: Vec<Value> = ["echo", "edit"]
+        .iter()
+        .map(|name| json!({"name": name, "capabilities": ["prefrontal-core:knowhow.read/v1"]}))
+        .collect();
+    plan["composition"]["providers"] = json!([{"provider": "prefrontal-core", "tools": tools}]);
+    plan["composition_digest"] = json!(cortexkit_role_tool_provider::catalog::composition_digest(
+        &plan["composition"]
+    )
+    .unwrap());
+    plan
+}
+
+/// The model request bodies the stand-in received, exactly as it recorded their text.
+fn sent(rig: &Rig) -> Vec<String> {
+    let text = std::fs::read_to_string(rig.out.join("requests.jsonl")).unwrap();
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|entry| entry["kind"] == "main")
+        .filter_map(|entry| entry["body"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The newest model request whose body holds `text`.
+fn sent_with(rig: &Rig, text: &str) -> String {
+    sent(rig)
+        .into_iter()
+        .rev()
+        .find(|body| body.contains(text))
+        .unwrap_or_else(|| panic!("no request held {text:?}"))
+}
+
+/// A real Claude Code session streamed while it runs four turns, one with a plan
+/// tool call and one with an edit. With Claude Code stopped, the session file is what the
+/// stream rebuilds, byte for byte. Claude Code resumes it and takes a fifth turn; stopped
+/// again, the file is deleted and rebuilt from the stream, byte for byte the file before the
+/// fifth turn, and the rebuilt session's request for the same fifth prompt is byte for byte
+/// the one sent before the deletion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_session_file_is_rebuilt_exactly_from_its_stream() {
+    let plans = json!({"cc-edit": [
+        {"text": "Editing.", "tools": [{"name": EDIT,
+            "input": {"file_path": "notes.txt", "old_string": "draft", "new_string": "final"}}]},
+        {"text": "Edited the notes."},
+    ]});
+    let mut rig = Rig::start_with("agent-streams-claude-code", None, &plans).await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("prefrontal-core".into(), "edit".into()),
+        json!({"content": [{"type": "text", "text": "EDITED notes.txt"}]}),
+    );
+    let binding = rig.binding("cc-agent-stream");
+    let reference = binding.session_ref().unwrap();
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-echo]] call echo please", "send_id": "t1",
+                "model": model(), "plan": edit_plan()}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let file = match rig.runner.session(&reference).unwrap().unwrap().content {
+        Some(ContentLocator::ClaudeCode { file, .. }) => file,
+        other => panic!("no Claude Code locator: {other:?}"),
+    };
+    let listed = Listed::new(&rig.runner, &[&reference]);
+    let mut streaming = Streaming::start(
+        listed.clone(),
+        Arc::new(FileHosts(real_claude_version().into())),
+    );
+    streaming.settle().await;
+    for (send, prompt) in [
+        ("t2", "[[script:cc-edit]] edit the notes"),
+        ("t3", "Third turn."),
+        ("t4", "Fourth turn."),
+    ] {
+        let status = rig
+            .turn(&binding, json!({"prompt": prompt, "send_id": send}))
+            .await;
+        assert_eq!(status["state"], "completed", "{status}");
+        streaming.settle().await;
+    }
+    let ran: Vec<String> = rig
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(_, body)| body["name"].as_str().map(str::to_owned))
+        .filter(|name| name == "echo" || name == "edit")
+        .collect();
+    assert_eq!(ran, ["echo", "edit"], "the plan tool call and the edit ran");
+
+    // Claude Code stops, as it does when the module stops; its file then holds the whole
+    // session, and the stream all of it.
+    rig.restart().await;
+    listed.set_runner(&rig.runner);
+    streaming.settle().await;
+    let original = std::fs::read(&file).unwrap();
+    assert!(
+        streaming.replay(&reference).file == original,
+        "the stream doesn't rebuild the session file"
+    );
+    streaming.stop();
+
+    let fifth = json!({"prompt": "Fifth turn.", "send_id": "t5"});
+    let before = rig.turn(&binding, fifth).await;
+    assert_eq!(before["state"], "completed", "{before}");
+    let sent_before = sent_with(&rig, "Fifth turn.");
+    let requests = sent(&rig).len();
+    rig.restart().await;
+    listed.set_runner(&rig.runner);
+
+    std::fs::remove_file(&file).unwrap();
+    streaming.restore(&reference, None).await;
+    assert!(
+        std::fs::read(&file).unwrap() == original,
+        "the rebuilt file differs from the one the stream ended on"
+    );
+    let again = json!({"prompt": "Fifth turn.", "send_id": "t5-again"});
+    let after = rig.turn(&binding, again).await;
+    assert_eq!(after["state"], "completed", "{after}");
+    assert!(sent(&rig).len() > requests, "no new request went out");
+    assert_eq!(sent_with(&rig, "Fifth turn."), sent_before);
+}
+
+/// A quick session on real Claude Code whose starter asked for a backup. Its file is lost
+/// and comes back by itself, and its next request is byte for byte the one it would have
+/// sent without the loss.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_quick_session_comes_back_by_itself() {
+    use crate::agent_streams::round_trip::{backed_up, comes_back_by_itself};
+
+    let mut rig = Rig::start_with("cc-comes-back", None, &json!({})).await;
+    let binding = rig.binding("cc-quick");
+    let reference = binding.session_ref().unwrap();
+    for (send, prompt) in [("t1", "First turn."), ("t2", "Second turn.")] {
+        let mut params = json!({"prompt": prompt, "send_id": send});
+        if send == "t1" {
+            params["model"] = model();
+            params["plan"] = plan();
+            params["retention_policy"] = backed_up();
+        }
+        let done = rig.turn(&binding, params).await;
+        assert_eq!(done["state"], "completed", "{done}");
+    }
+    let record = rig.runner.session(&reference).unwrap().unwrap();
+    assert!(!crate::agent_streams::is_agent_head(&record));
+    let Some(ContentLocator::ClaudeCode { file, .. }) = record.content else {
+        panic!("no Claude Code locator")
+    };
+    rig.restart().await;
+    let mut streaming = Streaming::start(
+        Listed::new(&rig.runner, &[&reference]),
+        Arc::new(FileHosts(real_claude_version().into())),
+    );
+    streaming.settle().await;
+    streaming.stop();
+    let original = std::fs::read(&file).unwrap();
+
+    let before = rig
+        .turn(&binding, json!({"prompt": "Third turn.", "send_id": "t3"}))
+        .await;
+    assert_eq!(before["state"], "completed", "{before}");
+    let sent_before = sent_with(&rig, "Third turn.");
+    let requests = sent(&rig).len();
+    rig.restart().await;
+
+    std::fs::remove_file(&file).unwrap();
+    comes_back_by_itself(&rig.runner, &binding, &streaming.door, None).await;
+    assert!(std::fs::read(&file).unwrap() == original);
+    let after = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Third turn.", "send_id": "t3-again"}),
+        )
+        .await;
+    assert_eq!(after["state"], "completed", "{after}");
+    assert!(sent(&rig).len() > requests, "no new request went out");
+    assert_eq!(sent_with(&rig, "Third turn."), sent_before);
+}

@@ -1,0 +1,73 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_fff8ff946c5c4ff1bc1d126a61e5ce37",
+  "messages": [
+    {
+      "message": {
+        "id": "9bad3358",
+        "message": {
+          "api": "openai-completions",
+          "content": [
+            {
+              "text": "AROUND_MESSAGE_REPLY_ONE_CALL",
+              "type": "text"
+            },
+            {
+              "arguments": {
+                "marker": "AROUND_MESSAGE_TOOL_CALL"
+              },
+              "id": "around-message-call",
+              "name": "conformance_echo",
+              "type": "toolCall"
+            }
+          ],
+          "durationMs": 18,
+          "model": "script-0",
+          "provider": "conformance",
+          "rawStopReason": "tool_calls",
+          "responseId": "conformance",
+          "role": "assistant",
+          "stopReason": "toolUse",
+          "thinkingLevel": "off",
+          "timestamp": 1797279550082,
+          "usage": {
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "cost": {
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "input": 0,
+              "output": 0,
+              "total": 0
+            },
+            "input": 0,
+            "output": 0,
+            "totalTokens": 0
+          }
+        },
+        "parentId": "7e0331a7",
+        "timestamp": "2026-12-14T20:19:10.101Z",
+        "type": "message"
+      },
+      "mid": "9bad3358",
+      "ordinal": 3,
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_c68d9e110776254105247291"
+      },
+      "tool_calls": [
+        {
+          "call_key": "around-message/9bad3358/around-message-call",
+          "dispatched_to": "conformance-tools",
+          "indeterminate": false,
+          "tool_call_id": "around-message-call"
+        }
+      ],
+      "written_at": 1797279550101
+    }
+  ],
+  "newer": "eyJzZXNzaW9uIjoiOGJmNWU4NmI5ZDRjMmJiYjg0N2M0N2IyYjM4ZTFiZGMiLCJoaXN0b3J5X3ZlcnNpb24iOjAsImZvcndhcmQiOnRydWUsImF0Ijo0LCJhbmNob3IiOnsib3JkaW5hbCI6MywibWlkIjoiOWJhZDMzNTgiLCJkaWdlc3QiOiJkZWM2MDhjMDQ3NmE0OWM3ZGQyMzU2NjljZDViMjNlNDI2ZmU5ZDdhZjY4OWY1NzgzYTljNzQ3NjFlNDZjYWNhIn19",
+  "older": "eyJzZXNzaW9uIjoiOGJmNWU4NmI5ZDRjMmJiYjg0N2M0N2IyYjM4ZTFiZGMiLCJoaXN0b3J5X3ZlcnNpb24iOjAsImZvcndhcmQiOmZhbHNlLCJhdCI6MywiYW5jaG9yIjp7Im9yZGluYWwiOjMsIm1pZCI6IjliYWQzMzU4IiwiZGlnZXN0IjoiZGVjNjA4YzA0NzZhNDljN2RkMjM1NjY5Y2Q1YjIzZTQyNmZlOWQ3YWY2ODlmNTc4M2E5Yzc0NzYxZTQ2Y2FjYSJ9fQ"
+}

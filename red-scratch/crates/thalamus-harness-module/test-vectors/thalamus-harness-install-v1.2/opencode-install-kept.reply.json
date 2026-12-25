@@ -1,0 +1,15 @@
+{
+  "result": {
+    "can_install": true,
+    "harness": "opencode",
+    "label": "verified",
+    "path": "/fixture/harnesses/opencode/2.6.7+20261224-1/package/bin/opencode",
+    "sign_ins": [
+      "apikey:opencode-zen"
+    ],
+    "source": "thalamus",
+    "state": "ready",
+    "update_available": false,
+    "version": "2.6.7"
+  }
+}

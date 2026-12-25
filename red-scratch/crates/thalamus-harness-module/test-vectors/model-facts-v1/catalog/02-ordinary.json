@@ -1,0 +1,26 @@
+{
+  "source": "models.dev",
+  "catalog_version": 42,
+  "resolved_at_ms": 1786532400000,
+  "models": {
+    "openai/gpt-example": {
+      "model.name": "GPT Example",
+      "limit.context": 1000000,
+      "limit.output": 128000,
+      "limit.input": 872000,
+      "capability.input_modalities": ["text", "image"],
+      "capability.reasoning": true,
+      "capability.reasoning_options": [{"type": "effort", "values": ["low", "medium", "high"]}],
+      "capability.reasoning_default": {"type": "effort", "value": "medium"},
+      "capability.persistent_reasoning": true,
+      "rate.input": 2
+    },
+    "openai/gpt-example-mini": {"model.name": "GPT Example Mini", "limit.context": 128000, "limit.output": 16000, "capability.reasoning": false},
+    "openai/api-only": {"model.name": "API only", "limit.context": 8000, "limit.output": 1000},
+    "unconfigured/model": {"model.name": "No base provider"}
+  },
+  "login_methods": [
+    {"model": "openai/gpt-example", "auth_methods": ["chatgpt"], "source_ref": "fixture", "review_by_ms": 1786532500000},
+    {"model": "openai/gpt-example-mini", "auth_methods": ["chatgpt"], "source_ref": "fixture", "review_by_ms": 1786532500000}
+  ]
+}

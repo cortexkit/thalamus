@@ -171,6 +171,8 @@ pub mod test_senders_refresh;
 pub mod tests;
 #[cfg(test)]
 mod tests_idle_heads;
+#[cfg(any(test, feature = "test-seams"))]
+pub mod tests_intake_cost;
 #[cfg(test)]
 mod tests_isolation;
 #[cfg(test)]

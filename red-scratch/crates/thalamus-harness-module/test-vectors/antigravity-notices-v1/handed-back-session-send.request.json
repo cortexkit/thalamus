@@ -1,0 +1,10 @@
+{
+  "method": "session.send",
+  "params": {
+    "delivery": [
+      "steer"
+    ],
+    "prompt": "Please also count the words.",
+    "send_id": "message"
+  }
+}

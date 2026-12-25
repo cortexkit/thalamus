@@ -1,0 +1,37 @@
+{
+  "first_ordinal": 1,
+  "history_version": 0,
+  "incarnation": "inc_pi_head_input_text",
+  "input": {
+    "attachments": "no",
+    "mime_types": [],
+    "modalities": [
+      "text"
+    ]
+  },
+  "model": {
+    "model": "text-model",
+    "provider": "test"
+  },
+  "retention_policy": {
+    "archive_after_days": 0,
+    "backup": false,
+    "keep": "forever",
+    "request_dumps": false
+  },
+  "retention_state": {
+    "source": "runner"
+  },
+  "sender": {
+    "interrupt": true,
+    "modes": [
+      "tool_result",
+      "turn_system_cleared",
+      "steer",
+      "idle_start"
+    ],
+    "owner": true
+  },
+  "service_tier": "standard",
+  "updated_at": 1000000
+}

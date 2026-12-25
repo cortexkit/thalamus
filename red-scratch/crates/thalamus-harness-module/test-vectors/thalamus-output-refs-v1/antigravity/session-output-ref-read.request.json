@@ -1,0 +1,8 @@
+{
+  "method": "session.output_ref_read",
+  "params": {
+    "length": 131072,
+    "offset": 0,
+    "ref_id": "24e9c2c2-a042-4bd7-8119-387b2e5ad1e9"
+  }
+}

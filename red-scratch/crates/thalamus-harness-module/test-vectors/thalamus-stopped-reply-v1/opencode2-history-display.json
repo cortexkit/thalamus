@@ -1,0 +1,105 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_b3fd723f4ee048d1bcc0d6a3bf224dea",
+  "messages": [
+    {
+      "mid": "msg_2aa0f65b8001skjIm0XFZkkmK0",
+      "ordinal": 1,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "Get ready.",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": "Get ready."
+      },
+      "written_at": 1798149465626
+    },
+    {
+      "mid": "msg_2aa0f6635001mr7DD4ZhZoBWe9",
+      "ordinal": 2,
+      "row": {
+        "model": "probe/probe",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "msg_2aa0f6635001mr7DD4ZhZoBWe9",
+          "set_id": "empty-reply:msg_2aa0f6635001mr7DD4ZhZoBWe9"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "PROBE_DONE",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "PROBE_DONE"
+      },
+      "written_at": 1798149465855
+    },
+    {
+      "mid": "msg_2aa0f67f6001MJQmJVkBT2r49t",
+      "ordinal": 3,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "STOP_HALF_WAY",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": "STOP_HALF_WAY"
+      },
+      "written_at": 1798149466154
+    },
+    {
+      "mid": "msg_2aa0f6abc001mBOd1o5vEMJ1ke",
+      "ordinal": 4,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "Say it another way.",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": "Say it another way."
+      },
+      "written_at": 1798149466856
+    },
+    {
+      "mid": "msg_2aa0f6af7001JEVMr4CXWLOwJK",
+      "ordinal": 5,
+      "row": {
+        "model": "probe/probe",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "msg_2aa0f6af7001JEVMr4CXWLOwJK",
+          "set_id": "empty-reply:msg_2aa0f6af7001JEVMr4CXWLOwJK"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "PROBE_DONE",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "PROBE_DONE"
+      },
+      "written_at": 1798149466958
+    }
+  ]
+}

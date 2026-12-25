@@ -1,0 +1,32 @@
+{
+  "reply": {
+    "providers": [
+      {
+        "items": [
+          {
+            "id": "task-7",
+            "kind": "shell",
+            "label": "Workspace tests",
+            "outcome": "stopped"
+          }
+        ],
+        "outcome": "answered",
+        "provider": "aft"
+      },
+      {
+        "outcome": "not_declared",
+        "provider": "magic-context"
+      },
+      {
+        "outcome": "no_answer",
+        "provider": "prefrontal-core"
+      }
+    ],
+    "runner": {
+      "items": []
+    }
+  },
+  "request": {
+    "request_id": "stop-2"
+  }
+}

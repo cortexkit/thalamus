@@ -1,0 +1,42 @@
+{
+  "applied": {
+    "version": 7,
+    "checksum": "d135b88eb22ab69a95321c8090bacfeef71d6545f8fb1a760b2980aa73e36fb9",
+    "edits": [
+      {
+        "since": 7,
+        "op": "replace",
+        "mid": "a1",
+        "part": "1",
+        "field": "output",
+        "value": "[file read]",
+        "expect": "81df7151b431d3a97dc7c61abf109649a5ae0b7cf575f83ba98a632834f9d32d"
+      },
+      {
+        "since": 7,
+        "op": "replace",
+        "mid": "u1",
+        "part": "text",
+        "field": "text",
+        "value": "a question",
+        "expect": "61652bf2a69488b7d20b86da08dca7e805b40528c3173645105896a0c1b9fa6b"
+      },
+      {
+        "since": 7,
+        "op": "replace",
+        "mid": "a1",
+        "part": "1",
+        "field": "input.path",
+        "value": "[path]",
+        "expect": "81df7151b431d3a97dc7c61abf109649a5ae0b7cf575f83ba98a632834f9d32d"
+      }
+    ]
+  },
+  "plan_version": 4,
+  "render_fallback": {
+    "served": "skip",
+    "version": 7,
+    "mid": "a1",
+    "part": "1"
+  }
+}

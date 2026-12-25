@@ -1,0 +1,37 @@
+{
+  "result": {
+    "harnesses": [
+      {
+        "download_bytes": 4,
+        "harness": "claude-code",
+        "path": "/fixture/explicit/bad-probe",
+        "reason": "--version exited unsuccessfully: exit status: 4",
+        "reason_code": "doesnt_start",
+        "sign_ins": [
+          "oauth:anthropic"
+        ],
+        "source": "config",
+        "state": "failed"
+      },
+      {
+        "harness": "antigravity",
+        "sign_ins": [
+          "antigravity:google"
+        ],
+        "state": "not_installed"
+      },
+      {
+        "harness": "opencode",
+        "sign_ins": [
+          "apikey:opencode-zen"
+        ],
+        "state": "not_installed"
+      },
+      {
+        "harness": "pi",
+        "sign_ins": [],
+        "state": "not_installed"
+      }
+    ]
+  }
+}

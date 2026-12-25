@@ -1619,6 +1619,14 @@ LOCAL_CAPACITY = {
     "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::number_fill_cost::opencode2_number_fill_host_cost",
     "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::opencode2_runner_cost_at_123000_messages",
     "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::opencode2_runner_cost_at_240000_messages",
+    # An imported chat's whole history taken in from the server (prints the whole time,
+    # each part's, the store's writes by call site, and the time per 1,000 messages).
+    "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::intake_cost::opencode2_first_intake_cost_at_2000_messages",
+    "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::intake_cost::opencode2_first_intake_cost_at_20000_messages",
+    "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::intake_cost::opencode2_first_intake_cost_at_60000_messages",
+    "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::intake_cost::opencode2_first_intake_cost_at_140000_messages",
+    "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::intake_cost::opencode2_first_intake_cost_of_2000_messages_typed_since",
+    "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::intake_cost::opencode2_first_intake_cost_of_20000_messages_typed_since",
     # A moved session's 123,000 rows taken in from its rows file while a small session
     # runs turns (prints the intake's time and longest write, the turns' times, peak
     # memory and the requests made of the server).

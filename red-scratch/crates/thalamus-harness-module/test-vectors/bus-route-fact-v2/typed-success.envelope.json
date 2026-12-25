@@ -1,0 +1,7 @@
+{
+  "headers": {
+    "Ck-Content-Digest": "bdb59cf0af248f2f669554ae1741e06bfd8f9b25db5c6d4ee8830161cc46b63e",
+    "Nats-Msg-Id": "admission-1:1:attempt"
+  },
+  "subject": "ck.acct1.event.thalamus-harness.route_fact.v1"
+}

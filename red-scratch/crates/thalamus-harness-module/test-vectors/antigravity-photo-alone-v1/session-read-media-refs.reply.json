@@ -1,0 +1,295 @@
+{
+  "head": {
+    "session": "b4a23d79216825fd",
+    "sub_index": 0,
+    "wal_seq": 15
+  },
+  "history_version": 0,
+  "incarnation": "inc_381a3fdc2b5f440794a8f7456d147a77",
+  "messages": [
+    {
+      "delivered_as": {
+        "mode": "idle_start"
+      },
+      "message": {
+        "createdAt": 1798131333352,
+        "finishedAt": null,
+        "id": "step-0",
+        "kind": "prompt",
+        "parts": [
+          {
+            "text": "Hello."
+          }
+        ],
+        "role": "user",
+        "status": 3,
+        "stepDigest": "ff6fcde4c7ba113e0e9bb20a730f2d3c8a54a6f9f0a3cc1c1be037e0971e0268",
+        "stopReason": null,
+        "toolCallId": "",
+        "toolName": "",
+        "trajectoryId": ""
+      },
+      "mid": "step-0",
+      "ordinal": 1,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_b463bef0df961e8244539d9a"
+      },
+      "time": {
+        "completed": null,
+        "created": 1798131333352
+      },
+      "tool_calls": [],
+      "written_at": 1798131333352
+    },
+    {
+      "message": {
+        "createdAt": 1798131333423,
+        "finishedAt": 1798131333979,
+        "id": "step-1",
+        "kind": "model",
+        "parts": [
+          {
+            "text": "Stand-in final response."
+          }
+        ],
+        "role": "model",
+        "status": 3,
+        "stepDigest": "f901ae65114c9173a3cf5642a3b80f4b7dfe664ecda5f7478b481b59e0d60eaa",
+        "stopReason": 2,
+        "toolCallId": "",
+        "toolName": "",
+        "trajectoryId": ""
+      },
+      "mid": "step-1",
+      "ordinal": 2,
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": true,
+        "run_id": "run_b463bef0df961e8244539d9a"
+      },
+      "time": {
+        "completed": 1798131333979,
+        "created": 1798131333423
+      },
+      "tool_calls": [],
+      "written_at": 1798131333423
+    },
+    {
+      "delivered_as": {
+        "mode": "idle_start"
+      },
+      "message": {
+        "createdAt": 1798131334453,
+        "finishedAt": null,
+        "id": "step-2",
+        "kind": "prompt",
+        "parts": [
+          {
+            "inlineData": {
+              "byte_size": 73,
+              "height": 2,
+              "kind": "image",
+              "mime": "image/png",
+              "sha256": "6e559f2daeb4e45546f808456db3aac64e14154870058b54fc9d9319d7e5dc30",
+              "type": "media_ref",
+              "width": 2
+            }
+          }
+        ],
+        "role": "user",
+        "status": 3,
+        "stepDigest": "2222681e27ab5af45364fd376ac01325c59549e6e76c1ed48aa9b50356fa6762",
+        "stopReason": null,
+        "toolCallId": "",
+        "toolName": "",
+        "trajectoryId": ""
+      },
+      "mid": "step-2",
+      "ordinal": 3,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_bf850171dfc0b7be6cb84e70"
+      },
+      "time": {
+        "completed": null,
+        "created": 1798131334453
+      },
+      "tool_calls": [],
+      "written_at": 1798131334453
+    },
+    {
+      "message": {
+        "createdAt": 1798131334478,
+        "finishedAt": 1798131334548,
+        "id": "step-3",
+        "kind": "model",
+        "parts": [
+          {
+            "functionCall": {
+              "args": {
+                "text": "a photo",
+                "toolSummary": "Echo text"
+              },
+              "id": "72d3925a-9086-4961-819b-af5a5d326e14",
+              "name": "mcp_thalamus_echo"
+            },
+            "thoughtSignature": "YWd5U2lnRWNobw=="
+          }
+        ],
+        "role": "model",
+        "status": 3,
+        "stepDigest": "c28955958761bc24111afc8d3ab40a3ac627117a718fea8f16f6b73581af88ff",
+        "stopReason": 2,
+        "toolCallId": "",
+        "toolName": "",
+        "trajectoryId": ""
+      },
+      "mid": "step-3",
+      "ordinal": 4,
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_bf850171dfc0b7be6cb84e70"
+      },
+      "time": {
+        "completed": 1798131334548,
+        "created": 1798131334478
+      },
+      "tool_calls": [
+        {
+          "call_key": "g:5cc2f5ef-9255-4e9d-99b1-0b2224c249c5/step-3/72d3925a-9086-4961-819b-af5a5d326e14",
+          "dispatched_to": "prefrontal-core",
+          "indeterminate": false,
+          "tool_call_id": "72d3925a-9086-4961-819b-af5a5d326e14"
+        }
+      ],
+      "written_at": 1798131334478
+    },
+    {
+      "message": {
+        "createdAt": 1798131334547,
+        "finishedAt": 1798131334769,
+        "id": "step-4",
+        "kind": "tool",
+        "parts": [
+          {
+            "functionResponse": {
+              "id": "72d3925a-9086-4961-819b-af5a5d326e14",
+              "name": "mcp_thalamus_echo",
+              "response": {
+                "output": "ECHO_RECOVERED"
+              }
+            }
+          }
+        ],
+        "role": "user",
+        "status": 3,
+        "stepDigest": "d27c2983f6ba2307fee155dc46e0c5269059b1885e8d9ca9891827e7f169a915",
+        "stopReason": null,
+        "toolCallId": "72d3925a-9086-4961-819b-af5a5d326e14",
+        "toolName": "mcp_thalamus_echo",
+        "trajectoryId": "4f63ad8f-2907-4d63-bddb-9f43827c0f5e"
+      },
+      "mid": "step-4",
+      "ordinal": 5,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_bf850171dfc0b7be6cb84e70"
+      },
+      "time": {
+        "completed": 1798131334769,
+        "created": 1798131334547
+      },
+      "tool_calls": [],
+      "written_at": 1798131334547
+    },
+    {
+      "delivered_as": {
+        "mode": "steer"
+      },
+      "message": {
+        "createdAt": 1798131334882,
+        "finishedAt": null,
+        "id": "step-5",
+        "kind": "prompt",
+        "parts": [
+          {
+            "inlineData": {
+              "byte_size": 73,
+              "height": 2,
+              "kind": "image",
+              "mime": "image/png",
+              "sha256": "45868f1e527751c668c906f6c543b253f8626613bb3ff8a3250b5317c267920b",
+              "type": "media_ref",
+              "width": 2
+            }
+          }
+        ],
+        "role": "user",
+        "status": 3,
+        "stepDigest": "6b83f699032279ac9892fa82344a5d3232c4f673b01140e2a28373aa1ee8610c",
+        "stopReason": null,
+        "toolCallId": "",
+        "toolName": "",
+        "trajectoryId": ""
+      },
+      "mid": "step-5",
+      "ordinal": 6,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_bf850171dfc0b7be6cb84e70"
+      },
+      "time": {
+        "completed": null,
+        "created": 1798131334882
+      },
+      "tool_calls": [],
+      "written_at": 1798131334882
+    },
+    {
+      "message": {
+        "createdAt": 1798131334921,
+        "finishedAt": 1798131335242,
+        "id": "step-6",
+        "kind": "model",
+        "parts": [
+          {
+            "text": "Stand-in final response."
+          }
+        ],
+        "role": "model",
+        "status": 3,
+        "stepDigest": "7cb37f573e849ba14c17d18e62081d9cadd66278d5d1997f809a3e0c61dc166a",
+        "stopReason": 2,
+        "toolCallId": "",
+        "toolName": "",
+        "trajectoryId": ""
+      },
+      "mid": "step-6",
+      "ordinal": 7,
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": true,
+        "run_id": "run_bf850171dfc0b7be6cb84e70"
+      },
+      "time": {
+        "completed": 1798131335242,
+        "created": 1798131334921
+      },
+      "tool_calls": [],
+      "written_at": 1798131334921
+    }
+  ]
+}

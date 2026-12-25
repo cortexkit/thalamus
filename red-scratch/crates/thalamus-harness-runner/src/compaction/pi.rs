@@ -1,0 +1,55 @@
+//! What the runner needs to know about stored Pi journal rows: their role and their
+//! top-level parts as the llm-runner contract counts them.
+use cortexkit_role_llm_runner::serializer_profile::{pi_projected_content, top_level_part_count};
+use serde_json::Value;
+
+pub(crate) fn role(row: &Value) -> Option<&str> {
+    match row["type"].as_str()? {
+        "message" => row["message"]["role"].as_str(),
+        "custom_message" => Some("custom"),
+        "branch_summary" => Some("branchSummary"),
+        _ => None,
+    }
+}
+
+/// The role a Pi row has in a model request. Pi sends an extension message, a branch
+/// summary and a shell run to the model as user text (its `convertToLlm`), so run
+/// tracking treats each as user input: a template send stored as an extension message
+/// is the prompt its run answers.
+pub(crate) fn model_role(row: &Value) -> Option<&str> {
+    match role(row)? {
+        "custom" | "branchSummary" | "bashExecution" => Some("user"),
+        other => Some(other),
+    }
+}
+
+/// The model-visible content the contract synthesizes for a shell run or a branch
+/// summary, from the served row. The row is already edited; edits belong to ingest.
+pub(crate) fn synthesized_content(row: &Value) -> Result<Value, String> {
+    pi_projected_content(row).map_err(|error| error.to_string())
+}
+
+/// Keys and cardinality come from the contract. `details` is metadata, never a
+/// source of parts, even when it contains members named `content` or `type`.
+pub(crate) fn parts(row: &Value) -> Result<Vec<(String, Value)>, String> {
+    let count = top_level_part_count("pi", row)?;
+    let synthesized;
+    let content = match row["type"].as_str() {
+        Some("custom_message") => &row["content"],
+        Some("branch_summary") => {
+            synthesized = synthesized_content(row)?;
+            &synthesized
+        }
+        _ if role(row) == Some("bashExecution") => {
+            synthesized = synthesized_content(row)?;
+            &synthesized
+        }
+        _ => &row["message"]["content"],
+    };
+    Ok((0..count)
+        .map(|index| {
+            let part = content.as_array().map_or(content, |parts| &parts[index]);
+            (index.to_string(), part.clone())
+        })
+        .collect())
+}

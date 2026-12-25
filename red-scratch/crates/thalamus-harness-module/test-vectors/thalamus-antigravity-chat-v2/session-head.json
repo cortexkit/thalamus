@@ -1,0 +1,43 @@
+{
+  "first_ordinal": 1,
+  "head": {
+    "session": "b4a23d79216825fd",
+    "sub_index": 0,
+    "wal_seq": 3
+  },
+  "history_version": 0,
+  "incarnation": "inc_42d05518a5384278891ba79280481f2b",
+  "input": {
+    "attachments": "unknown"
+  },
+  "last_ordinal": 4,
+  "last_run_state": {
+    "run_id": "run_84d4f4175ca97bf0b25fafe1",
+    "state": "completed"
+  },
+  "model": {
+    "model": "antigravity-gemini-4-neon",
+    "provider": "google"
+  },
+  "sender": {
+    "interrupt": true,
+    "modes": [
+      "idle_start"
+    ],
+    "owner": true
+  },
+  "updated_at": 1797315799418,
+  "usage": {
+    "by_model": [
+      {
+        "model": "",
+        "provider": "",
+        "steps": 2,
+        "unreported_steps": 2
+      }
+    ],
+    "since": "run_84d4f4175ca97bf0b25fafe1",
+    "steps": 2,
+    "unreported_steps": 2
+  }
+}

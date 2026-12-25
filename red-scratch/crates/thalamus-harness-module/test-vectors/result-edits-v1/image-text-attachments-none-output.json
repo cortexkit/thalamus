@@ -1,0 +1,35 @@
+{
+  "name": "image-text-attachments-none-output",
+  "stored": {
+    "status": "completed",
+    "content": [
+      {
+        "type": "image",
+        "media_type": "image/png",
+        "data": "aW1hZ2UtMQ=="
+      },
+      {
+        "type": "text",
+        "text": "first"
+      }
+    ]
+  },
+  "edits": [
+    {
+      "field": "attachments",
+      "value": []
+    },
+    {
+      "field": "output",
+      "value": "summary"
+    }
+  ],
+  "rendered": {
+    "content": [
+      {
+        "type": "text",
+        "text": "summary"
+      }
+    ]
+  }
+}

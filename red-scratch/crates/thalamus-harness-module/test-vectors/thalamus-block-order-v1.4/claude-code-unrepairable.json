@@ -1,0 +1,391 @@
+{
+  "live": [
+    {
+      "cursor": {
+        "session": "57b23ec23897200d",
+        "sub_index": 0,
+        "wal_seq": 1
+      },
+      "kind": "control",
+      "lineage_id": "lin_d85e552aedb5336484a905e9",
+      "runner_event": "admitted",
+      "seq": 1
+    },
+    {
+      "cursor": {
+        "session": "57b23ec23897200d",
+        "sub_index": 1,
+        "wal_seq": 1
+      },
+      "delivery": "queue",
+      "kind": "control",
+      "run_id": "run_35154082765251d3a878b9ae",
+      "runner_event": "send_accepted",
+      "send_id": "[\"conformance-owner\",\"storage-unrepairable\"]",
+      "seq": 2
+    },
+    {
+      "cursor": {
+        "session": "57b23ec23897200d",
+        "sub_index": 0,
+        "wal_seq": 2
+      },
+      "event": {
+        "mid": "e4e89f7e265c835543a690c8ea35fab550a562771e4213d59e137cb57bd1e085",
+        "type": "message_started"
+      },
+      "kind": "control",
+      "seq": 3
+    },
+    {
+      "cursor": {
+        "session": "57b23ec23897200d",
+        "sub_index": 1,
+        "wal_seq": 2
+      },
+      "event": {
+        "mid": "e4e89f7e265c835543a690c8ea35fab550a562771e4213d59e137cb57bd1e085",
+        "type": "message_finished"
+      },
+      "kind": "control",
+      "mid": "e4e89f7e265c835543a690c8ea35fab550a562771e4213d59e137cb57bd1e085",
+      "ordinal": 1,
+      "role": "user",
+      "runner_event": "message",
+      "seq": 4
+    },
+    {
+      "as": "turn",
+      "cursor": {
+        "session": "57b23ec23897200d",
+        "sub_index": 0,
+        "wal_seq": 3
+      },
+      "kind": "control",
+      "ref": "run_35154082765251d3a878b9ae",
+      "runner_event": "delivered",
+      "send_id": "[\"conformance-owner\",\"storage-unrepairable\"]",
+      "seq": 5
+    },
+    {
+      "cursor": {
+        "session": "57b23ec23897200d",
+        "sub_index": 1,
+        "wal_seq": 3
+      },
+      "event": {
+        "run_id": "run_35154082765251d3a878b9ae",
+        "type": "run_started"
+      },
+      "kind": "control",
+      "run_id": "run_35154082765251d3a878b9ae",
+      "runner_event": "run_started",
+      "seq": 6
+    },
+    {
+      "event": {
+        "kind": "reasoning",
+        "mid": "msg_conformance_7",
+        "order": 0,
+        "type": "block_started"
+      },
+      "kind": "display",
+      "seq": 7
+    },
+    {
+      "event": {
+        "kind": "text",
+        "mid": "msg_conformance_7",
+        "order": 1,
+        "type": "block_started"
+      },
+      "kind": "display",
+      "seq": 8
+    },
+    {
+      "event": {
+        "delta": "Mislabelled reply",
+        "message_id": "",
+        "mid": "msg_conformance_7",
+        "order": 1,
+        "part": "1",
+        "type": "text_delta"
+      },
+      "kind": "display",
+      "seq": 9
+    },
+    {
+      "event": {
+        "kind": "tool_call",
+        "mid": "msg_conformance_7",
+        "name": "conformance_echo",
+        "order": 2,
+        "tool_call_id": "call_unrepairable",
+        "type": "block_started"
+      },
+      "kind": "display",
+      "seq": 10
+    },
+    {
+      "event": {
+        "delta": "{\"marker\":\"unrepairable-tool\"}",
+        "mid": "msg_conformance_7",
+        "order": 2,
+        "part": "2",
+        "tool_call_id": "call_unrepairable",
+        "tool_name": "conformance_echo",
+        "type": "tool_input_delta"
+      },
+      "kind": "display",
+      "seq": 11
+    },
+    {
+      "cursor": {
+        "session": "57b23ec23897200d",
+        "sub_index": 0,
+        "wal_seq": 4
+      },
+      "event": {
+        "mid": "msg_conformance_7",
+        "type": "message_started"
+      },
+      "kind": "control",
+      "seq": 12
+    },
+    {
+      "cursor": {
+        "session": "57b23ec23897200d",
+        "sub_index": 1,
+        "wal_seq": 4
+      },
+      "event": {
+        "arguments": "{\"marker\":\"unrepairable-tool\"}",
+        "arguments_truncated": false,
+        "call_key": "msg_conformance_7/call_unrepairable",
+        "mid": "msg_conformance_7",
+        "name": "conformance_echo",
+        "schema_pin": "tp1:conformance_echo:634bdb1fe768fce0974f9c89e6f15f889470a8288277c6433e4711ab6a5b9335:1",
+        "started_at": 1797261629489,
+        "tool_call_id": "call_unrepairable",
+        "type": "tool_started"
+      },
+      "kind": "control",
+      "seq": 13
+    },
+    {
+      "cursor": {
+        "session": "57b23ec23897200d",
+        "sub_index": 2,
+        "wal_seq": 4
+      },
+      "event": {
+        "mid": "msg_conformance_7",
+        "type": "message_finished"
+      },
+      "kind": "control",
+      "mid": "msg_conformance_7",
+      "ordinal": 2,
+      "role": "assistant",
+      "runner_event": "message",
+      "seq": 14
+    },
+    {
+      "event": {
+        "kind": "text",
+        "mid": "msg_conformance_8",
+        "order": 0,
+        "type": "block_started"
+      },
+      "kind": "display",
+      "seq": 15
+    },
+    {
+      "event": {
+        "delta": "All done",
+        "message_id": "",
+        "mid": "msg_conformance_8",
+        "order": 0,
+        "part": "0",
+        "type": "text_delta"
+      },
+      "kind": "display",
+      "seq": 16
+    },
+    {
+      "event": {
+        "dropped": 1,
+        "type": "display_gap"
+      },
+      "kind": "display",
+      "seq": 17
+    }
+  ],
+  "read": {
+    "head": {
+      "session": "57b23ec23897200d",
+      "sub_index": 0,
+      "wal_seq": 6
+    },
+    "history_version": 1,
+    "incarnation": "inc_567bc454205e4752af14ef57ad27146a",
+    "messages": [
+      {
+        "delivered_as": {
+          "mode": "idle_start"
+        },
+        "digest": "803ee5a0cb082a1fdc93cecbf6e824504f8fc2d0eba930ee1cff05ac7cee248d",
+        "message": {
+          "content": "Write a short reply and call the echo tool.",
+          "role": "user"
+        },
+        "mid": "e4e89f7e265c835543a690c8ea35fab550a562771e4213d59e137cb57bd1e085",
+        "ordinal": 1,
+        "part_digests": [
+          {
+            "digest": "cdc93bf3257936c8406210d93ae6a9dc25e130e2a807c8981f4d8a690a12e408",
+            "part": "0"
+          }
+        ],
+        "role": "user",
+        "run": {
+          "episode": "1",
+          "final": false,
+          "run_id": "run_35154082765251d3a878b9ae"
+        },
+        "send_id": "storage-unrepairable",
+        "sender": "conformance-owner",
+        "time": null,
+        "tool_calls": [],
+        "written_at": 1797261629319
+      },
+      {
+        "completed_at": 1797261629356,
+        "digest": "8dab61678c9528b5aa3de5e72623cdbf0983dd37051c27f5ab4a409c11417b0a",
+        "message": {
+          "content": [
+            {
+              "text": "Mislabelled reply",
+              "type": "text"
+            },
+            {
+              "id": "call_unrepairable",
+              "input": {
+                "marker": "unrepairable-tool"
+              },
+              "name": "conformance_echo",
+              "type": "tool_use"
+            }
+          ],
+          "role": "assistant"
+        },
+        "mid": "msg_conformance_7",
+        "ordinal": 2,
+        "part_digests": [
+          {
+            "digest": "aff5c8831683f478db15400fc6c9af2234b1281c4a56a9d21a80a3bdfb14fbfd",
+            "part": "0"
+          },
+          {
+            "digest": "edd95617bcda4424e07c38190ba6e051e2a328368a4a230a492df65ca0244cc0",
+            "part": "1"
+          }
+        ],
+        "role": "assistant",
+        "run": {
+          "episode": "1",
+          "final": false,
+          "run_id": "run_35154082765251d3a878b9ae"
+        },
+        "time": null,
+        "tool_calls": [
+          {
+            "call_key": "msg_conformance_7/call_unrepairable",
+            "indeterminate": false,
+            "tool_call_id": "call_unrepairable"
+          }
+        ],
+        "tool_times": [
+          {
+            "call_key": "msg_conformance_7/call_unrepairable",
+            "finished_at": 1797261629492,
+            "schema_pin": "tp1:conformance_echo:634bdb1fe768fce0974f9c89e6f15f889470a8288277c6433e4711ab6a5b9335:1",
+            "started_at": 1797261629489,
+            "tool_call_id": "call_unrepairable"
+          }
+        ],
+        "written_at": 1797261629500
+      },
+      {
+        "digest": "333744c96836c08164d6b61c298535a845a393939a06507ce5ee1f7fa5a20451",
+        "message": {
+          "content": [
+            {
+              "content": [
+                {
+                  "text": "{\"marker\":\"unrepairable-result\"}",
+                  "type": "text"
+                }
+              ],
+              "tool_use_id": "call_unrepairable",
+              "type": "tool_result"
+            }
+          ],
+          "role": "user"
+        },
+        "mid": "333744c96836c08164d6b61c298535a845a393939a06507ce5ee1f7fa5a20451",
+        "ordinal": 3,
+        "part_digests": [
+          {
+            "digest": "772570c77feb95909d879ac149403f31a428823c796fdc4e4caa56725a873e27",
+            "part": "0"
+          }
+        ],
+        "role": "user",
+        "run": {
+          "episode": "1",
+          "final": false,
+          "run_id": "run_35154082765251d3a878b9ae"
+        },
+        "time": null,
+        "tool_calls": [],
+        "written_at": 1797261629541
+      },
+      {
+        "completed_at": 1797261629530,
+        "digest": "e8cd5cdf764f8e70106b2e9e87a1f7a4dc7dace25ac284eec2e0bb7f65dd0df8",
+        "message": {
+          "content": [
+            {
+              "text": "All done",
+              "type": "text"
+            }
+          ],
+          "role": "assistant"
+        },
+        "mid": "msg_conformance_8",
+        "ordinal": 4,
+        "part_digests": [
+          {
+            "digest": "81a407c17463e6d5033c7b3f46664f7fe9442e6c8289b052cb403732b92193db",
+            "part": "0"
+          }
+        ],
+        "part_orders": [
+          {
+            "order": 0,
+            "part": "0"
+          }
+        ],
+        "role": "assistant",
+        "run": {
+          "episode": "1",
+          "final": true,
+          "run_id": "run_35154082765251d3a878b9ae"
+        },
+        "time": null,
+        "tool_calls": [],
+        "written_at": 1797261629541
+      }
+    ]
+  }
+}

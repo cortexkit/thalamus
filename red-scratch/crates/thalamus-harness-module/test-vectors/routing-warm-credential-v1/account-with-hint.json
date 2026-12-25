@@ -1,0 +1,1 @@
+{"admission_id":"made-up-admission","conversation_key":"made-up-session","hold_wait_max_s":30,"model":"made-up-model","provider":"anthropic","warm_credential":"oauth:anthropic:made-up-cache"}

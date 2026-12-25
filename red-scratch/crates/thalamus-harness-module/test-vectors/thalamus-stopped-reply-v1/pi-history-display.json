@@ -1,0 +1,136 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_66e2990eb8ea4ed6bc2860af929a9818",
+  "messages": [
+    {
+      "mid": "b9ae0546",
+      "ordinal": 1,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "",
+            "type": "text"
+          }
+        ],
+        "role": "system",
+        "text": ""
+      },
+      "written_at": 1798149444494
+    },
+    {
+      "mid": "8e260285",
+      "ordinal": 2,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "FIRST_CONTACT",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "text": "FIRST_CONTACT"
+      },
+      "written_at": 1798149444494
+    },
+    {
+      "mid": "1ed911e8",
+      "ordinal": 3,
+      "row": {
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "1ed911e8",
+          "set_id": "empty-reply:1ed911e8"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "PROBE_DONE",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "PROBE_DONE"
+      },
+      "written_at": 1798149444557
+    },
+    {
+      "mid": "7198e5bc",
+      "ordinal": 4,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "",
+            "type": "text"
+          }
+        ],
+        "role": "system",
+        "text": ""
+      },
+      "written_at": 1798149448909
+    },
+    {
+      "mid": "f4331f26",
+      "ordinal": 5,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "STOP_HALF_WAY first",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": "STOP_HALF_WAY first"
+      },
+      "written_at": 1798149448910
+    },
+    {
+      "mid": "722b40e8",
+      "ordinal": 6,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "Another way 0.",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": "Another way 0."
+      },
+      "written_at": 1798149449369
+    },
+    {
+      "mid": "6d70771a",
+      "ordinal": 7,
+      "row": {
+        "live_id": "live-3cf2c2c0-0616-4714-ad41-c37cca8e9213",
+        "model": "probe",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "6d70771a",
+          "set_id": "empty-reply:6d70771a"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "PROBE_DONE",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "PROBE_DONE"
+      },
+      "written_at": 1798149449449
+    }
+  ]
+}

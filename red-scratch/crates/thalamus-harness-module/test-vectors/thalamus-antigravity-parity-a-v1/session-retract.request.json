@@ -1,0 +1,6 @@
+{
+  "method": "session.retract",
+  "params": {
+    "submission_id": "[\"prefrontal-core\",\"withdrawn\"]"
+  }
+}

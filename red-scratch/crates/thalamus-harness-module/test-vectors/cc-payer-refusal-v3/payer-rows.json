@@ -1,0 +1,48 @@
+{
+  "payer_record": [
+    {
+      "account_ref": "acct-2",
+      "attempt_id": "00bcfc28-3c06-4f49-a78a-0d3d807cb762",
+      "auth_selection": "oauth:anthropic:two",
+      "charge_basis": null,
+      "harness": "claude-code",
+      "model": "claude-fable-5-2",
+      "outcome": "completed",
+      "provider": "anthropic",
+      "provider_request_id": "req_sample_refused",
+      "provider_response_id": "msg_sample_refused",
+      "recorded_at_ms": 1796705402604,
+      "request_kind": "main",
+      "seq": 1,
+      "session": "77cbfee8-116b-4f0c-bb5c-0de8a6010682",
+      "step_ref": "req_sample_refused",
+      "usage_json": null
+    },
+    {
+      "account_ref": "acct-2",
+      "attempt_id": "036dbef3-7105-49b1-84be-b098e85feb88",
+      "auth_selection": "oauth:anthropic:two",
+      "charge_basis": null,
+      "harness": "claude-code",
+      "model": "claude-fable-5-2",
+      "outcome": "completed",
+      "provider": "anthropic",
+      "provider_request_id": "req_sample_retry",
+      "provider_response_id": "msg_sample_retry",
+      "recorded_at_ms": 1796705402815,
+      "request_kind": "main",
+      "seq": 2,
+      "session": "77cbfee8-116b-4f0c-bb5c-0de8a6010682",
+      "step_ref": "req_sample_retry",
+      "usage_json": null
+    }
+  ],
+  "payer_session": [
+    {
+      "declared_at_ms": 1796705402047,
+      "harness": "claude-code",
+      "owner_principal": "prefrontal-core",
+      "session": "77cbfee8-116b-4f0c-bb5c-0de8a6010682"
+    }
+  ]
+}

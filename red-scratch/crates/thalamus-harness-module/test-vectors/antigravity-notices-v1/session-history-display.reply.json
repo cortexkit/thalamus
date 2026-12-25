@@ -1,0 +1,97 @@
+{
+  "result": {
+    "history_version": 0,
+    "incarnation": "inc_8c919aa3fb464f6bab4f2b3f88b19890",
+    "messages": [
+      {
+        "mid": "step-0",
+        "ordinal": 1,
+        "row": {
+          "parts": [
+            {
+              "part": "0",
+              "text": "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text.",
+              "type": "text"
+            }
+          ],
+          "role": "user",
+          "sender": "prefrontal-core",
+          "text": "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text."
+        },
+        "written_at": 1798050790715
+      },
+      {
+        "mid": "step-1",
+        "ordinal": 2,
+        "row": {
+          "model": "antigravity-gemini-4-neon",
+          "parts": [
+            {
+              "part": "0",
+              "text": "I will echo the sample text.",
+              "type": "text"
+            },
+            {
+              "arguments": "{\"text\":\"sample text\",\"toolSummary\":\"Echo text\"}",
+              "call_key": "g:607f13ab-eabf-46ee-9251-105f2acb14ce/step-1/8c8b0423-15f6-40e2-9713-c9c4037e9827",
+              "finished_at": 1798050792278,
+              "name": "echo",
+              "part": "1",
+              "schema_pin": "tp1:echo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+              "started_at": 1798050791718,
+              "tool_call_id": "8c8b0423-15f6-40e2-9713-c9c4037e9827",
+              "type": "tool_call"
+            }
+          ],
+          "role": "assistant",
+          "text": "I will echo the sample text."
+        },
+        "written_at": 1798050790772
+      },
+      {
+        "mid": "step-2",
+        "ordinal": 3,
+        "row": {
+          "notices": [
+            {
+              "call_key": "g:607f13ab-eabf-46ee-9251-105f2acb14ce/step-1/8c8b0423-15f6-40e2-9713-c9c4037e9827",
+              "delivered_as": "tool_result",
+              "part": 0,
+              "send_id": "reminder",
+              "sender": "magic-context",
+              "text": "Reminder 3: the list is still open."
+            }
+          ],
+          "parts": [
+            {
+              "content": "ECHO_RECOVERED",
+              "part": "0",
+              "tool_call_id": "8c8b0423-15f6-40e2-9713-c9c4037e9827",
+              "type": "tool_result"
+            }
+          ],
+          "role": "tool",
+          "text": ""
+        },
+        "written_at": 1798050791468
+      },
+      {
+        "mid": "step-3",
+        "ordinal": 4,
+        "row": {
+          "model": "antigravity-gemini-4-neon",
+          "parts": [
+            {
+              "part": "0",
+              "text": "The echo is complete.",
+              "type": "text"
+            }
+          ],
+          "role": "assistant",
+          "text": "The echo is complete."
+        },
+        "written_at": 1798050792333
+      }
+    ]
+  }
+}

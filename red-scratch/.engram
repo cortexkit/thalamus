@@ -1,0 +1,5 @@
+# Files git does not hold that Engram backs up nightly from this checkout.
+# Internal design docs, investigations and research live here, by the
+# CortexKit layout rule, and are git-ignored.
+.cortexkit/internal-docs/
+.cortexkit/scripts/

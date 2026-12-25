@@ -1,0 +1,25 @@
+{
+  "awaits": {
+    "next_ms": 1797653100000,
+    "party": "caller",
+    "since_ms": 1797333844000
+  },
+  "error": {
+    "class": "provider_unavailable",
+    "limit_window": "seven_day",
+    "message": "The usage limit has been reached",
+    "provider_code": "account_limit_exhausted",
+    "provider_detail_code": "usage_limit_reached",
+    "resets_at_ms": 1797653100000,
+    "status": 429
+  },
+  "final_step_finish_reason": "error",
+  "finish": "error",
+  "state": "error",
+  "undelivered_steers": [],
+  "usage": {
+    "by_model": [],
+    "steps": 0,
+    "unreported_steps": 0
+  }
+}

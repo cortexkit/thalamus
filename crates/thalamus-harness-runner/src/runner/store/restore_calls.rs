@@ -96,11 +96,9 @@ impl Tx<'_> {
         mid: &str,
         ordinal: u64,
     ) -> rusqlite::Result<()> {
-        self.tx.execute(
-            "DELETE FROM harness_runner_restore_calls WHERE session_ref=?1 AND NOT EXISTS (\
+        self.tx.prepare_cached("DELETE FROM harness_runner_restore_calls WHERE session_ref=?1 AND NOT EXISTS (\
                SELECT 1 FROM harness_runner_restore_calls kept WHERE kept.session_ref=?1 AND (kept.message_id=?2 OR NOT EXISTS (\
-                 SELECT 1 FROM harness_runner_message_index stored WHERE stored.session_ref=?1 AND stored.mid=kept.message_id AND stored.ordinal<?3)))",
-            params![self.session_ref, mid, ordinal as i64],
+                 SELECT 1 FROM harness_runner_message_index stored WHERE stored.session_ref=?1 AND stored.mid=kept.message_id AND stored.ordinal<?3)))")?.execute(params![self.session_ref, mid, ordinal as i64],
         )?;
         Ok(())
     }

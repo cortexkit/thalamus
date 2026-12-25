@@ -1,0 +1,10 @@
+{
+  "awaits": {
+    "next_ms": 1797653100000,
+    "party": "caller",
+    "since_ms": 1797333844000
+  },
+  "reason": "error",
+  "run_id": "run_3e23cafd5945de8e60b80dbb",
+  "type": "run_finished"
+}

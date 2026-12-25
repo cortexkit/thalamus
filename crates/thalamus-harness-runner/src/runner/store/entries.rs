@@ -743,22 +743,22 @@ mod recovery_body_tests {
 impl Tx<'_> {
     pub fn media_size_boundary(&self) -> rusqlite::Result<Option<u64>> {
         self.tx
-            .query_row(
+            .prepare_cached(
                 "SELECT ordinal FROM harness_runner_media_boundary WHERE session_ref=?1",
-                [self.session_ref],
-                |row| read_u64(row, 0),
-            )
+            )?
+            .query_row([self.session_ref], |row| read_u64(row, 0))
             .optional()
     }
 
     pub(super) fn set_media_size_boundary(&self, ordinal: u64) -> rusqlite::Result<()> {
-        self.tx.execute(
-            "INSERT OR IGNORE INTO harness_runner_media_boundary(session_ref,ordinal)
+        self.tx
+            .prepare_cached(
+                "INSERT OR IGNORE INTO harness_runner_media_boundary(session_ref,ordinal)
              SELECT ?1,?2 FROM harness_runner_session WHERE session_ref=?1
                  AND json_extract(record,'$.ended_reason') IS NULL
                  AND json_extract(record,'$.expired_at') IS NULL",
-            params![self.session_ref, sql_i64(ordinal)?],
-        )?;
+            )?
+            .execute(params![self.session_ref, sql_i64(ordinal)?])?;
         Ok(())
     }
 
@@ -1232,11 +1232,10 @@ impl Tx<'_> {
     ) -> rusqlite::Result<Option<super::harness_content::ContentLocator>> {
         let locator: Option<String> = self
             .tx
-            .query_row(
+            .prepare_cached(
                 "SELECT locator FROM harness_runner_content_source WHERE session_ref=?1",
-                params![self.session_ref],
-                |r| r.get(0),
-            )
+            )?
+            .query_row(params![self.session_ref], |r| r.get(0))
             .optional()?;
         locator
             .map(|locator| serde_json::from_str(&locator))
@@ -1393,9 +1392,7 @@ impl Tx<'_> {
 
 impl Tx<'_> {
     pub(crate) fn pi_seal_boundary(&self) -> rusqlite::Result<Option<u64>> {
-        self.tx.query_row(
-            "SELECT json_extract(record,'$.pi_seal_boundary') FROM harness_runner_session WHERE session_ref=?1",
-            [self.session_ref],
+        self.tx.prepare_cached("SELECT json_extract(record,'$.pi_seal_boundary') FROM harness_runner_session WHERE session_ref=?1")?.query_row([self.session_ref],
             |row| read_optional_u64(row, 0),
         ).optional().map(Option::flatten)
     }
@@ -1452,29 +1449,28 @@ impl Tx<'_> {
 
     pub fn entry_catalog(&self, lineage: &str) -> rusqlite::Result<Catalog> {
         self.tx
-            .query_row(
+            .prepare_cached(
                 "SELECT lineage, entry_count, host_count, last_mid,
                 last_assistant_ordinal, latest_attributed_run, source_epoch,
                 source_revision, source_cursor, tagged_through, projection_through
             FROM harness_runner_lineage WHERE session_ref=?1 AND lineage=?2",
-                params![self.session_ref, lineage],
-                |r| {
-                    Ok(Catalog {
-                        lineage: r.get(0)?,
-                        first_ordinal: self.window_first(lineage)?,
-                        end: read_u64(r, 1)?,
-                        host_count: read_u64(r, 2)?,
-                        last_mid: r.get(3)?,
-                        last_assistant_ordinal: read_optional_u64(r, 4)?,
-                        latest_attributed_run: r.get(5)?,
-                        source_epoch: r.get(6)?,
-                        source_revision: r.get(7)?,
-                        source_cursor: r.get(8)?,
-                        tagged_through: read_optional_u64(r, 9)?,
-                        projection_through: read_optional_u64(r, 10)?,
-                    })
-                },
-            )
+            )?
+            .query_row(params![self.session_ref, lineage], |r| {
+                Ok(Catalog {
+                    lineage: r.get(0)?,
+                    first_ordinal: self.window_first(lineage)?,
+                    end: read_u64(r, 1)?,
+                    host_count: read_u64(r, 2)?,
+                    last_mid: r.get(3)?,
+                    last_assistant_ordinal: read_optional_u64(r, 4)?,
+                    latest_attributed_run: r.get(5)?,
+                    source_epoch: r.get(6)?,
+                    source_revision: r.get(7)?,
+                    source_cursor: r.get(8)?,
+                    tagged_through: read_optional_u64(r, 9)?,
+                    projection_through: read_optional_u64(r, 10)?,
+                })
+            })
             .optional()?
             .ok_or_else(|| refusal(EntryError::UnknownLineage))
     }
@@ -1649,12 +1645,10 @@ impl Tx<'_> {
             } else {
                 Some(served_raw.as_ref())
             };
-            self.tx.execute(
-                "INSERT INTO harness_runner_entry
+            self.tx.prepare_cached("INSERT INTO harness_runner_entry
                 (session_ref,lineage,ordinal,mid,raw,written_at,role,parent_mid,origin,
                  host_semantic_digest,entry_digest,run_id,delivered_as,anchor_mid,tag_rendered,raw_bytes)
-                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
-                params![
+                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)")?.execute(params![
                     self.session_ref,
                     lineage,
                     sql_i64(ordinal)?,
@@ -1686,7 +1680,7 @@ impl Tx<'_> {
                 self.set_media_size_boundary(ordinal)?;
                 needs_media_boundary = false;
             }
-            self.tx.execute("INSERT INTO harness_runner_message_index(session_ref,mid,ordinal,written_at) VALUES (?1,?2,?3,?4) ON CONFLICT(session_ref,mid) DO UPDATE SET ordinal=excluded.ordinal,written_at=excluded.written_at WHERE ordinal<>excluded.ordinal", params![self.session_ref,input.mid,sql_i64(ordinal)?,sql_i64(written_at)?])?;
+            self.tx.prepare_cached("INSERT INTO harness_runner_message_index(session_ref,mid,ordinal,written_at) VALUES (?1,?2,?3,?4) ON CONFLICT(session_ref,mid) DO UPDATE SET ordinal=excluded.ordinal,written_at=excluded.written_at WHERE ordinal<>excluded.ordinal")?.execute(params![self.session_ref,input.mid,sql_i64(ordinal)?,sql_i64(written_at)?])?;
             // An entry the runner wrote itself is no message of the host's transcript, so
             // none of its parts is numbered.
             let counted = if input.origin == "host" {
@@ -1746,14 +1740,16 @@ impl Tx<'_> {
             last = Some(input.mid);
         }
         let count = start + inputs.len() as u64;
-        self.tx.execute("UPDATE harness_runner_window SET row_count=row_count+?3 WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,lineage,sql_i64(inputs.len())?])?;
+        self.tx.prepare_cached("UPDATE harness_runner_window SET row_count=row_count+?3 WHERE session_ref=?1 AND lineage=?2")?.execute(params![self.session_ref,lineage,sql_i64(inputs.len())?])?;
         self.project_decoded_appended(lineage, start, inputs, decoded)?;
-        self.tx.execute(
-            "UPDATE harness_runner_lineage SET entry_count=?3, host_count=?4,
+        self.tx
+            .prepare_cached(
+                "UPDATE harness_runner_lineage SET entry_count=?3, host_count=?4,
                 last_mid=?5, last_assistant_ordinal=?6, latest_attributed_run=?7,
                 source_epoch=?8, source_revision=?9, source_cursor=?10, projection_through=?3
             WHERE session_ref=?1 AND lineage=?2",
-            params![
+            )?
+            .execute(params![
                 self.session_ref,
                 lineage,
                 sql_i64(count)?,
@@ -1764,8 +1760,7 @@ impl Tx<'_> {
                 source.epoch,
                 source.revision,
                 source.cursor
-            ],
-        )?;
+            ])?;
         Ok(count)
     }
 
@@ -1877,8 +1872,7 @@ impl Tx<'_> {
     }
 
     pub fn entry_ordinal(&self, lineage: &str, mid: &str) -> rusqlite::Result<Option<u64>> {
-        self.tx.query_row("SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND mid=?3",
-            params![self.session_ref, lineage, mid], |r| read_u64(r, 0)).optional()
+        self.tx.prepare_cached("SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND mid=?3")?.query_row(params![self.session_ref, lineage, mid], |r| read_u64(r, 0)).optional()
     }
 
     /// Metadata only, newest first. The cursor and limit bound work even on a
@@ -2067,9 +2061,7 @@ impl Tx<'_> {
         ordinal: u64,
     ) -> rusqlite::Result<Option<String>> {
         self.tx
-            .query_row(
-                "SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
-                params![self.session_ref, lineage, sql_i64(ordinal)?],
+            .prepare_cached("SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3")?.query_row(params![self.session_ref, lineage, sql_i64(ordinal)?],
                 |r| r.get(0),
             )
             .optional()

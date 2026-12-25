@@ -1,0 +1,9 @@
+{
+  "source": "models.dev",
+  "catalog_version": 42,
+  "resolved_at_ms": 1786532400000,
+  "plane": {"provider_id": "anthropic", "auth_method": "oauth", "kind": "quota_proxy"},
+  "models": {
+    "anthropic/claude-example": {"model.name": "Claude Example", "limit.context": 200000}
+  }
+}

@@ -1,0 +1,393 @@
+//! What the backup and the moves need to know about an Antigravity chat, for the runner's
+//! journal source ([`crate::agent_streams::journal`]), which knows only SQLite.
+//!
+//! The rows of the chat's database travel as the agent wrote them. Besides them go what a
+//! rebuilt chat can't be read or continued without: the layout of the agent that wrote the
+//! steps, the plan text the conversation started with (the agent keeps sending it, and the
+//! gateway replaces exactly that text, [`super::gateway::system`]), and the pictures that
+//! the agent put beside the database instead of into a step.
+
+use super::descriptor::{self, Decoder};
+use super::history::{self, STEP_CLEARED};
+use super::host::AntigravityHost;
+use super::layouts::Layouts;
+use super::process;
+use crate::agent_streams::journal::{
+    ChatFolders, Column, JournalRules, Key, NoFacts, Row, Stand, StepFile, CONVERSATION,
+};
+use crate::agent_streams::sources::{Program, Source};
+use crate::neutral::antigravity::StepNames;
+use serde_json::{json, Map, Value};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
+
+const STEPS: &str = "steps";
+const PAYLOAD: &str = "step_payload";
+/// Where the agent puts what is too long for a step, below its home.
+const BRAIN: &str = ".gemini/antigravity-cli/brain";
+const STEP_FOLDERS: &str = ".system_generated/steps";
+
+const VERSION: &str = "version";
+const PROGRAM: &str = "program";
+const LAYOUTS: &str = "layouts";
+const START_TEXT: &str = "start_text";
+
+/// The agent file that holds the plan text a chat started with is gone.
+pub(crate) const NO_START_TEXT: &str = "agent_stream_start_text_missing";
+
+struct Rules {
+    /// The chat's folder and database, and its conversation's id.
+    folder: PathBuf,
+    native: Uuid,
+    program: Program,
+    decoder: Arc<Decoder>,
+    layouts: Layouts,
+    saved: Mutex<history::Kept>,
+}
+
+impl Rules {
+    fn open(source: &Source) -> Result<Self, String> {
+        let Source::Journal {
+            file,
+            native,
+            program,
+        } = source
+        else {
+            return Err("the chat isn't an Antigravity chat".into());
+        };
+        let folder =
+            history::chat_folder(file).ok_or("the chat's database is in no chat folder")?;
+        let layouts = Layouts::beside(file).ok_or("the chat's folder has no parent")?;
+        let decoder = descriptor::recorded(
+            &program.executable,
+            &program.version,
+            &program.sha256,
+            Some(&layouts),
+        )?;
+        Ok(Self {
+            folder: folder.to_owned(),
+            native: conversation(native)?,
+            program: program.clone(),
+            decoder,
+            layouts,
+            saved: Mutex::new(history::Kept::beside(file)),
+        })
+    }
+}
+
+fn conversation(native: &str) -> Result<Uuid, String> {
+    native
+        .parse()
+        .map_err(|_| "the conversation's id isn't one of Antigravity's".to_owned())
+}
+
+/// The id a chat's folder is named by, which its agent file is named by too.
+fn folder_id(folder: &Path) -> Option<Uuid> {
+    folder.file_name()?.to_str()?.parse().ok()
+}
+
+impl JournalRules for Rules {
+    fn steps(&self) -> &str {
+        STEPS
+    }
+
+    fn facts(&self) -> Result<Map<String, Value>, NoFacts> {
+        let missing = |message: String| NoFacts::Missing {
+            code: NO_START_TEXT,
+            message,
+        };
+        let id = folder_id(&self.folder)
+            .ok_or_else(|| missing("the chat's folder isn't named by an id".into()))?;
+        // Never the text of the plan in effect instead: the restored chat would then send its
+        // old text, and nothing would say so.
+        let start = process::start_text(&self.folder, id)
+            .map_err(|error| NoFacts::Later(format!("the chat's agent file: {error}")))?
+            .ok_or_else(|| missing("the text the chat started with is no longer stored".into()))?;
+        let layout = self.layouts.text(&self.program.sha256).ok_or_else(|| {
+            NoFacts::Later("the layout of the chat's steps isn't saved yet".into())
+        })?;
+        let mut facts = Map::new();
+        facts.insert(CONVERSATION.into(), json!(self.native.to_string()));
+        facts.insert(VERSION.into(), json!(self.program.version));
+        facts.insert(PROGRAM.into(), json!(self.program.sha256));
+        facts.insert(LAYOUTS.into(), json!({ &self.program.sha256: layout }));
+        facts.insert(START_TEXT.into(), json!(start));
+        Ok(facts)
+    }
+
+    fn stand(&self, row: &mut Row) -> Result<Stand, String> {
+        let Key::Number(idx) = row.key else {
+            return Err("a step's key isn't a number".into());
+        };
+        let status = |payload: &[u8]| -> Result<u64, String> {
+            Ok(self
+                .decoder
+                .step(payload)?
+                .number("status")
+                .unwrap_or_default())
+        };
+        let Some(Column::Blob(payload)) = row.get(PAYLOAD) else {
+            return Err(format!("step {idx} has no payload"));
+        };
+        let found = status(payload)?;
+        if found != STEP_CLEARED {
+            return Ok(if history::is_final(found) {
+                Stand::Finished
+            } else {
+                Stand::Open
+            });
+        }
+        let saved = self
+            .saved
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .payload(idx)?;
+        let Some(saved) = saved else {
+            return Ok(Stand::Emptied);
+        };
+        // The agent keeps a step's metadata, error and status in columns of their own beside
+        // the whole step, and shortens them with it.
+        let (status, metadata, error) = {
+            let step = self.decoder.step(&saved)?;
+            let blob = |name: &str| {
+                step.bytes(name)
+                    .map_or(Column::Null, |b| Column::Blob(b.into()))
+            };
+            (
+                step.number("status").unwrap_or_default(),
+                blob("metadata"),
+                blob("error"),
+            )
+        };
+        if status == STEP_CLEARED || !history::is_final(status) {
+            return Ok(Stand::Emptied);
+        }
+        row.set("status", Column::Integer(status as i64));
+        row.set("metadata", metadata);
+        row.set("error_details", error);
+        row.set(PAYLOAD, Column::Blob(saved));
+        Ok(Stand::Finished)
+    }
+
+    fn files(&self, row: &Row) -> Result<Vec<StepFile>, String> {
+        let Some(Column::Blob(payload)) = row.get(PAYLOAD) else {
+            return Ok(Vec::new());
+        };
+        let step = self.decoder.step(payload)?;
+        let Some(uri) = step.find_text("full_output_uri") else {
+            return Ok(Vec::new());
+        };
+        Ok(step_files(&self.folder, self.native, uri))
+    }
+}
+
+/// The pictures that the agent put into the folder of one step. `uri` is the step's
+/// `full_output_uri`: `…/brain/<conversation>/.system_generated/steps/<n>/<file>`. Taken are
+/// the regular files `media_<k>.<type>` of exactly that folder; no link is followed, neither
+/// a file nor a folder on the way from the chat's own.
+fn step_files(folder: &Path, native: Uuid, uri: &str) -> Vec<StepFile> {
+    let beside = format!("/brain/{native}/{STEP_FOLDERS}/");
+    let Some(step) = uri
+        .rsplit_once(&beside)
+        .map(|(_, rest)| rest.split_once('/').unwrap_or((rest, "")))
+        .filter(|(step, file)| number(step) && !file.contains('/'))
+        .map(|(step, _)| step)
+    else {
+        return Vec::new();
+    };
+    let mut at = folder.to_owned();
+    let below = process::home(Path::new(""))
+        .join(BRAIN)
+        .join(native.to_string())
+        .join(STEP_FOLDERS)
+        .join(step);
+    for part in below.components() {
+        at.push(part);
+        if !at.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+            return Vec::new();
+        }
+    }
+    let mut found: Vec<StepFile> = std::fs::read_dir(&at)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_owned();
+            let kind = picture(&name)?;
+            Some(StepFile {
+                name: format!("steps/{step}/{name}"),
+                mime: match kind {
+                    "jpg" => "image/jpeg".into(),
+                    kind => format!("image/{kind}"),
+                },
+                path: entry.path(),
+            })
+        })
+        .collect();
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    found
+}
+
+fn number(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 19 && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// The type of a picture named `media_<k>.<type>`.
+fn picture(name: &str) -> Option<&str> {
+    let (stem, kind) = name.strip_prefix("media_")?.split_once('.')?;
+    (number(stem)
+        && (1..=8).contains(&kind.len())
+        && kind.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+    .then_some(kind)
+}
+
+#[async_trait::async_trait]
+impl ChatFolders for AntigravityHost {
+    fn root(&self) -> &Path {
+        self.chats()
+    }
+
+    fn folder(&self, file: &Path) -> Option<PathBuf> {
+        history::chat_folder(file).map(Path::to_owned)
+    }
+
+    fn journal(&self, folder: &Path, native: &str) -> Result<PathBuf, String> {
+        Ok(history::path(&process::home(folder), conversation(native)?))
+    }
+
+    fn file(&self, folder: &Path, native: &str, name: &str) -> Option<PathBuf> {
+        let mut parts = name.split('/');
+        let (Some("steps"), Some(step), Some(file), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return None;
+        };
+        let native = conversation(native).ok()?;
+        (number(step) && picture(file).is_some()).then(|| {
+            process::home(folder)
+                .join(BRAIN)
+                .join(native.to_string())
+                .join(STEP_FOLDERS)
+                .join(step)
+                .join(file)
+        })
+    }
+
+    fn steps(&self) -> &'static str {
+        STEPS
+    }
+
+    fn step(&self, native: &str, mid: &str) -> Option<Key> {
+        // A chat with closed messages names its steps `step-<8 hex digits>-<N>`, any other chat
+        // `step-<N>`. No text is a name of both kinds, so `mid` itself tells which it is.
+        let after_border = StepNames::after_border(conversation(native).ok()?);
+        after_border
+            .index(mid)
+            .or_else(|| StepNames::plain().index(mid))
+            .map(Key::Number)
+    }
+
+    fn idle(&self, folder: &Path) -> Result<(), String> {
+        process::proven_idle(folder)
+    }
+
+    fn source(
+        &self,
+        folder: &Path,
+        native: &str,
+        facts: &Map<String, Value>,
+    ) -> Result<Source, String> {
+        let text = |name: &str| {
+            facts
+                .get(name)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| format!("the chat's {name} is missing"))
+        };
+        Ok(Source::Journal {
+            file: ChatFolders::journal(self, folder, native)?,
+            native: native.to_owned(),
+            program: Program {
+                // The program may never have been on this computer: its layout came along.
+                executable: PathBuf::new(),
+                version: text(VERSION)?,
+                sha256: text(PROGRAM)?,
+            },
+        })
+    }
+
+    fn take_facts(
+        &self,
+        folder: &Path,
+        place: &Path,
+        native: &str,
+        facts: &Map<String, Value>,
+    ) -> Result<(), String> {
+        let layouts = facts
+            .get(LAYOUTS)
+            .and_then(Value::as_object)
+            .ok_or("the chat's step layouts are missing")?;
+        for (sha256, layout) in layouts {
+            let layout = layout.as_str().ok_or("a step layout isn't a text")?;
+            self.layouts().take(sha256, layout)?;
+        }
+        let id = folder_id(place).ok_or("the chat's folder isn't named by an id")?;
+        let start = facts
+            .get(START_TEXT)
+            .and_then(Value::as_str)
+            .ok_or("the text the chat started with is missing")?;
+        process::write_start_text(folder, id, start).map_err(|error| error.to_string())?;
+        let Source::Journal { file, program, .. } = self.source(folder, native, facts)? else {
+            unreachable!("an Antigravity chat is kept in a database")
+        };
+        self.reads_as_written(&file, &program)
+    }
+
+    fn rules(&self, source: &Source) -> Result<Arc<dyn JournalRules>, String> {
+        Ok(Arc::new(Rules::open(source)?))
+    }
+
+    async fn prepare(&self) -> Result<(), String> {
+        self.program().await.map(drop).map_err(String::from)
+    }
+
+    async fn version(&self) -> Result<Option<String>, String> {
+        Ok(self.installed_version().await)
+    }
+}
+
+impl AntigravityHost {
+    /// Refuse a chat whose newest steps the agent here would read otherwise than the agent
+    /// that wrote them. Only a program that was already read is asked ([`Self::prepare`]);
+    /// a restored chat's next start compares its steps with the runner's index in any case.
+    fn reads_as_written(&self, file: &Path, program: &Program) -> Result<(), String> {
+        let Some((sha256, here)) = self.read_program() else {
+            return Ok(());
+        };
+        if sha256 == program.sha256 {
+            return Ok(());
+        }
+        let there = descriptor::recorded(
+            &program.executable,
+            &program.version,
+            &program.sha256,
+            Some(&self.layouts()),
+        )?;
+        let read = |decoder| {
+            history::Journal::new(file.to_owned(), decoder, StepNames::plain())
+                .newest(history::PAGE)
+        };
+        if read(here)? != read(there)? {
+            return Err(format!(
+                "the Antigravity on this computer reads steps of {} differently",
+                program.version
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

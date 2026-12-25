@@ -1,0 +1,46 @@
+{
+  "above-two": {
+    "generation": {
+      "temperature": 2.01
+    },
+    "error": {
+      "code": "invalid_params",
+      "detail": {
+        "field": "generation.temperature"
+      }
+    }
+  },
+  "negative": {
+    "generation": {
+      "temperature": -0.5
+    },
+    "error": {
+      "code": "invalid_params",
+      "detail": {
+        "field": "generation.temperature"
+      }
+    }
+  },
+  "null": {
+    "generation": {
+      "temperature": null
+    },
+    "error": {
+      "code": "invalid_params",
+      "detail": {
+        "field": "generation.temperature"
+      }
+    }
+  },
+  "text": {
+    "generation": {
+      "temperature": "0.5"
+    },
+    "error": {
+      "code": "invalid_params",
+      "detail": {
+        "field": "generation.temperature"
+      }
+    }
+  }
+}

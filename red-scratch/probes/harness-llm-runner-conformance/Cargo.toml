@@ -1,0 +1,63 @@
+[package]
+name = "harness-llm-runner-conformance"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# The conformance kit uses the same published wire contract as the harness module.
+[workspace]
+
+# Kit cases check the staged host binaries by hashing them whole. Keep SHA-256 at
+# shipping optimisation, as the main workspace does, so that hashing stays cheap.
+[profile.dev.package.sha2]
+opt-level = 3
+
+[[bin]]
+name = "ck-thalamus-harness"
+path = "../../crates/thalamus-harness-module/src/main.rs"
+
+[[bin]]
+name = "conformance-provider"
+path = "src/provider.rs"
+
+[[bin]]
+name = "harness-native-fixture"
+path = "../../crates/thalamus-harness-module/tests/support/native_fixture.rs"
+
+[dependencies]
+thalamus-harness-module = { path = "../../crates/thalamus-harness-module", features = ["test-support", "runner-crash-hooks"] }
+# The probe builds the shipping harness entry point, which installs the TLS provider.
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum"] }
+subc-protocol = "=0.40.1"
+subc-transport = "=0.20.0"
+subc-os = "=0.1.62"
+subc-client-rs = "=0.50.4"
+cortexkit-role-tool-provider = "=0.15.42"
+serde_json = "1"
+base64 = "0.22"
+tracing = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+
+[dev-dependencies]
+cortexkit-role-compaction = "=0.5.6"
+cortexkit-role-llm-runner-conformance = "=0.19.77"
+cortexkit-role-llm-runner = "=0.10.73"
+cortexkit-role-budget = "=0.1.11"
+cortexkit-role-harness = "=0.1.0"
+cortexkit-usage-steps = "=0.2.11"
+thalamus-harness-opencode = { path = "../../crates/thalamus-harness-opencode" }
+thalamus-holder = { path = "../../crates/thalamus-holder" }
+cortexkit-test-support = "0.1.6"
+async-trait = "0.1"
+libc = "0.2"
+tempfile = "3"
+tiny_http = "0.12"
+rusqlite = { version = "0.43", features = ["bundled"] }
+# The live compaction probe's private bus and its observer.
+cortexkit-bus-testkit = "=0.14.0"
+subc-client-rs = "=0.50.4"
+async-nats = "=0.50.0"
+nkeys = "=0.4.5"
+futures-util = "0.3"
+sha2 = "0.10"
+rand = "0.8"

@@ -1,0 +1,32 @@
+{
+  "1.3.0": {
+    "package": "@earendil-works/pi-coding-agent@1.3.0",
+    "tarball": "earendil-works-pi-coding-agent-1.3.0.tgz",
+    "integrity": "sha512-V/WoCjA2hQSe3QLWIUB24cTRdtEdeLiIzkDqU5RMXV6VWuD+KGZnzVBMhglwdnQTySkehZsjt8a3g6Jd2g4nnw==",
+    "sha256": "ae2785e870b81a8c8e1d44510a57b5ee0bfc9e974679ac2faaada4aabee3d3c0",
+    "leafId": "entry-024",
+    "entries": 24,
+    "fixture_sha256": "794b083f752b6f1d33f5a92044637dcf57e5fb87d90f6c4add0ac876f6f93d67",
+    "leaf_observations": {
+      "leaf_before_switch": "entry-024",
+      "leaf_after_unpersisted_switch": "entry-005",
+      "leaf_after_reload": "entry-024",
+      "reload_appended_entries": false
+    }
+  },
+  "1.4.0": {
+    "package": "@earendil-works/pi-coding-agent@1.4.0",
+    "tarball": "earendil-works-pi-coding-agent-1.4.0.tgz",
+    "integrity": "sha512-Z41LpZ3yYHSC/UUps6Mr39UMFPwH8elhJBG9DY1P7kuzsE5qSK/6eMj2EHzO5evJRQWLbKSqUMw+4nCNtIyiQg==",
+    "sha256": "d155c16ef6fa00960fbf58b2911536e80b05f33700e0b14fbd08967ede0c7428",
+    "leafId": "entry-024",
+    "entries": 24,
+    "fixture_sha256": "794b083f752b6f1d33f5a92044637dcf57e5fb87d90f6c4add0ac876f6f93d67",
+    "leaf_observations": {
+      "leaf_before_switch": "entry-024",
+      "leaf_after_unpersisted_switch": "entry-005",
+      "leaf_after_reload": "entry-024",
+      "reload_appended_entries": false
+    }
+  }
+}

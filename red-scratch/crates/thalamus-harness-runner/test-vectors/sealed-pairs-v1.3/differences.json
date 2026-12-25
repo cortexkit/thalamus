@@ -1,0 +1,319 @@
+{
+  "session-entries.entries[].digest: another value": [
+    "opencode2",
+    "pi",
+    "claude-code",
+    "antigravity"
+  ],
+  "session-entries.entries[].parts[].attachments[].transport: another value": [
+    "opencode2",
+    "pi",
+    "claude-code"
+  ],
+  "session-entries.entries[].parts[].delivered[].forms: only in the harness's store": [
+    "opencode2",
+    "pi",
+    "claude-code"
+  ],
+  "session-entries.entries[].parts[].delivered[].send_id: only in the harness's store": [
+    "opencode2",
+    "pi",
+    "claude-code"
+  ],
+  "session-entries.entries[].parts[].digest: another value": [
+    "opencode2",
+    "pi",
+    "claude-code",
+    "antigravity"
+  ],
+  "session-entries.entries[].parts[].id: another value": [
+    "opencode2",
+    "pi",
+    "claude-code",
+    "antigravity"
+  ],
+  "session-entries.entries[].parts[].output: only in the harness's store": [
+    "pi"
+  ],
+  "session-entries.entries[].parts[].output_bytes: only in the harness's store": [
+    "pi"
+  ],
+  "session-entries.entries[].parts[].status: another value": [
+    "opencode2",
+    "claude-code",
+    "antigravity"
+  ],
+  "session-entries.entries[].parts[].tokens: only in the harness's store": [
+    "pi"
+  ],
+  "session-entries.entries[].parts[].transport: another value": [
+    "opencode2",
+    "pi",
+    "claude-code",
+    "antigravity"
+  ],
+  "session-history-display.messages[].row.model: another value": [
+    "claude-code"
+  ],
+  "session-history-display.messages[].row.notices[].call_carrier: only in the sealed file": [
+    "opencode2",
+    "pi",
+    "claude-code"
+  ],
+  "session-history-display.messages[].row.notices[].part: another value": [
+    "opencode2"
+  ],
+  "session-history-display.messages[].row.output_refs: only in the harness's store": [
+    "opencode2"
+  ],
+  "session-history-display.messages[].row.parts[].call_carrier: only in the sealed file": [
+    "opencode2",
+    "pi",
+    "claude-code",
+    "antigravity"
+  ],
+  "session-history-display.messages[].row.parts[].files[].media.height: only in the sealed file": [
+    "opencode2",
+    "pi",
+    "claude-code"
+  ],
+  "session-history-display.messages[].row.parts[].files[].media.width: only in the sealed file": [
+    "opencode2",
+    "pi",
+    "claude-code"
+  ],
+  "session-history-display.messages[].row.parts[].media.height: only in the sealed file": [
+    "opencode2",
+    "pi",
+    "claude-code",
+    "antigravity"
+  ],
+  "session-history-display.messages[].row.parts[].media.part: only in the harness's store": [
+    "opencode2",
+    "pi",
+    "claude-code"
+  ],
+  "session-history-display.messages[].row.parts[].media.width: only in the sealed file": [
+    "opencode2",
+    "pi",
+    "claude-code",
+    "antigravity"
+  ],
+  "session-history-display.messages[].row.parts[].mime: only in the harness's store": [
+    "antigravity"
+  ],
+  "session-history-display.messages[].row.parts[].part: another value": [
+    "opencode2",
+    "pi",
+    "claude-code",
+    "antigravity"
+  ],
+  "session-history-display.messages[].row.role: another value": [
+    "pi",
+    "claude-code"
+  ],
+  "session-history-display.messages[].written_at: another value": [
+    "claude-code"
+  ],
+  "session-history-display.newer: another value": [
+    "opencode2",
+    "pi",
+    "claude-code",
+    "antigravity"
+  ],
+  "session-read.messages[].digest: only in the sealed file": [
+    "opencode2",
+    "pi",
+    "claude-code"
+  ],
+  "session-read.messages[].file_names: only in the sealed file": [
+    "opencode2"
+  ],
+  "session-read.messages[].host_parts[].part: another value": [
+    "claude-code"
+  ],
+  "session-read.messages[].message.content: another value": [
+    "opencode2",
+    "claude-code"
+  ],
+  "session-read.messages[].message.content: only in the sealed file": [
+    "opencode2",
+    "pi",
+    "antigravity"
+  ],
+  "session-read.messages[].message.content[].byte_size: only in the sealed file": [
+    "claude-code"
+  ],
+  "session-read.messages[].message.content[].content: only in the harness's store": [
+    "claude-code"
+  ],
+  "session-read.messages[].message.content[].height: only in the sealed file": [
+    "claude-code"
+  ],
+  "session-read.messages[].message.content[].id: only in the harness's store": [
+    "opencode2",
+    "claude-code"
+  ],
+  "session-read.messages[].message.content[].input: only in the sealed file": [
+    "opencode2"
+  ],
+  "session-read.messages[].message.content[].kind: only in the sealed file": [
+    "claude-code"
+  ],
+  "session-read.messages[].message.content[].mime: only in the sealed file": [
+    "claude-code"
+  ],
+  "session-read.messages[].message.content[].name: only in the harness's store": [
+    "opencode2",
+    "claude-code"
+  ],
+  "session-read.messages[].message.content[].output: only in the sealed file": [
+    "claude-code"
+  ],
+  "session-read.messages[].message.content[].part: only in the sealed file": [
+    "claude-code"
+  ],
+  "session-read.messages[].message.content[].sha256: only in the sealed file": [
+    "claude-code"
+  ],
+  "session-read.messages[].message.content[].source: only in the harness's store": [
+    "claude-code"
+  ],
+  "session-read.messages[].message.content[].state: only in the harness's store": [
+    "opencode2"
+  ],
+  "session-read.messages[].message.content[].text: only in the sealed file": [
+    "claude-code"
+  ],
+  "session-read.messages[].message.content[].thinking: only in the harness's store": [
+    "claude-code"
+  ],
+  "session-read.messages[].message.content[].tool_call_id: only in the sealed file": [
+    "opencode2",
+    "claude-code"
+  ],
+  "session-read.messages[].message.content[].tool_name: only in the sealed file": [
+    "opencode2",
+    "claude-code"
+  ],
+  "session-read.messages[].message.content[].tool_use_id: only in the harness's store": [
+    "claude-code"
+  ],
+  "session-read.messages[].message.content[].type: another value": [
+    "opencode2",
+    "claude-code"
+  ],
+  "session-read.messages[].message.content[].width: only in the sealed file": [
+    "claude-code"
+  ],
+  "session-read.messages[].message.createdAt: only in the harness's store": [
+    "antigravity"
+  ],
+  "session-read.messages[].message.files: only in the harness's store": [
+    "opencode2"
+  ],
+  "session-read.messages[].message.finishedAt: only in the harness's store": [
+    "antigravity"
+  ],
+  "session-read.messages[].message.id: only in the harness's store": [
+    "opencode2",
+    "pi",
+    "antigravity"
+  ],
+  "session-read.messages[].message.kind: only in the harness's store": [
+    "antigravity"
+  ],
+  "session-read.messages[].message.message: only in the harness's store": [
+    "pi"
+  ],
+  "session-read.messages[].message.origin: only in the sealed file": [
+    "claude-code"
+  ],
+  "session-read.messages[].message.parentId: only in the harness's store": [
+    "pi"
+  ],
+  "session-read.messages[].message.parts: only in the harness's store": [
+    "antigravity"
+  ],
+  "session-read.messages[].message.role: another value": [
+    "claude-code",
+    "antigravity"
+  ],
+  "session-read.messages[].message.role: only in the sealed file": [
+    "opencode2",
+    "pi"
+  ],
+  "session-read.messages[].message.status: only in the harness's store": [
+    "antigravity"
+  ],
+  "session-read.messages[].message.stepDigest: only in the harness's store": [
+    "antigravity"
+  ],
+  "session-read.messages[].message.text: only in the harness's store": [
+    "opencode2"
+  ],
+  "session-read.messages[].message.time: only in the harness's store": [
+    "opencode2"
+  ],
+  "session-read.messages[].message.timestamp: only in the harness's store": [
+    "pi"
+  ],
+  "session-read.messages[].message.tokens: only in the harness's store": [
+    "opencode2"
+  ],
+  "session-read.messages[].message.type: only in the harness's store": [
+    "opencode2",
+    "pi"
+  ],
+  "session-read.messages[].notices[].call_carrier: only in the sealed file": [
+    "opencode2",
+    "pi",
+    "claude-code"
+  ],
+  "session-read.messages[].notices[].part: another value": [
+    "opencode2"
+  ],
+  "session-read.messages[].part_digests: only in the sealed file": [
+    "opencode2",
+    "pi",
+    "claude-code"
+  ],
+  "session-read.messages[].role: another value": [
+    "pi",
+    "claude-code",
+    "antigravity"
+  ],
+  "session-read.messages[].time: only in the harness's store": [
+    "opencode2",
+    "pi",
+    "claude-code",
+    "antigravity"
+  ],
+  "session-read.messages[].tool_calls[].call_carrier: only in the sealed file": [
+    "opencode2",
+    "pi",
+    "claude-code",
+    "antigravity"
+  ],
+  "session-read.messages[].tool_times: only in the sealed file": [
+    "claude-code"
+  ],
+  "session-read.messages[].tool_times[].call_carrier: only in the sealed file": [
+    "opencode2",
+    "pi",
+    "claude-code",
+    "antigravity"
+  ],
+  "session-read.messages[].tool_times[].provider_executed: only in the sealed file": [
+    "opencode2"
+  ],
+  "session-read.messages[].written_at: another value": [
+    "claude-code"
+  ],
+  "session-read.row_shape: only in the sealed file": [
+    "opencode2",
+    "pi",
+    "claude-code",
+    "antigravity"
+  ]
+}

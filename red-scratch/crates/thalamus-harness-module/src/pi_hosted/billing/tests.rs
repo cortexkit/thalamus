@@ -1,0 +1,329 @@
+use super::*;
+use serde_json::{json, Value};
+
+const OWNER: &str = "ses_core_bound_conversation";
+const AT: u64 = 1_791_850_000_000;
+const ACK: &[u8] = b"{\"version\":1,\"read_through\":[{\"session\":\"ses_core_bound_conversation\",\"at_ms\":1791850000000}]}\n";
+const EMPTY: &[u8] = b"{\"version\":1,\"read_through\":[]}\n";
+
+struct Rig {
+    _temp: tempfile::TempDir,
+    billing: Billing,
+}
+
+impl Rig {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("cortexkit/thalamus-harness");
+        fs::create_dir_all(&data).unwrap();
+        Self {
+            _temp: temp,
+            billing: Billing::new(&data),
+        }
+    }
+
+    fn launch(&self, name: &str, owner: &str) -> Launch {
+        serde_json::from_value(json!({
+            "open_id":uuid::Uuid::new_v4(), "project_root":"/", "session_ref":name,
+            "owner_session":owner, "owner_principal":"prefrontal-core",
+            "private_host_paths":{"holder_id":"unused", "session_dir": self.billing.data.join("pi-sessions").join(name)}
+        })).unwrap()
+    }
+
+    fn write_ack(&self, bytes: &[u8]) {
+        let path = self.billing.acks.as_ref().unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    fn declare(&self, launch: &Launch) -> Result<(), DeclareError> {
+        self.billing
+            .declare(launch.private_host_paths.as_ref().unwrap(), launch)
+    }
+
+    fn file(&self) -> Value {
+        serde_json::from_slice(&fs::read(self.billing.source.file()).unwrap()).unwrap()
+    }
+}
+
+fn dir(launch: &Launch) -> &Path {
+    &launch.private_host_paths.as_ref().unwrap().session_dir
+}
+
+#[test]
+fn pi_billing_declares_a_pending_move_only_for_its_matching_existing_journal() {
+    let rig = Rig::new();
+    let mut launch = rig.launch("incoming", OWNER);
+    let paths = launch.private_host_paths.clone().unwrap();
+    fs::create_dir_all(&paths.session_dir).unwrap();
+    let journal = paths.session_dir.join(JOURNAL);
+    let original = b"{\"type\":\"session\",\"id\":\"incoming\"}\n";
+    fs::write(&journal, original).unwrap();
+    launch.native_id = Some(thalamus_harness::contract::NativeSessionId(
+        "another".into(),
+    ));
+    assert!(matches!(
+        rig.billing.declare_imported(&paths, &launch, None),
+        Err(DeclareError::Taken)
+    ));
+    launch.native_id = Some(thalamus_harness::contract::NativeSessionId(
+        "incoming".into(),
+    ));
+    assert!(matches!(rig.declare(&launch), Err(DeclareError::Taken)));
+    rig.billing.declare_imported(&paths, &launch, None).unwrap();
+    rig.billing.bind(&launch, "incoming", false).unwrap();
+    assert_eq!(rig.file()["roots"][0]["session"], "incoming");
+    assert_eq!(fs::read(journal).unwrap(), original);
+}
+
+/// After the data folder came to another path, the declarations and the stored launches
+/// both still name the old one.
+#[test]
+fn pi_billing_follows_a_moved_data_folder() {
+    let rig = Rig::new();
+    let launch = rig.launch("moved", OWNER);
+    rig.declare(&launch).unwrap();
+    rig.billing.bind(&launch, "native", false).unwrap();
+    fs::write(
+        dir(&launch).join(JOURNAL),
+        "{\"type\":\"session\",\"id\":\"native\"}\n",
+    )
+    .unwrap();
+    let data = rig.billing.data.with_file_name("restored");
+    fs::rename(&rig.billing.data, &data).unwrap();
+    let rig = Rig {
+        _temp: rig._temp,
+        billing: Billing::new(&data),
+    };
+    let mut today = rig.launch("moved", OWNER);
+    today.native_id = Some(thalamus_harness::contract::NativeSessionId("native".into()));
+    assert_ne!(dir(&today), dir(&launch));
+
+    let keep = [dir(&launch).to_owned()].into();
+    rig.billing.reconcile(&keep, AT).unwrap();
+    let root = &rig.file()["roots"][0];
+    assert_eq!(root["state"], "active", "the chat still exists");
+    assert_eq!(
+        root["path"],
+        json!(dir(&today)),
+        "its reader needs today's path"
+    );
+    rig.declare(&today).unwrap();
+    // The chat is deleted before it ever started again, so its launch has the old path.
+    assert!(!rig.billing.finish(&launch, AT).unwrap());
+    assert_eq!(rig.file()["roots"][0]["state"], "done");
+}
+
+#[test]
+fn pi_billing_never_shrinks_an_advanced_return_cutoff() {
+    let rig = Rig::new();
+    let mut launch = rig.launch("incoming", OWNER);
+    let paths = launch.private_host_paths.clone().unwrap();
+    rig.declare(&launch).unwrap();
+    rig.billing.bind(&launch, "native", false).unwrap();
+    let journal = paths.session_dir.join(JOURNAL);
+    fs::write(&journal, b"{\"type\":\"session\",\"id\":\"native\"}\n").unwrap();
+    launch.native_id = Some(thalamus_harness::contract::NativeSessionId("native".into()));
+    rig.billing
+        .advance_return_cut(&journal, "incoming", "native", 200)
+        .unwrap();
+    rig.billing
+        .advance_return_cut(&journal, "incoming", "native", 100)
+        .unwrap();
+    assert_eq!(rig.file()["roots"][0]["imported_through_bytes"], 200);
+    rig.billing
+        .declare_imported(&paths, &launch, Some(100))
+        .unwrap();
+    assert_eq!(rig.file()["roots"][0]["imported_through_bytes"], 200);
+}
+
+#[test]
+fn pi_billing_accepts_the_astrocyte_ack_samples_and_logs_unknown_version() {
+    assert_eq!(parse_acks(ACK), BTreeMap::from([(OWNER.into(), AT)]));
+    assert_eq!(parse_acks(EMPTY), BTreeMap::new());
+    use std::sync::{Arc, Mutex};
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<String>>>);
+    impl crate::test_tracing::Capture for Log {
+        fn event(&self, event: &tracing::Event<'_>) {
+            self.0.lock().unwrap().push(format!("{event:?}"));
+        }
+    }
+    let log = Log::default();
+    let _capture = crate::test_tracing::enter(log.clone());
+    assert!(parse_acks(br#"{"version":2,"read_through":[{"session":"ses_core_bound_conversation","at_ms":1791850000000}]}"#).is_empty());
+    assert!(log
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|event| event.contains("acknowledgement file is another version")));
+}
+
+#[test]
+fn pi_billing_requires_a_timely_ack_for_the_owner_not_the_native_id() {
+    let rig = Rig::new();
+    let launch = rig.launch("one", OWNER);
+    rig.declare(&launch).unwrap();
+    rig.billing.bind(&launch, "native", false).unwrap();
+    fs::write(dir(&launch).join(JOURNAL), b"journal").unwrap();
+    assert!(!rig.billing.finish(&launch, AT).unwrap());
+    assert!(!rig.billing.finish(&launch, AT + 9).unwrap());
+    assert_eq!(rig.file()["roots"][0]["done_at_ms"], AT);
+    let health = crate::health::Health::default();
+    for bytes in [
+        EMPTY.to_vec(),
+        serde_json::to_vec(&json!({"version":1,"read_through":[{"session":"native","at_ms":AT}]}))
+            .unwrap(),
+        serde_json::to_vec(&json!({"version":1,"read_through":[{"session":OWNER,"at_ms":AT-1}]}))
+            .unwrap(),
+    ] {
+        rig.write_ack(&bytes);
+        rig.billing.maintain(
+            Some(&health),
+            AT + OVERDUE_MS + 1,
+            false,
+            &Default::default(),
+        );
+        assert!(dir(&launch).exists());
+        assert_eq!(health.report().2["pi_billing_kept_folders"], 1);
+        assert!(health.host_error(HEALTH).unwrap().contains(OWNER));
+    }
+    rig.write_ack(ACK);
+    rig.billing.maintain(
+        Some(&health),
+        AT + DELETE_AFTER_MS - 1,
+        false,
+        &Default::default(),
+    );
+    assert!(dir(&launch).exists());
+    assert!(health.host_error(HEALTH).is_none());
+    assert_eq!(health.report().2["pi_billing_kept_folders"], 1);
+    rig.billing.maintain(
+        Some(&health),
+        AT + DELETE_AFTER_MS,
+        false,
+        &Default::default(),
+    );
+    assert!(!dir(&launch).exists());
+    assert_eq!(health.report().2["pi_billing_kept_folders"], 0);
+    assert_eq!(rig.file()["roots"], json!([]));
+}
+
+#[test]
+fn pi_billing_keeps_several_unbound_paths_but_never_reuses_a_retained_owner() {
+    let rig = Rig::new();
+    let a = rig.launch("a", OWNER);
+    let b = rig.launch("b", "another-owner");
+    rig.declare(&a).unwrap();
+    rig.declare(&b).unwrap();
+    let initial = fs::read(rig.billing.source.file()).unwrap();
+    rig.declare(&a).unwrap();
+    assert_eq!(fs::read(rig.billing.source.file()).unwrap(), initial);
+    let roots = rig.file()["roots"].as_array().unwrap().clone();
+    assert_eq!(roots.len(), 2);
+    assert!(roots.iter().all(|r| r["session"].is_null()));
+    rig.billing.bind(&a, "first", false).unwrap();
+    assert!(rig.billing.bind(&a, "different", false).is_err());
+    rig.billing.bind(&a, "different", true).unwrap();
+    assert_eq!(rig.file()["roots"][0]["session"], "different");
+    let duplicate = rig.launch("duplicate", OWNER);
+    assert!(matches!(
+        rig.declare(&duplicate),
+        Err(DeclareError::OwnerTaken)
+    ));
+    assert!(!dir(&duplicate).exists());
+    assert!(rig.billing.mark_prompt(&a, "different").unwrap());
+    assert!(!rig.billing.finish(&a, AT).unwrap());
+    assert!(matches!(rig.declare(&a), Err(DeclareError::Taken)));
+    assert!(matches!(
+        rig.declare(&duplicate),
+        Err(DeclareError::OwnerTaken)
+    ));
+    assert!(rig.billing.bind(&a, "another", true).is_err());
+}
+
+#[test]
+fn pi_billing_sweep_removes_only_unused_orphans_and_refuses_redirects() {
+    let rig = Rig::new();
+    let known = rig.launch("known", "kept-known");
+    let empty = rig.launch("empty", "unused");
+    let handed = rig.launch("handed", "was-handed");
+    for launch in [&known, &empty, &handed] {
+        rig.declare(launch).unwrap();
+    }
+    rig.billing
+        .bind(&empty, "attached-no-prompt", false)
+        .unwrap();
+    assert!(rig
+        .billing
+        .mark_prompt(&empty, "attached-no-prompt")
+        .unwrap());
+    rig.billing
+        .undo_prompt_mark(&empty, "attached-no-prompt")
+        .unwrap();
+    rig.billing
+        .bind(&handed, "attached-and-handed", false)
+        .unwrap();
+    assert!(rig
+        .billing
+        .mark_prompt(&handed, "attached-and-handed")
+        .unwrap());
+    let restarted = Billing::new(&rig.billing.data);
+    restarted
+        .reconcile(&[dir(&known).to_owned()].into(), AT)
+        .unwrap();
+    assert!(!dir(&empty).exists());
+    let roots = rig.file()["roots"].as_array().unwrap().clone();
+    assert_eq!(roots.len(), 2);
+    assert_eq!(roots[0]["state"], "active");
+    assert_eq!(roots[1]["state"], "done");
+    assert_eq!(roots[1]["done_at_ms"], AT);
+
+    let outside = rig.billing.data.join("outside");
+    fs::rename(dir(&handed), &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, dir(&handed)).unwrap();
+    rig.write_ack(
+        br#"{"version":1,"read_through":[{"session":"was-handed","at_ms":1791850000000}]}"#,
+    );
+    restarted.maintain(None, AT + DELETE_AFTER_MS, false, &Default::default());
+    assert!(outside.join(PROMPT).exists());
+    assert_eq!(rig.file()["roots"], Value::Array(roots));
+}
+
+/// A released chat's journal is read by the chat's readers until the runner erases the
+/// chat. So the sweep leaves it alone however long ago Astrocyte let go of it, and the
+/// runner learns that Astrocyte did by asking.
+#[test]
+fn pi_billing_keeps_a_served_journal_and_says_when_its_reader_is_done() {
+    let rig = Rig::new();
+    let launch = rig.launch("released", OWNER);
+    rig.declare(&launch).unwrap();
+    fs::write(dir(&launch).join(JOURNAL), b"journal").unwrap();
+    let ready = |now, absent| rig.billing.reader_ready(&launch, now, absent).unwrap();
+    // Its Pi may still write: no reader is done with it.
+    assert!(!ready(AT + OVERDUE_MS, true));
+    assert!(!rig.billing.finish(&launch, AT).unwrap());
+    let after = AT + DELETE_AFTER_MS;
+    assert!(!ready(after, false), "Astrocyte hasn't read it");
+    rig.write_ack(ACK);
+    assert!(!ready(after - 1, false), "the grace time isn't over");
+    assert!(ready(after, false));
+    assert!(ready(after, true));
+
+    let served = [dir(&launch).to_owned()].into();
+    assert_eq!(
+        rig.billing.done(),
+        [(dir(&launch).to_owned(), launch.session_ref.clone())]
+    );
+    rig.billing.maintain(None, after, false, &served);
+    assert!(dir(&launch).join(JOURNAL).exists());
+    rig.billing
+        .maintain(None, after, false, &Default::default());
+    assert!(!dir(&launch).exists());
+    assert!(ready(after, false), "a deleted journal has no reader left");
+}

@@ -1,0 +1,175 @@
+{
+  "head": {
+    "session": "7746566faa4bc989",
+    "sub_index": 0,
+    "wal_seq": 12
+  },
+  "history_version": 0,
+  "incarnation": "inc_5b41e8255d1d4e35b5f68c61ae200f80",
+  "messages": [
+    {
+      "delivered_as": {
+        "mode": "idle_start"
+      },
+      "message": {
+        "content": "AROUND_MESSAGE_PERSON_ONE",
+        "role": "user"
+      },
+      "mid": "44278420d72949c3ecb676608e406817d3f05513a727cae735adf1f377f921de",
+      "ordinal": 1,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_e624a45d8dcb60540eb6cecd"
+      },
+      "send_id": "around-message-one",
+      "sender": "conformance-owner",
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1797280026820
+    },
+    {
+      "completed_at": 1797280026902,
+      "message": {
+        "content": [
+          {
+            "text": "AROUND_MESSAGE_REPLY_ONE_CALL",
+            "type": "text"
+          },
+          {
+            "id": "around-message-call",
+            "input": {
+              "marker": "AROUND_MESSAGE_TOOL_CALL"
+            },
+            "name": "conformance_echo",
+            "type": "tool_use"
+          }
+        ],
+        "role": "assistant"
+      },
+      "mid": "msg_conformance_1",
+      "ordinal": 2,
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_e624a45d8dcb60540eb6cecd"
+      },
+      "time": null,
+      "tool_calls": [
+        {
+          "call_key": "msg_conformance_1/around-message-call",
+          "indeterminate": false,
+          "tool_call_id": "around-message-call"
+        }
+      ],
+      "tool_times": [
+        {
+          "call_key": "msg_conformance_1/around-message-call",
+          "finished_at": 1797280027051,
+          "schema_pin": "tp1:conformance_echo:634bdb1fe768fce0974f9c89e6f15f889470a8288277c6433e4711ab6a5b9335:1",
+          "started_at": 1797280027046,
+          "tool_call_id": "around-message-call"
+        }
+      ],
+      "written_at": 1797280027039
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "content": [
+              {
+                "text": "{\"marker\":\"AROUND_MESSAGE_TOOL_RESULT\"}",
+                "type": "text"
+              }
+            ],
+            "tool_use_id": "around-message-call",
+            "type": "tool_result"
+          }
+        ],
+        "role": "user"
+      },
+      "mid": "e7385f17302ee6a2b76af0a5ba0f94508df4c6e98d2d342e1265a955f031dfe4",
+      "ordinal": 3,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_e624a45d8dcb60540eb6cecd"
+      },
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1797280027109
+    },
+    {
+      "completed_at": 1797280027099,
+      "message": {
+        "content": [
+          {
+            "text": "AROUND_MESSAGE_REPLY_ONE_DONE",
+            "type": "text"
+          }
+        ],
+        "role": "assistant"
+      },
+      "mid": "msg_conformance_2",
+      "ordinal": 4,
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": true,
+        "run_id": "run_e624a45d8dcb60540eb6cecd"
+      },
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1797280027109
+    },
+    {
+      "delivered_as": {
+        "mode": "idle_start"
+      },
+      "message": {
+        "content": "AROUND_MESSAGE_PERSON_TWO",
+        "role": "user"
+      },
+      "mid": "5b056973cfadbc1c13c7567ecd261bce4cf83cae36fb44abe8dc971a8f9e56c9",
+      "ordinal": 5,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_7529243c4e06391897119571"
+      },
+      "send_id": "around-message-two",
+      "sender": "conformance-owner",
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1797280033196
+    },
+    {
+      "completed_at": 1797280033241,
+      "message": {
+        "content": [
+          {
+            "text": "AROUND_MESSAGE_REPLY_TWO",
+            "type": "text"
+          }
+        ],
+        "role": "assistant"
+      },
+      "mid": "msg_conformance_3",
+      "ordinal": 6,
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": true,
+        "run_id": "run_7529243c4e06391897119571"
+      },
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1797280033249
+    }
+  ]
+}

@@ -1,0 +1,118 @@
+{
+  "vault_relay": {
+    "enabled": true
+  },
+  "payer": {
+    "declare": [
+      "claude-code",
+      "opencode",
+      "pi"
+    ]
+  },
+  "carry_containment": true,
+  "opencode2": {
+    "executable": "/example/hosts/opencode-fixture/opencode",
+    "plugin": "/example/plugins/opencode2-plugin-fixture",
+    "providers": {
+      "enabled_providers": [
+        "anthropic",
+        "openai",
+        "google",
+        "deepseek",
+        "cerebras",
+        "openrouter",
+        "meta",
+        "opencode-go",
+        "ollama-cloud"
+      ]
+    },
+    "hosts": {
+      "plugins": [
+        "/example/plugins/anthropic-auth",
+        "/example/plugins/openai-auth",
+        "/example/plugins/claustrum-auth",
+        "/example/plugins/antigravity-auth"
+      ],
+      "env": {
+        "OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE": "/example/state/anthropic-enrollment.json",
+        "OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_CONNECTION_FILE": "/example/state/connection.json",
+        "CLAUSTRUM_SUBC_CONNECTION": "/example/state/connection.json",
+        "OPENCODE_OPENAI_AUTH_STATE_FILE": "/example/state/openai-auth-state.json",
+        "OPENCODE_OPENAI_AUTH_FILE": "/example/state/openai-auth.json",
+        "OPENCODE_CLAUSTRUM_AUTH_STATE_DIR": "/example/state/claustrum-auth",
+        "OPENCODE_ANTIGRAVITY_AUTH_VAULT_DIR": "/example/state/antigravity-auth"
+      },
+      "auth": {},
+      "logins": [
+        {
+          "provider": "anthropic",
+          "method": "native-claude-vault",
+          "plugin": "anthropic-auth"
+        },
+        {
+          "provider": "openai",
+          "method": "openai-auth-vault",
+          "plugin": "openai-auth"
+        },
+        {
+          "provider": "google",
+          "method": "antigravity-vault",
+          "plugin": "antigravity-auth"
+        },
+        {
+          "provider": "deepseek",
+          "method": "claustrum-auth",
+          "plugin": "claustrum-auth"
+        },
+        {
+          "provider": "cerebras",
+          "method": "claustrum-auth",
+          "plugin": "claustrum-auth"
+        },
+        {
+          "provider": "openrouter",
+          "method": "claustrum-auth",
+          "plugin": "claustrum-auth"
+        },
+        {
+          "provider": "meta",
+          "method": "claustrum-auth",
+          "plugin": "claustrum-auth"
+        },
+        {
+          "provider": "opencode-go",
+          "method": "claustrum-auth",
+          "plugin": "claustrum-auth"
+        },
+        {
+          "provider": "ollama-cloud",
+          "method": "claustrum-auth",
+          "plugin": "claustrum-auth"
+        }
+      ],
+      "cache_policy": [
+        "openai",
+        "anthropic"
+      ]
+    },
+    "loader": "/example/plugins/opencode2-loader-fixture"
+  },
+  "claude_code": {
+    "executable": "/example/hosts/claude-code-fixture/claude",
+    "version": "2.1.328",
+    "plugin": "/example/plugins/claude-code-plugin-fixture"
+  },
+  "pi": {
+    "hosted_heads": {
+      "pi": "/example/hosts/pi-fixture/bin/pi",
+      "node": "/example/bin",
+      "env": {
+        "OPENCODE_ANTHROPIC_AUTH_DUMP_DIR": "/example/state/anthropic-auth-dumps"
+      },
+      "loader": "/example/plugins/pi-loader-fixture",
+      "cache_policy": [
+        "anthropic"
+      ]
+    }
+  }
+}

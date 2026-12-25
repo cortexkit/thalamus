@@ -1,0 +1,7 @@
+{
+  "code": "operator_presence_unavailable",
+  "detail": {
+    "reason": "timeout"
+  },
+  "message": "The paired phone could not confirm"
+}

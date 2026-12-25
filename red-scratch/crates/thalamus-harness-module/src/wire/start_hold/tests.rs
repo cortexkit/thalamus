@@ -1,0 +1,118 @@
+use super::*;
+use crate::settings::Problem;
+
+fn person_reads(error: impl Into<Error>) -> String {
+    let sentence = start_sentence(&error.into());
+    assert!(relayed(&sentence), "{sentence}");
+    sentence
+}
+
+/// The daemon's rule for a health summary, which it drops when it breaks the rule.
+fn relayed(sentence: &str) -> bool {
+    sentence.chars().count() <= HEALTH_SUMMARY_MAX_CHARS
+        && !sentence
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '{' | '[' | '`'))
+}
+
+#[test]
+fn a_store_that_does_not_open_is_named_by_its_cause() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("store.db");
+    let descriptor = serde_json::from_value(crate::tests::ack(&path).storage.unwrap()).unwrap();
+    let opened = |descriptor| {
+        crate::removals::open(descriptor)
+            .err()
+            .map(|error| StoreNotOpened {
+                error,
+                folder: folder.path().to_owned(),
+            })
+    };
+    let held = cortexkit_store::acquire_store_lease(&descriptor).unwrap();
+    assert_eq!(person_reads(opened(&descriptor).unwrap()), STORE_IN_USE);
+    drop(held);
+
+    let not_opened = |error| StoreNotOpened {
+        error,
+        folder: "/home/me/data".into(),
+    };
+    #[cfg(unix)]
+    assert_eq!(
+        person_reads(not_opened(StoreError::Io(io::Error::from_raw_os_error(13)))),
+        "Your account can't open the data of Third-Party Harnesses. Give it the rights to the folder /home/me/data, and it starts by itself."
+    );
+    for full in [
+        StoreError::StorageFull("database or disk is full".into()),
+        #[cfg(unix)]
+        StoreError::Io(io::Error::from_raw_os_error(28)),
+    ] {
+        assert_eq!(person_reads(not_opened(full)), DISK_FULL);
+    }
+}
+
+#[test]
+fn any_other_cause_is_shown_and_fits_the_daemons_rule_for_a_summary() {
+    assert_eq!(
+        person_reads("the folder /data/holders can't be read: Permission denied"),
+        "Third-Party Harnesses can't start: the folder /data/holders can't be read: Permission denied. It tries again by itself."
+    );
+    let long = person_reads(format!("{{\"a\": [`b`]}}\n{}", "x".repeat(500)));
+    assert!(long.contains("(\"a\": ('b')) xxx"), "{long}");
+    assert!(long.ends_with("…. It tries again by itself."), "{long}");
+}
+
+#[test]
+fn a_settings_problem_names_the_setting_first_and_never_a_value() {
+    let problem = || {
+        FileProblem::new(
+            Path::new("/home/me/.config/cortexkit/thalamus-harness.jsonc"),
+            Problem::new("/pi/enabeld", "unknown field"),
+        )
+    };
+    let expected = "Third-Party Harnesses can't use its settings: /pi/enabeld in thalamus-harness.jsonc: unknown field. It starts by itself once this is corrected.";
+    assert_eq!(settings_sentence(&problem().into()), expected);
+    let refused = |file| SettingsRefused {
+        said: "the CortexKit service refused the settings (value_invalid): x".into(),
+        file,
+    };
+    assert_eq!(
+        settings_sentence(&refused(Some(problem())).into()),
+        expected
+    );
+    assert!(settings_sentence(&refused(None).into()).contains("(value_invalid): x"));
+    for reason in ["r".repeat(300), "settings at \"/pi/env\": no".into()] {
+        assert!(relayed(&approved_sentence(&reason)));
+    }
+}
+
+/// A drain notice ends the wait at once and for good; a changed file ends it at once and
+/// lets the start go on.
+#[tokio::test(start_paused = true)]
+async fn a_wait_ends_early_for_a_changed_file_or_a_drain() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("settings");
+    let files = [file.as_path(), Path::new("/nowhere")];
+    let (health, serving) = (Health::default(), watch::Sender::new(Serving::Starting));
+    let drain = Drain::default();
+    let hold = Hold::new(&health, &serving, &drain);
+    let every = Duration::from_secs(30);
+    let started = tokio::time::Instant::now();
+    let before = stamps(files).await;
+    assert!(hold.wait_for_files(every, files, before).await);
+    assert!(
+        started.elapsed() >= every,
+        "an unchanged file ended the wait"
+    );
+
+    let started = tokio::time::Instant::now();
+    std::fs::write(&file, "corrected").unwrap();
+    assert!(hold.wait_for_files(every, files, before).await);
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    drain.on_draining(crate::drain::Notice {
+        reason: subc_client_rs::RouteCloseReason::Disable,
+        deadline: SystemTime::now(),
+        accepting: false,
+    });
+    assert!(!hold.wait(every).await);
+}

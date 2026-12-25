@@ -1,0 +1,1042 @@
+//! Agent streams on a real OpenCode 2 server: a head streamed to a stand-in session
+//! door while it runs turns with a shell call and an edit, deleted from the server, and
+//! rebuilt from its stream through OpenCode's import; and a turn that completes while the
+//! door answers nothing.
+use super::{model, plan, Rig};
+use crate::agent_data::receive::{Connected, Host, Server};
+use crate::agent_streams::restore::ImportHost;
+use crate::agent_streams::round_trip::{Listed, Streaming};
+use crate::agent_streams::stand_in::StandInDoor;
+use crate::agent_streams::{note, Change, Pacing};
+use crate::opencode2::runner_hosts::LiveHosts;
+use crate::runner::store::harness_content::ContentLocator;
+use cortexkit_role_agent_data::errors::ErrorBody;
+use serde_json::value::RawValue;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy)]
+enum RebuildReader {
+    Acknowledged,
+    Absent,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_agent_data_freeze_blocks_send_until_abort() {
+    let rig = Rig::start("move-freeze-opencode2").await;
+    let binding = rig.binding("ses_move_freeze");
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt":"First turn", "send_id":"first", "model":model(),
+        "plan":plan(&["aft", "prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    crate::agent_streams::round_trip::check_move_cut(
+        &rig.runner,
+        &binding,
+        "opencode2-session",
+        Arc::new(LiveHosts {
+            opencode2: Some(rig.running.host().clone()),
+            claude_code_version: None,
+            journals: None,
+        }),
+    )
+    .await;
+    let after = rig
+        .turn(&binding, json!({"prompt":"After abort", "send_id":"after"}))
+        .await;
+    assert_eq!(after["state"], "completed", "{after}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_moves_between_servers_and_renders_the_same_next_request() {
+    opencode_move_and_return(None, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_move_with_registered_name_preserves_next_request() {
+    opencode_move_and_return(None, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_rebuilds_after_return_and_renders_the_same_next_request() {
+    opencode_move_and_return(Some(RebuildReader::Acknowledged), false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_rebuilds_after_return_without_a_spending_tracker() {
+    opencode_move_and_return(Some(RebuildReader::Absent), false).await;
+}
+
+struct ReturnBilling {
+    roots: PathBuf,
+    reference: String,
+    expected: AtomicU64,
+}
+
+impl ReturnBilling {
+    fn check(&self) {
+        crate::agent_streams::round_trip::check_move_billing_root(
+            &self.roots,
+            "opencode2",
+            &self.reference,
+            self.expected.load(Ordering::Relaxed),
+            false,
+        );
+    }
+}
+
+struct WatchedReturnHost(Arc<crate::opencode2::Opencode2Host>, Arc<ReturnBilling>);
+struct WatchedReturnServer(Arc<dyn Server>, Arc<ReturnBilling>);
+
+#[async_trait::async_trait]
+impl Host for WatchedReturnHost {
+    async fn connect(&self) -> Result<Connected, ErrorBody> {
+        let Connected::OpenCode(server) = self.0.connect().await? else {
+            unreachable!()
+        };
+        Ok(Connected::OpenCode(Arc::new(WatchedReturnServer(
+            server,
+            self.1.clone(),
+        ))))
+    }
+
+    fn stream_database(&self) -> Option<PathBuf> {
+        self.0.stream_database()
+    }
+}
+
+#[async_trait::async_trait]
+impl Server for WatchedReturnServer {
+    async fn version(&self) -> Result<String, ErrorBody> {
+        self.0.version().await
+    }
+
+    async fn session_info(&self, native: &str) -> Result<Option<Value>, ErrorBody> {
+        self.0.session_info(native).await
+    }
+
+    async fn import(&self, body: std::fs::File, len: u64) -> Result<Value, ErrorBody> {
+        self.1.check();
+        self.0.import(body, len).await
+    }
+
+    async fn remove(&self, native: &str) -> Result<(), ErrorBody> {
+        self.1.check();
+        assert!(
+            self.0.session_info(native).await?.is_some(),
+            "the closed native copy is still present"
+        );
+        self.0.remove(native).await
+    }
+
+    async fn messages(
+        &self,
+        native: &str,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<Box<RawValue>>, Option<String>), ErrorBody> {
+        self.0.messages(native, cursor).await
+    }
+}
+
+async fn opencode_move_and_return(rebuild_reader: Option<RebuildReader>, named: bool) {
+    use crate::agent_data::receive::{test_root, Receiver, TestInventory};
+    use crate::agent_streams::{
+        cursor::Cursors,
+        door::Door,
+        hash,
+        round_trip::{check_move_ride, check_running_move, queue_move_ride, StreamMove, MOVE_RIDE},
+        ContainerNaming,
+    };
+    use cortexkit_role_agent_data::errors::RefusalCode;
+
+    let rebuild = rebuild_reader.is_some();
+    let source = rig("opencode-move-source").await;
+    let receiver = rig("opencode-move-receiver").await;
+    use crate::runner::billing::TrackerInstallation::{Absent, Installed};
+    let catalog = source.runner.watch_tracker_catalog_for_test();
+    catalog.send_replace((0, Installed));
+    receiver
+        .runner
+        .enable_billing(&receiver.root, None)
+        .unwrap();
+    let astrocyte = Arc::new(super::Astrocyte {
+        response: std::sync::Mutex::new(Ok(json!({"watermark_ms":null}))),
+    });
+    if rebuild {
+        source
+            .runner
+            .enable_billing(&source.root, Some(astrocyte.clone()))
+            .unwrap();
+    }
+    let binding = |rig: &Rig| {
+        let mut binding = rig.binding("ses_move_across_folders");
+        let stamp = binding.stamp.as_mut().unwrap();
+        stamp.kind = subc_protocol::scope::ScopeKind::Head;
+        stamp.owner_authorized = true;
+        stamp.attributes.agent_id = Some("agent-1".into());
+        stamp.project_id = Some("the-project".into());
+        binding
+    };
+    let from = binding(&source);
+    let to = binding(&receiver);
+    let reference = from.session_ref().unwrap();
+    let name = named.then_some(from.identity.session.as_str());
+    assert_eq!(to.session_ref().unwrap(), reference);
+    let folder = to.project_root().unwrap();
+    assert_ne!(from.project_root().unwrap(), folder);
+    let source_host = source.running.host().clone();
+    let destination_host = receiver.running.host().clone();
+    // Both servers run the executable under test, so each must report the version that
+    // executable prints; the fixture runs against whichever OpenCode version is staged.
+    let under_test = source_host.executable_version().await.unwrap();
+    assert_eq!(
+        destination_host.executable_version().await.unwrap(),
+        under_test
+    );
+    for host in [&source_host, &destination_host] {
+        let client = host.running_client().await.unwrap();
+        assert_eq!(
+            crate::opencode2::runner_hosts::client_version(&client)
+                .await
+                .unwrap(),
+            under_test
+        );
+    }
+    let with_rides = !rebuild && !named;
+    const BELOW_WINDOW: &str = "Clock note below the retained runner window.";
+    let mut surface = plan(&["aft", "prefrontal-core"]);
+    if with_rides {
+        surface["senders"] = json!([{"module":"magic-context"}]);
+    }
+    for (send, prompt) in [
+        ("t1", "Start this chat."),
+        ("t2", "EDIT_TURN Edit the notes."),
+    ] {
+        let mut params = json!({"prompt":prompt,"send_id":send});
+        if send == "t1" {
+            params["model"] = model();
+            params["plan"] = surface.clone();
+        } else if with_rides {
+            queue_move_ride(&source.runner, &from, "below-window", BELOW_WINDOW).await;
+        }
+        let reply = if !rebuild && send == "t1" {
+            super::model_control(&source, "hold-next");
+            let run = source.start_run_within(&from, params, 30).await;
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while !source
+                    .captures()
+                    .iter()
+                    .any(|capture| capture["body"].to_string().contains(prompt))
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("OpenCode did not ask the model for the held turn");
+            check_running_move(
+                &source.runner,
+                "opencode2-session",
+                name.unwrap_or(&reference),
+                &run,
+            )
+            .await;
+            super::model_control(&source, "release");
+            super::settle(&source.runner, &from, &run, 30).await
+        } else {
+            source.turn(&from, params).await
+        };
+        assert_eq!(reply["state"], "completed", "{reply}");
+    }
+    if with_rides {
+        check_move_ride(&source.runner, &from, "below-window").await;
+        queue_move_ride(&source.runner, &from, "in-window", MOVE_RIDE).await;
+        let reply = source
+            .turn(
+                &from,
+                json!({"prompt":"EACH_TOOL Check again.", "send_id":"t3"}),
+            )
+            .await;
+        assert_eq!(reply["state"], "completed", "{reply}");
+        check_move_ride(&source.runner, &from, "in-window").await;
+        cut_before_last_ride(&source, &reference);
+    }
+    assert!(crate::agent_streams::is_agent_head(
+        &source.runner.session(&reference).unwrap().unwrap()
+    ));
+    let native = native(&source, &reference);
+    let mut cut = StreamMove::export_with_hosts(
+        &source.runner,
+        &reference,
+        name,
+        "opencode2-session",
+        Arc::new(LiveHosts {
+            opencode2: Some(source_host.clone()),
+            claude_code_version: None,
+            journals: None,
+        }),
+        rebuild,
+    )
+    .await;
+    receiver.runner.set_move_receiver(Receiver::new(
+        &receiver.root,
+        cut.receiver_door(),
+        Arc::new(TestInventory {
+            roots: vec![test_root(folder, "bound")],
+            resolves: "the-project",
+        }),
+        Some(destination_host.clone()),
+    ));
+    let described = cut.describe(&receiver.runner).await;
+    assert_eq!(
+        described["formats"]["writes"]["opencode2-session"],
+        format!("opencode2/{under_test}/1")
+    );
+    let imported = cut.receive_step(&receiver.runner, "import").await;
+    assert_eq!(imported["items"][0]["sessionRef"], reference);
+    let client = destination_host.running_client().await.unwrap();
+    assert!(
+        client.session(&native).await.unwrap().is_none(),
+        "staging touched OpenCode"
+    );
+    cut.receive_step(&receiver.runner, "activate").await;
+    let database = crate::opencode2::stored_media::database(&destination_host.server_key());
+    let newest_seq = || {
+        rusqlite::Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row(
+                "SELECT MAX(seq) FROM session_message WHERE session_id=?1",
+                [&native],
+                |row| crate::sqlite_integer::read_u64(row, 0),
+            )
+            .unwrap()
+    };
+    let cutoff = newest_seq();
+    assert!(
+        receiver.runner.session(&reference).unwrap().is_none(),
+        "activation admitted a runner session"
+    );
+    assert_eq!(
+        client.session(&native).await.unwrap().unwrap()["location"]["directory"],
+        folder.to_str().unwrap()
+    );
+    cut.restart_receiver(&receiver.runner).await;
+    let (old, _) = client.messages_text(&native, None, 64).await.unwrap();
+    let old_ids = record_ids(&old);
+
+    let started = receiver
+        .call(
+            &to,
+            "harness.host_start",
+            json!({"send_id":"start-moved","plan":surface,"model":model()}),
+        )
+        .await;
+    assert_eq!(started["started"], true, "{started}");
+    receiver
+        .call(
+            &to,
+            "session.adopt",
+            json!({"send_id":"adopt-moved","plan":surface}),
+        )
+        .await;
+    let adopted = receiver.runner.session(&reference).unwrap().unwrap();
+    let original = source.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(adopted.session, to.identity.session);
+    assert_eq!(adopted.lineage, original.lineage);
+    let render_seq = |rig: &Rig| {
+        rig.store.with_read(|conn| conn.query_row(
+            "SELECT json_extract(record,'$.render_seq') FROM harness_runner_session WHERE session_ref=?1",
+                [&reference], |row| row.get::<_, i64>(0),
+        )).unwrap()
+    };
+    assert_eq!(render_seq(&receiver), render_seq(&source));
+    assert_eq!(adopted.project_root, folder.to_str().unwrap());
+    assert_eq!(self::native(&receiver, &reference), native);
+    crate::agent_streams::round_trip::check_move_billing_root(
+        &receiver.root.join("opencode-sessions/roots.json"),
+        "opencode2",
+        &reference,
+        cutoff,
+        named,
+    );
+    if with_rides {
+        let read = json!({"from_ordinal":1,"limit":30,"include_display_facts":true});
+        let before = source.call(&from, "session.read", read.clone()).await;
+        let after = receiver.call(&to, "session.read", read).await;
+        let notices = |body: &Value| {
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|row| {
+                    row["notices"]
+                        .as_array()
+                        .filter(|notices| !notices.is_empty())
+                        .map(|notices| json!([row["mid"], notices]))
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = notices(&before);
+        assert!(
+            json!(expected).to_string().contains(MOVE_RIDE),
+            "missing notice: {before}"
+        );
+        assert_eq!(notices(&after), expected);
+    }
+
+    let door = cut.door().clone();
+    let restored_cut = "3ca04221932c46e1bddce3c22c15ad98";
+    let archive = "3ca04221932c46e1bddce3c22c15ad99";
+    let return_billing = Arc::new(ReturnBilling {
+        roots: source.root.join("opencode-sessions/roots.json"),
+        reference: reference.clone(),
+        expected: AtomicU64::new(0),
+    });
+    source.runner.set_move_receiver(Receiver::new(
+        &source.root,
+        door.clone(),
+        Arc::new(TestInventory {
+            roots: vec![test_root(from.project_root().unwrap(), "bound")],
+            resolves: "the-project",
+        }),
+        Some(Arc::new(WatchedReturnHost(
+            source_host.clone(),
+            return_billing.clone(),
+        ))),
+    ));
+    assert_eq!(
+        cut.release(&source.runner, (!rebuild).then_some(archive))
+            .await,
+        json!({"enforced":true})
+    );
+    let body =
+        json!({"method":"session.send","params":{"prompt":"must not run","send_id":"closed"}})
+            .to_string();
+    let refused = Box::pin(source.runner.dispatch(&from, body.as_bytes()))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.code,
+        cortexkit_role_llm_runner::errors::SESSION_HELD_ELSEWHERE
+    );
+    cut.held_write(!rebuild, &refused);
+    if !rebuild {
+        assert_eq!(refused.detail.unwrap()["archive"], archive);
+    }
+    let source_client = source_host.running_client().await.unwrap();
+    let before_restore = source_client.session(&native).await.unwrap().unwrap();
+    let mut end = door.records(&reference).last().unwrap().1;
+    if rebuild {
+        let away_prompt = "A turn on the other computer.";
+        let away = receiver
+            .turn(&to, json!({"prompt":away_prompt, "send_id":"away"}))
+            .await;
+        assert_eq!(away["state"], "completed", "{away}");
+        let frames = cut
+            .continued_frames(
+                &receiver.runner,
+                Arc::new(LiveHosts {
+                    opencode2: Some(destination_host.clone()),
+                    claude_code_version: None,
+                    journals: None,
+                }),
+            )
+            .await;
+        assert_new_records(frames, &old_ids, away_prompt);
+        end = door.records(&reference).last().unwrap().1;
+        let info = client.session(&native).await.unwrap().unwrap();
+        let mut messages = Vec::new();
+        let mut cursor = None;
+        loop {
+            let (page, cursors) = client
+                .messages_text(&native, cursor.as_deref(), 64)
+                .await
+                .unwrap();
+            messages.extend(page);
+            let next = cursors["next"].as_str().map(str::to_owned);
+            if next.is_none() {
+                break;
+            }
+            assert_ne!(cursor, next);
+            cursor = next;
+        }
+        return_billing
+            .expected
+            .store(messages.len() as u64, Ordering::Relaxed);
+        #[derive(serde::Serialize)]
+        struct History {
+            info: Value,
+            messages: Vec<Box<serde_json::value::RawValue>>,
+        }
+        let history = serde_json::to_vec(&History { info, messages }).unwrap();
+        let state = receiver.runner.move_snapshot_with_source_for_test(
+            &reference,
+            Some(crate::runner_snapshot::Source {
+                harness: "opencode2".into(),
+                host_version: under_test.clone(),
+                agent_id: "agent-1".into(),
+            }),
+        );
+        end = crate::agent_streams::round_trip::append_return(
+            &door,
+            &reference,
+            end,
+            crate::agent_streams::frame::Kind::RecordSnapshot,
+            &history,
+            &state,
+        )
+        .await;
+    }
+    cut.stop_source();
+    door.seal_for_move(restored_cut, &reference, end);
+    cut.abort_a_restore(&source.runner, end).await;
+    let payload_reads = door.cut_payload_reads();
+    let cursors = Cursors::for_naming(
+        source.runner.move_store_for_test(),
+        ContainerNaming::SessionRef,
+    )
+    .unwrap();
+    let closed_cursor = cursors.load(&reference).unwrap().unwrap();
+    let restore = |method| cut.request_at(method, restored_cut);
+    for method in [
+        "agent_data.diverged",
+        "agent_data.import",
+        "agent_data.activate",
+    ] {
+        if rebuild && method == "agent_data.activate" {
+            let refused = source.runner.agent_data(restore(method)).await.unwrap_err();
+            assert_eq!(refused.code, RefusalCode::Unavailable);
+            assert!(refused.message.contains("Astrocyte"), "{refused:?}");
+            assert_eq!(
+                source_client.session(&native).await.unwrap().unwrap(),
+                before_restore
+            );
+            if matches!(rebuild_reader, Some(RebuildReader::Absent)) {
+                catalog.send_replace((0, Absent));
+            } else {
+                *astrocyte.response.lock().unwrap() = Ok(json!({"watermark_ms":i64::MAX}));
+                source.runner.billing_watermark_forget().await;
+            }
+        }
+        let reply = cut
+            .return_step(&source.runner, method, restored_cut)
+            .await
+            .unwrap();
+        if method == "agent_data.diverged" {
+            assert_eq!(reply["refs"][0]["state"], "at_cut");
+        }
+        let actual = source_client.session(&native).await.unwrap().unwrap();
+        if rebuild && method == "agent_data.activate" {
+            assert!(source.runner.session(&reference).unwrap().is_none());
+            assert_eq!(actual["id"], native);
+        } else {
+            assert_eq!(actual, before_restore);
+        }
+    }
+    let returned_cursor = cursors.load(&reference).unwrap().unwrap();
+    assert_eq!(returned_cursor.end, end);
+    let (returned_history, _) = source_client
+        .messages_text(&native, None, 64)
+        .await
+        .unwrap();
+    let returned_ids = record_ids(&returned_history);
+    if rebuild {
+        let returned_database = crate::opencode2::stored_media::database(&source_host.server_key());
+        let cutoff = return_billing.expected.load(Ordering::Relaxed);
+        let db = rusqlite::Connection::open_with_flags(
+            returned_database,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let sequence = db
+            .prepare("SELECT seq FROM session_message WHERE session_id=?1 ORDER BY seq")
+            .unwrap()
+            .query_map([&native], |row| crate::sqlite_integer::read_u64(row, 0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        drop(db);
+        assert_eq!(
+            sequence,
+            (1..=cutoff).collect::<Vec<_>>(),
+            "OpenCode {under_test} must assign destination sequences consecutively from one"
+        );
+        source.runner.publish_billing(None).unwrap();
+        return_billing.check();
+        assert!(closed_cursor.end < end);
+        assert_eq!(returned_cursor.first_fill_end, Some(end));
+        let expected = Door::new(door.clone())
+            .digest(&reference, Some(end))
+            .await
+            .unwrap();
+        assert_eq!(
+            hash::load(&returned_cursor.hash).unwrap().hex(),
+            expected.digest
+        );
+        assert_eq!(cursors.ids(&reference).unwrap(), returned_ids);
+    } else {
+        assert_eq!(returned_cursor, closed_cursor);
+    }
+    if rebuild {
+        let started = source
+            .call(
+                &from,
+                "harness.host_start",
+                json!({"send_id":"start-returned","plan":surface,"model":model()}),
+            )
+            .await;
+        assert_eq!(started["started"], true, "{started}");
+        source
+            .call(
+                &from,
+                "session.adopt",
+                json!({"send_id":"adopt-returned","plan":surface}),
+            )
+            .await;
+    } else {
+        assert_eq!(
+            door.cut_payload_reads(),
+            payload_reads,
+            "an equal cut was downloaded"
+        );
+        let applied = source
+            .runner
+            .session(&reference)
+            .unwrap()
+            .unwrap()
+            .plan_identity
+            .unwrap();
+        let mut changed_plan = surface.clone();
+        changed_plan["senders"] = json!([]);
+        assert_ne!(
+            super::super::plan::identity(changed_plan.as_object().unwrap()).unwrap(),
+            applied
+        );
+        let adopted = source
+            .call(
+                &from,
+                "session.adopt",
+                json!({"send_id":"adopt-reopened","plan":changed_plan}),
+            )
+            .await;
+        assert_eq!(adopted["applied_plan_digest"], applied);
+        source
+            .call(
+                &from,
+                "session.refresh",
+                json!({"plan":changed_plan,"policy":"immediately","generation":1}),
+            )
+            .await;
+    }
+    let next = "What comes after the move?";
+    let turn = || json!({"prompt":next, "send_id":"after-move"});
+    let received = receiver.turn(&to, turn()).await;
+    assert_eq!(received["state"], "completed", "{received}");
+    assert!(newest_seq() > cutoff);
+    crate::agent_streams::round_trip::check_move_billing_root(
+        &receiver.root.join("opencode-sessions/roots.json"),
+        "opencode2",
+        &reference,
+        cutoff,
+        false,
+    );
+
+    let comparison = source.turn(&from, turn()).await;
+    assert_eq!(comparison["state"], "completed", "{comparison}");
+    let actual = sent_with(&receiver, next);
+    if with_rides {
+        for text in [BELOW_WINDOW, MOVE_RIDE] {
+            assert_eq!(actual.matches(text).count(), 1, "{actual}");
+        }
+    }
+    assert_eq!(actual, sent_with(&source, next));
+    let returned_cut = door.stream(&reference);
+    let frames = cut.returned_frames(&returned_cut, end).await;
+    assert_new_records(frames, &returned_ids, next);
+
+    source.running.shutdown().await;
+    receiver.running.shutdown().await;
+}
+
+fn cut_before_last_ride(source: &Rig, reference: &str) {
+    use super::super::{store::window::WindowCut, tool_result, SendRecord};
+
+    let session = source.runner.session(reference).unwrap().unwrap();
+    source
+        .runner
+        .store
+        .write(reference, |tx| {
+            let sends: Vec<SendRecord> = tx.tool_result_sends()?;
+            let rides = tool_result::landings(&sends, &session.lineage);
+            let [(_, early), (_, late)] = rides.as_slice() else {
+                panic!("expected two rides: {rides:?}")
+            };
+            let first = tx.entry_ordinal(&session.lineage, &late.mid)?.unwrap();
+            assert!(tx.entry_ordinal(&session.lineage, &early.mid)?.unwrap() < first);
+            tx.advance_window(
+                &session.lineage,
+                &WindowCut {
+                    first_ordinal: first,
+                    first_mid: late.mid.clone(),
+                    mid: "marker".into(),
+                    summary_mid: "summary".into(),
+                    digest: "digest".into(),
+                    marker_written_at: None,
+                    head: None,
+                },
+            )
+        })
+        .unwrap();
+}
+
+fn record_ids(messages: &[Box<serde_json::value::RawValue>]) -> std::collections::BTreeSet<String> {
+    messages
+        .iter()
+        .map(|message| {
+            serde_json::from_str::<Value>(message.get()).unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect()
+}
+
+fn assert_new_records(
+    frames: Vec<crate::agent_streams::frame::Frame>,
+    old: &std::collections::BTreeSet<String>,
+    prompt: &str,
+) {
+    use crate::agent_streams::frame::Kind;
+    let mut new = Vec::new();
+    for frame in frames {
+        match frame.kind {
+            Kind::SessionInfo => (),
+            Kind::RecordPut => {
+                let record: Value = serde_json::from_slice(&frame.payload).unwrap();
+                let id = record["id"].as_str().unwrap();
+                assert!(!old.contains(id), "re-sent imported record {id}");
+                new.push(record);
+            }
+            kind => panic!("unexpected frame after receiver resumed: {kind:?}"),
+        }
+    }
+    assert!(new
+        .iter()
+        .any(|message| message["type"] == "user" && message.to_string().contains(prompt)));
+    assert!(new.iter().any(|message| message["type"] == "assistant"));
+}
+
+/// A rig whose stand-in tool provider answers `bash` and `edit` calls.
+async fn rig(label: &str) -> Rig {
+    let rig = Rig::start(label).await;
+    for (tool, text) in [("bash", "PROBE_TOOL"), ("edit", "EDITED notes.txt")] {
+        rig.provider.tool_replies.lock().unwrap().insert(
+            ("aft".into(), tool.into()),
+            json!({"content": [{"type": "text", "text": text}]}),
+        );
+    }
+    rig
+}
+
+/// The OpenCode 2 session the runner hosts `reference` on.
+fn native(rig: &Rig, reference: &str) -> String {
+    match rig.runner.session(reference).unwrap().unwrap().content {
+        Some(ContentLocator::Opencode2 { session, .. }) => session,
+        other => panic!("no OpenCode 2 locator: {other:?}"),
+    }
+}
+
+/// The newest model request whose body holds `text`, as the JSON text it arrived as.
+fn sent_with(rig: &Rig, text: &str) -> String {
+    rig.raw_captures()
+        .into_iter()
+        .rev()
+        .map(|(_, _, body)| body)
+        .find(|body| body.contains(text))
+        .unwrap_or_else(|| panic!("no request held {text:?}"))
+}
+
+/// An export with what OpenCode's import may change taken out: the session's slug,
+/// project, `location`, `subpath` and update time (the import's own write time), and each
+/// message's `seq` and update time.
+fn comparable(export: &[u8]) -> Value {
+    let mut export: Value = serde_json::from_slice(export).unwrap();
+    if let Some(info) = export["info"].as_object_mut() {
+        for key in ["slug", "projectID", "location", "subpath"] {
+            info.remove(key);
+        }
+        if let Some(Value::Object(time)) = info.get_mut("time") {
+            time.remove("updated");
+        }
+    }
+    for message in export["messages"].as_array_mut().into_iter().flatten() {
+        if let Some(message) = message.as_object_mut() {
+            message.remove("seq");
+            if let Some(Value::Object(time)) = message.get_mut("time") {
+                time.remove("updated");
+            }
+        }
+    }
+    export
+}
+
+/// The session's export once its stream holds all of it. OpenCode edits a finished
+/// message for its own bookkeeping shortly after the run ends, so the stream is brought up
+/// to date and the session exported again until two exports either side of that agree.
+async fn settled_export(
+    client: &thalamus_harness_opencode::v2::Client,
+    native: &str,
+    reference: &str,
+    streaming: &mut Streaming,
+) -> bytes::Bytes {
+    let mut last = client.session_export(native).await.unwrap().unwrap();
+    for _ in 0..20 {
+        // As the OpenCode 2 driver notes a run's end.
+        note(reference, Change::RunEnded);
+        streaming.settle().await;
+        let now = client.session_export(native).await.unwrap().unwrap();
+        if now == last {
+            return now;
+        }
+        last = now;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!("the session kept changing after its run ended");
+}
+
+/// A real OpenCode 2 head streamed while it runs four turns, one with a shell call and
+/// one with an edit, then deleted from the server and rebuilt from its stream through
+/// OpenCode's import. The exports of the original and the rebuilt session are equal apart
+/// from what an import renumbers or re-homes, and the model request the rebuilt session
+/// sends next is byte for byte the one the original sent for the same prompt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_session_is_rebuilt_exactly_from_its_stream() {
+    let rig = rig("agent-streams-opencode2").await;
+    let binding = rig.binding("ses_agentstream");
+    let reference = binding.session_ref().unwrap();
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Say hello.", "send_id": "t1", "model": model(),
+                "plan": plan(&["aft", "prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let native = native(&rig, &reference);
+    let host = rig.running.host().clone();
+    let listed = Listed::new(&rig.runner, &[&reference]);
+    let mut streaming = Streaming::start(
+        listed,
+        Arc::new(LiveHosts {
+            opencode2: Some(host.clone()),
+            claude_code_version: None,
+            journals: None,
+        }),
+    );
+    streaming.settle().await;
+    for (send, prompt) in [
+        ("t2", "TOOL_TURN Run the probe."),
+        ("t3", "EDIT_TURN Edit the notes."),
+        ("t4", "Fourth turn."),
+    ] {
+        let status = rig
+            .turn(&binding, json!({"prompt": prompt, "send_id": send}))
+            .await;
+        assert_eq!(status["state"], "completed", "{status}");
+        streaming.settle().await;
+    }
+    let ran: Vec<String> = rig
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(module, _)| module == "aft")
+        .filter_map(|(_, body)| body["name"].as_str().map(str::to_owned))
+        .filter(|name| name == "bash" || name == "edit")
+        .collect();
+    assert_eq!(ran, ["bash", "edit"], "the shell call and the edit ran");
+    let client = host.running_client().await.unwrap();
+    let original = settled_export(&client, &native, &reference, &mut streaming).await;
+    // The stream stops here: what the session holds now is what it must come back as.
+    streaming.stop();
+    let fifth = json!({"prompt": "Fifth turn.", "send_id": "t5"});
+    let before = rig.turn(&binding, fifth).await;
+    assert_eq!(before["state"], "completed", "{before}");
+    let sent_before = sent_with(&rig, "Fifth turn.");
+    let requests = rig.raw_captures().len();
+
+    client.remove(&native).await.unwrap();
+    assert!(client.session(&native).await.unwrap().is_none());
+    streaming
+        .restore(&reference, Some(host.clone() as Arc<dyn ImportHost>))
+        .await;
+    let rebuilt = client.session_export(&native).await.unwrap().unwrap();
+    assert_eq!(
+        comparable(&rebuilt),
+        comparable(&original),
+        "original: {}\nrebuilt: {}",
+        String::from_utf8_lossy(&original),
+        String::from_utf8_lossy(&rebuilt)
+    );
+    let again = json!({"prompt": "Fifth turn.", "send_id": "t5-again"});
+    let after = rig.turn(&binding, again).await;
+    assert_eq!(after["state"], "completed", "{after}");
+    assert!(
+        rig.raw_captures().len() > requests,
+        "no new request went out"
+    );
+    assert_eq!(sent_with(&rig, "Fifth turn."), sent_before);
+    rig.running.shutdown().await;
+}
+
+/// A head's turn completes in its normal time while the producer is held inside a call to
+/// a session door that never answers: the producer works on its own task with the module's
+/// own store, and the host only notes a change to it. The turn's time is measured against
+/// the turn before it, taken with no producer running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_turn_never_waits_on_a_stalled_stream() {
+    let rig = rig("agent-streams-stalled-door").await;
+    let binding = rig.binding("ses_stalled");
+    let reference = binding.session_ref().unwrap();
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Say hello.", "send_id": "s1", "model": model(),
+                "plan": plan(&["aft", "prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let started = Instant::now();
+    let plain = rig
+        .turn(
+            &binding,
+            json!({"prompt": "TOOL_TURN Unstreamed.", "send_id": "s2"}),
+        )
+        .await;
+    assert_eq!(plain["state"], "completed", "{plain}");
+    let unstreamed = started.elapsed();
+
+    let door = Arc::new(StandInDoor::uploading());
+    for method in [
+        "session.offsets",
+        "session.digest",
+        "session.read",
+        "session.admit",
+        "session.cover",
+        "session.checkpoint",
+        "session.trim",
+    ] {
+        door.stall(method);
+    }
+    let _producer = crate::agent_streams::producer::spawn(crate::agent_streams::producer::Parts {
+        store: rig.store.clone(),
+        door: door.clone(),
+        heads: Listed::new(&rig.runner, &[&reference]),
+        hosts: Arc::new(LiveHosts {
+            opencode2: Some(rig.running.host().clone()),
+            claude_code_version: None,
+            journals: None,
+        }),
+        pacing: Pacing::default(),
+        restored: false,
+        naming: crate::agent_streams::ContainerNaming::SessionRef,
+        stops: Arc::new(|_| {}),
+    })
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while door.held() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the producer never reached the door"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let started = Instant::now();
+    let stalled = rig
+        .turn(
+            &binding,
+            json!({"prompt": "EDIT_TURN Streamed.", "send_id": "s3"}),
+        )
+        .await;
+    let streamed = started.elapsed();
+    assert_eq!(stalled["state"], "completed", "{stalled}");
+    assert!(door.held() > 0, "the door answered during the turn");
+    assert!(
+        streamed <= unstreamed * 3 + Duration::from_secs(5),
+        "the turn took {streamed:?} with the door stalled, {unstreamed:?} without a producer"
+    );
+    rig.running.shutdown().await;
+}
+
+/// A quick session on a real OpenCode 2 server whose starter asked for a backup. The server
+/// loses it, it comes back by itself, and its next request is byte for byte the one it would
+/// have sent without the loss.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_quick_session_comes_back_by_itself() {
+    use crate::agent_streams::round_trip::{backed_up, comes_back_by_itself};
+
+    let rig = rig("comes-back-opencode2").await;
+    let binding = rig.binding("ses_quick");
+    let reference = binding.session_ref().unwrap();
+    for (send, prompt) in [("t1", "Say hello."), ("t2", "TOOL_TURN Run the probe.")] {
+        let mut params = json!({"prompt": prompt, "send_id": send});
+        if send == "t1" {
+            params["model"] = model();
+            params["plan"] = plan(&["aft", "prefrontal-core"]);
+            params["retention_policy"] = backed_up();
+        }
+        let done = rig.turn(&binding, params).await;
+        assert_eq!(done["state"], "completed", "{done}");
+    }
+    let record = rig.runner.session(&reference).unwrap().unwrap();
+    assert!(!crate::agent_streams::is_agent_head(&record));
+    let native = native(&rig, &reference);
+    let host = rig.running.host().clone();
+    let mut streaming = Streaming::start(
+        Listed::new(&rig.runner, &[&reference]),
+        Arc::new(LiveHosts {
+            opencode2: Some(host.clone()),
+            claude_code_version: None,
+            journals: None,
+        }),
+    );
+    streaming.settle().await;
+    let client = host.running_client().await.unwrap();
+    let original = settled_export(&client, &native, &reference, &mut streaming).await;
+    streaming.stop();
+    let third = json!({"prompt": "Third turn.", "send_id": "t3"});
+    let before = rig.turn(&binding, third).await;
+    assert_eq!(before["state"], "completed", "{before}");
+    let sent_before = sent_with(&rig, "Third turn.");
+    let requests = rig.raw_captures().len();
+
+    client.remove(&native).await.unwrap();
+    assert!(client.session(&native).await.unwrap().is_none());
+    let importer = host.clone() as Arc<dyn ImportHost>;
+    comes_back_by_itself(&rig.runner, &binding, &streaming.door, Some(importer)).await;
+    let rebuilt = client.session_export(&native).await.unwrap().unwrap();
+    assert_eq!(comparable(&rebuilt), comparable(&original));
+    let again = json!({"prompt": "Third turn.", "send_id": "t3-again"});
+    let after = rig.turn(&binding, again).await;
+    assert_eq!(after["state"], "completed", "{after}");
+    assert!(
+        rig.raw_captures().len() > requests,
+        "no new request went out"
+    );
+    assert_eq!(sent_with(&rig, "Third turn."), sent_before);
+    rig.running.shutdown().await;
+}

@@ -1,0 +1,7 @@
+{
+  "headers": {
+    "Ck-Content-Digest": "4c3a49aa432a4f4d2edc210c6603c406354cef1cf8781b354842c94f2af21710",
+    "Nats-Msg-Id": "decision-1:delivery-1"
+  },
+  "subject": "ck.acct1.event.thalamus-harness.route_fact.v1"
+}

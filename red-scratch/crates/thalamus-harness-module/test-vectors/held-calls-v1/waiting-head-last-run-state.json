@@ -1,0 +1,10 @@
+{
+  "awaits": {
+    "party": "runner",
+    "reason": "tool_held",
+    "since_ms": 1000000
+  },
+  "reason": "tool_held",
+  "run_id": "run_000000000000000000000001",
+  "state": "active"
+}

@@ -1,0 +1,92 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_03686eff832b484ab028d103eada2584",
+  "messages": [
+    {
+      "message": {
+        "agent": "build",
+        "content": [
+          {
+            "text": "AROUND_MESSAGE_REPLY_ONE_CALL",
+            "type": "text"
+          },
+          {
+            "executed": false,
+            "id": "around-message-call",
+            "name": "conformance_echo",
+            "state": {
+              "content": [
+                {
+                  "text": "{\"marker\":\"AROUND_MESSAGE_TOOL_RESULT\"}",
+                  "type": "text"
+                }
+              ],
+              "input": {
+                "marker": "AROUND_MESSAGE_TOOL_CALL"
+              },
+              "metadata": {
+                "truncated": false
+              },
+              "status": "completed"
+            },
+            "time": {
+              "completed": 1797278357451,
+              "created": 1797278357386,
+              "ran": 1797278357390
+            },
+            "type": "tool"
+          }
+        ],
+        "cost": 0,
+        "finish": "tool-calls",
+        "id": "msg_2762356d60014AH38pVFFbTc8o",
+        "model": {
+          "id": "script-0",
+          "providerID": "conformance",
+          "variant": "default"
+        },
+        "rawFinish": "tool_calls",
+        "snapshot": {
+          "end": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+          "files": [],
+          "start": "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+        },
+        "time": {
+          "completed": 1797278357464,
+          "created": 1797278357327,
+          "firstToken": 1797278357380,
+          "streamed": 1797278357393
+        },
+        "tokens": {
+          "cache": {
+            "read": 0,
+            "write": 0
+          },
+          "input": 0,
+          "output": 0,
+          "reasoning": 0
+        },
+        "type": "assistant"
+      },
+      "mid": "msg_2762356d60014AH38pVFFbTc8o",
+      "ordinal": 2,
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_55e7ba916d790506b5b1b747"
+      },
+      "tool_calls": [
+        {
+          "call_key": "msg_2762356d60014AH38pVFFbTc8o/around-message-call",
+          "dispatched_to": "conformance-tools",
+          "indeterminate": false,
+          "tool_call_id": "around-message-call"
+        }
+      ],
+      "written_at": 1797278357327
+    }
+  ],
+  "newer": "eyJzZXNzaW9uIjoiMWRlNmQ5YTNmNTQzMjUwMTRmZWY5MzVlNGFlMWVmNDQiLCJoaXN0b3J5X3ZlcnNpb24iOjAsImZvcndhcmQiOnRydWUsImF0IjozLCJhbmNob3IiOnsib3JkaW5hbCI6MiwibWlkIjoibXNnXzI3NjIzNTZkNjAwMTRBSDM4cFZGRmJUYzhvIiwiZGlnZXN0IjoiMzY0ZGQxYTcwY2YxYzIyNWU1NjAyZjEzZWJhZDAwNDYyYTVkZTVjMjZhM2E2NGI3NzI4NGE0MGI1M2EyZWYxOCJ9fQ",
+  "older": "eyJzZXNzaW9uIjoiMWRlNmQ5YTNmNTQzMjUwMTRmZWY5MzVlNGFlMWVmNDQiLCJoaXN0b3J5X3ZlcnNpb24iOjAsImZvcndhcmQiOmZhbHNlLCJhdCI6MiwiYW5jaG9yIjp7Im9yZGluYWwiOjIsIm1pZCI6Im1zZ18yNzYyMzU2ZDYwMDE0QUgzOHBWRkZiVGM4byIsImRpZ2VzdCI6IjM2NGRkMWE3MGNmMWMyMjVlNTYwMmYxM2ViYWQwMDQ2MmE1ZGU1YzI2YTNhNjRiNzcyODRhNDBiNTNhMmVmMTgifX0"
+}

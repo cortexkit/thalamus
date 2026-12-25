@@ -1,0 +1,58 @@
+{
+  "entries": [
+    {
+      "digest": "ba3dd91b16010039bc42fcd7f23e610f60ebf4fa7e9bda77eddc9633e3d55170",
+      "host_parts": [
+        {
+          "host_code": "interrupted",
+          "part": "1"
+        }
+      ],
+      "mid": "f6c4e519ea375ae2118b9ecaaa9b667164cd4e0cbe5778d67fc3a61a05537eb4",
+      "ordinal": 4,
+      "parts": [
+        {
+          "digest": "031c0185a1a928d3695c40ee6cc34c47ca311d58e13c77a1fe21c6ab5a3d1369",
+          "id": "0",
+          "kind": "text",
+          "tag": 3,
+          "text": "[[script:cc-hold]] start long\n",
+          "tokens": {
+            "count": 17
+          }
+        },
+        {
+          "digest": "14dfd913950fb2263fb3d91573cacd0c6efd018502de1e474a545c17337133d9",
+          "id": "1",
+          "kind": "text",
+          "tag": 4,
+          "text": "[Request interrupted by user]\n",
+          "tokens": {
+            "count": 14
+          }
+        },
+        {
+          "digest": "bb0df50acd6d9e32dc58b0aa9c5409d7ce0f4f73b7b8d9c76fe155e64713e48c",
+          "id": "2",
+          "kind": "text",
+          "tag": 5,
+          "text": "[[script:plain]] after the stop",
+          "tokens": {
+            "count": 16
+          }
+        }
+      ],
+      "role": "user",
+      "written_at": 1794560013845
+    }
+  ],
+  "head": {
+    "newest": {
+      "digest": "1d6fa91cd3b450043c84e24c118669ffa376ac71fd1e609a0e4a9c86f5a58f1c",
+      "mid": "msg_standin_0003",
+      "ordinal": 5
+    }
+  },
+  "token_family": "claude-v5-sonnet/1",
+  "token_family_exact": false
+}

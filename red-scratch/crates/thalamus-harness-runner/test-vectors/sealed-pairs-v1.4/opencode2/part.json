@@ -1,0 +1,13 @@
+{
+  "first": 1,
+  "incarnation": "95b22707e079232db928b59a3851365a",
+  "locator": "p1.3418ba5fa52819b2.71878d19dc7c42d9a9b9ebb859c954c38e8754e1b748bf4228e263c03d136933",
+  "position": "s1.57",
+  "store": "thalamus-harness",
+  "tag_before": 0,
+  "through": {
+    "mid": "fixture-notice",
+    "ordinal": 10,
+    "tag_checkpoint": 16
+  }
+}

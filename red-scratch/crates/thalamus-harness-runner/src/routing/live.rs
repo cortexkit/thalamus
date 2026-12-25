@@ -1,0 +1,483 @@
+use super::*;
+use crate::runner::daemon_upgrade::{Budget, Upgrade};
+use std::path::PathBuf;
+use subc_client_rs::{CallError, CallOptions, ConsumerOptions, SubcConsumer};
+use subc_protocol::{BindIdentity, RouteTarget};
+
+#[derive(Debug)]
+enum Failure {
+    Transport,
+    /// No module provides the capability asked for.
+    Unprovided,
+    /// The target module's own refusal of the call: an error it answered on the route.
+    Refusal(Value),
+    /// A refusal to open the route, including a refusal to bind, or an answer with
+    /// one of [`DAEMON_ROUTE_CODES`]. The latter does not prove the handler never ran.
+    Daemon(Value),
+}
+
+/// The codes the daemon itself answers with on an open route (subconscious
+/// `RouterError::to_error_frame` and its request forwarding): the route ended or went
+/// stale, the target is draining for a reload, the target's reply was too large to
+/// deliver, or the daemon's own backend failed. This client classifies these codes
+/// as daemon errors even if the frame doesn't mark their source.
+const DAEMON_ROUTE_CODES: &[&str] = &[
+    "unknown_channel",
+    "stale_route_epoch",
+    "module_reloading",
+    "frame_too_large",
+    "backend_error",
+];
+
+fn failure(error: CallError) -> Failure {
+    if let Some(body) = error.route_open_refusal() {
+        return Failure::Daemon(json!({"code":body.code,"detail":body.detail}));
+    }
+    match error {
+        CallError::Module(body) if DAEMON_ROUTE_CODES.contains(&body.code.as_str()) => {
+            Failure::Daemon(json!({"code":body.code,"detail":body.detail}))
+        }
+        CallError::Module(body) => Failure::Refusal(json!({"code":body.code,"detail":body.detail})),
+        CallError::CapabilityUnprovided { .. } => Failure::Unprovided,
+        CallError::CapabilityAmbiguous { .. } | CallError::InvalidCapabilityIdentifier { .. } => {
+            Failure::Refusal(Value::Null)
+        }
+        _ => Failure::Transport,
+    }
+}
+
+// Tests replace the consumer API boundary, including the route arguments, rather
+// than maintaining another implementation of the daemon's framing protocol.
+#[async_trait]
+trait Connection: Send + Sync {
+    async fn resolve_provider(&self, role: &str) -> Result<String, Failure>;
+    async fn call(
+        &self,
+        target: RouteTarget,
+        binding: BindIdentity,
+        body: Vec<u8>,
+        options: CallOptions,
+    ) -> Result<Vec<u8>, Failure>;
+}
+
+#[async_trait]
+impl Connection for DaemonConnection {
+    async fn resolve_provider(&self, role: &str) -> Result<String, Failure> {
+        self.upgrade
+            .replay(Budget::Attempt(TIMEOUT), true, |_| {
+                self.consumer.resolve_provider(role)
+            })
+            .await
+            .map_err(failure)
+    }
+    async fn call(
+        &self,
+        target: RouteTarget,
+        binding: BindIdentity,
+        body: Vec<u8>,
+        options: CallOptions,
+    ) -> Result<Vec<u8>, Failure> {
+        let idempotent = serde_json::from_slice::<Value>(&body)
+            .is_ok_and(|body| body["method"] == "route.account_for");
+        self.upgrade
+            .replay(Budget::Attempt(options.timeout), idempotent, |remaining| {
+                let mut options = options.clone();
+                options.timeout = remaining;
+                self.consumer
+                    .call(target.clone(), binding.clone(), body.clone(), options)
+            })
+            .await
+            .map_err(failure)
+    }
+}
+
+#[async_trait]
+trait Connect: Send + Sync {
+    async fn connect(&self) -> Result<Arc<dyn Connection>, Failure>;
+}
+
+struct DaemonConnection {
+    consumer: SubcConsumer,
+    upgrade: Arc<Upgrade>,
+}
+
+struct DaemonConnector(PathBuf, Arc<Upgrade>);
+#[async_trait]
+impl Connect for DaemonConnector {
+    async fn connect(&self) -> Result<Arc<dyn Connection>, Failure> {
+        if !self.1.ready().await {
+            return Err(Failure::Transport);
+        }
+        let consumer = SubcConsumer::connect(
+            &self.0,
+            ConsumerOptions {
+                handshake_timeout: TIMEOUT,
+                call_timeout: TIMEOUT,
+                ..ConsumerOptions::default()
+            },
+        )
+        .await
+        .map_err(|_| Failure::Transport)?;
+        Ok(Arc::new(DaemonConnection {
+            consumer,
+            upgrade: self.1.clone(),
+        }))
+    }
+}
+
+#[derive(Default)]
+struct Cached {
+    connection: Option<Arc<dyn Connection>>,
+    provider: Option<String>,
+    advertisement: advertisement::Advertisement,
+}
+
+pub(super) struct Live {
+    /// The module this relay speaks as: the consumer identity it attests and the
+    /// harness name on the bind.
+    module_id: &'static str,
+    attested: bool,
+    connector: Box<dyn Connect>,
+    cached: Arc<Mutex<Cached>>,
+    connecting: tokio::sync::Mutex<()>,
+    discovering: tokio::sync::Mutex<()>,
+    scoped: pool::Pool,
+    scopes: Arc<crate::scope_epochs::ScopeEpochs>,
+}
+
+// The relay's whole-call timeout cancels discovery or the call future. Treat
+// cancellation like a transport failure so a timed-out consumer is not reused.
+struct InFlight<'a> {
+    live: &'a Live,
+    connection: Arc<dyn Connection>,
+    armed: bool,
+}
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.live.evict(&self.connection);
+        }
+    }
+}
+
+impl Live {
+    pub(super) fn new(
+        connection: PathBuf,
+        nonce: Option<&subc_os::LaunchNonce>,
+        module_id: &'static str,
+        upgrade: Arc<Upgrade>,
+    ) -> Self {
+        Self {
+            module_id,
+            attested: nonce.is_some() || subc_os::registration_channel::supervised(),
+            scopes: upgrade.scopes.clone(),
+            connector: Box::new(DaemonConnector(connection, upgrade)),
+            cached: Arc::new(Mutex::new(Cached::default())),
+            connecting: tokio::sync::Mutex::new(()),
+            discovering: tokio::sync::Mutex::new(()),
+            scoped: pool::Pool::default(),
+        }
+    }
+
+    async fn connection(&self) -> Result<Arc<dyn Connection>, Failure> {
+        if let Some(connection) = self
+            .cached
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .connection
+            .clone()
+        {
+            return Ok(connection);
+        }
+        let _connecting = self.connecting.lock().await;
+        if let Some(connection) = self
+            .cached
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .connection
+            .clone()
+        {
+            return Ok(connection);
+        }
+        let connection = self.connector.connect().await?;
+        let mut cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
+        cached.connection = Some(connection.clone());
+        cached.provider = None;
+        Ok(connection)
+    }
+
+    fn evict(&self, connection: &Arc<dyn Connection>) {
+        let mut cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
+        // An old in-flight failure must not discard a consumer connected later.
+        if cached
+            .connection
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, connection))
+        {
+            cached.connection = None;
+            cached.provider = None;
+            cached.advertisement.disconnect();
+        }
+    }
+
+    fn forget_provider(&self, module: &str) {
+        let mut cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
+        if cached.provider.as_deref() == Some(module) {
+            cached.provider = None;
+            cached.advertisement.disconnect();
+        }
+    }
+}
+
+impl Live {
+    async fn target_for(
+        &self,
+        account_question: bool,
+    ) -> Result<(String, Option<BTreeSet<String>>), Undiscovered> {
+        // Without the launch identity routing can't be asked at all: the module wasn't
+        // started by a daemon that routes its accounts.
+        if !self.attested {
+            return Err(Undiscovered::NoRouter);
+        }
+        let _discovering = self.discovering.lock().await;
+        let connection = self
+            .connection()
+            .await
+            .map_err(|_| Undiscovered::Unavailable)?;
+        let known = self
+            .cached
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .provider
+            .clone();
+        if let Some(module) = known {
+            let names = if account_question {
+                self.capabilities(&module)
+            } else {
+                self.cached
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .advertisement
+                    .known
+                    .clone()
+            };
+            return Ok((module, names));
+        }
+        let mut flight = InFlight {
+            live: self,
+            connection: connection.clone(),
+            armed: true,
+        };
+        let result = connection.resolve_provider("routing/v1").await;
+        flight.armed = matches!(&result, Err(Failure::Transport));
+        // Only a daemon that says no module provides routing means there is no router;
+        // any other failure leaves routing unanswered, not absent.
+        let module = result.map_err(|failure| match failure {
+            Failure::Unprovided => Undiscovered::NoRouter,
+            Failure::Transport | Failure::Refusal(_) | Failure::Daemon(_) => {
+                Undiscovered::Unavailable
+            }
+        })?;
+        let mut cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
+        if cached
+            .connection
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &connection))
+        {
+            cached.provider = Some(module.clone());
+        }
+        drop(cached);
+        let names = self.capabilities(&module);
+        Ok((module, names))
+    }
+}
+
+#[async_trait]
+impl Provider for Live {
+    fn scope_epochs(&self) -> Option<Arc<crate::scope_epochs::ScopeEpochs>> {
+        Some(self.scopes.clone())
+    }
+
+    async fn discover_budget(&self) -> Result<String, CallFailure> {
+        self.resolve(cortexkit_role_budget::CONTRACT)
+            .await
+            .map_err(|_| CallFailure::Unreachable)
+    }
+
+    async fn lists_capability(&self, module: &str, capability: &str) -> Result<bool, CallFailure> {
+        match self.resolve(capability).await {
+            Ok(provider) => Ok(provider == module),
+            // No running module lists it, or several do: not `module` alone either way.
+            Err(Failure::Unprovided | Failure::Refusal(_)) => Ok(false),
+            Err(Failure::Transport | Failure::Daemon(_)) => Err(CallFailure::Unreachable),
+        }
+    }
+
+    fn capabilities(&self, module: &str) -> Option<BTreeSet<String>> {
+        advertisement::read(self, module, std::time::Instant::now())
+    }
+
+    fn cached_capabilities(&self, module: &str) -> Option<BTreeSet<String>> {
+        let cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
+        cached.advertisement.cached_for(module)
+    }
+
+    async fn discover(&self) -> Result<String, Undiscovered> {
+        self.target_for(false).await.map(|(module, _)| module)
+    }
+
+    async fn target(&self) -> Result<(String, Option<BTreeSet<String>>), Undiscovered> {
+        self.target_for(true).await
+    }
+
+    async fn wait_capabilities(&self, module: &str) -> Option<BTreeSet<String>> {
+        advertisement::wait(self, module).await
+    }
+
+    async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, CallFailure> {
+        if !self.attested {
+            return Err(CallFailure::Unreachable);
+        }
+        let connection = self
+            .connection()
+            .await
+            .map_err(|_| CallFailure::Unreachable)?;
+        let mut flight = InFlight {
+            live: self,
+            connection: connection.clone(),
+            armed: true,
+        };
+        let result = self
+            .request(connection.as_ref(), None, module, method, params)
+            .await;
+        flight.armed = matches!(&result, Err(Failure::Transport));
+        self.answer(None, module, result)
+    }
+
+    async fn call_scoped(
+        &self,
+        scope: &SessionScope,
+        module: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, CallFailure> {
+        if !self.attested {
+            return Err(CallFailure::Unreachable);
+        }
+        tokio::time::timeout(TIMEOUT, async {
+            let mut lease = self
+                .scoped
+                .acquire(self.connector.as_ref(), scope)
+                .await
+                .map_err(|_| CallFailure::ScopeUnavailable)?;
+            let result = self
+                .request(lease.connection(), Some(scope), module, method, params)
+                .await;
+            if !matches!(&result, Err(Failure::Transport)) {
+                lease.keep();
+            }
+            self.answer(Some(scope), module, result)
+        })
+        .await
+        .unwrap_or(Err(CallFailure::Unreachable))
+    }
+}
+
+impl Live {
+    /// The one running module that lists `capability`, from the daemon's current catalog.
+    async fn resolve(&self, capability: &str) -> Result<String, Failure> {
+        if !self.attested {
+            return Err(Failure::Transport);
+        }
+        let connection = self.connection().await?;
+        let mut flight = InFlight {
+            live: self,
+            connection: connection.clone(),
+            armed: true,
+        };
+        let result = connection.resolve_provider(capability).await;
+        flight.armed = matches!(&result, Err(Failure::Transport));
+        result
+    }
+
+    async fn request(
+        &self,
+        connection: &dyn Connection,
+        scope: Option<&SessionScope>,
+        module: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Vec<u8>, Failure> {
+        connection
+            .call(
+                RouteTarget::ManagementSurface {
+                    module_id: module.into(),
+                },
+                BindIdentity::new(self.module_id, "account-routing"),
+                json!({"method":method,"params":params})
+                    .to_string()
+                    .into_bytes(),
+                CallOptions {
+                    scope: scope.map(SessionScope::selector),
+                    timeout: TIMEOUT,
+                    ..CallOptions::default()
+                },
+            )
+            .await
+    }
+
+    fn answer(
+        &self,
+        scope: Option<&SessionScope>,
+        module: &str,
+        result: Result<Vec<u8>, Failure>,
+    ) -> Result<Value, CallFailure> {
+        let reply = result.map_err(|error| match error {
+            // A refusal naming a code is routing's own.
+            Failure::Refusal(body) if body["code"].is_string() => CallFailure::Refused(body),
+            Failure::Daemon(body) if body["code"].is_string() => {
+                let code = body["code"].as_str().unwrap_or_default();
+                if scope.is_some() && crate::scope_epochs::refused_for_epoch(code) {
+                    return CallFailure::ScopeEnded;
+                }
+                if scope.is_some()
+                    && body["code"].as_str().is_some_and(|code| {
+                        code.starts_with("scope_") || code == "stale_route_epoch"
+                    })
+                {
+                    return CallFailure::Unreachable;
+                }
+                // No module of that id is registered any more, it was removed, or it isn't
+                // running: routing may be back under another id (a renamed module runs
+                // under its new id while the old entry stays stopped), so the next
+                // discovery asks again. Asking again costs one lookup when it is the same
+                // module after all.
+                if body["code"] == "unknown_module"
+                    || body["code"] == "module_removed"
+                    || body["code"] == "target_unavailable"
+                {
+                    self.forget_provider(module);
+                }
+                CallFailure::Daemon(body)
+            }
+            // No usable answer was obtained. A transport failure may leave the call's
+            // outcome unknown.
+            Failure::Refusal(_) | Failure::Daemon(_) | Failure::Transport | Failure::Unprovided => {
+                CallFailure::Unreachable
+            }
+        })?;
+        // From here an answer came back, so one that can't be read is unreadable, not
+        // unanswered.
+        let body: Value = serde_json::from_slice(&reply).map_err(|_| CallFailure::Unreadable)?;
+        if body.as_object().is_none_or(|o| o.len() != 1) {
+            return Err(CallFailure::Unreadable);
+        }
+        body.get("result").cloned().ok_or(CallFailure::Unreadable)
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+mod advertisement;
+mod pool;

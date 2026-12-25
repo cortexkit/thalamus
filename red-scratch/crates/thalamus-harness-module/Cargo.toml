@@ -1,0 +1,179 @@
+[package]
+name = "thalamus-harness-module"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Independent supervised harness control and durable callback process"
+
+[features]
+test-support = ["thalamus-holder/test-support", "thalamus-harness-runner/test-support"]
+# Test-only: compiles the runner's named crash points (src/runner/crash_hook.rs), which
+# the llm-runner conformance probe arms through THALAMUS_RUNNER_CRASH_DIR. Shipped
+# builds never enable it, and without it nothing reads that variable.
+runner-crash-hooks = ["thalamus-harness-runner/runner-crash-hooks"]
+# Test-only: builds tests/restart_survival_real.rs, the restart-survival cases that run
+# the module under the pinned daemon with real OpenCode 2, Claude Code and Pi. Only the
+# steps that stage those programs enable it: the restart-survival step of
+# probes/harness-llm-runner-conformance/linux-kit.sh runs the file, and scripts/gate.sh
+# lints it without running it. Every other cargo test or nextest run skips the target
+# for want of the feature, so the gate's real-daemon suite never starts those cases.
+restart-survival-real = []
+# Test-only: adds the case of tests/restart_survival_real.rs that brings a chat back through
+# the real Engram, whose module program THALAMUS_ENGRAM_BIN names. No script enables it.
+real-engram = ["restart-survival-real"]
+# Test-only: compiles the host supervisor's own test seams into this crate's image, so the
+# keeper a holder starts honours them (for example THALAMUS_TEST_EXIT_BEFORE_EXEC_ACK,
+# which holds a keeper's start acknowledgement). Tests that need a seam are compiled only
+# with this feature. Shipped builds never enable it.
+keeper-test-seams = ["thalamus-host-supervisor/test-support"]
+
+[[bin]]
+name = "ck-thalamus-harness"
+path = "src/main.rs"
+
+# Named without the ckdev- prefix on purpose: cortexkit_test_support::ckdev_binary
+# returns a ckdev-named input unchanged instead of copying it, and the test daemon then
+# launches it disclaimed straight from target/. With target/ on a removable volume that
+# stalls on a macOS privacy check. Without the prefix, ckdev_binary publishes a
+# ckdev-harness-native-fixture copy on the internal disk.
+[[bin]]
+name = "harness-native-fixture"
+path = "tests/support/native_fixture.rs"
+
+[[test]]
+name = "restart_survival_real"
+path = "tests/restart_survival_real.rs"
+required-features = ["restart-survival-real"]
+
+[dependencies]
+# Verifies the signed harness version list.
+cortexkit-trust = "=0.1.0"
+ed25519-dalek = "2.2"
+cortexkit-doctor = "=0.4.2"
+cortexkit-role-agent-data = { workspace = true }
+cortexkit-role-compaction = { workspace = true }
+cortexkit-tokens = { workspace = true }
+cortexkit-compaction-view = { workspace = true }
+thalamus-host-supervisor = { path = "../thalamus-host-supervisor" }
+thalamus-holder = { path = "../thalamus-holder" }
+thalamus-high-water = { path = "../thalamus-high-water" }
+thalamus-harness = { path = "../thalamus-harness" }
+thalamus-harness-pi = { path = "../thalamus-harness-pi" }
+thalamus-harness-opencode = { path = "../thalamus-harness-opencode" }
+thalamus-harness-support = { path = "../thalamus-harness-support" }
+thalamus-harness-archive = { path = "../thalamus-harness-archive" }
+thalamus-harness-runner = { path = "../thalamus-harness-runner" }
+uuid = { version = "1", features = ["v4", "serde"] }
+rand = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }
+bytes = { workspace = true }
+subc-protocol = { workspace = true }
+subc-transport = { workspace = true }
+subc-client-rs = { workspace = true }
+subc-config = { workspace = true }
+subc-jsonc = { workspace = true }
+tempfile = { workspace = true }
+subc-os = { workspace = true }
+cortexkit-role-tool-provider = { workspace = true }
+cortexkit-role-step-transform-provider = { workspace = true }
+cortexkit-paths = { workspace = true }
+# Inline events retain the content digest required by routing's durable reader.
+cortexkit-bus-client = "0.5"
+cortexkit-bus-naming = "=0.5.29"
+cortexkit-bus-nats = "=0.5.9"
+async-nats = "=0.50.0"
+futures-util = "0.3"
+base64 = "0.22"
+cortexkit-role-llm-runner = { workspace = true }
+fusiform-protocol = { workspace = true }
+# Derives Pi and Claude Code step hints' `harness_step_ref` (`runner::step_events`).
+cortexkit-usage-steps = { workspace = true }
+cortexkit-store = { workspace = true }
+cortexkit-store-types = { workspace = true }
+cortexkit-log = { workspace = true }
+tracing = { workspace = true }
+rusqlite = { workspace = true }
+# Unix open flags the standard library doesn't name (O_NOFOLLOW).
+libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_path_to_error = "0.1"
+sha2 = { workspace = true, features = ["compress"] }
+hyper-rustls = { workspace = true }
+cortexkit-tls = { workspace = true }
+tower-service = { workspace = true }
+rustls = { workspace = true }
+# Cloud Code answers Antigravity's native requests gzip-encoded, as the agent's client asks.
+flate2 = "1"
+# Google publishes the Windows build of its agent as a zip.
+zip = { version = "6", default-features = false, features = ["deflate-flate2"] }
+tar = { version = "0.4", default-features = false }
+unicode-normalization = "0.1"
+caseless = "0.2"
+zeroize = "1.9"
+# The vault supplies subscriptions and explicitly routed gateway credentials. The
+# shared Anthropic policy supplies OAuth headers and distinguishes quota from throttle.
+cortexkit-anthropic-policy = { workspace = true }
+cortexkit-length-refusal = { workspace = true }
+cortexkit-claustrum-client = { workspace = true }
+# The manifest and gateway share routing's auth spelling; declaration tests use its parser.
+cortexkit-role-routing = "=0.9.2"
+cortexkit-role-budget = { workspace = true }
+# `signal`: Ctrl-C ends `harness install` with a last line instead of silently.
+tokio = { workspace = true, features = ["signal"] }
+async-trait = { workspace = true }
+# Validates structured output (llm-runner §9.4) with JSON Schema draft 2020-12. No
+# default features: a schema reference is never fetched over the network or from files.
+jsonschema = { version = "=0.58.6", default-features = false }
+# The IANA time zone database, compiled in, that a session cache policy's `hours.tz` is
+# checked against (llm-runner §9.3.5). Bundled rather than read from the system, so a
+# zone is accepted the same on every platform the module runs on.
+jiff = { version = "0.2.39", default-features = false, features = ["std", "tzdb-bundle-always"] }
+
+# sha2 0.10 uses an Apple chip's own SHA-256 instructions only with this feature.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+sha2 = { workspace = true, features = ["asm"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
+[build-dependencies]
+cortexkit-windows-program-info = "0.1"
+
+[target.'cfg(windows)'.dev-dependencies]
+cortexkit-windows-program-info = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "6909d6ea35af8fe1bc9afa6f2148c37898540ccb" }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation"] }
+
+[dev-dependencies]
+rcgen = { workspace = true }
+tokio-rustls = { workspace = true }
+cortexkit-doctor-conformance = "=0.4.2"
+cortexkit-log-manifest = "=0.3.1"
+# The runner's test-only code and test helpers the module's tests use (test-seams). The
+# runner's test-support code, which changes behaviour, follows this crate's own
+# test-support feature, as it did when the runner was part of this crate.
+thalamus-harness-runner = { path = "../thalamus-harness-runner", features = ["test-seams"] }
+thalamus-holder = { path = "../thalamus-holder", features = ["test-support"] }
+cortexkit-role-agent-data = { workspace = true, features = ["test-vectors"] }
+# The contract's published session_ref vectors, which head-backup stream names
+# are checked against.
+cortexkit-role-llm-runner = { workspace = true, features = ["test-vectors"] }
+thalamus-high-water = { path = "../thalamus-high-water", features = ["test-support"] }
+rusqlite = { workspace = true, features = ["backup", "trace"] }
+tracing-subscriber = "0.3"
+thalamus-harness = { path = "../thalamus-harness", features = ["test-support"] }
+thalamus-harness-opencode = { path = "../thalamus-harness-opencode", features = ["test-support"] }
+cortexkit-test-support = "0.1.6"
+libc = "0.2"
+tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+# Process CPU time (`ClockId::ProcessCPUTime`) for the step-cost measurements.
+rustix = { version = "1", features = ["time"] }

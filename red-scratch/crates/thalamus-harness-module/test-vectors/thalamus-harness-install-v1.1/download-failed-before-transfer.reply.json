@@ -1,0 +1,41 @@
+{
+  "result": {
+    "harnesses": [
+      {
+        "download_bytes": 4,
+        "harness": "claude-code",
+        "label": "known_broken",
+        "path": "/fixture/bin/claude.exe",
+        "reason": "artifact request returned 503 Service Unavailable",
+        "reason_code": "download_failed",
+        "received_bytes": 0,
+        "sign_ins": [
+          "oauth:anthropic"
+        ],
+        "source": "person",
+        "state": "failed",
+        "update_available": true,
+        "version": "2.1.9"
+      },
+      {
+        "harness": "antigravity",
+        "sign_ins": [
+          "antigravity:google"
+        ],
+        "state": "not_installed"
+      },
+      {
+        "harness": "opencode",
+        "sign_ins": [
+          "apikey:opencode-zen"
+        ],
+        "state": "not_installed"
+      },
+      {
+        "harness": "pi",
+        "sign_ins": [],
+        "state": "not_installed"
+      }
+    ]
+  }
+}

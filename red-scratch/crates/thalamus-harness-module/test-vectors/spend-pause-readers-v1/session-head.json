@@ -1,0 +1,34 @@
+{
+  "first_ordinal": 1,
+  "head": {"session": "0000000000000001", "sub_index": 0, "wal_seq": 4},
+  "history_version": 0,
+  "incarnation": "inc_00000000000000000000000000000001",
+  "input": {"attachments": "unknown"},
+  "last_ordinal": 1,
+  "last_run_spend_limit": {
+    "card_id": "card-a",
+    "limit": {"limit_nanos": 80000, "period": "month", "resets_at_ms": 2000000, "scope": "overall", "spent_nanos": 80000}
+  },
+  "last_run_state": {
+    "awaits": {"party": "runner", "reason": "spend_limit", "since_ms": 1000000},
+    "reason": "spend_limit",
+    "run_id": "run_000000000000000000000001",
+    "state": "paused"
+  },
+  "model": {"model": "opus", "provider": "anthropic"},
+  "retention_policy": {"archive_after_days": 0, "backup": false, "keep": "forever", "request_dumps": false},
+  "retention_state": {"source": "runner"},
+  "sender": {"interrupt": true, "modes": ["tool_result", "turn_system_cleared", "steer", "idle_start"], "owner": true},
+  "updated_at": 1000000,
+  "usage": {
+    "by_model": [{"cache_write_tokens": 4, "cached_input_tokens": 2, "input_tokens": 11, "model": "opus", "output_tokens": 10, "provider": "anthropic", "reasoning_tokens": 3, "steps": 1, "unreported_steps": 0}],
+    "cache_write_tokens": 4,
+    "cached_input_tokens": 2,
+    "input_tokens": 11,
+    "output_tokens": 10,
+    "reasoning_tokens": 3,
+    "since": "run_000000000000000000000001",
+    "steps": 1,
+    "unreported_steps": 0
+  }
+}

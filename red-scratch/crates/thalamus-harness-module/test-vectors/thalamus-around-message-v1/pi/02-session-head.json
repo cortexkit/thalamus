@@ -1,0 +1,50 @@
+{
+  "first_ordinal": 1,
+  "head": {
+    "session": "9233d7c88e67a0c9",
+    "sub_index": 0,
+    "wal_seq": 13
+  },
+  "history_version": 0,
+  "incarnation": "inc_fff8ff946c5c4ff1bc1d126a61e5ce37",
+  "input": {
+    "attachments": "no",
+    "mime_types": [],
+    "modalities": [
+      "text"
+    ]
+  },
+  "last_ordinal": 7,
+  "last_run_state": {
+    "run_id": "run_858e5d69bbbf9f27ef5e55d1",
+    "state": "completed"
+  },
+  "model": {
+    "model": "script-0",
+    "provider": "conformance"
+  },
+  "sender": {
+    "interrupt": true,
+    "modes": [
+      "tool_result",
+      "turn_system_cleared",
+      "steer",
+      "idle_start"
+    ],
+    "owner": true
+  },
+  "updated_at": 1797279551471,
+  "usage": {
+    "by_model": [
+      {
+        "model": "script-0",
+        "provider": "conformance",
+        "steps": 3,
+        "unreported_steps": 3
+      }
+    ],
+    "since": "run_c68d9e110776254105247291",
+    "steps": 3,
+    "unreported_steps": 3
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "openai": {
+    "id": "openai",
+    "name": "OpenAI",
+    "npm": "@ai-sdk/openai",
+    "api": "https://api.openai.com/v1",
+    "env": ["OPENAI_API_KEY"],
+    "models": {
+      "gpt-example": {
+        "id": "gpt-example",
+        "name": "Example (pinned)",
+        "reasoning": false,
+        "tool_call": true,
+        "cost": {"input": 1, "output": 2},
+        "limit": {"context": 256000, "input": 224000, "output": 32000},
+        "modalities": {"input": ["text"], "output": ["text"]}
+      },
+      "base-only": {"id": "base-only", "name": "Uncataloged example", "limit": {"context": 8000, "output": 1000}}
+    }
+  },
+  "anthropic": {
+    "id": "anthropic",
+    "name": "Anthropic",
+    "npm": "@ai-sdk/anthropic",
+    "models": {
+      "claude-example": {"id": "claude-example", "name": "Claude (pinned)", "limit": {"context": 200000, "input": 168000, "output": 32000}}
+    }
+  }
+}

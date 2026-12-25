@@ -1,0 +1,65 @@
+{
+  "first_ordinal": 1,
+  "head": {
+    "session": "d3f60758e4387656",
+    "sub_index": 2,
+    "wal_seq": 14
+  },
+  "history_version": 0,
+  "incarnation": "inc_03686eff832b484ab028d103eada2584",
+  "input": {
+    "attachments": "yes",
+    "mime_types": [
+      "image/png",
+      "image/jpeg",
+      "image/webp"
+    ],
+    "modalities": [
+      "text",
+      "image"
+    ]
+  },
+  "last_ordinal": 5,
+  "last_run_state": {
+    "run_id": "run_621ba325602e8358edd7149d",
+    "state": "completed"
+  },
+  "model": {
+    "model": "script-0",
+    "provider": "conformance"
+  },
+  "retention_policy": {
+    "archive_after_days": 0,
+    "backup": false,
+    "keep": "forever",
+    "request_dumps": false
+  },
+  "retention_state": {
+    "source": "runner"
+  },
+  "sender": {
+    "interrupt": true,
+    "modes": [
+      "tool_result",
+      "turn_system_cleared",
+      "steer",
+      "idle_start"
+    ],
+    "owner": true
+  },
+  "updated_at": 1797278358988,
+  "usage": {
+    "by_model": [
+      {
+        "model": "script-0",
+        "provider": "conformance",
+        "steps": 3,
+        "unreported_steps": 3,
+        "variant": "default"
+      }
+    ],
+    "since": "run_55e7ba916d790506b5b1b747",
+    "steps": 3,
+    "unreported_steps": 3
+  }
+}

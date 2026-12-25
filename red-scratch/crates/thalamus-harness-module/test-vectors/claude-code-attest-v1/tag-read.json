@@ -1,0 +1,26 @@
+{
+  "entry": {
+    "client_message_id": "person-message-1",
+    "delivered_as": {
+      "mode": "idle_start"
+    },
+    "message": {
+      "content": "[[script:plain]] the person's original words",
+      "role": "user"
+    },
+    "mid": "90648371886a666c037c197a5eba44403f5384e091510d18fd5560f450d9ff74",
+    "ordinal": 1,
+    "role": "user",
+    "run": {
+      "episode": "1",
+      "final": false,
+      "run_id": "run_7723b23a0c6315a97f2204fd"
+    },
+    "send_id": "person",
+    "sender": "prefrontal-core",
+    "time": null,
+    "tool_calls": [],
+    "written_at": 1794878185355
+  },
+  "part": 0
+}

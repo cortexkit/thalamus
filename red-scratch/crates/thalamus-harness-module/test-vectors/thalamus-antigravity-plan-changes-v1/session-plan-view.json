@@ -1,0 +1,52 @@
+{
+  "as_planned": true,
+  "generation": 0,
+  "newest_step": {
+    "at_ms": 1797643700392
+  },
+  "system": {
+    "text": "Antigravity sealed plan text."
+  },
+  "tools": [
+    {
+      "description": "gone from prefrontal-core",
+      "input_schema": {
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
+      "name": "gone",
+      "provider": "prefrontal-core",
+      "tokens": {
+        "count": 37,
+        "exact": false
+      }
+    },
+    {
+      "description": "echo from prefrontal-core",
+      "input_schema": {
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
+      "name": "echo",
+      "provider": "prefrontal-core",
+      "tokens": {
+        "count": 37,
+        "exact": false
+      }
+    }
+  ]
+}
