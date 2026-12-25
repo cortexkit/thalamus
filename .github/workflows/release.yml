@@ -130,7 +130,11 @@ jobs:
             *) echo "::error::$RELEASE_TARGET cannot build natively on $RUNNER_OS $RUNNER_ARCH"; exit 1 ;;
           esac
 
+      # An unoptimized test keeps more on its thread's stack on Windows than the 2 MiB that
+      # Rust gives it. The shipped program's stacks are checked on their own, in its size.
       - name: Test native workspace packages
+        env:
+          RUST_MIN_STACK: ${{ runner.os == 'Windows' && '16777216' || '2097152' }}
         run: cargo test --locked --workspace --lib --bins --tests --features thalamus-harness-module/test-support
 
       # What a person's new computer does: both programs from the public version list and their
