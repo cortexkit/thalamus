@@ -1392,6 +1392,31 @@ async fn prepare_preserves_snapshot_refusal_reasons() {
     }
 }
 
+/// A cut carries the harness's own messages. A chat that changed its harness has older ones in
+/// sealed files alone, so it is refused before anything is frozen; one whose own messages are
+/// sealed as well has them all in the harness, and moves.
+#[tokio::test]
+async fn a_chat_with_messages_in_sealed_files_alone_doesnt_move() {
+    for (first, moves) in [(1, true), (4, false)] {
+        let (f, _, reference) = idle_export().await;
+        f.runner
+            .store
+            .write(&reference.r#ref, |tx| {
+                tx.start_closed_part("part_of_a_chat", first, 0, &[], 1)
+            })
+            .unwrap();
+        let door = Arc::new(StandInDoor::new());
+        let _producer = stream(&f, &door, &reference).await;
+        let prepared = cut(&f.runner, "prepare", &reference).await;
+        assert_eq!(prepared.is_ok(), moves, "{first}: {prepared:?}");
+        if let Err(error) = prepared {
+            let detail = error.participant_failed_detail().unwrap().unwrap();
+            assert_eq!(detail.reason.as_deref(), Some("sealed_history_not_carried"));
+            f.runner.check_move_write(&reference.r#ref).unwrap();
+        }
+    }
+}
+
 /// An OpenCode 2 host for `describe`: a server that may be running, and an executable
 /// whose probe counts its runs.
 struct OpenCodeVersions {

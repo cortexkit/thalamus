@@ -140,6 +140,11 @@ because a chat goes on when the agent is updated. A chat of a newer release is r
 migration namespace tracks the store schema for move state. This service is separate
 from the offline `move-sessions` command and the operator's `restore-agents` command.
 
+A cut carries the messages that the chat's own harness holds. A chat that has changed its
+harness has its older messages only in sealed files, which a move doesn't carry yet, so
+`prepare` refuses it as `participant_failed` with the reason `sealed_history_not_carried`.
+Nothing is frozen then.
+
 A computer that was restored from its backup lists chats whose messages are missing there. A
 move may bring such a chat only while it is known to be in use on another computer: `busy`
 then answers `idle`, `diverged` answers `at_cut`, and `activate` erases the restored records
@@ -866,16 +871,16 @@ request before doing any work. From a terminal or other plain connection:
 | `harness.install`, `harness.remove` | Ask: from a terminal the person must approve the prompt each time, at every level. CortexKit's own desktop and phone apps, which the daemon recognizes, may confirm it themselves. At Locked, the daemon refuses these operations from a terminal without prompting. |
 | `harness_move.translate`, `scenario.copy` | Routine: the daemon can approve without a prompt at Open. At Balanced and Locked, the person must approve the prompt. |
 
-`harness.status` and `harness.install` also answer a paired phone that proved, on its
-connection, that it runs the released app. Subconscious stamps who opened a route and that
-proof (`peer-build/v1`), so nothing a phone sends counts for it. The person confirms an
-install on the phone, as the computer's safety level says: with a tap, or with "Verify it's
-you". `harness.remove` stays with the computer, and every other paired device or app gets
 `harness.status`, `harness.install` and `harness.remove` answer any program of the person on a
 management route without a scope. An app may name itself in its route's identity (`harness` and
 `session`). A route with a scope is a chat's, and is refused `caller_forbidden`, like another
 module's route.
 
+`harness.status` and `harness.install` also answer a paired phone that proved, on its
+connection, that it runs the released app. Subconscious stamps who opened a route and that
+proof (`peer-build/v1`), so nothing a phone sends counts for it. The person confirms an
+install on the phone, as the computer's safety level says: with a tap, or with "Verify it's
+you". `harness.remove` stays with the computer, and every other paired device or app gets
 `caller_forbidden`.
 
 At most one question for each operation, and four in all, wait for the person at a time. A

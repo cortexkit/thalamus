@@ -542,6 +542,18 @@ impl Runner {
                     };
                 }
                 let keys: Vec<_> = sessions.iter().map(|(key, _)| key.as_str()).collect();
+                for key in &keys {
+                    // A chat that changed its harness left its older messages in sealed
+                    // files. A cut doesn't carry those, so they would be missing where the
+                    // chat arrives.
+                    let closed = self.store.reading(tx, key).closed_session()?;
+                    if closed.is_some_and(|closed| closed.spans()) {
+                        return Ok(Err(export_refusal(
+                            SEALED_HISTORY_NOT_CARRIED,
+                            "This chat has switched its harness. Its older messages can't move to another computer yet.",
+                        )));
+                    }
+                }
                 if keys
                     .iter()
                     .copied()
@@ -997,6 +1009,9 @@ fn cover_refusal(reference: &Ref, error: agent_streams::door::DoorError) -> Erro
         data::unavailable(format!("{}: {}", error.code, error.message))
     }
 }
+
+/// Why a chat with messages in sealed files that only this computer holds doesn't move.
+const SEALED_HISTORY_NOT_CARRIED: &str = "sealed_history_not_carried";
 
 fn not_frozen(reference: &Ref) -> ErrorBody {
     ErrorBody::with_typed_detail(
