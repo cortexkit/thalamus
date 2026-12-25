@@ -52,6 +52,12 @@ impl Runner {
         self.store.cuts.gate.returning(reference).is_some()
     }
 
+    /// Whether a move is bringing the waiting chat here, from its first `import` until it is
+    /// activated or aborted.
+    pub(crate) fn is_arriving(&self, reference: &str) -> bool {
+        self.store.cuts.gate.arriving(reference)
+    }
+
     /// The runner's store.
     pub(crate) fn db(&self) -> &cortexkit_store::SqliteStore {
         &self.store.cuts.db
@@ -88,8 +94,50 @@ impl Runner {
     #[cfg(any(test, feature = "test-seams"))]
     pub fn close_returning_for_test(&self) {
         for (session, why) in crate::agent_streams::bring_back::waiting(self.db()).unwrap() {
-            self.set_returning(&session, why);
+            self.store.cuts.gate.wait_for_test(&session, why);
         }
+    }
+
+    /// Put a record like that of the chat `like` into the store, as a restore from the backup
+    /// does: chat `reference`, with its data missing at `content`, is in use on a computer
+    /// named "Example".
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn restore_elsewhere_for_test(
+        &self,
+        like: &str,
+        reference: &str,
+        session: &str,
+        content: super::store::harness_content::ContentLocator,
+    ) {
+        let mut record = self.session(like).unwrap().unwrap();
+        record.session = session.to_owned();
+        record.harness = content.harness().to_owned();
+        let (_, native) = crate::agent_streams::sources::Source::of(&content).unwrap();
+        record.launch.native_id = Some(thalamus_harness::contract::NativeSessionId(native));
+        record.content = Some(content);
+        record.host = None;
+        record.launch.agent = Some("agent-1".into());
+        let record = serde_json::to_string(&record).unwrap();
+        self.db()
+            .with_conn_fenced(|tx| {
+                tx.execute(
+                    "INSERT INTO harness_runner_session VALUES (?1,?2,1)",
+                    [reference, &record],
+                )?;
+                tx.execute(
+                    "INSERT INTO harness_runner_bring_back(session_ref,state,used_at_ms,reason)
+                     VALUES (?1,'elsewhere',1,'Example')",
+                    [reference],
+                )
+            })
+            .unwrap();
+        self.close_returning_for_test();
+    }
+
+    /// Whether a deletion may end the chat's wait now. It does so if it may.
+    #[cfg(test)]
+    pub(crate) fn may_delete_for_test(&self, reference: &str) -> bool {
+        self.stop_returning(reference).is_ok()
     }
 
     /// Why a move of the chat keeps everything else out, if one does.

@@ -283,7 +283,9 @@ pub(crate) mod projections;
 pub(crate) mod provider_notice_keys;
 pub mod records;
 pub mod refusal_health;
+mod ride_refs;
 pub mod scenario_copies;
+pub(super) mod scope_sessions;
 pub(crate) mod sealed_moves;
 mod step_pictures;
 mod stopped_steps;
@@ -1738,13 +1740,15 @@ impl Tx<'_> {
                 .collect::<rusqlite::Result<Vec<_>>>()?);
         }
         super::send_events::record_all(&self, sends.iter().map(String::as_str))?;
-        for event in std::mem::take(&mut self.events) {
+        for mut event in std::mem::take(&mut self.events) {
             if event["event"] == "message" {
                 super::subscribe::record_legacy_message(&mut self, event)?;
                 continue;
             }
             if event["event"] == "run_ended" {
                 super::subscribe::record_run_end(&mut self, std::slice::from_ref(&event))?;
+                // A reader that fetches late gets the run's last live words before its end.
+                event["_order"] = super::subscribe::production_clock().into();
             }
             self.events.push(event);
         }
@@ -1835,18 +1839,11 @@ impl Store {
             })?;
         }
         media::convert_legacy(&store)?;
-        // Rebuilding a fenced table drops its retention triggers. When any session was
-        // ever retired, put them back before anything writes.
-        let fenced: bool = store.with_conn(|c| {
-            c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name LIKE 'retention\\_%' ESCAPE '\\')",
-                [],
-                |r| r.get(0),
-            )
-        })?;
-        if fenced {
-            store.with_conn_fenced(|tx| Tx::detached(tx, "").install_retention_fences())?;
-        }
+        // Rebuilding a fenced table drops its retention triggers, so they are put back before
+        // anything writes. A new store gets them here too, although it has erased no session
+        // yet: a write that they refuse then fails on every store alike, and in the tests, and
+        // not only on a computer that has erased a chat.
+        store.with_conn_fenced(|tx| Tx::detached(tx, "").install_retention_fences())?;
         let native_sessions = Arc::new(Mutex::new(native_sessions::Index::load(&store)?));
         let refusal_health = Arc::new(Mutex::new(refusal_health::Index::load(&store)?));
         let imported = store.with_read(super::import::store::installed_refs)?;
@@ -2772,6 +2769,9 @@ impl Store {
                     crate::native_tools::end_person_steers_for_run(provider, run);
                 }
                 runner.finish_run_wait(session, run);
+            }
+            if finished.values().any(crate::routing::RunEnd::unconnected) {
+                runner.note_failed_connection(session);
             }
         }
         if let Some(relay) = self

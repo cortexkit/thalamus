@@ -267,6 +267,7 @@ pub(super) struct Module {
     pub(super) health: OnceLock<Arc<crate::health::Health>>,
     health_reasons: Mutex<HealthReasons>,
     pub(super) installed: installed::follow::State,
+    pub(super) proxy: Arc<crate::proxy_change::Changes>,
 }
 
 #[derive(Default)]
@@ -296,6 +297,7 @@ impl Module {
             health: OnceLock::new(),
             health_reasons: Mutex::default(),
             installed: Default::default(),
+            proxy: Default::default(),
         }
     }
 

@@ -170,6 +170,7 @@ fn live(connections: Vec<Result<Arc<dyn Connection>, Failure>>) -> (Arc<Live>, A
             connecting: tokio::sync::Mutex::new(()),
             discovering: tokio::sync::Mutex::new(()),
             scoped: pool::Pool::default(),
+            scopes: Default::default(),
         }),
         calls,
     )
@@ -367,6 +368,38 @@ async fn routing_scope_pool_waits_at_cap_and_only_reclaims_lru_idle() {
     );
 }
 
+/// The refused call and its second try go out on the connections of their own epochs, and the
+/// request is routed once.
+#[tokio::test(start_paused = true)]
+async fn a_call_refused_for_its_scopes_epoch_is_made_again_under_the_live_one() {
+    let (ended, renewed) = (Fake::new("router"), Fake::new("router"));
+    let refusal = Reply::Fail(daemon("scope_not_live"));
+    ended.replies.lock().unwrap().push_back(refusal);
+    let (mut live, _) = live(vec![Ok(ended.clone()), Ok(renewed.clone())]);
+    let epochs = crate::scope_epochs::tests::rig(2);
+    Arc::get_mut(&mut live).unwrap().scopes = epochs.epochs.clone();
+    let scope = scope("prefrontal-core", "agent-scope", 1);
+    let answer = super::super::call(
+        live.as_ref(),
+        Some(&scope),
+        "router",
+        "route.account_for",
+        json!({}),
+    );
+    assert!(answer.await.is_ok());
+    let asked = |fake: &Fake| {
+        let requests = fake.requests.lock().unwrap();
+        let scopes = requests.iter().map(|request| request.options.scope.clone());
+        scopes
+            .map(|scope| scope.unwrap().scope_epoch)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        (asked(&ended), asked(&renewed)),
+        (vec![Some(1)], vec![Some(2)])
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn routing_scope_pool_failures_keep_provider_and_consumer_invalidation_separate() {
     let discovery = Fake::new("old-router");
@@ -389,7 +422,7 @@ async fn routing_scope_pool_failures_keep_provider_and_consumer_invalidation_sep
     assert_eq!(
         live.call_scoped(&a, "old-router", "route.account_for", json!({}))
             .await,
-        Err(CallFailure::Unreachable)
+        Err(CallFailure::ScopeEnded)
     );
     assert!(
         discovery.requests.lock().unwrap().is_empty(),

@@ -41,7 +41,8 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
                                   'thalamus_closed_parts', 'thalamus_client_messages',
                                   'thalamus_pre_tool', 'thalamus_post_tool',
                                   'thalamus_step_pictures', 'thalamus_journal_position',
-                                  'thalamus_bring_back', 'thalamus_open_turn_notes')
+                                  'thalamus_bring_back', 'thalamus_open_turn_notes',
+                                  'thalamus_ride_refs')
          ORDER BY namespace, version",
     )
     .unwrap()
@@ -128,6 +129,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_journal_position".into(), 1),
         ("thalamus_bring_back".into(), 1),
         ("thalamus_open_turn_notes".into(), 1),
+        ("thalamus_ride_refs".into(), 1),
     ])
 }
 
@@ -175,6 +177,7 @@ fn recovery_index_covers_existing_calls_and_tracks_rollback_writes() {
                     | "thalamus_journal_position"
                     | "thalamus_bring_back"
                     | "thalamus_open_turn_notes"
+                    | "thalamus_ride_refs"
             ) {
                 thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
             }
@@ -650,6 +653,7 @@ fn a_previous_store_upgrades_to_an_indexed_delivery_retirement_lookup() {
     previous.remove("thalamus_journal_position");
     previous.remove("thalamus_bring_back");
     previous.remove("thalamus_open_turn_notes");
+    previous.remove("thalamus_ride_refs");
     for (name, chain) in crate::store_schema::CHAINS {
         if previous.contains_key(name) {
             thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
@@ -715,6 +719,8 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
     let opened = tests::started_schema(&path);
     let (additions, retained): (Vec<_>, Vec<_>) = without_writer_metadata(&opened)
         .into_iter()
+        // The write fences, which every start puts in and no chain does.
+        .filter(|(kind, name, _)| kind != "trigger" || !name.starts_with("retention_"))
         .partition(|(_, name, _)| {
             name.contains("harness_runner_routing_admissions")
                 || name.starts_with("harness_runner_legacy_discard")
@@ -751,6 +757,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
                         | "harness_runner_open_turn_note"
                         | "harness_runner_payer_pending_run"
                         | "harness_runner_pending_import"
+                        | "harness_runner_ride_without_ref"
                         | "harness_runner_run_by_id"
                         | "harness_runner_send_client"
                         | "harness_runner_submit_run"
@@ -784,6 +791,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_moved_message_send",
             "harness_runner_open_turn_note",
             "harness_runner_post_tool_by_call",
+            "harness_runner_ride_without_ref",
             "harness_runner_routing_admissions_session",
             "harness_runner_run_by_id",
             "harness_runner_sealed_move_id",

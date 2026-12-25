@@ -142,6 +142,7 @@ pub(super) struct Live {
     connecting: tokio::sync::Mutex<()>,
     discovering: tokio::sync::Mutex<()>,
     scoped: pool::Pool,
+    scopes: Arc<crate::scope_epochs::ScopeEpochs>,
 }
 
 // The relay's whole-call timeout cancels discovery or the call future. Treat
@@ -169,6 +170,7 @@ impl Live {
         Self {
             module_id,
             attested: nonce.is_some() || subc_os::registration_channel::supervised(),
+            scopes: upgrade.scopes.clone(),
             connector: Box::new(DaemonConnector(connection, upgrade)),
             cached: Arc::new(Mutex::new(Cached::default())),
             connecting: tokio::sync::Mutex::new(()),
@@ -292,6 +294,10 @@ impl Live {
 
 #[async_trait]
 impl Provider for Live {
+    fn scope_epochs(&self) -> Option<Arc<crate::scope_epochs::ScopeEpochs>> {
+        Some(self.scopes.clone())
+    }
+
     async fn discover_budget(&self) -> Result<String, CallFailure> {
         self.resolve(cortexkit_role_budget::CONTRACT)
             .await
@@ -430,6 +436,10 @@ impl Live {
             // A refusal naming a code is routing's own.
             Failure::Refusal(body) if body["code"].is_string() => CallFailure::Refused(body),
             Failure::Daemon(body) if body["code"].is_string() => {
+                let code = body["code"].as_str().unwrap_or_default();
+                if scope.is_some() && crate::scope_epochs::refused_for_epoch(code) {
+                    return CallFailure::ScopeEnded;
+                }
                 if scope.is_some()
                     && body["code"].as_str().is_some_and(|code| {
                         code.starts_with("scope_") || code == "stale_route_epoch"

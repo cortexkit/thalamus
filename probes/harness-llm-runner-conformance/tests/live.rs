@@ -17,6 +17,8 @@ mod pi;
 mod rig;
 #[path = "support/route.rs"]
 mod route;
+#[path = "support/step_hooks.rs"]
+mod step_hooks;
 #[path = "support/tool_result_cut.rs"]
 mod tool_result_cut;
 

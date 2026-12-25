@@ -1,0 +1,115 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_7bb83b93b9fa4208a9b4083b81eee6ab",
+  "messages": [
+    {
+      "mid": "1c6f415f",
+      "ordinal": 1,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "",
+            "type": "text"
+          }
+        ],
+        "role": "system",
+        "text": ""
+      },
+      "written_at": 1798190106172
+    },
+    {
+      "mid": "175a8270",
+      "ordinal": 2,
+      "row": {
+        "changed_by": [
+          "key-guard"
+        ],
+        "parts": [
+          {
+            "part": "0",
+            "text": "TOOL_TURN Please run the sample command. The key is [taken-out-by-key-guard].",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": "TOOL_TURN Please run the sample command. The key is [taken-out-by-key-guard]."
+      },
+      "written_at": 1798190106175
+    },
+    {
+      "mid": "8eb6f132",
+      "ordinal": 3,
+      "row": {
+        "live_id": "live-f93309a9-6555-407c-a8c6-fd34dd6ea022",
+        "model": "probe",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "8eb6f132",
+          "set_id": "empty-reply:8eb6f132"
+        },
+        "parts": [
+          {
+            "arguments": "{\"command\":\"printf PROBE_TOOL\"}",
+            "call_key": "send-started-pi/8eb6f132/call_probe_2",
+            "finished_at": 1798190106338,
+            "name": "bash",
+            "part": "0",
+            "schema_pin": "tp1:bash:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+            "started_at": 1798190106334,
+            "tool_call_id": "call_probe_2",
+            "type": "tool_call"
+          }
+        ],
+        "role": "assistant",
+        "text": ""
+      },
+      "written_at": 1798190106316
+    },
+    {
+      "mid": "ab0061b2",
+      "ordinal": 4,
+      "row": {
+        "parts": [
+          {
+            "content": "The tool answered.",
+            "part": "0",
+            "tool_call_id": "call_probe_2",
+            "type": "tool_result"
+          }
+        ],
+        "role": "toolResult",
+        "text": ""
+      },
+      "written_at": 1798190106344
+    },
+    {
+      "mid": "5fdc0364",
+      "ordinal": 5,
+      "row": {
+        "live_id": "live-3aff65b8-8048-47f0-aec2-30c42ded16fb",
+        "model": "probe",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "5fdc0364",
+          "set_id": "empty-reply:5fdc0364"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "PROBE_DONE",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "PROBE_DONE"
+      },
+      "written_at": 1798190106426
+    }
+  ]
+}
