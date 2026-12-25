@@ -1,0 +1,181 @@
+name: The five packages without the full tests
+
+# Not for main. The release workflow's rehearsal runs this revision's tests beside it.
+on:
+  push:
+    branches: ['packages-only-*']
+
+permissions:
+  contents: read
+
+env:
+  THALAMUS_PUBLISH_WINDOWS: 'true'
+  THALAMUS_REQUIRES_CORE: '0.25.37'
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    # The macOS build alone takes about an hour on a hosted runner, before notarization.
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: {"include": [{"target": "darwin-arm64", "runner": "macos-latest", "triple": "aarch64-apple-darwin"}, {"target": "linux-x64", "runner": "ubuntu-24.04", "triple": "x86_64-unknown-linux-gnu"}, {"target": "linux-arm64", "runner": "ubuntu-24.04-arm", "triple": "aarch64-unknown-linux-gnu"}, {"target": "windows-x64", "runner": "windows-latest", "triple": "x86_64-pc-windows-msvc"}, {"target": "windows-arm64", "runner": "windows-11-arm", "triple": "aarch64-pc-windows-msvc"}]}
+    env:
+      RELEASE_TARGET: ${{ matrix.target }}
+      RELEASE_REVISION: 54aa941864f296dff7232518204dcf9e43aeef57
+      RELEASE_VERSION: 0.1.0
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: 54aa941864f296dff7232518204dcf9e43aeef57
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Check the native runner platform
+        run: |
+          case "$RELEASE_TARGET:$RUNNER_OS:$RUNNER_ARCH" in
+            darwin-arm64:macOS:ARM64|linux-x64:Linux:X64|linux-arm64:Linux:ARM64|windows-x64:Windows:X64|windows-arm64:Windows:ARM64) ;;
+            *) echo "::error::$RELEASE_TARGET cannot build natively on $RUNNER_OS $RUNNER_ARCH"; exit 1 ;;
+          esac
+
+      - name: Install pinned Linux release tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binutils zstd
+          venv="$RUNNER_TEMP/release-venv"
+          python -m venv "$venv"
+          "$venv/bin/python" -m pip install 'cargo-zigbuild==0.23.4' 'ziglang==0.16.0'
+          tools="$RUNNER_TEMP/release-tools"
+          mkdir -p "$tools"
+          # Put the pinned Zig ahead of any Zig already on the runner.
+          ln -s "$venv/bin/python-zig" "$tools/zig"
+          printf '%s\n' "$venv/bin" "$tools" >> "$GITHUB_PATH"
+
+      - name: Build and verify the shipping binary
+        id: shipping
+        run: bash scripts/release/release-build.sh
+
+      - name: Check Linux glibc floor
+        if: runner.os == 'Linux'
+        env:
+          RELEASE_BUILD_DIR: ${{ steps.shipping.outputs.directory }}
+        run: bash scripts/release/check-glibc.sh "$RELEASE_BUILD_DIR"
+
+      # The same manifest, target, glibc floor and linker as release-build.sh. The Wasm
+      # module in the host files holds only libraries the program links too, so they are
+      # listed.
+      - name: Write the third-party notices
+        uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0
+        with:
+          manifest-paths: crates/thalamus-harness-module/Cargo.toml
+          target: ${{ matrix.triple }}${{ runner.os == 'Linux' && '.2.28' || '' }}
+          linker: ${{ runner.os == 'Linux' && 'zig' || '' }}
+          no-default-features: 'true'
+          program-name: Third-Party Harnesses
+          output: target/THIRD-PARTY-NOTICES.md
+
+      - name: Import Developer ID certificate
+        if: runner.os == 'macOS'
+        env:
+          DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64: ${{ secrets.DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64 }}
+          DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD }}
+        run: |
+          : "${DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64:?missing Developer ID certificate}"
+          : "${DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD:?missing Developer ID certificate password}"
+          umask 077
+          keychain="$RUNNER_TEMP/developer-id.keychain-db"
+          password=$(python -c 'import secrets; print(secrets.token_urlsafe(32))')
+          export CERTIFICATE_PATH="$RUNNER_TEMP/developer-id.p12"
+          python -c 'import base64,os; open(os.environ["CERTIFICATE_PATH"], "wb").write(base64.b64decode(os.environ["DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64"]))'
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$CERTIFICATE_PATH" -k "$keychain" -P "$DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD" -A
+          security list-keychain -d user -s "$keychain"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
+          rm -f "$CERTIFICATE_PATH"
+
+      - name: Write the App Store Connect key
+        if: runner.os == 'macOS'
+        env:
+          APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
+        run: |
+          : "${APP_STORE_CONNECT_API_KEY:?missing App Store Connect API key}"
+          umask 077
+          printf '%s' "$APP_STORE_CONNECT_API_KEY" > "$RUNNER_TEMP/notary-key.p8"
+          unset APP_STORE_CONNECT_API_KEY
+
+      - name: Build, sign and notarize the macOS app
+        if: runner.os == 'macOS'
+        id: macos-app
+        uses: cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0
+        with:
+          mode: build
+          module-id: thalamus-harness
+          program: ${{ steps.shipping.outputs.directory }}/ck-thalamus-harness
+          version: 0.1.0
+          notices: target/THIRD-PARTY-NOTICES.md
+          output: target/release-assets
+          api-key-path: ${{ runner.temp }}/notary-key.p8
+          api-key-id: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          api-issuer-id: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+
+      - name: Check the signed and notarized macOS ZIP
+        if: runner.os == 'macOS'
+        uses: cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0
+        with:
+          mode: check
+          module-id: thalamus-harness
+          archive: ${{ steps.macos-app.outputs.archive }}
+          version: 0.1.0
+          notices: target/THIRD-PARTY-NOTICES.md
+          team-id: 5R5846NBPW
+
+      - name: Remove signing credentials
+        if: always() && runner.os == 'macOS'
+        run: |
+          rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/notary-key.p8"
+          keychain="$RUNNER_TEMP/developer-id.keychain-db"
+          if [[ -f "$keychain" ]]; then
+            security delete-keychain "$keychain"
+          fi
+
+      - name: Package the native archive
+        if: runner.os != 'macOS'
+        env:
+          RELEASE_BUILD_DIR: ${{ steps.shipping.outputs.directory }}
+        run: python scripts/release/assets.py pack "$RELEASE_BUILD_DIR" target/release-assets "$RELEASE_TARGET" "$RELEASE_REVISION" target/THIRD-PARTY-NOTICES.md
+
+      - name: Check the third-party notices in the ZIP
+        uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0
+        with:
+          mode: check
+          manifest-paths: crates/thalamus-harness-module/Cargo.toml
+          target: ${{ matrix.triple }}${{ runner.os == 'Linux' && '.2.28' || '' }}
+          linker: ${{ runner.os == 'Linux' && 'zig' || '' }}
+          no-default-features: 'true'
+          program-name: Third-Party Harnesses
+          archive: target/release-assets/ck-thalamus-harness-${{ matrix.target }}.zip
+
+      - name: Verify the extracted binary and host files, then checksum the ZIP
+        run: python scripts/release/assets.py verify-target target/release-assets "$RELEASE_TARGET" "$RELEASE_VERSION" "$RELEASE_REVISION"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.target }}
+          path: |
+            target/release-assets/ck-thalamus-harness-${{ matrix.target }}.zip
+            target/release-assets/ck-thalamus-harness-${{ matrix.target }}.zip.sha256
+          if-no-files-found: error
