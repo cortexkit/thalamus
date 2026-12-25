@@ -54,7 +54,11 @@ impl Rig {
             if let Some(receipt) = receipts.iter().find(|receipt| {
                 receipt.request.text == text && receipt.state != ReceiptState::Accepted
             }) {
-                return crate::claude_code::host::delivery_uuid(&receipt.request.delivery_id);
+                let uuid = crate::claude_code::host::delivery_uuid(&receipt.request.delivery_id);
+                // The receipt moves on a moment before the host knows the prompt, and what
+                // the played process says of a prompt that the host doesn't know is lost.
+                self.handover_finished().await;
+                return uuid;
             }
             assert!(
                 tokio::time::Instant::now() < deadline,

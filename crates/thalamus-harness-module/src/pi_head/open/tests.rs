@@ -506,6 +506,16 @@ fn fixture_with(
 ) -> Fixture {
     fixture_in(tempfile::tempdir().unwrap(), serve)
 }
+/// [`fixture`], on the store that `dir` holds as `store.db`.
+#[cfg(any(unix, windows))]
+pub(crate) fn fixture_on(dir: tempfile::TempDir) -> Fixture {
+    fixture_in(dir, |handle| Arc::new(handle))
+}
+/// The folder of `f`'s store.
+#[cfg(any(unix, windows))]
+pub(crate) fn store_folder(f: &Fixture) -> &std::path::Path {
+    f._dir.path()
+}
 /// [`fixture_with`], on the store `dir` holds as `store.db`, made there if it isn't yet.
 fn fixture_in(
     dir: tempfile::TempDir,

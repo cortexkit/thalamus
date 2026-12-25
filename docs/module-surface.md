@@ -22,7 +22,9 @@ successful reply is `{"result": ...}`; a refusal is an error frame whose body is
 | `ck-thalamus-harness doctor manifest` | Print the diagnostics manifest used by `ck doctor`. |
 | `ck-thalamus-harness model-facts render --catalog <dir> --base <file> --out <dir> [--diff]` | Render the [model facts and OpenCode model list](model-facts.md) from saved catalog replies, without starting hosts or contacting Fusiform. |
 | `ck-thalamus-harness --help`, `-h` | Print usage and exit. |
-| `ck-thalamus-harness restore-install <restored-db> [--into <dir>] [--from-backup or --rollback-snapshot]` | Place a restored copy over the stopped module's store. Use `--from-backup` for an Engram restore or `--rollback-snapshot` for a local rollback copy. One is required when the copy contains sessions marked `backup: false`. See [the module README](../crates/thalamus-harness-module/README.md#operator-placing-a-restored-store). |
+| `ck-thalamus-harness restore <folder> [--check] [--json] [--replace] [--into <dir>]` | Take the backup that Engram restored to `<folder>` into use, with the module stopped: the store, the removals journal, the closed messages and the payer store, all of them or none. Also on a computer whose module has made an empty store of its own. If that store has chats, the command refuses with `live-store-has-chats`; with `--replace` they are set aside in an undo folder and are gone from this computer until `--undo`. `--check` only says whether it would work, how many chats come back and how many are here. `--json` prints the answer as one object on the last line. Afterwards nothing that waited or ran in the backup runs a second time. See [the module README](../crates/thalamus-harness-module/README.md#a-whole-backup). |
+| `ck-thalamus-harness restore --undo <undo folder> [--json] [--into <dir>]` | Put the files of an undo folder back in place, with the module stopped. What is there now moves to an undo folder of its own. |
+| `ck-thalamus-harness restore-install <restored-db> [--into <dir>] [--from-backup or --rollback-snapshot]` | Place one restored store file over the stopped module's store. For a whole backup use `restore`. Use `--from-backup` for a file from an Engram restore or `--rollback-snapshot` for a local rollback copy. One is required when the copy contains sessions marked `backup: false`. See [the module README](../crates/thalamus-harness-module/README.md#operator-placing-a-restored-store). |
 | `ck-thalamus-harness session-rows --holder <holder-record> --session <id> [--head]` | Refused: holder secrets live in the module's private vault space, which an offline command cannot read. Use the saved-rows source with rows from a private copy of the server's store instead. |
 | `ck-thalamus-harness session-rows --harness pi --file <journal> --session <id> [--head]` | Read a Pi session journal, read-only, and print its active branch as JSON lines `{"mid", "entry", "pi"}`. With `--head`, print the newest entry and the branch's latest model with its provider rules; a journal holds no context window. |
 | `ck-thalamus-harness session-rows --rows <rows.jsonl> [--head --holder <holder-record> --model <provider>/<id> --directory <folder>]` | Read a moved OpenCode 2 session's input JSONL one row at a time, oldest first. Validate and collect all projected rows before printing; no server is contacted. The `--head` mode is refused too: its live model-limits lookup needs the holder's vault-only secret. |
@@ -199,7 +201,7 @@ written:
 
 | Code | Meaning |
 |---|---|
-| `session_restoring` | It is being brought back, or waits. Repeat the call after `detail.retry_after_ms`. The message is written for the person: "This chat is being brought back from the backup." |
+| `session_restoring` | It is being brought back, or waits. Repeat the call after `detail.retry_after_ms`. The message is written for the person, and `detail.reason` names the state: `restoring` ("This chat is being brought back from the backup."), `needs_folder` ("This chat comes back once its folder is chosen on this computer. It was <old folder>."; `detail.folder` holds the old folder) or `failing` ("This chat couldn't be brought back from the backup yet. CortexKit keeps trying."). |
 | `session_held_elsewhere` | It is in use on another computer, which the message names if it is known. It isn't brought back here while that is so. |
 | `session_not_backed_up` | Its data are missing and the backup doesn't hold them. It isn't tried again. |
 
@@ -212,7 +214,38 @@ as another computer. An Engram without this operation is asked with an empty wri
 offset that no stream has. That finds a chat that this computer handed over, but on a
 computer that never held the chat it can't tell that the chat is in use elsewhere.
 
-The work for one session is that of `agent_streams.restore` below. An OpenCode 2 stream goes
+A restored store can come from a computer whose user had other folders, so a session gets this
+computer's places before anything of it is downloaded. The folder it works in is the first of
+these that is a directory here:
+
+1. the `workdir` of its scope, as `scope.describe` gives it for the live epoch, whatever epoch
+   the session was recorded under;
+2. for an agent's chat, the one approved, bound folder of the agent's project;
+3. the recorded folder.
+
+Without any of them the session waits (`needs_folder`), and nothing is downloaded or written. It
+is looked at again every minute, when somebody calls it, and when an agent comes to this
+computer. Where the harness data belong is chosen by the harness's host, as for a session that a
+move brings: a place in the module's own data folder, and for OpenCode 2 the server with the same
+part (agents' chats or all others). A place that holds something else is refused by name
+(`receiver_journal_path_taken`). The session's record, the locator of its data and the receipt of
+an earlier move are changed in one transaction before the data are written. A session whose data
+were lost on its own computer keeps every one of them.
+
+The data can be newer than the restored store, so the messages beyond it are taken in before the
+session answers again. No harness process is started for that, except OpenCode 2's server. They
+get their numbers as any message does and belong to no run, and none of their calls is made
+again. A session whose messages can't be taken in stays on the list
+(`session_intake_failed`). Then the session is declared to the billing lists, which are in no
+backup. It gets no limit for the restore, because the reader knows a reply that it counted by the
+reply's id. The limit that an earlier move set (`imported_through_bytes`,
+`imported_through_seq`) is set again behind the same reply. In the payer store every row counts
+as written at the moment of the restore, so only a read from after that lets rows be deleted.
+
+The record of a session that was over when the backup was made keeps the old computer's paths.
+Its clean-up deletes nothing outside the module's data folder and doesn't wait for it.
+
+The data themselves are written as `agent_streams.restore` below does it. An OpenCode 2 stream goes
 only to a server that isn't older than the newest version that wrote it
 (`agent_stream_host_version_differs`). After the import every message must be readable in the
 server's database, otherwise the import is taken back (`agent_stream_import_incomplete`). A
@@ -220,7 +253,8 @@ stream that gives nothing is refused (`agent_stream_empty`), never rebuilt as an
 While Engram, the network or a server is away the module waits. After any other failure it
 tries again after a minute, and the pause doubles up to six hours. Health has the component
 `chats_from_backup`: its reason names the sessions that failed, and `chats` counts those that
-wait and names those that are in use elsewhere or not backed up.
+wait and those without a folder (`needs_folder`, which is no fault), and names those that are in
+use elsewhere or not backed up.
 
 ### 2.1 Configuration
 
@@ -492,7 +526,7 @@ The store's folder, which the daemon's storage descriptor names; by default
 |---|---|
 | `store.db` | The store, at the path the daemon's descriptor names. |
 | `store.high-water`, `removals/` | Restore detection and the removals journal; see [data model](data-model.md). |
-| `closed-history/` | The encrypted old messages of chats that changed their harness, copied after `store.db` into every backup, all but its `leases/`, which belong to this computer. `restore-install --from-backup` places it together with the store. A backup of an older version doesn't have it: the store is placed alone, and a chat whose sealed part is missing refuses those messages with `sealed_part_unreadable`. The key is in the vault and comes back with the vault's own backup. |
+| `closed-history/` | The encrypted old messages of chats that changed their harness, copied after `store.db` into every backup, all but its `leases/`, which belong to this computer. `restore` and `restore-install --from-backup` place it together with the store. A backup of an older version doesn't have it: the store is placed alone, and a chat whose sealed part is missing refuses those messages with `sealed_part_unreadable`. The key is in the vault and comes back with the vault's own backup. |
 | `engram-catalog.json` | What Engram backs up: `store.db`, `payer/payer.db`, `removals/` and `closed-history/`. |
 | `harness-sign-ins.json` | For `ck doctor`: whether the vault holds a login that Claude Code, Antigravity or OpenCode would run on; see [data model](data-model.md#7-which-programs-the-sign-ins-need). |
 | `login-path.json` | The folders of the `PATH` that the person has in their terminal; see [programs that only the terminal finds](#programs-that-only-the-persons-terminal-finds). |
