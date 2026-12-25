@@ -64,6 +64,8 @@ fn seed(tx: &Transaction<'_>, harness: &str) -> String {
                         "form":"turn_system","route":"anthropic","at_ms":5}]}
         }),
     );
+    tx.execute("INSERT INTO harness_runner_run VALUES (?1,'old-run',1,?2,'{\"state\":\"completed\"}')",
+        params![reference,json!({"rich_ui":{"dialect":"1.0","catalog_digest":"c".repeat(64)},"unportable":"RUN_EXECUTION_SECRET"}).to_string()]).unwrap();
     for sql in [
         "INSERT INTO harness_runner_lineage(session_ref,lineage,entry_count,host_count,last_mid) VALUES (?1,'source-line',4,2,'reply')",
         "INSERT INTO harness_runner_window VALUES (?1,'source-line',2,0,NULL,2)",
@@ -140,8 +142,6 @@ fn seed(tx: &Transaction<'_>, harness: &str) -> String {
         ],
     )
     .unwrap();
-    tx.execute("INSERT INTO harness_runner_run VALUES (?1,'old-run',1,?2,'{\"state\":\"completed\"}')",
-        params![reference,json!({"rich_ui":{"dialect":"1.0","catalog_digest":"c".repeat(64)},"unportable":"RUN_EXECUTION_SECRET"}).to_string()]).unwrap();
     reference
 }
 
