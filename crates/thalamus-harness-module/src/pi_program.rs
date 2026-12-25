@@ -356,9 +356,12 @@ impl PersonsPi {
             .as_ref()
             .filter(|last| sets.is_empty() && self.folder().join(&last.sign_ins).is_dir());
         if sets.is_empty() && kept.is_none() {
-            return Err(NotStarted::Unanswered(
-                "Pi's sign-ins can't be fetched: CortexKit has no current version list that names them. Check the network and try again.".into(),
-            ));
+            let why = if self.reader.has_list() {
+                "CortexKit's list of tested versions names no sign-ins for Pi yet, so chats can't run on it. Try again later."
+            } else {
+                "Pi's sign-ins can't be fetched: CortexKit has no current list of tested versions. Check the network and try again."
+            };
+            return Err(NotStarted::Unanswered(why.into()));
         }
         let missing = match (&kept, sets.first()) {
             (None, Some(set)) if !self.folder().join(&set.name).is_dir() => Some(set.bytes()),

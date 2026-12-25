@@ -15,6 +15,8 @@ use crate::harness_ops::{INSTALL, REMOVE, STATUS};
 const POLL: Duration = Duration::from_secs(1);
 /// How long the module may stay silent during an install before the command gives up on it.
 const SILENCE: Duration = Duration::from_secs(30);
+/// When a command without a terminal says that it waits for a confirmation.
+const PATIENCE: Duration = Duration::from_secs(3);
 
 /// The members of a status row that this command reads. The samples in
 /// `test-vectors/thalamus-harness-install-v1.3` show whole ones.
@@ -39,6 +41,8 @@ pub(super) struct Screen<'a> {
     /// `out` is a terminal, where a line can be written over.
     pub terminal: bool,
     pub json: bool,
+    /// Nobody types here: the command has no terminal to read from.
+    pub unattended: bool,
 }
 
 impl Screen<'_> {
@@ -89,6 +93,26 @@ fn of(rows: Vec<Row>, harness: &str) -> Result<Row, Failed> {
         .ok_or(Failed::Lost)
 }
 
+/// Ask for something that the person has to confirm, and wait for the answer. In a terminal the
+/// daemon asks there, so nothing may be written meanwhile. Without one the question comes up
+/// elsewhere, or nowhere, and a silent command would look stuck.
+async fn confirmed(
+    service: &dyn Service,
+    method: &str,
+    params: Value,
+    screen: &mut Screen<'_>,
+) -> Result<Value, Failed> {
+    let mut answer = pin!(service.call(method, params));
+    if screen.unattended {
+        tokio::select! {
+            biased;
+            answer = &mut answer => return answer,
+            () = tokio::time::sleep(PATIENCE) => screen.problem(texts::WAITS_FOR_CONFIRMATION),
+        }
+    }
+    answer.await
+}
+
 pub(super) async fn status(service: &dyn Service, screen: &mut Screen<'_>) -> i32 {
     let rows = match service.call(STATUS, json!({})).await {
         Ok(reply) => {
@@ -119,7 +143,8 @@ pub(super) async fn install<F: Future<Output = ()>>(
     interrupt: impl FnOnce() -> F,
 ) -> i32 {
     let asked = Asked::Install(harness);
-    let first = match service.call(INSTALL, json!({"harness": harness})).await {
+    let params = json!({"harness": harness});
+    let first = match confirmed(service, INSTALL, params, screen).await {
         Ok(reply) => {
             screen.reply(&reply);
             row(&reply)
@@ -241,7 +266,8 @@ pub(super) async fn remove(service: &dyn Service, harness: &str, screen: &mut Sc
             Err(why) => return screen.failed(asked, &why),
         }
     }
-    let after = match service.call(REMOVE, json!({"harness": harness})).await {
+    let params = json!({"harness": harness});
+    let after = match confirmed(service, REMOVE, params, screen).await {
         Ok(reply) => {
             screen.reply(&reply);
             row(&reply)

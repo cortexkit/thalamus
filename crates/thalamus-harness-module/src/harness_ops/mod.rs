@@ -406,6 +406,11 @@ impl StatusReader {
         self.listed_pi_sign_ins()
     }
 
+    /// Whether this computer holds a list of tested versions that still counts.
+    pub(crate) fn has_list(&self) -> bool {
+        self.snapshot().0.is_some()
+    }
+
     fn listed_pi_sign_ins(&self) -> Vec<SignInSet> {
         let (document, now) = self.snapshot();
         document

@@ -1,0 +1,45 @@
+name: A few tests
+
+# Not for main.
+on:
+  push:
+    branches: ['few-*']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_TERM_COLOR: never
+
+jobs:
+  list:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - name: The texts, who may sign, and the stop
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq bubblewrap >/dev/null || true
+          bash probes/claude-code-linux/fetch.sh $RUNNER_TEMP/claude >/dev/null
+          export THALAMUS_CLAUDE_CODE_BIN=$RUNNER_TEMP/claude/claude
+          cargo test --locked -p thalamus-harness-module --features test-support --lib -- harness_command pi_program harness_versions harness_ops harness_install
+          mkdir -p target/stopped-v2; export THALAMUS_STOPPED_REPLY_SAMPLES=$PWD/target/stopped-v2
+          cargo test --locked -p thalamus-harness-module --features test-support --lib -- --ignored --nocapture right_after_a_stop
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: stopped-v2, path: target/stopped-v2 }
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: clippy, targets: x86_64-pc-windows-gnu }
+      - run: cargo clippy --locked -p thalamus-harness-module --all-targets --features test-support -- -D warnings
