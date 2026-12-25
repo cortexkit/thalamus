@@ -1034,6 +1034,37 @@ async fn a_restore_on_the_computer_that_wrote_the_archive_reopens_its_closed_cop
         .await
         .unwrap();
     assert_eq!(imported["items"][0]["endOffset"], end);
+    // The computer lost power while the chat was away. The start after it put off the repair of
+    // the closed copy, and the mark keeps every chat that has it from moving.
+    let marked = |count: i64| {
+        let sql = "SELECT COUNT(*) FROM high_water_affected WHERE owner='runner' AND subject=?1";
+        let found: i64 = f
+            .store
+            .with_read(|conn| conn.query_row(sql, [key], |row| row.get(0)))
+            .unwrap();
+        assert_eq!(found, count);
+        assert_eq!(f.runner.restore_waits(key), count == 1);
+    };
+    f.store
+        .with_conn_fenced(|tx| {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS high_water_affected (owner TEXT NOT NULL,
+                 subject TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY(owner,subject))",
+            )?;
+            tx.execute(
+                "INSERT INTO high_water_affected VALUES ('runner',?1,6)",
+                [key],
+            )
+        })
+        .unwrap();
+    let lost = crate::high_water::runner_state::LostSession {
+        session: key.to_owned(),
+        generation: 6,
+        tag_floor: 0,
+        notice_seq_floor: 0,
+    };
+    f.runner.restore_lost(&lost).unwrap();
+    marked(1);
     assert_eq!(
         f.runner
             .agent_data(step("activate", Some(CUT)))
@@ -1057,6 +1088,7 @@ async fn a_restore_on_the_computer_that_wrote_the_archive_reopens_its_closed_cop
     };
     assert_eq!(status(&restore).await.unwrap(), json!({"step":"activated"}));
     assert_eq!(status(CUT).await.unwrap(), json!({"step":"released"}));
+    marked(0);
     assert!(!f
         .store
         .with_read(|conn| cuts::is_closed(conn, key))

@@ -804,6 +804,7 @@ impl Receiver {
                     rejected = Some(snapshot_error(error));
                     return Err(rusqlite::Error::InvalidQuery);
                 }
+                crate::high_water::runner_state::forget_lost(tx, key)?;
                 drop(bytes);
                 match (mode, seed) {
                     (Some(Return::Reopen), None) => handoff::reuse_exact(tx, key, pending)?,

@@ -147,6 +147,7 @@ impl Runner {
         if let Some(compaction) = self.compaction() {
             compaction.sessions.returned(key);
         }
+        self.restore_pending.lock().unwrap().remove(key);
         self.wake.notify_one();
         self.stream_discard_watch_wake.notify_one();
     }
