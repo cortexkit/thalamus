@@ -211,6 +211,18 @@ fn files_under(folder: &std::path::Path) -> Vec<std::path::PathBuf> {
     found
 }
 
+#[cfg(windows)]
+fn folders_under(folder: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = vec![folder.to_path_buf()];
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(folders_under(&path));
+        }
+    }
+    found
+}
+
 /// A log grows in place, so a backup can copy half of its last record.
 #[tokio::test]
 async fn half_a_record_at_the_end_of_a_copied_log_harms_no_part() {
@@ -250,7 +262,14 @@ async fn a_copied_head_newer_than_the_copied_files_gives_way_to_the_one_before()
     for file in listed {
         let to = copied.join(file.strip_prefix(&root).unwrap());
         std::fs::create_dir_all(to.parent().unwrap()).unwrap();
-        std::fs::copy(&file, to).unwrap();
+        std::fs::copy(&file, &to).unwrap();
+        // As the restore command does it: on Windows a copy is readable by administrators.
+        #[cfg(windows)]
+        broca_owner_only::repair(&to).unwrap();
+    }
+    #[cfg(windows)]
+    for folder in folders_under(copy.path()) {
+        broca_owner_only::repair(folder).unwrap();
     }
     let keys = no_keys();
     add_key(&keys, 1, &KEY, true);
