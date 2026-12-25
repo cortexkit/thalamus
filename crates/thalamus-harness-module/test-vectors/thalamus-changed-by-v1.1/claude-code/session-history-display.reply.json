@@ -1,6 +1,6 @@
 {
   "history_version": 0,
-  "incarnation": "inc_5d5b0d7098d1498fac1be2f591af627d",
+  "incarnation": "inc_fbb37690c2be4a2cb1c97f14a027222d",
   "messages": [
     {
       "mid": "e44b85b41b1f4f88d61b227f2921213d5dc33443cc0a0382143a30fc3ca5bde8",
@@ -20,7 +20,7 @@
         "sender": "prefrontal-core",
         "text": "[[script:hooked-call]] Please echo the sample text. The key is [taken-out-by-key-guard]."
       },
-      "written_at": 1798163490073
+      "written_at": 1798190108640
     },
     {
       "mid": "d43ab0e0b8ec9db790a6459cb2f4bc4ffce02825ca05063162023be60912ced9",
@@ -30,7 +30,7 @@
         "role": "system",
         "text": ""
       },
-      "written_at": 1798163490073
+      "written_at": 1798190108640
     },
     {
       "mid": "msg_standin_0001",
@@ -53,11 +53,11 @@
           {
             "arguments": "{\"text\":\"sample text\"}",
             "call_key": "msg_standin_0001/toolu_standin_0001_0",
-            "finished_at": 1798163490272,
+            "finished_at": 1798190108800,
             "name": "echo",
             "part": "1",
             "schema_pin": "tp1:echo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
-            "started_at": 1798163490269,
+            "started_at": 1798190108799,
             "tool_call_id": "toolu_standin_0001_0",
             "type": "tool_call"
           }
@@ -65,7 +65,7 @@
         "role": "assistant",
         "text": "Calling echo"
       },
-      "written_at": 1798163490289
+      "written_at": 1798190108819
     },
     {
       "mid": "90b271220979026fd76172dd832200a2de4eef8f023e50ab2646a78ba3f262fb",
@@ -82,7 +82,7 @@
         "role": "user",
         "text": ""
       },
-      "written_at": 1798163490346
+      "written_at": 1798190108866
     },
     {
       "mid": "msg_standin_0002",
@@ -106,7 +106,7 @@
         "role": "assistant",
         "text": "Done."
       },
-      "written_at": 1798163490346
+      "written_at": 1798190108866
     }
   ]
 }

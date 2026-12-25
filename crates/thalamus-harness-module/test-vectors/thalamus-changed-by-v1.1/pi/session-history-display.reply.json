@@ -1,9 +1,9 @@
 {
   "history_version": 0,
-  "incarnation": "inc_097913f9be4e44cc855f45d7966b50d3",
+  "incarnation": "inc_7bb83b93b9fa4208a9b4083b81eee6ab",
   "messages": [
     {
-      "mid": "83a9b585",
+      "mid": "1c6f415f",
       "ordinal": 1,
       "row": {
         "parts": [
@@ -16,10 +16,10 @@
         "role": "system",
         "text": ""
       },
-      "written_at": 1798163493813
+      "written_at": 1798190106172
     },
     {
-      "mid": "0294a7f4",
+      "mid": "175a8270",
       "ordinal": 2,
       "row": {
         "changed_by": [
@@ -36,30 +36,30 @@
         "sender": "prefrontal-core",
         "text": "TOOL_TURN Please run the sample command. The key is [taken-out-by-key-guard]."
       },
-      "written_at": 1798163493814
+      "written_at": 1798190106175
     },
     {
-      "mid": "68572c36",
+      "mid": "8eb6f132",
       "ordinal": 3,
       "row": {
-        "live_id": "live-15152cd7-d0ef-4cb4-b2e2-ae60ab9d5e7f",
+        "live_id": "live-f93309a9-6555-407c-a8c6-fd34dd6ea022",
         "model": "probe",
         "output_refs": {
           "count": 0,
           "dialect": "rich-ui/1",
           "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
-          "mid": "68572c36",
-          "set_id": "empty-reply:68572c36"
+          "mid": "8eb6f132",
+          "set_id": "empty-reply:8eb6f132"
         },
         "parts": [
           {
             "arguments": "{\"command\":\"printf PROBE_TOOL\"}",
-            "call_key": "send-started-pi/68572c36/call_probe_2",
-            "finished_at": 1798163494018,
+            "call_key": "send-started-pi/8eb6f132/call_probe_2",
+            "finished_at": 1798190106338,
             "name": "bash",
             "part": "0",
             "schema_pin": "tp1:bash:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
-            "started_at": 1798163494016,
+            "started_at": 1798190106334,
             "tool_call_id": "call_probe_2",
             "type": "tool_call"
           }
@@ -67,10 +67,10 @@
         "role": "assistant",
         "text": ""
       },
-      "written_at": 1798163493991
+      "written_at": 1798190106316
     },
     {
-      "mid": "c187ad76",
+      "mid": "ab0061b2",
       "ordinal": 4,
       "row": {
         "parts": [
@@ -84,20 +84,20 @@
         "role": "toolResult",
         "text": ""
       },
-      "written_at": 1798163494025
+      "written_at": 1798190106344
     },
     {
-      "mid": "82910ad3",
+      "mid": "5fdc0364",
       "ordinal": 5,
       "row": {
-        "live_id": "live-432548a3-63ae-4762-9d10-43e158c60957",
+        "live_id": "live-3aff65b8-8048-47f0-aec2-30c42ded16fb",
         "model": "probe",
         "output_refs": {
           "count": 0,
           "dialect": "rich-ui/1",
           "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
-          "mid": "82910ad3",
-          "set_id": "empty-reply:82910ad3"
+          "mid": "5fdc0364",
+          "set_id": "empty-reply:5fdc0364"
         },
         "parts": [
           {
@@ -109,7 +109,7 @@
         "role": "assistant",
         "text": "PROBE_DONE"
       },
-      "written_at": 1798163494164
+      "written_at": 1798190106426
     }
   ]
 }

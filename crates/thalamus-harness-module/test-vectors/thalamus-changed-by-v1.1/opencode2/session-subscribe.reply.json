@@ -5,7 +5,6 @@
       "sub_index": 0,
       "wal_seq": 1
     },
-    "event": null,
     "kind": "control",
     "lineage_id": "lin_eca223abfed38c2bb259c512",
     "runner_event": "admitted",
@@ -18,7 +17,6 @@
       "wal_seq": 1
     },
     "delivery": "queue",
-    "event": null,
     "kind": "control",
     "run_id": "run_c2bcf380f276106f87be0bc0",
     "runner_event": "send_accepted",
@@ -35,7 +33,7 @@
       "changed_by": [
         "key-guard"
       ],
-      "mid": "msg_2aae57593001V3YnpT0mZY4wPL",
+      "mid": "msg_2ac7b9b8f001oaV7JqV44h3XLq",
       "type": "message_started"
     },
     "kind": "control",
@@ -51,11 +49,11 @@
       "changed_by": [
         "key-guard"
       ],
-      "mid": "msg_2aae57593001V3YnpT0mZY4wPL",
+      "mid": "msg_2ac7b9b8f001oaV7JqV44h3XLq",
       "type": "message_finished"
     },
     "kind": "control",
-    "mid": "msg_2aae57593001V3YnpT0mZY4wPL",
+    "mid": "msg_2ac7b9b8f001oaV7JqV44h3XLq",
     "ordinal": 1,
     "role": "user",
     "runner_event": "message",
@@ -68,7 +66,6 @@
       "sub_index": 0,
       "wal_seq": 3
     },
-    "event": null,
     "kind": "control",
     "ref": "run_c2bcf380f276106f87be0bc0",
     "runner_event": "delivered",
@@ -97,7 +94,7 @@
       "wal_seq": 4
     },
     "event": {
-      "mid": "msg_2aae57603001Csd6vKf8jlrEOn",
+      "mid": "msg_2ac7b9bca001NSox86FzA3dowa",
       "type": "message_started"
     },
     "kind": "control",
@@ -112,11 +109,11 @@
     "event": {
       "arguments": "{\"command\":\"printf EACH_TOOL\",\"description\":\"Print a probe marker\"}",
       "arguments_truncated": false,
-      "call_key": "msg_2aae57603001Csd6vKf8jlrEOn/call_each",
-      "mid": "msg_2aae57603001Csd6vKf8jlrEOn",
+      "call_key": "msg_2ac7b9bca001NSox86FzA3dowa/call_each",
+      "mid": "msg_2ac7b9bca001NSox86FzA3dowa",
       "name": "bash",
       "schema_pin": "tp1:bash:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
-      "started_at": 1798163494556,
+      "started_at": 1798190111782,
       "tool_call_id": "call_each",
       "type": "tool_started"
     },
@@ -130,9 +127,9 @@
       "wal_seq": 6
     },
     "event": {
-      "call_key": "msg_2aae57603001Csd6vKf8jlrEOn/call_each",
-      "finished_at": 1798163494586,
-      "mid": "msg_2aae57603001Csd6vKf8jlrEOn",
+      "call_key": "msg_2ac7b9bca001NSox86FzA3dowa/call_each",
+      "finished_at": 1798190111803,
+      "mid": "msg_2ac7b9bca001NSox86FzA3dowa",
       "outcome": "ok",
       "output_bytes": 18,
       "schema_pin": "tp1:bash:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
@@ -149,7 +146,7 @@
       "wal_seq": 7
     },
     "event": {
-      "mid": "msg_2aae576cd001ZHsCQbYbQC2ZMr",
+      "mid": "msg_2ac7b9c4c001LP4vXmUOeNnXSd",
       "type": "message_started"
     },
     "kind": "control",
@@ -162,11 +159,11 @@
       "wal_seq": 8
     },
     "event": {
-      "mid": "msg_2aae57603001Csd6vKf8jlrEOn",
+      "mid": "msg_2ac7b9bca001NSox86FzA3dowa",
       "type": "message_finished"
     },
     "kind": "control",
-    "mid": "msg_2aae57603001Csd6vKf8jlrEOn",
+    "mid": "msg_2ac7b9bca001NSox86FzA3dowa",
     "ordinal": 2,
     "role": "assistant",
     "runner_event": "message",
@@ -179,11 +176,11 @@
       "wal_seq": 8
     },
     "event": {
-      "mid": "msg_2aae576cd001ZHsCQbYbQC2ZMr",
+      "mid": "msg_2ac7b9c4c001LP4vXmUOeNnXSd",
       "type": "message_finished"
     },
     "kind": "control",
-    "mid": "msg_2aae576cd001ZHsCQbYbQC2ZMr",
+    "mid": "msg_2ac7b9c4c001LP4vXmUOeNnXSd",
     "ordinal": 3,
     "role": "assistant",
     "runner_event": "message",

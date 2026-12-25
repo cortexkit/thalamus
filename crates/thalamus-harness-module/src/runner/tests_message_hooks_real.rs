@@ -18,7 +18,7 @@ const SECRET: &str = "no-Q7vWz2LrT9xKc4NmB8yHd3FgJ6pRs5aUeXo1ViGwDtMhZqCnYbKf";
 const HIDDEN: &str = "[taken-out-by-key-guard]";
 const GUARD: &str = "key-guard";
 const READER: &str = "reader";
-const README: &str = include_str!("../../test-vectors/thalamus-changed-by-v1/README.md");
+const README: &str = include_str!("../../test-vectors/thalamus-changed-by-v1.1/README.md");
 
 /// The folder of the module's log ([`log_to_a_file`]). A failed test shows the log's end.
 pub(crate) struct Log(tempfile::TempDir);

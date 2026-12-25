@@ -33,5 +33,8 @@ them again, name the hosts as for the other real-host tests, set `THALAMUS_RECOR
 an empty folder and run those four. Each writes a folder of its own with a copy of this README and
 its own checksums; keep one of each. The recording machine's folders stand as `/recording/…`.
 
+New against v1, which was never in a release: a live frame without an event leaves `event` out, as in
+every other chat. In v1 it was `null`.
+
 `SHA256SUMS` covers every other file here. This folder doesn't change once published. A later
 recording belongs in a new folder.

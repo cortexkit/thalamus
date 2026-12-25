@@ -5,9 +5,8 @@
       "sub_index": 0,
       "wal_seq": 1
     },
-    "event": null,
     "kind": "control",
-    "lineage_id": "lin_7c71ac56e722ac5106140903",
+    "lineage_id": "lin_d3762822bd596453dd698a80",
     "runner_event": "admitted",
     "seq": 1
   },
@@ -18,9 +17,8 @@
       "wal_seq": 1
     },
     "delivery": "",
-    "event": null,
     "kind": "control",
-    "run_id": "run_eec9a7a9bcef70ee15501c8a",
+    "run_id": "run_867394f35d57e1cc515648ac",
     "runner_event": "send_accepted",
     "send_id": "[\"prefrontal-core\",\"first\"]",
     "seq": 2
@@ -32,9 +30,8 @@
       "sub_index": 0,
       "wal_seq": 2
     },
-    "event": null,
     "kind": "control",
-    "ref": "run_eec9a7a9bcef70ee15501c8a",
+    "ref": "run_867394f35d57e1cc515648ac",
     "runner_event": "delivered",
     "send_id": "[\"prefrontal-core\",\"first\"]",
     "seq": 3
@@ -46,11 +43,11 @@
       "wal_seq": 2
     },
     "event": {
-      "run_id": "run_eec9a7a9bcef70ee15501c8a",
+      "run_id": "run_867394f35d57e1cc515648ac",
       "type": "run_started"
     },
     "kind": "control",
-    "run_id": "run_eec9a7a9bcef70ee15501c8a",
+    "run_id": "run_867394f35d57e1cc515648ac",
     "runner_event": "run_started",
     "seq": 4
   },
@@ -61,7 +58,7 @@
       "wal_seq": 3
     },
     "event": {
-      "mid": "83a9b585",
+      "mid": "1c6f415f",
       "type": "message_started"
     },
     "kind": "control",
@@ -74,11 +71,11 @@
       "wal_seq": 3
     },
     "event": {
-      "mid": "83a9b585",
+      "mid": "1c6f415f",
       "type": "message_finished"
     },
     "kind": "control",
-    "mid": "83a9b585",
+    "mid": "1c6f415f",
     "ordinal": 1,
     "runner_event": "message",
     "seq": 6
@@ -93,7 +90,7 @@
       "changed_by": [
         "key-guard"
       ],
-      "mid": "0294a7f4",
+      "mid": "175a8270",
       "type": "message_started"
     },
     "kind": "control",
@@ -109,11 +106,11 @@
       "changed_by": [
         "key-guard"
       ],
-      "mid": "0294a7f4",
+      "mid": "175a8270",
       "type": "message_finished"
     },
     "kind": "control",
-    "mid": "0294a7f4",
+    "mid": "175a8270",
     "ordinal": 2,
     "runner_event": "message",
     "seq": 8
@@ -125,7 +122,7 @@
       "wal_seq": 5
     },
     "event": {
-      "mid": "68572c36",
+      "mid": "8eb6f132",
       "type": "message_started"
     },
     "kind": "control",
@@ -138,11 +135,11 @@
       "wal_seq": 5
     },
     "event": {
-      "mid": "68572c36",
+      "mid": "8eb6f132",
       "type": "message_finished"
     },
     "kind": "control",
-    "mid": "68572c36",
+    "mid": "8eb6f132",
     "ordinal": 3,
     "runner_event": "message",
     "seq": 10
@@ -156,11 +153,11 @@
     "event": {
       "arguments": "{\"command\":\"printf PROBE_TOOL\"}",
       "arguments_truncated": false,
-      "call_key": "send-started-pi/68572c36/call_probe_2",
-      "mid": "68572c36",
+      "call_key": "send-started-pi/8eb6f132/call_probe_2",
+      "mid": "8eb6f132",
       "name": "bash",
       "schema_pin": "tp1:bash:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
-      "started_at": 1798163494016,
+      "started_at": 1798190106334,
       "tool_call_id": "call_probe_2",
       "type": "tool_started"
     },
@@ -174,9 +171,9 @@
       "wal_seq": 5
     },
     "event": {
-      "call_key": "send-started-pi/68572c36/call_probe_2",
-      "finished_at": 1798163494018,
-      "mid": "68572c36",
+      "call_key": "send-started-pi/8eb6f132/call_probe_2",
+      "finished_at": 1798190106338,
+      "mid": "8eb6f132",
       "outcome": "ok",
       "output_bytes": 18,
       "schema_pin": "tp1:bash:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
@@ -193,7 +190,7 @@
       "wal_seq": 6
     },
     "event": {
-      "mid": "c187ad76",
+      "mid": "ab0061b2",
       "type": "message_started"
     },
     "kind": "control",
@@ -206,11 +203,11 @@
       "wal_seq": 6
     },
     "event": {
-      "mid": "c187ad76",
+      "mid": "ab0061b2",
       "type": "message_finished"
     },
     "kind": "control",
-    "mid": "c187ad76",
+    "mid": "ab0061b2",
     "ordinal": 4,
     "runner_event": "message",
     "seq": 14
@@ -222,7 +219,7 @@
       "wal_seq": 7
     },
     "event": {
-      "mid": "82910ad3",
+      "mid": "5fdc0364",
       "type": "message_started"
     },
     "kind": "control",
@@ -235,11 +232,11 @@
       "wal_seq": 7
     },
     "event": {
-      "mid": "82910ad3",
+      "mid": "5fdc0364",
       "type": "message_finished"
     },
     "kind": "control",
-    "mid": "82910ad3",
+    "mid": "5fdc0364",
     "ordinal": 5,
     "runner_event": "message",
     "seq": 16
@@ -252,11 +249,11 @@
     },
     "event": {
       "reason": "completed",
-      "run_id": "run_eec9a7a9bcef70ee15501c8a",
+      "run_id": "run_867394f35d57e1cc515648ac",
       "type": "run_finished"
     },
     "kind": "control",
-    "run_id": "run_eec9a7a9bcef70ee15501c8a",
+    "run_id": "run_867394f35d57e1cc515648ac",
     "runner_event": "run_ended",
     "seq": 17,
     "state": "completed"

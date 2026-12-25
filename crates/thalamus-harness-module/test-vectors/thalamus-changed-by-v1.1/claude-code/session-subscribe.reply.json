@@ -5,7 +5,6 @@
       "sub_index": 0,
       "wal_seq": 1
     },
-    "event": null,
     "kind": "control",
     "lineage_id": "lin_84f10fe914c883aaf939ab54",
     "runner_event": "admitted",
@@ -18,7 +17,6 @@
       "wal_seq": 1
     },
     "delivery": "queue",
-    "event": null,
     "kind": "control",
     "run_id": "run_8905a85b1ac20fcae42aa506",
     "runner_event": "send_accepted",
@@ -98,7 +96,6 @@
       "sub_index": 0,
       "wal_seq": 3
     },
-    "event": null,
     "kind": "control",
     "ref": "run_8905a85b1ac20fcae42aa506",
     "runner_event": "delivered",
@@ -146,7 +143,7 @@
       "mid": "msg_standin_0001",
       "name": "echo",
       "schema_pin": "tp1:echo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
-      "started_at": 1798163490269,
+      "started_at": 1798190108799,
       "tool_call_id": "toolu_standin_0001_0",
       "type": "tool_started"
     },
@@ -178,7 +175,7 @@
     },
     "event": {
       "call_key": "msg_standin_0001/toolu_standin_0001_0",
-      "finished_at": 1798163490272,
+      "finished_at": 1798190108800,
       "mid": "msg_standin_0001",
       "outcome": "ok",
       "output_bytes": 18,

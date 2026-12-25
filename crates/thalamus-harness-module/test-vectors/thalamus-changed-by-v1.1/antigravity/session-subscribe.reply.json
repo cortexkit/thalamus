@@ -5,9 +5,8 @@
       "sub_index": 0,
       "wal_seq": 1
     },
-    "event": null,
     "kind": "control",
-    "lineage_id": "lin_dfac68cdfe691fb77ae3d559",
+    "lineage_id": "lin_f82771eac7c0e7b1877dae5f",
     "runner_event": "admitted",
     "seq": 1
   },
@@ -18,9 +17,8 @@
       "wal_seq": 1
     },
     "delivery": "queue",
-    "event": null,
     "kind": "control",
-    "run_id": "run_6df67c5c1bce7507768d8cd8",
+    "run_id": "run_6912c0825266b7b569e2fbdf",
     "runner_event": "send_accepted",
     "send_id": "[\"prefrontal-core\",\"first\"]",
     "seq": 2
@@ -32,9 +30,8 @@
       "sub_index": 0,
       "wal_seq": 2
     },
-    "event": null,
     "kind": "control",
-    "ref": "run_6df67c5c1bce7507768d8cd8",
+    "ref": "run_6912c0825266b7b569e2fbdf",
     "runner_event": "delivered",
     "send_id": "[\"prefrontal-core\",\"first\"]",
     "seq": 3
@@ -46,11 +43,11 @@
       "wal_seq": 2
     },
     "event": {
-      "run_id": "run_6df67c5c1bce7507768d8cd8",
+      "run_id": "run_6912c0825266b7b569e2fbdf",
       "type": "run_started"
     },
     "kind": "control",
-    "run_id": "run_6df67c5c1bce7507768d8cd8",
+    "run_id": "run_6912c0825266b7b569e2fbdf",
     "runner_event": "run_started",
     "seq": 4
   },
@@ -127,12 +124,12 @@
     "event": {
       "arguments": "{\"text\":\"sample text\",\"toolSummary\":\"Echo text\"}",
       "arguments_truncated": false,
-      "call_key": "g:6c060308-547b-4f65-b34c-0c16b08a918b/step-1/025fe109-771b-4a8b-b206-00828344b994",
+      "call_key": "g:74b87a0d-80a4-48bb-91cc-0d9ba47c40d2/step-1/ce6e5b10-81fc-470f-930d-30785077c6ff",
       "mid": "step-1",
       "name": "echo",
       "schema_pin": "tp1:echo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
-      "started_at": 1798163494339,
-      "tool_call_id": "025fe109-771b-4a8b-b206-00828344b994",
+      "started_at": 1798190107669,
+      "tool_call_id": "ce6e5b10-81fc-470f-930d-30785077c6ff",
       "type": "tool_started"
     },
     "kind": "control",
@@ -174,13 +171,13 @@
       "wal_seq": 6
     },
     "event": {
-      "call_key": "g:6c060308-547b-4f65-b34c-0c16b08a918b/step-1/025fe109-771b-4a8b-b206-00828344b994",
-      "finished_at": 1798163494340,
+      "call_key": "g:74b87a0d-80a4-48bb-91cc-0d9ba47c40d2/step-1/ce6e5b10-81fc-470f-930d-30785077c6ff",
+      "finished_at": 1798190107671,
       "mid": "step-1",
       "outcome": "ok",
       "output_bytes": 18,
       "schema_pin": "tp1:echo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
-      "tool_call_id": "025fe109-771b-4a8b-b206-00828344b994",
+      "tool_call_id": "ce6e5b10-81fc-470f-930d-30785077c6ff",
       "type": "tool_finished"
     },
     "kind": "control",
@@ -223,11 +220,11 @@
     },
     "event": {
       "reason": "completed",
-      "run_id": "run_6df67c5c1bce7507768d8cd8",
+      "run_id": "run_6912c0825266b7b569e2fbdf",
       "type": "run_finished"
     },
     "kind": "control",
-    "run_id": "run_6df67c5c1bce7507768d8cd8",
+    "run_id": "run_6912c0825266b7b569e2fbdf",
     "runner_event": "run_ended",
     "seq": 15,
     "state": "completed"

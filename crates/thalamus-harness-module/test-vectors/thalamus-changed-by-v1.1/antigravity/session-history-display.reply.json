@@ -1,6 +1,6 @@
 {
   "history_version": 0,
-  "incarnation": "inc_9f12f3bb03f043efa5811fef98cd1700",
+  "incarnation": "inc_9b8ff5eb13e14b73a2dca6e3890f1bb6",
   "messages": [
     {
       "mid": "step-0",
@@ -20,7 +20,7 @@
         "sender": "prefrontal-core",
         "text": "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text. The key is [taken-out-by-key-guard]."
       },
-      "written_at": 1798163494251
+      "written_at": 1798190107589
     },
     {
       "mid": "step-1",
@@ -42,20 +42,20 @@
           },
           {
             "arguments": "{\"text\":\"sample text\",\"toolSummary\":\"Echo text\"}",
-            "call_key": "g:6c060308-547b-4f65-b34c-0c16b08a918b/step-1/025fe109-771b-4a8b-b206-00828344b994",
-            "finished_at": 1798163494340,
+            "call_key": "g:74b87a0d-80a4-48bb-91cc-0d9ba47c40d2/step-1/ce6e5b10-81fc-470f-930d-30785077c6ff",
+            "finished_at": 1798190107671,
             "name": "echo",
             "part": "1",
             "schema_pin": "tp1:echo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
-            "started_at": 1798163494339,
-            "tool_call_id": "025fe109-771b-4a8b-b206-00828344b994",
+            "started_at": 1798190107669,
+            "tool_call_id": "ce6e5b10-81fc-470f-930d-30785077c6ff",
             "type": "tool_call"
           }
         ],
         "role": "assistant",
         "text": "I will echo the sample text."
       },
-      "written_at": 1798163494276
+      "written_at": 1798190107611
     },
     {
       "mid": "step-2",
@@ -65,14 +65,14 @@
           {
             "content": "The tool answered.",
             "part": "0",
-            "tool_call_id": "025fe109-771b-4a8b-b206-00828344b994",
+            "tool_call_id": "ce6e5b10-81fc-470f-930d-30785077c6ff",
             "type": "tool_result"
           }
         ],
         "role": "tool",
         "text": ""
       },
-      "written_at": 1798163494297
+      "written_at": 1798190107632
     },
     {
       "mid": "step-3",
@@ -96,7 +96,7 @@
         "role": "assistant",
         "text": "The echo is complete."
       },
-      "written_at": 1798163494349
+      "written_at": 1798190107675
     }
   ]
 }
