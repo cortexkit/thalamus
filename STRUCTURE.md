@@ -231,7 +231,7 @@ Tests that inject holder failures also require `THALAMUS_TEST_HOLDER_IMAGE` to n
 | `scripts/check-cortexkit-layout.sh` | A tracked file under `.cortexkit/` other than `release-notes/`, `rules/`, `WORKER.md` and top-level project settings files (`.cortexkit/<module>.jsonc`); a failed ignore-rule control or `git ls-files`. |
 | `probes/pin_reachability.py` | A pinned git revision a fresh clone would not receive, a CI daemon checkout that disagrees with `[workspace.metadata.subc-test-daemon]`, or a test daemon older than a linked subc crate. |
 | `probes/no_external_path_deps.py` | A Cargo path dependency outside this repository. |
-| `probes/ignored_unit_tests.py` | An `#[ignore]`d unit test that is not in its register: neither `cargo test` nor the nextest slice would run it. |
+| `probes/ignored_unit_tests.py` | An `#[ignore]`d unit test that is not in its register, or a registered one that is gone, in the build with the module's test feature or without it: neither `cargo test` nor the nextest slice would run it. |
 | `probes/file_sizes.py` | A tracked Rust, TypeScript, MJS or Python source file at 5,000 lines or more, or a baselined oversized file that grows. Exemptions use specific test names and test, fixture, vendor or generated paths, or a recognized generated-file header. |
 | `probes/path_lengths.py` | A tracked path over 160 UTF-16 code units, reserving room for Windows checkouts. |
 | `probes/ckdev_test_names.py` | An integration test that launches a production-named binary instead of a `ckdev-` copy. |

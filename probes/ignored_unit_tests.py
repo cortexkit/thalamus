@@ -23,6 +23,10 @@ The register covers workspace lib and bin targets and the standalone runner
 conformance crate's `live` integration target. This check refuses an ignored
 test in those targets unless it has an entry with a reason.
 
+Some tests exist only when the module is built with its `test-support` feature.
+A listing without the feature can't show them, so the workspace is listed once
+without it and once with it. Listing runs no test.
+
 Exit codes:
     0  every ignored test is registered and every registered test is still listed
     1  an ignored test is unregistered, or a registered test vanished from the listing
@@ -559,8 +563,6 @@ LOCAL_HOST_BINARY = {
     # as soon as a plain one does.
     "thalamus-harness-module pi_hosted::tests::real::ordered_pace::real_pi_the_ordered_feed_keeps_the_plain_feeds_pace",
     "thalamus-harness-module pi_hosted::tests::real::read_tool::real_pi_read_tool_session_read",
-    # real_pi_read_png_tool_media_refs: test-support only (the test-only sample helper);
-    # the real Pi suite, run with that feature, runs it.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_sends_a_datetime_notice",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_runs_a_run_without_a_variant_at_the_default_level_after_a_restart",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_refuses_a_variant_its_model_cant_run",
@@ -880,9 +882,6 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::ordered_pace::real_opencode2_the_ordered_feed_keeps_the_plain_feeds_pace",
     "thalamus-harness-module runner::tests_opencode2_real::ordered_pace::real_opencode2_the_ordered_feed_keeps_pace_when_starts_come_late",
     "thalamus-harness-module runner::tests_opencode2_real::read_tool::real_opencode2_read_tool_session_read",
-    # real_opencode2_read_png_tool_media_refs compiles only with --features test-support
-    # (its sample helper is test-only), so this listing doesn't see it; the real
-    # OpenCode 2 suite, run with that feature, runs it.
     # The same server: a running tool call's start reaches a subscriber while the call
     # runs, before its finish, and a replay from the start taken mid-call carries it.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_running_calls_start_reaches_subscribers_while_it_runs",
@@ -1298,10 +1297,6 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::groups::real_claude_code_takes_a_slash_send_as_plain_user_text",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_gateway_writes_a_payer_row_per_forwarded_request",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_gateway_without_a_request_id_names_its_message_id",
-    # real_claude_code_uses_a_per_credential_company_gateway_and_writes_its_payer_row isn't
-    # listed here: it compiles only with --features test-support, which this listing
-    # doesn't use, so it would show as VANISHED. The real Claude Code suite, run with that
-    # feature, runs it.
     # The send-side groups a Claude Code session serves from the shared runner, each
     # against the conformance kit's cases: marks and client message ids, wake directives,
     # the rich UI stamp, user commands, sender succession, a granted interrupt, the
@@ -1331,8 +1326,6 @@ LOCAL_HOST_BINARY = {
     # reply as soon as a plain one does.
     "thalamus-harness-module runner::tests_claude_code_real::ordered_pace::real_claude_code_the_ordered_feed_keeps_the_plain_feeds_pace",
     "thalamus-harness-module runner::tests_claude_code_real::read_tool::real_claude_code_read_tool_session_read",
-    # real_claude_code_read_png_tool_media_refs: test-support only, like the OpenCode 2
-    # one; the real Claude Code suite runs it.
     # The same real host publishes a hint per model step, including a provider refusal.
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_two_step_turn_publishes_a_step_hint_per_step",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_turn_ended_run_references_match_session_read",
@@ -1688,6 +1681,17 @@ LOCAL_STRESS = {
     "thalamus-harness test_support::executable_tests::executable_writer_survives_concurrent_fork_exec_stress",
 }
 
+# Ignored tests that compile only with the module's `test-support` feature, because they
+# use its test-only helpers. The real-host suites, run with that feature, run them.
+TEST_SUPPORT_ONLY = {
+    # A picture that a tool read, listed under its call on each host.
+    "thalamus-harness-module pi_hosted::tests::real::read_tool::real_pi_read_png_tool_media_refs",
+    "thalamus-harness-module runner::tests_opencode2_real::read_tool::real_opencode2_read_png_tool_media_refs",
+    "thalamus-harness-module runner::tests_claude_code_real::read_tool::real_claude_code_read_png_tool_media_refs",
+    # A company gateway credential through the real CLI, and the payer row of its call.
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_uses_a_per_credential_company_gateway_and_writes_its_payer_row",
+}
+
 WINDOWS_ONLY = {
     "thalamus-harness process_identity::owned_windows::tests::node_reads_the_inherited_token_from_descriptor_three",
 }
@@ -1699,8 +1703,9 @@ REGISTERED = (
 # These tests are compiled only on Linux, so their registered names are absent from
 # other platforms' listings by design. A new Linux-only module not named here shows up
 # on other platforms as VANISHED until the register is updated.
+CONFORMANCE_LIVE = "harness-llm-runner-conformance::live "
 LINUX_ONLY_MODULES = (
-    "harness-llm-runner-conformance::live ",
+    CONFORMANCE_LIVE,
     "thalamus-harness-module pi_hosted::tests::identity::",
     "thalamus-harness-module runner::import::tests_real::opencode2::converted::",
     "thalamus-harness-module runner::tests_claude_code_real::spend_limit::",
@@ -1709,10 +1714,6 @@ LINUX_ONLY_MODULES = (
 )
 for module in LINUX_ONLY_MODULES:
     assert any(name.startswith(module) for name in REGISTERED), f"no registered test in {module!r}"
-if sys.platform != "linux":
-    REGISTERED = {
-        name for name in REGISTERED if not name.startswith(LINUX_ONLY_MODULES)
-    }
 
 PI_HOSTED = "thalamus-harness-module pi_hosted::tests::real::"
 PI_HOSTED_UNIX_ONLY = tuple(PI_HOSTED + name for name in (
@@ -1721,20 +1722,40 @@ PI_HOSTED_UNIX_ONLY = tuple(PI_HOSTED + name for name in (
     "real_hosted_pi_head_runs_a_run_without_a_variant_at_the_default_level_after_a_restart",
     "plugin_loader::",
 ))
+
+
+def on_this_platform(names: set[str]) -> set[str]:
+    """`names` without the tests that this platform doesn't compile."""
+    if sys.platform == "linux":
+        return names
+    absent = LINUX_ONLY_MODULES
+    if sys.platform == "win32":
+        absent += PI_HOSTED_UNIX_ONLY + ("thalamus-harness-module runner::import::tests_real::pi::",)
+    else:
+        absent += (PI_HOSTED,)
+    return {name for name in names if not name.startswith(absent)}
+
+
+REGISTERED = on_this_platform(REGISTERED)
+TEST_SUPPORT_ONLY = on_this_platform(TEST_SUPPORT_ONLY)
 if sys.platform == "win32":
-    unix_only = PI_HOSTED_UNIX_ONLY + ("thalamus-harness-module runner::import::tests_real::pi::",)
-    REGISTERED = {name for name in REGISTERED if not name.startswith(unix_only)}
     REGISTERED |= WINDOWS_ONLY
-elif sys.platform != "linux":
-    REGISTERED = {name for name in REGISTERED if not name.startswith(PI_HOSTED)}
 
-
-def listed(run_ignored: str) -> set[str]:
-    """Workspace lib/bin tests and standalone conformance tests."""
-    return listed_in(run_ignored, ["--workspace", "--lib", "--bins"]) | listed_in(
-        run_ignored,
-        ["--manifest-path", "probes/harness-llm-runner-conformance/Cargo.toml", "--test", "live"],
-    )
+WORKSPACE = ["--workspace", "--lib", "--bins"]
+CONFORMANCE = [
+    "--manifest-path", "probes/harness-llm-runner-conformance/Cargo.toml", "--test", "live",
+]
+# Each build whose tests are listed: its name, what is listed of it, and the ignored tests
+# it must have, no more and no fewer. The one with the feature takes the options of CI's
+# unit tests, so that CI lists the test programs it has just built.
+BUILDS = (
+    ("default features", [WORKSPACE, CONFORMANCE], REGISTERED),
+    (
+        "test-support",
+        [[*WORKSPACE, "--features", "thalamus-harness-module/test-support"]],
+        {name for name in REGISTERED if not name.startswith(CONFORMANCE_LIVE)} | TEST_SUPPORT_ONLY,
+    ),
+)
 
 
 def listed_in(run_ignored: str, selection: list[str]) -> set[str]:
@@ -1767,8 +1788,14 @@ def listed_in(run_ignored: str, selection: list[str]) -> set[str]:
 
 
 def main() -> int:
-    ignored = listed("ignored-only")
-    every = listed("all")
+    return max(check(*build) for build in BUILDS)
+
+
+def check(build: str, selections: list[list[str]], registered: set[str]) -> int:
+    """Compare the ignored tests of one build with those registered for it."""
+    print(f"{build}:")
+    ignored = set().union(*(listed_in("ignored-only", selection) for selection in selections))
+    every = set().union(*(listed_in("all", selection) for selection in selections))
 
     # A filter returning nothing must be shown capable of returning something,
     # or an empty result reads as a clean workspace when it may mean the list
@@ -1781,8 +1808,8 @@ def main() -> int:
         )
         return 2
 
-    unlisted = sorted(ignored - REGISTERED)
-    departed = sorted(REGISTERED - ignored)
+    unlisted = sorted(ignored - registered)
+    departed = sorted(registered - ignored)
 
     # A registered replay can leave the ignored set two ways, and only one is benign.
     # If the test is still in the full listing it simply lost its #[ignore] and the
@@ -1805,7 +1832,8 @@ def main() -> int:
             "test in that file.\n"
             "\n"
             "Restore the declaration, or delete the name from CORPUS_REPLAYS in this file if\n"
-            "the test was removed deliberately.",
+            "the test was removed deliberately. A test that now compiles only with the\n"
+            "module's test-support feature belongs in TEST_SUPPORT_ONLY.",
             file=sys.stderr,
         )
         return 1
@@ -1826,7 +1854,8 @@ def main() -> int:
         "For a workspace lib/bin test, move it to tests/ if it belongs in the\n"
         "workspace's --run-ignored=all run. If it genuinely needs\n"
         "the local capture corpus, add it to CORPUS_REPLAYS in this file with the\n"
-        "environment variable it reads."
+        "environment variable it reads. A test that compiles only with the module's\n"
+        "test-support feature belongs in TEST_SUPPORT_ONLY."
     )
     return 1
 

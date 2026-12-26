@@ -112,8 +112,8 @@ jobs:
           cargo test --workspace --lib --bins --locked --features thalamus-harness-module/test-support
           cargo test --locked -p thalamus-holder --lib
 
-      # Check that skipped tests are registered. The listing is one of the build without the test
-      # feature, whose additional tests the register names by itself.
+      # Check that skipped tests are registered. The probe lists the build above, which has the
+      # tests that exist only with the module's test feature, and the build without it.
       # Nextest's kind(test) filter in the integration job only runs tests/ targets.
       - name: Ignored unit tests have somewhere to run
         if: ${{ !cancelled() }}
