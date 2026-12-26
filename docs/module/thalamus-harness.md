@@ -57,7 +57,7 @@ ck harness remove opencode
 ck harness remove pi
 ```
 
-A copy you installed yourself stays. If chats are still using CortexKit's copy, end them first. You can still read old chats after the program is gone.
+A copy you installed yourself stays. If chats are still using CortexKit's copy, end them first. You can still read old chats after the program is gone, except those of OpenCode: they can be read again once OpenCode is installed.
 
 ## Use the OpenCode or Pi you have
 
@@ -198,9 +198,10 @@ The programs whose chats are announced to the usage count. It doesn't switch a p
 
 ## Behind a proxy
 
-Some company networks let programs reach the internet only through a proxy. The chats in all four programs use it, and so do the downloads of the programs. You don't have to set anything here: the proxy is taken from the variables `HTTPS_PROXY` and `HTTP_PROXY`, or else from the network settings of macOS or Windows. Servers named in `NO_PROXY`, this computer and private addresses are reached without it.
+Some company networks let programs reach the internet only through a proxy. The chats in all four programs use it, and so do the downloads of the programs. The proxy is taken from the first place that has one: CortexKit's own proxy setting, then the variables `HTTPS_PROXY` and `HTTP_PROXY`, then the network settings of macOS or Windows. If you set CortexKit up in a terminal that had such a variable, setup saved that proxy in CortexKit's own setting. Servers named in `NO_PROXY`, this computer and private addresses are reached without it.
 
-- **After a change in the network settings:** Claude Code and Antigravity use the new proxy within a minute. OpenCode and Pi follow after about one or two minutes: CortexKit restarts them by itself, as soon as no answer is running. If an answer fails because the old proxy can't be reached any more, new messages wait until the restart is done. You don't have to do anything. A changed variable counts once CortexKit has started again with it.
+- **If your company changes its proxy** and CortexKit's own setting names the old one, change it there, too: it is `proxy` in the settings of the CortexKit service. Then run `ck stack restart`.
+- **After a change in the network settings**, where CortexKit's own setting names no proxy: Claude Code and Antigravity use the new proxy within a minute. OpenCode and Pi follow after about one or two minutes: CortexKit restarts them by itself, as soon as no answer is running. If an answer fails because the old proxy can't be reached any more, new messages wait until the restart is done. You don't have to do anything. A changed variable counts once CortexKit has started again with it.
 - **A script (PAC) that chooses the proxy isn't run.** If your network has only such a script, set the two variables.
 - **OpenCode can't use a SOCKS proxy.** It leaves out one that stands only in the network settings and connects directly. If a variable names one, its chats fail.
 - **A Windows sign-in (NTLM) isn't supported.** A name and password in the proxy's address work.
@@ -214,7 +215,7 @@ Some company networks let programs reach the internet only through a proxy. The 
 
 **Your sign-in.** It is kept in Credential Vault. Claude Code and Antigravity never get it: CortexKit adds it to each request on its way to the provider. OpenCode and Pi have a part of CortexKit inside them that asks Credential Vault for access while they work. CortexKit writes no password or key into their settings.
 
-**Backup.** If CortexKit's backup is on, it covers your Fonsos' chats in all four programs, and every quick session whose starter asked for a backup. It doesn't cover the chats of a Fonso's helpers unless their starter asked for it, or the programs themselves, which you install again. When you delete a quick session, its backup goes too.
+**Backup.** If CortexKit's backup is on, it covers your Fonsos' chats in all four programs, and every quick session whose starter asked for a backup. It doesn't cover the chats of a Fonso's helpers unless their starter asked for it, or the programs themselves, which you install again. When you delete a quick session, its backup goes too. If you have switched its program off, CortexKit deletes its own records and the backup at once, and the program's copy of the chat as soon as you switch the program on again.
 
 After you restore the backup on a new computer, the chats come back by themselves, one after the other, the most recently used first. If you open a chat that isn't back yet, it says "This chat is being brought back from the backup." and goes ahead of the others; try again a little later. A chat works in a folder. If its folder isn't on the new computer, the chat waits until you choose one: "This chat comes back once its folder is chosen on this computer." If a chat says that it couldn't be brought back yet, CortexKit keeps trying. What was said in a chat after the last backup of the chat list is there too, as far as the chat itself was backed up. A chat that you use on another computer isn't brought back a second time, and a Fonso's chat waits until you have brought the Fonso over. The encrypted old messages of a chat that changed its program are in the backup too. Their key lies in your vault, and the vault can't come back from CortexKit's backup yet. Until an update brings that, only the newer messages of such a chat can be read on the new computer.
 
@@ -247,7 +248,7 @@ It checks CortexKit and says what is wrong and what to do. It also works while C
 
 **Installing a program doesn't work.** The command says why. For a failed download, check the internet connection and run it again. For a full disk, free some space first.
 
-**Claude Code or OpenCode is refused on a computer that a company manages.** The company's own rules for these programs can prevent what CortexKit needs. `ck doctor` says so, and whoever manages the computer can change it.
+**Claude Code or OpenCode is refused on a computer that a company manages.** The company's own rules for these programs can prevent what CortexKit needs, or send your chats to the company's own address instead of the account you chose. `ck doctor` says so, and whoever manages the computer can change it.
 
 **A Pi chat is refused because too many are running.** Wait until one has finished, or raise "Concurrent Pi sessions" in Settings.
 
@@ -312,7 +313,7 @@ After a change of release, in either direction, an existing chat goes on under t
 
 ### Settings file
 
-The settings are in `<config home>/cortexkit/thalamus-harness.jsonc`, where `<config home>` is `$XDG_CONFIG_HOME`, or `~/.config` when that is unset:
+The settings are in `<config home>/cortexkit/thalamus-harness.jsonc`, where `<config home>` is `$XDG_CONFIG_HOME`, or `~/.config` when that is unset. On Windows it's `%APPDATA%\cortexkit\thalamus-harness.jsonc`:
 
 ```json
 {
@@ -332,7 +333,7 @@ The settings are in `<config home>/cortexkit/thalamus-harness.jsonc`, where `<co
 
 `ck harness` asks the running module. With `--json`, each command prints the module's own replies, one per line. The exit code is 0 on success, 1 when it didn't work, and 2 for wrong arguments.
 
-The other commands run through `ck-thalamus-harness`. In them, `<module data folder>` is `<data home>/cortexkit/thalamus-harness`, where `<data home>` is `$XDG_DATA_HOME`, or `~/.local/share` when that is unset. A `<connection file>` is the one the CortexKit service writes for its clients. Session names and references come from the module's own replies and logs.
+The other commands run through `ck-thalamus-harness`. In them, `<module data folder>` is `<data home>/cortexkit/thalamus-harness`, where `<data home>` is `$XDG_DATA_HOME`, or `~/.local/share` when that is unset. On Windows it's `%LOCALAPPDATA%\cortexkit\thalamus-harness`. A `<connection file>` is the one the CortexKit service writes for its clients. Session names and references come from the module's own replies and logs.
 
 - `ck-thalamus-harness --version` prints the version and the commit it was built from. `--help` prints usage.
 - `ck-thalamus-harness pi-head add --data <module data folder> --name <head> --session-file <file>` lists a Pi head for the module to run. A running module picks it up within about two seconds.

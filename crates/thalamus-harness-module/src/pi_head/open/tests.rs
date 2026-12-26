@@ -577,8 +577,6 @@ fn fixture_with_clock(
         clock,
     )
     .unwrap();
-    // The Pis that these tests attach name folders that aren't there.
-    runner.look_for_folders(|_| false);
     let source = source();
     let health = Arc::new(crate::health::Health::default());
     let endpoint = Endpoint::new(
@@ -4047,9 +4045,11 @@ async fn a_pi_call_too_large_for_an_event_starts_once_its_reply_is_stored() {
     let runner = f.endpoint.runner.clone();
     let key = &handed.key;
     store_entries(&f, key, &[pi_user("entry-user", 10, "hello")]).await;
-    runner
-        .record_call_dispatch(key, "pi-one/entry-a/call_1", "aft", "pin-1")
-        .unwrap();
+    for call in ["pi-one/entry-a/call_1", "pi-one/entry-a/call_2"] {
+        runner
+            .record_call_dispatch(key, call, "aft", "pin-1")
+            .unwrap();
+    }
     let mut follow = runner
         .subscribe(&handed.core, &json!({"from": "live"}))
         .await

@@ -1218,7 +1218,7 @@ fn a_chat_that_moved_away_is_still_billed_here_and_holds_up_no_other() {
 
     rig.store.payer_settle_due(2_000).unwrap();
     let billed = kinds_of(&rig.outbox());
-    let kind = |id| (id, "failed_before_row", None);
+    let kind = |id| (id, "main", None);
     assert_eq!(billed, owned(&[kind("moved"), kind("other")]));
     assert!(rig.queued("moved").is_empty());
     assert!(rig.due(2_000).is_empty());

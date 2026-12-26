@@ -286,8 +286,7 @@ async fn a_fork_given_up_before_its_answer_knows_whether_the_provider_got_it() {
     let sent = sent.unwrap();
     assert_eq!((sent.status, sent.reached), (None, true));
 
-    let sent = lane.ask(&base, ask()).await.unwrap();
-    assert_eq!((sent.status, sent.reached), (None, false));
+    assert!(lane.ask(&base, ask()).await.is_err(), "nothing was sent");
     assert_eq!(rig.received(), 2);
 }
 
