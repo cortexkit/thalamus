@@ -602,6 +602,67 @@ async fn oversized_fork_tool_and_replayed_ask_do_not_write_the_head() {
         .is_none());
 }
 
+/// The model copies the numbers that its request shows before each message. A caller never sees
+/// them, also when it asks again for the stored answer. The fork's next request repeats what the
+/// model wrote.
+#[tokio::test]
+async fn a_side_answer_is_told_without_message_numbers_and_repeated_to_the_model_as_written() {
+    let written = "\u{a7}12\u{a7} The file is empty, see \u{a7}7\u{a7}.";
+    for (numbered, told) in [(true, "The file is empty, see."), (false, written)] {
+        let f = crate::runner::stand_in::fixture();
+        let forks = Arc::new(super::stand_in::StandInForks::default());
+        assert!(f.host.forks.set(forks.clone()).is_ok());
+        f.host
+            .serves_admitted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (f, owner, reference) = forkable_with(f, json!(["prefrontal-core"])).await;
+        let mut session = f.runner.session(&reference).unwrap().unwrap();
+        session.render_tags = numbered;
+        f.runner
+            .store
+            .write(&reference, |tx| tx.put_session(&session, 0))
+            .unwrap();
+        f.runner.store.content.forget_cleans(&reference);
+        let prepared = f
+            .call(&owner, ops::SESSION_FORK_PREPARE, json!({}))
+            .await
+            .unwrap();
+        let fork_id = prepared["fork_id"].as_str().unwrap();
+        let stored = || -> ForkRecord {
+            let read = f.runner.store.read(&reference, |tx| tx.fork(fork_id));
+            read.unwrap().unwrap()
+        };
+        let ask: AskRecord = serde_json::from_value(json!({
+            "question": "What is in it?", "attempts": 1,
+            "flight": {"attempt": 1, "run_id": "fork-run", "question_mid": "side", "steps": 1},
+        }))
+        .unwrap();
+        f.runner
+            .store
+            .write(&reference, |tx| tx.put_fork_ask(fork_id, "side", &ask))
+            .unwrap();
+        let reply = assistant(
+            "fork-reply",
+            json!([{"type": "text", "text": written}]),
+            "stop",
+        );
+        let mut answer = decide("side", &[reply]);
+        answer.kept = vec!["side".into()];
+        f.runner
+            .fork_answered(forks.as_ref(), &stored(), "side", "fork-run", &mut answer)
+            .unwrap();
+        assert_eq!(answer.reply.answer, told, "numbered: {numbered}");
+        let request = json!({"fork_id": fork_id, "ask_id": "side", "question": "What is in it?"});
+        let again = f
+            .call(&owner, ops::SESSION_FORK_ASK, request)
+            .await
+            .unwrap();
+        assert_eq!(again, json!(answer.reply));
+        let branch = f.runner.fork_branch(&stored());
+        assert_eq!(branch, [("What is in it?".to_owned(), written.to_owned())]);
+    }
+}
+
 /// A refresh of generation `generation` whose plan lets `callers` prepare forks.
 fn refresh_with_callers(callers: Value, generation: u64) -> Value {
     let mut plan = crate::runner::tests::worker_plan();

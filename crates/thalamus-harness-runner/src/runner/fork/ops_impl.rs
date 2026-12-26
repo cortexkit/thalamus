@@ -337,6 +337,7 @@ impl Runner {
             policy: policy.clone(),
             attempts: attempt,
             answer: None,
+            written: None,
             run_id: None,
             flight: Some(flight_record.clone()),
         };
@@ -473,6 +474,15 @@ impl Runner {
                 decided.reply.usage = record.usage();
             } else if let Some(row) = &decided.payer {
                 tx.payer_fork_answer(row)?;
+            }
+            // The head's requests show the model a number before each message, and a fork's
+            // request begins with the head's. The model copies such numbers into its answer.
+            if tx.cleans_replies()? {
+                let cleaned = cortexkit_compaction_view::clean::clean_reply(&decided.reply.answer);
+                if cleaned.text != decided.reply.answer {
+                    let answer = cleaned.text.to_string();
+                    ask.written = Some(std::mem::replace(&mut decided.reply.answer, answer));
+                }
             }
             ask.answer = Some(decided.reply.clone());
             ask.run_id = Some(run_id.to_owned());

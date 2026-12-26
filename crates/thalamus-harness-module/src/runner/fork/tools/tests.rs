@@ -328,6 +328,7 @@ impl Rig {
                 policy: policy.clone(),
                 attempts: 1,
                 answer: None,
+                written: None,
                 run_id: None,
                 flight: Some(FlightRecord {
                     attempt: 1,
@@ -1443,6 +1444,7 @@ fn legacy_in_flight(run_id: &str) -> AskRecord {
         policy: AskPolicy::default(),
         attempts: 1,
         answer: None,
+        written: None,
         run_id: None,
         flight: Some(FlightRecord {
             attempt: 1,
