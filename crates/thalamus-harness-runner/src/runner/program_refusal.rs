@@ -159,6 +159,20 @@ impl Runner {
         Some(switched_off(harness, name, wanted))
     }
 
+    /// Why this module has no host for `harness`, as a run's error names the cause. `None` for a
+    /// harness that has one.
+    pub(super) fn no_host_cause(&self, harness: &str) -> Option<&'static str> {
+        if self.hosts.contains_key(harness) {
+            return None;
+        }
+        let off = self.switched_off(harness, Wanted::Other).is_some();
+        Some(if off {
+            CAUSE_SWITCHED_OFF
+        } else {
+            "host_unreachable"
+        })
+    }
+
     /// [`Self::switched_off`] for `method` on the session `binding` names. A stored session
     /// keeps the harness it has, whatever the route says.
     pub(super) fn method_switched_off(

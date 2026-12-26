@@ -1,5 +1,6 @@
 //! A due prompt that can be proven not to have reached a host cannot wait forever for one.
-use super::{catalog_trust::TrustRefusal, *};
+use super::{catalog_trust::TrustRefusal, program_refusal::Wanted, *};
+use cortexkit_role_llm_runner::errors::CAUSE_SWITCHED_OFF;
 use std::collections::BTreeSet;
 use thalamus_harness::ledger::ReceiptState;
 
@@ -378,7 +379,9 @@ impl Runner {
                     if !overdue_ends || now < wait.due_at_ms.saturating_add(WAIT_MS) {
                         continue;
                     }
-                    Some(wait.cause.clone())
+                    // The harness can have been switched off after the wait began.
+                    let off = cause.filter(|cause| *cause == CAUSE_SWITCHED_OFF);
+                    Some(off.map_or_else(|| wait.cause.clone(), str::to_owned))
                 };
                 for earlier in attempts
                     .iter()
@@ -434,9 +437,11 @@ impl Runner {
                         run.error = Some(json!(refusal.unstarted_run_error()));
                     }
                 } else if let Some((message, detail)) = launch_block.get_or_init(|| {
-                    self.host_for(&session)
-                        .ok()
-                        .and_then(|host| host.launch_block())
+                    let Ok(host) = self.host_for(&session) else {
+                        let off = self.switched_off(&session.harness, Wanted::Send)?;
+                        return Some((off.message, off.detail.unwrap_or_default()));
+                    };
+                    host.launch_block()
                 }) {
                     // The run still ends as host_unavailable; name the launch refusal
                     // rather than the generic unavailability of the stopped server.

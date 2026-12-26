@@ -2268,6 +2268,11 @@ start then, it ends `not_delivered` with reason `catalog_withdrawn`, and its run
 with the same code and no model step, in one write. If only the session's program has to be
 replaced, the send waits for the replacement, as during a host update.
 
+A send also ends `not_delivered`, with reason `host_unavailable`, when no host took it within
+five minutes of its turn being due. `error.cause` on its run says why: `switched_off` when the
+person switched the harness off while the message waited, with the sentence and the `detail`
+that a new send would be refused with. Such a send doesn't go out later by itself.
+
 A `session.entries` read that needs messages from before the session's window (the
 messages after its cut) reads just those messages from the host, and numbers their parts
 from the part numbers the runner keeps for each message. The messages a session held

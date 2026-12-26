@@ -1,5 +1,6 @@
 //! What a chat's requests get while the person has its harness switched off.
 use super::*;
+use std::sync::atomic::Ordering;
 
 const HARNESS: &str = host::OPENCODE2;
 
@@ -80,6 +81,75 @@ async fn a_message_to_a_switched_off_harness_names_the_switch_and_leaves_nothing
     )]));
     let sent = ask(&rig, "session.send", second()).await.unwrap();
     assert!(sent["run_id"].is_string(), "{sent}");
+}
+
+async fn second_message(rig: &stand_in::Fixture) -> Value {
+    let second = json!({"send_id": "second"});
+    ask(rig, "session.send_status", second).await.unwrap()
+}
+
+/// The person switched the harness off while a message waited. Nothing can hand it over, so it
+/// ends after the time that a message waits for its host, and its run names the switch. It
+/// doesn't go out by itself once the harness is on again: the person was told that it didn't.
+#[tokio::test]
+async fn a_message_that_waits_for_a_switched_off_harness_ends_and_names_the_switch() {
+    let mut rig = stand_in::fixture();
+    answered(&rig).await;
+    let reference = stand_in::owner().session_ref().unwrap();
+    // The harness couldn't be started any more when the message came.
+    let keys = std::mem::take(&mut *rig.host.keys.lock().unwrap());
+    *rig.host.refuse.lock().unwrap() = Some(json!({"error": "resume_unsupported"}));
+    let sent = ask(&rig, "session.send", tests::send("second", "second"))
+        .await
+        .unwrap();
+    rig.handover_finished(&reference).await;
+    let started = rig.runner.now();
+
+    restart_without_it(&mut rig);
+    rig.clock.store(started + 290_000, Ordering::SeqCst);
+    for _ in 0..2 {
+        assert!(rig.runner.recover_session(&reference).await.is_err());
+    }
+    assert_eq!(second_message(&rig).await["state"], "pending");
+    rig.clock.store(started + 310_000, Ordering::SeqCst);
+    assert!(rig.runner.recover_session(&reference).await.is_err());
+    let ended = second_message(&rig).await;
+    assert_eq!(ended["state"], "not_delivered", "{ended}");
+    assert_eq!(ended["reason"], "host_unavailable");
+    assert_eq!(ended["run_id"], sent["run_id"]);
+    let asked = json!({"run_id": sent["run_id"]});
+    let run = ask(&rig, "run.result", asked.clone()).await.unwrap();
+    let state = ask(&rig, "run.status", asked).await.unwrap();
+    assert_eq!(state["state"], "error", "{state}");
+    assert_eq!(state["error"], run["error"]);
+    for (file, answer) in [
+        ("waited.session.send_status.reply.json", &ended),
+        ("waited.run.status.reply.json", &state),
+    ] {
+        tests::record_runner_entry_sample(file, answer);
+    }
+    assert_eq!(run["state"], "error", "{run}");
+    let error = &run["error"];
+    assert_eq!(error["class"], "host_unavailable");
+    assert_eq!(error["cause"], "switched_off");
+    assert_eq!(
+        error["message"],
+        "The Harness is switched off. Switch it on in Alfonso's settings, under Third-Party Harnesses, then send your message again."
+    );
+    assert_eq!(
+        error["detail"],
+        json!({"subject": {"harness": HARNESS}, "cause": "switched_off"})
+    );
+
+    *rig.host.keys.lock().unwrap() = keys;
+    *rig.host.refuse.lock().unwrap() = None;
+    rig.restart_with(BTreeMap::from([(
+        HARNESS.to_owned(),
+        rig.host.clone() as Arc<dyn host::Host>,
+    )]));
+    rig.runner.recover_session(&reference).await.unwrap();
+    rig.observe(&reference).await;
+    assert_eq!(second_message(&rig).await["state"], "not_delivered");
 }
 
 #[tokio::test]
