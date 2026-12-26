@@ -182,7 +182,10 @@ async fn real_opencode2_auth_plugins_update_and_rollback_keep_the_server() {
         Some(old.clone())
     );
     #[cfg(target_os = "linux")]
-    crate::model_facts::assert_process_paths(pid.as_u64().unwrap() as u32, &old);
+    crate::model_facts::assert_process_paths(
+        pid.as_u64().unwrap() as u32,
+        &rig.running.host().own_paths(&old),
+    );
     // A second start with B must use the accepted sidecar rather than test B again.
     let count = test_servers(&report, "b", &pid).len();
     rig.restart_keeping_hosts(None).await.unwrap();

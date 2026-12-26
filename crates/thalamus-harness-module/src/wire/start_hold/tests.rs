@@ -43,8 +43,12 @@ fn a_store_that_does_not_open_is_named_by_its_cause() {
     );
     for full in [
         StoreError::StorageFull("database or disk is full".into()),
-        #[cfg(unix)]
-        StoreError::Io(io::Error::from_raw_os_error(28)),
+        // The system's own number for a full disk.
+        StoreError::Io(io::Error::from_raw_os_error(if cfg!(windows) {
+            112
+        } else {
+            28
+        })),
     ] {
         assert_eq!(person_reads(not_opened(full)), DISK_FULL);
     }

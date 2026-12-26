@@ -547,6 +547,59 @@ async fn an_opencode_whose_folder_is_gone_is_installed_again() {
     assert_eq!(installed(&rig).await["state"], "ready");
 }
 
+#[tokio::test]
+async fn an_opencode_with_a_damaged_file_is_installed_again() {
+    let npm = Registry::start().await;
+    let rig = rig(only(vec![npm.opencode("2.6.7", "20261224-1")]));
+    assert_eq!(installed(&rig).await["state"], "ready");
+    let launch = || rig.store().selected(OC, SelectionMode::Launch);
+    let running = launch().unwrap().unwrap();
+    // Finder's own file in the folder changes nothing.
+    npm.asked();
+    fs::write(
+        rig.path("harnesses/opencode").join(FIRST).join(".DS_Store"),
+        "x",
+    )
+    .unwrap();
+    let kept = rig.reader.install(PARAMS).await.unwrap().result;
+    assert_eq!(kept.state, State::Ready);
+    assert!(npm.asked().is_empty());
+
+    let file = running.sign_ins[3].folder.join("dist/server.js");
+    fs::remove_file(&file).unwrap();
+    assert_eq!(row(&rig).await["state"], "failed");
+    let busy = rig.reader.install(PARAMS).await.unwrap_err();
+    assert_eq!(busy.code, "busy");
+    drop(running);
+    assert_eq!(installed(&rig).await["state"], "ready");
+    assert!(file.is_file());
+    assert!(launch().unwrap().is_some());
+}
+
+#[tokio::test]
+async fn damaged_plugins_of_a_persons_own_opencode_are_downloaded_again() {
+    let npm = Registry::start().await;
+    let rig = rig(only(vec![npm.opencode("2.6.7", "20261224-1")]));
+    own(&rig, "opencode", "2.6.7");
+    assert_eq!(installed(&rig).await["state"], "ready");
+    let plugins = || rig.store().selected(SIGN_INS, SelectionMode::Launch);
+    let file = plugins().unwrap().unwrap().sign_ins[0]
+        .folder
+        .join("dist/server.js");
+    for by_itself in [false, true] {
+        fs::write(&file, "changed").unwrap();
+        assert!(plugins().is_err());
+        let ready = if by_itself {
+            rig.reader.renew_sign_ins("2.6.7");
+            ended(&rig).await
+        } else {
+            installed(&rig).await
+        };
+        assert_eq!(ready["state"], "ready", "by itself: {by_itself}");
+        assert!(plugins().unwrap().is_some());
+    }
+}
+
 /// `can_install` says where the list has a version for this computer.
 #[tokio::test]
 async fn can_install_follows_the_list_for_every_program() {

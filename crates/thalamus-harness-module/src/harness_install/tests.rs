@@ -333,6 +333,43 @@ fn install_state_restored_folder_is_still_ours_only_with_its_exact_files() {
 }
 
 #[test]
+fn install_state_clears_a_damaged_copy_but_neither_a_running_nor_a_foreign_one() {
+    let rig = Rig::new();
+    rig.install("1", OutgoingSelection::None);
+    rig.install("2", OutgoingSelection::Usable("1"));
+    let clear = || rig.store.clear_damaged(CC, &target("2"));
+    let license = rig.folder("2").join("package/license");
+    let running = rig.store.selected(CC, SelectionMode::Launch).unwrap();
+    // What Finder leaves is no damage.
+    fs::write(rig.folder("2").join("package/.DS_Store"), b"finder").unwrap();
+    rig.selected("2");
+    clear().unwrap();
+    rig.selected("2");
+
+    fs::remove_file(&license).unwrap();
+    refuse(clear(), "busy");
+    assert!(rig.folder("2").join(ENTRY).exists());
+    drop(running);
+    clear().unwrap();
+    assert!(!rig.folder("2").exists());
+    let state = rig.read();
+    assert_eq!((state.selected, state.rollback), (None, None));
+    assert!(state.versions.contains_key("1") && !state.versions.contains_key("2"));
+
+    // Brought back from a backup, the folder has another number.
+    for (entry, ours) in [("synthetic executable bytes", true), ("another", false)] {
+        rig.install("2", OutgoingSelection::None);
+        fs::rename(rig.folder("2"), rig.root.join(format!("moved-{ours}"))).unwrap();
+        copy_files(&rig.folder("2"));
+        fs::write(&license, b"changed").unwrap();
+        fs::write(rig.folder("2").join(ENTRY), entry).unwrap();
+        clear().unwrap();
+        assert_eq!(rig.folder("2").exists(), !ours);
+        assert_eq!(rig.read().versions.contains_key("2"), !ours);
+    }
+}
+
+#[test]
 fn install_state_refuses_replaced_pending_and_modified_copies_on_reselection() {
     for (committed, extra) in [(true, false), (true, true), (false, false)] {
         let rig = Rig::new();

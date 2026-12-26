@@ -64,3 +64,22 @@ impl Failure {
             )
     }
 }
+
+/// How a run ends whose session's host can't be started again for `reason`, the host's code.
+/// People read the message, so a chat's `folder` that isn't there is named: it can lie on a
+/// drive that isn't connected.
+pub(super) fn relaunch_error(
+    reason: &str,
+    folder: &str,
+) -> cortexkit_role_llm_runner::run::RunError {
+    let class = cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED;
+    let error =
+        |message: String| cortexkit_role_llm_runner::run::RunError::new(class, message, class);
+    match reason {
+        "project_root_missing" => error(format!(
+            "This chat's folder isn't on this computer: {folder}"
+        ))
+        .with_cause(reason),
+        _ => error(reason.to_owned()),
+    }
+}

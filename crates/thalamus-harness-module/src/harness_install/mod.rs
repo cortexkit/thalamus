@@ -421,6 +421,42 @@ impl InstallStore {
         self.idle(harness).map(drop)
     }
 
+    /// Delete the copy of `target`'s version when its files aren't the recorded ones any more,
+    /// so that an install downloads it again. Refused as busy while a program runs from it.
+    pub(crate) fn clear_damaged(&self, harness: Harness, target: &InstallTarget) -> Result<()> {
+        // An install that runs already is joined, and works on this version itself.
+        let Ok(_jobs) = self.idle(harness) else {
+            return Ok(());
+        };
+        let active = self.lock(harness)?;
+        let layout = self.layout(harness);
+        let mut state = layout.read()?;
+        let version = target.folder();
+        let Some(record) = state.versions.get(version) else {
+            return Ok(());
+        };
+        let Some(current) = layout.damaged(version, record)? else {
+            return Ok(());
+        };
+        if active.pins.contains_key(version) {
+            return Err(InstallError::busy());
+        }
+        tracing::warn!(
+            ?harness,
+            version,
+            "an installed version isn't what was installed; it is downloaded again"
+        );
+        layout.delete_owned_tree(version, current)?;
+        if let Some(record) = state.forget(version) {
+            if let Some(name) = &record.staging_name {
+                layout.delete_owned_tree(name, record.directory)?;
+            }
+        }
+        layout.write(&state)?;
+        self.0.selection.send_replace(());
+        Ok(())
+    }
+
     pub fn remove(&self, harness: Harness) -> Result<()> {
         let mut jobs = self.idle(harness)?;
         let active = self.try_lock(harness)?;

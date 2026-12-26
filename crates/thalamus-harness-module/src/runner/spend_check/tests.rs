@@ -24,12 +24,14 @@ mod resume;
 mod routing_pause;
 #[path = "tests/samples.rs"]
 mod samples;
+#[path = "tests/unheld.rs"]
+mod unheld;
 #[path = "tests/unpriced.rs"]
 mod unpriced;
 #[path = "tests/unpriced_rollback.rs"]
 mod unpriced_rollback;
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn budget_check_pi_main_uses_its_own_stored_usage_and_paused_side_answers() {
     let mut binding = stand_in::owner();
     binding.identity.harness = host::PI.into();
@@ -314,7 +316,7 @@ impl Rig {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn budget_check_cached_answers_check_only_main_steps_and_pause_without_routing() {
     for decision in [false, true] {
         let rig = Rig::start(stand_in::owner(), decision, true).await;
@@ -345,7 +347,7 @@ async fn budget_check_cached_answers_check_only_main_steps_and_pause_without_rou
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn budget_check_holdless_paths_write_nothing_and_discover_nothing() {
     for decision in [false, true] {
         let rig = Rig::start(stand_in::owner(), decision, false).await;

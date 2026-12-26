@@ -1,15 +1,11 @@
 import { readFile, realpath } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { createHeadConnector, takeHolderLink } from "./connect.ts";
 import type { ConnectorOptions, HeadConnection, HolderLink } from "./connect.ts";
 import { failure } from "../transport.ts";
 import type { ExtensionAPI, ExtensionContext, PiModel, PiSettings } from "../host.ts";
 import type { OpenBody, OpenState, ReportedModel } from "../wire.ts";
 
-// The Pi versions tested on real Pi: their session journal, extension events and exported
-// helpers. The module keeps the same list (`SUPPORTED_PI_VERSIONS`), and a module test keeps
-// the two equal. A newer 1.x attaches too (`versionRefusal`).
-export const SUPPORTED_VERSIONS = new Set(["1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.0", "1.9.1", "1.10.0", "1.11.0"]);
 const OLDEST_VERSION = "1.6.0";
 
 // Why a head doesn't attach from Pi `version`, in the words the module uses too
@@ -118,7 +114,7 @@ function reportedModel(model: PiModel | undefined): ReportedModel | null {
 // which outlives Pi. Without an agent folder the module named, the extension keeps none.
 export function outboxDir(env: NodeJS.ProcessEnv) {
   const agent = env.PI_CODING_AGENT_DIR;
-  return typeof agent === "string" && agent.startsWith("/") ? join(dirname(agent), "outbox") : undefined;
+  return typeof agent === "string" && isAbsolute(agent) ? join(dirname(agent), "outbox") : undefined;
 }
 
 export function takeLaunchToken(env: NodeJS.ProcessEnv = process.env) {

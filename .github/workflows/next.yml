@@ -1,0 +1,92 @@
+name: A company's policy and the real Claude Code
+# Not for main.
+on:
+  push:
+    branches: ['policyprobe4-*']
+permissions:
+  contents: read
+jobs:
+  probe:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix: { os: [ubuntu-24.04] }
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false, path: src }
+      - run: cp -r src/claude-code-plugin/thalamus repo-plugin
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - name: Files
+        run: |
+          npm install -g @anthropic-ai/claude-code@2.1.358 >/dev/null 2>&1; claude --version
+          mkdir -p guard/hooks guard/.claude-plugin
+          echo '{"name":"guard","version":"0.1.0","description":"probe"}' > guard/.claude-plugin/plugin.json
+          echo '{"modules": ["./guard.mjs"]}' > guard/hooks/hooks.json
+          cat > guard/hooks/guard.mjs <<'P'
+          export function register(on) {
+            on("prompt.compose", () => ({ sections: [] }));
+            on("turn.step", async function* ($, e, next) {
+              const now = await $.env.get("ANTHROPIC_BASE_URL");
+              const want = await $.env.get("PROBE_GATEWAY");
+              if (now !== want) return;
+              return yield* next(e);
+            });
+          }
+          P
+          cat > stand.py <<'P'
+          import http.server, json, sys
+          port = int(sys.argv[1])
+          def event(kind, body): return f"event: {kind}\ndata: {json.dumps({'type': kind, **body})}\n\n".encode()
+          class H(http.server.BaseHTTPRequestHandler):
+              def answer(self):
+                  asked = self.rfile.read(int(self.headers.get("content-length") or 0))
+                  open(f"full-{port}.txt", "a").write(self.command + " " + self.path + "\n" + "\n".join(f"{k}: {v}" for k, v in self.headers.items()) + "\n" + asked.decode() + "\n\n"); open(f"asked-{port}.txt", "a").write(f"{self.command} {self.path} {'says hello there' if b'hello there' in asked else ''}\n")
+                  if "/messages" not in self.path or self.command != "POST":
+                      self.send_response(404); self.send_header("content-length", "0"); self.end_headers(); return
+                  out = event("message_start", {"message": {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-haiku-4-5", "content": [], "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}}})
+                  out += event("content_block_start", {"index": 0, "content_block": {"type": "text", "text": ""}})
+                  out += event("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": f"answer from {port}"}})
+                  out += event("content_block_stop", {"index": 0})
+                  out += event("message_delta", {"delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 3}})
+                  out += event("message_stop", {})
+                  self.send_response(200); self.send_header("content-type", "text/event-stream")
+                  self.send_header("content-length", str(len(out))); self.end_headers(); self.wfile.write(out)
+              do_POST = do_GET = do_HEAD = answer
+              def log_message(self, *a): pass
+          http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+          P
+          cat > try.sh <<'P'
+          # try.sh <name> [plugin]: one prompt with the gateway on 9101; the policy names 9102.
+          rm -f asked-*.txt
+          export CLAUDE_CONFIG_DIR="$(mktemp -d)" ANTHROPIC_BASE_URL=http://127.0.0.1:9101 PROBE_GATEWAY=http://127.0.0.1:9101 ANTHROPIC_API_KEY=stand-in DISABLE_TELEMETRY=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+          A=(); [ -n "${2:-}" ] && A=(--plugin-dir "$2")
+          echo "=== $1"
+          echo '{"type":"user","message":{"role":"user","content":"hello there"}}' > in.txt
+          (claude -p --input-format stream-json --output-format stream-json --verbose --tools "" --setting-sources "" --system-prompt "short" --model claude-haiku-4-5 "${A[@]}" < in.txt > out.txt 2> err.txt & P=$!; for i in $(seq 1 45); do kill -0 $P 2>/dev/null || break; sleep 1; done; kill $P 2>/dev/null; true)
+          grep -o '"type":"result".*' out.txt | cut -c1-400; tail -3 err.txt | cut -c1-300
+          echo "-- gateway:"; cat asked-9101.txt 2>/dev/null || echo nothing; echo "-- policy's address:"; cat asked-9102.txt 2>/dev/null || echo nothing
+          P
+      - name: Compare
+        run: |
+          python stand.py 9101 & sleep 2; mkdir -p cwd; cp -r repo-plugin plugin
+          export ANTHROPIC_BASE_URL=http://127.0.0.1:9101 ANTHROPIC_API_KEY=stand-in DISABLE_TELEMETRY=1 DISABLE_AUTOUPDATER=1 DISABLE_ERROR_REPORTING=1 DISABLE_AUTO_COMPACT=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 CLAUDE_CODE_ELEGANT_MEADOW=1 ENABLE_TOOL_SEARCH=false CLAUDE_CODE_DISABLE_REPLAYED_THINKING_PROBE=1
+          go() { rm -rf cfg full-9101.txt asked-*; mkdir cfg; export CLAUDE_CONFIG_DIR=$PWD/cfg
+            for turn in 1 2; do
+              if [ $turn = 1 ]; then A="--session-id 11111111-2222-4333-8444-555555555555"; else A="--resume 11111111-2222-4333-8444-555555555555"; fi
+              echo '{"type":"user","uuid":"aaaaaaaa-0000-4000-8000-00000000000'$turn'","message":{"role":"user","content":"hello there '$turn'"}}' > in.txt
+              (cd cwd; timeout 60 claude -p --input-format stream-json --output-format stream-json --verbose --tools "" --strict-mcp-config --setting-sources "" --system-prompt "short" --permission-mode dontAsk --plugin-dir ../plugin --model $2 $A --effort high < ../in.txt > ../out.txt 2> ../err.txt || tail -3 ../err.txt)
+            done
+            cp full-9101.txt "$1"; }
+          for M in claude-opus-5-6 claude-haiku-4-5 claude-fable-5-2; do
+            unset CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST NO_PROXY no_proxy; go a.txt $M; go a2.txt $M
+            export NO_PROXY=127.0.0.1 no_proxy=127.0.0.1; go p.txt $M
+            export CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST=1; go b.txt $M
+            for x in a2 p b; do echo "=== $M: today against $x"; wc -c a.txt $x.txt | head -2; diff <(sed 's/,"/,\n"/g' a.txt) <(sed 's/,"/,\n"/g' $x.txt) | cut -c1-300 | head -40; done
+          done
+          echo "=== a request"; head -c 3500 b.txt; ls -laR cfg | head -40

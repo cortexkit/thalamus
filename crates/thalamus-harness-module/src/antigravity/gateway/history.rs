@@ -935,10 +935,15 @@ pub fn run_error() -> cortexkit_role_llm_runner::run::RunError {
 /// How long a planner request waits for its newest steps to be stored.
 const NEWEST_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How many sessions' pairings are kept, those that asked last. Another session's next request
+/// is paired from the journal again.
+const PAIRED_SESSIONS: usize = 64;
+
 /// What a session's previous planner request was paired with: its digest, each item's
 /// steps, the steps passed over, and the newest step paired. A request that starts with
 /// that request's items pairs only the items after them.
 struct Paired {
+    kept_at: std::time::Instant,
     digest: [u8; 32],
     cut: Option<i64>,
     known: Vec<Known>,
@@ -1033,19 +1038,24 @@ impl HistoryRender {
             .unwrap_or(after);
         if !items.is_empty() {
             let digest = tail::digest(items);
-            self.paired
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(
-                    session.session_ref.clone(),
-                    Paired {
-                        digest,
-                        cut,
-                        known: known.clone(),
-                        unsent: unsent.clone(),
-                        after,
-                    },
-                );
+            let mut paired = self.paired.lock().unwrap_or_else(|p| p.into_inner());
+            if paired.len() >= PAIRED_SESSIONS {
+                let oldest = paired.iter().min_by_key(|(_, kept)| kept.kept_at);
+                if let Some(oldest) = oldest.map(|(session, _)| session.clone()) {
+                    paired.remove(&oldest);
+                }
+            }
+            paired.insert(
+                session.session_ref.clone(),
+                Paired {
+                    kept_at: std::time::Instant::now(),
+                    digest,
+                    cut,
+                    known: known.clone(),
+                    unsent: unsent.clone(),
+                    after,
+                },
+            );
         }
         Ok((known, unsent))
     }
