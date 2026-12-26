@@ -2265,29 +2265,14 @@ async fn routing_replacement_log_omits_the_host_error_message() {
 /// Anything showing the run went on after the account event leaves the host's error as
 /// it was: a later account routing chose, a `served` report (here one matching no
 /// admission, as when a plugin sent on an account of its own), or a model step of the
-/// run that was answered and stored (with no admission at all).
+/// run that ended after it and was stored (with no admission at all).
 #[tokio::test]
 async fn an_account_event_the_run_went_on_after_leaves_the_error_alone() {
     for later in ["chosen", "served", "stored", "limit then stored"] {
         let (f, _binding, session, fake) = started(false).await;
         if later == "limit then stored" {
             admit(&f, &session).await;
-            f.runner.rate_limited(
-                &session,
-                1,
-                &crate::routing::RateLimited {
-                    account: crate::routing::Choice {
-                        account_id: "a".into(),
-                        credential_id: "c".into(),
-                        method: None,
-                        provider: None,
-                    },
-                    limit_window: None,
-                    pool: None,
-                    resets_at: Some((FAILED_AT, crate::routing::ResetSource::Header)),
-                    headers: Default::default(),
-                },
-            );
+            limit(&f, &session);
         } else {
             refuse(
                 &f,
@@ -2310,10 +2295,7 @@ async fn an_account_event_the_run_went_on_after_leaves_the_error_alone() {
                     .await;
             }
             _ => {
-                f.host.push(json!({"id": "m_step", "type": "assistant",
-                    "time": {"created": 8_000, "completed": 8_001}, "finish": "tool-calls",
-                    "content": [{"type": "text", "text": "looking"}]}));
-                f.observe(&session).await;
+                step_ended(&f, &session, crate::now().0 + 60_000).await;
             }
         }
         let ended = fail(&f, &session, cut_stream()).await;
@@ -2324,6 +2306,48 @@ async fn an_account_event_the_run_went_on_after_leaves_the_error_alone() {
         );
         assert!(error.get("routing_code").is_none(), "{later}: {error}");
     }
+}
+
+/// The provider refuses the run's account for its usage limit.
+fn limit(f: &super::super::stand_in::Fixture, session: &str) {
+    f.runner.rate_limited(
+        session,
+        1,
+        &crate::routing::RateLimited {
+            account: crate::routing::Choice {
+                account_id: "a".into(),
+                credential_id: "c".into(),
+                method: None,
+                provider: None,
+            },
+            limit_window: None,
+            pool: None,
+            resets_at: Some((FAILED_AT, crate::routing::ResetSource::Header)),
+            headers: Default::default(),
+        },
+    );
+}
+
+/// The runner stores a finished step of the run, which ended at `completed` by its host's clock.
+async fn step_ended(f: &super::super::stand_in::Fixture, session: &str, completed: u64) {
+    f.host.push(json!({"id": "m_step", "type": "assistant",
+        "time": {"created": completed - 1, "completed": completed}, "finish": "tool-calls",
+        "content": [{"type": "text", "text": "looking"}]}));
+    f.observe(session).await;
+}
+
+/// A host sends its next request, and hears of the account's limit, while the runner still
+/// stores the step before it. That step doesn't show that the run went on.
+#[tokio::test]
+async fn a_step_that_ended_before_the_limit_and_is_stored_after_it_leaves_the_limit() {
+    let (f, _binding, session, _fake) = started(false).await;
+    admit(&f, &session).await;
+    let ended = crate::now().0;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    limit(&f, &session);
+    step_ended(&f, &session, ended).await;
+    let error = fail(&f, &session, cut_stream()).await.error.unwrap();
+    assert_eq!(error["provider_code"], "account_limit_exhausted", "{error}");
 }
 
 /// A run that completes after a refusal leaves no trace: no error, and nothing the relay

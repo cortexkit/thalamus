@@ -65,12 +65,14 @@ async fn real_opencode2_runs_a_tool_with_a_dot_in_its_name() {
             json!({"content":[{"type":"text","text":"THE_OTHER_TOOL_RAN"}]}),
         ),
     ]);
-    let status = rig
-        .turn(
+    let run_id = rig
+        .start_run_within(
             &binding,
             json!({"prompt":"DOTTED_TOOL_PROBE","send_id":"dotted","plan":plan,"model":model()}),
+            120,
         )
         .await;
+    let status = settle(&rig.runner, &binding, &run_id, 120).await;
     assert_eq!(status["state"], "completed", "{status}");
     let requests = rig.captures();
     let offered: Vec<_> = requests[0]["body"]["tools"]
@@ -85,11 +87,7 @@ async fn real_opencode2_runs_a_tool_with_a_dot_in_its_name() {
     assert_eq!(results.len(), 1, "{results:?}");
     assert_eq!(results[0]["content"], "THE_DOTTED_TOOL_RAN");
     let calls = rig
-        .call(
-            &binding,
-            "run.tool_calls",
-            json!({"run_id":status["run_id"]}),
-        )
+        .call(&binding, "run.tool_calls", json!({"run_id":run_id}))
         .await;
     assert_eq!(calls["calls"][0]["name"], "probe.search_code", "{calls}");
     rig.running.shutdown().await;
