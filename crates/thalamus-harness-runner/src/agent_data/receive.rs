@@ -205,14 +205,34 @@ impl Receiver {
         &self.door
     }
 
-    /// The folder on this computer of the project that `agent` works in: the only one that the
-    /// person approved and that Agents and Projects confirmed as this project's.
-    pub(crate) async fn agent_folder(&self, agent: &str) -> Result<folder::Folder, ErrorBody> {
-        folder::find(self.registry.as_ref(), agent).await
+    pub(crate) async fn agent_folder(
+        &self,
+        agent: &str,
+        former: &Path,
+    ) -> Result<folder::Folder, ErrorBody> {
+        folder::find(self.registry.as_ref(), agent, Some(former)).await
     }
 
-    pub(crate) async fn project_folder(&self, project: &str) -> Result<folder::Folder, ErrorBody> {
-        folder::of_project(self.registry.as_ref(), project).await
+    pub(crate) async fn project_folder(
+        &self,
+        project: &str,
+        former: &Path,
+    ) -> Result<folder::Folder, ErrorBody> {
+        folder::of_project(self.registry.as_ref(), project, Some(former)).await
+    }
+
+    pub(crate) async fn agent_project(&self, agent: &str) -> Result<Option<String>, ErrorBody> {
+        folder::agent_project(self.registry.as_ref(), agent).await
+    }
+
+    pub(crate) async fn project_has_folder(
+        &self,
+        project: &str,
+        chosen: &Path,
+    ) -> Result<bool, ErrorBody> {
+        folder::project_folders(self.registry.as_ref(), project, Some(chosen))
+            .await
+            .map(|folders| !folders.is_empty())
     }
 
     pub(crate) fn pi_paths(
@@ -368,7 +388,9 @@ impl Receiver {
                             return Err(held(raw));
                         }
                         check_version(kind, &source.host_version, &version)?;
-                        let folder = folder::find(self.registry.as_ref(), &source.agent_id).await?;
+                        let folder = self
+                            .agent_folder(&source.agent_id, Path::new(&root))
+                            .await?;
                         if folder.path != root {
                             return Err(held(raw));
                         }
@@ -406,10 +428,15 @@ impl Receiver {
                 })
                 .await?;
                 let digest = stage::download(&self.door, id, key, &path).await?;
-                let loaded = load(cuts, key, path, digest.clone(), kind).await?;
+                let (loaded, former_folder) = load(cuts, key, path, digest.clone(), kind).await?;
                 check_format(kind, &loaded.format, &version)?;
                 parts::receive::check_own(loaded.needs_part.as_deref(), &req.refs)?;
-                let folder = folder::find(self.registry.as_ref(), &loaded.source.agent_id).await?;
+                let folder = folder::find(
+                    self.registry.as_ref(),
+                    &loaded.source.agent_id,
+                    former_folder.as_deref().map(Path::new),
+                )
+                .await?;
                 let pi_header = if kind == Kind::Pi {
                     let file = loaded.journal().clone();
                     let path = folder.path.clone();
@@ -515,6 +542,7 @@ impl Receiver {
             .move_receive_gates(entries.iter().map(|(entry, _)| entry.key.as_str()))
             .await;
         let mut snapshots = Vec::with_capacity(entries.len());
+        let mut verified_copies = Vec::new();
         if !entries.is_empty() {
             self.check_files(id, entries.iter().map(|(entry, _)| entry))
                 .await?;
@@ -562,7 +590,7 @@ impl Receiver {
                     ));
                     continue;
                 }
-                let mut loaded = load(
+                let (mut loaded, _) = load(
                     cuts,
                     &key,
                     self.path(id, &key),
@@ -754,6 +782,13 @@ impl Receiver {
                     }
                 }
                 target.verify(&loaded, &pending).await?;
+                if matches!(target, host::Target::Chat(_)) {
+                    let original = runner
+                        .session(&key)
+                        .map_err(|why| unavailable(why.message))?
+                        .map(|session| session.launch.open_id);
+                    verified_copies.push((kind, pending.native.clone(), original));
+                }
                 let billing_cut = match &target {
                     host::Target::File(..) => Some(BillingCut::Bytes(loaded.journal().len())),
                     // The module's own gateway records what each request of such a chat cost.
@@ -875,6 +910,12 @@ impl Receiver {
         }
         cuts.gate.arrival_ended(id, None);
         drop(snapshots);
+        drop(_gates);
+        for (kind, native, original) in verified_copies {
+            runner
+                .prune_return_copies(kind.harness(), &native, original)
+                .await;
+        }
         self.remove_files(id).await;
         if !placed.is_empty() {
             runner.drop_arriving(id).await;
@@ -902,7 +943,7 @@ impl Receiver {
             let key = key.to_owned();
             let folder = pending.folder.path.clone();
             stage::blocking(move || {
-                let mut loaded = load_from_replay(
+                let (mut loaded, _) = load_from_replay(
                     &db,
                     &key,
                     kind,
@@ -1180,7 +1221,7 @@ async fn load(
     path: PathBuf,
     digest: Digest,
     kind: Kind,
-) -> Result<Loaded, ErrorBody> {
+) -> Result<(Loaded, Option<String>), ErrorBody> {
     let db = cuts.db.clone();
     let key = key.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -1195,7 +1236,7 @@ fn load_from_replay(
     key: &str,
     kind: Kind,
     stream: stage::Stream,
-) -> Result<Loaded, ErrorBody> {
+) -> Result<(Loaded, Option<String>), ErrorBody> {
     let bytes = stream.state.state_bytes()?;
     let (source, newest) = db
         .with_read(|conn| Ok(runner_snapshot::inspect_move(conn, &bytes, key)))
@@ -1211,6 +1252,7 @@ fn load_from_replay(
             "the cut's harness does not match the requested reference kind",
         ));
     }
+    let mut former_folder = None;
     let native = if kind == Kind::OpenCode {
         let info: Value = serde_json::from_slice(
             stream
@@ -1219,6 +1261,7 @@ fn load_from_replay(
                 .ok_or_else(|| bad("the cut has no session info"))?,
         )
         .map_err(|error| failed("invalid_cut_stream", error.to_string()))?;
+        former_folder = info["location"]["directory"].as_str().map(str::to_owned);
         if let Some(newest) = &newest {
             if !spool::lock(stream.records.as_ref().expect("record stream"))
                 .contains(newest)
@@ -1245,7 +1288,9 @@ fn load_from_replay(
             .ok_or_else(|| bad("the cut has no native session id"))?
             .to_owned()
     } else {
-        journal::native(kind, stream.journal.as_deref().expect("file stream"))?
+        let found = journal::identity(kind, stream.journal.as_deref().expect("file stream"))?;
+        former_folder = found.former_folder;
+        found.native
     };
     if let Some(header) = &stream.header {
         // Check these member names only for the current format. The caller checks
@@ -1267,14 +1312,17 @@ fn load_from_replay(
         || FRAME_VERSION.to_string(),
         |header| header["format"].to_string(),
     );
-    Ok(Loaded {
-        format: super::format(&source.harness, &source.host_version, frame),
-        stream,
-        native,
-        source,
-        newest,
-        needs_part,
-    })
+    Ok((
+        Loaded {
+            format: super::format(&source.harness, &source.host_version, frame),
+            stream,
+            native,
+            source,
+            newest,
+            needs_part,
+        },
+        former_folder,
+    ))
 }
 
 struct Staged {

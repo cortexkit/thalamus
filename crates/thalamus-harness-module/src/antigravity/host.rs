@@ -1891,11 +1891,23 @@ impl Host for AntigravityHost {
         let Some(held) = self.session(key, session) else {
             return false;
         };
+        let original = match self
+            .runner()
+            .map(|runner| runner.session(&held.reference))
+            .transpose()
+        {
+            Ok(record) => record
+                .flatten()
+                .filter(|record| record.session == session.0)
+                .map_or(held.launch_id, |record| record.launch.open_id),
+            Err(_) => return false,
+        };
         if self.stop(key, session).await.is_err() {
             return false;
         }
         self.forget_requests(&held.reference);
-        remove(&held.folder).await
+        self.erase_chat_folders(Some(held.native), original, Some(&held.folder))
+            .await
     }
 
     async fn delete_recorded(&self, key: &str, session: &SessionId, launch: &Launch) -> bool {
@@ -1903,19 +1915,70 @@ impl Host for AntigravityHost {
             return false;
         }
         self.forget_requests(&launch.session_ref);
-        // A chat moved here lives in a folder named by its conversation's id instead of the
-        // launch's.
-        let moved = session
-            .0
-            .parse()
-            .ok()
-            .and_then(|native| self.moved_launch(native));
-        if let Some(moved) = moved {
-            if !remove(&self.root.join(moved.to_string())).await {
+        self.erase_chat_folders(session.0.parse().ok(), launch.open_id, None)
+            .await
+    }
+
+    async fn prune_return_copies(
+        &self,
+        native: &str,
+        original_launch: Option<Uuid>,
+    ) -> Result<(), String> {
+        let native_id = native.parse::<Uuid>().map_err(|why| why.to_string())?;
+        let folders: Vec<_> = [Some(native_id), original_launch]
+            .into_iter()
+            .flatten()
+            .map(|id| self.root.join(id.to_string()))
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            crate::agent_streams::journal::prune_move_copies(&folders)
+        })
+        .await
+        .map_err(|why| why.to_string())?
+        .map_err(|why| why.to_string())
+    }
+}
+
+impl AntigravityHost {
+    async fn erase_chat_folders(
+        &self,
+        native: Option<Uuid>,
+        launch: Uuid,
+        held: Option<&Path>,
+    ) -> bool {
+        let original = self.root.join(launch.to_string());
+        let mut folders = vec![original.clone()];
+        let mut current = vec![original];
+        if let Some(held) = held {
+            folders.push(held.to_owned());
+            current.push(held.to_owned());
+        }
+        if let Some(native) = native.filter(|id| *id != launch) {
+            let moved = self.root.join(native.to_string());
+            // Copies set aside from the move's folder can remain even when its live chat is gone.
+            folders.push(moved.clone());
+            match tokio::fs::metadata(history::path(&process::home(&moved), native)).await {
+                Ok(meta) if meta.is_file() => current.push(moved),
+                Ok(_) => return false,
+                Err(why) if why.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return false,
+            }
+        }
+        let Ok(Ok(older)) = tokio::task::spawn_blocking(move || {
+            crate::agent_streams::journal::copies_for_delete(&folders)
+        })
+        .await
+        else {
+            return false;
+        };
+        current.sort_unstable();
+        current.dedup();
+        for folder in older.iter().chain(&current) {
+            if !remove(folder).await {
                 return false;
             }
         }
-        remove(&self.root.join(launch.open_id.to_string())).await
+        true
     }
 }
 
@@ -1929,6 +1992,83 @@ async fn remove(folder: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn folder_host(rig: &crate::runner::stand_in::Fixture) -> Arc<AntigravityHost> {
+        AntigravityHost::new(
+            rig.ledger.clone(),
+            Config {
+                executable: rig._dir.path().join("unused"),
+                version: "unused".into(),
+                gateway: true,
+            },
+            rig._dir.path(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_recorded_antigravity_chat_deletes_copies_of_both_folders_even_after_the_move_folder_is_gone(
+    ) {
+        let rig = crate::runner::stand_in::fixture();
+        let host = folder_host(&rig);
+        let native = Uuid::new_v4();
+        let launch_id = Uuid::new_v4();
+        let launch: Launch =
+            serde_json::from_value(json!({"project_root": "/p", "open_id": launch_id})).unwrap();
+        let original = host.root.join(launch_id.to_string());
+        let operator = host
+            .root
+            .join(format!("{launch_id}.set-aside-20260101T000000Z"));
+        let moved = host
+            .root
+            .join(format!("{native}.set-aside-20260102T000000Z-move"));
+        let another = host
+            .root
+            .join(format!("{}.set-aside-20260101T000000Z", Uuid::new_v4()));
+        for folder in [&original, &operator, &moved, &another] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("db"), "previous conversation").unwrap();
+        }
+        assert!(
+            host.delete_recorded("closed", &SessionId(native.to_string()), &launch)
+                .await
+        );
+        assert!(!original.exists());
+        assert!(!operator.exists());
+        assert!(!moved.exists());
+        assert!(another.is_dir());
+    }
+
+    #[tokio::test]
+    async fn an_antigravity_return_prunes_only_older_marked_move_copies_across_both_names() {
+        let rig = crate::runner::stand_in::fixture();
+        let host = folder_host(&rig);
+        let native = Uuid::new_v4();
+        let launch = Uuid::new_v4();
+        let older = host
+            .root
+            .join(format!("{launch}.set-aside-20260102T000000Z-move"));
+        let newer = host
+            .root
+            .join(format!("{native}.set-aside-20260102T000000Z-move-10"));
+        let middle = host
+            .root
+            .join(format!("{native}.set-aside-20260102T000000Z-move-9"));
+        let operator = host
+            .root
+            .join(format!("{native}.set-aside-20260103T000000Z"));
+        let active = host.root.join(native.to_string());
+        for folder in [&older, &newer, &middle, &operator, &active] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        host.prune_return_copies(&native.to_string(), Some(launch))
+            .await
+            .unwrap();
+        assert!(!older.exists());
+        assert!(!middle.exists());
+        assert!(newer.is_dir());
+        assert!(operator.is_dir());
+        assert!(active.is_dir());
+    }
 
     #[test]
     fn antigravity_fallback_selection_requires_an_explicit_opt_in_and_no_compaction_provider() {

@@ -41,7 +41,8 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
                                   'thalamus_closed_parts', 'thalamus_client_messages',
                                   'thalamus_pre_tool', 'thalamus_post_tool',
                                   'thalamus_step_pictures', 'thalamus_journal_position',
-                                  'thalamus_bring_back', 'thalamus_open_turn_notes',
+                                  'thalamus_bring_back', 'thalamus_bring_back_chosen_folder',
+                                  'thalamus_open_turn_notes',
                                   'thalamus_ride_refs')
          ORDER BY namespace, version",
     )
@@ -128,6 +129,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_step_pictures".into(), 1),
         ("thalamus_journal_position".into(), 1),
         ("thalamus_bring_back".into(), 1),
+        ("thalamus_bring_back_chosen_folder".into(), 1),
         ("thalamus_open_turn_notes".into(), 1),
         ("thalamus_ride_refs".into(), 1),
     ])
@@ -157,6 +159,110 @@ async fn stopped_steps_chain_opens_on_a_fresh_store() {
     assert_eq!(versions(&Connection::open(store).unwrap()), new_chains());
 }
 
+#[tokio::test]
+async fn a_waiting_chat_from_the_released_store_keeps_its_row_and_takes_a_folder() {
+    use crate::runner::stand_in;
+
+    let source = stand_in::fixture();
+    let owner = stand_in::owner();
+    let reference = owner.session_ref().unwrap();
+    source
+        .call(
+            &owner,
+            "session.send",
+            serde_json::json!({"prompt":"hello", "send_id":"first"}),
+        )
+        .await
+        .unwrap();
+    source.handover_finished(&reference).await;
+    let record = source.runner.session(&reference).unwrap().unwrap();
+    let record = serde_json::to_string(&record).unwrap();
+
+    let dir = tests::module_data_dir();
+    let path = dir.path().join("store.db");
+    let descriptor = serde_json::from_value(tests::ack(&path).storage.unwrap()).unwrap();
+    let previous = crate::removals::open(&descriptor).unwrap();
+    for (name, chain) in crate::store_schema::CHAINS {
+        if !name.starts_with("thalamus_bring_back_") {
+            thalamus_high_water::restore_install::apply(&previous, name, chain).unwrap();
+        }
+    }
+    previous.with_conn_fenced(|tx| {
+        let columns = tx.prepare("SELECT name FROM pragma_table_info('harness_runner_bring_back') ORDER BY cid")?
+            .query_map([], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(columns, ["session_ref", "state", "used_at_ms", "attempts", "due_at_ms", "code", "reason"]);
+        assert_eq!(versions(tx)["thalamus_bring_back"], 1);
+        tx.execute("INSERT INTO harness_runner_session VALUES (?1,?2,1)", params![reference, record])?;
+        tx.execute(
+            "INSERT INTO harness_runner_bring_back(session_ref,state,used_at_ms,attempts,due_at_ms,code,reason)
+             VALUES (?1,'waiting',101,2,303,'needs_folder','/old/work')",
+            [&reference],
+        )
+    }).unwrap();
+    drop(previous);
+
+    let (store, ledger) = tests::open(&path);
+    let rig = stand_in::fixture_over(
+        dir,
+        crate::runner::host::OPENCODE2,
+        &[crate::runner::host::OPENCODE2],
+        store,
+        ledger,
+    );
+    let row = || {
+        rig.store
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT state,used_at_ms,attempts,due_at_ms,code,reason,chosen_folder
+         FROM harness_runner_bring_back WHERE session_ref=?1",
+                    [&reference],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, u32>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, Option<String>>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                            r.get::<_, Option<String>>(6)?,
+                        ))
+                    },
+                )
+            })
+            .unwrap()
+    };
+    assert_eq!(
+        row(),
+        (
+            "waiting".into(),
+            101,
+            2,
+            303,
+            Some("needs_folder".into()),
+            Some("/old/work".into()),
+            None
+        )
+    );
+    let chosen = rig._dir.path().join("chosen");
+    std::fs::create_dir(&chosen).unwrap();
+    rig.runner
+        .choose_return_folder(&reference, &chosen)
+        .await
+        .unwrap();
+    assert_eq!(
+        row(),
+        (
+            "waiting".into(),
+            101,
+            2,
+            0,
+            None,
+            None,
+            Some(chosen.canonicalize().unwrap().to_str().unwrap().into())
+        )
+    );
+}
+
 #[test]
 fn recovery_index_covers_existing_calls_and_tracks_rollback_writes() {
     let dir = tempfile::tempdir().unwrap();
@@ -176,6 +282,7 @@ fn recovery_index_covers_existing_calls_and_tracks_rollback_writes() {
                     | "thalamus_step_pictures"
                     | "thalamus_journal_position"
                     | "thalamus_bring_back"
+                    | "thalamus_bring_back_chosen_folder"
                     | "thalamus_open_turn_notes"
                     | "thalamus_ride_refs"
             ) {
@@ -652,6 +759,7 @@ fn a_previous_store_upgrades_to_an_indexed_delivery_retirement_lookup() {
     previous.remove("thalamus_step_pictures");
     previous.remove("thalamus_journal_position");
     previous.remove("thalamus_bring_back");
+    previous.remove("thalamus_bring_back_chosen_folder");
     previous.remove("thalamus_open_turn_notes");
     previous.remove("thalamus_ride_refs");
     for (name, chain) in crate::store_schema::CHAINS {

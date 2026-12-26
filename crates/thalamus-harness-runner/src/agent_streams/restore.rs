@@ -1131,7 +1131,7 @@ impl RestoreHeads for RunnerRecords {
 }
 
 /// The code of a chat that waits until its folder on this computer is known.
-pub(super) const NEEDS_FOLDER: &str = "needs_folder";
+pub(crate) const NEEDS_FOLDER: &str = "needs_folder";
 
 /// Why a chat couldn't be brought back.
 #[derive(Debug)]

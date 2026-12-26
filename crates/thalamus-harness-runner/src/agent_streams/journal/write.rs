@@ -105,6 +105,7 @@ fn aside_name(place: &Path) -> Option<String> {
 }
 
 const ASIDE: &str = ".set-aside-";
+const MOVE: &str = "-move";
 
 /// The folders set aside from `place`, oldest first.
 pub fn set_aside(place: &Path) -> Vec<PathBuf> {
@@ -127,6 +128,95 @@ pub fn set_aside(place: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// A checked listing for cleanup. A partly read directory must never decide which copies go.
+fn copies(places: &[PathBuf], moving_only: bool) -> std::io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for place in places {
+        let (Some(parent), Some(prefix)) = (place.parent(), aside_name(place)) else {
+            continue;
+        };
+        let entries = match std::fs::read_dir(parent) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix(&prefix)) else {
+                continue;
+            };
+            let Some((stamp, rest)) = suffix.split_at_checked(16) else {
+                continue;
+            };
+            if !stamp.bytes().enumerate().all(|(i, byte)| match i {
+                8 => byte == b'T',
+                15 => byte == b'Z',
+                _ => byte.is_ascii_digit(),
+            }) {
+                continue;
+            }
+            let (moved, rest) = rest
+                .strip_prefix(MOVE)
+                .map_or((false, rest), |rest| (true, rest));
+            if moving_only && !moved {
+                continue;
+            }
+            let attempt = if rest.is_empty() {
+                1
+            } else if let Some(attempt) = rest
+                .strip_prefix('-')
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|n| *n >= 2)
+            {
+                attempt
+            } else {
+                continue;
+            };
+            if entry.file_type()?.is_dir() {
+                found.push((stamp.to_owned(), attempt, entry.path()));
+            }
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    Ok(found.into_iter().map(|(_, _, path)| path).collect())
+}
+
+/// Collect all known copies for explicit deletion, including copies from a manual restore.
+pub fn copies_for_delete(places: &[PathBuf]) -> std::io::Result<Vec<PathBuf>> {
+    copies(places, false)
+}
+
+/// Only copies marked by a move may be pruned. Keep the newest across both folder names.
+pub fn prune_move_copies(places: &[PathBuf]) -> std::io::Result<()> {
+    let mut found = copies(places, true)?;
+    found.pop();
+    for folder in found {
+        match std::fs::remove_dir_all(folder) {
+            Err(why) if why.kind() != std::io::ErrorKind::NotFound => return Err(why),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn a_failed_copy_listing_does_not_prune_copies_listed_before_the_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().join("chat");
+    let older = root.path().join("chat.set-aside-20260101T000000Z-move");
+    let newest = root.path().join("chat.set-aside-20260102T000000Z-move");
+    std::fs::create_dir(&older).unwrap();
+    std::fs::create_dir(&newest).unwrap();
+    let not_a_directory = root.path().join("not-a-directory");
+    std::fs::write(&not_a_directory, "file").unwrap();
+    assert!(prune_move_copies(&[base, not_a_directory.join("chat")]).is_err());
+    assert!(older.is_dir());
+    assert!(newest.is_dir());
+}
+
 fn present(path: &Path) -> Result<bool, Refused> {
     match path.symlink_metadata() {
         Ok(_) => Ok(true),
@@ -135,14 +225,15 @@ fn present(path: &Path) -> Result<bool, Refused> {
     }
 }
 
-fn put_aside(place: &Path) -> Result<PathBuf, Refused> {
+fn put_aside(place: &Path, moving: bool) -> Result<PathBuf, Refused> {
     let name = aside_name(place).ok_or_else(|| failed("the chat's folder has no name"))?;
     let stamp = thalamus_high_water::restore_install::utc_stamp(std::time::SystemTime::now());
-    let mut to = place.with_file_name(format!("{name}{stamp}"));
+    let mark = if moving { MOVE } else { "" };
+    let mut to = place.with_file_name(format!("{name}{stamp}{mark}"));
     let mut again = 1;
     while present(&to)? {
         again += 1;
-        to = place.with_file_name(format!("{name}{stamp}-{again}"));
+        to = place.with_file_name(format!("{name}{stamp}{mark}-{again}"));
     }
     std::fs::rename(place, &to).map_err(io)?;
     tracing::warn!(target: "agent_streams", folder = %place.display(), aside = %to.display(),
@@ -163,6 +254,21 @@ pub(crate) struct Order<'a> {
 
 /// Write the chat in `records` to its place, and answer the folders that were set aside.
 pub(crate) fn write(order: &Order<'_>, records: &mut Records) -> Result<Vec<PathBuf>, Refused> {
+    write_chat(order, records, false)
+}
+
+pub(crate) fn write_moved(
+    order: &Order<'_>,
+    records: &mut Records,
+) -> Result<Vec<PathBuf>, Refused> {
+    write_chat(order, records, true)
+}
+
+fn write_chat(
+    order: &Order<'_>,
+    records: &mut Records,
+    moving: bool,
+) -> Result<Vec<PathBuf>, Refused> {
     let parent = order
         .place
         .parent()
@@ -187,7 +293,7 @@ pub(crate) fn write(order: &Order<'_>, records: &mut Records) -> Result<Vec<Path
                 .host
                 .idle(folder)
                 .map_err(|why| Refused::new("agent_stream_chat_runs", why))?;
-            aside.push(put_aside(folder)?);
+            aside.push(put_aside(folder, moving)?);
         }
         std::fs::rename(&building, order.place).map_err(io)?;
         sync(parent)?;

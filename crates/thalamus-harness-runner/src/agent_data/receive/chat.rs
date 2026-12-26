@@ -2,9 +2,8 @@
 //! ([`crate::agent_streams::journal`]): where a moved-in chat goes, how it is written, and
 //! how the written chat is checked against its cut.
 //!
-//! A moved-in chat gets the folder named by its conversation's id. A copy that this computer
-//! closed before stays where it was: a return that brings a longer history sets that folder
-//! aside, by a rename, and never deletes it.
+//! A moved-in chat gets the folder named by its conversation's id. The files left when the chat
+//! moved away stay in place until a return with a longer history sets them aside.
 use super::{digest_mismatch, failed, host::Connected, spool, stage, ErrorBody, Host, Pending};
 use crate::agent_streams::journal::{write, ChatFolders, Facts};
 use std::path::PathBuf;
@@ -124,7 +123,7 @@ impl Chat {
             .filter(|_| replace)
             .and_then(|file| self.host.folder(file))
             .filter(|folder| *folder != self.place);
-        write::write(
+        write::write_moved(
             &write::Order {
                 host: self.host.as_ref(),
                 native: &self.native,

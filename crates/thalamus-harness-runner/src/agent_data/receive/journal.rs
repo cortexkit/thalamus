@@ -360,7 +360,7 @@ pub fn returned(
     let target = host.target(&root, key, native, project, None)?;
     if target != file && present(&target)? {
         let held = private_fs::open_regular(&target).map_err(io_error)?;
-        if native_in(kind, held).ok().as_deref() != Some(native) {
+        if !identity_in(kind, held).is_ok_and(|found| found.native == native) {
             return Err(occupied());
         }
     }
@@ -418,14 +418,24 @@ pub(super) fn write(path: &Path, expected: &spool::File, replace: bool) -> Resul
 }
 
 pub fn native(kind: Kind, file: &spool::File) -> Result<String, ErrorBody> {
-    native_in(kind, file.open().map_err(io_error)?)
+    identity(kind, file).map(|found| found.native)
 }
 
-fn native_in(kind: Kind, journal: impl Read) -> Result<String, ErrorBody> {
+pub(super) struct Identity {
+    pub native: String,
+    pub former_folder: Option<String>,
+}
+
+pub(super) fn identity(kind: Kind, file: &spool::File) -> Result<Identity, ErrorBody> {
+    identity_in(kind, file.open().map_err(io_error)?)
+}
+
+fn identity_in(kind: Kind, journal: impl Read) -> Result<Identity, ErrorBody> {
     let mut reader = BufReader::new(journal);
     let bad = |message| failed("invalid_cut_stream", message);
     let mut line = Vec::new();
     let mut id = None;
+    let mut former_folder = None;
     while bounded::line(&mut reader, &mut line).map_err(line_error)? != 0 {
         if let Ok(row) = serde_json::from_slice::<Value>(&line) {
             match kind {
@@ -433,6 +443,7 @@ fn native_in(kind: Kind, journal: impl Read) -> Result<String, ErrorBody> {
                     id = (row["type"] == "session")
                         .then(|| row["id"].as_str().map(str::to_owned))
                         .flatten();
+                    former_folder = row["cwd"].as_str().map(str::to_owned);
                     break;
                 }
                 Kind::ClaudeCode => {
@@ -450,6 +461,10 @@ fn native_in(kind: Kind, journal: impl Read) -> Result<String, ErrorBody> {
         }
     }
     id.filter(|id| !id.is_empty())
+        .map(|native| Identity {
+            native,
+            former_folder,
+        })
         .ok_or_else(|| bad("the cut's journal has no native session id"))
 }
 

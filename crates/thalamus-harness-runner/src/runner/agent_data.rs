@@ -467,6 +467,20 @@ impl Runner {
         }
     }
 
+    pub(crate) async fn prune_return_copies(
+        &self,
+        harness: &str,
+        native: &str,
+        original_launch: Option<uuid::Uuid>,
+    ) {
+        let Some(host) = self.hosts.get(harness) else {
+            return;
+        };
+        if let Err(why) = host.prune_return_copies(native, original_launch).await {
+            tracing::warn!(harness, native, %why, "older copies of the returned chat could not be trimmed");
+        }
+    }
+
     pub(crate) async fn move_receive_gates<'a>(
         &self,
         keys: impl IntoIterator<Item = &'a str>,

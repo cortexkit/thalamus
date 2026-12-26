@@ -227,7 +227,7 @@ written. One that is in use on another computer refuses `session.send_status`, t
 
 | Code | Meaning |
 |---|---|
-| `session_restoring` | It is being brought back, or waits. Repeat the call after `detail.retry_after_ms`. The message is written for the person, and `detail.reason` names the state: `restoring` ("This chat is being brought back from the backup."), `needs_folder` ("This chat comes back once its folder is chosen on this computer. It was <old folder>."; `detail.folder` holds the old folder), `still_used` ("The computer that the backup is from still uses this chat. It comes back here a few minutes after CortexKit stops there.") or `failing` ("This chat couldn't be brought back from the backup yet. CortexKit keeps trying."). With `needs_owner`, which only a message gets and which has no `retry_after_ms`, the chat is here and can be read, but no module on this computer has registered its scope, so a turn would get no account. The chat goes on once that module's data are here, too. |
+| `session_restoring` | It is being brought back, or waits. Repeat the call after `detail.retry_after_ms`. The message is written for the person, and `detail.reason` names the state: `restoring` ("This chat is being brought back from the backup."), `needs_folder` (choose a folder with `agent_streams.choose_folder`; `detail.folder` holds the old folder), `still_used` ("The computer that the backup is from still uses this chat. It comes back here a few minutes after CortexKit stops there.") or `failing` ("This chat couldn't be brought back from the backup yet. CortexKit keeps trying."). With `needs_owner`, which only a message gets and which has no `retry_after_ms`, the chat is here and can be read, but no module on this computer has registered its scope, so a turn would get no account. The chat goes on once that module's data are here, too. |
 | `session_held_elsewhere` | It is in use on another computer, which the message names if it is known. It isn't brought back here while that is so. After its `session.release` the name stays held, and only a move brings the chat here. |
 | `session_not_backed_up` | Its data are missing and the backup doesn't hold them. The backup is asked again once an hour, because the chat may reach it yet: this computer wasn't signed in to it, or the old one had not sent everything. |
 
@@ -244,10 +244,13 @@ A restored store can come from a computer whose user had other folders, so a ses
 computer's places before anything of it is downloaded. The folder it works in is the first of
 these that is a directory here:
 
-1. the `workdir` of its scope, as `scope.describe` gives it for the live epoch, whatever epoch
+1. the folder the person chose for this chat with `agent_streams.choose_folder`;
+2. the `workdir` of its scope, as `scope.describe` gives it for the live epoch, whatever epoch
    the session was recorded under;
-2. for an agent's chat, the one approved, bound folder of the agent's project;
-3. the recorded folder.
+3. an approved, bound folder of its project. For a restore or a move, prefer the previous path
+   if known, then a folder with the same last name if only one matches, then the first folder
+   in the order that Agents and Projects gives (sorted by path);
+4. the recorded folder.
 
 Without any of them the session waits (`needs_folder`), and nothing is downloaded or written. It
 is looked at again every minute, when somebody calls it, and when an agent comes to this
@@ -1029,7 +1032,10 @@ when its database is gone, damaged, or holds fewer steps than the backup. It com
 the folder it had. A folder that is still there is never written into or deleted: it is
 renamed to `<folder>.set-aside-<time>`, and only while no agent runs for the chat
 (`agent_stream_chat_runs` otherwise). The answer lists such folders as `set_aside`, also on
-a dry run; delete them once you don't need them. Other callers are refused
+a dry run. The module keeps these copies until the chat is deleted. A move that rebuilds an
+Antigravity chat marks the copies it sets aside with `-move`. After the rebuilt chat is verified
+and activated, at most the newest marked copy stays. Unmarked copies, including those from
+earlier versions, are kept until the chat is deleted. Other callers are refused
 `caller_forbidden`; a restorer that is not running or cannot complete the request
 returns `unavailable`.
 
@@ -1043,12 +1049,12 @@ request before doing any work. From a terminal or other plain connection:
 | `harness.install`, `harness.remove` | Ask: from a terminal the person must approve the prompt each time, at every level. CortexKit's own desktop and phone apps, which the daemon recognizes, may confirm it themselves. At Locked, the daemon refuses these operations from a terminal without prompting. |
 | `harness_move.translate`, `scenario.copy` | Routine: the daemon can approve without a prompt at Open. At Balanced and Locked, the person must approve the prompt. |
 
-`harness.status`, `harness.install` and `harness.remove` answer any program of the person on a
+`harness.status`, `harness.install`, `harness.remove` and `agent_streams.choose_folder` answer any program of the person on a
 management route without a scope. An app may name itself in its route's identity (`harness` and
 `session`). A route with a scope is a chat's, and is refused `caller_forbidden`, like another
 module's route.
 
-`harness.status` and `harness.install` also answer a paired phone that proved, on its
+`harness.status`, `harness.install` and `agent_streams.choose_folder` also answer a paired phone that proved, on its
 connection, that it runs the released app. Subconscious stamps who opened a route and that
 proof (`peer-build/v1`), so nothing a phone sends counts for it. The person confirms an
 install on the phone, as the computer's safety level says: with a tap, or with "Verify it's
@@ -1080,6 +1086,13 @@ A row of `harness.status` has these members about versions besides `version` and
 A `failed` row has the `reason_code` `took_too_long` for a program that was started and didn't
 answer in time. A program that was just downloaded gets two minutes for its first start, and
 20 seconds later on.
+
+`agent_streams.choose_folder` (mutate) takes `{"session_ref":"…","folder":"/absolute/path"}`
+and answers `{"result":{"state":"restoring"}}`. It makes that chat due at once and needs no
+confirmation. The folder must exist and be usable; the module stores its canonical path. For a
+chat of a project, the folder must be approved and bound to that project on this computer.
+`folder_missing` also covers a folder that doesn't meet those conditions; `not_waiting` means
+the chat is no longer waiting for a folder. [Wire examples](../crates/thalamus-harness-module/test-vectors/thalamus-choose-folder-v1/README.md).
 
 At most one question for each operation, and four in all, wait for the person at a time. A
 further request is refused `busy`, and its message says which question to answer first. Its

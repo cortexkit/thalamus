@@ -1502,7 +1502,13 @@ mod moves {
 
         chat.write(&info, &longer, true).unwrap();
         assert!(!host.place().exists());
-        assert_eq!(set_aside(&host.place()).len(), 1);
+        let copies = set_aside(&host.place());
+        assert_eq!(copies.len(), 1);
+        assert!(copies[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with("-move"));
         let moved = host.root.join(NATIVE).join("journal.db");
         assert!(dump(&moved)
             .iter()

@@ -13,6 +13,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use subc_protocol::Principal;
 
+mod choose_folder;
+
 /// What a waiting chat still answers: the runner's own records of a send, and its deletion.
 const ANSWERED: &[&str] = &[
     ops::ROLE_DESCRIBE,
@@ -146,16 +148,24 @@ impl Runner {
 
     /// The folder on this computer that a chat which is brought back works in: the first of
     /// these that is a directory here.
+    /// A folder the person chose for the chat comes first. Otherwise try:
     /// 1. The folder of its scope, which its owner registered with the daemon for this
     ///    computer. The scope's epoch may be any: it rises when the folder is chosen anew.
-    /// 2. The one folder of its project, as for a chat that a move brings: the agent's project
-    ///    for an agent's chat, and the one its scope names for any other. Of several folders,
-    ///    nobody but the person can say which it is.
+    /// 2. An approved folder of its project, chosen by the same rule as for a move.
     /// 3. The recorded folder, which is this computer's when only its data were lost.
     async fn returning_folder(
         &self,
         session: &SessionRecord,
+        chosen: Option<&str>,
     ) -> Result<Option<String>, (String, String)> {
+        if let Some(chosen) = chosen {
+            return match self.valid_return_folder(session, Path::new(chosen)).await {
+                Ok(folder) if folder == chosen => Ok(Some(folder)),
+                Ok(_) => Ok(None),
+                Err(why) if why.code == "folder_missing" => Ok(None),
+                Err(why) => Err((why.code, why.message)),
+            };
+        }
         let recorded = &session.project_root;
         // The recorded spelling stays when it names the same folder.
         let here = |path: &str| -> Option<String> {
@@ -192,8 +202,12 @@ impl Runner {
             .filter(|_| agent.or(project).is_some())
         {
             let found = match (agent, project) {
-                (Some(agent), _) => receiver.agent_folder(agent).await,
-                (None, project) => receiver.project_folder(project.unwrap_or_default()).await,
+                (Some(agent), _) => receiver.agent_folder(agent, Path::new(recorded)).await,
+                (None, project) => {
+                    receiver
+                        .project_folder(project.unwrap_or_default(), Path::new(recorded))
+                        .await
+                }
             };
             match found {
                 Ok(found) => {
@@ -225,7 +239,11 @@ impl Runner {
         let Some(session) = self.session(reference).map_err(refused)? else {
             return Ok(Placed::Here);
         };
-        let Some(folder) = self.returning_folder(&session).await? else {
+        let chosen = self
+            .db()
+            .with_read(|conn| choose_folder::chosen(conn, reference))
+            .map_err(|why| unavailable(why.into()))?;
+        let Some(folder) = self.returning_folder(&session, chosen.as_deref()).await? else {
             return Ok(Placed::NoFolder(session.project_root));
         };
         let host = self.hosts.get(&session.harness).ok_or_else(|| {
@@ -237,14 +255,12 @@ impl Runner {
         let place = host
             .place_here(reference, &session, Path::new(&folder))
             .await?;
+        let records_billing_owner = host.records_billing_owner();
         let same = session.content.as_ref() == Some(&place.content)
             && session.project_root == folder
             && session.launch.project_root == folder
             && session.launch.private_host_paths == place.private_host_paths;
-        if same {
-            return Ok(Placed::Here);
-        }
-        {
+        let placed = {
             let _writes = self
                 .store
                 .cuts
@@ -254,8 +270,15 @@ impl Runner {
             let now = self.now();
             self.store
                 .write(reference, |tx| {
+                    if choose_folder::chosen(tx.tx, reference)? != chosen {
+                        return Ok(false);
+                    }
+                    choose_folder::placing(tx.tx, reference)?;
+                    if same {
+                        return Ok(true);
+                    }
                     let Some(mut record) = tx.session::<SessionRecord>()? else {
-                        return Ok(());
+                        return Ok(false);
                     };
                     record.content = Some(place.content.clone());
                     record.project_root.clone_from(&folder);
@@ -267,7 +290,7 @@ impl Runner {
                     // The list of what is billed names an owner for each folder that a host
                     // made itself. A chat gets its first such folder here if its host only
                     // read a file of the person's before.
-                    if host.records_billing_owner() && record.launch.owner_session.is_none() {
+                    if records_billing_owner && record.launch.owner_session.is_none() {
                         record.launch.owner_session = Some(record.session.clone());
                         record.launch.owner_principal = match &record.owner.principal {
                             Principal::Reserved { module_id } => Some(module_id.clone()),
@@ -281,9 +304,19 @@ impl Runner {
                         reference,
                         &folder,
                         place.private_host_paths.as_ref(),
-                    )
+                    )?;
+                    Ok(true)
                 })
-                .map_err(unavailable)?;
+                .map_err(unavailable)?
+        };
+        if !placed {
+            return Err((
+                "unavailable".into(),
+                "the chat's folder choice changed".into(),
+            ));
+        }
+        if same {
+            return Ok(Placed::Here);
         }
         // Its repair after the restore of the store is still to come (`settle_return`).
         self.forget_chat(reference, false);

@@ -214,6 +214,11 @@ pub(crate) fn manifest_with_harnesses(
                     description: Some("Remove a harness's private Thalamus copies.".into()),
                 },
                 ManagementOperation {
+                    name: harness_ops::CHOOSE_FOLDER.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Choose a folder for a chat waiting to be brought back from backup.".into()),
+                },
+                ManagementOperation {
                     name: chat_import::LIST_SOURCES.into(),
                     kind: ManagementOperationKind::Query,
                     description: Some("List existing OpenCode and Pi chats without changing them.".into()),
@@ -277,6 +282,8 @@ pub(crate) fn manifest_with_harnesses(
         .expect("harness install has a declared operation and a valid title")
         .operation_title(harness_ops::REMOVE, "Remove a private harness")
         .expect("harness removal has a declared operation and a valid title")
+        .operation_title(harness_ops::CHOOSE_FOLDER, "Choose a folder for a returning chat")
+        .expect("choosing a folder has a declared operation and a valid title")
         .operation_title(chat_import::LIST_SOURCES, "List chats for import")
         .expect("import listing has a declared operation and a valid title")
         .operation_title(chat_import::PREPARE, "Prepare an existing chat for install")
@@ -3228,11 +3235,12 @@ async fn serve_control<R: AsyncRead + Unpin>(
                             send(tx, error(&frame, "busy", "bounded query queue full")?).await?;
                             continue;
                         }
-                        let Some(management) = management.clone() else {
+                        let management = management.clone();
+                        if !request.needs_runner() && management.is_none() {
                             send(tx, error(&frame, "unavailable", "harness management has no module data directory")?).await?;
                             continue;
-                        };
-                        let question = request.confirmation(&management).map(|summary| {
+                        }
+                        let question = request.confirmation(management.as_deref()).map(|summary| {
                             summary.map(|summary| confirmations.ask(tx, &frame, op, summary))
                         });
                         let question = match question {
@@ -3247,9 +3255,18 @@ async fn serve_control<R: AsyncRead + Unpin>(
                             }
                         };
                         let egress = tx.clone();
+                        let serving = serving.clone();
                         event_jobs.spawn(async move {
                             let response = operator_confirm::then(&frame, question, async {
-                                match request.serve(&management).await {
+                                let runner = if request.needs_runner() {
+                                    match served_once_started(serving).await {
+                                        Ok((runner, _, _)) => Some(runner),
+                                        Err(why) => return error(&frame, "unavailable", &why),
+                                    }
+                                } else {
+                                    None
+                                };
+                                match request.serve(management.as_deref(), runner.as_deref()).await {
                                     Ok(value) => reply(&frame, FrameType::Response, value?),
                                     Err(refusal) => refusal_frame(&frame, &refusal),
                                 }

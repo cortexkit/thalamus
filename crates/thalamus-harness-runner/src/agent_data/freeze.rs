@@ -94,7 +94,7 @@ impl std::fmt::Display for Frozen {
                 write!(f, "This chat is being brought back from the backup.")
             }
             Self::Returning(Returning::NeedsFolder(folder)) => {
-                write!(f, "This chat comes back once its folder is chosen on this computer. It was {folder}.")
+                write!(f, "Choose a folder for this chat on this computer to bring it back. Its previous folder was {folder}.")
             }
             Self::Returning(Returning::StillUsed) => {
                 write!(f, "The computer that the backup is from still uses this chat. It comes back here a few minutes after CortexKit stops there.")

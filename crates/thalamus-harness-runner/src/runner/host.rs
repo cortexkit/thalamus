@@ -1562,6 +1562,15 @@ pub trait Host: std::any::Any + Send + Sync {
     async fn delete_recorded(&self, key: &str, session: &SessionId, _launch: &Launch) -> bool {
         self.delete(key, session).await
     }
+
+    /// Trim old native copies after a move's rebuilt chat has been verified and committed.
+    async fn prune_return_copies(
+        &self,
+        _native: &str,
+        _original_launch: Option<uuid::Uuid>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
     /// Publish that an idle session is due and query the host's reader without
     /// erasing anything. Until the reader permits retirement, history stays live.
     async fn retirement_reader_ready(

@@ -32,7 +32,7 @@ pub(crate) mod write;
 pub use facts::{Facts, CONVERSATION};
 pub use row::{Key, Row};
 pub use rusqlite::types::Value as Column;
-pub use write::set_aside;
+pub use write::{copies_for_delete, prune_move_copies, set_aside};
 
 /// The code a stream stops with when a database has a shape that can't be carried whole.
 pub const UNSUPPORTED: &str = "agent_stream_unsupported_journal";

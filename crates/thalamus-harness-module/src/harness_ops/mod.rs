@@ -44,7 +44,7 @@ use crate::{
 };
 
 pub use operations::{decode_mutation, Reply};
-pub(crate) use wire_request::{WireRequest, INSTALL, REMOVE, STATUS};
+pub(crate) use wire_request::{WireRequest, CHOOSE_FOLDER, INSTALL, REMOVE, STATUS};
 
 /// [`StatusRow::source`] of a copy that the person installed.
 const PERSON: &str = "person";

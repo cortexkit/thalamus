@@ -189,10 +189,8 @@ async fn a_chat_without_a_folder_waits_until_one_is_chosen() {
     assert_eq!(rig.door.calls("session.read"), 0, "nothing is downloaded");
     let refused = rig.send("a").await.unwrap_err();
     assert_eq!(refused.code, "session_restoring");
-    assert_eq!(
-        refused.message,
-        format!("This chat comes back once its folder is chosen on this computer. It was {old}.")
-    );
+    assert!(refused.message.starts_with("Choose a folder for this chat"));
+    assert!(refused.message.contains(old));
     let detail = refused.detail.unwrap();
     assert_eq!(detail["reason"], "needs_folder");
     assert_eq!(detail["folder"], old);
@@ -208,6 +206,36 @@ async fn a_chat_without_a_folder_waits_until_one_is_chosen() {
     let folder = rig.folder("chosen");
     there.scope(&folder);
     assert_eq!(rig.work(&worker).await, None);
+    assert!(there.whole("a"));
+    assert_eq!(there.record("a").project_root, folder);
+}
+
+#[tokio::test]
+async fn a_chosen_return_folder_survives_restart_takes_priority_and_is_due_now() {
+    let mut there = Elsewhere::new(&["a"]).await;
+    let reference = reference("a");
+    assert_eq!(there.rig.work(&there.rig.worker()).await, Some(FOLDER));
+    let folder = there.rig.folder("chosen");
+    let spelled = Path::new(&folder).join("../chosen");
+    let runner = &there.rig.f.runner;
+    runner
+        .choose_return_folder(&reference, &spelled)
+        .await
+        .unwrap();
+    let row = there.rig.row("a").unwrap();
+    assert_eq!(row.chosen_folder.as_deref(), Some(folder.as_str()));
+    assert_eq!(row.due, 0);
+    assert_eq!(
+        runner.check_returning_for_test(&reference).detail.unwrap()["reason"],
+        "restoring"
+    );
+
+    // Both the live scope and the recorded folder now exist, but neither was chosen.
+    there.scope(&there.rig.folder("scope"));
+    std::fs::create_dir_all(there.old_home.join("shop")).unwrap();
+    assert!(there.rig.start(false));
+    there.connect();
+    assert_eq!(there.rig.work(&there.rig.worker()).await, None);
     assert!(there.whole("a"));
     assert_eq!(there.record("a").project_root, folder);
 }
@@ -259,7 +287,7 @@ async fn the_scopes_folder_comes_before_the_projects_and_that_before_the_recorde
         (None, &["project-a"], true, Some("project-a")),
         (None, &["project-a"], false, Some("project-a")),
         (None, &[], true, Some("recorded")),
-        (None, &["project-a", "project-b"], false, None),
+        (None, &["project-a", "project-b"], false, Some("project-a")),
         (None, &[], false, None),
     ];
     for (scope, project, recorded, expected) in cases {

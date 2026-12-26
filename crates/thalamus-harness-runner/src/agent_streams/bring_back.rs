@@ -394,6 +394,7 @@ struct Row {
     due: u64,
     code: Option<String>,
     reason: Option<String>,
+    chosen_folder: Option<String>,
 }
 
 impl Row {
@@ -431,7 +432,7 @@ impl Row {
 fn rows(store: &SqliteStore) -> Result<Vec<Row>, crate::Error> {
     Ok(store.with_read(|conn| {
         conn.prepare(
-            "SELECT session_ref, state, used_at_ms, attempts, due_at_ms, code, reason
+            "SELECT session_ref, state, used_at_ms, attempts, due_at_ms, code, reason, chosen_folder
              FROM harness_runner_bring_back WHERE due_at_ms < ?1",
         )?
         .query_map([PARKED], |row| {
@@ -443,6 +444,7 @@ fn rows(store: &SqliteStore) -> Result<Vec<Row>, crate::Error> {
                 due: row.get::<_, i64>(4)?.max(0) as u64,
                 code: row.get(5)?,
                 reason: row.get(6)?,
+                chosen_folder: row.get(7)?,
             })
         })?
         .collect()
@@ -989,7 +991,8 @@ impl Worker {
             let written = tx.execute(
                 &format!(
                     "UPDATE harness_runner_bring_back SET state=?2, attempts=?3, due_at_ms=?4,
-                     code=?5, reason=?6 WHERE session_ref=?1 AND NOT ({PARKED_ROW})"
+                     code=?5, reason=?6 WHERE session_ref=?1 AND NOT ({PARKED_ROW})
+                     AND chosen_folder IS ?7"
                 ),
                 params![
                     row.session,
@@ -997,7 +1000,8 @@ impl Worker {
                     row.attempts,
                     sql(row.due),
                     row.code,
-                    row.reason
+                    row.reason,
+                    row.chosen_folder,
                 ],
             )?;
             Ok(written == 1)

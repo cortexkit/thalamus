@@ -9,6 +9,8 @@ use subc_protocol::{
 };
 use tokio::net::TcpListener;
 
+#[path = "choose_folder_tests.rs"]
+mod choose_folder;
 #[path = "phone_tests.rs"]
 mod phones;
 #[path = "sample_tests.rs"]
@@ -172,6 +174,7 @@ fn harness_management_manifest_declares_queries_and_mutations() {
         ("harness.status", "query"),
         ("harness.install", "mutate"),
         ("harness.remove", "mutate"),
+        ("agent_streams.choose_folder", "mutate"),
     ] {
         let operation = roles
             .iter()
