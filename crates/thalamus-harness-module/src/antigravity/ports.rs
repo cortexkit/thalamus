@@ -446,7 +446,6 @@ impl PayerSink for PayerPort {
         let Some(runner) = self.runner.upgrade() else {
             return;
         };
-        let Some(payer) = runner.payer() else { return };
         // The gateway authenticates the runner-level reference. The billing feed
         // joins attempts on the native session id, as it does for other hosts.
         if let Ok(Some(record)) = runner.session(&row.session) {
@@ -454,9 +453,7 @@ impl PayerSink for PayerPort {
                 row.session = host.native_id.0;
             }
         }
-        if let Err(error) = payer.insert(&[row]) {
-            tracing::warn!(target:"antigravity", %error, "Antigravity gateway payer row was not stored");
-        }
+        runner.queue_payer_row(&row);
     }
 }
 

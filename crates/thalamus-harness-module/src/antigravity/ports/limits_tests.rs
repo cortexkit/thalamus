@@ -95,3 +95,56 @@ async fn only_a_session_started_without_tools_names_the_tools_it_may_offer() {
         .unwrap();
     assert_eq!(port.only_tools(&session).await, Ok(Some(Vec::new())));
 }
+
+/// The billing store refuses a write, because the disk is full, say. The row waits in the
+/// runner's store and is written once the billing store takes it.
+#[tokio::test]
+async fn a_billing_row_that_cannot_be_stored_now_is_stored_later() {
+    let (f, _port, session) = chat().await;
+    let folder = tempfile::tempdir().unwrap();
+    let (store, high_water) =
+        crate::payer::store::open(&crate::payer::store::path(folder.path())).unwrap();
+    let clock = Box::new(|| 1_000);
+    let payer = crate::payer::Payer::with(store, high_water, None, clock, Default::default());
+    let payer = Arc::new(payer);
+    *f.runner.store.payer.write().unwrap() = Some(payer.clone());
+    let refuse = |sql: &str| payer.store().with_conn_fenced(|db| db.execute_batch(sql));
+    refuse(
+        "CREATE TRIGGER full BEFORE INSERT ON payer_record BEGIN SELECT RAISE(ABORT,'full'); END",
+    )
+    .unwrap();
+    let rows = || {
+        let count = "SELECT count(*) FROM payer_record";
+        let read = |db: &rusqlite::Connection| db.query_row(count, [], |row| row.get::<_, i64>(0));
+        payer.store().with_read(read).unwrap()
+    };
+
+    let port = PayerPort {
+        runner: Arc::downgrade(&f.runner),
+        host: Weak::new(),
+    };
+    port.record(crate::payer::report::Row {
+        attempt_id: "attempt".into(),
+        harness: "antigravity".into(),
+        session: session.session_ref.clone(),
+        request_kind: "main".into(),
+        step_ref: None,
+        provider: "google".into(),
+        model: session.run.model.clone(),
+        charge_basis: None,
+        auth_selection: "c".into(),
+        account_ref: Some("a".into()),
+        admission_id: None,
+        run_id: Some(session.run.run_id.clone()),
+        turn_id: None,
+        outcome: Some("completed".into()),
+        provider_request_id: None,
+        provider_response_id: None,
+        usage_json: Some("{}".into()),
+    });
+    assert!(f.runner.store.payer_drain(&payer).is_err());
+    assert_eq!(rows(), 0);
+    refuse("DROP TRIGGER full").unwrap();
+    assert_eq!(f.runner.store.payer_drain(&payer).unwrap(), 1);
+    assert_eq!(rows(), 1);
+}

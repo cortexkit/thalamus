@@ -91,7 +91,7 @@ pub(super) fn early_batch_error(
     if !length(&codec.decode(&entry)) || !codec.length_calls(&entry).waiting.contains(&id) {
         return Ok(None);
     }
-    let (_, transport) = tx.transport()?;
+    let (_, transport) = tx.transport_shared()?;
     let previous = transport
         .get(STATE)
         .and_then(|value| serde_json::from_value::<LengthStep>(value.clone()).ok())
@@ -128,7 +128,7 @@ pub(super) fn record(
     if !facts.step && results.is_empty() {
         return Ok(());
     }
-    let (_, mut transport) = tx.transport()?;
+    let (_, transport) = tx.transport_shared()?;
     let mut step = LengthStep::from_transport(&transport)?.unwrap_or_default();
     if step.run != run || step.lineage != lineage {
         step = LengthStep::default();
@@ -148,12 +148,12 @@ pub(super) fn record(
         };
         incomplete = calls.incomplete;
     } else if facts.step {
-        if transport
-            .as_object_mut()
-            .expect("transport object")
-            .remove(STATE)
-            .is_some()
-        {
+        if transport.get(STATE).is_some() {
+            let mut transport = std::rc::Rc::unwrap_or_clone(transport);
+            transport
+                .as_object_mut()
+                .expect("transport object")
+                .remove(STATE);
             tx.put_transport(&transport)?;
         }
         return Ok(());
@@ -172,6 +172,7 @@ pub(super) fn record(
     for id in incomplete {
         tx.mark_cut_call(run, &step.mid, id, step.count() >= LIMIT)?;
     }
+    let mut transport = std::rc::Rc::unwrap_or_clone(transport);
     transport[STATE] = json!(step);
     tx.put_transport(&transport)?;
     Ok(())
@@ -214,7 +215,7 @@ fn end(
 /// Whether the newest stored step calls for an output-limit stop or is a truncated
 /// final answer. This only reads runner records; it never asks the host.
 pub fn decision(tx: &store::Tx<'_>, lineage: &str, run: &str) -> rusqlite::Result<(bool, bool)> {
-    let (_, transport) = tx.transport()?;
+    let (_, transport) = tx.transport_shared()?;
     let Some(step) = LengthStep::from_transport(&transport)? else {
         return Ok((false, false));
     };
@@ -238,7 +239,7 @@ pub(super) fn refused_continuation_run(
     tx: &store::Tx<'_>,
     lineage: &str,
 ) -> rusqlite::Result<Option<String>> {
-    let (_, transport) = tx.transport()?;
+    let (_, transport) = tx.transport_shared()?;
     Ok(LengthStep::from_transport(&transport)?
         .filter(|step| step.lineage == lineage && step.continuation_refused)
         .map(|step| step.run))
@@ -361,7 +362,7 @@ impl Runner {
 
     pub fn cut_result_seen(&self, session_ref: &str, id: &str) -> Result<bool, Refusal> {
         Ok(self.store.read(session_ref, |tx| {
-            let (_, state) = tx.transport()?;
+            let (_, state) = tx.transport_shared()?;
             let Some(mid) = state[STATE]["mid"].as_str() else {
                 return Ok(false);
             };

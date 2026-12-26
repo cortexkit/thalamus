@@ -608,6 +608,9 @@ impl Supervisor {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        // Node on Windows ends at once without it: it finds the system's random numbers there.
+        #[cfg(windows)]
+        command.envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)));
         let (status, bytes) = tokio::time::timeout(Duration::from_secs(10), async {
             let io_error = |why| format!("pi --version: {why}");
             let mut child = command.spawn().map_err(io_error)?;
@@ -693,6 +696,34 @@ impl Supervisor {
         self.billing.advance_return_cut(journal, key, native, bytes)
     }
 
+    /// Whether the session folder `stored`, which a chat's record names, is one of this
+    /// module's, there or not.
+    pub(crate) fn keeps(&self, stored: &Path) -> bool {
+        crate::pi_hosted::sessions::launch_dir(self.data(), stored).is_some()
+    }
+
+    /// Declare the session folder of a chat whose journal was written back before a Pi ran on
+    /// it here. A move that brought the chat to its earlier computer limits what counts.
+    pub(crate) fn declare_returned(
+        &self,
+        launch: &crate::runner::host::Launch,
+    ) -> Result<(), String> {
+        let Some(paths) = &launch.private_host_paths else {
+            return Ok(());
+        };
+        let runner = self.runner().ok_or("the runner isn't attached")?;
+        let (_, imported_through_bytes) = runner
+            .pi_move_billing_at(launch, paths)
+            .map_err(|why| why.to_string())?;
+        self.billing
+            .declare_imported(paths, launch, imported_through_bytes)
+            .map_err(|why| format!("the chat's session folder couldn't be declared: {why:?}"))?;
+        match &launch.native_id {
+            Some(native) => self.billing.bind(launch, &native.0, false),
+            None => Ok(()),
+        }
+    }
+
     fn declare_session_root(
         &self,
         paths: &crate::runner::host::PrivateHostPaths,
@@ -742,12 +773,14 @@ impl Supervisor {
             return Err(error("pi_session_path_taken"));
         }
         request.launch.private_host_paths = Some(paths);
+        let no_folder = || {
+            json!({"ok": false, "error": "invalid_working_directory",
+                "folder": request.launch.project_root})
+        };
         // Only a missing or non-directory path ends recovery. Other I/O failures
         // do not establish that the working directory is gone.
         let working_dir_error = |err: std::io::Error| match err.kind() {
-            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
-                error("invalid_working_directory")
-            }
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => no_folder(),
             _ => error("pi_start_failed"),
         };
         let working_dir =
@@ -756,7 +789,7 @@ impl Supervisor {
             .map_err(working_dir_error)?
             .is_dir()
         {
-            return Err(error("invalid_working_directory"));
+            return Err(no_folder());
         }
         // The time a Pi has to attach starts later: a first start copies the person's Pi and
         // fetches its sign-ins.
@@ -1684,7 +1717,7 @@ impl Supervisor {
         super::note_files(settings, hold.as_ref(), &spec.host_id)?;
         let found = super::spawn_holder(settings, &hosted, &spec, catalog.paths).await?;
         let found = generation.holder.get_or_init(|| found);
-        let (send, events) = tokio::sync::mpsc::unbounded_channel();
+        let (send, events) = super::held_events();
         let answer = super::plugin_answerer(settings, generation.id(), &request.key);
         let hash = generation.hash.clone();
         let plugin: thalamus_holder::attached::PluginAnswerer =

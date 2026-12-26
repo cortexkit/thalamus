@@ -316,12 +316,14 @@ fn machine_checks_reuse_launch_refusals_and_respect_enablement() {
     let machine = temp.path();
     let claude = machine.join("managed-settings.json");
     let opencode = machine.join("opencode").join("opencode.jsonc");
+    let agent = machine.join("admin_settings.json");
     let check = |settings| {
         let mut findings = Vec::new();
         machine::check_at(
             &settings,
             || Ok(crate::opencode2::machine_config::Paths::under(machine)),
-            &claude,
+            || crate::claude_code::host::managed_settings::check(&claude),
+            || crate::antigravity::company::check(&agent),
             &mut findings,
         );
         findings
@@ -331,10 +333,15 @@ fn machine_checks_reuse_launch_refusals_and_respect_enablement() {
     assert!(check(crate::settings::Settings::default()).is_empty());
     write(&opencode, "{}");
     write(&claude, r#"{"disableAllHooks":true}"#);
+    write(&agent, r#"{"proxy":{"address":"http://proxy.example"}}"#);
     let findings = check(crate::settings::Settings::default());
     assert_eq!(
         ids(&findings),
-        ["opencode.machine_config", "claude_code.managed_policy"]
+        [
+            "opencode.machine_config",
+            "claude_code.managed_policy",
+            "antigravity.managed_policy"
+        ]
     );
     assert_eq!(
         value(&findings[0], "path"),

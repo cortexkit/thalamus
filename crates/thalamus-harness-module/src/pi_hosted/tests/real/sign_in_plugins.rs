@@ -113,7 +113,7 @@ fn write_loopback_fetch(settings: &mut Settings, folder: &Path, port: u16) -> Pa
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs real Pi 1.11.0 (PI_BIN), the Pi sign-in packages (THALAMUS_TEST_PI_AUTH_PACKAGES), Node and python3"]
+#[ignore = "needs real Pi 1.12.0 (PI_BIN), the Pi sign-in packages (THALAMUS_TEST_PI_AUTH_PACKAGES), Node and python3"]
 async fn real_hosted_pi_loads_sealed_sign_in_plugins_and_relays_credentials() {
     let fixture = tempfile::tempdir().unwrap();
     let upstream = fixture.path().join("upstream.py");
@@ -289,7 +289,7 @@ async fn real_hosted_pi_loads_sealed_sign_in_plugins_and_relays_credentials() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs real Pi 1.11.0 (PI_BIN), the Pi sign-in packages (THALAMUS_TEST_PI_AUTH_PACKAGES), Node and python3"]
+#[ignore = "needs real Pi 1.12.0 (PI_BIN), the Pi sign-in packages (THALAMUS_TEST_PI_AUTH_PACKAGES), Node and python3"]
 async fn real_hosted_pi_serves_lists_the_catalog_without_an_attached_head() {
     use subc_protocol::{Flags, Frame, FrameType, Priority};
 
@@ -435,7 +435,7 @@ async fn real_hosted_pi_serves_lists_the_catalog_without_an_attached_head() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs real Pi 1.11.0 (PI_BIN), Node and python3; no credentials or network"]
+#[ignore = "needs real Pi 1.12.0 (PI_BIN), Node and python3; no credentials or network"]
 async fn real_hosted_pi_catalog_probe_stops_while_models_are_pending() {
     let rig = rig_with_commit("012345678".into()).await;
     std::fs::remove_file(rig.data.join("hosted-heads/demo.json")).unwrap();
@@ -487,7 +487,7 @@ const GEMINI_KEY: &str = "gemini-vault-fixture-key";
 const GEMINI_MODEL: &str = "gemini-platform-fixture";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs real Pi 1.11.0 (PI_BIN), Node and python3"]
+#[ignore = "needs real Pi 1.12.0 (PI_BIN), Node and python3"]
 async fn real_hosted_pi_paid_platform_serves_lists_the_exact_catalog_models() {
     let rig = rig_with_commit("012345678".into()).await;
     std::fs::remove_file(rig.home.join(".pi/agent/settings.json")).unwrap();
@@ -606,7 +606,7 @@ fn google_platform_package(folder: &Path) -> PathBuf {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs real Pi 1.11.0 (PI_BIN), Node and python3; a stand-in google-platform package unless THALAMUS_TEST_PI_GOOGLE_PLATFORM_PACKAGE names claustrum-auth's Pi package"]
+#[ignore = "needs real Pi 1.12.0 (PI_BIN), Node and python3; a stand-in google-platform package unless THALAMUS_TEST_PI_GOOGLE_PLATFORM_PACKAGE names claustrum-auth's Pi package"]
 async fn real_hosted_pi_runs_google_models_on_claustrums_google_platform_provider() {
     use subc_protocol::{Flags, Frame, FrameType, Priority};
 
@@ -982,13 +982,13 @@ async fn withdrawal_stops_sends(check: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs real Pi 1.11.0 (PI_BIN), the Pi sign-in packages with the catalog check (THALAMUS_TEST_PI_AUTH_PACKAGES), THALAMUS_TEST_HOLDER_IMAGE, Node and python3"]
+#[ignore = "needs real Pi 1.12.0 (PI_BIN), the Pi sign-in packages with the catalog check (THALAMUS_TEST_PI_AUTH_PACKAGES), THALAMUS_TEST_HOLDER_IMAGE, Node and python3"]
 async fn real_hosted_pi_sends_nothing_after_its_model_catalog_is_withdrawn() {
     withdrawal_stops_sends(true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs real Pi 1.11.0 (PI_BIN), the Pi sign-in packages with the catalog check (THALAMUS_TEST_PI_AUTH_PACKAGES), THALAMUS_TEST_HOLDER_IMAGE, Node and python3"]
+#[ignore = "needs real Pi 1.12.0 (PI_BIN), the Pi sign-in packages with the catalog check (THALAMUS_TEST_PI_AUTH_PACKAGES), THALAMUS_TEST_HOLDER_IMAGE, Node and python3"]
 async fn real_hosted_pi_sign_in_plugins_refuse_a_withdrawn_catalog_themselves() {
     withdrawal_stops_sends(false).await;
 }

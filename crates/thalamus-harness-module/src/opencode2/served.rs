@@ -25,7 +25,11 @@ pub(super) async fn read_catalog(
         &keys,
         MODEL_POLL,
         |provider| host.without_login(provider, &keys),
-        || client.models(directory),
+        || async {
+            let rows = client.models(directory).await?;
+            host.note_listed(&rows);
+            Ok::<_, thalamus_harness_opencode::http::ClientError>(rows)
+        },
     )
     .await?;
     catalog_compat::check(&mut list, client, directory, &settings).await;
