@@ -91,9 +91,9 @@ fn deadline_of(deadline_ms: u64) -> SystemTime {
 /// Which stop a live module makes as its control connection ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Row {
-    /// The daemon keeps this module's containment for the next instance. Only Claude
-    /// Code's runs are sealed and its `claude` processes stopped; this module seals no
-    /// other session's runs and stops no other host.
+    /// The daemon keeps this module's containment for the next instance. Only the runs of
+    /// Claude Code and Antigravity are sealed and their programs stopped; this module seals
+    /// no other session's runs and stops no other host.
     KeepHosts,
     /// Close the Pi heads to new runs and dispatch, seal every active run under the
     /// runner's shutdown policy, then stop every host.

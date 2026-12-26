@@ -178,6 +178,9 @@ pub struct StandInHost {
     /// module restart, and its runs and deliveries settle from its own evidence. Off by
     /// default.
     pub held: std::sync::atomic::AtomicBool,
+    /// While set, the host's programs stop at every stop of the module
+    /// (`Host::ends_with_module`). Off by default.
+    pub ends_with_module: AtomicBool,
     pub held_classification: Mutex<host::HeldClassification>,
     pub keyed_interrupts: Mutex<BTreeSet<String>>,
     pub pause_next_interrupt: Mutex<
@@ -342,6 +345,7 @@ impl StandInHost {
             next: Mutex::new(0),
             compaction: std::sync::atomic::AtomicBool::new(false),
             held: std::sync::atomic::AtomicBool::new(false),
+            ends_with_module: AtomicBool::new(false),
             held_classification: Mutex::default(),
             keyed_interrupts: Mutex::new(BTreeSet::new()),
             history_unreadable: Mutex::default(),
@@ -645,6 +649,9 @@ impl host::Host for StandInHost {
         _content: Option<&crate::runner::store::harness_content::ContentLocator>,
     ) -> bool {
         self.held.load(Ordering::SeqCst)
+    }
+    fn ends_with_module(&self) -> bool {
+        self.ends_with_module.load(Ordering::SeqCst)
     }
     fn may_be_held(
         &self,

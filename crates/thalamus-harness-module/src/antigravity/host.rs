@@ -1062,6 +1062,10 @@ fn selected_route(model: &RunModel) -> Result<&'static str, route::RouteError> {
 
 #[async_trait::async_trait]
 impl Host for AntigravityHost {
+    fn ends_with_module(&self) -> bool {
+        true
+    }
+
     fn fork_host(&self) -> Option<&dyn crate::runner::fork::ForkHost> {
         Some(self)
     }

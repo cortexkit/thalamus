@@ -13486,6 +13486,7 @@ async fn real_opencode2_a_restart_drain_then_a_containment_kill_ends_the_run_hos
         rig.running.shutdown(),
         rig.running.release(),
         async {},
+        async {},
     )
     .await;
     let status = rig
@@ -13548,6 +13549,7 @@ async fn real_opencode2_a_run_the_stops_seal_missed_resumes_at_the_next_start() 
             Some(&rig.runner),
             || {},
             rig.running.shutdown(),
+            async {},
             async {},
             async {},
         ),

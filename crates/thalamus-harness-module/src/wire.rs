@@ -2192,10 +2192,9 @@ async fn run_inner(
             if let Some(claude_code) = &claude_code {
                 claude_code.host.shutdown().await;
             }
+        },
+        async {
             if let Some(antigravity) = &antigravity {
-                if let Some(runner) = &runner {
-                    let _ = runner.shutdown_harness(crate::antigravity::HARNESS).await;
-                }
                 antigravity.host.shutdown().await;
             }
         },
@@ -2264,8 +2263,9 @@ async fn run_inner(
 /// `close_pi` closes the Pi heads' routes, `stop_held` stops the hosts the daemon can
 /// carry to the next instance (the hosted Pi heads and the OpenCode 2 server),
 /// `release_held` lets those hosts go to their holders for the next instance to adopt,
-/// and `stop_claude_code` stops every `claude`. Only one of `stop_held` and
-/// `release_held` runs.
+/// `stop_claude_code` stops every `claude`, and `stop_antigravity` stops Antigravity's
+/// agent. Only one of `stop_held` and `release_held` runs. This seals the runs that the
+/// row ends, once and before any of the stops starts, so none of them seals anything.
 pub(crate) async fn stop_for(
     row: crate::drain::Row,
     runner: Option<&crate::runner::Runner>,
@@ -2273,20 +2273,21 @@ pub(crate) async fn stop_for(
     stop_held: impl std::future::Future<Output = ()>,
     release_held: impl std::future::Future<Output = ()>,
     stop_claude_code: impl std::future::Future<Output = ()>,
+    stop_antigravity: impl std::future::Future<Output = ()>,
 ) {
     match row {
         // The daemon keeps this module's containment for the next instance, so the module
         // neither seals the held hosts' runs nor stops those hosts: it lets each go to its
-        // holder, which keeps it running for the next instance. Claude Code never survives
-        // a restart: its sessions' active runs are sealed, and only then is each `claude`
-        // stopped.
+        // holder, which keeps it running for the next instance. Claude Code and Antigravity
+        // never survive a restart: their sessions' active runs are sealed, and only then are
+        // their programs stopped, together, so that neither waits for the other.
         crate::drain::Row::KeepHosts => {
             if let Some(runner) = runner {
-                if let Err(error) = runner.shutdown_harness(crate::claude_code::HARNESS).await {
-                    tracing::warn!(%error, "runner shutdown did not close every Claude Code run");
+                if let Err(error) = runner.shutdown_ending_hosts().await {
+                    tracing::warn!(%error, "runner shutdown did not close every run of the hosts this restart stops");
                 }
             }
-            tokio::join!(biased; stop_claude_code, release_held);
+            tokio::join!(biased; stop_claude_code, stop_antigravity, release_held);
         }
         // The Pi heads are closed to new runs and dispatch first, so a head that sends
         // while the runner seals starts nothing. Then every active run is sealed, and only
@@ -2294,7 +2295,7 @@ pub(crate) async fn stop_for(
         crate::drain::Row::StopHosts => {
             close_pi();
             shutdown_with_hosts(runner, async {
-                tokio::join!(biased; stop_held, stop_claude_code);
+                tokio::join!(biased; stop_held, stop_claude_code, stop_antigravity);
             })
             .await;
         }

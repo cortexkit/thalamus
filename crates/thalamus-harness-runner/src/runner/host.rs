@@ -869,6 +869,13 @@ pub trait Host: std::any::Any + Send + Sync {
     ) -> bool {
         false
     }
+    /// Whether this host's programs stop at every stop of the module, also at a restart that
+    /// leaves the hosts a holder keeps running ([`Host::holder_managed`]). Such a restart
+    /// seals the active runs of this host's sessions before it stops the programs. `false`
+    /// from a host whose programs can go on without the module.
+    fn ends_with_module(&self) -> bool {
+        false
+    }
     /// Whether the session the runner keeps under `content` may turn out to run on a host a
     /// holder keeps ([`Host::holder_managed`]) once the start has adopted its held hosts,
     /// which it does only after the store opened. A restored store's repair of such a

@@ -3902,6 +3902,10 @@ impl ClaudeCodeHost {
 
 #[async_trait]
 impl Host for ClaudeCodeHost {
+    fn ends_with_module(&self) -> bool {
+        true
+    }
+
     fn catalog_turn(
         &self,
         _key: &str,

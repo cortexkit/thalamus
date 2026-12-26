@@ -582,8 +582,9 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   notice says why the module stops. On a `restart`, the user setting `carry_containment`
   allows the module to keep its held hosts for the next instance. The daemon must also
   be configured to keep the containment, and the next build must be able to adopt every
-  held host. When those conditions hold, each `claude` is stopped and its active runs
-  are sealed as cut; every other session's runs stay open, and the OpenCode 2 servers
+  held host. When those conditions hold, the active runs of Claude Code and Antigravity
+  are sealed as cut and their programs stopped, neither waiting for the other's; every
+  other session's runs stay open, and the OpenCode 2 servers
   and the hosted Pi heads are let go to their holders for the next instance to adopt
   with their turns in flight. A restart that cannot keep its hosts, or any other stop,
   ends the hosts: the Pi heads are closed to new runs and dispatch, every active run is
