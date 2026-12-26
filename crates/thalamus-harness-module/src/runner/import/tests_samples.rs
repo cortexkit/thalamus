@@ -1017,6 +1017,13 @@ async fn import_record_opencode1_samples_v2() {
     record_opencode1_samples(2).await;
 }
 
+/// Its first prompt has one, too, from a release of the plugin whose summary OpenCode 2 takes
+/// for unfinished.
+#[tokio::test(start_paused = true)]
+async fn import_record_opencode1_samples_v3() {
+    record_opencode1_samples(3).await;
+}
+
 async fn record_opencode1_samples(set: u8) {
     use crate::runner::{import::install::free_bytes_for_test, move_hosts::NotConverted};
     use crate::runner_tests::runner_import_install_tests::Hosts;
@@ -1060,10 +1067,15 @@ async fn record_opencode1_samples(set: u8) {
         store::chat(&conn, id, title, version, updated);
         store::turns(&conn, id, 2);
     }
-    let messages = if set == 1 { 4 } else { 5 };
+    let messages = 3 + usize::from(set);
     if set > 1 {
         let marked = format!("msg_{NEWEST}_000001_a");
         store::compact(&conn, NEWEST, &marked, 112, store::PLUGIN_SUMMARY);
+    }
+    if set > 2 {
+        let lost = format!("msg_{NEWEST}_000000_a");
+        store::compact(&conn, NEWEST, &lost, 102, store::PLUGIN_SUMMARY);
+        store::uncompleted(&conn, &lost);
     }
     conn.execute_batch(
         "UPDATE session SET directory='/home/example/work/sample', time_created=time_updated-60000;
