@@ -326,34 +326,59 @@ impl Tx<'_> {
         decode_record_row(self.tx, row)
     }
 
-    /// Store each part a record write refers to that the store doesn't hold yet.
+    /// Store each part a record write refers to that the store doesn't hold yet. The JSON of
+    /// a part in memory isn't read from the store again, but the store is still asked whether
+    /// it holds the part: the write that put the part in memory may have been rolled back.
     pub(crate) fn store_parts(&self, parts: Vec<Pending>) -> rusqlite::Result<()> {
         for part in parts {
-            let stored: Option<String> = self
-                .tx
-                .query_row(
-                    "SELECT json FROM harness_runner_session_part WHERE digest=?1",
-                    [&part.digest],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let json = match stored {
-                Some(json) => json,
-                None => {
-                    let json = part
-                        .source
-                        .json()
-                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-                    self.tx.execute(
-                        "INSERT INTO harness_runner_session_part(digest, json) VALUES (?1, ?2)",
-                        params![part.digest, json],
-                    )?;
-                    json
-                }
+            let cached = cache()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .json
+                .get(&part.digest)
+                .cloned();
+            let json = match cached {
+                Some(json) if self.holds_part(&part.digest)? => json,
+                _ => self.store_part(&part)?,
             };
-            remember(&part.digest, Arc::from(json), part.source);
+            remember(&part.digest, json, part.source);
         }
         Ok(())
+    }
+
+    fn holds_part(&self, digest: &str) -> rusqlite::Result<bool> {
+        self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM harness_runner_session_part WHERE digest=?1)",
+            [digest],
+            |r| r.get(0),
+        )
+    }
+
+    /// The JSON of `part` as the store holds it, stored now if it wasn't.
+    fn store_part(&self, part: &Pending) -> rusqlite::Result<Arc<str>> {
+        let stored: Option<String> = self
+            .tx
+            .query_row(
+                "SELECT json FROM harness_runner_session_part WHERE digest=?1",
+                [&part.digest],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let json = match stored {
+            Some(json) => json,
+            None => {
+                let json = part
+                    .source
+                    .json()
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                self.tx.execute(
+                    "INSERT INTO harness_runner_session_part(digest, json) VALUES (?1, ?2)",
+                    params![part.digest, json],
+                )?;
+                json
+            }
+        };
+        Ok(Arc::from(json))
     }
 
     pub(crate) fn reclaim_retired_parts(&self) -> rusqlite::Result<()> {
@@ -905,6 +930,45 @@ mod tests {
         store.write("s", |tx| tx.put_session(&record, 2)).unwrap();
         let read: Record = store.read("s", |tx| tx.session()).unwrap().unwrap();
         assert_eq!(*read.big, vec!["x".to_owned()]);
+    }
+
+    /// A write that changes only a small member asks whether the store holds the large ones,
+    /// and reads none of them.
+    #[test]
+    fn a_write_with_unchanged_parts_reads_no_part() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
+        let (dir, store) = store();
+        let mut record = Record {
+            small: 1,
+            big: Shared::new(vec![format!("tools of {:?}", dir.path())]),
+            other: Some(Shared::new(format!("system text of {:?}", dir.path()))),
+        };
+        store.write("s", |tx| tx.put_session(&record, 1)).unwrap();
+        let answered = Arc::new(Mutex::new(Vec::new()));
+        let seen = answered.clone();
+        let note = move |event: TraceEvent<'_>| {
+            if let TraceEvent::Row(statement) = event {
+                let sql = statement.sql();
+                if sql.contains("harness_runner_session_part") {
+                    seen.lock().unwrap().push(sql.into_owned());
+                }
+            }
+        };
+        store
+            .db
+            .with_conn_mut(|conn| conn.trace_v2(TraceEventCodes::SQLITE_TRACE_ROW, Some(note)))
+            .unwrap();
+        record.small = 2;
+        store.write("s", |tx| tx.put_session(&record, 2)).unwrap();
+        let answered = answered.lock().unwrap();
+        assert_eq!(answered.len(), 2, "{answered:?}");
+        assert!(
+            answered.iter().all(|sql| !sql.contains("json")),
+            "{answered:?}"
+        );
+        let read: Record = store.read("s", |tx| tx.session()).unwrap().unwrap();
+        assert_eq!(read, record);
     }
 
     /// A process that has just started reads records it never wrote, through any path,
