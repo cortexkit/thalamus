@@ -39,9 +39,10 @@ fn as_sent(folder: &Path) -> [String; 2] {
 }
 
 /// `text` without the times the agent puts beside each prompt and into its notice after a
-/// restart, which no two runs share.
+/// restart, which no two runs share. The agent writes them in the computer's own time zone:
+/// a `Z` in UTC, the distance to it elsewhere.
 fn without_time(text: &str) -> String {
-    const LENGTH: usize = "2026-01-01T00:00:00Z".len();
+    const LENGTH: usize = "2026-01-01T00:00:00".len();
     let mut text = text.to_owned();
     for time in ["The current local time is: ", "[Message] timestamp="] {
         let mut out = String::new();
@@ -49,8 +50,12 @@ fn without_time(text: &str) -> String {
         while let Some((before, after)) = rest.split_once(time) {
             out.push_str(before);
             out.push_str(time);
-            assert!(after[..LENGTH].ends_with('Z'), "{}", &after[..LENGTH]);
-            rest = &after[LENGTH..];
+            let zone = match after.as_bytes()[LENGTH] {
+                b'Z' => 1,
+                b'+' | b'-' => "+00:00".len(),
+                _ => panic!("no time zone: {}", &after[..LENGTH + 1]),
+            };
+            rest = &after[LENGTH + zone..];
         }
         text = out + rest;
     }

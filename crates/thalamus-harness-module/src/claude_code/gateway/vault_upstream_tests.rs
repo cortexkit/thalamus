@@ -96,7 +96,7 @@ impl CredentialResolver for VectorVault {
     {
         Box::pin(async move {
             let mut listing = decode_list_scoped_reply(self.list.lock().unwrap().clone())?;
-            listing.credentials.extend(self.subscription.rows.clone());
+            listing.credentials.extend(self.subscription.rows.lock().unwrap().clone());
             Ok(listing)
         })
     }

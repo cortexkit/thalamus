@@ -3105,6 +3105,8 @@ async fn a_compacted_requests_step_knows_the_account_it_goes_out_on() {
     assert!(
         rig.vault
             .rows
+            .lock()
+            .unwrap()
             .iter()
             .any(|row| row.account_id.as_deref() == Some(account)),
         "{account} isn't one of the vault's accounts"
