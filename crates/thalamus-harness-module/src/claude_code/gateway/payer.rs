@@ -1,6 +1,7 @@
 //! The gateway's payer rows: one per request it forwarded to the provider, failures
 //! included, written once the provider's answer ends (`crate::payer`). A request the
-//! gateway holds or refuses never reaches the provider and gets none.
+//! gateway holds or refuses never reaches the provider and gets none. One that the provider
+//! got and never answered gets a row whose counts say that they aren't known.
 //!
 //! The gateway hands each row to the runner as a `billing` report, the shape the auth
 //! plugins of the other hosts send, through the routing accessor it already reports
@@ -121,11 +122,41 @@ pub(super) fn answered<B>(
     run_id: Option<&str>,
     step_token: Option<&str>,
 ) -> Arc<Attempt> {
+    let mut attempt = attempt(sessions, hosted, chosen, model, run_id, step_token);
+    attempt.report[names::STATUS] = response.status().as_u16().into();
     let request_id = response
         .headers()
         .get("request-id")
         .and_then(|value| value.to_str().ok())
         .filter(|id| !id.is_empty());
+    if let Some(request_id) = request_id {
+        attempt.report[names::PROVIDER_REQUEST_ID] = request_id.into();
+    }
+    Arc::new(attempt)
+}
+
+/// The provider got at least some of a request of `hosted` and never answered it. It may have
+/// worked on it, so the row goes out with counts that say they aren't known.
+pub(super) fn unanswered(
+    sessions: &Arc<dyn GatewaySessions>,
+    hosted: &HostedSession,
+    chosen: &Chosen,
+    model: &str,
+    run_id: Option<&str>,
+    step_token: Option<&str>,
+) {
+    let attempt = attempt(sessions, hosted, chosen, model, run_id, step_token);
+    attempt.send(names::FAILED, Some(Default::default()));
+}
+
+fn attempt(
+    sessions: &Arc<dyn GatewaySessions>,
+    hosted: &HostedSession,
+    chosen: &Chosen,
+    model: &str,
+    run_id: Option<&str>,
+    step_token: Option<&str>,
+) -> Attempt {
     let mut report = json!({
         names::KIND: names::BILLING,
         names::ATTEMPT_ID: uuid::Uuid::new_v4().to_string(),
@@ -138,23 +169,19 @@ pub(super) fn answered<B>(
         // served as. This host serves Anthropic, not the gateway's own provider id.
         names::PROVIDER: PROVIDER,
         names::MODEL: model,
-        names::STATUS: response.status().as_u16(),
         names::ATTEMPT: 1,
     });
-    if let Some(request_id) = request_id {
-        report[names::PROVIDER_REQUEST_ID] = request_id.into();
-    }
     if let Some(token) = step_token {
         report[names::STEP_TOKEN] = token.into();
     }
-    Arc::new(Attempt {
+    Attempt {
         sessions: sessions.clone(),
         session_ref: hosted.session_ref.clone(),
         run_id: run_id.map(str::to_owned),
         report,
         message: Mutex::default(),
         sent: Default::default(),
-    })
+    }
 }
 
 impl Attempt {

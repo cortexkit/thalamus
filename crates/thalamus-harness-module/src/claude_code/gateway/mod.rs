@@ -1798,7 +1798,7 @@ async fn serve(
             ));
         }
         let model_started_at_ms = step_now_ms();
-        let mut response = state
+        let sent = state
             .sender
             .send(
                 cleared,
@@ -1809,9 +1809,25 @@ async fn serve(
                     Some(temperature) => with_temperature(&outbound, temperature)?,
                     None => outbound.clone(),
                 },
+                forward::Wait {
+                    since: begun.into(),
+                    streamed: value["stream"] == true,
+                },
             )
-            .await?
-            .map(|body| body.map_err(|e| -> BoxError { e.into() }).boxed_unsync());
+            .await;
+        let mut response = match sent {
+            Ok(response) => {
+                response.map(|body| body.map_err(|e| -> BoxError { e.into() }).boxed_unsync())
+            }
+            Err(refusal) => {
+                if refusal.sent {
+                    let run_id = main_step.map(|step| step.run_id);
+                    let token = step_token.as_deref();
+                    payer::unanswered(&state.sessions, hosted, &chosen, model, run_id, token);
+                }
+                return Err(refusal);
+            }
+        };
         let received_at = std::time::SystemTime::now();
         vault_upstream::remove_reflected_headers(response.headers_mut(), &chosen.lease);
         let status = response.status().as_u16();
@@ -2620,6 +2636,8 @@ struct Refusal {
     /// Claude Code 2.1.332 can still resend some requests, including refused HTTP 400s.
     retry: bool,
     unreached: Option<Unreached>,
+    /// The provider got some of the request, or all of it, and may have worked on it.
+    sent: bool,
 }
 
 /// Why a request found no connection to the provider.
@@ -2638,6 +2656,7 @@ impl Refusal {
             message: message.to_owned(),
             retry,
             unreached: None,
+            sent: false,
         }
     }
 

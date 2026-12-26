@@ -2,8 +2,8 @@
 //! headers that go upstream, and the client that sends them.
 
 use super::{credential::Token, Refusal, Unreached};
+use crate::upload::{self, Patience, Reached, Upload};
 use bytes::Bytes;
-use http_body_util::Full;
 use hyper::{
     body::Incoming,
     header::{HeaderName, HeaderValue},
@@ -14,10 +14,38 @@ use hyper_util::{
     rt::TokioExecutor,
 };
 use std::time::Duration;
+use tokio::time::Instant;
 
-/// The longest the gateway waits for the provider's response headers (not for the whole
-/// streamed response), so a provider that never answers doesn't hold the session.
-const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(120);
+/// What a request may take until the head of its answer is there.
+#[derive(Clone, Copy)]
+struct Limits {
+    connect: Duration,
+    /// How long an upload may go without a byte leaving. A long chat on a slow line takes
+    /// minutes, and giving it up while it moves would only start it again from the beginning.
+    stall: Duration,
+    /// From the end of the upload to the head of a streamed answer, which comes before the
+    /// model has written anything.
+    head: Duration,
+    /// From the request's arrival at the gateway to the head of any answer. Claude Code gives
+    /// up on a request that has none after about six minutes.
+    whole: Duration,
+}
+
+const LIMITS: Limits = Limits {
+    connect: Duration::from_secs(30),
+    stall: Duration::from_secs(60),
+    head: Duration::from_secs(120),
+    whole: Duration::from_secs(340),
+};
+
+/// What a sender's wait for the head of the answer depends on.
+#[derive(Clone, Copy)]
+pub(super) struct Wait {
+    /// When the gateway began with the request.
+    pub since: Instant,
+    /// Whether the answer is streamed. The head of any other one comes with the whole answer.
+    pub streamed: bool,
+}
 
 /// The Anthropic API version Claude Code 2.1.318 speaks and the gateway forwards.
 const ANTHROPIC_VERSION: &str = cortexkit_anthropic_policy::ANTHROPIC_VERSION;
@@ -221,11 +249,12 @@ pub(super) async fn clear(
 pub(super) struct Sender {
     base: Uri,
     /// For a stand-in or a company gateway on this computer, which no proxy leads to.
-    plain: Client<HttpConnector, Full<Bytes>>,
+    plain: Client<HttpConnector, Upload>,
     tls: tokio::sync::OnceCell<TlsClient>,
+    limits: Limits,
 }
 
-type TlsClient = Client<crate::upstream_tls::Connector, Full<Bytes>>;
+type TlsClient = Client<crate::upstream_tls::Connector, Upload>;
 
 fn tls_client() -> std::io::Result<TlsClient> {
     Ok(Client::builder(TokioExecutor::new()).build(crate::upstream_tls::connector()?))
@@ -250,6 +279,7 @@ impl Sender {
             base,
             plain: Client::builder(TokioExecutor::new()).build(HttpConnector::new()),
             tls,
+            limits: LIMITS,
         })
     }
 
@@ -266,7 +296,8 @@ impl Sender {
                 .is_some_and(|address| address.ip().is_loopback())
     }
 
-    /// Send one request and wait for the response headers.
+    /// Send one request and wait for the response headers. A refusal says whether the provider
+    /// can have worked on the request ([`Refusal::sent`]).
     pub(super) async fn send(
         &self,
         _cleared: Cleared,
@@ -274,6 +305,7 @@ impl Sender {
         path_and_query: &str,
         headers: HeaderMap,
         body: Bytes,
+        wait: Wait,
     ) -> Result<Response<Incoming>, Refusal> {
         let base = if upstream.gateway() {
             upstream.base()?
@@ -290,41 +322,55 @@ impl Sender {
             .map_err(|_| Refusal::invalid("the request path can't be forwarded"))?;
         let plain = uri.scheme_str() == Some("http");
         let mut request = Request::post(uri)
-            .body(Full::new(body))
+            .body(())
             .map_err(|_| Refusal::invalid("the request can't be forwarded"))?;
         *request.headers_mut() = headers;
-        let sent = async {
-            if plain {
-                self.plain.request(request).await
-            } else {
-                let client = self
-                    .tls
-                    .get_or_try_init(|| async { tls_client() })
-                    .await
-                    .map_err(|error| {
-                        Refusal::upstream(&format!("TLS could not be prepared: {error}"))
-                    })?;
-                client.request(request).await
-            }
-            .map_err(|error| {
-                let fault = crate::upstream_tls::connection_fault(&error);
-                let unreached = fault
-                    .map(Unreached::Fault)
-                    .or_else(|| error.is_connect().then_some(Unreached::NoConnection));
-                let why = crate::upstream_tls::proxy_words(&error);
-                let why = why.unwrap_or_else(|| error.to_string());
-                Refusal {
-                    retry: !fault.is_some_and(crate::runner::connection::Fault::is_permanent),
-                    unreached,
-                    ..Refusal::upstream(&format!("the provider could not be reached: {why}"))
-                }
-            })
+        let Limits {
+            connect,
+            stall,
+            head,
+            whole,
+        } = self.limits;
+        let patience = Patience {
+            connect,
+            stall,
+            answer: if wait.streamed { head } else { whole },
+            until: Some(wait.since + whole),
         };
-        match tokio::time::timeout(RESPONSE_HEADER_TIMEOUT, sent).await {
-            Ok(Ok(response)) => Ok(response),
-            Ok(Err(error)) => Err(error),
-            Err(_) => Err(Refusal::upstream_timeout()),
-        }
+        let sent = if plain {
+            upload::send(&self.plain, request, body, &patience).await
+        } else {
+            let client = self
+                .tls
+                .get_or_try_init(|| async { tls_client() })
+                .await
+                .map_err(|error| {
+                    Refusal::upstream(&format!("TLS could not be prepared: {error}"))
+                })?;
+            upload::send(client, request, body, &patience).await
+        };
+        sent.map_err(|ended| {
+            let sent = ended.reached != Reached::Nothing;
+            let Some(error) = ended.error else {
+                return Refusal {
+                    sent,
+                    unreached: (!sent).then_some(Unreached::NoConnection),
+                    ..Refusal::upstream_timeout()
+                };
+            };
+            let fault = crate::upstream_tls::connection_fault(&error);
+            let unreached = fault
+                .map(Unreached::Fault)
+                .or_else(|| error.is_connect().then_some(Unreached::NoConnection));
+            let why = crate::upstream_tls::proxy_words(&error);
+            let why = why.unwrap_or_else(|| error.to_string());
+            Refusal {
+                retry: !fault.is_some_and(crate::runner::connection::Fault::is_permanent),
+                unreached,
+                sent,
+                ..Refusal::upstream(&format!("the provider could not be reached: {why}"))
+            }
+        })
     }
 }
 
@@ -569,6 +615,114 @@ pub(super) fn response_headers(upstream: &HeaderMap) -> HeaderMap {
 mod connection_tests {
     use super::*;
     use crate::runner::connection::Fault;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    fn soon() -> Wait {
+        Wait {
+            since: Instant::now(),
+            streamed: true,
+        }
+    }
+
+    const SHORT: Limits = Limits {
+        connect: Duration::from_secs(2),
+        stall: Duration::from_secs(1),
+        head: Duration::from_secs(1),
+        whole: Duration::from_secs(6),
+    };
+    const LARGE: usize = 16 * 1024 * 1024;
+
+    /// Send `size` bytes to a provider that does with its connection what `serve` does, for a
+    /// request that the gateway got `held` ago.
+    async fn ask<F>(
+        size: usize,
+        streamed: bool,
+        held: Duration,
+        serve: impl FnOnce(TcpStream) -> F,
+    ) -> Result<u16, Refusal>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let upstream = Upstream::SubscriptionStandIn(base.parse().unwrap());
+        let mut sender = Sender::new(upstream.clone()).unwrap();
+        sender.limits = SHORT;
+        let since = Instant::now() - held;
+        let sent = sender.send(
+            Cleared(()),
+            &upstream,
+            "/v1/messages",
+            HeaderMap::new(),
+            vec![b'x'; size].into(),
+            Wait { since, streamed },
+        );
+        let accepted = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(serve(socket));
+        };
+        let (sent, ()) = tokio::join!(sent, accepted);
+        sent.map(|response| response.status().as_u16())
+    }
+
+    /// Read `size` bytes evenly over `time`, answer after `later`, and leave the connection
+    /// open: closing it with unread bytes could take the answer away.
+    async fn serve(mut socket: TcpStream, size: usize, time: Duration, later: Duration) {
+        let mut piece = vec![0; 256 * 1024];
+        let mut left = size;
+        while left > 0 {
+            let Ok(read @ 1..) = socket.read(&mut piece).await else {
+                return;
+            };
+            left = left.saturating_sub(read);
+            tokio::time::sleep(time.mul_f64(read as f64 / size as f64)).await;
+        }
+        tokio::time::sleep(later).await;
+        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        let _ = socket.write_all(answer).await;
+        while socket.read(&mut piece).await.is_ok_and(|read| read > 0) {}
+    }
+
+    /// An upload may take longer than a pause in it may, and an answer that isn't streamed
+    /// longer than the head of a streamed one.
+    #[tokio::test]
+    async fn a_slow_upload_and_an_answer_that_comes_whole_are_waited_for() {
+        let begun = Instant::now();
+        let slow = ask(LARGE, true, Duration::ZERO, |socket| {
+            serve(socket, LARGE, SHORT.stall * 2, Duration::ZERO)
+        });
+        assert_eq!(slow.await.unwrap(), 200);
+        assert!(begun.elapsed() > SHORT.stall);
+
+        let late = SHORT.head * 2;
+        let whole = ask(10, false, Duration::ZERO, move |socket| {
+            serve(socket, 10, Duration::ZERO, late)
+        });
+        assert_eq!(whole.await.unwrap(), 200);
+    }
+
+    /// What the gateway gives up after the provider got some of it may have cost something. A
+    /// request that waited for an account before has less time left for its answer.
+    #[tokio::test]
+    async fn a_request_given_up_says_whether_the_provider_got_any_of_it() {
+        let silent = |socket| serve(socket, 10, Duration::ZERO, Duration::from_secs(60));
+        let refusal = ask(10, true, Duration::ZERO, silent).await.unwrap_err();
+        assert_eq!((refusal.sent, refusal.unreached), (true, None));
+        assert!(refusal.retry);
+
+        let begun = Instant::now();
+        let held = SHORT.whole - Duration::from_secs(1);
+        let refusal = ask(10, false, held, silent).await.unwrap_err();
+        assert!(refusal.sent && begun.elapsed() < SHORT.whole / 2);
+
+        let stands = |socket: TcpStream| async move {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            drop(socket);
+        };
+        let refusal = ask(LARGE, true, Duration::ZERO, stands).await.unwrap_err();
+        assert!(refusal.sent);
+    }
 
     async fn refused(address: std::net::SocketAddr) -> Refusal {
         let base = format!("https://localhost:{}", address.port());
@@ -580,6 +734,7 @@ mod connection_tests {
             "/v1/messages",
             HeaderMap::new(),
             Bytes::from_static(b"{}"),
+            soon(),
         );
         sent.await.expect_err("nothing was there to answer")
     }
@@ -596,7 +751,7 @@ mod connection_tests {
         drop(closed);
         let refusal = refused(address).await;
         assert_eq!(refusal.unreached, Some(Unreached::NoConnection));
-        assert!(refusal.retry);
+        assert!(refusal.retry && !refusal.sent);
     }
 
     #[test]
@@ -627,7 +782,14 @@ mod connection_tests {
             let sender = Sender::new(upstream.clone()).unwrap();
             let body = Bytes::from_static(b"{}");
             let headers = HeaderMap::new();
-            let sent = sender.send(Cleared(()), &upstream, "/v1/messages", headers, body);
+            let sent = sender.send(
+                Cleared(()),
+                &upstream,
+                "/v1/messages",
+                headers,
+                body,
+                soon(),
+            );
             let answer = runtime.block_on(sent);
             if std::env::var(REFUSES).unwrap() == "0" {
                 assert_eq!(answer.unwrap().status(), 200);

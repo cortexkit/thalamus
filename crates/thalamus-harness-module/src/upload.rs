@@ -1,0 +1,144 @@
+//! One request to a model provider, its upload and the wait for the head of its answer.
+//!
+//! A long chat is many megabytes, and a model can think for minutes before it says anything.
+//! So the time that the provider has starts when the request is on its way in full, and the
+//! upload itself only has to go on moving.
+
+use std::convert::Infallible;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use bytes::Bytes;
+use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
+use hyper::{Request, Response};
+use hyper_util::client::legacy::{connect::Connect, Client, Error};
+use tokio::sync::Notify;
+use tokio::time::Instant;
+
+/// How much of the request is handed to the connection at a time.
+const PIECE: usize = 64 * 1024;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Patience {
+    pub connect: Duration,
+    /// How long an upload may go without a byte leaving.
+    pub stall: Duration,
+    /// From the end of the upload to the head of the answer.
+    pub answer: Duration,
+    /// When the request is given up in any case.
+    pub until: Option<Instant>,
+}
+
+/// How far a request came.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Reached {
+    /// The provider got nothing of it.
+    Nothing,
+    /// It got some of the request.
+    Some,
+    /// The whole request was on its way.
+    All,
+}
+
+/// A request that ended without the head of an answer.
+pub(crate) struct Ended {
+    pub reached: Reached,
+    /// `None` when nothing went wrong, but the wait was over.
+    pub error: Option<Error>,
+}
+
+#[derive(Default)]
+struct Progress {
+    at: AtomicU8,
+    moved: Notify,
+}
+
+impl Progress {
+    fn reached(&self) -> Reached {
+        match self.at.load(Ordering::Acquire) {
+            0 => Reached::Nothing,
+            1 => Reached::Some,
+            _ => Reached::All,
+        }
+    }
+}
+
+/// The request's body, which tells how much of it the connection has taken.
+pub(crate) struct Upload {
+    left: Bytes,
+    progress: Arc<Progress>,
+}
+
+impl HttpBody for Upload {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        if self.left.is_empty() {
+            return Poll::Ready(None);
+        }
+        let length = self.left.len().min(PIECE);
+        let piece = self.left.split_to(length);
+        let at = if self.left.is_empty() {
+            Reached::All
+        } else {
+            Reached::Some
+        };
+        self.progress.at.store(at as u8, Ordering::Release);
+        self.progress.moved.notify_one();
+        Poll::Ready(Some(Ok(Frame::data(piece))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.left.is_empty()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.left.len() as u64)
+    }
+}
+
+/// Send `request` with `body` and wait for the head of its answer. Whatever isn't answered in
+/// time is cancelled by closing its connection.
+pub(crate) async fn send<C: Connect + Clone + Send + Sync + 'static>(
+    client: &Client<C, Upload>,
+    request: Request<()>,
+    body: Bytes,
+    patience: &Patience,
+) -> Result<Response<Incoming>, Ended> {
+    let progress = Arc::new(Progress::default());
+    let request = request.map(|()| Upload {
+        left: body,
+        progress: progress.clone(),
+    });
+    let answer = client.request(request);
+    tokio::pin!(answer);
+    loop {
+        let limit = match progress.reached() {
+            Reached::Nothing => patience.connect,
+            Reached::Some => patience.stall,
+            Reached::All => patience.answer,
+        };
+        let at = Instant::now() + limit;
+        let error = tokio::select! {
+            biased;
+            answer = &mut answer => match answer {
+                Ok(response) => return Ok(response),
+                Err(error) => Some(error),
+            },
+            () = progress.moved.notified() => continue,
+            () = tokio::time::sleep_until(patience.until.map_or(at, |until| at.min(until))) => None,
+        };
+        return Err(Ended {
+            reached: progress.reached(),
+            error,
+        });
+    }
+}

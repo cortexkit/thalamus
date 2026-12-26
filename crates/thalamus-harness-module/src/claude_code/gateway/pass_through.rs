@@ -73,7 +73,17 @@ pub(super) async fn send(
     state.sessions.provider_request_started(&hosted.session_ref);
     let response = state
         .sender
-        .send(cleared, &super::Upstream::Subscription, path, headers, body)
+        .send(
+            cleared,
+            &super::Upstream::Subscription,
+            path,
+            headers,
+            body,
+            forward::Wait {
+                since: tokio::time::Instant::now(),
+                streamed: true,
+            },
+        )
         .await?;
     let status = response.status().as_u16();
     let received_at = std::time::SystemTime::now();

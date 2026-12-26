@@ -140,7 +140,7 @@ impl<C: Connect + Clone + Send + Sync + 'static> NativeForward<C> {
             tokens,
             hosts,
             client,
-            patience: Patience::default(),
+            patience: upload::PATIENCE,
             models: Mutex::default(),
             steps: Mutex::default(),
         }

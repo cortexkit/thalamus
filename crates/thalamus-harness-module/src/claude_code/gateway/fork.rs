@@ -461,6 +461,11 @@ impl ForkLane {
         let cleared = forward::clear(&*self.sessions, &base.request.catalog)
             .await
             .map_err(NotSent::Untrusted)?;
+        // The question's own deadline ends the wait for an answer that isn't streamed.
+        let wait = forward::Wait {
+            since: tokio::time::Instant::now(),
+            streamed: false,
+        };
         let response = tokio::select! {
             biased;
             _ = stop.wait_for(|stopped| *stopped) => return Ok(sent),
@@ -468,7 +473,7 @@ impl ForkLane {
                 tracing::warn!(target: "claude_code", "a fork's request had no answer within its limit; it is dropped");
                 return Ok(sent);
             }
-            response = self.sender.send(cleared, &lease.upstream, &base.request.path, headers, Bytes::from(body)) => response,
+            response = self.sender.send(cleared, &lease.upstream, &base.request.path, headers, Bytes::from(body), wait) => response,
         };
         let response = match response {
             Ok(response) => response,

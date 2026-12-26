@@ -488,6 +488,12 @@ impl Warmer {
                     &request.path,
                     headers,
                     body.clone(),
+                    // The model writes nothing for a warm, so its head comes as soon as that
+                    // of a streamed answer.
+                    forward::Wait {
+                        since: tokio::time::Instant::now(),
+                        streamed: true,
+                    },
                 )
                 .await
             {

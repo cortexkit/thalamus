@@ -9,7 +9,7 @@ use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::TokioExecutor;
 use serde_json::{json, Value};
 
-use super::upload::{self, Patience, Upload};
+use super::upload::{self, Upload};
 use super::{Account, Body, Refusal};
 use crate::Error;
 
@@ -90,7 +90,7 @@ impl Forward for SyntheticForward {
             .expect("a loopback socket address forms a valid HTTP URI");
         call.catalog.clear().await?;
         let body = Bytes::from(payload.to_string());
-        let response = upload::send(&self.client, upstream, body, &Patience::default()).await?;
+        let response = upload::send(&self.client, upstream, body, &upload::PATIENCE).await?;
         Ok(response.map(|body| body.map_err(super::BoxError::from).boxed_unsync()))
     }
 }
