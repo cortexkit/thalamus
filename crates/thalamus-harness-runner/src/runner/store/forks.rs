@@ -178,10 +178,11 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// The side questions of the session's old record end, because a move brings the session
-    /// in the state it has elsewhere. An unanswered one would make the arrived session look at
-    /// work. The forks' own rows stay until the fork retention has removed their private files
-    /// and child sessions, which it finds only through them.
+    /// The side questions of the session's record here end, because the session lives elsewhere
+    /// and a move brings it in the state it has there, or the record is deleted. After an
+    /// unanswered one, a session that arrives would seem to have work under way. The forks' own
+    /// rows stay until the fork retention has removed their private files and child sessions,
+    /// which it finds only through them.
     pub(crate) fn end_forks_for_arrival(&self) -> rusqlite::Result<()> {
         for sql in [
             "DELETE FROM harness_runner_fork_ask WHERE fork_id IN

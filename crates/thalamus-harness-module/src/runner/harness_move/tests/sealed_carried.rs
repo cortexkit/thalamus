@@ -18,6 +18,9 @@ use crate::runner::host::PrivateHostPaths;
 use cortexkit_role_agent_data::errors::{ErrorBody, RefusalCode};
 use std::time::Duration;
 
+#[path = "sealed_left_copy.rs"]
+mod left_copy;
+
 const AGENT: &str = "agent-1";
 const PI_VERSION: &str = "1.11.0";
 const PI_KIND: &str = "pi-session";

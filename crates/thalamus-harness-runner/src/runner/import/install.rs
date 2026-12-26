@@ -32,6 +32,8 @@ use std::{
 mod cleanup;
 #[path = "install_deleted.rs"]
 mod deleted;
+pub(crate) use deleted::is_gone;
+pub(in crate::runner) use deleted::GONE;
 #[path = "older_opencode2.rs"]
 mod older_opencode2;
 #[path = "install_opencode1.rs"]

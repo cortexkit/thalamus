@@ -17,6 +17,8 @@ mod export_recovery;
 #[cfg(test)]
 mod fences;
 #[cfg(test)]
+mod held_elsewhere;
+#[cfg(test)]
 mod registered_names;
 
 const CUT: &str = "0123456789abcdef0123456789abcdef";

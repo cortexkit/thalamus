@@ -157,6 +157,9 @@ pub struct Gate(Option<Arc<Mutex<State>>>);
 struct State {
     frozen: BTreeMap<String, String>,
     holds: BTreeMap<String, String>,
+    /// The chats that live on another computer or in an archive, with what callers are told.
+    /// A move closed the copy here, which its freeze says, or the restored record that waited
+    /// for the chat was deleted, which its row on the bring-back list says.
     closed: BTreeMap<String, SessionHeldElsewhereDetail>,
     returning: BTreeMap<String, Returning>,
     /// The waiting chats whose records are written now by the work that brings them back
@@ -234,10 +237,16 @@ impl Gate {
     pub(crate) fn load(store: &SqliteStore) -> Result<Self, Error> {
         let frozen = cuts::active_freezes(store)?;
         let holds = store.with_read(crate::runner::harness_move::active_holds)?;
+        let mut closed = cuts::closed_targets(store)?;
+        for session in crate::agent_streams::bring_back::parked(store)? {
+            closed
+                .entry(session)
+                .or_insert_with(SessionHeldElsewhereDetail::new);
+        }
         Ok(Self(Some(Arc::new(Mutex::new(State {
             frozen,
             holds,
-            closed: cuts::closed_targets(store)?,
+            closed,
             returning: crate::agent_streams::bring_back::waiting(store)?,
             settling: Default::default(),
             arriving: cuts::arriving(store)?,
@@ -262,6 +271,55 @@ impl Gate {
     pub(crate) fn closed(&self, session: &str) -> bool {
         self.lock()
             .is_some_and(|state| state.closed.contains_key(session))
+    }
+
+    pub(crate) fn has_closed(&self) -> bool {
+        self.lock().is_some_and(|state| !state.closed.is_empty())
+    }
+
+    pub(crate) fn closed_sessions(&self) -> Vec<String> {
+        self.lock()
+            .map(|state| state.closed.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// What the callers of `session` are told while it lives on another computer or in an
+    /// archive. `None` for a chat that lives here, also while a move of it isn't final.
+    pub(crate) fn elsewhere(&self, session: &str) -> Option<Frozen> {
+        let state = self.lock()?;
+        if let Some(detail) = state.closed.get(session) {
+            return Some(Frozen::Closed(detail.clone()));
+        }
+        let why = state.returning.get(session)?;
+        matches!(why, Returning::Elsewhere(_)).then(|| Frozen::Returning(why.clone()))
+    }
+
+    /// The chat `session`, which waited here while another computer has it, is deleted here.
+    /// Nobody waits for it any more, but its name stays held.
+    pub(crate) fn hold_deleted(&self, session: &str) {
+        if let Some(mut state) = self.lock() {
+            state.returning.remove(session);
+            if !state.frozen.contains_key(session) {
+                let held = state.closed.entry(session.to_owned());
+                held.or_insert_with(SessionHeldElsewhereDetail::new);
+            }
+        }
+    }
+
+    /// Whether `session` is held as [`Self::hold_deleted`] says, and not by a move's freeze.
+    pub(crate) fn is_deleted_wait(&self, session: &str) -> bool {
+        self.lock().is_some_and(|state| {
+            state.closed.contains_key(session) && !state.frozen.contains_key(session)
+        })
+    }
+
+    /// The chat that [`Self::hold_deleted`] held lives on this computer again.
+    pub(crate) fn end_deleted_wait(&self, session: &str) {
+        if let Some(mut state) = self.lock() {
+            if !state.frozen.contains_key(session) {
+                state.closed.remove(session);
+            }
+        }
     }
 
     /// Why `session` waits for its harness data, while it does.

@@ -406,7 +406,7 @@ impl Runner {
 
     /// The right to change the files of part `name`. `None` while a move to or from another
     /// computer needs them as they are.
-    fn part_turn(&self, name: &str) -> Option<Turn> {
+    pub(in crate::runner) fn part_turn(&self, name: &str) -> Option<Turn> {
         let address = part_address(&part_name(name)).ok()?;
         self.store.cuts.parts.enter(&address)
     }

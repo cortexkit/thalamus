@@ -4173,6 +4173,14 @@ impl Runner {
                 .entry(session_ref.to_owned())
                 .or_default() += 1;
         }
+        if self.store.cuts.gate.closed(session_ref) {
+            let next = match Box::pin(self.visit_held_copy(session_ref)).await {
+                None => Next::Gone,
+                Some(true) => Next::At(None),
+                Some(false) => Next::At(Some(self.now().saturating_add(UNTIMED_MS))),
+            };
+            return (next, false);
+        }
         let Some(guard) = self.try_lock_quiet(session_ref) else {
             let mut skips = self.sweep_skips.lock().unwrap_or_else(|p| p.into_inner());
             let skipped = skips

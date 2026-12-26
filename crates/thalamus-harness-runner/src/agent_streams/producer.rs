@@ -2006,7 +2006,7 @@ impl Heads for RunnerHeads {
             let mut heads = Vec::new();
             for (session_ref, updated) in rows {
                 // An empty chat must never overwrite or shorten its stream.
-                if runner.is_returning(&session_ref) {
+                if runner.is_returning(&session_ref) || runner.is_deleted_wait(&session_ref) {
                     continue;
                 }
                 if let Some((at, head)) = cache.seen.get(&session_ref) {

@@ -288,6 +288,7 @@ pub async fn serve(
         _ => {}
     }
     let binding = admit_session_route(binding)?;
+    runner.check_held_elsewhere(&binding.session_ref()?, operation)?;
     match operation {
         ops::HARNESS_MOVE_EXPORT => runner.export_move(binding, params).await,
         ops::HARNESS_MOVE_IMPORT => runner.import_move(binding, params).await,

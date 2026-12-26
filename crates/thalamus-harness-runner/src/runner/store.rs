@@ -1828,7 +1828,10 @@ impl Tx<'_> {
 enum Passes {
     Nothing,
     Gate,
+    /// For the release of a chat that has moved to another harness.
     GateAndFences,
+    /// For the deletion of what is left of a chat that lives elsewhere.
+    HeldElsewhere,
 }
 
 impl Store {
@@ -2142,6 +2145,17 @@ impl Store {
         self.transact(session_ref, Passes::GateAndFences, f, |value| value)
     }
 
+    /// [`Self::write_past_gate`] for the owner's release of a chat that lives on another
+    /// computer or in an archive ([`crate::agent_data::cuts::is_held`]).
+    #[track_caller]
+    pub(super) fn write_held_elsewhere<T>(
+        &self,
+        session_ref: &str,
+        f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
+    ) -> Result<T, Error> {
+        self.transact(session_ref, Passes::HeldElsewhere, f, |value| value)
+    }
+
     #[track_caller]
     fn transact<T, U>(
         &self,
@@ -2182,7 +2196,7 @@ impl Store {
                 // write cannot use an admission check made before the freeze committed.
                 let admission = match passes {
                     Passes::Nothing => self.cuts.gate.check(session_ref),
-                    Passes::Gate | Passes::GateAndFences => Ok(()),
+                    Passes::Gate | Passes::GateAndFences | Passes::HeldElsewhere => Ok(()),
                 };
                 if let Err(refusal) = admission {
                     frozen = Some(refusal);
@@ -2232,10 +2246,14 @@ impl Store {
                     payer: payer.as_deref(),
                     payer_observed: Default::default(),
                 };
-                let result = if passes == Passes::GateAndFences {
-                    super::harness_move::retiring_source(tx, session_ref, || f(&mut handle))
-                } else {
-                    f(&mut handle)
+                let result = match passes {
+                    Passes::GateAndFences => {
+                        super::harness_move::retiring_source(tx, session_ref, || f(&mut handle))
+                    }
+                    Passes::HeldElsewhere => {
+                        crate::agent_data::cuts::past_held_fence(tx, session_ref, || f(&mut handle))
+                    }
+                    Passes::Nothing | Passes::Gate => f(&mut handle),
                 };
                 let value = served_change(&changed, result)?;
                 block_order_mismatches.replace(handle.block_order_mismatches.take());
@@ -3066,7 +3084,7 @@ impl Store {
             let mut refs = query
                 .query_map([], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            if self.cuts.gate.has_freezes() {
+            if self.cuts.gate.has_closed() {
                 refs.retain(|reference| !self.cuts.gate.closed(reference));
             }
             Ok(refs)

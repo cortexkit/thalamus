@@ -519,12 +519,21 @@ pub(crate) fn is_closed(conn: &Connection, key: &str) -> rusqlite::Result<bool> 
     )
 }
 
-pub(crate) fn retiring_closed(
+/// Whether the chat `key` lives elsewhere, so that its name stays held here: a move closed the
+/// copy that stayed, or the restored record that waited for the chat was deleted.
+pub(crate) fn is_held(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
+    Ok(is_closed(conn, key)? || bring_back::is_parked(conn, key)?)
+}
+
+/// Retire what is left here of the chat `key`, which [`is_held`], past its move's fence.
+pub(crate) fn retiring_held(
     conn: &Connection,
     key: &str,
     work: impl FnOnce() -> rusqlite::Result<()>,
 ) -> rusqlite::Result<()> {
-    let closed = closed(conn, key)?.ok_or(rusqlite::Error::InvalidQuery)?;
+    let Some(closed) = closed(conn, key)? else {
+        return past_held_fence(conn, key, work);
+    };
     fences::remove(conn, &closed.cut)?;
     work()?;
     erase_export_proof(conn, &closed.cut, key)?;
@@ -532,15 +541,49 @@ pub(crate) fn retiring_closed(
 }
 
 /// Do `work` on the rows of the closed copy `key`, which its move fences.
-pub(crate) fn past_closed_fence(
+pub(crate) fn past_closed_fence<T>(
     conn: &Connection,
     key: &str,
-    work: impl FnOnce() -> rusqlite::Result<()>,
-) -> rusqlite::Result<()> {
+    work: impl FnOnce() -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
     let closed = closed(conn, key)?.ok_or(rusqlite::Error::InvalidQuery)?;
     fences::remove(conn, &closed.cut)?;
-    work()?;
-    fences::install(conn, &closed.cut)
+    let done = work()?;
+    fences::install(conn, &closed.cut)?;
+    Ok(done)
+}
+
+/// Do `work` on the rows of the chat `key`, which [`is_held`]. No fence stands around the
+/// record that only waited for its chat.
+pub(crate) fn past_held_fence<T>(
+    conn: &Connection,
+    key: &str,
+    work: impl FnOnce() -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    if is_closed(conn, key)? {
+        past_closed_fence(conn, key, work)
+    } else if bring_back::is_parked(conn, key)? {
+        work()
+    } else {
+        Err(rusqlite::Error::InvalidQuery)
+    }
+}
+
+/// The chat `key` comes to this computer again after what was left of it here was deleted: its
+/// name is free. Answers the cut that had closed its copy, if a move had.
+pub(crate) fn free_name(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    let closed = closed(conn, key)?;
+    if let Some(closed) = &closed {
+        open_closed(conn, key, closed)?;
+    }
+    bring_back::forget(conn, key)?;
+    // Here stands whether the chat's stream is to be discarded once its agent is deleted. Left
+    // from the copy that went, it could empty the stream of the chat that arrives.
+    conn.execute(
+        "DELETE FROM harness_runner_stream_discard WHERE session_ref=?1",
+        [key],
+    )?;
+    Ok(closed.map(|closed| closed.cut))
 }
 
 /// Whether a repeated `prepare` names the same rest of its cut. A missing list differs from an

@@ -325,7 +325,7 @@ impl Runner {
             if let Err(refusal) = self.check_move_write(&reference) {
                 if method != ops::SESSION_RELEASE
                     || (!self.is_releasable_harness_source(&reference)?
-                        && self.moves(&reference).is_some())
+                        && matches!(self.moves(&reference), Some(Frozen::Moving(_))))
                 {
                     return Err(refusal);
                 }
@@ -455,6 +455,10 @@ impl Runner {
                     })
                     .collect();
                 let reply = cuts.release(&request, req, &sessions, self.now())?;
+                for (_, key, _) in &sessions {
+                    // Ends the subscriptions that are open on the copy.
+                    self.store.window_changed(key);
+                }
                 self.stream_discard_wake.notify_one();
                 self.stream_discard_watch_wake.notify_one();
                 Ok(reply)

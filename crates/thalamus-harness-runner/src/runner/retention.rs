@@ -621,7 +621,12 @@ impl Runner {
         {
             return Err(Refusal::not_owner(Some(&session.owner)));
         }
+        // A chat that lives elsewhere keeps its name held after its copy here is deleted.
+        let held = self.store.cuts.gate.closed(&session_ref);
         if session.released.is_none() {
+            if held {
+                self.check_not_staged(&session_ref)?;
+            }
             if let Some(expect) = request.expect {
                 let head = self.project_head(
                     binding,
@@ -645,14 +650,14 @@ impl Runner {
                 }
             }
             let waits = self.stop_returning(&session_ref)?;
+            let waited = waits.is_some();
             let now = self.now();
             session.released = Some(Released::new(now, now.max(session.last_activity)));
-            let harness_release = self.is_releasable_harness_source(&session_ref)?;
-            let agent = session
-                .launch
-                .agent
-                .as_deref()
-                .filter(|_| !harness_release && crate::agent_streams::is_agent_head(&session));
+            let harness_release = !held && self.is_releasable_harness_source(&session_ref)?;
+            // Whether the agent was deleted is asked for a closed copy since its move.
+            let agent = session.launch.agent.as_deref().filter(|_| {
+                !harness_release && !held && crate::agent_streams::is_agent_head(&session)
+            });
             let write = |tx: &mut store::Tx<'_>| {
                 if let Some(agent) = agent {
                     crate::agent_streams::discard::enqueue(
@@ -663,24 +668,38 @@ impl Runner {
                         now,
                     )?;
                 }
-                tx.put_session(&session, now)
+                tx.put_session(&session, now)?;
+                Ok(waited && crate::agent_streams::bring_back::park(tx.tx, &session_ref)?)
             };
-            if harness_release {
-                self.store.write_harness_release(&session_ref, write)?;
+            let elsewhere = if harness_release {
+                self.store.write_harness_release(&session_ref, write)?
+            } else if held {
+                self.store.write_held_elsewhere(&session_ref, write)?
             } else {
-                self.store.write(&session_ref, write)?;
-            }
-            if let Some(waits) = waits {
-                waits.end_wait();
+                self.store.write(&session_ref, write)?
+            };
+            match waits {
+                Some(waits) if !elsewhere => waits.end_wait(),
+                // The name is held before the wait's own writes are over.
+                Some(_waits) => self.deleted_elsewhere(&session_ref),
+                None => {}
             }
             if agent.is_some() {
                 self.stream_discard_wake.notify_one();
             }
             self.wake.notify_one();
         }
-        if self.expiry(&session_ref, &session).is_some() {
+        let held = self.store.cuts.gate.closed(&session_ref);
+        if held || self.expiry(&session_ref, &session).is_some() {
             let lineage = session.lineage.clone();
-            if let Err(error) = self.expire(&session_ref, session, &mut guard).await {
+            let erased = if held {
+                Box::pin(self.erase_held_copy(&session_ref, &mut guard))
+                    .await
+                    .map(drop)
+            } else {
+                self.expire(&session_ref, session, &mut guard).await
+            };
+            if let Err(error) = erased {
                 tracing::warn!(target: "runner", %error, session = %session_ref, "released session cleanup will retry");
             }
             // The tombstone commits the wire-visible removal. External cleanup is
@@ -817,7 +836,7 @@ impl Runner {
                     retire_lifetime(tx, session, expired_at, reason, now)
                 };
                 if closed {
-                    crate::agent_data::cuts::retiring_closed(conn, session_ref, retire)
+                    crate::agent_data::cuts::retiring_held(conn, session_ref, retire)
                 } else if harness_release {
                     super::harness_move::retiring_source(conn, session_ref, retire)
                 } else {
@@ -902,8 +921,9 @@ impl Runner {
             .await
     }
 
-    /// The discard worker runs this only after the agent registry confirmed deletion twice, or
-    /// for a chat without an agent, after Engram said that the chat is this computer's.
+    /// Delete a closed copy whose chat is over, as nobody but this module noticed. The discard
+    /// worker runs this only after the agent registry confirmed deletion twice, or for a chat
+    /// without an agent, after Engram said that the chat is this computer's.
     pub(crate) async fn erase_closed_move(&self, session_ref: &str) -> Result<bool, Error> {
         let _gate = self.send_gate(session_ref).await;
         let mut guard = Some(self.lock(session_ref).await);
@@ -913,33 +933,14 @@ impl Runner {
         })? {
             return Ok(true);
         }
-        let mut session = self
+        if self
             .session(session_ref)
             .map_err(|why| why.message)?
-            .ok_or("the retired move has no runner record")?;
-        if !self
-            .store
-            .snapshot(session_ref, |tx| tx.cleanup_started(&session.lineage))?
+            .is_none()
         {
-            if !self
-                .retirement_reader_ready(session_ref, &session, &mut guard)
-                .await?
-            {
-                return Ok(false);
-            }
-            self.forget_display(session_ref);
-            self.forget_host_activity(session_ref);
-            let now = self.now();
-            session.released = Some(Released::new(now, now));
-            self.retire_with_calls(session_ref, &mut session, self.now(), &[], true)?;
+            return Err("the retired move has no runner record".into());
         }
-        self.finish_content_erase(session_ref, &session, true)
-            .await?;
-        self.erase_deleted_import(session_ref).await;
-        self.finish_cleanup_with(session_ref, &session, &mut guard, true)
-            .await?;
-        self.erase_deleted_import(session_ref).await;
-        self.cleanup_complete(session_ref, &session.lineage)
+        self.erase_held_copy(session_ref, &mut guard).await
     }
 
     pub(super) fn write_cleanup<T>(
@@ -950,7 +951,7 @@ impl Runner {
     ) -> Result<T, Error> {
         if closed {
             Ok(self.store.cuts.db.with_conn_fenced(|tx| {
-                if !crate::agent_data::cuts::is_closed(tx, key)? {
+                if !crate::agent_data::cuts::is_held(tx, key)? {
                     return Err(rusqlite::Error::InvalidQuery);
                 }
                 write(&self.store.reading(tx, key))
@@ -965,7 +966,7 @@ impl Runner {
     }
 
     /// Erase the content of the retired `session`, and then its saved tool outputs.
-    async fn finish_content_erase(
+    pub(super) async fn finish_content_erase(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -986,7 +987,7 @@ impl Runner {
         Ok(())
     }
 
-    async fn finish_cleanup_with(
+    pub(super) async fn finish_cleanup_with(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -1234,6 +1235,8 @@ pub(crate) fn retire_lifetime(
         tx.cleanup_done(&session.lineage, "host")?;
     }
     tx.start_content_erase()?;
+    // The restored record of a chat that another computer has goes, and its name stays held.
+    crate::agent_streams::bring_back::park(tx.tx, tx.session_ref)?;
     if owes_discard {
         // What this store knows isn't enough to say that the chat is here: it can be an older
         // copy, from before the chat went to another computer.
@@ -1343,7 +1346,7 @@ fn replay_removal_with_scope(
         Ok(())
     };
     if closed {
-        crate::agent_data::cuts::retiring_closed(tx, session_ref, retire)
+        crate::agent_data::cuts::retiring_held(tx, session_ref, retire)
     } else if harness_release {
         super::harness_move::retiring_source(tx, session_ref, retire)
     } else {

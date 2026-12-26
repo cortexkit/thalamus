@@ -123,6 +123,7 @@ pub async fn serve_route(runner: &Runner, route: Route, bytes: &[u8]) -> Result<
     };
     let reference = binding.session_ref()?;
     let Body { method, mut params } = serde_json::from_slice(bytes).map_err(invalid)?;
+    runner.check_held_elsewhere(&reference, &method)?;
     if let Some(answer) = super::calls::with_move_id(runner, &binding, &method, &params).await {
         return answer;
     }

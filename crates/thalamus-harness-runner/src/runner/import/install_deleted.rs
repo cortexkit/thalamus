@@ -10,7 +10,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::{io, path::Path};
 
 /// Whether the session row `s` belongs to a deleted chat of which nothing is left to remove.
-pub(super) const GONE: &str = "json_extract(s.record,'$.expired_at') IS NOT NULL
+pub(in crate::runner) const GONE: &str = "json_extract(s.record,'$.expired_at') IS NOT NULL
     AND EXISTS (SELECT 1 FROM harness_runner_cleanup c
                 WHERE c.session_ref=s.session_ref
                   AND c.lineage=json_extract(s.record,'$.lineage')
@@ -18,7 +18,7 @@ pub(super) const GONE: &str = "json_extract(s.record,'$.expired_at') IS NOT NULL
     AND NOT EXISTS (SELECT 1 FROM harness_runner_retirement_erase e
                     WHERE e.session_ref=s.session_ref)";
 
-fn is_gone(conn: &Connection, reference: &str) -> rusqlite::Result<bool> {
+pub(crate) fn is_gone(conn: &Connection, reference: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         &format!(
             "SELECT EXISTS (SELECT 1 FROM harness_runner_session s

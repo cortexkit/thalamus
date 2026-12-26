@@ -94,7 +94,12 @@ impl Tx<'_> {
         let skip = tables().position(|table| table == next).unwrap_or(0);
         let mut budget = ROWS_PER_STEP;
         for table in tables().skip(skip).chain(tables().take(skip)) {
-            budget -= delete_batch(self.tx, table, self.session_ref, budget)?;
+            // The row that keeps the name of a chat held which lives on another computer.
+            let kept = match table {
+                "harness_runner_bring_back" => crate::agent_streams::bring_back::PARKED_ROW,
+                _ => "0",
+            };
+            budget -= delete_batch(self.tx, table, self.session_ref, budget, kept)?;
             if budget == 0 {
                 self.tx.execute(
                     "UPDATE harness_runner_retirement_erase SET next_table=?2 WHERE session_ref=?1",
@@ -117,6 +122,7 @@ fn delete_batch(
     table: &str,
     session_ref: &str,
     limit: usize,
+    kept: &str,
 ) -> rusqlite::Result<usize> {
     // Some content tables predate the current schema, and some have no rowid. Use
     // each table's real key so both the bounded selection and the delete can seek.
@@ -144,7 +150,7 @@ fn delete_batch(
     conn.execute(
         &format!(
             "DELETE FROM {table} WHERE ({key}) IN (
-                    SELECT {key} FROM {table} WHERE session_ref=?1 LIMIT ?2
+                    SELECT {key} FROM {table} WHERE session_ref=?1 AND NOT ({kept}) LIMIT ?2
                  )"
         ),
         params![session_ref, limit as i64],

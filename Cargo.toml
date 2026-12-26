@@ -84,7 +84,7 @@ cortexkit-role-agent-data = "0.4.2"
 # The Claude Code gateway uses this protocol to serve history reads with message tags
 # it assigns.
 # `saved-output-files`: the writer of the files that keep a cut tool result whole.
-cortexkit-role-llm-runner = { version = "=0.10.78", features = ["saved-output-files"] }
+cortexkit-role-llm-runner = { version = "=0.10.81", features = ["saved-output-files"] }
 cortexkit-role-budget = "=0.1.11"
 fusiform-protocol = "=0.110.0"
 # The daemon's own project-root canonicalization: the spelling every route bind presents.

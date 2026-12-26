@@ -154,6 +154,16 @@ then answers `idle`, `diverged` answers `at_cut`, and `activate` erases the rest
 in the transaction that takes in the arriving ones. From the first `import` until the move is
 activated or aborted, the chat isn't brought back from the backup.
 
+Once `release` has closed the copy that stays here, that copy answers nobody: a chat that
+lives on another computer or in an archive has
+[one operation left here](harness-llm-runner.md#a-chat-that-lives-elsewhere), its owner's
+`session.release`, which deletes the copy. The operations of `agent-data/v1` itself go on as
+before. A later move or restore to this computer finds the closed copy and takes it up again,
+or, after its deletion, nothing: it then imports the chat as one that was never here. While
+the copy is still being deleted, `diverged` and `import` answer `unavailable`, and the driver
+repeats them. While a move that comes back is staged, the release is refused
+`session_moving`.
+
 What travels of an Antigravity chat, in its backup and in a move, are the rows of the
 agent's own database (its newest model request without the members that the agent takes out
 itself at the next one, as far as the agent's program describes them by the known names), the
@@ -203,12 +213,12 @@ in another session is left out.
 
 Until its data are back, a session refuses every operation except `role.describe`,
 `session.send_status` and `session.release`, nothing of it is recovered, and its stream isn't
-written:
+written. One that is in use on another computer refuses `session.send_status`, too:
 
 | Code | Meaning |
 |---|---|
 | `session_restoring` | It is being brought back, or waits. Repeat the call after `detail.retry_after_ms`. The message is written for the person, and `detail.reason` names the state: `restoring` ("This chat is being brought back from the backup."), `needs_folder` ("This chat comes back once its folder is chosen on this computer. It was <old folder>."; `detail.folder` holds the old folder), `still_used` ("The computer that the backup is from still uses this chat. It comes back here a few minutes after CortexKit stops there.") or `failing` ("This chat couldn't be brought back from the backup yet. CortexKit keeps trying."). With `needs_owner`, which only a message gets and which has no `retry_after_ms`, the chat is here and can be read, but no module on this computer has registered its scope, so a turn would get no account. The chat goes on once that module's data are here, too. |
-| `session_held_elsewhere` | It is in use on another computer, which the message names if it is known. It isn't brought back here while that is so. |
+| `session_held_elsewhere` | It is in use on another computer, which the message names if it is known. It isn't brought back here while that is so. After its `session.release` the name stays held, and only a move brings the chat here. |
 | `session_not_backed_up` | Its data are missing and the backup doesn't hold them. The backup is asked again once an hour, because the chat may reach it yet: this computer wasn't signed in to it, or the old one had not sent everything. |
 
 Before a session is brought back the module asks two questions. `agent.session_residence` of

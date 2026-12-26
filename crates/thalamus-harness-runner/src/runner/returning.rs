@@ -58,13 +58,18 @@ impl Runner {
         if gate.returning(&reference).is_none() {
             return Ok(());
         }
+        self.ask_for_returning(&reference);
+        gate.check_served(&reference).map_err(Into::into)
+    }
+
+    /// Somebody asks for the waiting chat `reference`: it jumps ahead.
+    pub(super) fn ask_for_returning(&self, reference: &str) {
         let mut order = self.returning.order.lock().unwrap();
-        if !order.contains(&reference) {
-            order.push(reference.clone());
+        if !order.iter().any(|asked| asked == reference) {
+            order.push(reference.to_owned());
         }
         drop(order);
         self.returning.wake.notify_one();
-        gate.check_served(&reference).map_err(Into::into)
     }
 
     /// Whether the chat's harness data are missing and still waited for. Nothing may write
@@ -110,7 +115,12 @@ impl Runner {
     }
 
     pub(crate) fn set_returning(&self, reference: &str, why: Returning) {
+        let elsewhere = matches!(why, Returning::Elsewhere(_));
         self.store.cuts.gate.set_returning(reference, why);
+        if elsewhere {
+            // Ends the subscriptions that are open on it.
+            self.store.window_changed(reference);
+        }
     }
 
     /// Close a chat that nobody waited for while its harness data are written back.

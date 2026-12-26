@@ -53,6 +53,7 @@ pub mod answers;
 mod deferred_interrupts;
 pub mod fork;
 mod head_selection;
+mod held_elsewhere;
 pub mod held_ends;
 mod history;
 mod hook_groups;
@@ -3952,6 +3953,7 @@ impl Runner {
         }
         if let Ok(reference) = binding.session_ref() {
             self.check_left(&reference, method)?;
+            self.check_held_elsewhere(&reference, method)?;
         }
         self.check_returning(binding, method)?;
         self.check_move_operation(binding, method)?;

@@ -665,8 +665,7 @@ impl Runner {
                 }
                 fork.finished_at_ms = Some(now);
                 if self
-                    .store
-                    .write(&fork.session_ref, |tx| {
+                    .write_fork(&fork.session_ref, |tx| {
                         tx.put_fork(&fork.fork_id, &fork.child, &fork)
                     })
                     .is_err()
@@ -681,8 +680,7 @@ impl Runner {
                 }
                 fork.child_deleted = true;
                 if self
-                    .store
-                    .write(&fork.session_ref, |tx| {
+                    .write_fork(&fork.session_ref, |tx| {
                         tx.put_fork(&fork.fork_id, &fork.child, &fork)
                     })
                     .is_err()
@@ -693,9 +691,7 @@ impl Runner {
             }
             let finished = fork.finished_at_ms.unwrap_or_default();
             if forks.now_ms().saturating_sub(finished) >= ANSWERS_KEPT_MS {
-                let _ = self
-                    .store
-                    .write(&fork.session_ref, |tx| tx.remove_fork(&fork.fork_id));
+                let _ = self.write_fork(&fork.session_ref, |tx| tx.remove_fork(&fork.fork_id));
             }
         }
     }
@@ -746,8 +742,7 @@ impl Runner {
         if finishing || removing_base {
             fork.child_deleted = true;
             if self
-                .store
-                .write(&fork.session_ref, |tx| {
+                .write_fork(&fork.session_ref, |tx| {
                     tx.put_fork(&fork.fork_id, &fork.child, &fork)
                 })
                 .is_err()
@@ -757,9 +752,7 @@ impl Runner {
         }
         let finished = fork.finished_at_ms.unwrap_or_default();
         if now.saturating_sub(finished) >= ANSWERS_KEPT_MS {
-            let _ = self
-                .store
-                .write(&fork.session_ref, |tx| tx.remove_fork(&fork.fork_id));
+            let _ = self.write_fork(&fork.session_ref, |tx| tx.remove_fork(&fork.fork_id));
         }
     }
 

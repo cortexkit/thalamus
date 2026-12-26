@@ -3,6 +3,8 @@ use super::*;
 
 pub mod erase;
 
+use crate::runner::import::install::GONE;
+
 const LANDED_TEXT_BATCH: i64 = 200;
 
 // An aborted run can still send its original prompt again before the run's ending
@@ -47,6 +49,33 @@ pub const LANDED_TEXT_CONVERT: &str = concat!(
 );
 
 impl Store {
+    /// The chats that live elsewhere and whose copy here is being deleted. The other sessions'
+    /// list ([`Store::session_refs`]) leaves every chat out that lives elsewhere.
+    pub(crate) fn held_deletions(&self) -> Result<Vec<String>, Error> {
+        let mut held = self.cuts.gate.closed_sessions();
+        if held.is_empty() {
+            return Ok(held);
+        }
+        Ok(self.db.with_read(|conn| {
+            let mut deleted = conn.prepare(&format!(
+                "SELECT EXISTS(SELECT 1 FROM harness_runner_session s WHERE s.session_ref=?1
+                   AND (json_extract(s.record,'$.released') IS NOT NULL
+                     OR json_extract(s.record,'$.expired_at') IS NOT NULL OR ?2)
+                   AND NOT ({GONE}))"
+            ))?;
+            let mut failed = None;
+            held.retain(|session| {
+                let waited = self.cuts.gate.is_deleted_wait(session);
+                let found = deleted.query_row(params![session, waited], |row| row.get(0));
+                found.unwrap_or_else(|error| {
+                    failed = Some(error);
+                    false
+                })
+            });
+            failed.map_or(Ok(held), Err)
+        })?)
+    }
+
     /// A committed retirement can still owe the host's copy. `updated_at` is the
     /// retirement transaction's time, not the earlier retention deadline.
     pub(crate) fn policy_host_cleanup_overdue(&self, before: u64) -> Result<bool, Error> {
@@ -453,6 +482,23 @@ impl Tx<'_> {
         self.lifetime_changed.set(true);
         *self.native_session.borrow_mut() = Some(None);
         self.reclaim_retired_parts()
+    }
+
+    /// The deleted chat comes back with the history it has elsewhere, on the same line and
+    /// under the same native id: nothing of its deletion refuses what arrives, and a later
+    /// deletion begins anew. Writers from before the deletion stay out.
+    pub(in crate::runner) fn forget_retirement(&self, native: &str) -> rusqlite::Result<()> {
+        for table in ["harness_runner_tombstone", "harness_runner_cleanup"] {
+            self.tx.execute(
+                &format!("DELETE FROM {table} WHERE session_ref=?1"),
+                [self.session_ref],
+            )?;
+        }
+        self.tx.execute(
+            "DELETE FROM harness_runner_retired_native WHERE native_id=?1",
+            [native],
+        )?;
+        crate::runner::store::retention_fence::activate(self.tx, self.session_ref)
     }
 
     pub fn cleanup_started(&self, lineage: &str) -> rusqlite::Result<bool> {

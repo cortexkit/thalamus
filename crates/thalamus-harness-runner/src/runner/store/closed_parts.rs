@@ -232,6 +232,29 @@ impl Tx<'_> {
             .collect()
     }
 
+    /// Whether nothing but this session names its part `part`: no other session holds messages
+    /// in it or names it as an earlier part of its chat, and it didn't come here for a session
+    /// that is still to arrive.
+    pub(crate) fn closed_part_is_only_ours(&self, part: &ClosedPart) -> rusqlite::Result<bool> {
+        if self.closed_part_sessions(&part.part)? != [self.session_ref] {
+            return Ok(false);
+        }
+        let Some(reference) = &part.reference else {
+            return Ok(true);
+        };
+        let earlier: bool = self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM harness_runner_closed_session s, json_each(s.earlier) e
+             WHERE s.session_ref<>?1 AND json_extract(e.value,'$.store')=?2
+               AND json_extract(e.value,'$.locator')=?3)",
+            params![self.session_ref, reference.store, reference.locator],
+            |row| row.get(0),
+        )?;
+        let container = crate::agent_data::parts::container(&reference.locator);
+        let awaited = crate::agent_data::parts::arrived_last(self.tx, &container)?
+            .is_some_and(|arrived| arrived.awaits_writer);
+        Ok(!earlier && !awaited)
+    }
+
     /// The part that other modules name by `locator`, whichever sessions hold messages in it.
     /// `None` also for one of which nothing is sealed, because nobody can name that.
     pub(crate) fn closed_part_at(&self, locator: &str) -> rusqlite::Result<Option<ClosedPart>> {

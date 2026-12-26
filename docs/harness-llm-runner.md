@@ -2079,7 +2079,9 @@ display lane carrying the text and reasoning a reply is writing. Every frame has
 `seq` per subscription; a `display_gap`, or a gap in `seq`, tells the reader to reattach.
 An open subscription waits on the session's change signal instead of polling. A cursor
 from another session, an earlier history line or before a store restore is
-`cursor_expired`.
+`cursor_expired`. A subscription ends with the refusal that a new one would get when its
+caller may no longer read the session, or the chat went to live
+[elsewhere](#a-chat-that-lives-elsewhere).
 
 With `block_order: true` each block of a reply is announced with its position before its
 words, and words wait until every block up to theirs has started. When a reply's words
@@ -2265,6 +2267,35 @@ a row, for as long as they last. The `agent_stream_discard` health component sho
 that they last, and it shows a permanent refusal, which ends the retries. The scheduled
 check and confirmation survive restart. This does not change the release reply
 or delay removal of the local session.
+
+### A chat that lives elsewhere
+
+When a chat has moved to another computer or into an archive
+([agent moves](module-surface.md#agent-moves)), this computer keeps a copy, so that the chat
+can come back without being sent whole. The copy is out of date from the first message
+elsewhere, so it answers nobody. Every operation on the session is refused
+`session_held_elsewhere`, which isn't retryable, before a host is started: sends, reads, media
+and uploads, every status and `run.result`, side questions, the compaction provider's
+`session.entries` and `session.apply_view`, the calls of a change of harness and new
+subscriptions. A subscription that is open when the copy is closed ends with the same refusal.
+`detail` holds `holder`, the other computer's box id if it is known, or `archive`. While a
+move isn't final, reads are still answered. The same holds for a session of a restored store
+whose chat is known to be in use on another computer. `events_get` still answers: it names an
+event that was published, not a session.
+
+Two operations are left: `role.describe`, and `session.release` from the session's owner,
+which the coordinator sends once the agent is retired. It deletes what is left here: the
+session's records, its harness's own files as at any other release, and its sealed part unless
+another session or part names it. The answer is `deleted`, `pending` while the deletion has to
+wait (it goes on by itself, also after a restart), and `absent` on a repeat. The name stays
+held, so a send never begins a new chat under it. Only a move or a restore that brings the chat
+here ends that.
+
+This release never discards the chat's stream in Engram, because the computer that has the
+chat writes it. The check of the agent's identity goes on as described above: it begins when
+a move closes the copy, and for a restored session with its release. So the stream of an
+agent that is confirmed as deleted is still cleared when the computer that had the chat is
+lost.
 
 ## Forks (`fork_answer`)
 
@@ -2826,6 +2857,7 @@ The codes are the contract's. The ones this runner gives most often:
 | `unknown_mid`, `unknown_run`, `cursor_expired` | A read names a message, run or cursor the session does not hold. |
 | `reply_too_large` | One message does not fit a 4 MiB frame. |
 | `expired` | The session is past its retention. |
+| `session_held_elsewhere` | The chat [lives on another computer or in an archive](#a-chat-that-lives-elsewhere). Not retried here. |
 | `session_busy`, `session_not_held` | `session.export` while a run is active, or while something is still on its way to the session. |
 | `unknown_fork`, `fork_ended`, `fork_busy`, `ask_id_reuse` | A fork that isn't the caller's (or expired, or revoked), an ended fork, a question already in flight on the fork, or an `ask_id` reused with another question. |
 | `fork_base_unavailable` | The head stores no message yet; or the head has sent more requests since the prepare than are kept; or a head with no kept request stored a message after the prepare; or the head no longer holds the messages the base carried or the message it stored at the prepare. Prepare a new fork. |

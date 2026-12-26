@@ -320,10 +320,15 @@ impl Receiver {
                         "more than one ref names the same session",
                     ));
                 }
-                let occupied = cuts
+                let (going, occupied) = cuts
                     .db
-                    .with_read(|conn| unavailable_target(conn, key))
+                    .with_read(|conn| {
+                        Ok((being_deleted(conn, key)?, unavailable_target(conn, key)?))
+                    })
                     .map_err(cuts::store_error)?;
+                if going {
+                    return Err(still_deleted(&reference.r#ref));
+                }
                 if occupied {
                     return Err(held(&reference.r#ref));
                 }
@@ -339,7 +344,7 @@ impl Receiver {
                 let path = self.path(id, key);
                 let closed = cuts
                     .db
-                    .with_read(|conn| cuts::closed(conn, key))
+                    .with_read(|conn| kept_copy(conn, key))
                     .map_err(cuts::store_error)?;
                 let pi_paths = if kind == Kind::Pi && closed.is_some() {
                     Some(closed_pi_paths(runner, key, raw)?)
@@ -471,7 +476,7 @@ impl Receiver {
             // have installed the same logical or native session while the door was read.
             for (key, raw, pending) in &staged {
                 if unavailable_target(tx, key)?
-                    || cuts::closed(tx, key)? != pending.closed
+                    || kept_copy(tx, key)? != pending.closed
                     || native_reserved(tx, key, &pending.native)?
                 {
                     return Ok(Err(held(raw)));
@@ -484,7 +489,7 @@ impl Receiver {
             for (key, _, pending) in &staged {
                 // While a return is staged, billing still describes the local copy.
                 let mut metadata = value(pending);
-                if bring_back::waits_elsewhere(tx, key)? {
+                if bring_back::waits_elsewhere(tx, key)? || deleted(tx, key)? {
                     metadata["previous"] = value(receipt(tx, key)?);
                 }
                 if let Some((true, previous)) = admission(tx, key)? {
@@ -644,8 +649,14 @@ impl Receiver {
                     arrives_at_waiting(cuts, &key, &raw)?
                 };
                 // The billing list can name the chat already, from the copy that was closed or
-                // from the restored record. The history that arrives was billed where it was
-                // written, so the list says how much of it there is before the harness has it.
+                // deleted, or from the restored record. The history that arrives was billed where
+                // it was written, so the list says how much of it there is before the harness has
+                // it.
+                let waits = waits
+                    || cuts
+                        .db
+                        .with_read(|conn| deleted(conn, &key))
+                        .map_err(cuts::store_error)?;
                 let listed = waits || mode == Some(Return::Rebuild);
                 let expected_seq = if kind == Kind::OpenCode && listed {
                     let records = loaded.records().clone();
@@ -793,6 +804,7 @@ impl Receiver {
         let reply = value(EmptyReply::new());
         let mut rejected = None;
         let mut replaced = Vec::new();
+        let mut freed = Vec::new();
         let written = cuts.db.with_conn_fenced(|tx| {
             runner.record_parts(tx, id, &placed, runner.now())?;
             for (key, raw, state, pending, mode, seed) in &snapshots {
@@ -802,6 +814,9 @@ impl Receiver {
                 }
                 if let Some(closed) = &pending.closed {
                     cuts::open_closed(tx, key, closed)?;
+                } else if deleted(tx, key)? {
+                    let cut = runner.free_deleted_name(tx, key, &pending.native)?;
+                    freed.push((key.as_str(), cut));
                 }
                 let bytes = match state.state_bytes() {
                     Ok(bytes) => bytes,
@@ -862,6 +877,9 @@ impl Receiver {
         }
         for key in replaced {
             runner.finish_arrival(key);
+        }
+        for (key, cut) in freed {
+            runner.finish_deleted_return(key, cut.as_deref());
         }
         cuts.gate.arrival_ended(id, None);
         drop(snapshots);
@@ -1331,18 +1349,76 @@ pub(crate) fn activated_at(conn: &Connection, key: &str) -> rusqlite::Result<Opt
     .map(|found| found.flatten().and_then(|at| u64::try_from(at).ok()))
 }
 
-fn runner_held(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
+fn has_record(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
     conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM harness_runner_session WHERE session_ref=?1)
-           OR EXISTS(SELECT 1 FROM harness_runner_pending_import WHERE session_ref=?1)",
+        "SELECT EXISTS(SELECT 1 FROM harness_runner_session WHERE session_ref=?1)",
         [key],
         |r| r.get(0),
     )
 }
 
+/// Whether the runner holds something of `key` that an arriving chat has to be compared with.
+/// What the deletion of a chat that lives elsewhere left isn't: it only keeps the name held.
+fn runner_held(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
+    let pending: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM harness_runner_pending_import WHERE session_ref=?1)",
+        [key],
+        |r| r.get(0),
+    )?;
+    Ok(pending || (has_record(conn, key)? && !deleted(conn, key)?))
+}
+
+/// Whether the chat `key` lives elsewhere and nothing of it is left here, because its owner or
+/// its time limit had the copy deleted. A move or a restore brings it as a chat that was never
+/// here.
+pub(crate) fn deleted(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
+    Ok(cuts::is_held(conn, key)?
+        && (!has_record(conn, key)? || crate::runner::import::install::is_gone(conn, key)?))
+}
+
+/// Whether the copy of the chat `key`, which lives elsewhere, is being deleted now.
+fn being_deleted(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
+    if !cuts::is_held(conn, key)? || deleted(conn, key)? {
+        return Ok(false);
+    }
+    let over: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM harness_runner_session WHERE session_ref=?1
+           AND (json_extract(record,'$.released') IS NOT NULL
+             OR json_extract(record,'$.expired_at') IS NOT NULL))",
+        [key],
+        |r| r.get(0),
+    )?;
+    Ok(over || bring_back::is_parked(conn, key)?)
+}
+
+fn still_deleted(raw: &str) -> ErrorBody {
+    unavailable(format!(
+        "what this computer kept of {raw} is still being deleted; repeat the request"
+    ))
+}
+
+/// The closed copy of `key` that a return may take up again.
+fn kept_copy(conn: &Connection, key: &str) -> rusqlite::Result<Option<Closed>> {
+    match cuts::closed(conn, key)? {
+        Some(closed) if !deleted(conn, key)? => Ok(Some(closed)),
+        _ => Ok(None),
+    }
+}
+
+/// The cut that has staged the chat `key` here and is neither activated nor aborted.
+pub(crate) fn staged_by(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT r.cut_id FROM runner_move_receive r JOIN runner_move_cut c USING(cut_id)
+         WHERE r.session_ref=?1 AND c.step='imported'",
+        [key],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
 fn current_target(conn: &Connection, key: &str, pending: &Pending) -> rusqlite::Result<bool> {
     let replaceable = pending.closed.is_some() || bring_back::waits_elsewhere(conn, key)?;
-    Ok(cuts::closed(conn, key)? == pending.closed
+    Ok(kept_copy(conn, key)? == pending.closed
         && runner_held(conn, key)? == replaceable
         && !retiring(conn, key)?)
 }
@@ -1476,12 +1552,14 @@ fn retiring(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
 }
 
 fn unavailable_target(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
-    let replaceable = cuts::closed(conn, key)?.is_some() || bring_back::waits_elsewhere(conn, key)?;
+    let replaceable = kept_copy(conn, key)?.is_some() || bring_back::waits_elsewhere(conn, key)?;
     let held = runner_held(conn, key)?;
+    // The receipt of an earlier arrival says nothing against another one.
+    let known = replaceable || deleted(conn, key)?;
     Ok(replaceable != held || retiring(conn, key)? || conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM runner_move_receive r JOIN runner_move_cut c ON c.cut_id=r.cut_id
          WHERE r.session_ref=?1 AND (NOT ?2 OR c.step<>'activated'))",
-        params![key, replaceable], |r| r.get::<_, bool>(0),
+        params![key, known], |r| r.get::<_, bool>(0),
     )?)
 }
 
@@ -1832,13 +1910,16 @@ pub(crate) async fn diverged(
         let kind = check_ref(reference)
             .map_err(|why| ErrorBody::new(RefusalCode::InvalidRequest, why.message))?;
         let key = local_key(cuts, kind, reference)?;
-        let (closed, held) = cuts
+        let (closed, held, going) = cuts
             .db
             .with_read(|conn| {
                 let held = runner_held(conn, &key)? && !bring_back::nothing_here(conn, &key)?;
-                Ok((cuts::closed(conn, &key)?, held))
+                Ok((kept_copy(conn, &key)?, held, being_deleted(conn, &key)?))
             })
             .map_err(cuts::store_error)?;
+        if going {
+            return Err(still_deleted(&reference.r#ref));
+        }
         let state = match (closed, held) {
             (Some(closed), true) => {
                 let receiver =

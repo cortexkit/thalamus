@@ -63,9 +63,13 @@ const IMPORTING: &str = "importing";
 const ELSEWHERE: &str = "elsewhere";
 const NOT_BACKED_UP: &str = "not_backed_up";
 
-/// A chat in use elsewhere that was deleted here keeps its row until the session's own rows
-/// are erased: it says that the stream isn't ours to discard. Nobody waits for it.
+/// When a chat is due that is in use elsewhere and was deleted here. Its row stays when the
+/// chat's other rows are erased: it says that the stream isn't ours to discard, and that no
+/// other chat may begin under this name. Nobody waits for it. Only a move that brings the chat
+/// here deletes the row.
 const PARKED: i64 = i64::MAX;
+/// The condition for such a row.
+pub(crate) const PARKED_ROW: &str = "state='elsewhere' AND due_at_ms=9223372036854775807";
 
 /// Codes that begin so come from the question where an agent lives.
 const RESIDENCE: &str = "residence_";
@@ -162,8 +166,12 @@ fn list(store: &SqliteStore) -> Result<(), crate::Error> {
         }
     }
     store.with_conn_fenced(|tx| {
-        // The rows that came with the store describe the computer it was copied from.
-        tx.execute("DELETE FROM harness_runner_bring_back", [])?;
+        // The rows that came with the store describe the computer it was copied from. A chat
+        // that was deleted there while it lived elsewhere isn't this computer's either.
+        tx.execute(
+            &format!("DELETE FROM harness_runner_bring_back WHERE NOT ({PARKED_ROW})"),
+            [],
+        )?;
         crate::agent_data::cuts::forget_arrivals(tx, None)?;
         for (session, used) in &missing {
             tx.execute(
@@ -239,6 +247,50 @@ pub(crate) fn is_elsewhere(conn: &Connection, session: &str) -> rusqlite::Result
             params![session, ELSEWHERE],
             |row| row.get(0),
         )?)
+}
+
+/// The chat is deleted here. If another computer has it, its row says so from now on
+/// ([`PARKED`]), and the answer is whether one does.
+pub(crate) fn park(conn: &Connection, session: &str) -> rusqlite::Result<bool> {
+    Ok(has_tables(conn)?
+        && conn.execute(
+            "UPDATE harness_runner_bring_back SET due_at_ms=?2 WHERE session_ref=?1 AND state=?3",
+            params![session, PARKED, ELSEWHERE],
+        )? > 0)
+}
+
+/// Whether the chat was deleted here while another computer has it. The name of a chat that a
+/// move froze is held by the move instead.
+pub(crate) fn is_parked(conn: &Connection, session: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM harness_runner_bring_back
+             WHERE session_ref=?1 AND {PARKED_ROW}
+               AND NOT EXISTS(SELECT 1 FROM runner_move_freeze WHERE session_ref=?1))"
+        ),
+        [session],
+        |row| row.get(0),
+    )
+}
+
+/// The chats that [`is_parked`] names.
+pub(crate) fn parked(store: &SqliteStore) -> Result<Vec<String>, crate::Error> {
+    Ok(store.with_read(|conn| {
+        conn.prepare(&format!(
+            "SELECT session_ref FROM harness_runner_bring_back b WHERE {PARKED_ROW}
+               AND NOT EXISTS(SELECT 1 FROM runner_move_freeze f WHERE f.session_ref=b.session_ref)"
+        ))?
+        .query_map([], |row| row.get(0))?
+        .collect()
+    })?)
+}
+
+pub(crate) fn forget(conn: &Connection, session: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM harness_runner_bring_back WHERE session_ref=?1",
+        [session],
+    )?;
+    Ok(())
 }
 
 /// Whether the chat waits here while another computer has it, so that a move may put its own
@@ -934,14 +986,10 @@ impl Worker {
             if runner.is_arriving(&row.session) {
                 return Ok(false);
             }
-            tx.execute(
-                "UPDATE harness_runner_bring_back SET due_at_ms=?2 WHERE session_ref=?1",
-                params![row.session, PARKED],
-            )?;
-            Ok(true)
+            park(tx, &row.session)
         })?;
         if parked {
-            runner.returned(&row.session);
+            runner.deleted_elsewhere(&row.session);
         }
         Ok(())
     }

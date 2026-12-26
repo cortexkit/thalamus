@@ -293,6 +293,7 @@ impl Runner {
     ) -> Result<Subscription, Refusal> {
         if let Ok(reference) = binding.session_ref() {
             self.check_left(&reference, ops::SESSION_SUBSCRIBE)?;
+            self.check_held_elsewhere(&reference, ops::SESSION_SUBSCRIBE)?;
         }
         self.admit_session(binding, ops::SESSION_SUBSCRIBE)?;
         if let Some(name) = params.as_object().and_then(|p| {
@@ -583,13 +584,19 @@ impl Runner {
     }
 
     /// The next page's events, or the frames that answer the poll at once: the gap that
-    /// ends a subscription whose session moved to another history line or expired.
+    /// ends a subscription whose session moved to another history line or expired. The
+    /// subscription of a chat that went to live elsewhere ends with the refusal that a new one
+    /// would get.
     fn poll_events(
         &self,
         subscription: &mut Subscription,
     ) -> Result<Result<EventPage, Vec<Value>>, Error> {
         if subscription.invalidated {
             return Err("subscription source changed; reattach".into());
+        }
+        if let Some(held) = self.store.cuts.gate.elsewhere(&subscription.session_ref) {
+            subscription.invalidated = true;
+            return Err(Box::new(ReadRevoked(held.into())));
         }
         // Check the lineage and fetch its page in one snapshot so a concurrent prune
         // cannot remove events from a page that still sees the previous lineage.
@@ -1123,8 +1130,8 @@ impl Runner {
 }
 
 /// The caller of an open subscription may no longer read its session (a plan change
-/// dropped it from the readers, say): the subscription ends, and a new one is refused
-/// with the same refusal.
+/// dropped it from the readers, or the chat lives elsewhere now): the subscription ends, and
+/// a new one is refused with the same refusal.
 #[derive(Debug)]
 pub struct ReadRevoked(pub Refusal);
 
