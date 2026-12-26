@@ -11,7 +11,6 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 const CUT: &str = "00000000000000000000000000000042";
-const EARLIER_CUT: &str = "00000000000000000000000000000041";
 /// The agent and the version that the test registry and the test host know.
 const MOVED_AGENT: &str = "agent-1";
 const PI_VERSION: &str = "1.11.0";
@@ -28,7 +27,7 @@ impl JournalHost for Journals {
     fn data_root(&self) -> &Path {
         &self.root
     }
-    async fn move_version(&self) -> Result<String, String> {
+    async fn move_version(&self) -> Result<String, crate::runner::program_refusal::NoProgram> {
         Ok(PI_VERSION.into())
     }
     fn target(
@@ -157,7 +156,7 @@ impl Arrival {
             Ok(json!({"state":"elsewhere", "agent_id":MOVED_AGENT, "holder_name":"Example"})),
         );
         let root = rig.f._dir.path().canonicalize().unwrap();
-        std::fs::create_dir(root.join("project")).unwrap();
+        std::fs::create_dir_all(root.join("project")).unwrap();
         let journals = Arc::new(Journals {
             root,
             cuts: Mutex::default(),
@@ -214,6 +213,13 @@ impl Arrival {
         self.rig.row("pattern")
     }
 
+    /// The chat's owner deletes it here.
+    async fn delete(&self) -> Value {
+        let owner = binding("pattern");
+        let released = self.rig.f.call(&owner, "session.release", json!({}));
+        released.await.unwrap()
+    }
+
     /// Let the chat's next look be due, and take it.
     async fn look(&self, worker: &Worker) {
         self.rig.f.clock.fetch_add(REST, SeqCst);
@@ -232,40 +238,8 @@ impl Arrival {
             .unwrap();
     }
 
-    /// Everything the store holds for the chat, as text, by table.
     fn records(&self) -> BTreeMap<String, Vec<String>> {
-        let key = reference("pattern");
-        self.rig
-            .f
-            .store
-            .with_read(|conn| {
-                let mut found = BTreeMap::new();
-                for table in move_sessions::tables_of(conn)? {
-                    let columns = move_sessions::columns_of(conn, &table)?;
-                    let named = ["session_ref", "session_id", "session"];
-                    let Some(column) = named.iter().find(|name| columns.iter().any(|c| c == *name))
-                    else {
-                        continue;
-                    };
-                    let mut query = conn.prepare(&format!(
-                        "SELECT * FROM {} WHERE {column}=?1",
-                        move_sessions::quote(&table)
-                    ))?;
-                    let rows: Vec<String> = query
-                        .query_map([&key], |row| {
-                            let cells: Vec<_> = (0..columns.len())
-                                .map(|at| row.get::<_, rusqlite::types::Value>(at))
-                                .collect::<rusqlite::Result<_>>()?;
-                            Ok(format!("{cells:?}"))
-                        })?
-                        .collect::<rusqlite::Result<_>>()?;
-                    if !rows.is_empty() {
-                        found.insert(table, rows);
-                    }
-                }
-                Ok(found)
-            })
-            .unwrap()
+        self.rig.records("pattern")
     }
 
     /// Give the old record a row in every table that keeps something of a chat, as a busy chat
@@ -491,7 +465,8 @@ async fn a_move_brings_a_chat_to_the_restored_computer_that_waits_for_it() {
     assert_eq!(this.rig.work(&this.rig.worker()).await, None);
 }
 
-/// As long as nobody can say who has the chat, or its data are here, nothing is replaced.
+/// As long as nobody can say who has the chat, or its data are here, nothing is replaced. While
+/// the owner's deletion of the waiting record isn't over, the move is told to repeat its call.
 #[tokio::test]
 async fn only_a_chat_that_is_elsewhere_and_has_no_data_here_makes_way_for_a_move() {
     for case in [
@@ -520,17 +495,26 @@ async fn only_a_chat_that_is_elsewhere_and_has_no_data_here_makes_way_for_a_move
             }
         }
         let before = this.records();
-        assert_eq!(
-            this.call("diverged").await.unwrap(),
-            json!({"refs":[{"state":"unknown"}]}),
-            "{case}"
-        );
-        if !["released", "parked"].contains(&case) {
+        let diverged = this.call("diverged").await;
+        // The owner's release parks the row in the transaction that stores it.
+        let goes = case == "parked";
+        if goes {
+            assert_eq!(diverged.unwrap_err().code, RefusalCode::Unavailable);
+        } else {
+            let unknown = json!({"refs":[{"state":"unknown"}]});
+            assert_eq!(diverged.unwrap(), unknown, "{case}");
+        }
+        if !goes && case != "released" {
             let busy = this.call("busy").await.unwrap();
             assert_eq!(busy["refs"][0]["state"], "busy", "{case}");
         }
         let refused = this.call("import").await.unwrap_err();
-        assert_eq!(refused.code, RefusalCode::LocalAdvanced, "{case}");
+        let code = if goes {
+            RefusalCode::Unavailable
+        } else {
+            RefusalCode::LocalAdvanced
+        };
+        assert_eq!(refused.code, code, "{case}");
         assert_eq!(this.records(), before, "{case}");
         assert!(!this.target().exists(), "{case}");
         this.call("abort").await.unwrap();
@@ -543,29 +527,7 @@ async fn only_a_chat_that_is_elsewhere_and_has_no_data_here_makes_way_for_a_move
 #[tokio::test]
 async fn a_move_that_does_not_happen_leaves_the_waiting_chat_as_it_was() {
     let mut this = Arrival::elsewhere().await;
-    this.rig
-        .f
-        .store
-        .with_conn_fenced(|tx| {
-            tx.execute(
-                "INSERT INTO runner_move_cut VALUES (?1,'[]','activated')",
-                [EARLIER_CUT],
-            )?;
-            tx.execute(
-                "INSERT INTO runner_move_receive VALUES (?1,?2,'native-pattern',?3,1)",
-                params![
-                    reference("pattern"),
-                    EARLIER_CUT,
-                    json!({"folder":{"project":"the-project","path":"/here"}, "kind":"pi",
-                        "native":"native-pattern", "agent":MOVED_AGENT, "version":PI_VERSION,
-                        "digest":{"end":1, "digest":"d", "floor":0,
-                            "midstate":{"chaining":"c", "tail":""}},
-                        "billing_cut":{"bytes":9}})
-                    .to_string()
-                ],
-            )
-        })
-        .unwrap();
+    this.rig.arrived_once("pattern");
     let before = this.records();
     let unchanged = async |this: &Arrival, why: &str| {
         assert_eq!(this.records(), before, "{why}");
@@ -707,7 +669,7 @@ async fn a_move_whose_import_failed_still_keeps_the_bring_back_task_away() {
 }
 
 /// Agents and Projects, whose answer is still on its way while something else happens.
-struct Slow<F>(F);
+pub(super) struct Slow<F>(pub(super) F);
 
 #[async_trait::async_trait]
 impl<F, R> Residence for Slow<F>
@@ -751,6 +713,61 @@ async fn an_answer_from_before_the_import_no_longer_counts() {
     }
 }
 
+/// The chat is deleted while the answer about it is on its way. Its row is what holds the name
+/// then, and no late answer takes it off or lets the row be due again, also over a restart.
+#[tokio::test]
+async fn a_late_answer_does_not_free_the_name_of_a_chat_that_was_deleted_meanwhile() {
+    for answer in [
+        json!({"state":"not_an_agent"}),
+        json!({"state":"here"}),
+        json!({"state":"unknown"}),
+        json!({"state":"elsewhere", "holder_name":"Another"}),
+    ] {
+        let mut this = Arrival::elsewhere().await;
+        let key = reference("pattern");
+        this.rig
+            .door
+            .set_status(&key, json!({"place":"this_computer", "inUse":true}));
+        let mut worker = this.rig.worker();
+        let runner = this.rig.f.runner.clone();
+        let late = answer.clone();
+        worker.residence = Arc::new(Slow(move || {
+            let (runner, late) = (runner.clone(), late.clone());
+            async move {
+                let release = br#"{"method":"session.release","params":{}}"#;
+                let deleted = runner.dispatch(&binding("pattern"), release).await.unwrap();
+                let deleted: Value = serde_json::from_str(&deleted).unwrap();
+                assert_eq!(deleted, json!({"state":"deleted"}));
+                late
+            }
+        }));
+        this.look(&worker).await;
+        assert_eq!(this.code().await, ELSEWHERE_CODE, "{answer}");
+        let parked = |conn: &Connection| is_parked(conn, &key);
+        assert!(this.rig.f.store.with_read(parked).unwrap(), "{answer}");
+        assert!(!this.rig.file("pattern").exists(), "{answer}");
+        this.restart();
+        assert_eq!(
+            this.code().await,
+            ELSEWHERE_CODE,
+            "after a restart: {answer}"
+        );
+    }
+}
+
+/// The owner says which state of the chat it wants deleted. Only an old copy is here, which
+/// can't tell whether the chat is still in that state.
+#[tokio::test]
+async fn a_deletion_that_expects_a_state_is_refused_for_a_chat_elsewhere() {
+    let this = Arrival::elsewhere().await;
+    let owner = binding("pattern");
+    let expect = json!({"expect":{"incarnation":"another", "history_version":1}});
+    let refused = this.rig.f.call(&owner, "session.release", expect);
+    assert_eq!(refused.await.unwrap_err().code, ELSEWHERE_CODE);
+    assert_eq!(this.row().unwrap().state, ELSEWHERE);
+    assert_eq!(this.delete().await, json!({"state":"deleted"}));
+}
+
 /// The move begins with Agents and Projects, which says so at once. The chat is as much
 /// elsewhere as before, so the steps that follow find what they need. A chat of which nobody
 /// said yet that it is elsewhere stays one that waits.
@@ -786,4 +803,56 @@ async fn the_notice_that_its_agent_moves_does_not_close_the_way_for_a_chat_elsew
             import.unwrap_err();
         }
     }
+}
+
+/// The owner deletes the waiting record of a chat that another computer has. The name stays
+/// held, so nobody begins another chat under it, and a move brings the chat as one that was
+/// never here.
+#[tokio::test]
+async fn a_chat_that_was_deleted_here_keeps_its_name_held_until_a_move_brings_it() {
+    let mut this = Arrival::elsewhere().await;
+    let key = reference("pattern");
+    let stream = this.rig.door.stream(&key);
+    assert_eq!(this.delete().await, json!({"state":"deleted"}));
+    // A restart, and then another computer that starts with a copy of this one's store.
+    for start in [None, Some(false), Some(true)] {
+        if let Some(copied) = start {
+            this.rig.start(copied);
+            this.receive();
+        }
+        this.look(&this.rig.worker()).await;
+        this.rig.f.runner.sweep().await;
+        assert_eq!(this.delete().await, json!({"state":"absent"}), "{start:?}");
+        assert_eq!(this.code().await, ELSEWHERE_CODE, "{start:?}");
+        let owner = binding("pattern");
+        let read = this.rig.f.call(&owner, "session.head", json!({}));
+        assert_eq!(read.await.unwrap_err().code, ELSEWHERE_CODE, "{start:?}");
+        this.rig.producer(false).settle().await;
+        assert_eq!(this.rig.door.stream(&key), stream, "{start:?}");
+    }
+    assert_eq!(this.rig.door.calls("session.discard"), 0);
+
+    let at_cut = json!({"refs":[{"state":"at_cut"}]});
+    assert_eq!(this.call("diverged").await.unwrap(), at_cut);
+    this.call("import").await.unwrap();
+    assert_eq!(this.code().await, ELSEWHERE_CODE);
+    assert_eq!(this.call("activate").await.unwrap(), json!({}));
+    assert!(this.target().exists());
+    // What the deletion left is gone, too. Beside the move's own rows there is the mark that
+    // keeps out writers from before the deletion.
+    let left: Vec<_> = this.records().into_keys().collect();
+    let moves = [
+        "harness_runner_move_stream",
+        "harness_runner_pending_import",
+        "runner_move_receive",
+        "runner_retention",
+    ];
+    assert_eq!(left, moves);
+    this.restart();
+    let send = json!({"prompt":"go on", "send_id":"after-the-move"});
+    let head = head_binding(&this.project());
+    this.rig.f.call(&head, "session.send", send).await.unwrap();
+    this.rig.f.handover_finished(&key).await;
+    let record = this.rig.f.runner.session(&key).unwrap().unwrap();
+    assert_eq!((record.lineage_no, record.lineage.as_str()), (7, "arrived"));
 }

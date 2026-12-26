@@ -13,7 +13,7 @@ If you use none of these, you need nothing from this page. Chats that run in Mod
 
 If you already have Claude Code, Antigravity or OpenCode 2, CortexKit finds your copy and uses it. If you don't, CortexKit can install one for you. Pi you install yourself.
 
-In Antigravity chats you can send photos, ask side questions and use the `/` commands. They also take a limit on the length of a reply and tasks without tools. A side question is a quick question about a chat that isn't added to it. A Pi chat is gone as soon as you delete it.
+In Antigravity chats you can send photos, ask side questions and use the `/` commands. They also take a limit on the length of a reply and tasks without tools. A side question is a quick question about a chat that isn't added to it.
 
 ## See, install and remove the programs
 
@@ -33,6 +33,11 @@ Antigravity: not installed. To install it, run `ck harness install antigravity`.
 OpenCode: not installed. To install it, run `ck harness install opencode`.
 ```
 
+A line can also say:
+
+- **"not verified yet"**: CortexKit hasn't tested this version. It runs all the same. Only a version that is known not to work is refused.
+- **"Version … is newer and tested"**: the line names the command that gets it.
+
 **Install a program:**
 
 ```sh
@@ -46,6 +51,8 @@ CortexKit asks you to confirm that it's you, then downloads the program and show
 
 OpenCode here runs with your sign-ins and keys, so it needs at least one of them. OpenCode's own free models, the ones that need no key, aren't offered: OpenCode's service answers them only in its own app. The free models of an OpenCode Go plan are offered as long as OpenCode has them.
 
+CortexKit keeps the copies that it installed up to date by itself, in the background and without asking again. An answer that is running is never cut off for that: a chat takes the new version the next time its program starts, and OpenCode changes over when none of its chats is working. Copies that you installed yourself are never touched.
+
 If you press Ctrl-C, only the command ends. The install goes on, and `ck harness status` shows how far it is.
 
 **Remove the copy that CortexKit installed:**
@@ -57,7 +64,7 @@ ck harness remove opencode
 ck harness remove pi
 ```
 
-A copy you installed yourself stays. If chats are still using CortexKit's copy, end them first. You can still read old chats after the program is gone.
+A copy you installed yourself stays. If chats are still using CortexKit's copy, end them first. OpenCode and Pi stop by themselves when they do nothing; there you only wait until no chat is working. You can still read old chats after the program is gone, except those of OpenCode: they can be read again once OpenCode is installed.
 
 ## Use the OpenCode or Pi you have
 
@@ -69,11 +76,11 @@ If OpenCode 2 or Pi is on your computer, CortexKit finds it, but copies, downloa
 
 CortexKit then makes a copy of the program for itself and downloads four small sign-in plugins of its own. From then on you can choose the models that the program runs on your sign-ins and keys.
 
-Your own program stays yours. CortexKit's copy has its own settings, chats and sign-ins, and changes nothing in yours. Your plugins, your configuration and your logins aren't used. Update your program whenever you like: a running answer is finished on the old version, and CortexKit takes the new one after it.
+Your own program stays yours. CortexKit's copy has its own settings, chats and sign-ins, and changes nothing in yours. Your plugins, your configuration and your logins aren't used. Update your program whenever you like: CortexKit takes the new version by itself. A running answer has ten minutes to finish on the old one; a longer answer is cut there and goes on with the new version. Until then, new messages to other OpenCode chats wait.
 
 `ck harness remove opencode` or `ck harness remove pi` removes CortexKit's parts. Your own program stays, and CortexKit stops using it until you need it again.
 
-**If you have OpenCode 1**, `ck harness status` says so, for example "OpenCode 1.19.5 is too old for CortexKit. It needs OpenCode 2." You don't have to update it. `ck harness install opencode` installs an OpenCode 2 for CortexKit, and yours stays as it is. You can then import the chats of your OpenCode 1 like all others. CortexKit converts a copy of each chat that you choose, and changes nothing in your OpenCode. A long chat can take a few minutes. If a chat can't be converted, the app says so, and the others aren't affected.
+**If you have OpenCode 1**, `ck harness status` says so, for example "OpenCode 1.19.5 is too old for CortexKit. It needs OpenCode 2." You don't have to update it. `ck harness install opencode` installs an OpenCode 2 for CortexKit, and yours stays as it is. You can then import the chats of your OpenCode 1 like all others, also if you tried OpenCode 2 once and went on in OpenCode 1. If you used the same chat in both after that, CortexKit takes the version with the newer last message and mixes nothing. CortexKit converts a copy of each chat that you choose, and changes nothing in your OpenCode. A long chat can take a few minutes. If a chat can't be converted, the app says so, and the others aren't affected.
 
 **Pi.** CortexKit needs the Pi that npm or Pi's own installer puts on your computer, and a Node.js that is new enough for it. The finished program from Pi's download page can't be used. If your Pi can't be used, `ck harness status` says why.
 
@@ -91,16 +98,19 @@ You don't need to sign in again inside Claude Code or Antigravity. If you forget
 
 Your message wasn't sent, and your chat is still there. Run `ck harness status` and do what its line says:
 
-- **"not installed"**: install the program with the command in the line. If it is installed, but CortexKit doesn't see it: a program that starts in your terminal by its name is found, also one from nvm, fnm, Volta or an npm folder of your own. CortexKit asks your shell for its folders at most every five minutes, so wait that long after an install and run `ck harness status` again.
+- **"not installed"**: install the program with the command in the line. If it is installed, but CortexKit doesn't see it: a program that starts in your terminal by its name is found, also one from nvm, fnm, Volta or an npm folder of your own. CortexKit looks up the folders of your terminal at most every five minutes: on macOS and Linux it asks your shell, on Windows it reads the `Path` of your account and of the computer. So wait that long after an install and run `ck harness status` again. One case can't be found on Windows: fnm gives each PowerShell window a folder of its own, which no other program sees. Put the folder of the Node you use into the `Path` of your account (search for "Edit environment variables for your account" in the Start menu).
 - **"it can't be used"** or **"is too old for CortexKit"**, for Pi: the line says what your Pi needs, for example a newer Node.js. Update Pi with the program you installed it with.
 - **"it can't be started"** or **"this version doesn't work with CortexKit"**: run the command in the line. CortexKit then installs a copy of its own and uses it while yours doesn't work. If the line has no command, install or update that program yourself.
 - **"the last install didn't work"**: the line says why, for example that the disk is full, and what to do.
+- **"switched off in Alfonso's settings"**: switch the program on in the Alfonso app, in Settings, then Third-Party Harnesses. Installing it again doesn't help.
 
 Then send the message again. The chat goes on where it was.
 
 ## Settings
 
 In the Alfonso app: Settings, then Third-Party Harnesses. Every setting has a default that works, so you don't have to change anything. A change applies when Third-Party Harnesses restarts, which the CortexKit service does after you save it. If your computer asks you to approve changes to settings, the change waits for your approval.
+
+**If you switch a program off**, an answer it is writing stops, and new messages to its chats are refused until you switch it on again. Your old chats stay. You can still read them, except those of OpenCode: they can be read again once OpenCode is switched on. If you delete a chat while its program is off, CortexKit deletes its own records and the chat's backup at once, and the program's copy of the chat as soon as you switch the program on again.
 
 The name in each heading is the setting's name in the settings file. [For developers](#for-developers) says where that file is.
 
@@ -142,7 +152,7 @@ Whether a side question about an OpenCode chat may look things up with tools tha
 
 ### `/opencode2/worker_server`
 
-Whether the helpers that work for a Fonso run apart from your main chats, in an OpenCode of their own. Chats that exist already stay where they are. Default: on.
+Whether the helpers that work for a Fonso run apart from your main chats, in an OpenCode of their own. With many helpers at work, your main chats stay faster, but the second OpenCode needs memory of its own. Chats that exist already stay where they are. Default: off.
 
 ### `/opencode2/drain_max_minutes`
 
@@ -198,9 +208,10 @@ The programs whose chats are announced to the usage count. It doesn't switch a p
 
 ## Behind a proxy
 
-Some company networks let programs reach the internet only through a proxy. The chats in all four programs use it, and so do the downloads of the programs. You don't have to set anything here: the proxy is taken from the variables `HTTPS_PROXY` and `HTTP_PROXY`, or else from the network settings of macOS or Windows. Servers named in `NO_PROXY`, this computer and private addresses are reached without it.
+Some company networks let programs reach the internet only through a proxy. The chats in all four programs use it, and so do the downloads of the programs. The proxy is taken from the first place that has one: CortexKit's own proxy setting, then the variables `HTTPS_PROXY` and `HTTP_PROXY`, then the network settings of macOS or Windows. If you set CortexKit up in a terminal that had such a variable, setup saved that proxy in CortexKit's own setting. Servers named in `NO_PROXY`, this computer and private addresses are reached without it.
 
-- **After a change in the network settings:** Claude Code and Antigravity use the new proxy within a minute. OpenCode and Pi follow after about one or two minutes: CortexKit restarts them by itself, as soon as no answer is running. If an answer fails because the old proxy can't be reached any more, new messages wait until the restart is done. You don't have to do anything. A changed variable counts once CortexKit has started again with it.
+- **If your company changes its proxy** and CortexKit's own setting names the old one, change it there, too: it is `proxy` in the settings of the CortexKit service. Then run `ck stack restart`.
+- **After a change in the network settings**, where CortexKit's own setting names no proxy: Claude Code and Antigravity use the new proxy within a minute. OpenCode and Pi follow after about one or two minutes: CortexKit restarts them by itself, as soon as no answer is running. If an answer fails because the old proxy can't be reached any more, new messages wait until the restart is done. You don't have to do anything. A changed variable counts once CortexKit has started again with it.
 - **A script (PAC) that chooses the proxy isn't run.** If your network has only such a script, set the two variables.
 - **OpenCode can't use a SOCKS proxy.** It leaves out one that stands only in the network settings and connects directly. If a variable names one, its chats fail.
 - **A Windows sign-in (NTLM) isn't supported.** A name and password in the proxy's address work.
@@ -210,11 +221,17 @@ Some company networks let programs reach the internet only through a proxy. The 
 
 **On your computer.** Chats are kept on the computer where CortexKit runs, in files that only your user account can open. What you write goes to the provider of the model that answers, as in every chat. CortexKit gives these programs folders and settings of their own, so your own Claude Code or Antigravity chats and settings stay as they are.
 
+**Long answers of tools.** When a tool's answer is too long for the model, CortexKit keeps the whole text in a file on this computer for up to seven days, so that the agent can look up the rest. Only your user account can open the file. It isn't encrypted, and it isn't in the backup. A chat that keeps nothing has no such files.
+
 **Your sign-in.** It is kept in Credential Vault. Claude Code and Antigravity never get it: CortexKit adds it to each request on its way to the provider. OpenCode and Pi have a part of CortexKit inside them that asks Credential Vault for access while they work. CortexKit writes no password or key into their settings.
 
-**Backup.** If CortexKit's backup is on, it covers your Fonsos' chats in all four programs, and every quick session whose starter asked for a backup. It doesn't cover the chats of a Fonso's helpers unless their starter asked for it, or the programs themselves, which you install again. When you delete a quick session, its backup goes too.
+**Backup.** If CortexKit's backup is on, it covers your Fonsos' chats in all four programs, and every quick session whose starter asked for a backup. It doesn't cover the chats of a Fonso's helpers unless their starter asked for it, or the programs themselves, which you install again. When you delete a quick session, its backup goes too. If you have switched its program off, CortexKit deletes its own records and the backup at once, and the program's copy of the chat as soon as you switch the program on again.
 
-After you restore the backup on a new computer, the chats come back by themselves, one after the other, the most recently used first. If you open a chat that isn't back yet, it says "This chat is being brought back from the backup." and goes ahead of the others; try again a little later. A chat that you use on another computer isn't brought back a second time, and a Fonso's chat waits until you have brought the Fonso over. The encrypted old messages of a chat that changed its program are in the backup too. Their key comes back with the backup of your vault.
+After you restore the backup on a new computer, the chats come back by themselves, one after the other, the most recently used first. If you open a chat that isn't back yet, it goes ahead of the others; try again a little later. A chat works in a folder. When a project has several approved folders on this computer, a chat that moves here or comes back from backup can start in one of them. CortexKit prefers the old path, then a folder with the same name if there's only one. If nothing fits, choose a folder on this computer. For a project chat, choose a folder approved for that project. If a chat couldn't be brought back yet, CortexKit keeps trying. What was said in a chat after the last backup of the chat list is there too, as far as the chat itself was backed up. A chat that you use on another computer isn't brought back a second time, and a Fonso's chat waits until you have brought the Fonso over: remove the lost computer from your account first, then run `ck agents take <name>` on the new one. The encrypted old messages of a chat that changed its program are in the backup too. Their key lies in your vault, and the vault can't come back from CortexKit's backup yet. Until an update brings that, only the newer messages of such a chat can be read on the new computer.
+
+**When you uninstall CortexKit or a program.** The chats stay in CortexKit's data folder: `~/.local/share/cortexkit` on macOS and Linux, `%LOCALAPPDATA%\cortexkit` on Windows. `ck harness remove` leaves them, too. If you give the computer away, delete that folder after you have uninstalled CortexKit.
+
+**Old Antigravity copies.** When a move brings a chat back with more messages, the computer may keep its newest earlier copy. Copies kept during a manual restore stay until you delete the chat. Deleting the chat removes those copies from this computer too.
 
 **What the programs may do.** The tools of a chat run with the rights of your user account. CortexKit gives a chat only the tools meant for it, but it doesn't lock the programs away from the rest of your computer.
 
@@ -235,17 +252,19 @@ It checks CortexKit and says what is wrong and what to do. It also works while C
 - **The disk is full, or your account can't open its data:** free some space, or give your account the rights to the folder.
 - **A newer version last used this computer's chats:** update CortexKit again.
 
-**A chat says that a certificate isn't trusted, has expired or belongs to another address.** Your message wasn't sent. Usually an antivirus program or a company network looks into encrypted connections with a certificate of its own. CortexKit accepts it once it is on this computer's own list of trusted certificates, where whoever manages the network can put it. If the certificate has expired, check this computer's clock. If it belongs to another address, you may be on a Wi-Fi that wants a sign-in in the browser first.
+**A chat or a download says that a certificate isn't trusted, has expired or belongs to another address.** Your message wasn't sent, or nothing was downloaded. Usually an antivirus program or a company network looks into encrypted connections with a certificate of its own. CortexKit accepts it once it is on this computer's own list of trusted certificates, where whoever manages the network can put it. If the certificate has expired, check this computer's clock. If it belongs to another address, you may be on a Wi-Fi that wants a sign-in in the browser first.
 
-**A chat says that the proxy can't be reached, refuses the connection or wants a sign-in.** Your message wasn't sent. Check the proxy's address in the variables or in this computer's network settings. If it is right, ask whoever manages the network to let CortexKit reach the provider of the model, or to give you a name and password for the proxy. For OpenCode and Pi, a proxy that can't be reached sometimes looks like a provider that can't be reached. See [Behind a proxy](#behind-a-proxy).
+**A chat or a download says that the proxy can't be reached, refuses the connection or wants a sign-in.** Your message wasn't sent, or nothing was downloaded. Check the proxy's address where it is set: in CortexKit's own proxy setting, in the variables `HTTPS_PROXY` and `HTTP_PROXY`, or in the network settings of macOS or Windows. If it is right, ask whoever manages the network to let CortexKit reach the provider of the model or download its programs, or to give you a name and password for the proxy. For OpenCode and Pi, a proxy that can't be reached sometimes looks like a provider that can't be reached. See [Behind a proxy](#behind-a-proxy).
 
-**A chat asks you to sign in.** The account's sign-in has ended. Sign in again in the Alfonso app, then send the message again.
+**A chat asks you to sign in.** The account's sign-in has ended. Sign in again in the Alfonso app, then send the message again. If you use a key instead of a sign-in, the provider or your company's gateway doesn't accept it any more: save a new one in the Alfonso app.
 
-**An answer stopped when CortexKit restarted.** The chat waits, then goes on by itself. If it was just using a tool, or if the wait lasts longer than an hour, the answer ends instead. Send your message again.
+**An answer stopped when CortexKit restarted.** The chat waits, then goes on by itself. If it was just using a tool, or if the wait lasts longer than two weeks, the answer ends instead. Send your message again.
 
-**Installing a program doesn't work.** The command says why. For a failed download, check the internet connection and run it again. For a full disk, free some space first.
+**Installing a program doesn't work.** The command says why. For a failed download, check the internet connection and run it again. If the network checks each file before it lets it through, nothing seems to happen for up to five minutes. For a full disk, free some space first. If the program took too long to start, close other programs and run the command again. If CortexKit's list of tested versions ran out, no newer list could be fetched for a long time: check the internet connection, and if it works, try again later. If this computer's clock is wrong, set it right first.
 
-**Claude Code or OpenCode is refused on a computer that a company manages.** The company's own rules for these programs can prevent what CortexKit needs. `ck doctor` says so, and whoever manages the computer can change it.
+**Claude Code, OpenCode or Antigravity is refused on a computer that a company manages.** The company's own rules for these programs can prevent what CortexKit needs, or send your chats to the company's own address or proxy instead of the account you chose. `ck doctor` says so, and whoever manages the computer can change it. If your company only watches how Claude Code is used, your chats work, and the company can see them as well.
+
+**A Fonso can't move to another computer because of its program.** For OpenCode, both computers need the same version. For Pi, Claude Code and Antigravity, the new computer needs the same version or a newer one. Your own copy may have updated itself on one of the computers. Update it on the other, then move the Fonso again. Keep CortexKit itself at the same version on both computers, too: a Fonso that has changed its program once may not move to a computer with an older CortexKit. Its chat stays whole where it is.
 
 **A Pi chat is refused because too many are running.** Wait until one has finished, or raise "Concurrent Pi sessions" in Settings.
 
@@ -260,26 +279,26 @@ CortexKit decides what each session sees (its system text, tools, model and cont
 - Agent Coordination sends each session its plan and turns. Context and Memory Manager decides what to summarize or drop as a conversation grows. AI Model Routing chooses the account for each run; when it doesn't answer, the module never picks an account itself.
 - The plan's tools run through the providers that serve them, and write tools are never available to a side question.
 - A side question is answered against the request the agent had sent when the question was prepared, so that the provider can serve it from its prompt cache. That request is saved on disk, in the OpenCode 2 server's state folder or beside a Pi or Claude Code session's files. Treat those files like the conversation itself.
-- A run whose model step is cut by a restart keeps its identity, waits with reason `restart`, and continues from the stored history without the half-written reply. If the host had already finished the turn, the run ends from that history. It ends `interrupted` when a tool call was in flight, when the same step was cut three times (`restart_loop`), or after an hour (`restart_expired`).
+- A run whose model step is cut by a restart keeps its identity, waits with reason `restart`, and continues from the stored history without the half-written reply. If the host had already finished the turn, the run ends from that history. It ends `interrupted` when a tool call was in flight, when the same step was cut three times (`restart_loop`), or when it couldn't go on within 14 days (`restart_expired`; an hour in a session that isn't a person's chat).
 
 ### Where the programs come from
 
 A harness runs only if its `enabled` setting is `true` and there is a program for it. A section in the deployment file, `config.json` in the module's data folder, can name one. It is optional. A section that is there wins, and has to name a supported version.
 
-Without a section, each start of a process takes the first usable copy: the person's own, on `PATH`, then in `~/.local/bin`, then in `/opt/homebrew/bin` and `/usr/local/bin` (on Windows `%LOCALAPPDATA%\Programs\claude-code` or `\antigravity`), then the one that `ck harness install` put into the module's data folder. For OpenCode, both `opencode` and `opencode2` are looked for on `PATH`, then in `~/.opencode/bin`, `~/.local/bin`, `~/.bun/bin`, `~/.npm-global/bin` and Homebrew's folders (on Windows also in npm's and Scoop's). If a program isn't found there, CortexKit asks your login shell for the `PATH` of your terminal and looks in its folders, too (not on Windows). A copy that the signed version list calls broken, or that is too old, is skipped. With no usable copy, a message is refused with `harness_not_installed` or `harness_broken`, before anything is recorded.
+Without a section, each start of a process takes the first usable copy: the person's own, on `PATH`, then in `~/.local/bin`, then in Homebrew's folders and `/usr/local/bin` (on Windows `%LOCALAPPDATA%\Programs\claude-code` or `\antigravity`, and Volta's folder for Claude Code), then the one that `ck harness install` put into the module's data folder. For OpenCode, both `opencode` and `opencode2` are looked for on `PATH`, then in `~/.opencode/bin`, `~/.local/bin`, `~/.bun/bin`, `~/.npm-global/bin` and Homebrew's folders (on Windows also in npm's, Scoop's and Volta's). On Windows, npm's `claude.cmd` leads to the program in its package, as OpenCode's scripts do. If a program isn't found there, CortexKit looks in the folders of your terminal's `PATH`, too: your login shell tells them, on Windows the registry. A copy that the signed version list calls broken, or that is too old, is skipped. With no usable copy, a message is refused with `harness_not_installed` or `harness_broken`, before anything is recorded.
 
-Pi is looked for in the same way, in these folders after `PATH`: `~/.local/bin`, `~/.pi/agent/bin`, `~/.bun/bin`, `/opt/homebrew/bin`, `/usr/local/bin` and `~/.npm-global/bin` (on Windows the first three and `%APPDATA%\npm`). The module never runs the `pi` it finds, which can be a script. It finds the npm package behind it and starts that package's entry with Node. Pi's finished program from its GitHub releases has no such package and can't be used. How a found Pi is set up and copied is in the [module surface](https://github.com/cortexkit/thalamus/blob/main/docs/module-surface.md#35-a-persons-own-pi).
+Pi is looked for in the same way, in these folders after `PATH`: `~/.local/bin`, `~/.pi/agent/bin`, `~/.bun/bin`, Homebrew's folders, `/usr/local/bin` and `~/.npm-global/bin` (on Windows the first three, `%APPDATA%\npm` and Volta's folder). The module never runs the `pi` it finds, which can be a script. It finds the npm package behind it and starts that package's entry with Node. Pi's finished program from its GitHub releases has no such package and can't be used. How a found Pi is set up and copied is in the [module surface](https://github.com/cortexkit/thalamus/blob/main/docs/module-surface.md#35-a-persons-own-pi).
 
 ### Supported versions
 
-- **OpenCode 2:** 2.5.1 for new Linux deployments and rollback. 2.6.0 to 2.6.7 can be staged explicitly.
-- **Pi:** 1.6.0 and every later 1.x. Tested are 1.6.0, 1.6.1, 1.7.0, 1.8.0, 1.9.0, 1.9.1, 1.10.0 and 1.11.0; a newer one runs and is labelled `not_verified_yet`, unless the signed version list calls it broken. Pi 1.11.0 needs Node 22.19 or newer.
+- **OpenCode 2:** 2.5.1 for new Linux deployments and rollback. 2.6.0 to 2.6.7 can be staged explicitly. Of the person's own, 2.3.2 and every later one runs, whatever its main version; one this build wasn't checked with is labelled `not_verified_yet`.
+- **Pi:** 1.6.0 and every later one, whatever its main version. Tested are 1.6.0, 1.6.1, 1.7.0, 1.8.0, 1.9.0, 1.9.1, 1.10.0, 1.11.0 and 1.12.0; a newer one runs and is labelled `not_verified_yet`, unless the signed version list calls it broken. Pi 1.12.0 needs Node 22.19 or newer.
 - **Claude Code:** the pin is 2.1.358, with 2.1.357 for rollback. A deployment can also name one of the older releases that this build lists, back to 2.1.330.
 - **Antigravity:** a deployment names 1.6.1, or 1.5.32 or 1.5.29 for rollback.
 
 ### OpenCode 2
 
-Sessions share one server, except that new worker sessions get a server of their own (`opencode2.worker_server`), which starts when needed and stops after two idle minutes. A session stays on the server it started on. Each server runs with a private home, configuration, data and temporary folder, with project configuration and external skills switched off. A model chosen in OpenCode's own interface is honoured.
+Sessions share one server. With `opencode2.worker_server`, new worker sessions get a server of their own, which starts when needed and stops after two idle minutes. A session stays on the server it started on. Each server runs with a private home, configuration, data and temporary folder, with project configuration and external skills switched off. A model chosen in OpenCode's own interface is honoured.
 
 Both servers keep attachments inline and disable OpenCode 2.6's built-in Claude context cap, so the model catalog decides. Thalamus does not select OpenCode's `persistent` model variant. OpenAI Responses images add `detail: "auto"` on the supported 2.6 releases; that does not apply to Chat Completions. In 2.6.4, Chat Completions can place a filename before media from a tool result.
 
@@ -310,7 +329,7 @@ After a change of release, in either direction, an existing chat goes on under t
 
 ### Settings file
 
-The settings are in `<config home>/cortexkit/thalamus-harness.jsonc`, where `<config home>` is `$XDG_CONFIG_HOME`, or `~/.config` when that is unset:
+The settings are in `<config home>/cortexkit/thalamus-harness.jsonc`, where `<config home>` is `$XDG_CONFIG_HOME`, or `~/.config` when that is unset. On Windows it's `%APPDATA%\cortexkit\thalamus-harness.jsonc`:
 
 ```json
 {
@@ -330,13 +349,14 @@ The settings are in `<config home>/cortexkit/thalamus-harness.jsonc`, where `<co
 
 `ck harness` asks the running module. With `--json`, each command prints the module's own replies, one per line. The exit code is 0 on success, 1 when it didn't work, and 2 for wrong arguments.
 
-The other commands run through `ck-thalamus-harness`. In them, `<module data folder>` is `<data home>/cortexkit/thalamus-harness`, where `<data home>` is `$XDG_DATA_HOME`, or `~/.local/share` when that is unset. A `<connection file>` is the one the CortexKit service writes for its clients. Session names and references come from the module's own replies and logs.
+The other commands run through `ck-thalamus-harness`. In them, `<module data folder>` is `<data home>/cortexkit/thalamus-harness`, where `<data home>` is `$XDG_DATA_HOME`, or `~/.local/share` when that is unset. On Windows it's `%LOCALAPPDATA%\cortexkit\thalamus-harness`. A `<connection file>` is the one the CortexKit service writes for its clients. Session names and references come from the module's own replies and logs.
 
 - `ck-thalamus-harness --version` prints the version and the commit it was built from. `--help` prints usage.
 - `ck-thalamus-harness pi-head add --data <module data folder> --name <head> --session-file <file>` lists a Pi head for the module to run. A running module picks it up within about two seconds.
 - `ck-thalamus-harness pi-head remove --data <module data folder> --name <head>` unlists a head; a running module stops it.
 - `ck-thalamus-harness pi-head list --data <module data folder>` prints each listed head.
 - `ck-thalamus-harness restore-agents --connection <connection file> [--session <session-ref>]... [--dry-run]` asks the running module to rebuild missing harness data from the agents' backups.
+- `ck-thalamus-harness restore <folder> [--check] [--json] [--replace]` takes the chats of a backup into use, with the module stopped. Chats that are on this computer already are never mixed with them: the command refuses, or with `--replace` sets them aside. `ck-thalamus-harness restore --undo <undo folder>` goes back. Messages that still waited in the backup are not sent by themselves.
 - `ck-thalamus-harness restore-install <restored-db> [--into <dir>] [--from-backup or --rollback-snapshot]` places a restored copy over the stopped module's store. With `--from-backup`, the encrypted old messages of chats that changed their program come back with it, if the backup has them.
 - `ck-thalamus-harness reclaim-lines --data <module data folder> [--dry-run]` deletes the history that live sessions no longer use from the stopped module's store and compacts the file. Try it with `--dry-run` on a copy first.
 - `ck-thalamus-harness launch-digests --data <module data folder>` prints the configured kept hosts' launch digests without launching or writing anything.
@@ -350,12 +370,13 @@ Only one command is accepted at a time, and an unknown argument is refused befor
 
 ### What is stored where
 
-Everything except the settings is in the module's data folder. The stores are owner-only.
+Everything except the settings and the saved tool outputs is in the module's data folder. The stores are owner-only.
 
 - Conversation content lives in the harnesses' own stores: the OpenCode 2 databases under `opencode2-server/` and `opencode2-worker-server/`, each Pi session's journal under `pi-sessions/`, each Claude Code session's journal under `claude-code/sessions/`, and each Antigravity chat's folder under `antigravity/`, with the agent's database and the module's copy of the steps the agent later empties.
 - `antigravity/step-layouts/` holds one file for each Antigravity executable that wrote a chat, so that the chat can still be read after that executable is updated or removed.
 - The module's own store keeps message indexes and digests, uploads, compaction views (which include summaries of the conversation), published event bodies, and message bodies Pi reported before its journal held them. A separate payer store records who paid for each model request.
-- `harnesses/` holds the copies of Claude Code and Antigravity that CortexKit installed.
+- `tool-outputs/thalamus-harness/`, beside the module's data folder, holds the whole text of tool results that were too long for the model, unencrypted, for up to seven days. [Saved tool outputs](../module-surface.md#saved-tool-outputs) has the details.
+- `harnesses/` holds the copies of the programs that CortexKit installed or made for itself.
 - Host logs in `holders/` have the module's launch secrets masked, but other credentials and conversation content that a harness prints can remain in them.
 
 Keep all of these out of diagnostic bundles, along with OpenCode's private data folder, where its own sign-in methods can save login state.

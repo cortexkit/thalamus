@@ -48,6 +48,11 @@ const DELTA_BLOCKS: Record<string, string> = { text_delta: "text", reasoning_del
 // The display kind of a stored content slot, as the runner's Pi projection shows it.
 const SLOT_BLOCKS: Record<string, string> = { text: "text", thinking: "reasoning", toolCall: "tool_call", image: "file" };
 
+// The most a call's arguments may take in its start, encoded as JSON text. A post holds
+// 512 KiB with everything around them. Larger ones are left out, and the runner takes them
+// from the stored message.
+const ARGUMENT_BYTES = 480 * 1024;
+
 // Pi stores the tool's content on the result message. Like the Pi display row,
 // count its text blocks concatenated in order, without separators or attachments.
 function resultContentBytes(result: unknown): number {
@@ -94,8 +99,11 @@ export function createEvents({ post, identify = () => undefined, blockOrder = ()
     }
     const { _arguments, _result, ...event }: Frame["event"] = item.event;
     if (Object.hasOwn(item.event, "_arguments")) {
-      event.arguments = JSON.stringify(_arguments);
-      event.arguments_truncated = false;
+      // Pi can report a call's end without its arguments, and its start may have been missed.
+      const text = JSON.stringify(_arguments) as string | undefined;
+      event.arguments_truncated = text === undefined
+        || Buffer.byteLength(JSON.stringify(text), "utf8") > ARGUMENT_BYTES;
+      event.arguments = event.arguments_truncated ? "" : text;
     }
     if (Object.hasOwn(item.event, "_result")) {
       event.output_bytes = resultContentBytes(_result);
@@ -216,6 +224,9 @@ export function createEvents({ post, identify = () => undefined, blockOrder = ()
     let state = messages.get(message);
     if (!state && !starting && message.role === "assistant" && assistant && !assistant.ended) {
       state = assistant;
+      // Each piece of a reply comes with an object of its own. Only the newest is kept: an
+      // earlier one is taken for the reply streaming now, too.
+      messages.delete(state.message);
       messages.set(message, state);
       state.message = message;
     }
@@ -327,6 +338,8 @@ export function createEvents({ post, identify = () => undefined, blockOrder = ()
 
   return {
     queue, bind,
+    // How many message objects are kept, for the tests.
+    kept: () => messages.size,
     agentStart() {
       if (run) return;
       // A control can wait here only for a message never named, which nothing reports

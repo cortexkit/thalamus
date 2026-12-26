@@ -32,10 +32,30 @@ pub enum Frozen {
 pub enum Returning {
     /// It is being brought back, or waits for its turn.
     Restoring,
+    /// No folder on this computer is known for it. It was in this one, on the computer that
+    /// the backup is from.
+    NeedsFolder(String),
+    /// The computer that the backup is from still uses it, so it can't go on here yet.
+    StillUsed,
+    /// The last try failed for a reason that doesn't pass by itself. It is tried again.
+    Failing,
     /// It is in use on another computer, with that computer's name if it is known.
     Elsewhere(Option<String>),
     /// The backup doesn't hold it, so it can't be brought back.
     NotBackedUp,
+}
+
+impl Returning {
+    /// The name an app words the state by. `None` for a chat that isn't being brought back.
+    fn reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Restoring => Some("restoring"),
+            Self::NeedsFolder(_) => Some("needs_folder"),
+            Self::StillUsed => Some("still_used"),
+            Self::Failing => Some("failing"),
+            Self::Elsewhere(_) | Self::NotBackedUp => None,
+        }
+    }
 }
 
 impl Frozen {
@@ -43,7 +63,12 @@ impl Frozen {
         match self {
             Self::Moving(_) => CODE,
             Self::Closed(_) | Self::Returning(Returning::Elsewhere(_)) => SESSION_HELD_ELSEWHERE,
-            Self::Returning(Returning::Restoring) => RESTORING,
+            Self::Returning(
+                Returning::Restoring
+                | Returning::NeedsFolder(_)
+                | Returning::StillUsed
+                | Returning::Failing,
+            ) => RESTORING,
             Self::Returning(Returning::NotBackedUp) => NOT_BACKED_UP,
         }
     }
@@ -67,6 +92,15 @@ impl std::fmt::Display for Frozen {
             }
             Self::Returning(Returning::Restoring) => {
                 write!(f, "This chat is being brought back from the backup.")
+            }
+            Self::Returning(Returning::NeedsFolder(folder)) => {
+                write!(f, "Choose a folder for this chat on this computer to bring it back. Its previous folder was {folder}.")
+            }
+            Self::Returning(Returning::StillUsed) => {
+                write!(f, "The computer that the backup is from still uses this chat. It comes back here a few minutes after CortexKit stops there.")
+            }
+            Self::Returning(Returning::Failing) => {
+                write!(f, "This chat couldn't be brought back from the backup yet. CortexKit keeps trying.")
             }
         }
     }
@@ -95,11 +129,16 @@ impl From<Frozen> for Refusal {
             Frozen::Returning(Returning::NotBackedUp) => {
                 Self::new(frozen.code(), &frozen.to_string(), None)
             }
-            Frozen::Returning(Returning::Restoring) => Self::new(
-                frozen.code(),
-                &frozen.to_string(),
-                Some(serde_json::json!({"retry_after_ms": RESTORING_RETRY_MS})),
-            ),
+            Frozen::Returning(ref why) => {
+                let mut detail = serde_json::json!({
+                    "retry_after_ms": RESTORING_RETRY_MS,
+                    "reason": why.reason(),
+                });
+                if let Returning::NeedsFolder(folder) = why {
+                    detail["folder"] = folder.as_str().into();
+                }
+                Self::new(frozen.code(), &frozen.to_string(), Some(detail))
+            }
         }
     }
 }
@@ -118,8 +157,15 @@ pub struct Gate(Option<Arc<Mutex<State>>>);
 struct State {
     frozen: BTreeMap<String, String>,
     holds: BTreeMap<String, String>,
+    /// The chats that live on another computer or in an archive, with what callers are told.
+    /// A move closed the copy here, which its freeze says, or the restored record that waited
+    /// for the chat was deleted, which its row on the bring-back list says.
     closed: BTreeMap<String, SessionHeldElsewhereDetail>,
     returning: BTreeMap<String, Returning>,
+    /// The waiting chats whose records are written now by the work that brings them back
+    /// ([`Gate::write_return`]) or by their deletion ([`Gate::stop_returning`]). Nobody else is
+    /// let in yet.
+    settling: BTreeMap<String, Stage>,
     /// The waiting chats that a move brings here, with the cuts that do, from the first
     /// `import` of a cut until it is activated or aborted. The bring-back task leaves them alone.
     arriving: BTreeMap<String, BTreeSet<String>>,
@@ -164,10 +210,17 @@ impl State {
             Err(Frozen::Closed(detail.clone()))
         } else if let Some(cut) = self.frozen.get(session) {
             Err(Frozen::Moving(cut.clone()))
-        } else if let Some(why) = self.returning.get(session) {
-            Err(Frozen::Returning(why.clone()))
-        } else {
+        } else if self.settling.contains_key(session) {
             Ok(())
+        } else {
+            self.check_returned(session)
+        }
+    }
+
+    fn check_returned(&self, session: &str) -> Result<(), Frozen> {
+        match self.returning.get(session) {
+            Some(why) => Err(Frozen::Returning(why.clone())),
+            None => Ok(()),
         }
     }
 
@@ -184,11 +237,18 @@ impl Gate {
     pub(crate) fn load(store: &SqliteStore) -> Result<Self, Error> {
         let frozen = cuts::active_freezes(store)?;
         let holds = store.with_read(crate::runner::harness_move::active_holds)?;
+        let mut closed = cuts::closed_targets(store)?;
+        for session in crate::agent_streams::bring_back::parked(store)? {
+            closed
+                .entry(session)
+                .or_insert_with(SessionHeldElsewhereDetail::new);
+        }
         Ok(Self(Some(Arc::new(Mutex::new(State {
             frozen,
             holds,
-            closed: cuts::closed_targets(store)?,
+            closed,
             returning: crate::agent_streams::bring_back::waiting(store)?,
+            settling: Default::default(),
             arriving: cuts::arriving(store)?,
             active: Default::default(),
         })))))
@@ -213,9 +273,77 @@ impl Gate {
             .is_some_and(|state| state.closed.contains_key(session))
     }
 
+    pub(crate) fn has_closed(&self) -> bool {
+        self.lock().is_some_and(|state| !state.closed.is_empty())
+    }
+
+    pub(crate) fn closed_sessions(&self) -> Vec<String> {
+        self.lock()
+            .map(|state| state.closed.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// What the callers of `session` are told while it lives on another computer or in an
+    /// archive. `None` for a chat that lives here, also while a move of it isn't final.
+    pub(crate) fn elsewhere(&self, session: &str) -> Option<Frozen> {
+        let state = self.lock()?;
+        if let Some(detail) = state.closed.get(session) {
+            return Some(Frozen::Closed(detail.clone()));
+        }
+        let why = state.returning.get(session)?;
+        matches!(why, Returning::Elsewhere(_)).then(|| Frozen::Returning(why.clone()))
+    }
+
+    /// The chat `session`, which waited here while another computer has it, is deleted here.
+    /// Nobody waits for it any more, but its name stays held.
+    pub(crate) fn hold_deleted(&self, session: &str) {
+        if let Some(mut state) = self.lock() {
+            state.returning.remove(session);
+            if !state.frozen.contains_key(session) {
+                let held = state.closed.entry(session.to_owned());
+                held.or_insert_with(SessionHeldElsewhereDetail::new);
+            }
+        }
+    }
+
+    /// Whether `session` is held as [`Self::hold_deleted`] says, and not by a move's freeze.
+    pub(crate) fn is_deleted_wait(&self, session: &str) -> bool {
+        self.lock().is_some_and(|state| {
+            state.closed.contains_key(session) && !state.frozen.contains_key(session)
+        })
+    }
+
+    /// The chat that [`Self::hold_deleted`] held lives on this computer again.
+    pub(crate) fn end_deleted_wait(&self, session: &str) {
+        if let Some(mut state) = self.lock() {
+            if !state.frozen.contains_key(session) {
+                state.closed.remove(session);
+            }
+        }
+    }
+
     /// Why `session` waits for its harness data, while it does.
     pub(crate) fn returning(&self, session: &str) -> Option<Returning> {
         self.lock()?.returning.get(session).cloned()
+    }
+
+    /// Whether the chat may be used: nothing keeps it out, and its harness data are back whole.
+    /// Whoever starts, observes or serves a chat asks this. [`Self::check`] also lets in what
+    /// writes the records of a chat that is on its way back.
+    pub(crate) fn check_served(&self, session: &str) -> Result<(), Frozen> {
+        match self.lock() {
+            Some(state) => {
+                state.check(session)?;
+                state.check_returned(session)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Whether the messages of a chat that is on its way back are being taken in now.
+    pub(crate) fn settling(&self, session: &str) -> bool {
+        self.lock()
+            .is_some_and(|state| state.settling.get(session) == Some(&Stage::Intake))
     }
 
     /// Say why a chat waits. One that isn't waited for any more, because a move brought it or
@@ -228,6 +356,14 @@ impl Gate {
         }
     }
 
+    /// Close a chat whose data are being written back, although nobody waited for them.
+    pub(crate) fn begin_returning(&self, session: &str) {
+        if let Some(mut state) = self.lock() {
+            let waits = state.returning.entry(session.to_owned());
+            waits.or_insert(Returning::Restoring);
+        }
+    }
+
     #[cfg(any(test, feature = "test-seams"))]
     pub(crate) fn wait_for_test(&self, session: &str, why: Returning) {
         let mut state = self.lock().expect("a gate with a store");
@@ -237,7 +373,7 @@ impl Gate {
     /// Keep the bring-back task away from `session`, because `cut` brings it. Called inside
     /// the store's writer. `None` while the chat's data are being written; else whether this
     /// call was the first of the cut.
-    pub(super) fn arrive(&self, cut: &str, session: &str) -> Option<bool> {
+    pub(crate) fn arrive(&self, cut: &str, session: &str) -> Option<bool> {
         let Some(mut state) = self.lock() else {
             return Some(false);
         };
@@ -266,17 +402,31 @@ impl Gate {
             .is_some_and(|state| state.arriving.contains_key(session))
     }
 
-    /// Stop waiting for a chat that is being deleted. `false` while its data are written, or
-    /// a move brings them.
-    pub(crate) fn stop_returning(&self, session: &str) -> bool {
-        let Some(mut state) = self.lock() else {
-            return true;
+    /// Let the store take the deletion of a chat that waits, which for everybody else goes on
+    /// waiting: the deletion can fail. [`ReturnWrites::end_wait`] ends the wait once it is
+    /// stored. `None` for a chat that doesn't wait. Refused while the chat's data are written,
+    /// or a move brings them.
+    pub(crate) fn stop_returning(&self, session: &str) -> Result<Option<ReturnWrites>, Frozen> {
+        let activity = {
+            let Some(mut state) = self.lock() else {
+                return Ok(None);
+            };
+            if state.active.contains_key(session) || state.arriving.contains_key(session) {
+                return Err(Frozen::Returning(Returning::Restoring));
+            }
+            if !state.returning.contains_key(session) {
+                return Ok(None);
+            }
+            let key: Arc<str> = session.into();
+            state.active.entry(key.clone()).or_default()[Work::Write as usize] += 1;
+            state.settling.insert(session.to_owned(), Stage::Deletion);
+            Activity(Some((self.clone(), key, Work::Write)))
         };
-        let idle = !state.active.contains_key(session) && !state.arriving.contains_key(session);
-        if idle {
-            state.returning.remove(session);
-        }
-        idle
+        Ok(Some(ReturnWrites {
+            gate: self.clone(),
+            session: session.to_owned(),
+            _activity: activity,
+        }))
     }
 
     /// The chat's harness data are there again, or it isn't waited for any more.
@@ -343,7 +493,7 @@ impl Gate {
     }
 
     /// The work that brings a waiting chat's harness data back: the one thing its wait
-    /// admits. A move still keeps it out.
+    /// admits. A move still keeps it out, and so does the chat's deletion.
     pub(crate) fn enter_return(&self, session: &str) -> Result<Activity, Frozen> {
         let Some(state) = self.0.as_ref() else {
             return Ok(Activity(None));
@@ -357,8 +507,25 @@ impl Gate {
         if let Some(cut) = state.arriving.get(session).and_then(BTreeSet::first) {
             return Err(Frozen::Moving(cut.clone()));
         }
+        if state.settling.get(session) == Some(&Stage::Deletion) {
+            return Err(Frozen::Returning(Returning::Restoring));
+        }
         state.active.entry(key.clone()).or_default()[Work::Write as usize] += 1;
         Ok(Activity(Some((self.clone(), key, Work::Write))))
+    }
+
+    /// [`Self::enter_return`], which also lets the store take writes to the chat's records
+    /// until the answer is dropped.
+    pub(crate) fn write_return(&self, session: &str, stage: Stage) -> Result<ReturnWrites, Frozen> {
+        let activity = self.enter_return(session)?;
+        if let Some(mut state) = self.lock() {
+            state.settling.insert(session.to_owned(), stage);
+        }
+        Ok(ReturnWrites {
+            gate: self.clone(),
+            session: session.to_owned(),
+            _activity: activity,
+        })
     }
 
     fn enter_work(&self, session: &str, work: Work, intake: bool) -> Result<Activity, Frozen> {
@@ -441,6 +608,40 @@ impl Drop for Activity {
         counts[*work as usize] -= 1;
         if *counts == [0; 3] {
             state.active.remove(session);
+        }
+    }
+}
+
+/// What the records of a waiting chat are written for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stage {
+    /// It gets its places on this computer. Its data aren't here yet.
+    Places,
+    /// Its data are here, and the messages in them that the runner's store doesn't hold yet
+    /// are taken in.
+    Intake,
+    /// It is deleted, so nobody waits for its data any more.
+    Deletion,
+}
+
+/// The records of a waiting chat may be written ([`Gate::write_return`]).
+pub(crate) struct ReturnWrites {
+    gate: Gate,
+    session: String,
+    _activity: Activity,
+}
+
+impl ReturnWrites {
+    /// The chat's deletion is stored: it isn't waited for any more.
+    pub(crate) fn end_wait(self) {
+        self.gate.returned(&self.session);
+    }
+}
+
+impl Drop for ReturnWrites {
+    fn drop(&mut self) {
+        if let Some(mut state) = self.gate.lock() {
+            state.settling.remove(&self.session);
         }
     }
 }

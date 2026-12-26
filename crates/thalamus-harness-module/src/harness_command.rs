@@ -6,6 +6,7 @@ mod confirmation;
 mod flow;
 mod pi;
 mod texts;
+mod versions;
 
 use std::{
     ffi::OsString,
@@ -213,6 +214,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
         out: &mut out,
         err: &mut err,
         json: args.json,
+        unattended: !io::stdin().is_terminal(),
     };
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()

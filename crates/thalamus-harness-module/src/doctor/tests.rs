@@ -63,7 +63,7 @@ fn every_summary_fits_the_wire_limit() {
         );
         finding(&mut findings, id, vec![]);
     }
-    assert_eq!(findings.len(), 19);
+    assert_eq!(findings.len(), FINDINGS.len());
     CheckOutput::new(findings).unwrap();
 }
 
@@ -316,12 +316,14 @@ fn machine_checks_reuse_launch_refusals_and_respect_enablement() {
     let machine = temp.path();
     let claude = machine.join("managed-settings.json");
     let opencode = machine.join("opencode").join("opencode.jsonc");
+    let agent = machine.join("admin_settings.json");
     let check = |settings| {
         let mut findings = Vec::new();
         machine::check_at(
             &settings,
             || Ok(crate::opencode2::machine_config::Paths::under(machine)),
-            &claude,
+            || crate::claude_code::host::managed_settings::check(&claude),
+            || crate::antigravity::company::blocking(&agent),
             &mut findings,
         );
         findings
@@ -331,15 +333,39 @@ fn machine_checks_reuse_launch_refusals_and_respect_enablement() {
     assert!(check(crate::settings::Settings::default()).is_empty());
     write(&opencode, "{}");
     write(&claude, r#"{"disableAllHooks":true}"#);
+    write(&agent, r#"{"proxy":{"address":"http://proxy.example"}}"#);
     let findings = check(crate::settings::Settings::default());
     assert_eq!(
         ids(&findings),
-        ["opencode.machine_config", "claude_code.managed_policy"]
+        [
+            "opencode.machine_config",
+            "claude_code.managed_policy",
+            "antigravity.managed_policy"
+        ]
     );
     assert_eq!(
         value(&findings[0], "path"),
         &path_value(&opencode, PathCategory::Other)
     );
+    // Whoever manages the computer reads which rule it is, also in a finding with a long path.
+    assert!(findings[1].summary().contains("disableAllHooks"));
+    assert!(findings[2].summary().contains("through a proxy"));
+    let said = |program: &str, why: &str| machine::blocked(program, why);
+    assert_eq!(
+        said(
+            "Claude Code",
+            "managed setting disableAllHooks in /etc/c.json"
+        )
+        .unwrap(),
+        "Claude Code chats can't start. Ask whoever manages this computer to change this: \
+         managed setting disableAllHooks in /etc/c.json"
+    );
+    let long = said(
+        "Claude Code",
+        &format!("managed setting x in {}", "/é".repeat(200)),
+    )
+    .unwrap();
+    assert!(long.chars().count() == 200 && long.contains("managed setting x in /é"));
     let disabled = crate::settings::parse(
         r#"{"opencode2":{"enabled":false},"claude_code":{"enabled":false},"antigravity":{"enabled":false}}"#,
     )

@@ -29,6 +29,11 @@ use tokio::sync::watch;
 // passes report at info (see `WriterTiming::at_open`).
 const LONG_WRITER_CALL: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// How many prepared statements a connection of the store keeps for its next use. Storing
+/// one message runs some forty different ones; with rusqlite's default of 16, each would
+/// push the others out and be prepared again for every message.
+const STATEMENTS_KEPT: usize = 256;
+
 struct WriterTiming<'a> {
     session: &'a str,
     caller: &'static std::panic::Location<'static>,
@@ -109,6 +114,15 @@ impl Drop for WriterTiming<'_> {
     fn drop(&mut self) {
         let finished = writer_now();
         let elapsed = finished - self.started;
+        #[cfg(any(test, feature = "test-seams"))]
+        if let Some((began, ended)) = self.callback.get() {
+            super::tests_intake_cost::wrote(
+                self.caller,
+                began - self.started,
+                ended - began,
+                finished - ended,
+            );
+        }
         if WATCHING.load(Ordering::Relaxed) > 0 && !self.session.is_empty() {
             let mut watched = WATCHED_WRITES.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(longest) = watched.get_mut(self.session) {
@@ -256,6 +270,7 @@ pub mod entry_codec;
 pub(super) mod event_prune;
 pub(crate) mod handed_back_calls;
 mod held_steps;
+pub(crate) mod kept_calls;
 mod live_names;
 pub(crate) mod post_tool;
 pub(crate) mod pre_tool;
@@ -581,7 +596,15 @@ pub struct Tx<'a> {
     /// Rows of messages from another harness that this transaction removed with their
     /// messages, for one it stores again.
     cut_moved: moved_messages::CutMoved,
+    /// The calls kept for such messages, removed and stored again in the same way.
+    cut_calls: kept_calls::CutCalls,
     block_order_mismatches: std::cell::RefCell<std::collections::BTreeMap<String, &'static str>>,
+    /// The session's window transport row as this transaction last decoded it, with its
+    /// sequence number ([`Tx::transport_shared`]).
+    transport: std::cell::RefCell<Option<(u64, std::rc::Rc<Value>)>>,
+    /// The session's record as this transaction last decoded it for a step's hint, with the
+    /// text it was decoded from ([`Tx::hinted_session`]).
+    hinted_session: std::cell::RefCell<Option<std::rc::Rc<HintedSession>>>,
     /// Set when this transaction ended or retired the session's lifetime. The writer
     /// signals the session's watchers after the commit even when no event was appended,
     /// so a waiting window watch can publish the tool gate's denial without delay.
@@ -597,6 +620,19 @@ pub struct Tx<'a> {
     /// The payer store, on a write the store opened while it is open: a session record
     /// written declares its session there, and a stored step is matched to its payer row.
     payer: Option<&'a crate::payer::Payer>,
+    /// What the session record this transaction wrote last says of the session's payer. The
+    /// payer store learns of it once the transaction has committed.
+    payer_observed: std::cell::RefCell<Option<crate::payer::Observed>>,
+}
+
+/// What a step's hint takes from the session's record, kept for the next step the same
+/// transaction stores.
+struct HintedSession {
+    raw: String,
+    session: super::SessionRecord,
+    /// The digests of the tools and of the system text the session applies, worked out
+    /// once they are needed: they hash every tool definition and the whole system text.
+    surface: std::cell::OnceCell<(String, String)>,
 }
 
 /// Run, provider, model and whether the finished step completed successfully.
@@ -678,9 +714,19 @@ impl<'a> Tx<'a> {
             content: None,
             fresh: Default::default(),
             cut_moved: Default::default(),
+            cut_calls: Default::default(),
             block_order_mismatches: Default::default(),
+            transport: Default::default(),
+            hinted_session: Default::default(),
             payer: None,
+            payer_observed: Default::default(),
         }
+    }
+
+    /// Append the events queued on a [`Self::detached`] handle, and the notices for the
+    /// senders of the sends it wrote. Nobody listens yet while the store is being opened.
+    pub(super) fn finish_detached(self) -> rusqlite::Result<()> {
+        self.flush().map(drop)
     }
 }
 
@@ -762,11 +808,8 @@ impl Tx<'_> {
     pub fn session<T: DeserializeOwned>(&self) -> rusqlite::Result<Option<T>> {
         let record = self
             .tx
-            .query_row(
-                "SELECT record FROM harness_runner_session WHERE session_ref=?1",
-                [self.session_ref],
-                |r| r.get::<_, String>(0),
-            )
+            .prepare_cached("SELECT record FROM harness_runner_session WHERE session_ref=?1")?
+            .query_row([self.session_ref], |r| r.get::<_, String>(0))
             .optional()?;
         #[cfg(any(test, feature = "test-seams"))]
         if let Some(record) = &record {
@@ -1018,10 +1061,13 @@ impl Tx<'_> {
         if native != native_sessions::Association::of(&old) {
             *self.native_session.borrow_mut() = Some(native);
         }
-        // The payer store learns of the session in the write that records it with its host
-        // session, so its declaration is written before any request of it goes out.
-        if let Some(payer) = self.payer {
-            payer.observe(self.session_ref, &next);
+        // The write can still be rolled back, so what the record says of the session's payer
+        // waits here for the commit.
+        if self.payer.is_some() {
+            if let Some(observed) = crate::payer::Observed::of(&next) {
+                let mut waiting = self.payer_observed.borrow_mut();
+                *waiting = Some(observed.after(waiting.take()));
+            }
         }
         Ok(())
     }
@@ -1597,11 +1643,11 @@ impl Tx<'_> {
     }
 
     fn next_event_batch(&self) -> rusqlite::Result<i64> {
-        self.tx.query_row(
-            "SELECT COALESCE(MAX(wal_seq),0)+1 FROM harness_runner_event WHERE session_ref=?1",
-            [self.session_ref],
-            |r| r.get(0),
-        )
+        self.tx
+            .prepare_cached(
+                "SELECT COALESCE(MAX(wal_seq),0)+1 FROM harness_runner_event WHERE session_ref=?1",
+            )?
+            .query_row([self.session_ref], |r| r.get(0))
     }
 
     fn has_event_anchor(&self) -> bool {
@@ -1666,6 +1712,13 @@ impl Tx<'_> {
             )
             .optional()
     }
+    /// The session's history lines whose lifetimes ended.
+    pub fn tombstoned_lineages(&self) -> rusqlite::Result<std::collections::BTreeSet<String>> {
+        self.tx
+            .prepare_cached("SELECT lineage FROM harness_runner_tombstone WHERE session_ref=?1")?
+            .query_map([self.session_ref], |row| row.get(0))?
+            .collect()
+    }
     /// Whether `lineage`'s tombstone already records the host's copy as deleted.
     pub fn tombstone_host_deleted(&self, lineage: &str) -> rusqlite::Result<bool> {
         Ok(self
@@ -1711,11 +1764,12 @@ impl Tx<'_> {
         let Some(session) = self.session::<super::SessionRecord>()? else {
             return Ok(Vec::new());
         };
-        let log_seq: i64 = self.tx.query_row(
-            "SELECT COALESCE(MAX(wal_seq),0)+1 FROM harness_runner_event WHERE session_ref=?1",
-            [self.session_ref],
-            |r| r.get(0),
-        )?;
+        let log_seq: i64 = self
+            .tx
+            .prepare_cached(
+                "SELECT COALESCE(MAX(wal_seq),0)+1 FROM harness_runner_event WHERE session_ref=?1",
+            )?
+            .query_row([self.session_ref], |r| r.get(0))?;
         Ok(super::turn_events::notices(
             &session,
             &self.events,
@@ -1765,13 +1819,23 @@ impl Tx<'_> {
         }
         let wal_seq = self.next_event_batch()?;
         for (index, event) in self.events.iter().enumerate() {
-            self.tx.execute(
-                "INSERT INTO harness_runner_event(session_ref,wal_seq,sub_index,event) VALUES (?1,?2,?3,?4)",
-                params![self.session_ref, wal_seq, index as i64, encode(event)?],
+            self.tx.prepare_cached("INSERT INTO harness_runner_event(session_ref,wal_seq,sub_index,event) VALUES (?1,?2,?3,?4)")?
+                .execute(params![self.session_ref, wal_seq, index as i64, encode(event)?],
             )?;
         }
         Ok(true)
     }
+}
+
+/// What a write passes on a session that a move has frozen or taken away.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Passes {
+    Nothing,
+    Gate,
+    /// For the release of a chat that has moved to another harness.
+    GateAndFences,
+    /// For the deletion of what is left of a chat that lives elsewhere.
+    HeldElsewhere,
 }
 
 impl Store {
@@ -1787,6 +1851,10 @@ impl Store {
     ) -> Result<Self, Error> {
         let _timing = WriterTiming::at_open();
         crate::store_schema::migrate_main(&store)?;
+        store.with_conn(|conn| {
+            conn.set_prepared_statement_cache_capacity(STATEMENTS_KEPT);
+            Ok(())
+        })?;
         let content = Arc::new(harness_content::ContentSources::new(adapters));
         store.with_conn(|conn| {
             let invalid: bool = conn.query_row("SELECT EXISTS(
@@ -1832,8 +1900,12 @@ impl Store {
                     content: Some(&content),
                     fresh: Default::default(),
                     cut_moved: Default::default(),
+                    cut_calls: Default::default(),
                     block_order_mismatches: Default::default(),
+                    transport: Default::default(),
+                    hinted_session: Default::default(),
                     payer: None,
+                    payer_observed: Default::default(),
                 }
                 .rebuild_projections(&lineage, count)
             })?;
@@ -1896,6 +1968,13 @@ impl Store {
             .write()
             .expect("import records cache")
             .insert(reference.to_owned());
+    }
+
+    pub(super) fn forget_installed_import(&self, reference: &str) {
+        self.imported
+            .write()
+            .expect("import records cache")
+            .remove(reference);
     }
 
     pub(super) fn has_import(&self, reference: &str) -> bool {
@@ -2018,7 +2097,7 @@ impl Store {
         f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, Error> {
         self.count_write_site();
-        self.transact(session_ref, false, f, |value| value)
+        self.transact(session_ref, Passes::Nothing, f, |value| value)
     }
 
     /// [`Self::write`], then `after_commit` on the transaction's value as soon as the
@@ -2033,7 +2112,7 @@ impl Store {
         after_commit: impl FnOnce(T) -> U,
     ) -> Result<U, Error> {
         self.count_write_site();
-        self.transact(session_ref, false, f, after_commit)
+        self.transact(session_ref, Passes::Nothing, f, after_commit)
     }
 
     #[track_caller]
@@ -2050,18 +2129,43 @@ impl Store {
         }
     }
 
+    /// [`Self::write`] on a session that may be frozen or have moved away. The fences still
+    /// refuse a change of what moves with it ([`crate::agent_data::fences`]).
+    pub(super) fn write_past_gate<T>(
+        &self,
+        session_ref: &str,
+        f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
+    ) -> Result<T, Error> {
+        self.transact(session_ref, Passes::Gate, f, |value| value)
+    }
+
+    /// [`Self::write_past_gate`] for the release of a chat that has moved to another harness,
+    /// which the fences let through, too.
+    #[track_caller]
     pub(super) fn write_harness_release<T>(
         &self,
         session_ref: &str,
         f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, Error> {
-        self.transact(session_ref, true, f, |value| value)
+        self.transact(session_ref, Passes::GateAndFences, f, |value| value)
     }
+
+    /// [`Self::write_past_gate`] for the owner's release of a chat that lives on another
+    /// computer or in an archive ([`crate::agent_data::cuts::is_held`]).
+    #[track_caller]
+    pub(super) fn write_held_elsewhere<T>(
+        &self,
+        session_ref: &str,
+        f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
+    ) -> Result<T, Error> {
+        self.transact(session_ref, Passes::HeldElsewhere, f, |value| value)
+    }
+
     #[track_caller]
     fn transact<T, U>(
         &self,
         session_ref: &str,
-        harness_release: bool,
+        passes: Passes,
         f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
         after_commit: impl FnOnce(T) -> U,
     ) -> Result<U, Error> {
@@ -2095,10 +2199,9 @@ impl Store {
                 super::tests_window_writer_cost::start_callback(timing.caller.file());
                 // Prepare takes the same writer. Check after it is acquired so a queued
                 // write cannot use an admission check made before the freeze committed.
-                let admission = if harness_release {
-                    Ok(())
-                } else {
-                    self.cuts.gate.check(session_ref)
+                let admission = match passes {
+                    Passes::Nothing => self.cuts.gate.check(session_ref),
+                    Passes::Gate | Passes::GateAndFences | Passes::HeldElsewhere => Ok(()),
                 };
                 if let Err(refusal) = admission {
                     frozen = Some(refusal);
@@ -2142,13 +2245,21 @@ impl Store {
                     content: Some(&self.content),
                     fresh: Default::default(),
                     cut_moved: Default::default(),
+                    cut_calls: Default::default(),
                     block_order_mismatches: Default::default(),
+                    transport: Default::default(),
+                    hinted_session: Default::default(),
                     payer: payer.as_deref(),
+                    payer_observed: Default::default(),
                 };
-                let result = if harness_release {
-                    super::harness_move::retiring_source(tx, session_ref, || f(&mut handle))
-                } else {
-                    f(&mut handle)
+                let result = match passes {
+                    Passes::GateAndFences => {
+                        super::harness_move::retiring_source(tx, session_ref, || f(&mut handle))
+                    }
+                    Passes::HeldElsewhere => {
+                        crate::agent_data::cuts::past_held_fence(tx, session_ref, || f(&mut handle))
+                    }
+                    Passes::Nothing | Passes::Gate => f(&mut handle),
                 };
                 let value = served_change(&changed, result)?;
                 block_order_mismatches.replace(handle.block_order_mismatches.take());
@@ -2185,6 +2296,7 @@ impl Store {
                     None
                 };
                 let touched = handle.session_record_changes.take();
+                let payer_observed = handle.payer_observed.take();
                 budget_release_added.set(handle.budget_release_added.get());
                 let appended = handle.flush()?;
                 let session_records = self.session_record_commit(touched);
@@ -2198,6 +2310,10 @@ impl Store {
                         next,
                     )
                 });
+                let payer_change = payer
+                    .as_deref()
+                    .zip(payer_observed)
+                    .map(|(payer, observed)| payer.commit(session_ref, observed));
                 // The session-event notices' bodies are stored here, in this transaction,
                 // so nothing after the commit stores them; the publisher's queue stays
                 // locked until they are queued after the commit (`Publisher::stage`).
@@ -2223,6 +2339,7 @@ impl Store {
                     native,
                     refusal,
                     session_records,
+                    payer_change,
                 ))
             })
             .map_err(|error| match frozen {
@@ -2238,12 +2355,14 @@ impl Store {
             native,
             refusal,
             session_records,
+            payer_change,
         ) = result?;
         #[cfg(any(test, feature = "test-seams"))]
         pause::at(pause::Point::WriteCommitted);
         // The step right after the commit: it releases every guard this transaction
-        // took (`session_records`, `native`, `refusal` and the publisher's queue) and
-        // never takes the store. Its order is the order these took effect in before.
+        // took (`session_records`, `native`, `refusal`, `payer_change` and the publisher's
+        // queue) and never takes the store. Its order is the order these took effect in
+        // before.
         for (mid, harness) in block_order_mismatches.into_inner() {
             self.block_order_mismatch(session_ref, &mid, harness);
         }
@@ -2266,8 +2385,9 @@ impl Store {
             self.event_prune.raise(session_ref);
         }
         self.written.mark(session_ref);
-        for lease in launch_commits.into_inner() {
-            lease.committed();
+        let payer_changed = payer_change.is_some();
+        if let Some(committed) = payer_change {
+            committed.publish();
         }
         // The transaction has committed. Queueing never waits on the bus or the store.
         if let Some((staged, missing)) = notices {
@@ -2285,7 +2405,16 @@ impl Store {
         // The caller releases the guards it carried out of the transaction.
         let value = after_commit(value);
         // The tail: no guard taken in the transaction is held from here on, so this may
-        // take the store's writer again (routing's outbox, when a run ended).
+        // take the payer store's writer, or this store's again (routing's outbox, when a
+        // run ended).
+        if let Some(payer) = payer.as_ref().filter(|_| payer_changed) {
+            payer.declare_known(session_ref);
+        }
+        // A committed launch may send the session's first request, so it goes on only once
+        // the session is declared.
+        for lease in launch_commits.into_inner() {
+            lease.committed();
+        }
         self.finish_routing(session_ref, answered, finished);
         self.prepare_next_fold(session_ref, ended);
         if let Some(payer) = &payer {
@@ -2323,11 +2452,11 @@ impl Store {
         // before anything reaches the journal, where the next open would replay it.
         // No fence check is added here, which is why the workspace requires 0.4.1: in
         // 0.4.0 `remove` appended first and did not fence the erase.
+        let payer = self.payer.read().unwrap_or_else(|p| p.into_inner()).clone();
         let mut out = None;
         let line_changed = std::cell::Cell::new(false);
         let event_anchor = std::cell::Cell::new(false);
         let budget_release_added = std::cell::Cell::new(false);
-        let payer = self.payer.read().unwrap_or_else(|p| p.into_inner()).clone();
         let timing = WriterTiming::new(session_ref);
         // Within the erase: when the retirement's own work ends, and when the batched
         // writes it left are flushed, so a long erase names which of the three took it.
@@ -2363,8 +2492,12 @@ impl Store {
                     content: Some(&self.content),
                     fresh: Default::default(),
                     cut_moved: Default::default(),
+                    cut_calls: Default::default(),
                     block_order_mismatches: Default::default(),
+                    transport: Default::default(),
+                    hinted_session: Default::default(),
                     payer: payer.as_deref(),
+                    payer_observed: Default::default(),
                 };
                 let value = f(&mut handle)?;
                 work_ended.set(Some(std::time::Instant::now()));
@@ -2390,6 +2523,7 @@ impl Store {
                     handle.turns_reread.get(),
                 );
                 let touched = handle.session_record_changes.take();
+                let payer_observed = handle.payer_observed.take();
                 budget_release_added.set(handle.budget_release_added.get());
                 let appended = handle.flush()? || lifetime;
                 flushed.set(Some(std::time::Instant::now()));
@@ -2403,6 +2537,10 @@ impl Store {
                     )
                 });
                 let refusal = (refusal_index, refusal);
+                let payer_change = payer
+                    .as_deref()
+                    .zip(payer_observed)
+                    .map(|(payer, observed)| payer.commit(session_ref, observed));
                 out = Some((
                     value,
                     appended,
@@ -2410,6 +2548,7 @@ impl Store {
                     native,
                     refusal,
                     session_records,
+                    payer_change,
                 ));
                 Ok(())
             })
@@ -2448,6 +2587,7 @@ impl Store {
             native,
             (mut refusal_index, refusal),
             session_records,
+            payer_change,
         ) = out.expect("a removal that committed ran its erase");
         if let Some(committed) = session_records {
             committed.publish();
@@ -2457,8 +2597,15 @@ impl Store {
         }
         refusal_index.update(session_ref, refusal);
         drop(refusal_index);
+        let payer_changed = payer_change.is_some();
+        if let Some(committed) = payer_change {
+            committed.publish();
+        }
         // Every guard the removal took inside its transaction is released above, so the
         // tail may take the store's writer again, as [`Store::write`]'s does.
+        if let Some(payer) = payer.as_ref().filter(|_| payer_changed) {
+            payer.declare_known(session_ref);
+        }
         self.finish_routing(session_ref, answered, finished);
         self.prepare_next_fold(session_ref, ended);
         if let Some(payer) = &payer {
@@ -2689,12 +2836,16 @@ impl Store {
         f: impl FnOnce(&Tx<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, Error> {
         #[cfg(any(test, feature = "test-seams"))]
-        let _cost = super::tests_sweep_cost::read();
+        let _cost = (
+            super::tests_sweep_cost::read(),
+            super::tests_intake_cost::read(),
+        );
         let changed = std::cell::RefCell::new(None);
         self.db
             .with_read(|connection| {
                 #[cfg(any(test, feature = "test-seams"))]
                 let _holding = Holding::pool();
+                connection.set_prepared_statement_cache_capacity(STATEMENTS_KEPT);
                 // `with_read` runs this inside a read transaction it opened, but a `Tx`
                 // is built over a `rusqlite::Transaction`, which only opening one yields.
                 // Its transaction has read nothing yet, so it is ended and this one is
@@ -2712,7 +2863,7 @@ impl Store {
             .map_err(|error| typed_store_error(changed.into_inner(), error))
     }
     /// A handle for reading in `tx`: it queues no events and admits nothing.
-    pub(super) fn reading<'a>(&'a self, tx: &'a Transaction<'a>, session_ref: &'a str) -> Tx<'a> {
+    pub(crate) fn reading<'a>(&'a self, tx: &'a Transaction<'a>, session_ref: &'a str) -> Tx<'a> {
         Tx {
             launch_commits: None,
             imported: self.has_import(session_ref),
@@ -2737,8 +2888,12 @@ impl Store {
             content: Some(&self.content),
             fresh: Default::default(),
             cut_moved: Default::default(),
+            cut_calls: Default::default(),
             block_order_mismatches: Default::default(),
+            transport: Default::default(),
+            hinted_session: Default::default(),
             payer: None,
+            payer_observed: Default::default(),
         }
     }
 
@@ -2937,7 +3092,7 @@ impl Store {
             let mut refs = query
                 .query_map([], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            if self.cuts.gate.has_freezes() {
+            if self.cuts.gate.has_closed() {
                 refs.retain(|reference| !self.cuts.gate.closed(reference));
             }
             Ok(refs)

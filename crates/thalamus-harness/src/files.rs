@@ -1,8 +1,79 @@
 //! File operations the standard library doesn't offer on every platform: a move
-//! that never replaces an existing file, and a file's identity on its volume.
-//! Both work on Windows, Linux and macOS.
+//! that never replaces an existing file, a file's identity on its volume, and another try
+//! where a virus scanner is in the way. All work on Windows, Linux and macOS.
 
-use std::{fs::File, io, path::Path};
+use std::{fs::File, io, path::Path, time::Duration};
+
+/// How long a rename or a deletion waits, all pauses together, for another program to close
+/// a file.
+const HELD_WITHIN: Duration = Duration::from_secs(5);
+const FIRST_PAUSE: Duration = Duration::from_millis(20);
+const LONGEST_PAUSE: Duration = Duration::from_millis(500);
+
+/// The pauses between the tries of one rename or deletion.
+///
+/// A virus scanner on Windows opens each new file for a moment. Until it closes the file,
+/// Windows refuses to delete it, and to rename it or a folder around it. On other systems an
+/// open file is in nobody's way, so there every error is final at once.
+#[derive(Debug)]
+pub struct Retry {
+    windows: bool,
+    waited: Duration,
+    pause: Duration,
+}
+
+impl Default for Retry {
+    fn default() -> Self {
+        Self::on(cfg!(windows))
+    }
+}
+
+impl Retry {
+    /// The pauses as on Windows, or as on the other systems.
+    pub fn on(windows: bool) -> Self {
+        Self {
+            windows,
+            waited: Duration::ZERO,
+            pause: FIRST_PAUSE,
+        }
+    }
+
+    /// How long to wait before the next try after `error`. `None` when `error` is final:
+    /// it isn't about a file in use, or the time is up.
+    pub fn after(&mut self, error: &io::Error) -> Option<Duration> {
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        let held = matches!(
+            error.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+        );
+        if !self.windows || !held || self.waited >= HELD_WITHIN {
+            return None;
+        }
+        let pause = self.pause.min(HELD_WITHIN - self.waited);
+        self.waited += pause;
+        self.pause = (self.pause * 2).min(LONGEST_PAUSE);
+        Some(pause)
+    }
+}
+
+/// Do `work`, a rename or a deletion, again while another program has a file open
+/// ([`Retry`]). It can block the thread for five seconds: call it on a thread that may
+/// block, and hold no lock that a chat waits for.
+pub fn retry_held<T>(mut work: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut retry = Retry::default();
+    loop {
+        let error = match work() {
+            Ok(done) => return Ok(done),
+            Err(error) => error,
+        };
+        match retry.after(&error) {
+            Some(pause) => std::thread::sleep(pause),
+            None => return Err(error),
+        }
+    }
+}
 
 /// Move `from` to `to` only if nothing is at `to` yet; `Ok(false)` when something is.
 /// Both paths must be on the same volume. Windows also supports directory moves.
@@ -142,6 +213,58 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_in_use_on_windows_is_waited_for_and_every_other_error_is_final() {
+        for code in [5, 32, 33] {
+            let error = io::Error::from_raw_os_error(code);
+            let mut retry = Retry::on(true);
+            let pauses: Vec<_> = std::iter::from_fn(|| retry.after(&error)).collect();
+            assert_eq!(pauses.iter().sum::<Duration>(), Duration::from_secs(5));
+            assert_eq!(pauses[..3], [20, 40, 80].map(Duration::from_millis));
+            assert!(pauses.iter().all(|pause| *pause <= LONGEST_PAUSE));
+            assert_eq!(Retry::on(false).after(&error), None, "{code}");
+        }
+        for error in [
+            io::Error::from_raw_os_error(2),
+            io::Error::from_raw_os_error(183),
+            io::ErrorKind::PermissionDenied.into(),
+        ] {
+            assert_eq!(Retry::on(true).after(&error), None, "{error}");
+        }
+    }
+
+    /// Another program that looks at the new files, as a virus scanner does.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_with_an_open_file_is_renamed_and_deleted_once_the_file_is_closed() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        std::fs::create_dir(&from).unwrap();
+        std::fs::write(from.join("program.exe"), b"new").unwrap();
+        let hold = |path: std::path::PathBuf| {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(path)
+                .unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(500));
+                drop(file);
+            })
+        };
+        let looking = hold(from.join("program.exe"));
+        assert!(move_new(&from, &to).is_err(), "the file is open");
+        assert!(retry_held(|| move_new(&from, &to)).unwrap());
+        looking.join().unwrap();
+        let looking = hold(to.join("program.exe"));
+        assert!(std::fs::remove_dir_all(&to).is_err(), "the file is open");
+        retry_held(|| std::fs::remove_dir_all(&to)).unwrap();
+        looking.join().unwrap();
+        assert!(!to.exists());
+    }
 
     #[test]
     fn a_move_never_replaces_an_existing_file() {

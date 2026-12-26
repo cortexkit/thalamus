@@ -43,7 +43,8 @@ pub async fn prepare(
                     let mut index = spool::lock(&records);
                     index
                         .native_baseline(&database, &native, &info)
-                        .map_err(|why| failed("stream_source_mismatch", why.to_string()))
+                        .map_err(stage::io_error)?
+                        .map_err(|why| failed("stream_source_mismatch", why))
                 }
             })
             .await?;
@@ -57,7 +58,7 @@ pub async fn prepare(
                 let records = records.clone();
                 move || {
                     crate::agent_streams::journal::write::position(&file, &info, &records)
-                        .map_err(|why| failed("stream_source_mismatch", why.message))
+                        .map_err(super::chat::refused)
                 }
             })
             .await?;
@@ -179,12 +180,14 @@ pub(super) fn reuse_exact(
 }
 
 // Old activated receipts have no seeded cursor. Do not start streaming their history
-// from offset zero over the existing cut.
+// from offset zero over the existing cut. A cursor that is there says where the stream
+// goes on, also while its first fill is unfinished again: after a restore the producer
+// clears that mark until Engram on this computer covers the whole stream.
 const FENCES: &str = "FROM runner_move_receive r WHERE (
     NOT ?1 OR NOT EXISTS (
         SELECT 1 FROM runner_move_cut c JOIN harness_runner_move_stream s
         ON s.session_ref = r.session_ref AND s.container = r.session_ref
-        WHERE c.cut_id=r.cut_id AND c.step='activated' AND s.first_fill_end IS NOT NULL))";
+        WHERE c.cut_id=r.cut_id AND c.step='activated'))";
 
 pub(crate) fn fences(
     db: &SqliteStore,
@@ -206,6 +209,26 @@ pub(crate) fn fenced(
         conn.query_row(
             &format!("SELECT EXISTS(SELECT 1 {FENCES} AND r.session_ref=?2)"),
             params![session_ref_naming, key],
+            |row| row.get(0),
+        )
+    })?)
+}
+
+/// The chats that a move is taking or has taken away from here.
+pub(crate) fn moved_away(db: &SqliteStore) -> Result<BTreeSet<String>, crate::Error> {
+    Ok(db.with_read(|conn| {
+        conn.prepare("SELECT session_ref FROM runner_move_freeze")?
+            .query_map([], |row| row.get(0))?
+            .collect()
+    })?)
+}
+
+/// Whether a move once brought the chat here.
+pub(crate) fn arrived(db: &SqliteStore, key: &str) -> Result<bool, crate::Error> {
+    Ok(db.with_read(|conn| {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runner_move_receive WHERE session_ref=?1)",
+            [key],
             |row| row.get(0),
         )
     })?)

@@ -8,7 +8,7 @@ fn request(account: &Choice) -> ForkAccountRequest<'_> {
         model: "synthetic-model",
         conversation_key: "synthetic-fork-session",
         admission_id: "synthetic-fork-admission",
-        requested: account,
+        requested: Some(account),
     }
 }
 

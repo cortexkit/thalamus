@@ -1,3 +1,4 @@
+use super::plan_pause::PlanPause;
 use super::spend_check::{RoutingPause, SpendPause, SpendPauseRef, VerdictPause};
 use super::spend_resume::{ReaskSchedule, ResumeGrant};
 use super::{store, Error, RunRecord, Runner, SendRecord, SessionRecord};
@@ -7,7 +8,11 @@ use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 
 pub(crate) const RESUME_AFTER_RESTART: bool = true;
+/// For how long after its cut an answer still goes on by itself. In a chat that a person talks
+/// to, that covers a computer that was shut down over a weekend or a holiday. A job that some
+/// module started waits an hour: whoever wanted its answer has long given up after that.
 const MAX_PAUSE_MS: u64 = 60 * 60 * 1_000;
+pub(super) const MAX_CHAT_PAUSE_MS: u64 = 14 * 24 * MAX_PAUSE_MS;
 const MAX_CUTS: u8 = 3;
 pub(super) const REASON: &str = "restart";
 pub(super) const LOOP: &str = "restart_loop";
@@ -32,6 +37,9 @@ pub struct Restart {
     cuts: u8,
     #[serde(default, skip_serializing_if = "RestartKind::is_restart")]
     kind: RestartKind,
+    // Keep the restart kind readable by a build that doesn't know about account waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan: Option<Box<PlanPause>>,
     // Boxed like the members below: a run record is held by value in many futures, and
     // an inline pause made those futures overflow a 2 MiB stack.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -96,6 +104,9 @@ impl Restart {
                 })
         };
         Self {
+            plan: previous
+                .filter(|previous| previous.through == through)
+                .and_then(|previous| previous.plan.clone()),
             through,
             cuts,
             kind: RestartKind::Restart,
@@ -130,6 +141,7 @@ impl Restart {
             through,
             cuts,
             kind: RestartKind::Spend,
+            plan: None,
             spend: None,
             routing_spend: None,
             unpriced_spend: None,
@@ -147,6 +159,45 @@ impl Restart {
         };
         restart.update_spend_pause(pause);
         Ok(restart)
+    }
+
+    pub(super) fn for_plan(
+        run: &RunRecord,
+        through: Option<String>,
+        now: u64,
+        error: &Value,
+    ) -> Self {
+        let previous = run
+            .restart
+            .as_ref()
+            .filter(|previous| previous.through == through);
+        let mut restart = Self::cut(previous, through, now);
+        // A provider refusal is not another interruption of the host.
+        restart.cuts = previous.map_or(0, |previous| previous.cuts);
+        restart.plan = Some(Box::new(PlanPause::new(
+            error,
+            now,
+            restart.plan.as_deref(),
+        )));
+        restart.spend_grant = None;
+        restart.unpriced_spend_grant = None;
+        restart
+    }
+
+    pub(super) fn plan(&self) -> Option<&PlanPause> {
+        self.plan.as_deref()
+    }
+
+    pub(super) fn plan_pause(&self) -> Option<&PlanPause> {
+        self.plan().filter(|pause| !pause.going_on)
+    }
+
+    pub(super) fn plan_mut(&mut self) -> Option<&mut PlanPause> {
+        self.plan.as_deref_mut()
+    }
+
+    pub(super) fn allow_plan(&mut self, now: u64) {
+        self.since_ms = Some(now);
     }
 
     pub fn spend_pause(&self) -> Option<SpendPauseRef<'_>> {
@@ -218,11 +269,17 @@ impl Restart {
         !self.is_spend() && self.cuts >= MAX_CUTS
     }
 
-    pub fn expired(&self, now: u64) -> bool {
+    /// Whether the cut answer has waited too long, `in_chat` or in a module's job.
+    pub fn expired(&self, now: u64, in_chat: bool) -> bool {
+        let limit = if in_chat {
+            MAX_CHAT_PAUSE_MS
+        } else {
+            MAX_PAUSE_MS
+        };
         !self.is_spend()
             && self
                 .since_ms
-                .is_some_and(|since| now.saturating_sub(since) >= MAX_PAUSE_MS)
+                .is_some_and(|since| now.saturating_sub(since) >= limit)
     }
 
     /// The id of the resume prompt chosen for this cut, once one was offered.
@@ -236,6 +293,9 @@ impl Restart {
     }
 
     pub(super) fn awaits(&self) -> Option<RunAwaits> {
+        if let Some(pause) = self.plan_pause() {
+            return Some(pause.awaits());
+        }
         let mut wait = RunAwaits::new(AwaitParty::Runner, self.since_ms?);
         wait.reason = Some(
             if self.is_spend() {
@@ -520,8 +580,21 @@ impl Runner {
                 let Some(restart) = run.restart.as_ref().filter(|r| r.awaits_restart()) else {
                     continue;
                 };
-                if let Some(reason) =
-                    permanent_host_failure.or_else(|| restart.expired(now).then_some(EXPIRED))
+                if run.is_plan_paused() {
+                    waiting = true;
+                    continue;
+                }
+                if let Some(plan) = restart.plan().filter(|plan| now >= plan.expiry()) {
+                    let error = plan.error.clone();
+                    run = tx.run(&run.run_id)?.ok_or(rusqlite::Error::InvalidQuery)?;
+                    run.error = Some(error);
+                    end(tx, &mut run, now, "error", None)?;
+                    continue;
+                }
+                let session = tx.session::<SessionRecord>()?;
+                let in_chat = session.is_some_and(|session| session.head_scope);
+                if let Some(reason) = permanent_host_failure
+                    .or_else(|| restart.expired(now, in_chat).then_some(EXPIRED))
                 {
                     run = tx.run(&run.run_id)?.ok_or(rusqlite::Error::InvalidQuery)?;
                     end(tx, &mut run, now, "interrupted", Some(reason))?;
@@ -719,7 +792,7 @@ impl Runner {
             Ok(tx
                 .live_runs::<RunRecord>()?
                 .iter()
-                .any(RunRecord::is_spend_paused))
+                .any(|run| run.is_spend_paused() || run.is_plan_paused()))
         })? {
             return Ok(true);
         }
@@ -838,11 +911,7 @@ impl Runner {
             .await;
         *guard = Some(self.lock(reference).await);
         match answer {
-            Ok(false) => return Ok(true),
-            Ok(true) if awaiting_step => {
-                if self.waits_for_restart(reference)? {
-                    return Ok(true);
-                }
+            Ok(taken) if awaiting_step || !taken => {
                 let cancelled = self.store.snapshot(reference, |tx| {
                     Ok(tx
                         .run::<RunRecord>(&run_id)?
@@ -850,13 +919,15 @@ impl Runner {
                 })?;
                 if cancelled {
                     // The run was stopped while the host was given its prompt, and the stop
-                    // may have looked for the prompt before the host had it.
+                    // may have looked for the prompt before the host had it. An answer that
+                    // got lost doesn't say that the host didn't take it.
                     drop(guard.take());
-                    self.take_back_trigger(&session, &trigger).await;
+                    self.stop_trigger(reference, &session, &trigger).await;
                     *guard = Some(self.lock(reference).await);
                 }
+                return Ok(!taken || self.waits_for_restart(reference)?);
             }
-            Ok(true) => {
+            Ok(_) => {
                 let stopped = self.store.write(reference, |tx| {
                     let Some(mut run): Option<RunRecord> = tx.run_state(&run_id)? else {
                         return Ok(false);
@@ -904,21 +975,68 @@ impl Runner {
         })
     }
 
-    /// Take back resume prompt `trigger` of a run that no longer waits for it. A host can
-    /// hold the prompt without having run it (OpenCode 2, in the session's inbox), and would
-    /// run it with the session's next message: one more turn that nobody asked for. Called
-    /// without the session's lock.
-    pub(super) async fn take_back_trigger(&self, session: &SessionRecord, trigger: &str) {
-        let (Some(native), Ok(host)) = (&session.host, self.host_for(session)) else {
+    /// See to it that resume prompt `trigger` of a stopped run starts no turn: take it back, or
+    /// end the turn when the host has taken it already. Called without the session's lock.
+    pub(super) async fn stop_trigger(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        trigger: &str,
+    ) {
+        if !self.take_back_trigger(session, trigger).await {
+            self.end_trigger_turn(reference, session).await;
+        }
+    }
+
+    /// For a host whose answer to resume prompt `trigger` got lost, and which finds later that
+    /// it had taken the prompt: when the run no longer waits for it, end the turn that the
+    /// prompt started. The stop came before the host had the prompt, so it found nothing to
+    /// take back or to end. Called without the session's lock.
+    pub async fn stop_late_trigger(&self, reference: &str, trigger: &str) {
+        let pending = self.restart_trigger_pending(reference, trigger);
+        if let (Ok(false), Ok(Some(session))) = (pending, self.session(reference)) {
+            self.end_trigger_turn(reference, &session).await;
+        }
+    }
+
+    /// End the turn that the resume prompt of a stopped run started, unless a message is there
+    /// to be run: its turn must not be ended in the other's place, so the unwanted one runs on
+    /// before it.
+    async fn end_trigger_turn(&self, reference: &str, session: &SessionRecord) {
+        // No message is accepted between the look and the interrupt. One that is being
+        // accepted right now counts as there.
+        let Ok(_sends) = self.send_mutex(reference).try_lock_owned() else {
             return;
         };
-        if let Err(error) = host
+        let another = self
+            .store
+            .snapshot(reference, |tx| Ok(!tx.live_runs::<RunRecord>()?.is_empty()));
+        let (Some(native), Ok(host), Ok(false)) = (&session.host, self.host_for(session), another)
+        else {
+            return;
+        };
+        if let Err(error) = host.interrupt(&session.key, &native.id).await {
+            tracing::warn!(target: "runner", session = %reference, ?error,
+                "the turn that a stopped run's resume prompt started could not be stopped on its host");
+        }
+    }
+
+    /// Take back resume prompt `trigger` of a run that no longer waits for it. A host can
+    /// hold the prompt without having run it (OpenCode 2, in the session's inbox), and would
+    /// run it with the session's next message: one more turn that nobody asked for. `false`
+    /// when the host may have run it already, or still can. Called without the session's lock.
+    pub(super) async fn take_back_trigger(&self, session: &SessionRecord, trigger: &str) -> bool {
+        let (Some(native), Ok(host)) = (&session.host, self.host_for(session)) else {
+            return false;
+        };
+        let taken = host
             .withdraw_unstored(&session.key, &native.id, trigger)
-            .await
-        {
+            .await;
+        if let Err(error) = &taken {
             tracing::warn!(target: "runner", session = %session.session, %error,
                 "the resume prompt of a run that no longer waits could not be taken back; it may run with the next message");
         }
+        taken.is_ok()
     }
 
     /// Before the first resume prompt is offered for a run a restart cut, check whether the
@@ -1305,7 +1423,8 @@ pub(super) fn exclude_unrun_pi_reply(
     exclude_host_messages_in(tx, &[mid.to_owned()], now)
 }
 
-fn end(
+/// Write that `run` ended as `state`. A restart's wait for its resume is over then.
+pub(super) fn end(
     tx: &mut store::Tx<'_>,
     run: &mut RunRecord,
     now: u64,
@@ -1330,6 +1449,7 @@ fn end(
 fn unoffered(restart: &Restart, offered: Option<&str>) -> bool {
     restart.awaits_restart()
         && restart.spend_grant().is_none()
+        && restart.plan().is_none()
         && (restart.trigger.is_none() || restart.trigger.as_deref() == offered)
 }
 
@@ -1429,7 +1549,20 @@ fn finished_reply_after_cut(
 }
 
 fn cut_through(tx: &store::Tx<'_>, run: &RunRecord) -> rusqlite::Result<Option<String>> {
-    match tx.last_run_ordinal(&run.lineage, &run.run_id)? {
+    let excluded = if run.restart.as_ref().and_then(Restart::plan).is_some() {
+        tx.excluded_message_ids()?
+    } else {
+        Default::default()
+    };
+    kept_through(tx, run, &excluded)
+}
+
+pub(super) fn kept_through(
+    tx: &store::Tx<'_>,
+    run: &RunRecord,
+    excluded: &std::collections::BTreeSet<String>,
+) -> rusqlite::Result<Option<String>> {
+    match tx.last_visible_run_ordinal(&run.lineage, &run.run_id, excluded)? {
         Some(ordinal) => Ok(tx
             .entry_index_at(&run.lineage, ordinal)?
             .map(|entry| entry.mid)),
@@ -1577,6 +1710,37 @@ mod tests {
             .unwrap();
         assert_eq!(status["state"], "interrupted", "{status}");
         assert_eq!(status["reason"], "restart_expired");
+    }
+
+    /// The computer was shut down in the evening while a Fonso wrote, and starts on Monday.
+    #[tokio::test]
+    async fn a_cut_answer_of_a_persons_chat_waits_for_two_weeks() {
+        let f = fixture();
+        let (binding, reference, run) = started(&f).await;
+        f.runner
+            .store
+            .write(&reference, |tx| {
+                let mut session: SessionRecord = tx.session()?.unwrap();
+                session.head_scope = true;
+                tx.put_session(&session, 0)
+            })
+            .unwrap();
+        let first = f.runner.now();
+        f.runner.shutdown().await.unwrap();
+        for (waited, goes_on) in [
+            (MAX_PAUSE_MS, true),
+            (MAX_CHAT_PAUSE_MS - 1, true),
+            (MAX_CHAT_PAUSE_MS, false),
+        ] {
+            f.clock.store(first + waited, Ordering::SeqCst);
+            let waits = f.runner.settle_restart_wait(&reference, None).unwrap();
+            assert_eq!(waits, goes_on, "after {waited} ms");
+        }
+        let status = f
+            .call(&binding, "run.status", json!({"run_id": run}))
+            .await
+            .unwrap();
+        assert_eq!(status["reason"], "restart_expired", "{status}");
     }
 
     /// A new tool call for a session whose run a restart cut, written while the run waits
@@ -2005,11 +2169,11 @@ mod tests {
             json!(read.awaits()),
             json!({"party":"runner", "reason":"restart", "since_ms":17})
         );
-        assert!(!read.expired(3_600_016));
-        assert!(read.expired(3_600_017));
+        assert!(!read.expired(3_600_016, false));
+        assert!(read.expired(3_600_017, false));
         read.resumed();
         assert!(read.awaits().is_none());
-        assert!(!read.expired(u64::MAX));
+        assert!(!read.expired(u64::MAX, false));
     }
 
     #[test]
@@ -2141,6 +2305,61 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status["state"], "paused", "{status}");
+    }
+
+    /// A person's stop can come before the host has the resume prompt, while its answer is on
+    /// the way or lost, or after it. When the host has taken the prompt, its turn is ended. A
+    /// prompt that is taken back starts none. The turn of a message that is being accepted
+    /// isn't ended in its place.
+    #[tokio::test]
+    async fn a_stopped_runs_resume_prompt_starts_no_turn() {
+        for (stop_first, answer, taken) in [
+            (true, None, true),
+            (true, None, false),
+            (true, Some(Ok(false)), true),
+            (false, None, true),
+        ] {
+            let case = format!("stop first {stop_first}, answer {answer:?}, taken {taken}");
+            let f = fixture();
+            let (binding, reference, run) = cut_after_a_tool_step(&f, &[]).await;
+            *f.host.restart_answer.lock().unwrap() = answer;
+            let before = f.host.session(|session| session.interrupts);
+            let stop = async || {
+                let stopped = f.call(&binding, "run.cancel", json!({"run_id": run})).await;
+                assert_eq!(stopped.unwrap(), json!("ack"), "{case}");
+            };
+            if stop_first {
+                let (release, fate) = tokio::sync::watch::channel(false);
+                let gate = std::sync::Arc::new(RestartOfferGate {
+                    arrived: Default::default(),
+                    release: fate,
+                });
+                let gates = || RESTART_OFFER_GATES.lock().unwrap();
+                gates().insert(reference.clone(), gate.clone());
+                let stopped = async {
+                    gate.arrived.notified().await;
+                    stop().await;
+                    *f.host.fail_withdraw.lock().unwrap() = taken;
+                    release.send_replace(true);
+                };
+                tokio::join!(offer_restart(&f, &reference), stopped);
+                gates().remove(&reference);
+            } else {
+                offer_restart(&f, &reference).await;
+                *f.host.fail_withdraw.lock().unwrap() = taken;
+                stop().await;
+            }
+            let interrupts = || f.host.session(|session| session.interrupts) - before;
+            assert_eq!(interrupts(), u32::from(taken), "{case}");
+            let status = f.call(&binding, "run.status", json!({"run_id": run})).await;
+            assert_eq!(status.unwrap()["state"], "cancelled", "{case}");
+            let sends = f.runner.send_gate(&reference).await;
+            f.runner.stop_late_trigger(&reference, "late").await;
+            assert_eq!(interrupts(), u32::from(taken), "{case}");
+            drop(sends);
+            f.runner.stop_late_trigger(&reference, "late").await;
+            assert_eq!(interrupts(), u32::from(taken) + 1, "{case}");
+        }
     }
 
     /// The runner's check before the first offer can come while the host can't be read yet
