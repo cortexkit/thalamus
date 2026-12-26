@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Deserializer};
 
 use super::{
@@ -19,8 +19,16 @@ pub(super) const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 /// Level 2 added OpenCode's sign-in plugins ([`SignIns`]), level 3 Pi's ([`PiSignIns`]).
 pub const HARNESS_LIST_LEVEL: u64 = 3;
 
-/// A structurally valid document. Parsing does not establish signature authorization or
-/// sequence eligibility; the signed-list reader must check those before using it.
+/// How long after a list's end something may still be installed from it. Its files are named by
+/// their digests, so an old list can't bring a wrong one, only an old one. It doesn't know what
+/// was found to be harmful since, so this can't go on for ever.
+const GRACE: SignedDuration = SignedDuration::from_hours(90 * 24);
+
+/// How far a computer's clock may be behind the one of the list's signer.
+const CLOCK_TOLERANCE: SignedDuration = SignedDuration::from_hours(24);
+
+/// A structurally valid document. Parsing establishes neither its signature and sequence nor
+/// that its time is right; the signed-list reader must check those before using it.
 #[derive(Debug, Clone)]
 pub struct Document {
     seq: u64,
@@ -30,7 +38,7 @@ pub struct Document {
 }
 
 impl Document {
-    pub fn parse(json: &str, now: Timestamp) -> Result<Self, String> {
+    pub fn parse(json: &str) -> Result<Self, String> {
         if !json.trim_start().starts_with('{') {
             return Err("list document must be a JSON object".into());
         }
@@ -58,7 +66,6 @@ impl Document {
                 .map_err(|why| format!("invalid list valid_until: {why}"))?,
             harnesses: Arc::default(),
         };
-        document.check_current(now)?;
         for harness in [
             Harness::ClaudeCode,
             Harness::Antigravity,
@@ -77,21 +84,49 @@ impl Document {
         self.seq
     }
 
-    /// Recheck the time window before using an already parsed document.
+    /// Whether a list that this computer has never accepted may be accepted now.
     pub fn check_current(&self, now: Timestamp) -> Result<(), String> {
-        if now < self.issued_at {
+        if self.is_ahead(now) {
             return Err("list issued_at is in the future".into());
         }
-        if now >= self.valid_until {
+        if self.ran_out(now) {
             return Err("list valid_until has passed".into());
         }
         Ok(())
     }
 
-    pub fn label(&self, harness: Harness, version: &str, now: Timestamp) -> Label<'_> {
-        if self.check_current(now).is_err() {
-            return Label::NotVerifiedYet;
+    fn is_ahead(&self, now: Timestamp) -> bool {
+        self.issued_at.duration_since(now) > CLOCK_TOLERANCE
+    }
+
+    pub fn ran_out(&self, now: Timestamp) -> bool {
+        now >= self.valid_until
+    }
+
+    /// Whether files that this list names may still be fetched. What it says of versions
+    /// ([`Self::label`]) goes on counting after that.
+    pub fn check_offers(&self, now: Timestamp) -> Result<(), DefaultRefusal> {
+        if self.is_ahead(now) {
+            Err(DefaultRefusal::ClockWrong(now))
+        } else if now.duration_since(self.valid_until) >= GRACE {
+            Err(DefaultRefusal::ListExpired(self.valid_until))
+        } else {
+            Ok(())
         }
+    }
+
+    /// Why nothing can be fetched when only this list was offered and its time isn't right.
+    pub(super) fn refused_for_its_time(&self, now: Timestamp) -> Option<DefaultRefusal> {
+        if self.is_ahead(now) {
+            Some(DefaultRefusal::ClockWrong(now))
+        } else {
+            self.ran_out(now)
+                .then_some(DefaultRefusal::ListExpired(self.valid_until))
+        }
+    }
+
+    /// What the list says of `version`, at any age: a version that was broken stays so.
+    pub fn label(&self, harness: Harness, version: &str) -> Label<'_> {
         self.harnesses
             .get(harness)
             .and_then(|versions| versions.find(version))
@@ -113,14 +148,13 @@ impl Document {
         if !harness.managed() {
             return Err(DefaultRefusal::UnsupportedHarness);
         }
-        self.check_current(now)
-            .map_err(|_| DefaultRefusal::NoList)?;
+        self.check_offers(now)?;
         let versions = self
             .harnesses
             .get(harness)
             .ok_or(DefaultRefusal::NotListed)?;
         if harness == Harness::OpenCode {
-            return versions.newest_accepted(platform);
+            return versions.newest_offered(platform);
         }
         let entry = versions
             .find(&versions.default)
@@ -131,22 +165,36 @@ impl Document {
         entry.eligible(harness, platform)
     }
 
-    /// The sets of Pi's sign-in plugins, unless the list has run out.
-    pub fn pi_sign_ins(&self, now: Timestamp) -> Option<&PiSignIns> {
-        self.check_current(now).ok()?;
-        self.harnesses.pi.as_ref().map(|pi| &pi.pi_sign_ins)
+    /// The version that people are told to have: the one an install takes, and for Pi, which
+    /// they install themselves, the default.
+    pub fn advised(&self, harness: Harness, platform: &str, now: Timestamp) -> Option<&str> {
+        if harness != Harness::Pi {
+            let default = self.eligible_default(harness, platform, now);
+            return default.ok().map(|default| default.version);
+        }
+        self.check_offers(now).ok()?;
+        self.harnesses
+            .get(harness)
+            .map(|versions| &*versions.default)
+    }
+
+    /// The sets of Pi's sign-in plugins.
+    pub fn pi_sign_ins(&self, now: Timestamp) -> Result<&PiSignIns, DefaultRefusal> {
+        self.check_offers(now)?;
+        let pi = self.harnesses.pi.as_ref();
+        pi.map(|pi| &pi.pi_sign_ins)
+            .ok_or(DefaultRefusal::NotListed)
     }
 
     /// The sign-in plugins for a person's own OpenCode `version`: those listed with exactly
-    /// that version, else those of the newest listed one that CortexKit would install itself
-    /// (`thalamus_harness_opencode::host::ACCEPTED`).
+    /// that version, else those of the newest listed one that this build runs
+    /// (`thalamus_harness_opencode::host::runs`).
     pub fn sign_ins_for(
         &self,
         version: &str,
         now: Timestamp,
     ) -> Result<ListedSignIns<'_>, DefaultRefusal> {
-        self.check_current(now)
-            .map_err(|_| DefaultRefusal::NoList)?;
+        self.check_offers(now)?;
         self.harnesses
             .get(Harness::OpenCode)
             .ok_or(DefaultRefusal::NotListed)?
@@ -232,9 +280,9 @@ impl HarnessList {
         self.versions.iter().find(|entry| entry.version == version)
     }
 
-    /// OpenCode's launcher starts only the versions this build was checked against, so the
-    /// list may go on to a newer one without taking a working OpenCode from an older build.
-    fn newest_accepted(&self, platform: &str) -> Result<EligibleDefault<'_>, DefaultRefusal> {
+    /// The newest OpenCode that the list has for a build of this level. A version that needs a
+    /// newer CortexKit has a later level, so it doesn't take a working OpenCode from this one.
+    fn newest_offered(&self, platform: &str) -> Result<EligibleDefault<'_>, DefaultRefusal> {
         let newer_level = |entry: &Entry| entry.min_level > HARNESS_LIST_LEVEL;
         // OpenCode is installed only together with its sign-in plugins, so an entry without
         // them offers nothing. What an entry of a later level has isn't read.
@@ -250,7 +298,7 @@ impl HarnessList {
         let mut refusal = DefaultRefusal::UpdateRequired;
         let mut newest: Option<EligibleDefault<'_>> = None;
         for entry in offers.filter(|entry| {
-            !newer_level(entry) && thalamus_harness_opencode::host::accepted(&entry.version)
+            !newer_level(entry) && thalamus_harness_opencode::host::runs(&entry.version)
         }) {
             match entry.eligible(Harness::OpenCode, platform) {
                 Ok(found) => {
@@ -282,7 +330,7 @@ impl HarnessList {
             if found.version == version {
                 return Ok(found);
             }
-            if thalamus_harness_opencode::host::accepted(found.version)
+            if thalamus_harness_opencode::host::runs(found.version)
                 && !newest.as_ref().is_some_and(|newest| {
                     compare_versions(found.version, newest.version) != Some(Ordering::Greater)
                 })
@@ -497,6 +545,10 @@ impl ListedSignIns<'_> {
 pub enum DefaultRefusal {
     UnsupportedHarness,
     NoList,
+    /// The list ran out at this time, too long ago to install from it.
+    ListExpired(Timestamp),
+    /// The list is from the future, going by this computer's clock, which says this.
+    ClockWrong(Timestamp),
     ListDamaged,
     NotListed,
     UpdateRequired,
@@ -508,6 +560,8 @@ impl DefaultRefusal {
         match self {
             Self::UnsupportedHarness => "unsupported_harness",
             Self::NoList => "no_list",
+            Self::ListExpired(_) => "list_expired",
+            Self::ClockWrong(_) => "clock_wrong",
             Self::ListDamaged => "list_damaged",
             Self::NotListed => "not_listed",
             Self::UpdateRequired => "update_required",
@@ -518,7 +572,19 @@ impl DefaultRefusal {
 
 impl fmt::Display for DefaultRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The two sentences about time are shown to people as they are.
+        let day = |time: &Timestamp| time.strftime("%-d %B %Y").to_string();
         f.write_str(match self {
+            Self::ListExpired(end) => return write!(
+                f,
+                "CortexKit's list of tested versions ran out on {}, and no newer one could be fetched. If your internet connection works, it isn't your computer's fault: try again later.",
+                day(end)
+            ),
+            Self::ClockWrong(now) => return write!(
+                f,
+                "This computer's clock seems to be wrong: it says {}.",
+                day(now)
+            ),
             Self::UnsupportedHarness => "this harness does not support a private install",
             Self::NoList => "no current harness version list",
             Self::ListDamaged => "the harness version list high-water record is damaged",

@@ -275,15 +275,19 @@ impl MoveHosts for Adapters {
         }
     }
 
-    fn import_pi_rows(&self, path: &Path, native: &str) -> Result<Vec<Value>, String> {
+    fn import_pi_rows(&self, path: &Path, native: &str) -> std::io::Result<Vec<Value>> {
+        use thalamus_harness_pi::content::Error;
         thalamus_harness_pi::content::Journal::new(path, native)
             .path()
             .map(|rows| rows.into_iter().map(|row| row.entry).collect())
-            .map_err(|error| error.to_string())
+            .map_err(|error| match error {
+                Error::Io(error) => error,
+                error => std::io::Error::new(std::io::ErrorKind::InvalidData, error),
+            })
     }
 
-    fn pi_header(&self, path: &Path) -> Option<Value> {
-        thalamus_harness_pi::session_file::read_header(path)
+    fn pi_header(&self, path: &Path) -> std::io::Result<Option<Value>> {
+        thalamus_harness_pi::session_file::try_read_header_from(std::fs::File::open(path)?)
     }
 
     async fn copy_opencode_scenario(

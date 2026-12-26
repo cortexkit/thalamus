@@ -21,27 +21,90 @@ pub struct Folder {
     pub path: String,
 }
 
-pub(super) async fn find(registry: &dyn Registry, agent: &str) -> Result<Folder, ErrorBody> {
+pub(super) async fn find(
+    registry: &dyn Registry,
+    agent: &str,
+    former: Option<&Path>,
+) -> Result<Folder, ErrorBody> {
+    let project = agent_project(registry, agent).await?.ok_or_else(|| {
+        failed(
+            "receiver_project_missing",
+            format!("agent {agent} has no project on the receiver"),
+        )
+    })?;
+    of_project(registry, &project, former).await
+}
+
+pub(super) async fn agent_project(
+    registry: &dyn Registry,
+    agent: &str,
+) -> Result<Option<String>, ErrorBody> {
     let fleet = query(registry, "agent.fleet_identity", json!({})).await?;
     let agents = fleet["agents"]
         .as_array()
         .ok_or_else(|| malformed("agent.fleet_identity"))?;
-    let project = agents
+    let row = agents
         .iter()
         .find(|row| row["agentId"] == agent)
-        .and_then(|row| row["project"]["id"].as_str())
-        .filter(|id| !id.is_empty())
         .ok_or_else(|| {
             failed(
                 "receiver_project_missing",
-                format!("agent {agent} has no project on the receiver"),
+                format!("agent {agent} is not recorded on the receiver"),
             )
         })?;
+    match row.get("project") {
+        None | Some(Value::Null) => Ok(None),
+        Some(project) => project["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(|id| Some(id.to_owned()))
+            .ok_or_else(|| malformed("agent.fleet_identity")),
+    }
+}
+
+/// Prefer the former path, then a unique matching name, then the registry's first folder.
+pub(super) async fn of_project(
+    registry: &dyn Registry,
+    project: &str,
+    former: Option<&Path>,
+) -> Result<Folder, ErrorBody> {
+    let roots = project_folders(registry, project, None).await?;
+    let path = former
+        .and_then(|former| {
+            roots
+                .iter()
+                .find(|path| Path::new(path) == former)
+                .or_else(|| {
+                    let name = former.file_name()?;
+                    let mut matching = roots
+                        .iter()
+                        .filter(|path| Path::new(path).file_name() == Some(name));
+                    matching.next().filter(|_| matching.next().is_none())
+                })
+        })
+        .or_else(|| roots.first())
+        .ok_or_else(|| {
+            failed(
+                "receiver_folder_missing",
+                format!("project {project} has no approved, bound folder on the receiver"),
+            )
+        })?;
+    Ok(Folder {
+        project: project.to_owned(),
+        path: path.clone(),
+    })
+}
+
+pub(super) async fn project_folders(
+    registry: &dyn Registry,
+    project: &str,
+    chosen: Option<&Path>,
+) -> Result<Vec<String>, ErrorBody> {
     let inventory = query(registry, "enumerate", json!({})).await?;
     let projects = inventory["projects"]
         .as_array()
         .ok_or_else(|| malformed("enumerate"))?;
-    let mut found = None;
+    let mut found = Vec::new();
     for row in projects.iter().filter(|row| row["projectId"] == project) {
         let roots = row["rootRecords"]
             .as_array()
@@ -53,7 +116,10 @@ pub(super) async fn find(registry: &dyn Registry, agent: &str) -> Result<Folder,
             let path = root["root"]
                 .as_str()
                 .ok_or_else(|| malformed("enumerate"))?;
-            if !Path::new(path).is_absolute() || !Path::new(path).is_dir() {
+            if chosen.is_some_and(|chosen| Path::new(path) != chosen) {
+                continue;
+            }
+            if !Path::new(path).is_absolute() || !is_directory(Path::new(path))? {
                 continue;
             }
             if query(registry, "resolve", json!({"canonicalRoot": path})).await?["projectId"]
@@ -61,26 +127,25 @@ pub(super) async fn find(registry: &dyn Registry, agent: &str) -> Result<Folder,
             {
                 continue;
             }
-            if found.replace(path).is_some() {
-                return Err(failed(
-                    "receiver_folder_ambiguous",
-                    format!(
-                        "project {project} has several approved, bound folders on the receiver"
-                    ),
-                ));
-            }
+            found.push(path.to_owned());
         }
     }
-    let path = found.ok_or_else(|| {
-        failed(
-            "receiver_folder_missing",
-            format!("project {project} has no approved, bound folder on the receiver"),
-        )
-    })?;
-    Ok(Folder {
-        project: project.to_owned(),
-        path: path.to_owned(),
-    })
+    Ok(found)
+}
+
+pub(super) fn is_directory(path: &Path) -> Result<bool, ErrorBody> {
+    match path.metadata() {
+        Ok(metadata) => Ok(metadata.is_dir()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(super::stage::io_error(error)),
+    }
 }
 
 fn malformed(method: &str) -> ErrorBody {
@@ -136,7 +201,7 @@ pub mod tests {
     }
 
     async fn result(roots: Vec<Value>, resolves: &'static str) -> Result<Folder, String> {
-        find(&Inventory { roots, resolves }, "agent-1")
+        find(&Inventory { roots, resolves }, "agent-1", None)
             .await
             .map_err(|error| error.detail.unwrap()["reason"].as_str().unwrap().to_owned())
     }
@@ -160,18 +225,29 @@ pub mod tests {
     }
 
     #[tokio::test]
-    async fn several_approved_bound_existing_folders_refuse() {
-        let first = tempfile::tempdir().unwrap();
-        let second = tempfile::tempdir().unwrap();
-        assert_eq!(
-            result(
-                vec![root(first.path(), "bound"), root(second.path(), "bound")],
-                "the-project"
-            )
-            .await
-            .unwrap_err(),
-            "receiver_folder_ambiguous"
-        );
+    async fn several_approved_bound_folders_prefer_exact_then_unique_name_then_registry_order() {
+        let home = tempfile::tempdir().unwrap();
+        let first = home.path().join("z/checkout");
+        let second = home.path().join("a/checkout");
+        let third = home.path().join("a/work");
+        for folder in [&first, &second, &third] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let registry = Inventory {
+            roots: [&first, &second, &third]
+                .map(|folder| root(folder, "bound"))
+                .into(),
+            resolves: "the-project",
+        };
+        for (former, expected) in [
+            (Some(second.as_path()), &second),
+            (Some(Path::new("/old/work")), &third),
+            (Some(Path::new("/old/checkout")), &first),
+            (None, &first),
+        ] {
+            let chosen = find(&registry, "agent-1", former).await.unwrap();
+            assert_eq!(Path::new(&chosen.path), expected);
+        }
     }
 
     #[tokio::test]
