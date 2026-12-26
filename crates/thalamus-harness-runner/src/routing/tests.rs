@@ -4231,7 +4231,7 @@ async fn a_fork_admission_asks_for_the_heads_account_and_is_released_on_its_own(
                 requested: Some(&requested),
             })
             .await,
-        ForkAdmission::Refused("account_hold".into())
+        ForkAdmission::Refused(json!({"code": "account_hold"}))
     );
     *fake.answer.lock().unwrap() =
         Ok(json!({"account":{"account_id":"a","credential_id":"c"},"service_tier_chosen":"fast"}));

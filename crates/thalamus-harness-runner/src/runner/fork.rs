@@ -287,14 +287,12 @@ pub fn unsupported() -> Refusal {
     )
 }
 
-fn held(routing_code: Option<&str>, mismatch: Option<&str>) -> Refusal {
-    let mut detail = Map::new();
-    if let Some(code) = routing_code {
-        detail.insert("routing_code".into(), json!(code));
-    }
-    if let Some(mismatch) = mismatch {
-        detail.insert("mismatch".into(), json!(mismatch));
-    }
+fn held(mismatch: Option<&str>) -> Refusal {
+    let mismatch = mismatch.map(|which| ("mismatch".to_owned(), json!(which)));
+    account_held(mismatch.into_iter().collect())
+}
+
+fn account_held(detail: Map<String, Value>) -> Refusal {
     Refusal::new(
         errors::FORK_ACCOUNT_HELD,
         "routing can't supply the head's account for the fork now",

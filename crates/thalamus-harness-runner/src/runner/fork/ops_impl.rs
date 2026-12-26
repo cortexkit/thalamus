@@ -1084,7 +1084,7 @@ impl Runner {
             return Ok(());
         };
         let Some((provider, model)) = flight.route() else {
-            return Err(held(None, None));
+            return Err(held(None));
         };
         let account = flight.account.as_ref();
         let head_key = account.map_or(&flight.session_ref, |account| &account.head_key);
@@ -1132,7 +1132,7 @@ impl Runner {
                     tracing::warn!(target: "runner", fork = %flight.fork_id, %mismatch,
                         "routing admitted a fork on another account, credential or tier than its head's; the fork is held");
                     relay.fork_release(&admitted.module, &admitted.admission_id, &flight.run_id);
-                    return Err(held(None, Some(mismatch)));
+                    return Err(held(Some(mismatch)));
                 }
                 // Kept with the ask, so a restart releases it.
                 let noted = (admitted.admission_id.clone(), admitted.module.clone());
@@ -1153,7 +1153,7 @@ impl Runner {
                 });
                 if written.is_err() {
                     relay.fork_release(&admitted.module, &admitted.admission_id, &flight.run_id);
-                    return Err(held(None, None));
+                    return Err(held(None));
                 }
                 if let Some(run) = flight.tool_run.get() {
                     if run.while_live(|| flight.admit(admitted)).is_none() {
@@ -1165,35 +1165,25 @@ impl Runner {
                 }
                 Ok(())
             }
-            crate::routing::ForkAdmission::Refused(code) if HELD_CODES.contains(&code.as_str()) => {
-                tracing::warn!(target: "runner", fork = %flight.fork_id, routing_code = %code,
-                    account = %account_id, "routing held the head's account from a fork");
-                Err(held(Some(&code), None))
-            }
-            crate::routing::ForkAdmission::Refused(code) => {
+            crate::routing::ForkAdmission::Refused(error) => {
+                let code = error["code"].as_str().unwrap_or_default();
                 tracing::warn!(target: "runner", fork = %flight.fork_id, routing_code = %code,
                     account = %account_id, "routing refused the head's account to a fork");
-                Err(blocked(&code))
-            }
-            crate::routing::ForkAdmission::ParentRefused(error) => {
-                let Some(code) = error["code"].as_str() else {
-                    return Err(held(None, None));
-                };
                 if !HELD_CODES.contains(&code) {
                     return Err(blocked(code));
                 }
                 let mut detail = error["detail"].as_object().cloned().unwrap_or_default();
                 detail.insert("routing_code".into(), json!(code));
-                Err(Refusal::new(
-                    errors::FORK_ACCOUNT_HELD,
-                    "routing can't supply the head's account for the fork now",
-                    Some(Value::Object(detail)),
-                ))
+                if let Some(seconds) = crate::routing::hold_seconds(&error, crate::now().0) {
+                    detail.insert("retry_after_s".into(), json!(seconds));
+                    detail.insert("retry_after_secs".into(), json!(seconds as f64));
+                }
+                Err(account_held(detail))
             }
             crate::routing::ForkAdmission::Unavailable(reason) => {
                 tracing::warn!(target: "runner", fork = %flight.fork_id, %reason,
                     "routing didn't answer a fork's account question; the fork is held");
-                Err(held(None, None))
+                Err(held(None))
             }
             crate::routing::ForkAdmission::NoRouter => Ok(()),
         }

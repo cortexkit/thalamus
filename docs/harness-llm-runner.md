@@ -1194,7 +1194,8 @@ there is one, and otherwise places the note according to the provider's message-
   `antigravity`) needs signing in again and sends nothing, and so does an admission whose
   answer named no method, since its kind can't be told. The run's error says the same to
   apps: a refused key, also a company gateway's, has `cause: "key_refused"` beside
-  `auth_required`, because the person has no sign-in to renew. The run's end then releases each
+  `auth_required`, and so has its `awaits.person`, because the person has no sign-in to
+  renew. The run's end then releases each
   of its admissions with `run_finished`. A run routing admitted nothing for sends nothing.
   A committed start survives module restart. The module treats a recovered admission as
   used, since it cannot know whether the request went out. If the run already ended, the
@@ -2960,7 +2961,7 @@ The codes are the contract's. The ones this runner gives most often:
 | `session_busy`, `session_not_held` | `session.export` while a run is active, or while something is still on its way to the session. |
 | `unknown_fork`, `fork_ended`, `fork_busy`, `ask_id_reuse` | A fork that isn't the caller's (or expired, or revoked), an ended fork, a question already in flight on the fork, or an `ask_id` reused with another question. |
 | `fork_base_unavailable` | The head stores no message yet; or the head has sent more requests since the prepare than are kept; or a head with no kept request stored a message after the prepare; or the head no longer holds the messages the base carried or the message it stored at the prepare. Prepare a new fork. |
-| `fork_account_held`, `fork_account_blocked` | Routing couldn't supply the head's account for a fork's question now (retryable), or refused it. |
+| `fork_account_held`, `fork_account_blocked` | Routing couldn't supply the head's account for a fork's question now (retryable), or refused it. Where routing says how long its hold lasts, `fork_account_held` has that time as `detail.retry_after_s` and `retry_after_secs`. |
 | `transient` | The host is unavailable, its transport failed, or the module can't start yet (the message says why); retrying may succeed. When the host's launch failed, `detail.host_error` names the host's own code, including one this runner doesn't know. `detail.cause` is `disk_full` when this computer has no room to store what the request needs. |
 | `host_unavailable` | The host can't start sessions until an operator fixes it: its configuration is invalid, its version or platform is unsupported, or its executable is missing. `detail.host_error` names the host's code (`host_configuration_invalid`, `host_version_unsupported`, `host_platform_unsupported`, `host_executable_missing`). Not retried. When a session's host is relaunched after a module restart and meets one of these faults, the runner stops retrying: it parks the session, recording why the relaunch failed, and the session's next send tries the relaunch again. |
 | `catalog_withdrawn` | The [model catalog](model-facts.md#trust) lets no turn start (llm-runner §14.8). Nothing was recorded, so the same `send_id` or `ask_id` can be used again. `detail.cause` is absent while the catalog is withdrawn; otherwise it is `trust_record_unreadable` (neither the trust file nor Model Catalog can tell), `model_list_refresh_failed` (a new catalog is trusted but couldn't be read yet) or, for a fork's question, `model_list_replaced` (the catalog changed since the base was prepared: prepare a new fork). |

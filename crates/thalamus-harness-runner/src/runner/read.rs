@@ -1291,12 +1291,19 @@ impl RunMeta {
         &self,
         now: u64,
     ) -> Option<cortexkit_role_llm_runner::awaits::RunAwaits> {
+        use cortexkit_role_llm_runner::awaits::AwaitCause;
         if self.state != "error" {
             return None;
         }
         // Anchor relative delays to the stored end, so polling and replay agree.
-        let mut wait = errors::ending_awaits(&self.run_error()?, self.ended_at?);
+        let error = self.run_error()?;
+        let mut wait = errors::ending_awaits(&error, self.ended_at?);
         wait.next_ms = wait.next_ms.filter(|&next| next > now);
+        if error.cause.as_deref() == Some(crate::routing::KEY_REFUSED) {
+            wait.person = wait
+                .person
+                .map(|person| person.with_cause(AwaitCause::KeyRefused));
+        }
         Some(wait)
     }
 

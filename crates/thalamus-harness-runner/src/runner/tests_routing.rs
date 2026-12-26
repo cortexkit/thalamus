@@ -1024,6 +1024,11 @@ async fn an_api_key_the_provider_refused_is_reported_as_credential_refused_once(
         error["cause"], "key_refused",
         "there is no sign-in to renew"
     );
+    let wait = ended.ending_awaits(crate::now().0).unwrap();
+    assert_eq!(
+        serde_json::to_value(wait).unwrap()["person"],
+        json!({"action": "sign_in", "cause": "key_refused"})
+    );
     let o = observed(&fake, 3).await;
     assert_eq!(
         kinds(&o),

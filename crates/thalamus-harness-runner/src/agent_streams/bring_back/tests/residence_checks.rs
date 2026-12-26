@@ -11,7 +11,8 @@ async fn the_released_restore_list_upgrades_with_its_waiting_row_intact() {
     std::fs::remove_file(rig.file("chat")).unwrap();
     rig.f.store.with_conn_fenced(|tx| {
         tx.execute_batch("DROP TABLE harness_runner_bring_back;
-            DELETE FROM cortexkit_schema_version WHERE namespace='thalamus_bring_back_held_files';")?;
+            DELETE FROM cortexkit_schema_version WHERE namespace IN
+                ('thalamus_bring_back_chosen_folder', 'thalamus_bring_back_held_files');")?;
         tx.execute_batch(include_str!("../../bring_back.sql"))?;
         tx.execute("INSERT INTO harness_runner_bring_back(session_ref,state,used_at_ms) VALUES (?1,'waiting',17)", [&key])?;
         Ok(())
@@ -22,6 +23,7 @@ async fn the_released_restore_list_upgrades_with_its_waiting_row_intact() {
     assert_eq!(row.state, WAITING);
     assert_eq!(row.used, 17);
     assert!(!row.held_files);
+    assert_eq!(row.chosen_folder, None);
     rig.residence(
         "chat",
         Ok(json!({"state":"elsewhere", "holder_name":"Example"})),

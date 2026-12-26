@@ -1168,6 +1168,15 @@ fn refusal_timing(detail: &Value, now_ms: u64) -> (Option<f64>, Option<u64>) {
     (retry_after_secs, resets_at_ms)
 }
 
+/// How long the hold lasts that routing's refusal `error` names, in whole seconds. A reset
+/// beside it isn't that time: it can be the provider's own.
+pub(crate) fn hold_seconds(error: &Value, now_ms: u64) -> Option<u64> {
+    let mut detail = error["detail"].as_object().cloned()?;
+    detail.retain(|name, _| name != "reset_at_ms" && name != "resets_at_ms");
+    let (seconds, _) = refusal_timing(&Value::Object(detail), now_ms);
+    seconds.map(|seconds| seconds.ceil() as u64)
+}
+
 /// What the relay last learned about the account side of one run: routing refused it an
 /// account, couldn't be asked, or the account it ran on reached its usage limit. Only the
 /// newest counts, and anything showing the run went on after it (a later account routing
@@ -4213,10 +4222,8 @@ pub struct ForkAdmitted {
 pub(crate) enum ForkAdmission {
     /// Routing admitted an account; the caller still compares it with the head's.
     Admitted(ForkAdmitted),
-    /// Routing refused, with its refusal code.
-    Refused(String),
-    /// A parent-linked request was refused; retain routing's reason and recheck time.
-    ParentRefused(Value),
+    /// Routing refused, with its refusal: the code, and what its `detail` says.
+    Refused(Value),
     /// Routing was asked but gave no usable answer: why.
     Unavailable(&'static str),
     /// No routing module chooses accounts here.
@@ -4348,11 +4355,8 @@ impl Relay {
             {
                 ForkAdmission::NoRouter
             }
-            Ok(Err(AccountForError::Refused(error))) if fork_of => {
-                ForkAdmission::ParentRefused(error)
-            }
             Ok(Err(AccountForError::Refused(error))) => match error["code"].as_str() {
-                Some(code) => ForkAdmission::Refused(code.to_owned()),
+                Some(_) => ForkAdmission::Refused(error),
                 None => ForkAdmission::Unavailable("unreachable"),
             },
             Ok(Err(AccountForError::NoRouter)) => ForkAdmission::NoRouter,
@@ -4362,12 +4366,11 @@ impl Relay {
         };
         let kind = match &answer {
             ForkAdmission::Admitted(_) => "admitted",
-            ForkAdmission::Refused(code) => code.as_str(),
-            ForkAdmission::ParentRefused(error) => error["code"].as_str().unwrap_or("refused"),
+            ForkAdmission::Refused(error) => error["code"].as_str().unwrap_or("refused"),
             ForkAdmission::Unavailable(reason) => reason,
             ForkAdmission::NoRouter => "no_router",
         };
-        if matches!(&answer, ForkAdmission::ParentRefused(error)
+        if matches!(&answer, ForkAdmission::Refused(error)
             if error["code"] == "invalid_request" && error["detail"]["field"] == "fork_of")
         {
             tracing::warn!(target: "routing", fork = request.fork_id,
