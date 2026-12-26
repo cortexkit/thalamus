@@ -522,6 +522,6 @@ pub(crate) fn prune(cursor: &mut Cursor) {
         .retain(|entry| entry.end > cloud || Some(entry.end) == base);
 }
 
-fn same_frame(bytes: &[u8], partial: &Partial) -> bool {
+pub(super) fn same_frame(bytes: &[u8], partial: &Partial) -> bool {
     bytes.len() as u64 == partial.len && hash::digest_hex(bytes) == partial.sha256
 }

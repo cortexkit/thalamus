@@ -34,6 +34,9 @@
 //!   and no more of them than the run has images: where Claude Code puts its notes. A
 //!   person's own text comes before the files it was sent with;
 //! - its path is under the session's own private folder, with no `.`, `..` or empty step.
+//!   The folder can be the one this chat had on another computer, before a move or before the
+//!   backup was taken into use here: `<data folder>/claude-code/sessions/<its name>`, whose
+//!   name is the chat's own everywhere.
 //!
 //! Everything else stays as Claude Code wrote it, including the same text typed by the
 //! person.
@@ -82,6 +85,8 @@ pub struct Notes {
     /// The folder as the host names it, and its canonical form when that differs, each
     /// without a trailing `/`. A note's path is taken in either form.
     folders: Vec<String>,
+    /// The folder's name, when it is where the host keeps its sessions' folders.
+    name: Option<String>,
     /// Whether the notes inside a `tool_result` block's content are taken out too
     /// ([`IN_TOOL_RESULTS_SINCE`]).
     in_tool_results: bool,
@@ -106,8 +111,12 @@ impl Notes {
                 }
             }
         }
+        let name = |at: Option<&Path>| at?.file_name()?.to_str().map(str::to_owned);
+        let hosted = name(folder.parent()).as_deref() == Some("sessions")
+            && name(folder.parent().and_then(Path::parent)).as_deref() == Some("claude-code");
         Self {
             folders,
+            name: name(Some(folder)).filter(|_| hosted),
             in_tool_results: false,
         }
     }
@@ -193,14 +202,34 @@ impl Notes {
 
     /// Whether `path` names something under the session's folder, step by plain step.
     fn private(&self, path: &str) -> bool {
-        self.folders.iter().any(|folder| {
-            path.strip_prefix(folder.as_str())
-                .and_then(|rest| rest.strip_prefix('/'))
-                .is_some_and(|rest| {
-                    !rest.chars().any(char::is_control)
-                        && rest.split('/').all(|step| !matches!(step, "" | "." | ".."))
-                })
-        })
+        self.elsewhere(path)
+            || self.folders.iter().any(|folder| {
+                path.strip_prefix(folder.as_str())
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    .is_some_and(|rest| {
+                        !rest.chars().any(char::is_control)
+                            && rest.split('/').all(|step| !matches!(step, "" | "." | ".."))
+                    })
+            })
+    }
+
+    /// Whether `path` names something under the folder that this session has, or had, on any
+    /// computer. Windows writes its paths with `\`.
+    fn elsewhere(&self, path: &str) -> bool {
+        let Some(name) = self.name.as_deref() else {
+            return false;
+        };
+        let steps: Vec<&str> = path.split(['/', '\\']).collect();
+        let absolute = steps[0].is_empty() || steps[0].ends_with(':');
+        let own = ["claude-code", "sessions", name];
+        let Some(at) = steps.windows(3).position(|three| three == own) else {
+            return false;
+        };
+        let below = &steps[at + 3..];
+        absolute
+            && !below.is_empty()
+            && !below.iter().any(|step| matches!(*step, "" | "." | ".."))
+            && !path.chars().any(char::is_control)
     }
 
     /// Take the notes out of `message`, a Messages API message read from Claude Code's

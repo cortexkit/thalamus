@@ -84,6 +84,13 @@ pub(in crate::runner) fn dispatched(tx: &mut store::Tx<'_>, key: &str) -> rusqli
     Ok(())
 }
 
+/// Whether any call's start waits here for its dispatch.
+pub(super) fn any_waits(state: &Value) -> bool {
+    state[PENDING]
+        .as_object()
+        .is_some_and(|pending| !pending.is_empty())
+}
+
 /// Commit an early start exactly once, also when the host ended it without a dispatch.
 pub(super) fn release(
     tx: &mut store::Tx<'_>,
