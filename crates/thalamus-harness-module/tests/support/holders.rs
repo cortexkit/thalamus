@@ -955,9 +955,14 @@ fn kill_at(label: &str, point: Option<&str>, victim: Victim) -> Left {
         if let Some(record) = &record {
             if record.host.is_some() {
                 let credentials = Credentials::of(Some(rig.secret.as_bytes()), record).unwrap();
-                if runtime()
-                    .block_on(client::describe(&credentials))
-                    .is_ok_and(|described| described.host_alive)
+                // The killed holder's port is free again. Whoever listens there next, such as
+                // another case's stand-in, waits for the caller to speak first, and so does
+                // this question.
+                let described = runtime().block_on(async {
+                    tokio::time::timeout(Duration::from_secs(5), client::describe(&credentials))
+                        .await
+                });
+                if described.is_ok_and(|answer| answer.is_ok_and(|described| described.host_alive))
                 {
                     break Left::Adoptable;
                 }

@@ -84,6 +84,16 @@ fn test_image() -> std::io::Result<std::path::PathBuf> {
                 .ok_or("no workspace root")?
                 .to_path_buf();
             let mut build = std::process::Command::new(cargo);
+            // Cargo tells a test about its own package in these variables, and `ring` is built
+            // anew, with everything that uses it, whenever one of them is different. The next
+            // Cargo run would build it all a third time.
+            for (name, _) in std::env::vars_os() {
+                if let Some(name) = name.to_str() {
+                    if name.starts_with("CARGO_PKG_") || name.starts_with("CARGO_MANIFEST_") {
+                        build.env_remove(name);
+                    }
+                }
+            }
             build.args([
                 "build",
                 "-p",
