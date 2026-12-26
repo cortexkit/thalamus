@@ -1,0 +1,207 @@
+{
+  "delivered": {
+    "delivered": {
+      "as": "turn",
+      "ref": "run_1e0cf4770ac6c74f13c8f365"
+    },
+    "run_id": "run_1e0cf4770ac6c74f13c8f365",
+    "state": "finished"
+  },
+  "expired": {
+    "state": "expired"
+  },
+  "limit": {
+    "head": {
+      "first_ordinal": 1,
+      "head": {
+        "session": "00e01c18b76c0892",
+        "sub_index": 0,
+        "wal_seq": 4
+      },
+      "history_version": 0,
+      "incarnation": "inc_e5eae24ec0ec488780d5bd59f100e896",
+      "input": {
+        "attachments": "unknown"
+      },
+      "last_ordinal": 2,
+      "last_run_state": {
+        "run_id": "run_3e23cafd5945de8e60b80dbb",
+        "state": "completed"
+      },
+      "model": {
+        "model": "model-a",
+        "provider": "anthropic"
+      },
+      "retention_policy": {
+        "archive_after_days": 0,
+        "backup": false,
+        "keep": "forever",
+        "request_dumps": false
+      },
+      "retention_state": {
+        "source": "runner"
+      },
+      "sender": {
+        "interrupt": true,
+        "modes": [
+          "tool_result",
+          "turn_system_cleared",
+          "steer",
+          "idle_start"
+        ],
+        "owner": true
+      },
+      "service_tier": "standard",
+      "updated_at": 1000000,
+      "usage": {
+        "by_model": [
+          {
+            "model": "",
+            "provider": "",
+            "steps": 1,
+            "unreported_steps": 1
+          }
+        ],
+        "since": "run_3e23cafd5945de8e60b80dbb",
+        "steps": 1,
+        "unreported_steps": 1
+      },
+      "waiting_send": {
+        "awaits": {
+          "next_ms": 2000000,
+          "party": "runner",
+          "reason": "account_limit",
+          "since_ms": 1000000
+        },
+        "send_id": "second",
+        "since_ms": 1000000
+      }
+    },
+    "send": {
+      "run_id": "run_1e0cf4770ac6c74f13c8f365",
+      "send_awaits": {
+        "next_ms": 2000000,
+        "party": "runner",
+        "reason": "account_limit",
+        "since_ms": 1000000
+      },
+      "state": "pending",
+      "submission_id": "[\"prefrontal-core\",\"second\"]"
+    },
+    "status": {
+      "run_id": "run_1e0cf4770ac6c74f13c8f365",
+      "send_awaits": {
+        "next_ms": 2000000,
+        "party": "runner",
+        "reason": "account_limit",
+        "since_ms": 1000000
+      },
+      "state": "pending",
+      "submission_id": "[\"prefrontal-core\",\"second\"]"
+    }
+  },
+  "model_removed": {
+    "reason": "start_refused",
+    "run_id": "run_1e0cf4770ac6c74f13c8f365",
+    "state": "not_delivered"
+  },
+  "sign_in": {
+    "head": {
+      "first_ordinal": 1,
+      "head": {
+        "session": "00e01c18b76c0892",
+        "sub_index": 0,
+        "wal_seq": 4
+      },
+      "history_version": 0,
+      "incarnation": "inc_e5eae24ec0ec488780d5bd59f100e896",
+      "input": {
+        "attachments": "unknown"
+      },
+      "last_ordinal": 2,
+      "last_run_state": {
+        "run_id": "run_3e23cafd5945de8e60b80dbb",
+        "state": "completed"
+      },
+      "model": {
+        "model": "model-a",
+        "provider": "anthropic"
+      },
+      "retention_policy": {
+        "archive_after_days": 0,
+        "backup": false,
+        "keep": "forever",
+        "request_dumps": false
+      },
+      "retention_state": {
+        "source": "runner"
+      },
+      "sender": {
+        "interrupt": true,
+        "modes": [
+          "tool_result",
+          "turn_system_cleared",
+          "steer",
+          "idle_start"
+        ],
+        "owner": true
+      },
+      "service_tier": "standard",
+      "updated_at": 1000000,
+      "usage": {
+        "by_model": [
+          {
+            "model": "",
+            "provider": "",
+            "steps": 1,
+            "unreported_steps": 1
+          }
+        ],
+        "since": "run_3e23cafd5945de8e60b80dbb",
+        "steps": 1,
+        "unreported_steps": 1
+      },
+      "waiting_send": {
+        "awaits": {
+          "party": "person",
+          "person": {
+            "action": "sign_in",
+            "on": "person@example.invalid"
+          },
+          "reason": "auth_required",
+          "since_ms": 1000000
+        },
+        "send_id": "second",
+        "since_ms": 1000000
+      }
+    },
+    "send": {
+      "run_id": "run_1e0cf4770ac6c74f13c8f365",
+      "send_awaits": {
+        "party": "person",
+        "person": {
+          "action": "sign_in",
+          "on": "person@example.invalid"
+        },
+        "reason": "auth_required",
+        "since_ms": 1000000
+      },
+      "state": "pending",
+      "submission_id": "[\"prefrontal-core\",\"second\"]"
+    },
+    "status": {
+      "run_id": "run_1e0cf4770ac6c74f13c8f365",
+      "send_awaits": {
+        "party": "person",
+        "person": {
+          "action": "sign_in",
+          "on": "person@example.invalid"
+        },
+        "reason": "auth_required",
+        "since_ms": 1000000
+      },
+      "state": "pending",
+      "submission_id": "[\"prefrontal-core\",\"second\"]"
+    }
+  }
+}

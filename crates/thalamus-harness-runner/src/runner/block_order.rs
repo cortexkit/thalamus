@@ -478,7 +478,7 @@ pub(super) type OrderRow = (String, String);
 /// the body as stored now. Reads, the attach and reset snapshots and `tool_started` all
 /// use this one resolver, so they never disagree. `None` serves no orders: the message
 /// could not be given orders that agree with what was announced. The flag is set when
-/// the row didn't describe this body.
+/// the row's parts aren't this body's.
 pub(super) fn resolve(row: Option<&OrderRow>, parts: &Stored) -> (Option<Vec<u32>>, bool) {
     let Some((orders, recorded)) = row else {
         // A message without a seal has no announced orders to serve.
@@ -495,11 +495,12 @@ pub(super) fn resolve(row: Option<&OrderRow>, parts: &Stored) -> (Option<Vec<u32
                     false,
                 );
             }
-            // An older build edited the body without keeping the row up to date.
-            let (orders, _) = match_signature(&prior, &current);
+            // The body changed after the row was written. Changed words alone cost no part its
+            // order, so they aren't worth a warning at every read.
+            let (orders, mismatch) = match_signature(&prior, &current);
             (
                 (current.is_empty() || !orders.is_empty()).then_some(orders),
-                true,
+                mismatch,
             )
         }
         Row::Unordered(prior) => (None, prior != current),
@@ -737,5 +738,37 @@ impl Runner {
         } else {
             Vec::new()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(key: &str, words: &str) -> (String, Block) {
+        let block = Block {
+            kind: block_kinds::TEXT,
+            call: None,
+            name: None,
+            delta_part: None,
+            words: Some(words.to_owned()),
+        };
+        (key.to_owned(), block)
+    }
+
+    /// Words that a program adds to a finished reply cost no part its order, and every read of
+    /// the chat would warn about them again. A part that no order was recorded for is worth it.
+    #[test]
+    fn only_a_part_without_an_order_is_worth_a_warning() {
+        let written = vec![text("a", "first"), text("b", "second")];
+        let row = (
+            "[2,5]".to_owned(),
+            serde_json::to_string(&signature(&written)).unwrap(),
+        );
+        assert_eq!(resolve(Some(&row), &written), (Some(vec![2, 5]), false));
+        let longer = vec![text("a", "first"), text("b", "second\n")];
+        assert_eq!(resolve(Some(&row), &longer), (Some(vec![2, 5]), false));
+        let more = vec![text("a", "first"), text("b", "second"), text("c", "third")];
+        assert!(resolve(Some(&row), &more).1);
     }
 }

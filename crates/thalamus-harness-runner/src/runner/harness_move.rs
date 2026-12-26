@@ -410,6 +410,14 @@ impl<'a, W: Write> Destination<'a, W> {
         }
     }
 
+    /// Whether a session of this runner goes on with the chat, and so serves its calls.
+    fn keeps_calls(&self) -> bool {
+        match self {
+            Self::OpenCode(transcript) => !transcript.is_for_broca(),
+            Self::Claude(..) | Self::Antigravity(_) | Self::Pi(_) => true,
+        }
+    }
+
     fn finish(self, numbers: Numbers) -> Result<Finished, Refusal> {
         match self {
             Self::Claude(mut mapping, mut transcript) => {
@@ -736,7 +744,7 @@ impl Runner {
         }
     }
 
-    pub(super) fn move_root(&self) -> Result<&std::path::Path, Refusal> {
+    pub(crate) fn move_root(&self) -> Result<&std::path::Path, Refusal> {
         self.harness_move_root
             .get()
             .map(PathBuf::as_path)
@@ -1978,6 +1986,12 @@ impl Runner {
     ) -> Result<Finished, Refusal> {
         let forward = head.session.harness == OPENCODE2;
         let carry_cuts = destination.carries_cuts();
+        // After a border the facts of the calls go along beside their messages.
+        let keeps_calls = border.is_none() && destination.keeps_calls();
+        // A body without an id of its own holds the message apart from what stands beside it.
+        let bare = super::store::entry_codec::for_session(&head.session)
+            .map_err(|_| unavailable("the source's harness has no entry codec"))?
+            .ids_from_index();
         let parked = (!forward && (head.session.host.is_none() || head.session.content.is_some()))
             .then(|| ParkedJournal::open(reference, &head.session, &self.store.content))
             .transpose()?;
@@ -2078,7 +2092,7 @@ impl Runner {
                 next = entry.ordinal + 1;
                 let body = body.map(Arc::new);
                 let source = mapping::Source {
-                    mid: entry.mid,
+                    mid: entry.mid.clone(),
                     ordinal: line.mapped(entry.ordinal),
                 };
                 if let Some(detail) = destination.detail() {
@@ -2091,6 +2105,14 @@ impl Runner {
                         detail.source(ordinal, body.clone())?;
                     }
                     detail.moved.push(source.mid.clone());
+                }
+                if let Some(body) = body.as_deref().filter(|_| keeps_calls) {
+                    let message = if bare { &body["message"] } else { body };
+                    let calls = self.served_calls(reference, &head.session, &entry, message)?;
+                    destination
+                        .spool()
+                        .keep_calls(&source.mid, &calls)
+                        .map_err(unavailable)?;
                 }
                 let suffixes = rides.remove(&source.mid).unwrap_or_default();
                 let cuts = bound.remove(&source.mid).unwrap_or_default();
@@ -2137,15 +2159,22 @@ impl Runner {
 
     /// Put the source's display facts of what moves into the translation's spool. A move after a
     /// border has them from [`Self::told_sources`] and takes only the sends here, which the
-    /// runner reads itself.
+    /// runner reads itself. Without a border the runs of the messages go along too.
     fn collect_facts(&self, reference: &str, head: &Head, list: &MoveList) -> Result<(), Refusal> {
         let methods = super::reply_method::enabled(&head.session.harness);
+        // A rolled-back snapshot writer rejects unknown imported display kinds.
+        let turn_end_stamps = self.serves_turn_end_stamps();
         self.store
             .read(reference, |tx| match &list.detail {
                 Some(detail) => list
                     .messages
                     .collect_sends_of(tx.tx, reference, &detail.moved),
-                None => list.messages.collect_facts(tx.tx, reference, methods),
+                None => {
+                    list.messages
+                        .collect_facts(tx.tx, reference, methods, turn_end_stamps)?;
+                    list.messages
+                        .collect_runs(tx.tx, reference, &head.session.lineage)
+                }
             })
             .map_err(Into::into)
     }
@@ -2226,7 +2255,7 @@ impl Runner {
             None => {
                 let provider = provider.map(|item| item.provider.as_str());
                 let sources = std::mem::take(&mut detail.told);
-                (sources, self.compact_for(provider).await)
+                (sources, self.compact_for(provider).await?)
             }
         };
         let rows = detail.finish(
@@ -2259,11 +2288,7 @@ impl Runner {
             .preserved_reasoning(&setup.model.provider, &setup.model.model)
             .await;
         let context = move_list::MoveContext {
-            session: read::SessionRef::new(
-                crate::runner_module(target.direction.target()),
-                target.direction.target(),
-                route_name,
-            ),
+            session: read::SessionRef::new(crate::MODULE_ID, target.direction.target(), route_name),
             source_harness: source.harness.to_owned(),
             source_session: source.session.to_owned(),
             // A list without one is only compared, never served.
@@ -2339,7 +2364,7 @@ impl Runner {
                     .collect::<Result<_, _>>()?
             }
             Direction::ToPi => {
-                let native = self.move_hosts.pi_header(path);
+                let native = self.move_hosts.pi_header(path).map_err(unavailable)?;
                 let native = native.as_ref().and_then(|header| header["id"].as_str());
                 let native =
                     native.ok_or_else(|| unavailable("the staged journal has no header"))?;
@@ -2473,6 +2498,11 @@ impl Runner {
             Some(_) => spool.beside().map_err(unavailable)?,
             None => Vec::new(),
         };
+        // After a border each message's run stands beside it already.
+        let runs = match &ready.after_border {
+            Some(_) => Vec::new(),
+            None => spool.runs().map_err(unavailable)?,
+        };
         let newest = &ready.tail;
         self.store
             .cuts
@@ -2499,6 +2529,7 @@ impl Runner {
                         numbers: ready.numbers,
                         border: ready.after_border.clone(),
                         messages: &messages,
+                        runs: &runs,
                     },
                 )
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;

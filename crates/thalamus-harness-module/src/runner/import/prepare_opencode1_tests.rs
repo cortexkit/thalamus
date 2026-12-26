@@ -1,4 +1,4 @@
-//! Preparation of chats from a store that only OpenCode 1 has opened. A stand-in converts the
+//! Preparation of chats that are read from OpenCode 1's tables. A stand-in converts the
 //! copy, so these tests cover everything around OpenCode: the copy's life, the calls while a
 //! conversion runs, the line, and every way a conversion can end.
 
@@ -305,6 +305,19 @@ async fn an_opencode_1_chat_is_answered_running_until_it_is_ready_and_then_insta
 
 fn request_of_install(native: &str) -> Install {
     super::request("opencode2", native, "install")
+}
+
+#[tokio::test(start_paused = true)]
+async fn import_install_opencode1_reimports_the_same_converted_messages() {
+    let mut rig = Rig::opencode_1();
+    let mut first_call = request_of_install(CHAT);
+    first_call.prepare_id = Some(rig.ready(CHAT).await);
+    let first = rig
+        .serve(serde_json::from_value(serde_json::to_value(&first_call).unwrap()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(rig.brought().len(), 4);
+    rig.assert_opencode_reimport(CHAT, &first_call, first).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -637,4 +650,97 @@ async fn a_store_without_the_old_tables_keeps_its_compactions() {
         assert_eq!(posted["messages"][0]["type"], "compaction");
         assert_eq!(posted["messages"][0]["summary"], store::PLUGIN_SUMMARY);
     }
+}
+
+const NEW: &str = "ses_new";
+
+impl Rig {
+    /// The store of [`Self::opencode_1`] after the person opened OpenCode 2 once, went on with
+    /// one chat in OpenCode 1 and started another there.
+    fn went_back_to_1() -> (Self, Connection) {
+        let rig = Self::opencode_1();
+        let conn = Connection::open(&rig.location).unwrap();
+        store::open_opencode_2(&conn);
+        store::go_on(&conn, CHAT, 20_000);
+        store::chat(&conn, NEW, "Title", "1.19.6", 20_000);
+        store::turns(&conn, NEW, 1);
+        (rig, conn)
+    }
+
+    /// The ids of the messages that the last install brought.
+    fn brought(&self) -> Vec<String> {
+        let posted = self.hosts.posted.lock().unwrap();
+        let posted: Value = serde_json::from_str(posted.last().unwrap()).unwrap();
+        let rows = posted["messages"].as_array().unwrap().iter();
+        rows.map(|row| row["id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    async fn install_prepared(&self, native: &str) -> Reply {
+        let mut install = request_of_install(native);
+        install.prepare_id = Some(self.ready(native).await);
+        self.serve(install).await
+    }
+}
+
+/// One store has chats of every kind, and each is read from where its newest state is.
+#[tokio::test(start_paused = true)]
+async fn each_chat_of_a_converted_store_comes_with_its_newest_state() {
+    let turn =
+        |chat: &str, turn: usize| ["a", "b"].map(|end| format!("msg_{chat}_{turn:06}_{end}"));
+    for (native, by_converter, messages) in [
+        (
+            CHAT,
+            true,
+            [
+                turn(CHAT, 0),
+                turn(CHAT, 1),
+                [20_000, 20_005].map(|at| format!("msg_{CHAT}_later_{at}")),
+            ]
+            .concat(),
+        ),
+        (NEW, true, turn(NEW, 0).to_vec()),
+        (OTHER, false, [turn(OTHER, 0), turn(OTHER, 1)].concat()),
+    ] {
+        let (rig, _conn) = Rig::went_back_to_1();
+        rig.install_prepared(native).await.unwrap();
+        assert_eq!(rig.brought(), messages);
+        let seen = rig.converter().seen.lock().unwrap().clone();
+        let expected: &[[&str; 1]] = if by_converter { &[[native]] } else { &[] };
+        assert_eq!(seen, expected, "{native}");
+    }
+}
+
+/// The chat has one id in both programs, so it is one chat, whichever state it came with.
+#[tokio::test(start_paused = true)]
+async fn a_chat_that_came_from_one_program_does_not_come_again_from_the_other() {
+    let (rig, conn) = Rig::went_back_to_1();
+    rig.install_prepared(CHAT).await.unwrap();
+    let again = |key: &str| {
+        let mut request = serde_json::to_value(prepare_of(CHAT)).unwrap();
+        request["request_key"] = json!(key);
+        rig.serve_prepare(serde_json::from_value(request).unwrap(), || {})
+    };
+    assert_eq!(again("from 1").await.unwrap_err().code, "already_installed");
+    store::go_on_in_2(&conn, CHAT, 30_000);
+    let page = serde_json::to_value(list(&rig.location, None, None, 5)).unwrap();
+    assert_eq!(page["sessions"][0]["session"], CHAT);
+    assert!(page["sessions"][0].get("read_from").is_none(), "{page}");
+    assert_eq!(again("from 2").await.unwrap_err().code, "already_installed");
+}
+
+/// OpenCode 2's tables don't change by it, so its state alone would look sound.
+#[tokio::test(start_paused = true)]
+async fn a_chat_that_goes_on_in_opencode_1_while_it_is_read_is_prepared_again_from_there() {
+    let (rig, conn) = Rig::went_back_to_1();
+    let refusal = rig
+        .serve_prepare(prepare_of(OTHER), move || {
+            store::go_on(&conn, OTHER, 21_000);
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "source_changed");
+    rig.assert_no_trace(OTHER);
+    rig.install_prepared(OTHER).await.unwrap();
+    assert_eq!(rig.brought().len(), 6);
 }

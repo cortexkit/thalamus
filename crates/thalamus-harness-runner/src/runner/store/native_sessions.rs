@@ -95,9 +95,7 @@ impl Store {
                 .unwrap_or_else(|p| p.into_inner())
                 .update(reference, None);
         }
-        if let Some(facts) = self.session_record_commit(BTreeSet::from([reference.to_owned()])) {
-            facts.publish();
-        }
+        self.forget_session_facts(reference);
     }
 
     pub(crate) fn live_native_session(&self, harness: &str, native: &str) -> Option<String> {
@@ -121,7 +119,7 @@ impl Store {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .in_folder(harness, project_root);
-        if self.cuts.gate.has_freezes() {
+        if self.cuts.gate.has_closed() {
             return visible
                 .into_iter()
                 .filter(|reference| !self.cuts.gate.closed(reference))
@@ -240,5 +238,41 @@ mod tests {
             f.runner.store.live_native_session("pi", "moved-native"),
             None
         );
+    }
+
+    /// A move replaces a chat's records without this module's own writes. What the module kept
+    /// in memory of the earlier copy must not answer for the arrived one.
+    #[tokio::test]
+    async fn a_chat_whose_records_were_replaced_is_read_anew() {
+        let f = fixture();
+        let reference = owner().session_ref().unwrap();
+        let hello = json!({"prompt":"hello","send_id":"index"});
+        f.call(&owner(), "session.send", hello).await.unwrap();
+        let store = &f.runner.store;
+        let record = f.runner.session(&reference).unwrap().unwrap();
+        let (harness, old) = (record.harness, record.host.unwrap().id.0);
+        let activity = || {
+            store
+                .sweep_facts(&reference, |_, facts| {
+                    Ok(facts.map(|facts| facts.last_activity))
+                })
+                .unwrap()
+        };
+        assert!(activity().is_some_and(|at| at != 7));
+        store
+            .db
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE harness_runner_session
+                     SET record=json_set(record,'$.host.id','arrived-native','$.last_activity',7)
+                     WHERE session_ref=?1",
+                    [&reference],
+                )
+            })
+            .unwrap();
+        // Without this the next read panics: in tests, the cache compares itself with the store.
+        f.runner.forget_chat(&reference, true);
+        assert_eq!(activity(), Some(7));
+        assert_eq!(store.live_native_session(&harness, &old), None);
     }
 }

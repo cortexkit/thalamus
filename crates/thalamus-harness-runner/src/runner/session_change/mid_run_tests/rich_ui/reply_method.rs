@@ -194,3 +194,80 @@ async fn reply_method_mid_run_change_and_clear_at_the_cursor_without_rewriting_r
         &f.call(&owner(), "session.head", json!({})).await.unwrap(),
     );
 }
+
+#[tokio::test]
+async fn turn_end_stamp_mid_run_changes_the_next_step_and_head() {
+    use crate::runner::tests_turn_end_stamp::sample;
+
+    let mut f = fixture();
+    f.runner.set_turn_end_stamps(true);
+    f.host.held.store(true, Ordering::SeqCst);
+    let mut first = method_plan(worker_plan(), Some("say"));
+    first["turn_end_word"] = json!("sent");
+    let run = active(&f, first).await;
+    f.provider.texts.lock().unwrap().insert(
+        "prefrontal-core".into(),
+        "The next step answers in text.".into(),
+    );
+    let pending = method_plan(without_bash(), Some("text"));
+    refresh(&f, pending, rungs::ON_HISTORY_REBUILD).await;
+    let before = f.call(&owner(), "session.head", json!({})).await.unwrap();
+    assert_eq!(
+        before["plan_reply"],
+        json!({"reply_method":"say","turn_end_word":"sent"})
+    );
+    assert_eq!(apply(&f, &run, STEP).await.unwrap().generation, 1);
+    let after = f.call(&owner(), "session.head", json!({})).await.unwrap();
+    assert_eq!(
+        after["plan_reply"],
+        json!({"reply_method":"text","turn_end_word":null})
+    );
+    for member in ["history_version", "updated_at"] {
+        assert!(before.get(member).is_some());
+        assert_eq!(before[member], after[member], "{member}");
+    }
+    f.restart();
+    f.runner.set_turn_end_stamps(true);
+    f.runner.background_recovery().await;
+    step(&f, &run, SECOND).await;
+    f.host
+        .answer(&f.host.only(), "Final words after the apply.");
+    f.observe(&run.reference).await;
+
+    let page = f
+        .call(
+            &owner(),
+            "session.read",
+            json!({"include_turn_end_word":true}),
+        )
+        .await
+        .unwrap();
+    let rows = page["messages"].as_array().unwrap();
+    let word = |mid| {
+        rows.iter()
+            .find(|row| row["mid"] == mid)
+            .unwrap()
+            .get("turn_end_word")
+    };
+    assert_eq!(word(STEP), Some(&json!("sent")));
+    assert_eq!(word(SECOND), Some(&Value::Null));
+    let frames = replay(&f).await;
+    let changes: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame["event"]["type"] == "turn_end_word_changed")
+        .collect();
+    assert_eq!(changes.len(), 1, "{frames:#?}");
+    let changed = &changes[0]["event"];
+    assert_eq!(changed.get("turn_end_word"), Some(&Value::Null));
+    cortexkit_role_llm_runner::live::LiveEvent::decode_strict(changed).unwrap();
+    sample(
+        "mid-run.json",
+        &json!({"head_before":before,"head_after":after,"read":page,"word_changed":changed}),
+    );
+
+    f.runner.set_turn_end_stamps(false);
+    assert!(!replay(&f)
+        .await
+        .iter()
+        .any(|frame| frame["event"]["type"] == "turn_end_word_changed"));
+}

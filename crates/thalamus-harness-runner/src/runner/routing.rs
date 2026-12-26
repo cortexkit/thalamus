@@ -42,7 +42,7 @@ pub struct LimitedRequest<'a> {
     pub main: Option<(&'a str, &'a str)>,
 }
 
-fn stopped(stop: super::spend_check::Stop) -> crate::routing::Selection {
+pub(crate) fn stopped(stop: super::spend_check::Stop) -> crate::routing::Selection {
     let mut selection = crate::routing::Selection::of(Admission::NoRun);
     selection.spend_stop = Some(stop.refusal());
     selection
@@ -106,6 +106,18 @@ impl Runner {
     /// reads as null, and the plugin sends on an account
     /// of its own choosing.
     pub async fn route_account_reply(&self, session: &str, value: &Value) -> Value {
+        self.try_route_account_reply(session, value)
+            .await
+            .unwrap_or_else(|error| json!({"error": error}))
+    }
+
+    /// Like [`Self::route_account_reply`], but a billing report that wasn't stored
+    /// returns an error so the host can withhold acknowledgement.
+    pub async fn try_route_account_reply(
+        &self,
+        session: &str,
+        value: &Value,
+    ) -> Result<Value, &'static str> {
         if value["op"] == "unused" {
             let relay = self
                 .store
@@ -116,7 +128,7 @@ impl Runner {
             if let (Some(relay), Some(ask)) = (relay, value["ask"].as_str()) {
                 relay.unused(session, ask);
             }
-            return json!({});
+            return Ok(json!({}));
         }
         // The auth plugin's turn-note reports come through the same accessor, but belong
         // to the runner (`turn_notes`), whether or not routing is reachable. So do its
@@ -124,10 +136,10 @@ impl Runner {
         // billing reports, which become payer rows (`runner::store::payer_queue`).
         if value["op"] == "report"
             && (self.take_cache_report(session, &value["report"])
-                || self.take_billing_report(session, &value["report"])
+                || self.take_billing_report_for_run(session, &value["report"], None)?
                 || self.take_turn_note_report(session, &value["report"]).await)
         {
-            return json!({"choice": null});
+            return Ok(json!({"choice": null}));
         }
         let choice = match value["op"].as_str() {
             Some("account_for") => {
@@ -239,7 +251,7 @@ impl Runner {
                     }
                     reply["ask"] = json!(ask);
                 }
-                return reply;
+                return Ok(reply);
             }
             Some("report") => {
                 let relay = self
@@ -257,7 +269,7 @@ impl Runner {
             }
             _ => Value::Null,
         };
-        json!({"choice": choice})
+        Ok(json!({"choice": choice}))
     }
 
     /// The module's own gateway saw the provider refuse a request of `session`, sent on an
@@ -339,7 +351,9 @@ impl Runner {
 
     /// Routing's answer for one model request of `session` on `provider` and `model`,
     /// for the session's active run. Only `NoRouter` (no relay, or routing chooses no
-    /// accounts here) and `NoRun` (no active run) leave the account to the host.
+    /// accounts here) and `NoRun` (no active run) leave the account to the host. A step of
+    /// the conversation itself whose plugin can wait doesn't get `NoRun`: its run can only be
+    /// unknown for a moment ([`Relay::asked_without_run`](crate::routing::Relay)).
     /// `request_id` is the plugin's id for the request, which a retry repeats: routing is
     /// asked under an admission id made from it ([`crate::routing::admission_id`]).
     /// `withholds` says whether the caller sends nothing when the answer gives it no
@@ -659,8 +673,17 @@ impl Runner {
             return Selection::of(Admission::NoRouter);
         }
         let run = match self.admitted_run(session) {
+            Ok(Some(run)) if run.is_plan_paused() => {
+                return stopped(super::plan_pause::PlanPause::stop_request())
+            }
             Ok(Some(run)) => run,
-            Ok(None) => return Selection::of(Admission::NoRun),
+            Ok(None) => {
+                let main = spend_ask == SpendAsk::Main && waits_for_selection;
+                return match relay {
+                    Some(relay) if main => relay.asked_without_run(session, crate::now().0),
+                    _ => Selection::of(Admission::NoRun),
+                };
+            }
             Err(error) => {
                 tracing::warn!(target: "routing", session_ref = session, %error, "account_for could not read the session's runs");
                 return unreadable();
@@ -700,6 +723,7 @@ impl Runner {
         let Some(relay) = relay else {
             return Selection::of(Admission::NoRouter);
         };
+        relay.run_known(session);
         if provider.is_empty() || model.is_empty() {
             return Selection::of(Admission::Refused("invalid_request".into()));
         }
@@ -725,8 +749,8 @@ impl Runner {
         // plugin's own business and keeps the plugin's name.
         let requested_provider = provider;
         // An auth stream can ask for the run's model without identifying its request as
-        // a main step for budget checks. Recognize its OpenAI account question either way.
-        let requested_tier = if provider == "openai"
+        // a main step for budget checks. Recognize its account question either way.
+        let requested_tier = if super::service_tier::has_levels(provider)
             && run.model.as_ref().is_none_or(|route| route.model == model)
         {
             run.requested_tier
@@ -796,6 +820,7 @@ impl Runner {
                         run.scope.as_ref(),
                         Some(fence),
                         continuation,
+                        run.refuses_limit,
                         deadline,
                         || self.now(),
                     )
@@ -845,6 +870,8 @@ impl Runner {
                             run.scope.as_ref(),
                             Some(fence),
                             requested_tier,
+                            run.refuses_limit,
+                            None,
                             deadline,
                             || self.now(),
                         )
@@ -873,7 +900,7 @@ impl Runner {
                 &run.run_id,
                 || ask(tokio::time::Instant::now() + crate::routing::TIMEOUT),
                 abort,
-                || matches!(self.admitted_run(session), Ok(Some(current)) if current.run_id == run.run_id && !current.cancel_requested),
+                || matches!(self.admitted_run(session), Ok(Some(current)) if current.run_id == run.run_id && !current.cancel_requested && !current.is_plan_paused()),
                 holds_account,
                 || self.now(),
             ).await
@@ -969,8 +996,12 @@ impl Runner {
         // pinned, or offer it to a host whose run has ended.
         match self
             .store
-            .snapshot(session, |tx| tx.run::<RunRecord>(&run.run_id))
+            .snapshot(session, |tx| tx.run_state::<RunRecord>(&run.run_id))
         {
+            Ok(Some(current)) if current.is_plan_paused() => {
+                relay.run_finished(session, &run.run_id);
+                stopped(super::plan_pause::PlanPause::stop_request())
+            }
             Ok(Some(current)) if !current.terminal() => {
                 relay.record_question(session, &run.run_id, report_request_id, &selection);
                 selection
@@ -1031,7 +1062,7 @@ impl Runner {
                     plugin_request_id: request_id.map(str::to_owned),
                     denial,
                 });
-                self.record_spend_pause_in(tx, &mut current, pause)
+                self.record_spend_denial_in(tx, &mut current, pause)
             })
         } else {
             self.store.snapshot(session, |tx| {
@@ -1082,15 +1113,14 @@ impl Runner {
                 plan.as_deref(),
             )
         });
-        let hint = match kept {
-            Ok(Some(_)) => None,
+        let (hint, extras) = match kept {
+            Ok(Some(_)) => (None, None),
             Ok(None) => {
-                relay
-                    .warm_hint_until(
-                        crate::routing::warm_credential(session, warm_credential),
-                        deadline,
-                    )
-                    .await
+                let warm = crate::routing::warm_credential(session, warm_credential);
+                let hint = relay.warm_hint_until(warm, deadline).await;
+                let extras =
+                    relay.extras_until(head_scope, requested_tier, run.refuses_limit, deadline);
+                (hint, Some(extras.await))
             }
             Err(_) => return crate::routing::Selection::of(Admission::Unavailable("store")),
         };
@@ -1104,19 +1134,21 @@ impl Runner {
                 return Ok((
                     kept["attempt"].as_u64().unwrap_or(0) as u32,
                     kept["warm_credential"].as_str().map(str::to_owned),
+                    // None in a record of a build that didn't keep them.
+                    serde_json::from_value(kept["extras"].clone()).ok(),
                 ));
             }
             tx.keep_request_answer(
                 ADMISSION_ATTEMPT,
                 request_id,
-                &json!({"attempt": 0, "warm_credential": hint}),
+                &json!({"attempt": 0, "warm_credential": hint, "extras": extras}),
                 epoch.as_deref(),
                 plan.as_deref(),
                 crate::now().0,
             )?;
-            Ok((0, hint))
+            Ok((0, hint, extras))
         });
-        let Ok((mut attempt, hint)) = question else {
+        let Ok((mut attempt, hint, extras)) = question else {
             return crate::routing::Selection::of(Admission::Unavailable("store"));
         };
         let mut asked = 0;
@@ -1136,6 +1168,8 @@ impl Runner {
                     run.scope.as_ref(),
                     Some(fence),
                     requested_tier,
+                    run.refuses_limit,
+                    extras,
                     deadline,
                     || self.now(),
                 )
@@ -1147,25 +1181,20 @@ impl Runner {
                 return selection;
             }
             attempt += 1;
-            if !self.keep_admission_attempt(session, request_id, attempt, hint.as_deref()) {
+            let kept = json!({"attempt": attempt, "warm_credential": hint, "extras": extras});
+            if !self.keep_admission_attempt(session, request_id, &kept) {
                 return crate::routing::Selection::of(Admission::Unavailable("store"));
             }
         }
     }
 
-    fn keep_admission_attempt(
-        &self,
-        session: &str,
-        request_id: &str,
-        attempt: u32,
-        hint: Option<&str>,
-    ) -> bool {
+    fn keep_admission_attempt(&self, session: &str, request_id: &str, question: &Value) -> bool {
         let (epoch, plan) = self.answer_scope(session);
         if let Err(error) = self.store.write(session, |tx| {
             tx.keep_request_answer(
                 ADMISSION_ATTEMPT,
                 request_id,
-                &json!({"attempt": attempt, "warm_credential": hint}),
+                question,
                 epoch.as_deref(),
                 plan.as_deref(),
                 crate::now().0,
@@ -1315,6 +1344,47 @@ mod tests {
             .find(|r| r["kind"] == "account_limit_exhausted")
             .unwrap();
         assert_eq!(proof["admission_id"], plain["ask"]);
+    }
+
+    /// A step of the conversation itself, asked for before the module knows its run, is told
+    /// to ask again and not to use a sign-in of the host's own choice.
+    #[tokio::test]
+    async fn a_main_step_whose_run_is_not_known_asks_again_for_a_minute() {
+        let f = super::super::tests::fixture();
+        let binding = super::super::tests::owner();
+        let session = binding.session_ref().unwrap();
+        let relay = Relay::new(Fake::new());
+        f.runner.set_routing(relay.clone());
+        let main = json!({"op": "account_for", "provider": "anthropic", "model": "opus",
+            "refusals": true, "waits_for_selection": true, "step": "main", "request_id": "first"});
+        let answer = f.runner.route_account_reply(&session, &main).await;
+        assert_eq!(answer["choice"], Value::Null);
+        assert_eq!(
+            answer["refused"]["routing_code"], "account_selection_unavailable",
+            "{answer}"
+        );
+        assert_eq!(answer["refused"]["retry_after_secs"], 1.0, "{answer}");
+        // A side request, and a plugin that can't wait, keep their own choice.
+        for (member, value) in [("step", Value::Null), ("waits_for_selection", json!(false))] {
+            let mut other = main.clone();
+            other[member] = value;
+            let answer = f.runner.route_account_reply(&session, &other).await;
+            assert_eq!(answer, json!({"choice": null}), "{member}");
+        }
+
+        let code = |selection: crate::routing::Selection| {
+            selection.refusal(false).unwrap()["routing_code"].clone()
+        };
+        relay.run_known(&session);
+        let waits = json!("account_selection_unavailable");
+        assert_eq!(code(relay.asked_without_run(&session, 1_000)), waits);
+        assert_eq!(code(relay.asked_without_run(&session, 60_999)), waits);
+        let ended = relay.asked_without_run(&session, 61_000).spend_stop;
+        assert_eq!(
+            ended,
+            Some(super::super::spend_check::Stop::RunEnded.refusal())
+        );
+        assert_eq!(code(relay.asked_without_run(&session, 62_000)), waits);
     }
 
     /// Only no router and no active run leave the account to the host. A refusal keeps
