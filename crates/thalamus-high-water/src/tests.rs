@@ -156,7 +156,7 @@ fn clock(store: &SqliteStore, family: &str) -> u64 {
 
 fn sidecar_body(dir: &Path) -> sidecar::Body {
     match sidecar::read(&sidecar_path(&store_path(dir)), MODULE) {
-        Found::Usable(body) => body,
+        Ok(Found::Usable(body)) => body,
         other => panic!("sidecar not usable: {other:?}"),
     }
 }

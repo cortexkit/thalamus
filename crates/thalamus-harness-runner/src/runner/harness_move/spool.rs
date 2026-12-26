@@ -5,7 +5,10 @@ use super::{
     result_cuts::CarriedCut,
     transcript::{MoveRow, Position},
 };
-use crate::runner::store::moved_messages::MovedMessage;
+use crate::runner::store::{
+    kept_calls::{self, KeptCall},
+    moved_messages::MovedMessage,
+};
 use crate::runner_snapshot::display::Delivery;
 use crate::sqlite_integer::{optional_sql_i64, read_optional_u64, read_u64, sql_i64};
 use cortexkit_role_llm_runner::tool_result_limit::ResultCut;
@@ -21,6 +24,8 @@ use std::{
 const LIST_ROWS: &str = "FROM moves WHERE source_entry IS NOT NULL OR entry IS NOT NULL";
 /// Counted results written to the destination per store write.
 const CUT_PAGE: usize = 128;
+/// The kind under which the spool keeps the run of a source message.
+const RUN: &str = "run";
 
 pub struct Spool {
     db: Connection,
@@ -371,6 +376,7 @@ impl Spool {
         mut out: impl Write,
         source: &serde_json::Value,
         reply_method_enabled: bool,
+        turn_end_stamps: bool,
     ) -> io::Result<()> {
         out.write_all(b"{\"source\":")?;
         serde_json::to_writer(&mut out, source)?;
@@ -378,14 +384,18 @@ impl Spool {
         let mut statement = self
             .db
             .prepare(
-                "SELECT row.source_entry, row.source_mid, row.entry, row.mid, carrier.mid, fact.value
+                "SELECT row.source_entry, row.source_mid, row.entry, row.mid, carrier.mid, fact.value, stamp.value
               FROM moves AS row LEFT JOIN moves AS carrier ON carrier.entry=row.merged_into
               LEFT JOIN facts AS fact ON ?1 AND fact.kind='reply_method'
                 AND fact.source=row.source_mid AND row.entry IS NOT NULL AND row.merged_into IS NULL
+              LEFT JOIN facts AS stamp ON ?2 AND stamp.kind='turn_end_word'
+                AND stamp.source=row.source_mid AND row.entry IS NOT NULL AND row.merged_into IS NULL
               WHERE row.source_entry IS NOT NULL ORDER BY row.seq",
             )
             .map_err(io_error)?;
-        let mut rows = statement.query([reply_method_enabled]).map_err(io_error)?;
+        let mut rows = statement
+            .query([reply_method_enabled, turn_end_stamps])
+            .map_err(io_error)?;
         let mut first = true;
         while let Some(row) = rows.next().map_err(io_error)? {
             self.check_deadline()?;
@@ -421,6 +431,11 @@ impl Spool {
                     source_entry,
                     merged_into: merged_into.as_deref(),
                     reply_method,
+                    turn_end_word: row
+                        .get::<_, Option<String>>(6)
+                        .map_err(io_error)?
+                        .as_deref()
+                        .and_then(crate::runner_snapshot::display::decode_stamp),
                 },
             )?;
         }
@@ -513,12 +528,14 @@ impl Spool {
         tx: &Connection,
         reference: &str,
         reply_method_enabled: bool,
+        turn_end_stamps: bool,
     ) -> rusqlite::Result<()> {
         self.db.execute_batch("BEGIN")?;
         crate::runner_snapshot::display::visit_translation(
             tx,
             reference,
             reply_method_enabled,
+            turn_end_stamps,
             |kind, id, value, replace, element| {
                 self.check_deadline()
                     .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
@@ -541,6 +558,94 @@ impl Spool {
             },
         )?;
         self.db.execute_batch("COMMIT")
+    }
+
+    /// The run that each of the source's messages on line `lineage` belongs to. A message that an
+    /// earlier change of harness brought with its facts beside it has its run there, as a read
+    /// serves it.
+    ///
+    /// The runs go into the rows of the session that takes the messages in
+    /// ([`Self::runs`]), not into its display facts. So a build that reads only display facts
+    /// passes these over.
+    pub(super) fn collect_runs(
+        &self,
+        tx: &Connection,
+        reference: &str,
+        lineage: &str,
+    ) -> rusqlite::Result<()> {
+        self.db.execute_batch("BEGIN")?;
+        let mut insert = self
+            .db
+            .prepare_cached("INSERT INTO facts(kind,source,value,element) VALUES (?1,?2,?3,0)")?;
+        let mut query = tx.prepare(
+            "SELECT e.mid, CASE WHEN m.beside IS NULL THEN e.run_id
+                           ELSE json_extract(m.beside,'$.facts.run.run_id') END
+             FROM harness_runner_entry e LEFT JOIN harness_runner_moved_message m
+               ON m.session_ref=e.session_ref AND m.mid=e.mid
+             WHERE e.session_ref=?1 AND e.lineage=?2 ORDER BY e.ordinal",
+        )?;
+        let mut rows = query.query([reference, lineage])?;
+        while let Some(row) = rows.next()? {
+            self.check_deadline()
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+            if let Some(run) = row.get::<_, Option<String>>(1)? {
+                insert.execute(params![RUN, row.get::<_, String>(0)?, run])?;
+            }
+        }
+        self.db.execute_batch("COMMIT")
+    }
+
+    /// The run of each destination message that has one, in the destination's order: the run
+    /// of the source message it was made from.
+    ///
+    /// Where several source messages became one, the message whose id the row took decides, and
+    /// where that one has no run, the first of the others that has. A row that names no
+    /// source message, such as the results of a reply's calls, belongs to the row before it. So
+    /// the newest row of a run here is made from the end of that run there, and a read marks it as
+    /// the run's final one.
+    pub fn runs(&self) -> io::Result<Vec<(String, String)>> {
+        struct Row {
+            mid: String,
+            added: bool,
+            run: Option<String>,
+        }
+        let mut statement = self
+            .db
+            .prepare(
+                "SELECT row.entry, row.merged_into, row.mid, row.source_mid IS NULL, fact.value
+                 FROM moves AS row LEFT JOIN facts AS fact
+                   ON fact.kind=?1 AND fact.source=row.source_mid
+                 WHERE row.entry IS NOT NULL OR row.merged_into IS NOT NULL ORDER BY row.seq",
+            )
+            .map_err(io_error)?;
+        let mut found = statement.query([RUN]).map_err(io_error)?;
+        let mut rows = BTreeMap::<u64, Row>::new();
+        let mut merged = BTreeMap::<u64, String>::new();
+        while let Some(row) = found.next().map_err(io_error)? {
+            let run: Option<String> = row.get(4).map_err(io_error)?;
+            if let Some(entry) = read_optional_u64(row, 0).map_err(io_error)? {
+                let row = Row {
+                    mid: row.get(2).map_err(io_error)?,
+                    added: row.get(3).map_err(io_error)?,
+                    run,
+                };
+                rows.insert(entry, row);
+            } else if let (Some(into), Some(run)) =
+                (read_optional_u64(row, 1).map_err(io_error)?, run)
+            {
+                merged.entry(into).or_insert(run);
+            }
+        }
+        let mut runs = Vec::new();
+        let mut before: Option<String> = None;
+        for (entry, row) in rows {
+            let own = row.run.or_else(|| merged.remove(&entry));
+            before = if row.added { own.or(before) } else { own };
+            if let Some(run) = &before {
+                runs.push((row.mid, run.clone()));
+            }
+        }
+        Ok(runs)
     }
 
     /// The sends that wrote the source messages `moved`. Reading those of the chat's closed
@@ -567,6 +672,26 @@ impl Spool {
             },
         )?;
         self.db.execute_batch("COMMIT")
+    }
+
+    /// Keep what the source serves for `calls`, the calls of its message `mid`. The destination's
+    /// reply made from that message gets them ([`Self::publish_display`]).
+    pub(super) fn keep_calls(&self, mid: &str, calls: &[KeptCall]) -> io::Result<()> {
+        if calls.is_empty() {
+            return Ok(());
+        }
+        self.check_deadline()?;
+        let value = serde_json::to_string(calls)?;
+        if value.len() > crate::runner_snapshot::display::FACT_BYTES {
+            return Err(io::Error::other(
+                "the facts of a message's calls exceed the move byte limit",
+            ));
+        }
+        self.db
+            .prepare_cached("INSERT INTO facts(kind,source,value,element) VALUES (?1,?2,?3,0)")
+            .and_then(|mut insert| insert.execute(params![kept_calls::KIND, mid, value]))
+            .map(drop)
+            .map_err(io_error)
     }
 
     /// The sends that wrote source message `mid`, in their order.
@@ -685,6 +810,21 @@ impl Spool {
         self.db.execute_batch("COMMIT")
     }
 
+    pub fn collect_turn_end_words(&self, tx: &Connection, reference: &str) -> rusqlite::Result<()> {
+        use crate::runner_snapshot::display::{encode_stamp, visit_turn_end_words};
+        self.db.execute_batch("BEGIN")?;
+        let mut insert = self.db.prepare_cached(
+            "INSERT INTO facts(kind,source,value,element) VALUES ('turn_end_word',?1,?2,0)",
+        )?;
+        visit_turn_end_words(tx, reference, |mid, word| {
+            self.check_deadline()
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+            insert.execute(params![mid, encode_stamp(word)?])?;
+            Ok(())
+        })?;
+        self.db.execute_batch("COMMIT")
+    }
+
     pub fn publish_display(
         &self,
         store: &crate::runner::store::Store,
@@ -723,8 +863,8 @@ impl Spool {
             .db
             .prepare(
                 "SELECT f.kind, f.source, dest.mid, f.value, f.element FROM facts f
-             LEFT JOIN moves src ON src.source_mid=f.source AND f.kind IN ('message','cut_calls','reply_method')
-             LEFT JOIN moves dest ON dest.entry=CASE WHEN f.kind='reply_method' THEN src.entry
+              LEFT JOIN moves src ON src.source_mid=f.source AND f.kind IN ('message','cut_calls','reply_method','turn_end_word','calls')
+              LEFT JOIN moves dest ON dest.entry=CASE WHEN f.kind IN ('reply_method','turn_end_word','calls') THEN src.entry
                                                 ELSE coalesce(src.entry,src.merged_into) END
             WHERE f.kind='rich_ui' OR dest.mid IS NOT NULL
             ORDER BY f.kind,coalesce(dest.mid,f.source),f.source,f.seq",
@@ -779,7 +919,10 @@ struct DisplayRow {
 
 impl DisplayRow {
     fn is_scalar(kind: &str) -> bool {
-        matches!(kind, "rich_ui" | "reply_method")
+        matches!(
+            kind,
+            "rich_ui" | "reply_method" | "turn_end_word" | kept_calls::KIND
+        )
     }
 
     fn new(kind: String, id: String) -> Self {

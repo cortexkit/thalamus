@@ -16,6 +16,8 @@ use tokio::time::Instant;
 
 #[path = "tests/claude_gate.rs"]
 mod claude_gate;
+#[path = "tests/refuse_limit.rs"]
+mod refuse_limit;
 #[path = "tests/restart_guards.rs"]
 mod restart_guards;
 #[path = "tests/resume.rs"]
@@ -24,12 +26,14 @@ mod resume;
 mod routing_pause;
 #[path = "tests/samples.rs"]
 mod samples;
+#[path = "tests/unheld.rs"]
+mod unheld;
 #[path = "tests/unpriced.rs"]
 mod unpriced;
 #[path = "tests/unpriced_rollback.rs"]
 mod unpriced_rollback;
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn budget_check_pi_main_uses_its_own_stored_usage_and_paused_side_answers() {
     let mut binding = stand_in::owner();
     binding.identity.harness = host::PI.into();
@@ -124,6 +128,26 @@ struct Rig {
 
 impl Rig {
     async fn start(owner: Binding, decision: bool, held: bool) -> Self {
+        Self::start_on(owner, decision, held, |_| {}).await
+    }
+
+    /// `account` completes what routing says of the account before the run asks for one.
+    async fn start_on(
+        owner: Binding,
+        decision: bool,
+        held: bool,
+        account: impl FnOnce(&Fake),
+    ) -> Self {
+        Self::start_with_spend_policy(owner, decision, held, None, account).await
+    }
+
+    async fn start_with_spend_policy(
+        owner: Binding,
+        decision: bool,
+        held: bool,
+        policy: Option<&str>,
+        account: impl FnOnce(&Fake),
+    ) -> Self {
         let f = match owner.identity.harness.as_str() {
             host::PI => stand_in::fixture_for(host::PI),
             host::CLAUDE_CODE => stand_in::fixture_for(host::CLAUDE_CODE),
@@ -132,6 +156,7 @@ impl Rig {
         let session = owner.session_ref().unwrap();
         let fake = Fake::new();
         select(&fake, "a", held.then_some("hold-a"));
+        account(&fake);
         let pricing = Arc::new(PricingCatalog::default());
         f.runner.set_routing(Relay::new(fake.clone()));
         f.runner.set_account_reuse(!decision);
@@ -139,6 +164,10 @@ impl Rig {
             "model":{"provider":"anthropic","model":"opus"}});
         if decision {
             send["route_decision_id"] = json!("decision");
+        }
+        if let Some(policy) = policy {
+            f.runner.set_spend_limit_refusals(true);
+            send["on_spend_limit"] = json!(policy);
         }
         f.call(&owner, "session.send", send).await.unwrap();
         f.handover_finished(&session).await;
@@ -255,6 +284,13 @@ fn select(fake: &Fake, account: &str, hold: Option<&str>) {
     *fake.answer.lock().unwrap() = Ok(choice);
 }
 
+/// The account that routing names is a sign-in to a subscription, which no limit counts.
+fn subscription(fake: &Fake) {
+    if let Ok(choice) = fake.answer.lock().unwrap().as_mut() {
+        choice["account"]["method"] = json!("oauth");
+    }
+}
+
 fn request(id: &str) -> Value {
     json!({"op":"account_for","provider":"anthropic","model":"opus", "request_id":id,
         "step":"main", "refusals":true, "agent_id":"forged"})
@@ -314,7 +350,7 @@ impl Rig {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn budget_check_cached_answers_check_only_main_steps_and_pause_without_routing() {
     for decision in [false, true] {
         let rig = Rig::start(stand_in::owner(), decision, true).await;
@@ -345,10 +381,10 @@ async fn budget_check_cached_answers_check_only_main_steps_and_pause_without_rou
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn budget_check_holdless_paths_write_nothing_and_discover_nothing() {
     for decision in [false, true] {
-        let rig = Rig::start(stand_in::owner(), decision, false).await;
+        let rig = Rig::start_on(stand_in::owner(), decision, false, subscription).await;
         rig.first_step().await;
         let before = rig.f.runner.store.write_transactions();
         assert_eq!(rig.main("two").await["choice"]["credential_id"], "key-a");

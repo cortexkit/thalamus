@@ -617,6 +617,7 @@ impl Runner {
                 super::read::ReadOptions {
                     rich_ui: false,
                     reply_method: false,
+                    turn_end_word: false,
                     display_facts: true,
                     senders: false,
                     marks: false,

@@ -28,6 +28,7 @@ use crate::runner::{
     host::{ModelToolCall, ToolPosition},
     Refusal,
 };
+use crate::upload::Progress;
 use cortexkit_role_llm_runner::usage::RunUsage;
 use hyper::header::{HeaderValue, CONTENT_TYPE};
 use hyper::StatusCode;
@@ -182,6 +183,8 @@ impl std::fmt::Display for NotSent {
 pub(crate) struct ForkSent {
     /// Google's HTTP status, or `None` when no answer came.
     pub status: Option<u16>,
+    /// How far the last request came: Google can have worked on one that it got some of.
+    pub progress: Arc<Progress>,
     pub reply: Reply,
     pub finish: ReplyFinish,
     pub model: String,
@@ -367,6 +370,7 @@ impl ForkLane {
         let account = ask.account.clone().unwrap_or_else(|| base.account.clone());
         let mut sent = ForkSent {
             status: None,
+            progress: Arc::default(),
             reply: Reply::default(),
             finish: ReplyFinish::ModelError,
             model: base.model.clone(),
@@ -431,6 +435,7 @@ impl ForkLane {
         let at_ms = crate::now().0;
         let (mut reread, mut renewed) = (false, false);
         loop {
+            sent.progress = Arc::default();
             let response = deps
                 .forward
                 .send_fork(ForkCall {
@@ -452,6 +457,7 @@ impl ForkLane {
                     body,
                     trajectory: ask.fork_session,
                     at_ms,
+                    progress: &sent.progress,
                 })
                 .await;
             let response = match response {

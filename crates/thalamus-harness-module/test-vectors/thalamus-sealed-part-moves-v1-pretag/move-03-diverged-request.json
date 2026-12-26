@@ -1,0 +1,16 @@
+{
+  "method": "agent_data.diverged",
+  "params": {
+    "cutId": "00000000000000000000000000000001",
+    "refs": [
+      {
+        "ref": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "ref_kind": "pi-session"
+      },
+      {
+        "ref": "p1.00000000000000c0.dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "ref_kind": "thalamus-sealed-part"
+      }
+    ]
+  }
+}

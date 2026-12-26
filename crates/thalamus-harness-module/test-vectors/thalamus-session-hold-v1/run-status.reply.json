@@ -1,0 +1,13 @@
+{
+  "awaits": {
+    "party": "person",
+    "reason": "agent_asleep",
+    "since_ms": 1000050
+  },
+  "state": "active",
+  "usage": {
+    "by_model": [],
+    "steps": 0,
+    "unreported_steps": 0
+  }
+}

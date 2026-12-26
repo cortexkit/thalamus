@@ -52,6 +52,24 @@ impl<R> Default for Ring<R> {
 pub(crate) struct Sent<R> {
     at_ms: u64,
     headers: tokio::sync::watch::Sender<Headers<R>>,
+    /// Shared with the [`Answering`] of this request while its answer is read.
+    answer: Arc<()>,
+}
+
+/// Held for as long as a request's answer is read, whatever way that ends.
+pub(crate) struct Answering {
+    _answer: Arc<()>,
+}
+
+/// How far the newest request of a session is.
+pub(crate) enum Progress {
+    /// The provider hasn't answered it yet.
+    Waiting,
+    /// Its answer is being read. The provider took the request at `sent_at_ms`.
+    Answering {
+        sent_at_ms: u64,
+    },
+    Over,
 }
 
 enum Headers<R> {
@@ -89,6 +107,13 @@ pub(crate) struct Sending<R: Keepable> {
 }
 
 impl<R: Keepable> Sending<R> {
+    /// Keep the result until the answer has been read.
+    pub(crate) fn answering(&self) -> Answering {
+        Answering {
+            _answer: self.sent.answer.clone(),
+        }
+    }
+
     pub(crate) fn keep(self, mut request: R) -> Arc<R> {
         debug_assert_eq!(self.sent.at_ms, request.sent_at_ms());
         let earlier: Vec<_> = {
@@ -151,6 +176,7 @@ impl<R: Keepable> Ring<R> {
         let sent = Arc::new(Sent {
             at_ms,
             headers: tokio::sync::watch::Sender::new(Headers::Pending),
+            answer: Arc::default(),
         });
         let mut kept = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
         kept.retain(|kept, _| kept == session_ref || hosts(kept));
@@ -202,15 +228,21 @@ impl<R: Keepable> Ring<R> {
             .cloned()
     }
 
-    /// Whether the newest request session `session_ref` sent is still waiting for the
-    /// provider's answer.
-    pub(crate) fn in_flight(&self, session_ref: &str) -> bool {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(session_ref)
-            .and_then(VecDeque::back)
-            .is_some_and(|sent| matches!(&*sent.headers.borrow(), Headers::Pending))
+    /// How far the newest request is that session `session_ref` sent.
+    pub(crate) fn progress(&self, session_ref: &str) -> Progress {
+        let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(sent) = sessions.get(session_ref).and_then(VecDeque::back) else {
+            return Progress::Over;
+        };
+        if matches!(&*sent.headers.borrow(), Headers::Pending) {
+            Progress::Waiting
+        } else if Arc::strong_count(&sent.answer) > 1 {
+            Progress::Answering {
+                sent_at_ms: sent.at_ms,
+            }
+        } else {
+            Progress::Over
+        }
     }
 
     #[cfg(test)]

@@ -1,6 +1,9 @@
 use crate::sqlite_integer::read_u64;
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -29,6 +32,8 @@ struct Provider {
     calls: Mutex<Vec<Value>>,
     notes_tokens: bool,
     sealed_history: bool,
+    notice_pending: AtomicBool,
+    media_declaration: Mutex<Option<Result<bool, String>>>,
 }
 
 impl Provider {
@@ -49,8 +54,24 @@ impl Provider {
 
 #[async_trait]
 impl Route for Provider {
+    async fn notices_before_ride(&self) -> bool {
+        if self.notice_pending.load(Ordering::Relaxed) {
+            std::future::pending().await
+        } else {
+            true
+        }
+    }
+
     async fn provides(&self, capability: &str) -> Result<bool, String> {
         use cortexkit_role_compaction as role;
+        if capability == role::COMPACTION_MEDIA_LIMITS_PROVIDES {
+            return self
+                .media_declaration
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or(Ok(false));
+        }
         Ok(match capability {
             role::COMPACTION_NOTES_TOKENS_PROVIDES => self.notes_tokens,
             role::COMPACTION_SEALED_HISTORY_PROVIDES => self.sealed_history,
@@ -1993,6 +2014,96 @@ async fn a_kept_length_refusal_rides_once_with_the_providers_count() {
             .await
             .unwrap();
         assert_eq!(provider.calls("compaction.ride").len(), 1, "rode twice");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_earlier_notice_spends_the_budget_but_not_the_owed_ride() {
+    let (_dir, compaction) = compaction();
+    let model = opus();
+    let provider = Provider::default()
+        .answer("compaction.setup", vec![json!({"answer": "ready"})])
+        .answer("compaction.ride", vec![json!({"answer": "nothing"})]);
+    compaction
+        .keep_length_refusal("s1", Some(213_456))
+        .await
+        .unwrap();
+    provider.notice_pending.store(true, Ordering::Relaxed);
+    compaction
+        .before_step("s1", &facts(), &provider, &warm(&model), &entries(), None)
+        .await
+        .unwrap();
+    assert!(provider.calls("compaction.ride").is_empty());
+
+    provider.notice_pending.store(false, Ordering::Relaxed);
+    for _ in 0..2 {
+        compaction
+            .before_step("s1", &facts(), &provider, &warm(&model), &entries(), None)
+            .await
+            .unwrap();
+    }
+    let rides = provider.calls("compaction.ride");
+    assert_eq!(
+        rides.len(),
+        1,
+        "the unsent ride is still owed; a Nothing reply spends it"
+    );
+    assert_eq!(rides[0]["causes"], json!(["over_limit"]));
+    assert_eq!(rides[0]["request_tokens"], 213_456);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unknown_media_capability_recovers_without_restarting_either_module() {
+    let mut facts = facts();
+    facts.media = Some(serde_json::from_value(json!({"count":{"max":1}})).unwrap());
+    for unknown in [true, false] {
+        let (_dir, compaction) = compaction();
+        let provider = Provider::default()
+            .answer("compaction.setup", vec![json!({"answer":"ready"})])
+            .answer("compaction.ride", vec![json!({"answer":"nothing"})]);
+        *provider.media_declaration.lock().unwrap() = Some(if unknown {
+            Err("catalog unavailable".into())
+        } else {
+            Ok(false)
+        });
+        assert_eq!(
+            compaction
+                .setup("s1", &facts, &provider, &entries(), 1)
+                .await
+                .unwrap(),
+            super::SetupOutcome::Ready
+        );
+        assert!(provider.calls("compaction.setup")[0]["rules"]
+            .get("media")
+            .is_none());
+
+        *provider.media_declaration.lock().unwrap() = Some(Ok(true));
+        for elapsed in [0, 60] {
+            tokio::time::advance(Duration::from_secs(elapsed)).await;
+            if compaction.may_ride_for_media("s1", &facts).unwrap() {
+                let over =
+                    serde_json::from_value(json!([{"limit":"count", "value":1, "actual":2}]))
+                        .unwrap();
+                compaction
+                    .media_ride("s1", &facts, &provider, &entries(), over, 1_000)
+                    .await
+                    .unwrap();
+            }
+            let recovered = elapsed == 60 && unknown;
+            assert_eq!(
+                provider.calls("compaction.setup").len(),
+                if recovered { 2 } else { 1 }
+            );
+            let rides = provider.calls("compaction.ride");
+            assert_eq!(rides.len(), usize::from(recovered));
+            if recovered {
+                assert_eq!(
+                    provider.calls("compaction.setup")[1]["rules"]["media"],
+                    json!({"count":{"max":1}})
+                );
+                assert_eq!(rides[0]["causes"], json!(["media_over_limit"]));
+            }
+        }
     }
 }
 

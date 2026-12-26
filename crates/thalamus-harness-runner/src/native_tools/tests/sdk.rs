@@ -192,9 +192,16 @@ async fn catalog_is_read_once_per_watch_push_not_per_query() {
             write_frame(&mut peer, &reply).await.unwrap();
         }
     });
-    let provider = SubcProvider::with_upgrade(path, Default::default());
+    let upgrade: Arc<crate::runner::daemon_upgrade::Upgrade> = Default::default();
+    let provider = SubcProvider::with_upgrade(path.clone(), upgrade.clone());
+    // Another part of the module that follows the same daemon reads the same copy.
+    let other = SubcProvider::with_upgrade(path, upgrade);
     assert_eq!(provider.tool_provider_listed("tools-1"), None);
     for _ in 0..20 {
+        assert_eq!(
+            other.modules_providing("test/v1").await.unwrap(),
+            ["tools-1"]
+        );
         assert_eq!(
             provider.modules_providing("test/v1").await.unwrap(),
             ["tools-1"]

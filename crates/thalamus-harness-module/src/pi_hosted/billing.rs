@@ -478,6 +478,17 @@ impl Billing {
     /// The folder and session reference of each session whose Pi has ended for good and
     /// whose folder is still here.
     pub(super) fn done(&self) -> Vec<(PathBuf, String)> {
+        self.folders(State::Done)
+    }
+
+    /// The same for each session that goes on and was given a prompt, so its folder holds words.
+    pub(super) fn begun(&self) -> Vec<(PathBuf, String)> {
+        let mut folders = self.folders(State::Active);
+        folders.retain(|(folder, _)| folder.join(PROMPT).exists());
+        folders
+    }
+
+    fn folders(&self, state: State) -> Vec<(PathBuf, String)> {
         let mut slot = self.source.lock();
         self.loaded(&mut slot).map_or_else(
             |_| Vec::new(),
@@ -485,7 +496,7 @@ impl Billing {
                 current
                     .roots
                     .iter()
-                    .filter(|root| root.state == State::Done)
+                    .filter(|root| root.state == state)
                     .map(|root| (root.path.clone(), root.session_ref.clone()))
                     .collect()
             },

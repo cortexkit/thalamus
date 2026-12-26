@@ -1,0 +1,103 @@
+name: The next changes alone
+
+# Not for main.
+on:
+  push:
+    branches: ['next-changes-*']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+concurrency:
+  group: next-changes-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy, rustfmt" }
+      - run: cargo fmt --all --check
+      - if: ${{ !cancelled() }}
+        run: cargo clippy --locked --workspace --all-targets --features thalamus-harness-module/test-support --keep-going -- -D warnings
+  module:
+    needs: lint
+    name: Module tests ${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: { shard: ['1/2', '2/2'] }
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: The programs that the tests start
+        run: cargo build --locked -p thalamus-harness-module --features test-support --bins
+      - name: Tests
+        shell: bash -o pipefail {0}
+        run: |
+          export THALAMUS_TEST_HOLDER_IMAGE=$PWD/target/debug/ck-thalamus-harness
+          curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ~/.cargo/bin
+          printf '[profile.default]\nslow-timeout = { period = "60s", terminate-after = 15 }\n' > $RUNNER_TEMP/nt.toml
+          cargo nextest run --locked --config-file $RUNNER_TEMP/nt.toml -p thalamus-harness-module --features test-support --lib --no-fail-fast --partition hash:${{ matrix.shard }} --status-level none --final-status-level fail --failure-output final 2>&1 | cut -c1-3000
+  runner:
+    needs: lint
+    name: Runner and OpenCode library tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: The runner's own tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p thalamus-harness-runner -p thalamus-harness-opencode --lib --no-fail-fast 2>&1 | grep -avE "^test .* ok$" | tail -250
+        shell: bash -o pipefail {0}
+  real:
+    needs: lint
+    name: Real programs through a proxy, and logins
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix: { shard: ['1/1'] }
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - name: Programs
+        run: |
+          set -eux
+          curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ~/.cargo/bin
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          H=$RUNNER_TEMP/hosts; mkdir -p $H
+          E() { echo "$1=$2" >> $GITHUB_ENV; }
+          bash probes/antigravity-linux/fetch.sh $H/agy; tar xzf $H/agy/*.tar.gz -C $H/agy; E THALAMUS_ANTIGRAVITY_BIN $(find $H/agy -type f -perm -u+x -size +10M | head -1)
+          bash probes/opencode-linux/fetch.sh $H/oc 2.6.7; E THALAMUS_OPENCODE2_BIN $H/oc/opencode
+          bash probes/opencode-linux/fetch.sh $H/oc251 2.5.1; E THALAMUS_OPENCODE2_COMPARE_BIN $H/oc251/opencode
+          bash probes/claude-code-linux/fetch.sh $H/cc; E THALAMUS_CLAUDE_CODE_BIN $H/cc/claude
+          bash probes/claude-code-linux/fetch.sh $H/cc357 2.1.357; E THALAMUS_CC_MID_TURN_RESUME_BIN $H/cc357/claude
+          (cd pi-extension/thalamus && npm ci --ignore-scripts --no-audit --no-fund)
+          E PI_BIN $PWD/pi-extension/thalamus/node_modules/.bin/pi
+          mkdir -p $H/pi110 && (cd $H/pi110 && npm install --ignore-scripts --no-audit --no-fund --prefix . @earendil-works/pi-coding-agent@1.10.0); E PI_ROLLBACK_BIN $H/pi110/node_modules/.bin/pi
+          E THALAMUS_TEST_HOLDER_IMAGE $PWD/target/debug/ck-thalamus-harness
+      - name: Build
+        run: |
+          cargo build --locked -p thalamus-harness-module --features test-support --bin ck-thalamus-harness
+          cargo test --locked -p thalamus-harness-module --features test-support --lib --no-run
+      - name: Tests
+        run: |
+          cargo nextest run --locked -p thalamus-harness-module --features test-support --lib --run-ignored ignored-only --no-fail-fast --test-threads 4 --partition hash:${{ matrix.shard }} -E '(test(through_a_proxy) | test(login) | test(real_claude_code_move) | test(real_claude_code_rebuilds_after_return) | test(a_waiting_message_never_cuts) | test(real_pi_fork_after_a_pi_restart)) - test(real_opencode2_logins_on_one_server)' --final-status-level fail --status-level none --failure-output final 2>&1 | cut -c1-2500
+        shell: bash -o pipefail {0}

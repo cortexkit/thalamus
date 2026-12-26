@@ -30,6 +30,14 @@ const OFFSET_BACKSTOP: Duration = Duration::from_secs(60);
 const WATCH_SLOT_LOG_INTERVAL: Duration = Duration::from_secs(60);
 const RECOVERY_READ_LIMIT: usize = 2;
 
+fn retry_pause(error: &DoorError, backoff: Duration) -> Duration {
+    if error.code == super::refusals::RESTORE_RECOVERY_PENDING {
+        backoff.max(Duration::from_millis(super::refusals::RESTORE_RETRY_MS))
+    } else {
+        backoff
+    }
+}
+
 /// The length and time of a chat's database and of its log: what tells a write to it without
 /// opening it.
 type Stamp = [Option<(u64, std::time::SystemTime)>; 2];
@@ -83,6 +91,10 @@ pub trait Hosts: Send + Sync {
 /// Reports which streams are stopped, for the module's health: `None` when none is.
 pub(crate) type StopSink = Arc<dyn Fn(Option<String>) + Send + Sync>;
 
+/// How long a refusal that ends by itself, such as Engram taking a stream's lease, may keep a
+/// stream waiting before health names it.
+const HELD_UP_LONG: Duration = Duration::from_secs(60 * 60);
+
 /// A stream's state in this run of the producer.
 struct Stream {
     head: Head,
@@ -91,7 +103,8 @@ struct Stream {
     dirty: bool,
     /// Compare the session's record ids with the stream's on the next caught-up pass.
     removals: bool,
-    /// Look at every streamed record for edits, or the whole file prefix for changes.
+    /// Look at every streamed record for edits, or the whole file prefix for changes, before
+    /// the stream is caught up.
     full_scan: bool,
     /// Look at the ended run's records for edits.
     run_ended: bool,
@@ -103,7 +116,14 @@ struct Stream {
     stamp: Option<Stamp>,
     retry_at: Option<Instant>,
     backoff: Duration,
+    /// Since when Engram, which is there, takes nothing more of the stream for now, and the
+    /// code of its first refusal.
+    held_up: Option<(Instant, String)>,
     stopped: Option<(String, String)>,
+    /// When Engram is asked again about a stream that another computer held.
+    ask_again: Option<Instant>,
+    /// Engram was asked again, and the stream hasn't gone on since.
+    asked_again: bool,
     pending: Option<PendingFrame>,
     /// A cover, export, or cursor check owns the cursor until its result is applied.
     covering: bool,
@@ -141,7 +161,10 @@ impl Stream {
             stamp: None,
             retry_at: None,
             backoff: Duration::ZERO,
+            held_up: None,
             stopped: None,
+            ask_again: None,
+            asked_again: false,
             pending: None,
             covering: false,
             recovery: None,
@@ -152,6 +175,13 @@ impl Stream {
             watch_backoff: Duration::ZERO,
             waiting_for_watch_slot: false,
         }
+    }
+
+    /// The code of a refusal that has kept the stream waiting for so long that a person should
+    /// know: what they write meanwhile isn't backed up.
+    fn held_up_long(&self) -> Option<&str> {
+        let (since, code) = self.held_up.as_ref()?;
+        (since.elapsed() >= HELD_UP_LONG).then_some(code)
     }
 
     fn ahead(&self) -> u64 {
@@ -295,7 +325,7 @@ impl Cover {
 
     /// A session of the same name may be streamed again: the container is empty and the
     /// earlier session's cursor is gone.
-    pub(super) async fn resume(&self, session: &str) {
+    pub(crate) async fn resume(&self, session: &str) {
         let _ = self.0.send(Request::Resume(session.to_owned())).await;
     }
 }
@@ -311,6 +341,14 @@ pub fn move_container(session_ref: &str) -> String {
 
 pub(crate) const STREAM_NOT_READY: &str = "stream_not_ready";
 pub(crate) const STREAM_SOURCE_MISSING: &str = "stream_source_missing";
+
+/// Whether `cursor` belongs to a chat that a move brought, and its stream isn't known to be
+/// complete. The part up to the cut came from the other computer, and an old build may have left
+/// a cursor from before the move, so nothing is sent at its end unseen.
+fn unfinished_after_move(journal: &Journal, key: &str, cursor: Option<&Cursor>) -> bool {
+    cursor.is_some_and(|cursor| cursor.first_fill_end.is_none())
+        && crate::agent_data::receive::handoff::arrived(&journal.0, key).unwrap_or(true)
+}
 
 fn stream_not_ready() -> DoorError {
     DoorError::new(
@@ -455,6 +493,7 @@ pub fn spawn(mut parts: Parts) -> Result<Producer, crate::Error> {
 
 fn task(parts: Parts) -> Result<Task, crate::Error> {
     let cursors = Arc::new(Cursors::for_naming(parts.store.clone(), parts.naming)?);
+    super::discard::take_up_stopped(&parts.store)?;
     let fenced = super::discard::fenced(&parts.store)?;
     let export_journal = Journal(parts.store);
     let suspended_exports = export_journal.suspended()?;
@@ -814,6 +853,9 @@ impl Task {
             .or_insert_with(|| Stream::new(head.clone()));
         if stream.cursor.is_none() {
             stream.cursor = self.cursors.load(&key)?;
+            if unfinished_after_move(&self.export_journal, &key, stream.cursor.as_ref()) {
+                self.recheck.insert(key.clone());
+            }
         }
         if stream
             .cursor
@@ -850,7 +892,7 @@ impl Task {
             let mut stream = Stream::new(head.clone());
             match self.cursors.load(&key) {
                 Ok(cursor) => {
-                    if self.restored && cursor.is_some() {
+                    if self.checks_first(&key, cursor.as_ref()) {
                         self.recheck.insert(key.clone());
                     }
                     stream.cursor = cursor;
@@ -952,6 +994,12 @@ impl Task {
         wait.max(Duration::from_millis(10))
     }
 
+    /// Whether a stored cursor is compared with Engram before anything is sent from it.
+    fn checks_first(&self, key: &str, cursor: Option<&Cursor>) -> bool {
+        self.restored && cursor.is_some()
+            || unfinished_after_move(&self.export_journal, key, cursor)
+    }
+
     fn check_stream_handoff(&self, key: &str) -> Result<(), DoorError> {
         if crate::agent_data::receive::handoff::fenced(
             &self.export_journal.0,
@@ -995,6 +1043,19 @@ impl Task {
                 return;
             }
         };
+        let now = Instant::now();
+        let due = |stream: &Stream| stream.ask_again.is_some_and(|at| at <= now);
+        let left = if self.streams.values().any(due) {
+            match crate::agent_data::receive::handoff::moved_away(&self.export_journal.0) {
+                Ok(keys) => Some(keys),
+                Err(error) => {
+                    tracing::warn!(target: "agent_streams", %error, "couldn't read which chats moved away");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         for head in heads {
             if self.fenced.contains(&head.session_ref)
                 || moving.contains(&head.session_ref)
@@ -1014,13 +1075,23 @@ impl Task {
                     }
                     stream.head.last_activity = head.last_activity;
                     stream.head.source = head.source;
+                    if due(stream)
+                        && left
+                            .as_ref()
+                            .is_some_and(|left| !left.contains(&head.session_ref))
+                    {
+                        stream.ask_again = None;
+                        stream.asked_again = true;
+                        stream.stopped = None;
+                        stream.dirty = true;
+                    }
                 }
                 None => {
                     let key = head.session_ref.clone();
                     let mut stream = Stream::new(head);
                     match self.cursors.load(&key) {
                         Ok(cursor) => {
-                            if self.restored && cursor.is_some() {
+                            if self.checks_first(&key, cursor.as_ref()) {
                                 self.recheck.insert(key.clone());
                             }
                             stream.cursor = cursor;
@@ -1155,7 +1226,8 @@ impl Task {
             } else {
                 (stream.watch_backoff * 2).min(self.pacing.backoff_max)
             };
-            stream.watch_retry_at = Some(Instant::now() + stream.watch_backoff);
+            stream.watch_retry_at =
+                Some(Instant::now() + retry_pause(&error, stream.watch_backoff));
         }
         let mut worked = false;
         for (key, error) in stopped {
@@ -1340,7 +1412,7 @@ impl Task {
             // Taken before the read, so a write during it is found by the next sweep.
             stream.stamp = Some(stamp(file));
         }
-        let produced = match self.derive(key, &cursor).await {
+        let produced = match self.derive(key, &cursor, room).await {
             Ok(produced) => produced,
             Err(SourceError::Busy(why)) => {
                 tracing::debug!(target: "agent_streams", session = %key, why, "harness data busy");
@@ -1484,10 +1556,12 @@ impl Task {
         }
     }
 
-    /// Derive the frames past the cursor's position, off this task's thread.
-    async fn derive(&self, key: &str, cursor: &Cursor) -> Result<Produced, SourceError> {
+    /// Derive the frames past the cursor's position, off this task's thread. A stream that
+    /// isn't covered is covered once it fills its `room`.
+    async fn derive(&self, key: &str, cursor: &Cursor, room: u64) -> Result<Produced, SourceError> {
         let stream = &self.streams[key];
         let budget = self.pacing.pass_budget;
+        let cover_at = if cursor.covered { u64::MAX } else { room };
         match stream.head.source.clone() {
             Source::File { path } => {
                 if cursor.partial.is_some() && stream.pending.is_some() {
@@ -1506,6 +1580,7 @@ impl Task {
                         path: &path,
                         position: &position,
                         full_check,
+                        cover_at,
                         missing_file,
                         budget,
                         partial: partial.as_ref(),
@@ -1528,7 +1603,13 @@ impl Task {
                 let cursors = self.cursors.clone();
                 let session_ref = key.to_owned();
                 let position = cursor.position.clone();
+                let partial = cursor.partial.clone();
+                let filling =
+                    stream.full_scan && (!cursor.covered || self.first_fill_pending(cursor));
                 let edits = match (stream.full_scan, stream.compared) {
+                    // No pass of this fill has compared yet, so the comparison leaves out no
+                    // row, however old its last edit is.
+                    (true, None) if filling => Edits::All { since: i64::MIN },
                     (true, last) => Edits::All {
                         // The module hasn't compared this session since it started. Before the
                         // restart it compared all rows at least once in this time, so older
@@ -1561,6 +1642,9 @@ impl Task {
                         message_bytes,
                         info: &info,
                         edits,
+                        filling,
+                        cover_at,
+                        partial: partial.as_ref(),
                         check_removals: removals,
                         budget,
                         snapshot_ratio: ratio,
@@ -1761,6 +1845,12 @@ impl Task {
             Outcome::Done => {
                 stream.retry_at = None;
                 stream.backoff = Duration::ZERO;
+                let told = stream.held_up_long().is_some() || stream.asked_again;
+                stream.held_up = None;
+                stream.asked_again = false;
+                if told {
+                    self.report_stops();
+                }
                 false
             }
             Outcome::Waiting => false,
@@ -1770,13 +1860,20 @@ impl Task {
                 } else {
                     (stream.backoff * 2).min(self.pacing.backoff_max)
                 };
-                stream.retry_at = Some(Instant::now() + stream.backoff);
+                let pause = retry_pause(&error, stream.backoff);
+                stream.retry_at = Some(Instant::now() + pause);
                 // The shared live door reports unavailable once per outage, not per stream.
                 if error.code != "unavailable" {
                     tracing::info!(target: "agent_streams", session = %key, code = %error.code, error_message = %error.message,
-                        backoff_ms = stream.backoff.as_millis() as u64, "stream paused; retrying later");
+                        backoff_ms = pause.as_millis() as u64, "stream paused; retrying later");
+                    stream
+                        .held_up
+                        .get_or_insert_with(|| (Instant::now(), error.code.clone()));
                 }
-                if self.filling.as_deref() == Some(key) && !stream.backoff.is_zero() {
+                if stream.held_up_long().is_some() {
+                    self.report_stops();
+                }
+                if self.filling.as_deref() == Some(key) && !pause.is_zero() {
                     // Run another round before sleeping until this fill's retry.
                     self.filling = None;
                     true
@@ -1789,7 +1886,7 @@ impl Task {
                     let cut =
                         crate::agent_data::receive::handoff::cut_id(&self.export_journal.0, key);
                     tracing::warn!(target: "agent_streams", session = %key, ?cut, %code, error_message = %message, "stream stopped while Engram hands off the cut");
-                } else if super::refusals::ownership_stop(&code) {
+                } else if super::refusals::ownership_stop(&code) || stream.asked_again {
                     tracing::debug!(target: "agent_streams", session = %key, %code, "stream handed off");
                 } else {
                     tracing::error!(target: "agent_streams", session = %key, %code, error_message = %message, "stream stopped");
@@ -1797,6 +1894,8 @@ impl Task {
                 for waiter in self.move_covers.remove(key).unwrap_or_default() {
                     let _ = waiter.send(Err(DoorError::new(&code, message.clone())));
                 }
+                stream.ask_again = super::refusals::held_elsewhere(&code)
+                    .then(|| Instant::now() + super::refusals::HELD_ELSEWHERE_RETRY);
                 stream.stopped = Some((code, message));
                 stream.retry_at = None;
                 self.report_stops();
@@ -1824,21 +1923,22 @@ impl Task {
         let stopped: Vec<String> = self
             .streams
             .iter()
-            .filter_map(|(key, stream)| {
-                stream
-                    .stopped
-                    .as_ref()
-                    .filter(|(code, _)| !super::refusals::ownership_stop(code))
-                    .map(|(code, _)| format!("{key}: {code}"))
+            .filter_map(|(key, stream)| match &stream.stopped {
+                // After a move this is the usual answer. A chat that Engram was asked about
+                // again still lives here.
+                Some((code, _)) if super::refusals::ownership_stop(code) && !stream.asked_again => {
+                    None
+                }
+                Some((code, _)) => Some(format!("agent stream stopped: {key}: {code}")),
+                None => stream
+                    .held_up_long()
+                    .map(|code| format!("not backed up for over an hour: {key}: {code}")),
             })
             .collect();
         (self.stops)(match stopped.as_slice() {
             [] => None,
-            [one] => Some(format!("agent stream stopped: {one}")),
-            [first, rest @ ..] => Some(format!(
-                "agent stream stopped: {first}; and {} more",
-                rest.len()
-            )),
+            [one] => Some(one.clone()),
+            [first, rest @ ..] => Some(format!("{first}; and {} more", rest.len())),
         });
     }
 
@@ -1916,7 +2016,7 @@ impl Task {
 
 /// The runner's backed-up sessions, read from its store. A session record is decoded again only
 /// when its row changed.
-pub(crate) struct RunnerHeads {
+pub struct RunnerHeads {
     store: Arc<SqliteStore>,
     runner: Weak<crate::runner::Runner>,
     cache: Arc<Mutex<HeadCache>>,
@@ -1934,7 +2034,7 @@ struct HeadCache {
 }
 
 impl RunnerHeads {
-    pub(crate) fn new(store: Arc<SqliteStore>, runner: &Arc<crate::runner::Runner>) -> Self {
+    pub fn new(store: Arc<SqliteStore>, runner: &Arc<crate::runner::Runner>) -> Self {
         Self {
             store,
             runner: Arc::downgrade(runner),
@@ -1975,7 +2075,7 @@ impl Heads for RunnerHeads {
             let mut heads = Vec::new();
             for (session_ref, updated) in rows {
                 // An empty chat must never overwrite or shorten its stream.
-                if runner.is_returning(&session_ref) {
+                if runner.is_returning(&session_ref) || runner.is_deleted_wait(&session_ref) {
                     continue;
                 }
                 if let Some((at, head)) = cache.seen.get(&session_ref) {
