@@ -63,12 +63,46 @@ trait Connection: Send + Sync {
 #[async_trait]
 impl Connection for DaemonConnection {
     async fn resolve_provider(&self, role: &str) -> Result<String, Failure> {
-        self.upgrade
+        let known = {
+            let offered = self.offered.lock().unwrap_or_else(|p| p.into_inner());
+            offered.get(role).cloned()
+        };
+        // The complete list is half a megabyte, and this is asked before every paid step. The
+        // module that offered the role last is asked for alone; it counts only while its own
+        // row still says so.
+        if let Some(module) = known {
+            let row = self
+                .upgrade
+                .replay(Budget::Attempt(TIMEOUT), true, |_| {
+                    self.consumer.catalog_snapshot(Some(&module))
+                })
+                .await
+                .map_err(failure)?;
+            let offers = row.modules.iter().any(|entry| {
+                entry.module_id == module
+                    && entry.is_running()
+                    && entry
+                        .capabilities
+                        .as_ref()
+                        .is_some_and(|list| list.provides.iter().any(|claim| claim == role))
+            });
+            if offers {
+                return Ok(module);
+            }
+        }
+        let found = self
+            .upgrade
             .replay(Budget::Attempt(TIMEOUT), true, |_| {
                 self.consumer.resolve_provider(role)
             })
             .await
-            .map_err(failure)
+            .map_err(failure);
+        let mut offered = self.offered.lock().unwrap_or_else(|p| p.into_inner());
+        match &found {
+            Ok(module) => offered.insert(role.to_owned(), module.clone()),
+            Err(_) => offered.remove(role),
+        };
+        found
     }
     async fn call(
         &self,
@@ -99,6 +133,8 @@ trait Connect: Send + Sync {
 struct DaemonConnection {
     consumer: SubcConsumer,
     upgrade: Arc<Upgrade>,
+    /// The module that offered each role when the complete list was read last.
+    offered: Mutex<BTreeMap<String, String>>,
 }
 
 struct DaemonConnector(PathBuf, Arc<Upgrade>);
@@ -121,6 +157,7 @@ impl Connect for DaemonConnector {
         Ok(Arc::new(DaemonConnection {
             consumer,
             upgrade: self.1.clone(),
+            offered: Mutex::default(),
         }))
     }
 }

@@ -30,6 +30,8 @@ use std::{
 
 #[path = "install_cleanup.rs"]
 mod cleanup;
+#[path = "install_deleted.rs"]
+mod deleted;
 #[path = "older_opencode2.rs"]
 mod older_opencode2;
 #[path = "install_opencode1.rs"]
@@ -322,6 +324,7 @@ pub async fn serve_from(
             Err(refusal)
         };
     }
+    deleted::make_room(runner, &dest.reference, native).await?;
     let reply = match commit(runner, &request, &dest, &digest, &prepared) {
         Err(refusal) if refusal.code == "already_installed" => {
             return give_up(runner, &request, &dest, &digest, gate, refusal).await;
@@ -563,13 +566,21 @@ fn refuse_unclaimed(runner: &Runner, request: &Install, digest: &str, refusal: R
         .map_err(internal)?
 }
 
+/// Whether a chat has the session reference. A deleted chat no longer has it once nothing is
+/// left of it, unless a move to another computer still closes the reference here.
 fn occupied(conn: &Connection, reference: &str) -> rusqlite::Result<bool> {
     conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM harness_runner_session WHERE session_ref=?1
-                        UNION ALL SELECT 1 FROM harness_runner_pending_import WHERE session_ref=?1
-                        UNION ALL SELECT 1 FROM runner_move_receive WHERE session_ref=?1
-                        UNION ALL SELECT 1 FROM thalamus_import_installed WHERE session_ref_new=?1)",
-        [reference], |row| row.get(0),
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM harness_runner_session s
+                            WHERE s.session_ref=?1 AND NOT ({gone})
+                            UNION ALL SELECT 1 FROM harness_runner_pending_import WHERE session_ref=?1
+                            UNION ALL SELECT 1 FROM runner_move_receive WHERE session_ref=?1
+                            UNION ALL SELECT 1 FROM runner_move_freeze WHERE session_ref=?1
+                            UNION ALL SELECT 1 FROM thalamus_import_installed WHERE session_ref_new=?1)",
+            gone = deleted::GONE
+        ),
+        [reference],
+        |row| row.get(0),
     )
 }
 
@@ -587,6 +598,7 @@ async fn preflight(
     {
         return Err(destination_exists());
     }
+    deleted::check_backup_gone(runner, &dest.reference)?;
     let exists = match dest.harness {
         "pi" => pi::exists(
             &hosts

@@ -48,8 +48,9 @@
 //! - session usage, and the per-message marks that keep a step from being counted twice:
 //!   usage is spend, which never decreases on a revert (llm-runner §4.3).
 //! - run owners recorded from receipts and entries (`harness_runner_mid_owner`): intake
-//!   consults them for user ids and parent ids when messages return. It does not look up
-//!   an unparented reply's own id there, so prefix rewrites also carry each removed
+//!   consults them for user ids and parent ids when messages return, and for the own id of a
+//!   message that a change of harness brought along. It does not look up any other
+//!   unparented reply's own id there, so prefix rewrites also carry each removed
 //!   entry's run in their plan for replies stored again.
 //! - person-only command invocations: their own retention ends them.
 //! - the compaction service's own state (its views, window base, part numbers and reply

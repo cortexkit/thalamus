@@ -1598,8 +1598,9 @@ impl Runner {
         .map(Some)
     }
 
-    /// The page of closed rows of `span`, with what `finish` adds to it, small enough for one
-    /// transport frame. A single row that isn't is refused.
+    /// The page of closed rows of `span`, with what `finish` adds to it, within the bytes asked
+    /// for and small enough for one transport frame. A single row is served over the first
+    /// bound and refused over the second.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn closed_page_of(
         &self,
@@ -1611,10 +1612,7 @@ impl Runner {
         form: Form<'_>,
         finish: impl Fn(&ClosedRows, &mut Value) -> Result<(), Refusal>,
     ) -> Result<String, Refusal> {
-        loop {
-            let mut page = self
-                .closed_rows(session_ref, border, span, (limit, cap), form)
-                .await?;
+        let envelope = |page: &ClosedRows| -> Result<Value, Refusal> {
             let mut answer = json!({
                 "history_version": session.history_version,
                 "incarnation": session.incarnation(),
@@ -1622,11 +1620,32 @@ impl Runner {
             if matches!(form, Form::Rows(_)) {
                 answer["row_shape"] = json!("broca");
             }
-            finish(&page, &mut answer)?;
+            finish(page, &mut answer)?;
+            answer["messages"] = json!([]);
+            Ok(answer)
+        };
+        // The bytes asked for hold the rows and what is around them. A page in the middle of
+        // the closed rows has about the most of that; the numbers in it can still be longer.
+        let asked = cap;
+        let middle = ClosedRows {
+            rows: Vec::new(),
+            first: border.ordinal,
+            next: border.ordinal,
+        };
+        cap = cap.saturating_sub(envelope(&middle)?.to_string().len());
+        loop {
+            let mut page = self
+                .closed_rows(session_ref, border, span, (limit, cap), form)
+                .await?;
+            let mut answer = envelope(&page)?;
             let rows = page.rows.len();
             let ordinal = page.rows.first().map(|row| row["ordinal"].clone());
             answer["messages"] = Value::Array(std::mem::take(&mut page.rows));
             let answer = answer.to_string();
+            if rows > 1 && answer.len() > asked {
+                cap = cap.saturating_sub(answer.len() - asked);
+                continue;
+            }
             let framed = crate::runner::runner_reply_body(&answer)
                 .map_err(|_| Refusal::transient("a page of closed messages cannot be encoded"))?
                 .len() as u64

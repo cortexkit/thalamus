@@ -1761,6 +1761,25 @@ impl Runner {
             .unwrap_or_default()
     }
 
+    /// The messages `mids` as Claude Code's session file has them. One that isn't there is left
+    /// out.
+    pub(in crate::runner) async fn session_file_rows(
+        &self,
+        session_ref: &str,
+        mids: Vec<String>,
+    ) -> Result<HashMap<String, Value>, String> {
+        let reader = self
+            .store
+            .read(session_ref, |tx| tx.content_reader())
+            .map_err(|error| error.to_string())?;
+        tokio::task::spawn_blocking(move || {
+            let mids: Vec<&str> = mids.iter().map(String::as_str).collect();
+            reader.transcript_rows(&mids, crate::runner::store::entries::MAX_ENTRY_BYTES)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
     async fn read_host_messages(
         &self,
         session_ref: &str,
@@ -1771,23 +1790,37 @@ impl Runner {
         if mids.is_empty() {
             return Ok(HashMap::new());
         }
-        let host = self.host_for(session).map_err(|_| NO_HOST)?;
-        let handle = session.host.as_ref().ok_or(HOST_NOT_RUNNING)?;
+        let host = self.host_for(session).map_err(|_| NO_HOST);
+        let handle = session.host.as_ref().ok_or(HOST_NOT_RUNNING);
         let _span = span("host_messages");
         // Claude Code serves a message as the body a model request carried it in, not as
         // the row its compaction maps: those rows come from the session file's journal,
         // read for these messages alone.
         if session.harness == crate::runner::host::CLAUDE_CODE {
             let wanted: Vec<&str> = mids.iter().map(String::as_str).collect();
-            let rows = host
-                .transcript_rows(&session.key, &handle.id, &wanted)
-                .await
-                .map_err(|_| HOST_UNREADABLE)?;
+            let answer = match (&host, &handle) {
+                (Ok(host), Ok(handle)) => {
+                    host.transcript_rows(&session.key, &handle.id, &wanted)
+                        .await
+                }
+                _ => Err(thalamus_harness::read_surface::ReadError::SessionGone),
+            };
+            let rows = match answer {
+                // The host answers only for a chat whose program runs, and an idle chat's
+                // doesn't. Then every row that the index names is written in the session file.
+                // While a turn runs, only the host knows that of the newest reply.
+                Err(thalamus_harness::read_surface::ReadError::SessionGone) => self
+                    .session_file_rows(session_ref, mids.to_vec())
+                    .await
+                    .map_err(|_| HOST_UNREADABLE)?,
+                answer => answer.map_err(|_| HOST_UNREADABLE)?,
+            };
             if lacking == Lacking::Refuses && !mids.iter().all(|mid| rows.contains_key(mid)) {
                 return Err("the host doesn't hold a message the index names");
             }
             return Ok(rows);
         }
+        let (host, handle) = (host?, handle?);
         // A few reads at a time, each read in full before the next few start.
         let mut pending = mids
             .iter()

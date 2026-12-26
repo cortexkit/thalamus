@@ -100,6 +100,8 @@ fn ready(source: &str) -> Value {
 enum How {
     Terminal,
     Plain,
+    /// As `Plain`, and nobody can type an answer.
+    Unattended,
     Json,
 }
 
@@ -137,6 +139,7 @@ async fn ran(
         err: &mut err,
         terminal: how == How::Terminal,
         json: how == How::Json,
+        unattended: how == How::Unattended,
     };
     let code = match action {
         Action::Status => flow::status(&stand, &mut screen).await,
@@ -463,6 +466,31 @@ async fn an_install_that_fails_says_why_and_what_to_do() {
     assert!(ended.err.starts_with("The install stopped before"));
 }
 
+/// The signed list named newer sign-in plugins for the OpenCode that CortexKit installed. The
+/// program is the same version, so only the copy's folder tells that the install is done.
+#[tokio::test(start_paused = true)]
+async fn new_sign_in_plugins_for_the_same_opencode_end_the_install() {
+    let row = |state: &str, revision: &str| {
+        json!({"harness": "opencode", "sign_ins": [], "can_install": true, "state": state,
+            "source": "thalamus", "version": "2.6.7", "label": "verified",
+            "path": format!("/data/harnesses/opencode/2.6.7+{revision}/package/bin/opencode"),
+            "update_available": revision == "20261224-1"})
+    };
+    for how in [How::Plain, How::Json] {
+        let mut started = row("installing", "20261224-1");
+        started["received_bytes"] = json!(0);
+        started["total_bytes"] = json!(12_000_000);
+        let new = json!({"result": {"harnesses": [row("ready", "20261225-1")]}});
+        let steps = [Ok(json!({"result": started})), Ok(new)];
+        let updated = ran(Action::Install("opencode"), how, steps, None).await;
+        assert_eq!((updated.code, &*updated.err), (0, ""));
+        assert_eq!(updated.methods(), [INSTALL, STATUS]);
+        if how == How::Plain {
+            assert!(updated.out.ends_with("\nOpenCode 2.6.7 is installed.\n"));
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn ctrl_c_ends_only_the_command() {
     for how in [How::Terminal, How::Plain, How::Json] {
@@ -663,6 +691,89 @@ async fn pi_is_set_up_and_given_back() {
             "CortexKit doesn't use Pi any more. Pi 1.11.0 stays: CortexKit didn't install that copy.\n"
         )
     );
+    // Without the person's Pi only the service knows whether a copy of CortexKit's is left.
+    let answers = [pi_status(json!({})), pi_reply(json!({}))];
+    let ended = ran(Action::Remove("pi"), How::Plain, answers, None).await;
+    assert_eq!(
+        (ended.code, &*ended.out),
+        (0, "CortexKit doesn't use a Pi on this computer.\n")
+    );
+    assert_eq!(ended.methods(), [STATUS, REMOVE]);
+}
+
+/// The person uninstalled their Pi first. A copy that CortexKit kept would make a Pi installed
+/// later count as set up, though nobody asked for that.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn cortexkits_copy_of_pi_is_removed_when_the_persons_own_is_already_gone() {
+    use crate::{
+        config::HostedHeadsConfig,
+        harness_install::download_tests::Registry,
+        harness_ops::{tests::Rig, StatusReader},
+        harness_programs::Programs,
+    };
+
+    /// The module's own operations, without the way to them.
+    struct Served(Arc<StatusReader>);
+
+    #[async_trait::async_trait]
+    impl Service for Served {
+        async fn call(&self, method: &str, params: Value) -> Result<Value, Failed> {
+            let params = serde_json::to_vec(&params).unwrap();
+            let reply = if method == STATUS {
+                let reply = self.0.status(&params).await;
+                reply.map(|reply| serde_json::to_value(reply).unwrap())
+            } else {
+                let reply = self.0.remove(&params).await;
+                reply.map(|reply| serde_json::to_value(reply).unwrap())
+            };
+            reply.map_err(|why| {
+                let body = json!({"code": why.code, "message": why.message});
+                Failed::Refused(serde_json::from_value(body).unwrap())
+            })
+        }
+    }
+
+    let npm = Registry::start().await;
+    let rig = Rig::searching(
+        json!({"pi": {"default": "1.11.0", "sign_ins": [npm.pi_sign_ins("1", "*")],
+            "versions": [{"version": "1.11.0", "label": "verified"}]}}),
+        &["bin"],
+    );
+    let programs = Programs::new(rig.reader.clone());
+    let service = Served(rig.reader.clone());
+    for as_json in [false, true] {
+        let pi = rig.npm_pi(".", "1.11.0", "v24.1.0");
+        let set_up = programs.pi.launch(&HostedHeadsConfig::default()).await;
+        let Ok((hosted, running)) = set_up else {
+            panic!("Pi can't be set up");
+        };
+        std::fs::remove_file(pi).unwrap();
+        let remove = async || {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut screen = Screen {
+                out: &mut out,
+                err: &mut err,
+                terminal: false,
+                json: as_json,
+                unattended: false,
+            };
+            let code = flow::remove(&service, "pi", &mut screen).await;
+            (code, String::from_utf8(out).unwrap())
+        };
+        assert_eq!(remove().await.0, 1, "a Pi runs from the copy");
+        assert!(hosted.pi.is_file() && programs.pi.needed());
+        drop(running);
+        let (code, out) = remove().await;
+        assert_eq!(code, 0, "{out}");
+        if !as_json {
+            assert_eq!(out, "CortexKit doesn't use a Pi on this computer.\n");
+        }
+        assert!(!hosted.pi.exists() && !programs.pi.needed());
+    }
+    rig.npm_pi(".", "1.11.0", "v24.1.0");
+    let rows = serde_json::to_value(rig.reader.read().await.unwrap()).unwrap();
+    assert_eq!(rows["harnesses"][3]["state"], "not_installed", "{rows}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -697,4 +808,31 @@ async fn a_pi_that_cant_be_set_up_says_why() {
             "Pi wasn't set up. Pi was changed while CortexKit copied it. Try again.\n"
         )
     );
+}
+
+/// The daemon asks "Verify it's you" in the command's own terminal. Without one the person
+/// sees nothing of it, and the command would look stuck.
+#[tokio::test(start_paused = true)]
+async fn without_a_terminal_a_command_says_that_it_waits_for_the_person() {
+    for (remove, how, said) in [
+        (false, How::Unattended, true),
+        (false, How::Plain, false),
+        (true, How::Unattended, true),
+        (true, How::Plain, false),
+    ] {
+        let mut answers = vec![reply(json!({"state": "not_installed"}))];
+        let mut action = INSTALL_CLAUDE;
+        if remove {
+            // A removal looks first whether there is anything to remove.
+            answers.insert(0, status(ready("installed")));
+            action = REMOVE_CLAUDE;
+        }
+        let ran = ran(action, how, answers, None).await;
+        let (_, shown) = ran.calls.last().unwrap();
+        assert_eq!(
+            shown.contains(texts::WAITS_FOR_CONFIRMATION),
+            said,
+            "{shown}"
+        );
+    }
 }

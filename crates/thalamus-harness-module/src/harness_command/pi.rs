@@ -86,6 +86,10 @@ pub(super) fn removed(before: &Row, after: &Row) -> String {
     if before.source.as_deref() == Some("config") {
         return "CortexKit's settings name the Pi it runs, so there was nothing to remove.".into();
     }
+    // Whether CortexKit still kept a copy, or there was nothing to remove, the rows don't tell.
+    if before.state == "not_installed" {
+        return "CortexKit doesn't use a Pi on this computer.".into();
+    }
     let own = after
         .version
         .as_ref()
@@ -95,9 +99,6 @@ pub(super) fn removed(before: &Row, after: &Row) -> String {
         own.unwrap_or_default()
     )
 }
-
-pub(super) const NOTHING_TO_REMOVE: &str =
-    "There is nothing to remove: CortexKit doesn't use a Pi on this computer.";
 
 /// The refusal of a set-up, where the texts for the other programs don't fit.
 pub(super) fn refused(code: &str, message: &str) -> Option<String> {
