@@ -1421,6 +1421,15 @@ no ordinal. A reply that a person's Stop ended keeps the words it had.
 
 ### Runs paused at a spending limit
 
+When a runner declares `on_spend_limit`, a `session.send` with `on_spend_limit: "refuse"`
+ends its own run at the person's spending limit instead of waiting; omitting the member
+or setting it to `"wait"` keeps the pause, and a steer doesn't change the run it joins.
+The runner asks the Spending Tracker and routing (if it lists `account_for_card`) not to
+show the person a card asking them to approve more spending.
+Before hand-over the send ends `not_delivered`; after hand-over it keeps the host's receipt
+because its words may already be in the chat's history.
+An older auth plugin that doesn't ask to receive refusals can't stop a request this way.
+
 A pay-per-use account can come with a budget hold when the person set a spending limit.
 Routing returns the hold with its chosen account. Thalamus stores the hold on the run
 with the `admission_id` of the routing answer that carried it.

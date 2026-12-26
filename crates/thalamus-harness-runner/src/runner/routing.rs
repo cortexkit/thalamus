@@ -820,6 +820,7 @@ impl Runner {
                         run.scope.as_ref(),
                         Some(fence),
                         continuation,
+                        run.refuses_limit,
                         deadline,
                         || self.now(),
                     )
@@ -869,6 +870,7 @@ impl Runner {
                             run.scope.as_ref(),
                             Some(fence),
                             requested_tier,
+                            run.refuses_limit,
                             None,
                             deadline,
                             || self.now(),
@@ -1060,7 +1062,7 @@ impl Runner {
                     plugin_request_id: request_id.map(str::to_owned),
                     denial,
                 });
-                self.record_spend_pause_in(tx, &mut current, pause)
+                self.record_spend_denial_in(tx, &mut current, pause)
             })
         } else {
             self.store.snapshot(session, |tx| {
@@ -1116,7 +1118,8 @@ impl Runner {
             Ok(None) => {
                 let warm = crate::routing::warm_credential(session, warm_credential);
                 let hint = relay.warm_hint_until(warm, deadline).await;
-                let extras = relay.extras_until(head_scope, requested_tier, deadline);
+                let extras =
+                    relay.extras_until(head_scope, requested_tier, run.refuses_limit, deadline);
                 (hint, Some(extras.await))
             }
             Err(_) => return crate::routing::Selection::of(Admission::Unavailable("store")),
@@ -1165,6 +1168,7 @@ impl Runner {
                     run.scope.as_ref(),
                     Some(fence),
                     requested_tier,
+                    run.refuses_limit,
                     extras,
                     deadline,
                     || self.now(),

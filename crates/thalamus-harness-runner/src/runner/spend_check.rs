@@ -316,12 +316,16 @@ impl Runner {
             .map_or(true, |runs| runs.iter().any(RunRecord::is_spend_paused))
     }
 
-    pub(super) fn record_spend_pause_in(
+    pub(super) fn record_spend_denial_in(
         &self,
         tx: &mut store::Tx<'_>,
         run: &mut RunRecord,
         pause: SpendPause,
     ) -> rusqlite::Result<Stop> {
+        if run.refuses_limit {
+            self.end_at_spend_limit_in(tx, run, Some(pause.as_ref().limit()))?;
+            return Ok(Stop::RunEnded);
+        }
         let detail = pause.as_ref().limit().clone();
         let stop = Stop::Paused(pause.as_ref().refusal());
         let now = self.now();
@@ -704,7 +708,7 @@ impl Runner {
         let answer = match relay {
             Some(relay) => {
                 relay
-                    .budget_verdict(run.scope.as_ref(), &question, deadline)
+                    .budget_verdict(run.scope.as_ref(), &question, run.refuses_limit, deadline)
                     .await
             }
             None => None,
@@ -732,7 +736,7 @@ impl Runner {
                     spend_limit,
                     budget_verdict,
                 };
-                Ok(Err(self.record_spend_pause_in(
+                Ok(Err(self.record_spend_denial_in(
                     tx,
                     &mut run,
                     SpendPause::Verdict(pause),

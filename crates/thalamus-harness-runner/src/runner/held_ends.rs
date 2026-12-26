@@ -740,6 +740,7 @@ fn hand_over_withdrawn(
                     agent_id: send.agent_id.clone(),
                     budget_hold: None,
                     spend_checks: None,
+                    refuses_limit: send.refuses_limit,
                     state: "pending".into(),
                     reason: None,
                     error: None,

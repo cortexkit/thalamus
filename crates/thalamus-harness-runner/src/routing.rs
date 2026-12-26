@@ -96,6 +96,8 @@ const WARM_HINT_WAIT: Duration = Duration::from_millis(300);
 pub(crate) struct Extras {
     head_turn: bool,
     service_tier: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    no_card: bool,
 }
 const PRIOR_OBSERVATION_WAIT: Duration = Duration::from_millis(200);
 
@@ -2245,6 +2247,7 @@ impl Relay {
             scope,
             None,
             Default::default(),
+            false,
             None,
             deadline,
             now,
@@ -2257,16 +2260,24 @@ impl Relay {
         &self,
         head_scope: bool,
         requested_tier: cortexkit_role_llm_runner::service_tier::ServiceTier,
+        refuses_limit: bool,
         deadline: tokio::time::Instant,
     ) -> Extras {
-        if !head_scope && requested_tier.is_standard() {
+        if !head_scope && requested_tier.is_standard() && !refuses_limit {
             return Extras::default();
         }
         let bound = deadline.min(tokio::time::Instant::now() + WARM_HINT_WAIT);
         match tokio::time::timeout_at(bound, self.provider.target()).await {
             Ok(Ok((module, listed))) => {
-                self.extras(&module, listed, head_scope, requested_tier, bound)
-                    .await
+                self.extras(
+                    &module,
+                    listed,
+                    head_scope,
+                    requested_tier,
+                    refuses_limit,
+                    bound,
+                )
+                .await
             }
             _ => Extras::default(),
         }
@@ -2278,9 +2289,10 @@ impl Relay {
         mut listed: Option<BTreeSet<String>>,
         head_scope: bool,
         requested_tier: cortexkit_role_llm_runner::service_tier::ServiceTier,
+        refuses_limit: bool,
         bound: tokio::time::Instant,
     ) -> Extras {
-        if !head_scope && requested_tier.is_standard() {
+        if !head_scope && requested_tier.is_standard() && !refuses_limit {
             return Extras::default();
         }
         if listed.is_none() {
@@ -2293,6 +2305,7 @@ impl Relay {
         Extras {
             head_turn: head_scope && lists(cortexkit_role_routing::capabilities::ACCOUNT_HEAD_TURN),
             service_tier: !requested_tier.is_standard() && lists("service_tier"),
+            no_card: refuses_limit && lists(crate::runner::spend_limit::ACCOUNT_FOR_CARD),
         }
     }
 
@@ -2312,6 +2325,7 @@ impl Relay {
         scope: Option<&SessionScope>,
         fence: Option<SelectionFence>,
         requested_tier: cortexkit_role_llm_runner::service_tier::ServiceTier,
+        refuses_limit: bool,
         extras: Option<Extras>,
         deadline: tokio::time::Instant,
         now: impl Fn() -> u64,
@@ -2354,12 +2368,22 @@ impl Relay {
                 Some(extras) => extras,
                 None => {
                     let bound = deadline.min(tokio::time::Instant::now() + WARM_HINT_WAIT);
-                    self.extras(&module, capabilities, head_scope, requested_tier, bound)
-                        .await
+                    self.extras(
+                        &module,
+                        capabilities,
+                        head_scope,
+                        requested_tier,
+                        refuses_limit,
+                        bound,
+                    )
+                    .await
                 }
             };
             if extras.head_turn {
                 params["head_turn"] = json!(true);
+            }
+            if extras.no_card {
+                crate::runner::spend_limit::no_card(&mut params);
             }
             if extras.service_tier {
                 params["service_tier"] = json!(requested_tier);

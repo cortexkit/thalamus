@@ -1501,6 +1501,7 @@ fn person_run(
         agent_id: None,
         budget_hold: None,
         spend_checks: None,
+        refuses_limit: false,
         state: "active".into(),
         reason: None,
         error: None,

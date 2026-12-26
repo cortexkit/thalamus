@@ -181,6 +181,7 @@ const ACCEPTED_FIELDS: &[&str] = &[
     "retention_policy",
     "route_decision_id",
     super::plan_wait::FIELD,
+    super::spend_limit::FIELD,
     "service_tier",
     "reasoning_mode",
     "model",
@@ -403,7 +404,10 @@ pub(super) fn field_digests(
         // the same send, and nothing of the label is stored.
         !matches!(k.as_str(), "send_id" | "session_class" | DEADLINE_FIELD) && !v.is_null()
     }) {
-        fields.insert(name.clone(), digest(name, value)?);
+        // The default is omitted so a stored send from before the option still matches `wait`.
+        if name != super::spend_limit::FIELD || value.as_str() != Some(super::spend_limit::WAIT) {
+            fields.insert(name.clone(), digest(name, value)?);
+        }
     }
     if !fields.contains_key("delivery") {
         fields.insert("delivery".into(), digest("delivery", &json!("queue"))?);
@@ -1053,6 +1057,7 @@ impl Runner {
         if object.get("send_id").is_none_or(Value::is_null) {
             return Err(unkeyed(binding, self.session(&session_ref)?.as_ref()));
         }
+        self.check_on_spend_limit(&object)?;
         super::service_tier::require_declared(
             super::service_tier::parse(&object)?,
             &self.delivery_describe(binding.harness()),
@@ -3530,6 +3535,7 @@ impl Runner {
             structured_request: structured_request.clone(),
             routing_checked: None,
             wait_for_account: own.waits_for_plan,
+            refuses_limit: own.refuses_limit,
             interrupt_target,
             interrupt_started: interrupting,
             model: (!joins).then(|| run_model.clone()).flatten(),
@@ -3645,6 +3651,7 @@ impl Runner {
                         agent_id: send.agent_id.clone(),
                         budget_hold: None,
                         spend_checks: None,
+                        refuses_limit: send.refuses_limit,
                         state: "error".into(),
                         reason: None,
                         error: Some(serde_json::to_value(error).expect("run error is JSON")),
@@ -3696,6 +3703,7 @@ impl Runner {
                         agent_id: send.agent_id.clone(),
                         budget_hold: None,
                         spend_checks: None,
+                        refuses_limit: send.refuses_limit,
                         state: "pending".into(),
                         reason: None,
                         error: None,
@@ -3821,8 +3829,8 @@ impl Runner {
             && starter_turn
             && drain != Some(super::host_drain::Phase::Stopping)
             && (joins || (drain.is_none() && !self.intake_running(session_ref)));
-        // A run started under the caller's routing decision checks it with routing
-        // before its prompt reaches the host; a refused decision ends the run there.
+        // Check a routing decision or a run that won't wait at a spending limit before
+        // its prompt reaches the host.
         let decision_ready = !starts_now
             || joins
             || Box::pin(self.run_start_preflight(session_ref, guard, &session, &send)).await?;
@@ -4589,9 +4597,10 @@ impl Runner {
         {
             return Ok(false);
         }
-        let Some(decision) = send.route_decision_id.as_deref() else {
+        let decision = send.route_decision_id.as_deref();
+        if decision.is_none() && !send.refuses_limit {
             return Ok(true);
-        };
+        }
         let ready = |stored: &SendRecord| {
             stored.state == SendState::Accepted
                 && stored.delivery_id == send.delivery_id
@@ -4621,7 +4630,7 @@ impl Runner {
             return Ok(false);
         };
         if self
-            .route_decision_refused(
+            .route_start_refused(
                 session_ref,
                 guard,
                 session,
@@ -4657,27 +4666,23 @@ impl Runner {
         first.then(|| RoutePreflight { runner: self, key })
     }
 
-    /// Before a run started under the caller's routing decision hands its prompt to the
-    /// host, ask routing for the run's account under that decision. The run's later
-    /// account requests reuse routing's answer. When routing refuses the decision as
-    /// `unknown_decision`, the run ends `error` with `routing_decision_refused` before
-    /// any model call, and this returns true: otherwise the host's auth plugin, getting
-    /// no account from the runner, would pick one itself. Without a routing relay, or
-    /// without a model to ask about, nothing is checked here, and the plugin's own
-    /// account requests carry the decision.
+    /// Ask about a caller's routing decision or a run that won't wait at a spending limit
+    /// before the host takes its prompt. That lets the runner retire the send without adding
+    /// the words to the host's history. Without routing or a known model, the host's own account
+    /// question checks the run later.
     ///
     /// The model asked about is `run_model`, the one the run runs under, when the
     /// harness records one. The model the session was launched with is only the fallback:
     /// a session whose plan has since changed its model no longer uses it, and the
     /// caller's decision was made for the model in use.
-    async fn route_decision_refused(
+    async fn route_start_refused(
         &self,
         session_ref: &str,
         guard: &mut Option<super::session_lock::SessionGuard>,
         session: &SessionRecord,
         run: &RunRecord,
         run_model: Option<&thalamus_harness::ledger::RunModel>,
-        decision: &str,
+        decision: Option<&str>,
     ) -> Result<bool, Refusal> {
         let relay = self
             .store
@@ -4686,9 +4691,12 @@ impl Runner {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         let model = asked_model(session, run_model);
-        let (Some(relay), Some((provider, model))) = (relay, model) else {
+        let (Some(relay), Some((mut provider, model))) = (relay, model) else {
             return Ok(false);
         };
+        if decision.is_none() {
+            super::provider_names::normalize_provider(&mut provider);
+        }
         // The session lock is released while routing answers (module calls never run
         // under it).
         let selection = self
@@ -4703,20 +4711,29 @@ impl Runner {
                     None,
                     None,
                     None,
-                    Some(decision),
+                    decision,
                     None,
-                    false,
+                    decision.is_none() && session.head_scope,
                     run.scope.as_ref(),
                     // The spending check needs a run the host has already taken.
                     // This prompt is still pending, but its speed is already known.
                     None,
                     run.requested_tier,
+                    run.refuses_limit,
                     None,
                     tokio::time::Instant::now() + crate::routing::TIMEOUT,
                     || self.now(),
                 ),
             )
             .await?;
+        if run.refuses_limit && selection.refused.as_deref() == Some(super::spend_limit::REASON) {
+            let detail = selection
+                .spend_denial
+                .as_ref()
+                .map(|denial| &denial.spend_limit);
+            self.refuse_spend_before_handover(session_ref, session, run, detail)?;
+            return Ok(true);
+        }
         // The plugin can reuse this admission without another routing answer.
         // Record even a downgrade to Standard before making it reusable.
         if let Some(tier) = selection.tier_chosen {
@@ -4729,7 +4746,7 @@ impl Runner {
             }
         }
         relay.remember_selection(session_ref, &run.run_id, &provider, &model, &selection);
-        if selection.refused.as_deref() != Some(UNKNOWN_DECISION) {
+        if decision.is_none() || selection.refused.as_deref() != Some(UNKNOWN_DECISION) {
             return Ok(false);
         }
         let mut error = cortexkit_role_llm_runner::run::RunError::new(

@@ -61,6 +61,7 @@ async fn follow(
             None,
             None,
             Continuation { after, exhausted },
+            false,
             tokio::time::Instant::now() + TIMEOUT,
             || 500,
         )

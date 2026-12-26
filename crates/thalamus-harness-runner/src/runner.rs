@@ -125,6 +125,7 @@ mod scenario_copy;
 pub mod send;
 pub mod spend_check;
 mod spend_holds;
+pub(crate) mod spend_limit;
 pub mod spend_resume;
 #[cfg(all(any(test, feature = "test-seams"), unix))]
 pub use send::SEND_RECORDED_BARRIER;
@@ -2456,6 +2457,8 @@ pub struct SendRecord {
     /// Whether the send waits here while its plan's limit is used up ([`plan_wait`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wait_for_account: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refuses_limit: bool,
     /// A pending send held for a host update, for startup recovery or for its plan's reset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_awaits: Option<Box<cortexkit_role_llm_runner::awaits::RunAwaits>>,
@@ -2576,6 +2579,8 @@ pub struct RunRecord {
     pub budget_hold: Option<crate::routing::PlacedHold>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spend_checks: Option<spend_check::Checks>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refuses_limit: bool,
     /// `pending` until its prompt lands, then `active`, then a terminal state.
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2860,6 +2865,7 @@ pub struct Runner {
     /// that takes a member which it doesn't declare misleads its callers.
     plan_waits: std::sync::atomic::AtomicBool,
     session_holds: std::sync::atomic::AtomicBool,
+    spend_limit_refusals: std::sync::atomic::AtomicBool,
     plan_pauses: std::sync::atomic::AtomicBool,
     /// The exact output cap last answered to each session's host plugin, if any.
     answered_output_caps: Mutex<BTreeMap<String, Option<u64>>>,
@@ -3335,6 +3341,7 @@ impl Runner {
             plan_looks: Default::default(),
             plan_waits: Default::default(),
             session_holds: Default::default(),
+            spend_limit_refusals: Default::default(),
             plan_pauses: Default::default(),
             answered_output_caps: Mutex::default(),
             delivery_offers: Mutex::new(std::collections::BTreeSet::new()),

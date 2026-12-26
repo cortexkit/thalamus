@@ -529,6 +529,7 @@ async fn ask(
             .budget_verdict(
                 run.scope.as_ref(),
                 &pause.question,
+                run.refuses_limit,
                 tokio::time::Instant::now() + VERDICT_WAIT,
             )
             .await

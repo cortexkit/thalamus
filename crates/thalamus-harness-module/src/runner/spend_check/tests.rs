@@ -16,6 +16,8 @@ use tokio::time::Instant;
 
 #[path = "tests/claude_gate.rs"]
 mod claude_gate;
+#[path = "tests/refuse_limit.rs"]
+mod refuse_limit;
 #[path = "tests/restart_guards.rs"]
 mod restart_guards;
 #[path = "tests/resume.rs"]
@@ -136,6 +138,16 @@ impl Rig {
         held: bool,
         account: impl FnOnce(&Fake),
     ) -> Self {
+        Self::start_with_spend_policy(owner, decision, held, None, account).await
+    }
+
+    async fn start_with_spend_policy(
+        owner: Binding,
+        decision: bool,
+        held: bool,
+        policy: Option<&str>,
+        account: impl FnOnce(&Fake),
+    ) -> Self {
         let f = match owner.identity.harness.as_str() {
             host::PI => stand_in::fixture_for(host::PI),
             host::CLAUDE_CODE => stand_in::fixture_for(host::CLAUDE_CODE),
@@ -152,6 +164,10 @@ impl Rig {
             "model":{"provider":"anthropic","model":"opus"}});
         if decision {
             send["route_decision_id"] = json!("decision");
+        }
+        if let Some(policy) = policy {
+            f.runner.set_spend_limit_refusals(true);
+            send["on_spend_limit"] = json!(policy);
         }
         f.call(&owner, "session.send", send).await.unwrap();
         f.handover_finished(&session).await;

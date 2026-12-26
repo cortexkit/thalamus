@@ -41,7 +41,7 @@ impl Runner {
         question.agent_id = run.scope.as_ref().and(run.agent_id.clone());
         let question = Question::Priced(question);
         let answer = relay
-            .budget_verdict(run.scope.as_ref(), &question, deadline)
+            .budget_verdict(run.scope.as_ref(), &question, run.refuses_limit, deadline)
             .await;
         let (budget_verdict, spend_limit) = match answer {
             Some(Verdict::Allow {
@@ -105,7 +105,7 @@ impl Runner {
                     spend_limit,
                     budget_verdict,
                 };
-                Ok(Err(self.record_spend_pause_in(
+                Ok(Err(self.record_spend_denial_in(
                     tx,
                     &mut run,
                     SpendPause::Verdict(pause),
