@@ -1,0 +1,70 @@
+name: Real agents on Windows
+# Not for main.
+on:
+  push:
+    branches: ['win-cc-*']
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_TERM_COLOR: never
+  RUST_MIN_STACK: '16777216'
+jobs:
+  real:
+    name: ${{ matrix.agent }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-11-arm]
+        agent: [claude]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - uses: taiki-e/install-action@nextest
+      - name: The agent and its tests
+        run: |
+          set -ux
+          command -v python3 || cp "$(command -v python)" "$(dirname "$(command -v python)")/python3.exe"
+          T="$(cygpath -m "$RUNNER_TEMP")"
+          case "$RUNNER_ARCH" in ARM64) A=arm64 ;; *) A=x64 ;; esac
+          (cd pi-extension/thalamus && npm ci --ignore-scripts --no-audit --no-fund)
+          (cd opencode2-plugin/thalamus && npm ci --ignore-scripts --no-audit --no-fund)
+          case "${{ matrix.agent }}" in
+            opencode)
+              npm install -g --prefix "$T/oc" @opencode/cli@2.6.7
+              B="$(find "$T/oc" -name opencode.exe | head -1)"; "$B" --version
+              export THALAMUS_OPENCODE2_BIN="$(cygpath -w "$B")"
+              F='test(real_opencode2_a_request_after_a_tool_result_goes_out_without_asking) or test(real_opencode2_session_runs_a_turn_and_stores_it) or test(real_opencode2_first_send_answers_pending_then_runs_the_turn) or test(real_opencode2_a_turn_in_flight_finishes_under_its_run_id_across_a_restart) or test(real_opencode2_an_interrupting_message_goes_out_without_the_stopped_reply) or test(real_opencode2_a_stored_photo_reads_as_a_media_ref) or test(real_opencode2_head_starts_without_a_turn) or test(real_opencode2_held_tool_call_completes_with_its_late_result) or test(real_opencode2_a_runs_tool_calls_are_listed)' ;;
+            claude)
+              mkdir -p "$T/cc"
+              (cd "$T/cc" && npm pack "@anthropic-ai/claude-code-win32-$A@2.1.358" && tar -xzf ./*.tgz && mv package/claude.exe . )
+              "$T/cc/claude.exe" --version
+              export THALAMUS_CLAUDE_CODE_BIN="$(cygpath -w "$T/cc/claude.exe")"
+              F='test(real_claude_code_runs_a_plan_tool_and_its_requests_carry_only_the_plan) or test(real_claude_code_stops_a_running_turn) or test(real_claude_code_takes_a_steer_into_the_running_turn) or test(real_claude_code_resumes_after_a_module_restart) or test(real_claude_code_resumes_a_cut_step_under_the_same_run) or test(real_claude_code_sends_photos_and_a_document) or test(real_claude_code_renders_each_request_from_its_view) or test(real_claude_code_first_send_answers_pending) or test(real_claude_code_tool_free_child_answers) or test(real_claude_code_steer_during_a_tool_call_joins)' ;;
+            pi)
+              npm install -g --prefix "$T/roaming/npm" @earendil-works/pi-coding-agent@1.11.0
+              node probes/pi-sign-ins/set.mjs 1 "$T/plugins" anthropic-auth@2.30.0 openai-auth@1.33.0 claustrum-auth@0.6.7 antigravity-auth@3.2.14
+              export THALAMUS_TEST_PERSONS_PI="$T/roaming/npm" THALAMUS_TEST_PI_SIGN_INS="$T/plugins"
+              F='test(persons_pi::)' ;;
+            antigravity)
+              bash probes/antigravity-windows/fetch.sh "$T/agy" "$A"
+              python -m zipfile -e "$T"/agy/*.zip "$T/agy"; "$T/agy/antigravity.exe" --version
+              export THALAMUS_ANTIGRAVITY_BIN="$(cygpath -w "$T/agy/antigravity.exe")"
+              F='test(real_antigravity_an_interrupt_stops_the_turn_and_a_lost_agent_leaves_a_reason) or test(real_antigravity_a_moved_chat_goes_on_with_the_same_request) or test(real_antigravity_a_left_steer_no_agent_takes_reads_not_delivered) or test(real_antigravity_a_long_chat_goes_on_by_the_agents_own_checkpoint)' ;;
+          esac
+          cargo build --locked -p thalamus-harness-module --features test-support --bin ck-thalamus-harness || exit 1
+          export THALAMUS_TEST_HOLDER_IMAGE="$(cygpath -w "$PWD/target/debug/ck-thalamus-harness.exe")"
+          cargo nextest run --locked -p thalamus-harness-module --features test-support --lib --run-ignored only --no-fail-fast -j 2 -E "$F" 2>&1 | cut -c1-1500
+          exit ${PIPESTATUS[0]}
