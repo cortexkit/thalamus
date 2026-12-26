@@ -31,6 +31,11 @@ const CLOSED_POLL_MS: u64 = 3_600_000;
 const MAX_FAILURES: u32 = 12;
 const FIRST_BACKOFF_MS: u64 = 5_000;
 const MAX_BACKOFF_MS: u64 = 300_000;
+/// How long a retired head's stream waits for the next try after [`MAX_FAILURES`].
+const LATE_RETRY_MS: u64 = 3_600_000;
+/// How a warning says that the tries go on. It goes once one succeeds; a warning of a refusal for
+/// good stays.
+const TRIES_GO_ON: &str = "still fails and is tried again every hour";
 
 fn retry_delay(failures: u32, stop: bool) -> Option<u64> {
     (!stop && failures < MAX_FAILURES)
@@ -273,33 +278,43 @@ impl Pending {
     fn refused(&mut self, now: u64, op: &str, error: &DoorError, stop: bool) {
         self.failures += 1;
         let mut delay = retry_delay(self.failures, stop);
-        if delay.is_none() && !stop && self.ends_with_session() {
+        if delay.is_none() && !stop {
             // Nobody else would ever remove what the person deleted here.
-            delay = Some(MAX_BACKOFF_MS);
+            delay = Some(if self.ends_with_session() {
+                MAX_BACKOFF_MS
+            } else {
+                self.drop_retry_warning();
+                if self.warning.is_none() {
+                    self.warning = Some(format!(
+                        "{op} {TRIES_GO_ON} for {}: {}",
+                        self.session, error.code
+                    ));
+                }
+                LATE_RETRY_MS
+            });
         }
         if let Some(delay) = delay {
             self.due = Some(now.saturating_add(delay));
             tracing::info!(target: "agent_streams", session = %self.session, op, code = %error.code, delay, "stream discard will retry");
         } else {
-            let reason = if stop {
-                "refused"
-            } else {
-                "retry limit reached"
-            };
-            if stop {
-                tracing::error!(target: "agent_streams", session = %self.session, op, code = %error.code, "stream discard stopped");
-            } else {
-                tracing::warn!(target: "agent_streams", session = %self.session, op, code = %error.code, "stream discard retry limit reached");
-            }
-            self.warning = Some(format!(
-                "{op} {reason} for {}: {}",
-                self.session, error.code
-            ));
+            tracing::error!(target: "agent_streams", session = %self.session, op, code = %error.code, "stream discard stopped");
+            self.warning = Some(format!("{op} refused for {}: {}", self.session, error.code));
             if self.confirmed {
                 self.finish_container(now);
             } else {
                 self.due = None;
             }
+        }
+    }
+
+    /// A try succeeded, or a newer failure is about to be told: the warning that tries fail goes.
+    fn drop_retry_warning(&mut self) {
+        if self
+            .warning
+            .as_ref()
+            .is_some_and(|warning| warning.contains(TRIES_GO_ON))
+        {
+            self.warning = None;
         }
     }
 
@@ -456,6 +471,7 @@ impl Worker {
         } else {
             match self.resolver.resolve(&pending.agent).await {
                 Ok(Resolution::Deleted) => {
+                    pending.drop_retry_warning();
                     let now = (self.clock)();
                     let first = *pending.first_deleted_at.get_or_insert(now);
                     let ready_at = first.saturating_add(CONFIRM_MS);
@@ -468,6 +484,7 @@ impl Worker {
                     }
                 }
                 Ok(Resolution::Live | Resolution::Archived) if pending.closed => {
+                    pending.drop_retry_warning();
                     pending.first_deleted_at = None;
                     pending.failures = 0;
                     pending.due = Some(now.saturating_add(CLOSED_POLL_MS));
@@ -624,6 +641,7 @@ impl Worker {
         match result {
             Ok(floor) => {
                 tracing::info!(target: "agent_streams", session = %pending.session, floor, "retired head's stream discarded");
+                pending.drop_retry_warning();
                 pending.finish_container(now);
             }
             Err(error) => {

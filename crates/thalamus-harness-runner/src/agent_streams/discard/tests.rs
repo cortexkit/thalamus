@@ -769,7 +769,7 @@ async fn unknown_resolution_retries_to_a_durable_health_warning() {
     }
     assert_eq!(worker.one().await.unwrap(), Some(0));
     let restarted = rig.worker(&producer);
-    assert_eq!(restarted.one().await.unwrap(), None);
+    assert_eq!(restarted.one().await.unwrap(), Some(LATE_RETRY_MS));
     assert_eq!(rig.calls().len(), 12);
     assert!(rig.discards().is_empty());
     restarted.refresh_warning().unwrap();
@@ -779,7 +779,52 @@ async fn unknown_resolution_retries_to_a_durable_health_warning() {
         .unwrap()
         .as_ref()
         .unwrap()
-        .contains("retry limit reached"));
+        .contains(TRIES_GO_ON));
+}
+
+/// An agent that was deleted while neither its registry nor its backup could be reached for hours.
+/// Each question goes on once an hour, with a warning until it is answered.
+#[tokio::test(start_paused = true)]
+async fn a_deleted_agents_stream_goes_also_after_an_outage_of_hours() {
+    let replies = (0..20)
+        .map(|_| Err(DoorError::new("unavailable", "test outage")))
+        .chain([Ok(Resolution::Deleted), Ok(Resolution::Deleted)]);
+    let rig = Rig::new(true, replies, false).await;
+    let producer = rig.producer(crate::agent_data::STREAM_NAMING, None);
+    let worker = rig.worker(&producer);
+    let warned = || {
+        worker.refresh_warning().unwrap();
+        worker.warning.lock().unwrap().is_some()
+    };
+    rig.release().await;
+    for failures in 1..=20 {
+        assert_eq!(worker.one().await.unwrap(), Some(0));
+        let delay = worker.one().await.unwrap().unwrap();
+        assert_eq!(delay == LATE_RETRY_MS, failures >= 12, "{failures}");
+        assert_eq!(warned(), failures >= 12, "{failures}");
+        rig.advance(delay);
+    }
+    assert_eq!(worker.one().await.unwrap(), Some(0));
+    assert!(!warned(), "the registry answers");
+    assert_eq!(worker.one().await.unwrap(), Some(CONFIRM_MS));
+    rig.advance(CONFIRM_MS);
+    assert_eq!(worker.one().await.unwrap(), Some(0));
+    assert_eq!(rig.calls().len(), 22);
+
+    for failures in 1..=20 {
+        rig.door
+            .door
+            .refuse_next("session.discard", "unavailable", Value::Null);
+        assert_eq!(worker.one().await.unwrap(), Some(0));
+        let delay = worker.one().await.unwrap().unwrap();
+        assert_eq!(delay == LATE_RETRY_MS, failures >= 12, "{failures}");
+        assert_eq!(warned(), failures >= 12, "{failures}");
+        rig.advance(delay);
+    }
+    assert_eq!(worker.one().await.unwrap(), Some(0));
+    assert_eq!(rig.discards(), vec![rig.container(); 21]);
+    assert_eq!(worker.one().await.unwrap(), None);
+    assert!(!warned());
 }
 
 #[tokio::test(start_paused = true)]

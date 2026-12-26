@@ -2235,8 +2235,9 @@ stamp. It keeps Engram history on a merge or if the agent is still live. Only tw
 `retired` answers with reason `deleted`, at least one minute apart, authorize
 discard. The runner stops writing that head's stream, then asks Engram to discard
 its active container and any distinct legacy container recorded for the same head.
-Transient failures retry with bounded backoff; a permanent refusal or exhausted
-retries are shown in the `agent_stream_discard` health component. The scheduled
+Transient failures retry with bounded backoff, and once an hour after the twelfth in
+a row, for as long as they last. The `agent_stream_discard` health component shows
+that they last, and it shows a permanent refusal, which ends the retries. The scheduled
 check and confirmation survive restart. This does not change the release reply
 or delay removal of the local session.
 
