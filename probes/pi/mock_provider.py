@@ -47,6 +47,7 @@ import os
 import re
 import time
 import threading
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -112,6 +113,8 @@ class Mock(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
+        # Usage readers tell one answer from another by this id, as with a real provider.
+        self.answer_id = f"chatcmpl-{uuid.uuid4().hex}"
         if self.path == "/release":
             Mock.turn_released.set()
             self.send_response(200)
@@ -273,7 +276,7 @@ class Mock(BaseHTTPRequestHandler):
         self.end_headers()
         if slow:
             text = delta["content"]
-            first = {"id": "chatcmpl-probe", "object": "chat.completion.chunk", "created": 1, "model": "probe",
+            first = {"id": self.answer_id, "object": "chat.completion.chunk", "created": 1, "model": "probe",
                      "choices": [{"index": 0, "delta": {**delta, "content": text[:6]}, "finish_reason": None}]}
             try:
                 self.wfile.write(("data: " + json.dumps(first) + "\n\n").encode())
@@ -298,9 +301,9 @@ class Mock(BaseHTTPRequestHandler):
                     except (BrokenPipeError, ConnectionResetError):
                         return
             delta = {"content": text[6:]}
-        chunk = {"id": "chatcmpl-probe", "object": "chat.completion.chunk", "created": 1, "model": "probe",
+        chunk = {"id": self.answer_id, "object": "chat.completion.chunk", "created": 1, "model": "probe",
                  "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
-        end = {"id": "chatcmpl-probe", "object": "chat.completion.chunk", "created": 1, "model": "probe",
+        end = {"id": self.answer_id, "object": "chat.completion.chunk", "created": 1, "model": "probe",
                "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
                "usage": usage}
         payload = "data: " + json.dumps(chunk) + "\n\ndata: " + json.dumps(end) + "\n\ndata: [DONE]\n\n"
@@ -319,7 +322,7 @@ class Mock(BaseHTTPRequestHandler):
                                            "function": {"name": "bash", "arguments": '{"command":"tr'}}]})
         try:
             for delta in deltas:
-                piece = {"id": "chatcmpl-probe", "object": "chat.completion.chunk", "created": 1, "model": "probe",
+                piece = {"id": self.answer_id, "object": "chat.completion.chunk", "created": 1, "model": "probe",
                          "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
                 self.wfile.write(("data: " + json.dumps(piece) + "\n\n").encode())
                 self.wfile.flush()
@@ -337,7 +340,7 @@ class Mock(BaseHTTPRequestHandler):
         self.end_headers()
 
         def chunk(delta, finish=None):
-            return {"id": "chatcmpl-probe", "object": "chat.completion.chunk", "created": 1,
+            return {"id": self.answer_id, "object": "chat.completion.chunk", "created": 1,
                     "model": "probe", "choices": [{"index": 0, "delta": delta,
                                                     "finish_reason": finish}]}
 
