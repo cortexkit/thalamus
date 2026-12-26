@@ -392,7 +392,7 @@ deletion rule below.
   for tools. That request is charged to the run when the gateway knows it is still
   waiting at send time. Session-level warming, fork requests and reports without a
   known run leave both columns NULL. See the
-  [head and worker capture](../crates/thalamus-harness-module/test-vectors/payer-runs-v1/).
+  [head and worker capture](../crates/thalamus-harness-module/test-vectors/payer-runs-v1.1/).
 - **Deletion.** A finished session's rows are deleted once Astrocyte's `watermark.get`
   is at or past each row's `recorded_at_ms` plus 60 seconds. If the daemon catalog
   confirms Astrocyte is not installed, the same 60-second row age is measured against

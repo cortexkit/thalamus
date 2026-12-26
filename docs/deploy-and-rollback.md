@@ -168,7 +168,7 @@ adds `payer_record.admission_id` when it opens the store. A build that knows onl
 adds nullable columns without advancing the `payer` chain or the schema marker.
 A schema-2 rollback build reads and writes the same database, leaving the new columns
 NULL on rows it writes. Before placing a build that writes those columns, check Astrocyte's
-join with the [payer Runs sample](../crates/thalamus-harness-module/test-vectors/payer-runs-v1/).
+join with the [payer Runs sample](../crates/thalamus-harness-module/test-vectors/payer-runs-v1.1/).
 
 Keep the currently placed binary as the rollback copy (the whole app for a bundled
 macOS release), then run, for the module's live store:

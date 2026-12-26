@@ -200,7 +200,7 @@ pub mod thinking;
 pub(crate) mod turn_events;
 #[cfg(any(test, feature = "test-seams"))]
 pub use tests::fakes as test_fakes;
-/// Build the publisher's event bodies for comparison with the payer-runs-v1 rows.
+/// Build the publisher's event bodies for comparison with the payer-runs rows.
 #[cfg(feature = "test-seams")]
 pub use turn_events::notices_without_run_records as test_turn_notices;
 #[cfg(test)]
