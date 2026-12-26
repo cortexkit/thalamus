@@ -56,11 +56,12 @@ impl Describe for Asker {
             Ok(ModuleControlResponseToModule::ScopeDescribe {
                 scope,
                 owner_synced,
+                owner_configured,
                 ..
             }) => Ok(Described {
                 // The daemon sends the stamp only of a live scope.
                 live: scope,
-                owner_synced,
+                owner_synced: owner_synced || !owner_configured,
             }),
             _ => Err(NoAnswer::Failed),
         }
@@ -107,12 +108,13 @@ mod tests {
     async fn the_daemons_answers_about_a_scope_are_read() {
         let stamp = json!({"owner": owner(), "ref": "agent-scope", "scope_epoch": 7,
             "kind": "head", "project_id": "p", "owner_authorized": true});
-        let reply = |status: &str, scope: Value, synced: bool| {
+        let reply = |status: &str, scope: Value, synced: bool, configured: bool| {
             json!({"op": "scope.describe", "status": status, "scope_epoch": 7,
-                "daemon_incarnation": "d", "owner_synced": synced, "owner_configured": true,
-                "scope": scope})
+                "daemon_incarnation": "d", "owner_synced": synced,
+                "owner_configured": configured, "scope": scope})
         };
-        let (request, live) = answered(FrameType::Response, reply("live", stamp, true)).await;
+        let live = reply("live", stamp, true, true);
+        let (request, live) = answered(FrameType::Response, live).await;
         assert_eq!(
             request,
             json!({"op": "scope.describe", "owner": owner(), "ref": "agent-scope"})
@@ -123,14 +125,20 @@ mod tests {
             (7, true)
         );
 
-        for (status, synced) in [("ended", true), ("not_live", false)] {
-            let (_, answer) =
-                answered(FrameType::Response, reply(status, Value::Null, synced)).await;
+        // An owner that the daemon's settings don't name never registers its scopes, so nobody
+        // waits for it.
+        for (status, synced, configured, over) in [
+            ("ended", true, true, true),
+            ("not_live", false, true, false),
+            ("not_live", false, false, true),
+        ] {
+            let reply = reply(status, Value::Null, synced, configured);
+            let (_, answer) = answered(FrameType::Response, reply).await;
             let expected = Described {
                 live: None,
-                owner_synced: synced,
+                owner_synced: over,
             };
-            assert_eq!(answer, Ok(expected), "{status}");
+            assert_eq!(answer, Ok(expected), "{status}, configured: {configured}");
         }
         let refusal = json!({"code": "backend_error", "message": "no"});
         let (_, answer) = answered(FrameType::Error, refusal).await;

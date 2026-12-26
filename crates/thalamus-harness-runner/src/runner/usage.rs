@@ -77,6 +77,8 @@ pub struct EntryFacts {
     pub usage: StepUsage,
     /// Host-reported timing beside a bare message, never stored in its body.
     pub step_timing: Option<crate::bridge::shim_v4::StepTiming>,
+    /// When the step ended, as the message's body says ([`Self::finished_at`]).
+    pub(crate) body_finished_at: Option<u64>,
     /// The host kept a first-token marker or provider response id.
     pub(crate) reply_marker: bool,
     /// Cache-write lifetime readings not representable in `StepUsage`.
@@ -88,6 +90,15 @@ pub struct EntryFacts {
 }
 
 impl EntryFacts {
+    /// When the step this entry records ended, by its host's clock: as the host reported it
+    /// beside the message, or as the message says itself.
+    pub(super) fn finished_at(&self) -> Option<u64> {
+        let reported = self.step_timing.as_ref();
+        reported
+            .map(|timing| timing.finished_at_ms)
+            .or(self.body_finished_at)
+    }
+
     /// The facts of an entry that adds nothing to its run: no answer, no step.
     pub(super) fn none() -> Self {
         Self {
@@ -103,6 +114,7 @@ impl EntryFacts {
             variant: None,
             usage: StepUsage::unreported(),
             step_timing: None,
+            body_finished_at: None,
             reply_marker: false,
             cache_write_split: (None, None),
             gateway_usage: None,

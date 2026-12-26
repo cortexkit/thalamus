@@ -3,7 +3,7 @@
 // the plugin kept it, the head's finished answer to it, and the fork's own messages.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdtempSync, readdirSync, utimesSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BASE_FILE_KEPT_MS, branchMessages, createBaseFiles, forkQuestionMessages, forkSuffix, forkToolResults, notCarriedByJson } from "../fork.ts";
@@ -355,6 +355,9 @@ test("a base is written only when JSON reads all of it back the same, and only u
   assert.deepEqual(readdirSync(dir), []);
   assert.equal(files.load("../outside"), undefined);
   assert.equal(files.load("fork_none"), undefined);
+  // A base that is there and can't be read isn't a missing one, which another would replace.
+  mkdirSync(join(dir, "fork_blocked.json"));
+  assert.throws(() => files.load("fork_blocked"), { code: "EISDIR" });
 });
 
 test("the answer is added in the order OpenCode hands a message, and the head's own request is left as it was", async () => {

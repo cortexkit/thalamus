@@ -108,7 +108,8 @@ async fn app_harness_move_freeze_rechecks_an_existing_status_hold() {
     let (mut f, owner, reference, key) = waiting().await;
     let mut scoped = owner.clone();
     scoped.set_folder(f._dir.path());
-    scoped.stamp.as_mut().unwrap().attributes.run_id = Some("another-run".into());
+    // Only the Fonso's own route takes its waiting status back.
+    scoped.stamp.as_mut().unwrap().attributes.agent_id = Some("another-agent".into());
     let answer = freeze(&f, &scoped, true, "").await;
     assert_eq!(answer["blocker"]["code"], "send_queued");
     let cut = f

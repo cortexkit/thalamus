@@ -84,6 +84,18 @@ impl Runner {
                 }
             };
             pass.after = reference;
+            // Forks this store doesn't know may still be another module's.
+            let file = match &locator {
+                Some(
+                    ContentLocator::Pi { file, .. }
+                    | ContentLocator::ClaudeCode { file, .. }
+                    | ContentLocator::Antigravity { file, .. },
+                ) => Some(file),
+                _ => None,
+            };
+            if file.is_some_and(|file| self.outside_data(file)) {
+                continue;
+            }
             pass.folder = match locator {
                 Some(ContentLocator::Pi { file, .. }) => file
                     .parent()

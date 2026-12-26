@@ -286,9 +286,9 @@ impl Runner {
         {
             return window();
         }
-        // A host-started head has no recorded owner for adopt until its first adoption
-        //: any attested caller reaches adopt, which checks the send_id and
-        // the plan, and binds the caller only when both pass.
+        // A host-started head has no recorded owner until its first adoption: any attested
+        // caller reaches adopt, which binds it only when it brings the head's own plan. The
+        // send_id says only whether the adoption is a repeat.
         if method == ops::SESSION_ADOPT && session.awaiting_adopt {
             return window();
         }

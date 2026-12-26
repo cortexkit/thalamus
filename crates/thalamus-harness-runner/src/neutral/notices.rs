@@ -205,8 +205,8 @@ impl Outbox {
     }
 
     /// Leave out of the notices still to be sent every `view_refused` whose refusal is
-    /// `render_failed`: the provider's latest Setup didn't declare
-    /// `compaction-render-failed/v1` (compaction contract W1.4), so it is never told.
+    /// `render_failed`: the provider is not known to declare
+    /// `compaction-render-failed/v1` (compaction contract W1.4), so it is not told.
     /// The rendering fallback the report was about applies all the same.
     pub fn withhold_render_failed(&mut self) {
         self.events.retain(|event| {
@@ -225,7 +225,7 @@ impl Outbox {
     /// revert emptied still gets its notice, with no `newest`. With `counting`, the
     /// carried entries get their token counts, and a notice carrying any count, its
     /// conditions' `system_tokens` and `tools_tokens` included, names their family.
-    /// `speaks_for` is whether the provider declared entry attribution at its last Setup:
+    /// `speaks_for` is whether the catalog confirmed the provider takes entry attribution:
     /// without it the carried entries leave out whose words they carry
     /// ([`super::speaks_for_as_declared`]), before the budget below weighs them.
     pub fn next(

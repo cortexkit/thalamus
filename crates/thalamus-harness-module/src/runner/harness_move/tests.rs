@@ -1392,6 +1392,7 @@ async fn harness_move_computer_snapshot_preserves_a_viewed_translated_tail() {
                     },
                     border: None,
                     messages: &[],
+                    runs: &[],
                     move_in_tag_floor: None,
                     newest: tail,
                     ordinal: 2,
@@ -1793,7 +1794,7 @@ async fn harness_move_reverse_keeps_native_media_and_signed_thinking_and_names_r
 #[tokio::test]
 async fn harness_move_stages_claude_import_under_the_given_route_name() {
     let (f, _, mut request) = source(false).await;
-    let name = "4c4cdc35-f155-43d8-a3a3-6dc94c5caf40";
+    let name = "00000000-0000-4000-8000-0000000000aa";
     request.session_name = Some(name.into());
     let reference = route_session_ref(claude_code::HARNESS, name);
     let root = f._dir.path();
@@ -1833,7 +1834,7 @@ async fn harness_move_stages_claude_import_under_the_given_route_name() {
     assert_eq!(
         list["session"],
         json!({
-            "runner": crate::runner_module(claude_code::HARNESS), "harness": "claude-code", "session": name,
+            "runner": crate::MODULE_ID, "harness": "claude-code", "session": name,
         })
     );
     assert_eq!(
@@ -1969,7 +1970,7 @@ async fn harness_move_request_has_magic_contexts_forward_setup_fields() {
     assert_eq!(
         wire["session"],
         json!({
-            "runner": crate::runner_module(claude_code::HARNESS), "harness": "claude-code", "session": name,
+            "runner": crate::MODULE_ID, "harness": "claude-code", "session": name,
         })
     );
     assert_eq!(
