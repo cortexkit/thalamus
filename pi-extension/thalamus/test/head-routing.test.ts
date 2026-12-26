@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHeadConnector } from "../head/connect.ts";
-import { installRouting, MAX_DEADLINE_MS, validOutputCap, validTurnNotes } from "../head/routing.ts";
+import { installRouting, MAX_DEADLINE_MS, registerFailureReports, validOutputCap, validTurnNotes } from "../head/routing.ts";
+import type { ExtensionAPI } from "../host.ts";
 import { createPlanNotes } from "../head/plan-notes.ts";
+import { clearChosenTier, tierPayload } from "../head/service-tier.ts";
 import type { RoutingAccessor } from "../head/routing.ts";
 import type { HeadSession } from "../head/bootstrap.ts";
 import type { RoutingBody, TurnNote } from "../wire.ts";
@@ -45,6 +47,22 @@ test("an_attached_head_relays_account_for_and_returns_routings_choice", async ()
   assert.equal(r.requests[1].payload.deadline_ms, 300, "the module is told the caller's deadline");
   await handle.accountFor({ provider: "anthropic", modelId: "m" }, { deadlineMs: 60_000 });
   assert.equal(r.requests[2].deadline, MAX_DEADLINE_MS, "no call waits past the cap");
+});
+
+test("the_level_routing_chose_with_the_account_reaches_the_request_of_each_provider_that_has_one", async () => {
+  const choice = { account_id: "acct-1", credential_id: "cred-1" };
+  rig(() => ({ choice, service_tier_chosen: "fast" }));
+  for (const [provider, api, level] of [
+    ["openai", "openai-codex-responses", { service_tier: "priority" }],
+    ["openai-platform", "openai-responses", { service_tier: "priority" }],
+    ["anthropic-platform", "anthropic-messages", { speed: "fast" }],
+    ["anthropic", "anthropic-messages", undefined],
+  ] as const) {
+    clearChosenTier("attached");
+    assert.deepEqual(await routing("attached")!.accountFor({ provider, modelId: "m" }), choice);
+    assert.deepEqual(tierPayload("attached", { api, provider, id: "m" }, {}), level, provider);
+  }
+  clearChosenTier("attached");
 });
 
 test("an_account_ask_forwards_the_integer_hold_budget_independently_of_the_rpc_deadline", async () => {
@@ -518,4 +536,28 @@ test("max_output_tokens_answers_the_runs_cap_and_null_for_none_a_detached_head_o
   cap = 2048;
   current = undefined;
   assert.equal(handle.max_output_tokens(), null, "a detached head answers null");
+});
+
+// The module reads a failed reply from Pi's session file, and what the failure means from the
+// report. The report has to be there first, or a used-up plan looks like any other failure.
+test("a_failed_reply_is_stored_only_after_the_reports_made_before_it", async () => {
+  let taken!: () => void;
+  rig(() => new Promise((resolve) => { taken = () => resolve({}); }));
+  let ended!: (event: unknown, ctx: unknown) => Promise<undefined>;
+  registerFailureReports(fake<ExtensionAPI>({ on: (_event: string, handler: typeof ended) => { ended = handler; } }));
+  const ctx = { sessionManager: { getSessionId: () => "attached" } };
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const store = (stopReason: string) => {
+    const seen = { stored: false };
+    void ended({ message: { role: "assistant", stopReason } }, ctx).then(() => { seen.stored = true; });
+    return seen;
+  };
+  routing("attached")!.report({ outcome: "exhausted" });
+  const failed = store("error");
+  const whole = store("stop");
+  await settle();
+  assert.deepEqual([failed.stored, whole.stored], [false, true]);
+  taken();
+  await settle();
+  assert.equal(failed.stored, true);
 });

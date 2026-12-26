@@ -312,3 +312,24 @@ fn import_list_pi_reads_an_unterminated_tail_across_blocks() {
         json!({"code":"unknown_entry","entry":null})
     );
 }
+
+/// Pi was started with `sudo` once, and one project's folder belongs to another user.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cannot_be_read_hides_only_its_own_chats() {
+    use std::os::unix::fs::PermissionsExt;
+    let (root, dir) = rig();
+    journal(&dir, "chat.jsonl", header(ID), &[]);
+    let closed = root.path().join("closed");
+    fs::create_dir(&closed).unwrap();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&closed).is_ok() {
+        return; // The tests run as root, which reads everything.
+    }
+    let hosts = crate::runner_assembly::test_move_hosts();
+    let reply = serde_json::to_value(list(hosts, root.path(), None, 10)).unwrap();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(reply["source"]["state"], "ok", "{reply}");
+    assert_eq!(reply["source"]["skipped"], 1, "{reply}");
+    assert_eq!(reply["sessions"].as_array().unwrap().len(), 1, "{reply}");
+}

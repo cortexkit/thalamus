@@ -175,12 +175,13 @@ pub(super) fn snapshot(
     location: &Path,
     root: &Path,
     native: &str,
+    destination: &str,
     image: &Path,
 ) -> Result<Snapshot, Refusal> {
     let path = resolve(location, root)?;
     let (folder, rows, expected, marker) = opencode2::open_store(&path)
         .map_err(read_error)?
-        .read(|conn| Ok(capture(conn, hosts, native, image)))
+        .read(|conn| Ok(capture(conn, hosts, native, destination, image)))
         .map_err(read_error)??;
     let (location, root, native) = (location.to_owned(), root.to_owned(), native.to_owned());
     let check = move || {
@@ -222,6 +223,7 @@ fn capture(
     conn: &Connection,
     hosts: &dyn MoveHosts,
     native: &str,
+    destination: &str,
     image: &Path,
 ) -> Result<(String, CapturedRows, Fingerprint, ImportMarker), Refusal> {
     let tx = conn.unchecked_transaction().map_err(host_unavailable)?;
@@ -235,6 +237,11 @@ fn capture(
     let (folder, mut info) = tx
         .query_row("SELECT * FROM session_v2 WHERE id=?1", [native], info)
         .map_err(host_unavailable)?;
+    if destination != native {
+        // The import API takes session info and messages with embedded parts; it assigns
+        // both sets of child rows to info.id. The children keep their own IDs and data.
+        info["id"] = json!(destination);
+    }
     let marker = ImportMarker::add_to(&mut info)?;
     let mut out = BufWriter::new(File::create_new(image).map_err(internal)?);
     out.write_all(b"{\"info\":").map_err(internal)?;
