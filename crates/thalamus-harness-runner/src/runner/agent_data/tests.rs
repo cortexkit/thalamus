@@ -17,13 +17,16 @@ mod export_recovery;
 #[cfg(test)]
 mod fences;
 #[cfg(test)]
+mod held_elsewhere;
+#[cfg(test)]
 mod registered_names;
 
 const CUT: &str = "0123456789abcdef0123456789abcdef";
 
 #[tokio::test]
-async fn file_move_versions_require_evidence_for_the_current_native_session() {
-    let f = fixture();
+async fn file_move_uses_installed_version_only_without_current_native_evidence() {
+    use crate::runner::program_refusal::NoProgram;
+    let f = crate::runner::stand_in::fixture_for(crate::runner::host::PI);
     let path = f._dir.path().join("native.jsonl");
     let mut head = Head {
         session_ref: "file-move-head".into(),
@@ -45,13 +48,19 @@ async fn file_move_versions_require_evidence_for_the_current_native_session() {
             .as_deref(),
         Some("source_host_version_unknown")
     );
-    f.runner
-        .note_pi_move_version(&head.session_ref, &head.native, "1.6.2");
+    *f.host.move_version.lock().unwrap() = Err(NoProgram::NoAnswer("probe timed out".into()));
     assert_eq!(
         f.runner.file_move_version(&head).await.unwrap_err().code,
-        RefusalCode::IncompatibleVersion
+        RefusalCode::Unavailable
     );
-    for version in ["1.7.0", "1.8.0", "1.9.0", "1.9.1", "1.10.0", "1.11.0"] {
+    *f.host.move_version.lock().unwrap() = Ok(Some("1.12.0".into()));
+    assert_eq!(
+        f.runner.file_move_version(&head).await.unwrap().as_deref(),
+        Some("1.12.0")
+    );
+    for version in [
+        "1.6.2", "1.7.0", "1.8.0", "1.9.0", "1.9.1", "1.10.0", "1.11.0", "1.12.0",
+    ] {
         f.runner
             .note_pi_move_version(&head.session_ref, &head.native, version);
         assert_eq!(
@@ -132,10 +141,10 @@ fn prepare_request(reference: &Ref) -> CutRequest {
 
 pub fn freeze_opencode2_head(runner: &Runner, session_ref: &str) {
     runner
-        .freeze_move_sessions(&prepare_request(&Ref::new(
-            "opencode2-session",
-            session_ref,
-        )))
+        .freeze_move_sessions(
+            &prepare_request(&Ref::new("opencode2-session", session_ref)),
+            None,
+        )
         .unwrap();
 }
 
@@ -379,7 +388,7 @@ async fn writer_first_prepare_sees_committed_work_and_other_activity_stays_open(
         let req = prepare_request(&reference);
         let prepare = scope.spawn(move || {
             on_gate_edge(GateEdge::PrepareWaiting, move || waiting.send(()).unwrap());
-            runner.freeze_move_sessions(&req)
+            runner.freeze_move_sessions(&req, None)
         });
         waited.recv().unwrap();
         // A separate session can enter and leave while SQLite's writer is occupied.
@@ -410,7 +419,7 @@ async fn prepare_first_refuses_a_queued_writer_before_its_callback_runs() {
                 holding.send(()).unwrap();
                 blocked.recv().unwrap();
             });
-            runner.freeze_move_sessions(&req)
+            runner.freeze_move_sessions(&req, None)
         });
         held.recv().unwrap();
         assert!(
@@ -447,7 +456,7 @@ async fn a_rolled_back_freeze_reopens_admission() {
         .unwrap();
     let refusal = f
         .runner
-        .freeze_move_sessions(&prepare_request(&reference))
+        .freeze_move_sessions(&prepare_request(&reference), None)
         .unwrap_err();
     assert_eq!(refusal.code.as_str(), "unavailable");
     assert!(!f.runner.store.cuts.gate.has_freezes());
@@ -1065,6 +1074,19 @@ async fn a_restore_on_the_computer_that_wrote_the_archive_reopens_its_closed_cop
     };
     f.runner.restore_lost(&lost).unwrap();
     marked(1);
+    let offline = database.with_extension("offline");
+    std::fs::rename(&database, &offline).unwrap();
+    let refused = f
+        .runner
+        .agent_data(step("activate", Some(CUT)))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, RefusalCode::Unavailable);
+    assert!(f
+        .store
+        .with_read(|conn| cuts::is_closed(conn, key))
+        .unwrap());
+    std::fs::rename(offline, database).unwrap();
     assert_eq!(
         f.runner
             .agent_data(step("activate", Some(CUT)))
@@ -1376,6 +1398,7 @@ async fn an_unfinished_runner_state_frame_keeps_the_freeze_until_it_is_finished(
         .finish_abort(
             &request("abort", std::slice::from_ref(&reference)),
             &json!({}),
+            0,
         )
         .unwrap_err();
     assert_eq!(
@@ -1386,7 +1409,7 @@ async fn an_unfinished_runner_state_frame_keeps_the_freeze_until_it_is_finished(
         })
     );
     // A refused prepare must not thaw either: harness bytes cannot follow a partial frame.
-    cuts.cancel_prepare(CUT).unwrap();
+    cuts.cancel_prepare(CUT, 0).unwrap();
     assert_eq!(cuts.status(CUT).unwrap(), Step::None);
     assert!(journal.unfinished(CUT, &reference.r#ref).unwrap());
     assert_send_refused(&f, &binding).await;
@@ -1538,21 +1561,27 @@ async fn describe_declares_archive_release_and_no_externally_shipped_data() {
 
 #[tokio::test]
 async fn describe_names_the_formats_this_build_writes_and_reads_only_those() {
-    use crate::agent_data::receive::Kind;
+    use crate::agent_data::receive::{read_formats, Kind};
     let f = fixture();
     let opencode = OpenCodeVersions::new(Ok("2.4.3"));
     describe_with(&f, Some(opencode.clone()), &[Kind::Pi, Kind::ClaudeCode]);
     let formats = |opencode: &str| {
+        let reads = [
+            read_formats(Kind::ClaudeCode, "2.1.335"),
+            vec![opencode.to_owned()],
+            read_formats(Kind::Pi, "1.8.0"),
+        ]
+        .concat();
         json!({
             "writes": {
                 "claude-code-session": "claude-code/2.1.335/1",
                 "opencode2-session": opencode,
                 "pi-session": "pi/1.8.0/1",
             },
-            "reads": ["claude-code/2.1.335/1", opencode, "pi/1.8.0/1"],
+            "reads": reads,
         })
     };
-    // With no server running, the configured executable is asked once per module start.
+    // With no server running, the host answers for the presently configured executable.
     for _ in 0..2 {
         let reply = describe(&f).await.unwrap();
         assert_eq!(
@@ -1561,24 +1590,27 @@ async fn describe_names_the_formats_this_build_writes_and_reads_only_those() {
         );
         assert_eq!(reply["formats"], formats("opencode2/2.4.3/1"));
     }
-    assert_eq!(opencode.probes(), 1);
+    assert_eq!(opencode.probes(), 2);
     // A running server answers for the version it runs.
     *opencode.running.lock().unwrap() = Some("2.4.2".into());
     let reply = describe(&f).await.unwrap();
     assert_eq!(reply["formats"], formats("opencode2/2.4.2/1"));
-    assert_eq!(opencode.probes(), 1);
+    assert_eq!(opencode.probes(), 2);
 }
 
 #[tokio::test]
 async fn describe_leaves_out_every_ref_kind_whose_host_is_not_enabled_here() {
-    use crate::agent_data::receive::Kind;
+    use crate::agent_data::receive::{read_formats, Kind};
     let only_pi = fixture();
     describe_with(&only_pi, None, &[Kind::Pi]);
     let reply = describe(&only_pi).await.unwrap();
     assert_eq!(reply["ref_kinds"], json!(["pi-session"]));
     assert_eq!(
         reply["formats"],
-        json!({"writes": {"pi-session": "pi/1.8.0/1"}, "reads": ["pi/1.8.0/1"]})
+        json!({
+            "writes": {"pi-session": "pi/1.8.0/1"},
+            "reads": read_formats(Kind::Pi, "1.8.0"),
+        })
     );
 
     let opencode_and_claude = fixture();

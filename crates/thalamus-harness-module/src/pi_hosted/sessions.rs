@@ -104,24 +104,55 @@ pub(super) fn launch_dir(data: &Path, session_dir: &Path) -> Option<PathBuf> {
     })
 }
 
-/// Reuse the stored directory's name, its hash, rather than regenerating either the
-/// journal path or the launch path from the key.
-pub(crate) fn stored_paths(
+/// [`checked_stored_paths`], with `None` when the look says that the session has no folder here.
+pub(crate) fn read_stored_paths(
     data: &Path,
     stored: &crate::runner::host::PrivateHostPaths,
-) -> Option<SessionPaths> {
-    let root = fs::canonicalize(data).ok()?;
-    let session_dir = current_dir(data, &stored.session_dir);
-    if !is_session_holder(&stored.holder_id)
-        || session_dir.parent()? != super::session_tree(&root)
-        || fs::canonicalize(&session_dir).ok()? != session_dir
-    {
-        return None;
+) -> io::Result<Option<SessionPaths>> {
+    match checked_stored_paths(data, stored) {
+        Ok(paths) => Ok(Some(paths)),
+        Err(error) if no_folder(&error) => Ok(None),
+        Err(error) => Err(error),
     }
-    Some(SessionPaths {
+}
+
+/// Whether a failed [`checked_stored_paths`] proves that the session has no folder here. Any
+/// other failure is a look that didn't succeed, and proves nothing.
+pub(crate) fn no_folder(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+    )
+}
+
+/// The session's paths in today's data folder, checked on the disk.
+///
+/// They come from the stored directory's name, its hash, rather than from the key again.
+pub(crate) fn checked_stored_paths(
+    data: &Path,
+    stored: &crate::runner::host::PrivateHostPaths,
+) -> io::Result<SessionPaths> {
+    let root = fs::canonicalize(data)?;
+    let name = stored
+        .session_dir
+        .file_name()
+        .filter(|_| is_session_holder(&stored.holder_id))
+        .ok_or_else(|| {
+            let why = "the record names no Pi session directory";
+            io::Error::new(io::ErrorKind::InvalidData, why)
+        })?;
+    let session_dir = super::session_tree(&root).join(name);
+    if !fs::symlink_metadata(&session_dir)?.is_dir()
+        || fs::canonicalize(&session_dir)? != session_dir
+    {
+        // Such as a link: what it leads to isn't followed, and the folder can be there again.
+        let why = "something else is in the Pi session directory's place";
+        return Err(io::Error::other(why));
+    }
+    Ok(SessionPaths {
         host_id: stored.holder_id.clone(),
         session_file: session_dir.join("session.jsonl"),
-        launch_dir: root.join(LAUNCH_TREE).join(session_dir.file_name()?),
+        launch_dir: root.join(LAUNCH_TREE).join(name),
     })
 }
 
@@ -254,7 +285,8 @@ fn ensure_agent(data: &Path, before_publish: impl FnOnce()) -> Result<PathBuf, S
     before_publish();
     // Ordinary rename can replace an empty directory that appeared after the first check.
     // The filesystem must arbitrate this race so even an invalid winner stays untouched.
-    match crate::publish_new::publish_new(stage.path(), &path) {
+    let publish = || crate::publish_new::publish_new(stage.path(), &path);
+    match thalamus_harness::files::retry_held(publish) {
         Ok(()) => {
             let _ = stage.keep();
         }
