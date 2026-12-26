@@ -709,7 +709,7 @@ async fn a_page_read_right_after_a_reply_carries_its_references() {
     let newest = async || -> Value {
         let ask = json!({"limit": 1, "form": "display"});
         let page = rig.runner.history(&app, &ask).await.unwrap();
-        serde_json::from_str::<Value>(&page).unwrap()["messages"][0].clone()
+        serde_json::from_str::<Value>(&page).unwrap()["messages"][0]["row"].clone()
     };
 
     store_reply(&rig, &text);
@@ -729,6 +729,7 @@ async fn a_page_read_right_after_a_reply_carries_its_references() {
     rig.runner.settle_output_refs(&session, &rig.key);
     let row = tokio::time::timeout(std::time::Duration::from_secs(10), newest()).await;
     let row = row.expect("the page waited for the harness");
+    assert_eq!(row["text"], text, "{row}");
     assert!(row["output_refs"].is_null(), "{row}");
 }
 
