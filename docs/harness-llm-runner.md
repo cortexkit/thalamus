@@ -589,13 +589,19 @@ A plan has the shape core's `PlanSpec` produces: `tool_items`, `system_text_item
    route's scope, and checks the answer against the composition;
 3. fetches the system-text items and joins them in plan order;
 4. checks each step-transform item against its provider's declaration
-   (`transform.declare`). The hooks `pre_user`, `pre_tool` and `post_tool` are served, and
-   of `pre_tool` the phases `mutate` and `validate`. Any other hook or phase, and `ops` on
+   (`transform.declare`). A provider that can't be reached or doesn't answer in time
+   refuses the plan as `fetch_unavailable {provider, reason: "timeout"}`. When the
+   provider answered with a refusal, `reason` is `refused` and the detail also has `op`,
+   `provider_code`, `message`, `field` when the provider named one, and `retryable`: with
+   `false`, sending the same plan again can't help. An answer that isn't a declaration has
+   the code `invalid_answer`. A preset that the provider doesn't know makes the plan
+   `plan_stale`. The hooks `pre_user`, `pre_tool` and `post_tool` are served, and of
+   `pre_tool` the phases `mutate` and `validate`. Any other hook or phase, and `ops` on
    `pre_tool`, are refused with the member's place in `plan.step_transform_items`. The
    user's grants are read from `plan.user_grants` and nowhere else; a malformed list is
    refused `invalid_params` naming that member. The runner takes a grant as it stands and
-   doesn't ask the user about it. Of `pre_user`, only a provider with a grant and the plan's
-   compaction provider may name `replace`;
+   doesn't ask the user about it. Of `pre_user`, only a provider with a grant and the
+   plan's compaction provider may name `replace`;
 5. refuses a `compaction_item` unless the host renders each step from a compaction view.
 
 The frozen tools are the session's whole tool surface: the host's built-in tools are

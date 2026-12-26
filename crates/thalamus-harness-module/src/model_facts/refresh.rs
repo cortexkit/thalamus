@@ -482,6 +482,7 @@ mod tests {
                 Err(TransportError::Refused {
                     code: "no_coverage".into(),
                     message: "no billing plane declared for (google, antigravity)".into(),
+                    detail: None,
                 }),
             ),
             (plane_request("openai", "apikey"), Ok(apikey)),
@@ -523,6 +524,7 @@ mod tests {
             TransportError::Refused {
                 code: "invalid_params".into(),
                 message: "invalid plane request".into(),
+                detail: None,
             },
         ] {
             let (ordinary, _, _) = super::super::tests::recorded_login_planes();
