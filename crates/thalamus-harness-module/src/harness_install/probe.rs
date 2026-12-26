@@ -37,6 +37,16 @@ pub(super) async fn reported(harness: Harness, executable: &Path, folder: &Path)
     status_reported(harness.into(), executable, folder, None).await
 }
 
+/// The version of a copy that was just made of a person's own program.
+pub(crate) async fn copy_reported(
+    harness: ListedHarness,
+    executable: &Path,
+    folder: &Path,
+    node: Option<&Path>,
+) -> Result<String> {
+    within(FIRST_START, harness, executable, folder, node).await
+}
+
 pub(crate) async fn status_reported(
     harness: ListedHarness,
     executable: &Path,

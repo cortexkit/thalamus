@@ -154,7 +154,7 @@ impl Document {
             .get(harness)
             .ok_or(DefaultRefusal::NotListed)?;
         if harness == Harness::OpenCode {
-            return versions.newest_accepted(platform);
+            return versions.newest_offered(platform);
         }
         let entry = versions
             .find(&versions.default)
@@ -187,8 +187,8 @@ impl Document {
     }
 
     /// The sign-in plugins for a person's own OpenCode `version`: those listed with exactly
-    /// that version, else those of the newest listed one that CortexKit would install itself
-    /// (`thalamus_harness_opencode::host::ACCEPTED`).
+    /// that version, else those of the newest listed one that this build runs
+    /// (`thalamus_harness_opencode::host::runs`).
     pub fn sign_ins_for(
         &self,
         version: &str,
@@ -280,9 +280,9 @@ impl HarnessList {
         self.versions.iter().find(|entry| entry.version == version)
     }
 
-    /// OpenCode's launcher starts only the versions this build was checked against, so the
-    /// list may go on to a newer one without taking a working OpenCode from an older build.
-    fn newest_accepted(&self, platform: &str) -> Result<EligibleDefault<'_>, DefaultRefusal> {
+    /// The newest OpenCode that the list has for a build of this level. A version that needs a
+    /// newer CortexKit has a later level, so it doesn't take a working OpenCode from this one.
+    fn newest_offered(&self, platform: &str) -> Result<EligibleDefault<'_>, DefaultRefusal> {
         let newer_level = |entry: &Entry| entry.min_level > HARNESS_LIST_LEVEL;
         // OpenCode is installed only together with its sign-in plugins, so an entry without
         // them offers nothing. What an entry of a later level has isn't read.
@@ -298,7 +298,7 @@ impl HarnessList {
         let mut refusal = DefaultRefusal::UpdateRequired;
         let mut newest: Option<EligibleDefault<'_>> = None;
         for entry in offers.filter(|entry| {
-            !newer_level(entry) && thalamus_harness_opencode::host::accepted(&entry.version)
+            !newer_level(entry) && thalamus_harness_opencode::host::runs(&entry.version)
         }) {
             match entry.eligible(Harness::OpenCode, platform) {
                 Ok(found) => {
@@ -330,7 +330,7 @@ impl HarnessList {
             if found.version == version {
                 return Ok(found);
             }
-            if thalamus_harness_opencode::host::accepted(found.version)
+            if thalamus_harness_opencode::host::runs(found.version)
                 && !newest.as_ref().is_some_and(|newest| {
                     compare_versions(found.version, newest.version) != Some(Ordering::Greater)
                 })

@@ -484,7 +484,7 @@ impl Own {
             .map_err(failed)?;
         let scratch = staged.path().join("scratch");
         private_fs::create_dir(&scratch).map_err(failed)?;
-        let reported = harness_install::reported(
+        let reported = harness_install::copy_reported(
             Harness::OpenCode,
             &staged.path().join(PROGRAM),
             &scratch,

@@ -816,7 +816,7 @@ impl PersonsPi {
             ));
         }
         let scratch = tempfile::tempdir().map_err(|error| failed("trying Pi", error))?;
-        let reported = crate::harness_install::reported(
+        let reported = crate::harness_install::copy_reported(
             Harness::Pi,
             &stage.path().join(&wanted.entry),
             scratch.path(),

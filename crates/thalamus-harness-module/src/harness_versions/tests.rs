@@ -558,10 +558,10 @@ fn an_opencode_entry_offers_the_program_with_its_sign_in_plugins() {
     );
 }
 
-/// The launcher starts only the versions this build was checked against, so a list that goes
-/// on to a newer one leaves an older build at the newest one it can run.
+/// The list brings a newer OpenCode to a build that wasn't checked against it, unless that
+/// version needs a newer CortexKit. Then the build stays at the newest one it can run.
 #[test]
-fn an_opencode_that_this_build_does_not_know_is_not_offered() {
+fn a_newer_opencode_is_offered_unless_it_needs_a_newer_build() {
     let now = stamp(ISSUED);
     let offered = |value: &Value| {
         let document = parse_changed(value).unwrap();
@@ -574,16 +574,17 @@ fn an_opencode_that_this_build_does_not_know_is_not_offered() {
             update("2.6.7"),
         )
     };
+    let newer = (Ok("99.0.0".to_owned()), Some(true), Some(true));
+    let mut value = opencode_list(&["2.6.7", "2.6.0", "99.0.0"]);
+    assert_eq!(offered(&value), newer);
+    value["harnesses"]["opencode"]["versions"][2]["min_level"] = json!(HARNESS_LIST_LEVEL + 1);
     let known = (Ok("2.6.7".to_owned()), Some(true), Some(false));
-    assert_eq!(
-        offered(&opencode_list(&["2.6.7", "2.6.0", "99.0.0"])),
-        known
-    );
+    assert_eq!(offered(&value), known);
     let none = (Err(DefaultRefusal::UpdateRequired), None, None);
-    assert_eq!(offered(&opencode_list(&["99.0.0"])), none);
+    assert_eq!(offered(&opencode_list(&["2.0.0"])), none);
 
     // The newest one that also has what this build needs of an entry.
-    let mut value = opencode_list(&["2.6.6", "2.6.7", "99.0.0"]);
+    let mut value = opencode_list(&["2.6.6", "2.6.7"]);
     value["harnesses"]["opencode"]["versions"][1] =
         json!({"version": "2.6.7", "label": "known_broken", "reason": "test"});
     assert_eq!(offered(&value).0.as_deref(), Ok("2.6.6"));

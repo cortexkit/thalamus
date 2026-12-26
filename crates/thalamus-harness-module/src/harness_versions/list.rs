@@ -249,7 +249,7 @@ impl ListState {
         let read = Watermark::read(&self.data_dir);
         #[cfg(test)]
         let read = match self.unreadable.load(Ordering::Relaxed) {
-            // EIO on Unix.
+            // On Unix, the error of a disk that fails while it is read.
             true => Err(std::io::Error::from_raw_os_error(5)),
             false => read,
         };

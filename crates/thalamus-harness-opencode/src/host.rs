@@ -54,8 +54,8 @@ pub enum HostLane {
     V2,
 }
 
-/// The versions this module was checked with. It installs only these; a person's own OpenCode
-/// may also be another one that [`runs`].
+/// The versions this module was checked with. The signed version list can offer a later one, and
+/// a person's own OpenCode can be another one, too ([`runs`]).
 pub const ACCEPTED: &[&str] = &[
     "2.0.26", "2.3.2", "2.4.1", "2.4.2", "2.4.3", "2.4.4", "2.4.5", "2.4.6", "2.5.0", "2.5.1",
     "2.6.0", "2.6.1", "2.6.2", "2.6.3", "2.6.4", "2.6.5", "2.6.6", "2.6.7",

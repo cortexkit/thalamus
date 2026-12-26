@@ -35,7 +35,7 @@ use job::{InstallJob, OutgoingSelection};
 pub use platform::ArtifactPlatform;
 #[cfg(unix)]
 pub(crate) use probe::end_group;
-pub(crate) use probe::{node_version, status_reported as reported};
+pub(crate) use probe::{copy_reported, node_version, status_reported as reported};
 pub(crate) use sign_in_set::SignInSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
