@@ -261,7 +261,9 @@ impl ClaudeCodeHost {
             folder: session.folder.clone(),
             project: session.project.clone(),
             session: session.id,
-            resume: session.file.exists(),
+            // Restart checked the transcript before asking to resume. A second failed
+            // look must not turn that restart into a fresh Claude Code session.
+            resume: interrupted_prompt.is_some() || session.file.exists(),
             resume_interrupted_turn: interrupted_prompt.is_some(),
             model: session.model.clone(),
             // Only the gateway applies a run's final-text instruction. The native

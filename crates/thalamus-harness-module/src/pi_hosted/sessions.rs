@@ -113,32 +113,54 @@ pub(crate) fn stored_paths(
     read_stored_paths(data, stored).ok().flatten()
 }
 
+/// [`checked_stored_paths`], with `None` when the look says that the session has no folder here.
 pub(crate) fn read_stored_paths(
     data: &Path,
     stored: &crate::runner::host::PrivateHostPaths,
 ) -> io::Result<Option<SessionPaths>> {
+    match checked_stored_paths(data, stored) {
+        Ok(paths) => Ok(Some(paths)),
+        Err(error) if no_folder(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether a failed [`checked_stored_paths`] proves that the session has no folder here. Any
+/// other failure is a look that didn't succeed, and proves nothing.
+pub(crate) fn no_folder(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+    )
+}
+
+/// The session's paths in today's data folder, checked on the disk.
+pub(crate) fn checked_stored_paths(
+    data: &Path,
+    stored: &crate::runner::host::PrivateHostPaths,
+) -> io::Result<SessionPaths> {
     let root = fs::canonicalize(data)?;
-    let session_dir = current_dir(data, &stored.session_dir);
-    if !is_session_holder(&stored.holder_id)
-        || session_dir.parent() != Some(super::session_tree(&root).as_path())
+    let name = stored
+        .session_dir
+        .file_name()
+        .filter(|_| is_session_holder(&stored.holder_id))
+        .ok_or_else(|| {
+            let why = "the record names no Pi session directory";
+            io::Error::new(io::ErrorKind::InvalidData, why)
+        })?;
+    let session_dir = super::session_tree(&root).join(name);
+    if !fs::symlink_metadata(&session_dir)?.is_dir()
+        || fs::canonicalize(&session_dir)? != session_dir
     {
-        return Ok(None);
+        // Such as a link: what it leads to isn't followed, and the folder can be there again.
+        let why = "something else is in the Pi session directory's place";
+        return Err(io::Error::other(why));
     }
-    match fs::canonicalize(&session_dir) {
-        Ok(path) if path == session_dir => {}
-        Ok(_) => return Ok(None),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    }
-    Ok(Some(SessionPaths {
+    Ok(SessionPaths {
         host_id: stored.holder_id.clone(),
         session_file: session_dir.join("session.jsonl"),
-        launch_dir: root.join(LAUNCH_TREE).join(
-            session_dir
-                .file_name()
-                .expect("session directory has a parent"),
-        ),
-    }))
+        launch_dir: root.join(LAUNCH_TREE).join(name),
+    })
 }
 
 /// This tree holds only launcher logs. A journal directory's final component

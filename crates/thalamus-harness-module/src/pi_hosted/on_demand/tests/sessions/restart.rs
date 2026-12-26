@@ -357,6 +357,66 @@ async fn pi_session_restart_adopts_a_busy_holder_and_reopens_from_the_record() {
 }
 
 #[tokio::test]
+async fn pi_startup_revisits_an_unreadable_directory_without_stopping_a_busy_holder() {
+    use crate::runner::host::HeldClassification;
+    use std::{fs, os::unix::fs::symlink};
+
+    let rig = SessionRig::new();
+    let (first, pid, token) = rig.first_prompt().await;
+    rig.journal_prompt(&first, false).await;
+    let run = rig.status("first").await["run_id"].clone();
+    let next = Restarted::new(&rig).await;
+    let before = next.runner.session(&rig.reference).unwrap().unwrap();
+    let folder = first.request.paths.session_file.parent().unwrap();
+    let saved = folder.with_extension("saved");
+    fs::rename(folder, &saved).unwrap();
+    // A symlink loop is unreadable even for a test process with elevated privileges.
+    symlink(folder, folder).unwrap();
+
+    let mut settings = next.settings(&rig);
+    settings.reask = Duration::from_secs(60);
+    let hosted = start_with(settings);
+    let supervisor = next.host.session_supervisor().unwrap();
+    tokio::time::timeout(WAIT, supervisor.await_startup())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        alive(pid),
+        "an unreadable path does not make a working holder idle"
+    );
+    assert_eq!(
+        next.host.held_classification(&before.key),
+        HeldClassification::Unknown
+    );
+    assert_eq!(
+        next.runner
+            .run_origin(&rig.reference, run.as_str().unwrap())
+            .unwrap()
+            .1,
+        "active"
+    );
+    assert!(next.host.session_generation(first.id()).is_none());
+
+    tokio::time::pause();
+    tokio::task::yield_now().await;
+    fs::remove_file(folder).unwrap();
+    fs::rename(saved, folder).unwrap();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::time::resume();
+    let adopted = until(|| next.host.session_generation(first.id())).await;
+    assert!(alive(pid));
+    assert_eq!(next.open(&adopted, &token).await.0, 200);
+    assert!(adopted.is_active());
+    write_journal_prompt(&adopted, true);
+    next.endpoint.take_in(&rig.reference, false).await.unwrap();
+    next.runner.host_reported(&rig.reference).await;
+    let ended = open_tests::run_end(&next.runner, &rig.binding, &run).await;
+    assert_eq!(ended["state"], "completed", "{ended}");
+    hosted.shutdown().await;
+}
+
+#[tokio::test]
 async fn pi_session_restart_stops_a_holder_with_a_partially_written_stdin_line() {
     let rig = SessionRig::new();
     pi_that_closes_stdin_mid_line(&rig);

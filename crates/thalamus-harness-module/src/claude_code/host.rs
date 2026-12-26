@@ -4627,8 +4627,20 @@ impl Host for ClaudeCodeHost {
         let Some(delivery) = original_delivery else {
             return Err("restart_prompt_missing");
         };
-        if !session.file.exists() {
-            return Err("restart_transcript_missing");
+        match std::fs::metadata(&session.file) {
+            Ok(metadata) if metadata.is_file() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err("restart_transcript_missing");
+            }
+            // An unsuccessful look doesn't prove the transcript is gone.
+            _ => return Ok(false),
+        }
+        match std::fs::File::open(&session.file) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err("restart_transcript_missing");
+            }
+            Err(_) => return Ok(false),
         }
         let uuid = delivery_uuid(&DeliveryId(delivery.to_owned()));
         match self.ensure_running_for(&session, Some(&uuid)).await {

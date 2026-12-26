@@ -130,6 +130,70 @@ impl Supervisor {
         found: HolderRecord,
         launch: Option<&Launch>,
     ) {
+        match self.recovery_paths(&found, launch) {
+            Ok(paths) => self.recover_checked(runner, found, launch, paths).await,
+            Err(error) => {
+                self.unknown_session(
+                    &found,
+                    &format!("could not check the held Pi journal directory: {error}"),
+                );
+                // Keep the reservation without making unrelated starts wait for this
+                // filesystem. Don't infer that the holder is idle from the failed read.
+                let supervisor = Arc::downgrade(self);
+                let launch = launch.cloned();
+                let mut halt = self.halt.clone();
+                let reask = self.settings.reask;
+                tokio::spawn(async move {
+                    while supervise::pause(reask, &mut halt).await {
+                        let Some(supervisor) = supervisor.upgrade() else {
+                            return;
+                        };
+                        let Some(runner) = supervisor.runner() else {
+                            return;
+                        };
+                        if let Ok(paths) = supervisor.recovery_paths(&found, launch.as_ref()) {
+                            supervisor
+                                .recover_checked(&runner, found, launch.as_ref(), paths)
+                                .await;
+                            return;
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    fn recovery_paths(
+        &self,
+        found: &HolderRecord,
+        launch: Option<&Launch>,
+    ) -> std::io::Result<Option<SessionPaths>> {
+        let Some((launch, stored)) =
+            launch.and_then(|launch| Some((launch, launch.private_host_paths.as_ref()?)))
+        else {
+            return Ok(None);
+        };
+        let paths = crate::pi_hosted::sessions::read_stored_paths(self.data(), stored)?;
+        let Some(paths) = paths else {
+            return Ok(None);
+        };
+        let pi = found
+            .pi
+            .as_ref()
+            .expect("Pi holder scan requires a Pi record");
+        Ok((paths.host_id == found.host_id
+            && paths.session_file == pi.session_file
+            && launch.native_id.is_some())
+        .then_some(paths))
+    }
+
+    async fn recover_checked(
+        self: &Arc<Self>,
+        runner: &Runner,
+        found: HolderRecord,
+        launch: Option<&Launch>,
+        paths: Option<SessionPaths>,
+    ) {
         let pi = found
             .pi
             .as_ref()
@@ -137,16 +201,6 @@ impl Supervisor {
         let id = &found.host_id;
         let hash = &pi.launch_token_hash;
         let settings = &self.settings;
-        let paths = launch.and_then(|launch| {
-            let paths = crate::pi_hosted::sessions::stored_paths(
-                self.data(),
-                launch.private_host_paths.as_ref()?,
-            )?;
-            (paths.host_id == *id
-                && paths.session_file == pi.session_file
-                && launch.native_id.is_some())
-            .then_some(paths)
-        });
         let work = if runner.carry_containment() && paths.is_some() {
             let launch = launch.expect("stored paths require a launch");
             match runner.private_host_has_work(&launch.session_ref, &pi.head, hash) {
@@ -274,6 +328,7 @@ impl Supervisor {
                     // RPC pipe could make it enter the listed-head open path.
                     self.host().register_session_generation(&generation);
                     self.install_rpc(&generation, attached.clone(), events);
+                    supervise::unknown(settings, id, None);
                     let supervisor = self.clone();
                     tokio::spawn(async move { supervisor.track(generation, Some(attached)).await });
                     return;
@@ -321,6 +376,7 @@ impl Supervisor {
             }
         }
         self.host().release_pi_hashed(hash);
+        supervise::unknown(settings, id, None);
     }
 
     async fn stop_at_start(

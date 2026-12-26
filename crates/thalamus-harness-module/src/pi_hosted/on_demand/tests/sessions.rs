@@ -1400,6 +1400,13 @@ async fn pi_session_relaunch_rebinds_an_empty_journal_at_the_persisted_path() {
         .is_ok());
     assert!(new.stop().await.unwrap());
     let record = rig.runner.session(&rig.reference).unwrap().unwrap();
+    std::fs::write(&chosen, "an incomplete header\n").unwrap();
+    let unreadable = rig
+        .host
+        .launch(&record.key, &record.launch, None)
+        .await
+        .unwrap_err();
+    assert_eq!(unreadable["error"], "recovering");
     let unrelated =
         json!({"type":"session", "version":3, "id":"someone-else", "cwd": new.working_dir});
     std::fs::write(&chosen, format!("{unrelated}\n")).unwrap();
