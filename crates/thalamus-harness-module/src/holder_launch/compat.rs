@@ -426,6 +426,10 @@ impl Compat {
         {
             return Ok(launch(None));
         }
+        let source = self.facts.get().and_then(std::sync::Weak::upgrade);
+        if let Some(source) = source.as_ref().filter(|_| self.model_paths().is_some()) {
+            source.finish_first_read().await;
+        }
         let current = || {
             self.model_paths()
                 .filter(|paths| state.check(&Held::Data(paths.trust_id.clone())).is_ok())
@@ -437,11 +441,7 @@ impl Compat {
             // No facts were ever saved here, as on a first start.
             return Ok(launch(None));
         }
-        let source = self
-            .facts
-            .get()
-            .and_then(std::sync::Weak::upgrade)
-            .ok_or(TrustRefusal::RefreshFailed)?;
+        let source = source.ok_or(TrustRefusal::RefreshFailed)?;
         if source.install_saved().await.is_none() {
             source.read_for_launch().await;
         }

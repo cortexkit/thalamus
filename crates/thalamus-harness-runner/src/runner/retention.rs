@@ -252,6 +252,13 @@ impl SessionRecord {
             .is_some_and(|frozen| frozen.source == RetentionSource::Starter && frozen.policy.backup)
     }
 
+    /// Whether the session's policy keeps nothing of it once its run has ended.
+    pub(crate) fn keeps_nothing(&self) -> bool {
+        self.retention_policy
+            .as_ref()
+            .is_some_and(|frozen| frozen.policy.keep == Keep::None)
+    }
+
     pub(super) fn has_session_retention(&self) -> bool {
         self.released.is_some() || self.retention_policy.is_some()
     }
@@ -529,6 +536,7 @@ impl Runner {
             if harness_release || session.has_session_retention() {
                 if !harness_release
                     && !session.parked
+                    && !self.names_nothing_here(&session)
                     && self
                         .host_for(&session)?
                         .parks_before_retirement(&session.launch)
@@ -563,7 +571,8 @@ impl Runner {
             self.retire_live(session_ref, &mut session, expired_at, guard)
                 .await?;
         }
-        self.finish_content_erase(session_ref, false).await?;
+        self.finish_content_erase(session_ref, &session, false)
+            .await?;
         #[cfg(feature = "runner-crash-hooks")]
         if starting {
             // The tombstone and runner content erase are durable; the host's own copy
@@ -818,6 +827,9 @@ impl Runner {
         let Some(id) = recorded_host_id(session) else {
             return Ok(true);
         };
+        if self.names_nothing_here(session) {
+            return Ok(true);
+        }
         self.session_io(
             session_ref,
             guard,
@@ -825,6 +837,14 @@ impl Runner {
                 .retirement_reader_ready(self, session_ref, &session.key, &id),
         )
         .await?
+    }
+
+    /// Whether the chat's host has nothing of it, because its record came with the backup of
+    /// another computer ([`super::host::Host::names_nothing_here`]).
+    fn names_nothing_here(&self, session: &SessionRecord) -> bool {
+        self.hosts
+            .get(&session.harness)
+            .is_some_and(|host| host.names_nothing_here(session))
     }
 
     pub fn cleanup_complete(&self, session_ref: &str, lineage: &str) -> Result<bool, Error> {
@@ -876,7 +896,8 @@ impl Runner {
             session.released = Some(Released::new(now, now));
             self.retire_with_calls(session_ref, &mut session, self.now(), &[], true)?;
         }
-        self.finish_content_erase(session_ref, true).await?;
+        self.finish_content_erase(session_ref, &session, true)
+            .await?;
         self.finish_cleanup_with(session_ref, &session, &mut guard, true)
             .await?;
         self.cleanup_complete(session_ref, &session.lineage)
@@ -904,13 +925,23 @@ impl Runner {
         }
     }
 
-    async fn finish_content_erase(&self, session_ref: &str, closed: bool) -> Result<(), Error> {
+    /// Erase the content of the retired `session`, and then its saved tool outputs.
+    async fn finish_content_erase(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        closed: bool,
+    ) -> Result<(), Error> {
         if self
             .store
             .snapshot(session_ref, |tx| tx.content_erase_pending())?
         {
             while !self.write_cleanup(session_ref, closed, |tx| tx.erase_content_step())? {
                 tokio::task::yield_now().await;
+            }
+            if let Some(outputs) = self.saved_outputs.get() {
+                let bind = session.session_bind().identity;
+                outputs.forget(&bind.harness, &bind.session).await;
             }
         }
         Ok(())
@@ -930,7 +961,8 @@ impl Runner {
         let exempt = !closed && session.exempts_host_from_retirement();
         // Stop native writers before removing external copies. A failed stop leaves
         // those cleanup receipts pending; the watcher will try again.
-        if pending[2] && !exempt {
+        let elsewhere = self.names_nothing_here(session);
+        if pending[2] && !exempt && !elsewhere {
             if let Some(host) = &session.host {
                 self.session_io(
                     session_ref,
@@ -970,7 +1002,9 @@ impl Runner {
             // The session can no longer write: a private server has exited, and a shared
             // one no longer takes its prompts. Publish its final state before asking
             // whether Astrocyte committed a read covering that publication.
-            let permitted = if closed
+            let permitted = if elsewhere {
+                true
+            } else if closed
                 || session.has_session_retention()
                 || (session.released.is_some() && self.is_releasable_harness_source(session_ref)?)
             {
@@ -992,6 +1026,7 @@ impl Runner {
                 return Ok(());
             }
             let deleted = match recorded_host_id(session).as_ref() {
+                Some(_) if elsewhere => true,
                 Some(id) => {
                     self.session_io(
                         session_ref,

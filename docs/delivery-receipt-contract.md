@@ -107,6 +107,13 @@ host settles it:
 `runner::tests::held_hosts::an_unknown_delivery_on_a_held_host_outlives_the_reconcile_deadline`
 and `runner::tests::held_hosts::a_held_hosts_end_settles_the_delivery_handed_to_it`.
 
+The first start after a restore from the backup settles every delivery of a send that isn't
+settled before anything is served, whatever host it had. A `handed_to_host` delivery becomes
+`outcome_unknown`. So does an `accepted` one, through `handed_to_host` in the same
+transaction: this copy of the store knows of no handoff, but the computer that the backup is
+from may have made it since. Neither waits for host evidence, and neither is handed over
+again: `runner::from_backup::tests::a_receipt_that_says_nothing_final_gets_an_unknown_outcome`.
+
 ## 5. Landing evidence
 
 `via` is one of `native` (the host's own input path), `emulated` (the module
