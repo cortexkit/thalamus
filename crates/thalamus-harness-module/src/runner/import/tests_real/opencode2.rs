@@ -20,6 +20,8 @@ mod installed;
 mod interrupted;
 #[cfg(target_os = "linux")]
 mod marked;
+#[cfg(target_os = "linux")]
+mod new_place;
 
 const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jA1sAAAAASUVORK5CYII=";
@@ -155,7 +157,7 @@ impl SourceServer {
             .curl(
                 "POST",
                 "/api/experimental/session/import",
-                Some(&json!({"info":info,"messages":messages})),
+                Some(&json!({"info":info,"messages":messages,"location":{"directory":folder}})),
             )
             .unwrap();
         assert_eq!(imported["data"]["id"], id, "{imported}");
@@ -228,6 +230,7 @@ struct Rig {
     config: Config,
     model: Model,
     mc: Arc<Mc>,
+    provider: Arc<FakeProvider>,
 }
 
 impl Rig {
@@ -257,6 +260,7 @@ impl Rig {
             config,
             model,
             mc: Arc::new(Mc::default()),
+            provider: FakeProvider::with_modules(&["prefrontal-core", "magic-context", "aft"]),
         }
     }
 
@@ -270,13 +274,12 @@ impl Rig {
         ));
         host.set_generation(store.epoch().max(1));
         host.set_secrets(crate::module_secrets::Secrets::stand_in());
-        let provider = FakeProvider::with_modules(&["prefrontal-core", "magic-context"]);
         let runner = Runner::with_hosts(
             store.clone(),
             crate::high_water::test_handle(&store),
             ledger,
             BTreeMap::from([("opencode2".into(), host.clone() as Arc<dyn Host>)]),
-            Some(Arc::new(ProviderHandle(provider))),
+            Some(Arc::new(ProviderHandle(self.provider.clone()))),
         )
         .unwrap();
         runner.set_harness_move_root(root.to_owned());

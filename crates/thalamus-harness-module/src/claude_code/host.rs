@@ -20,18 +20,18 @@
 //! module's MCP server; both are wired in by the module ([`ClaudeCodeHost::set_gateway`],
 //! [`ClaudeCodeHost::set_tools`]), and the host answers the gateway which launch each
 //! session's requests come from ([`super::gateway::GatewaySessions`]).
-use super::gateway::{AdmittedRun, KnownMessage, RunRefusals, WrittenMarker};
+use super::gateway::{AdmittedRun, KnownMessage, NotRead, RunRefusals, WrittenMarker};
 use super::journal::{Journal, JournalError};
 use super::process::{self, Spec};
 use super::stream::{self, Event, Progress};
 use super::{billing, gateway, mcp, tool_names};
 use crate::management::SharedLedger;
 use crate::runner::host::{
-    canonicalize_project_root, Host, HostState, Launch, Launched, SteerHandoff, TurnEnding,
-    UntakenSteers,
+    canonicalize_project_root, ChatPlace, Host, HostState, Launch, Launched, SteerHandoff,
+    TurnEnding, UntakenSteers,
 };
 use crate::runner::store::harness_content::ContentLocator;
-use crate::runner::Runner;
+use crate::runner::{Runner, SessionRecord};
 use async_trait::async_trait;
 use serde_json::{json, value::RawValue, Value};
 use sha2::{Digest, Sha256};
@@ -65,6 +65,7 @@ use prompt::Prompt;
 mod program;
 mod result_cuts;
 mod resume_merges;
+mod returned;
 mod run_start;
 use resume_merges::ResumeMerges;
 mod start_error;
@@ -854,6 +855,7 @@ pub struct ClaudeCodeHost {
     clock: Mutex<Option<u64>>,
     ledger: SharedLedger,
     gateway: RwLock<Option<String>>,
+    logins: OnceLock<crate::listed_logins::ListedLogins>,
     tools: RwLock<Option<Tools>>,
     runner: OnceLock<Weak<Runner>>,
     version_checked: tokio::sync::OnceCell<&'static str>,
@@ -914,6 +916,7 @@ impl ClaudeCodeHost {
             clock: Mutex::new(None),
             ledger,
             gateway: RwLock::new(None),
+            logins: OnceLock::new(),
             tools: RwLock::new(None),
             runner: OnceLock::new(),
             version_checked: tokio::sync::OnceCell::new(),
@@ -3529,18 +3532,21 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         }
     }
 
-    fn warm_policy(&self, session_ref: &str) -> Option<cortexkit_role_llm_runner::cache::Cache> {
-        self.runner()?.request_cache(session_ref).ok().flatten()
+    fn warm_policy(
+        &self,
+        session_ref: &str,
+    ) -> Result<Option<cortexkit_role_llm_runner::cache::Cache>, NotRead> {
+        let runner = self.runner().ok_or(NotRead)?;
+        runner.request_cache(session_ref).map_err(|_| NotRead)
     }
 
-    fn warmable(&self, session_ref: &str) -> bool {
-        let Some(runner) = self.runner() else {
-            return false;
-        };
-        let session = runner.session(session_ref).ok().flatten();
-        session.is_some_and(|session| {
+    fn warmable(&self, session_ref: &str) -> Result<bool, NotRead> {
+        let runner = self.runner().ok_or(NotRead)?;
+        let session = runner.session(session_ref).map_err(|_| NotRead)?;
+        Ok(session.is_some_and(|session| {
             session.harness == super::HARNESS && session.expired_at.is_none()
-        }) && !runner.has_left(session_ref)
+        }) && !runner.is_held(session_ref)
+            && !runner.stopped_at_spending_limit(session_ref))
     }
 
     fn warm_report(&self, session_ref: &str, report: Value) {
@@ -3549,11 +3555,10 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         }
     }
 
-    fn warm_run(&self, session_ref: &str) -> Option<String> {
-        self.runner()?
-            .admitted_run(session_ref)
-            .ok()?
-            .map(|run| run.run_id)
+    fn warm_run(&self, session_ref: &str) -> Result<Option<String>, NotRead> {
+        let runner = self.runner().ok_or(NotRead)?;
+        let run = runner.admitted_run(session_ref).map_err(|_| NotRead)?;
+        Ok(run.map(|run| run.run_id))
     }
 
     fn warm_dir(&self, session_ref: &str) -> Option<std::path::PathBuf> {
@@ -3901,6 +3906,10 @@ impl ClaudeCodeHost {
 
 #[async_trait]
 impl Host for ClaudeCodeHost {
+    fn ends_with_module(&self) -> bool {
+        true
+    }
+
     fn catalog_turn(
         &self,
         _key: &str,
@@ -4250,6 +4259,13 @@ impl Host for ClaudeCodeHost {
         )
     }
 
+    async fn model_unavailable(
+        &self,
+        model: &crate::management::OpenModel,
+    ) -> Option<crate::runner::host::ModelUnavailable> {
+        self.signed_out(&model.provider).await
+    }
+
     /// A selection's variant is the run's effort level, which must be one Claude Code
     /// names ([`EFFORTS`]).
     fn selects_variant(&self, _model: &crate::management::OpenModel, variant: &str) -> bool {
@@ -4280,6 +4296,33 @@ impl Host for ClaudeCodeHost {
             "modalities": ["text", "image", "pdf"],
             "mime_types": mime_types,
         }))?)
+    }
+
+    async fn place_here(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        project: &std::path::Path,
+    ) -> Result<ChatPlace, (String, String)> {
+        self.returned_place(reference, session, project)
+    }
+
+    async fn take_in_stored(
+        &self,
+        runner: &Runner,
+        _reference: &str,
+        session: &SessionRecord,
+    ) -> Result<(), crate::Error> {
+        self.take_in_file(runner, session).await
+    }
+
+    async fn declare_returned(
+        &self,
+        _runner: &Runner,
+        reference: &str,
+        session: &SessionRecord,
+    ) -> Result<(), crate::Error> {
+        self.declare_file(reference, session)
     }
 
     async fn catch_up(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {
@@ -4478,66 +4521,8 @@ impl Host for ClaudeCodeHost {
         process::prepare_folder(&folder)
             .map_err(|error| LaunchPrerequisite::Configuration.refusal(error))?;
         let file = process::session_file(&folder, &project, id);
-        // The host-text rules the runner recorded the session with when it was created,
-        // so a deploy never changes what an existing session's requests and reads hold.
-        let rules = launch.host_text_rules.unwrap_or(0);
-        // The messages of the file that a restart or a stop left behind.
-        let left_out = self
-            .runner()
-            .map_or(Ok(Default::default()), |runner| {
-                runner.excluded_host_messages(&launch.session_ref)
-            })
-            .map_err(|_| {
-                refusal(
-                    "restart_history_unavailable",
-                    "the session's left-out messages could not be read",
-                )
-            })?;
-        let resume_continuations = if left_out.is_empty() {
-            0
-        } else {
-            RESUME_CONTINUATION_HISTORY
-        };
-        let session = Arc::new(Session {
-            reference: launch.session_ref.clone(),
-            id,
-            project,
-            model,
-            folder,
-            file: file.clone(),
-            launch_secret: Mutex::new(None),
-            state: Mutex::new(State::default()),
-            process: Mutex::new(None),
-            starting: tokio::sync::Mutex::new(()),
-            // Every read of the file notes where the runner's hand-outs of plan tool calls
-            // stood just before it, whichever reader makes it.
-            journal: Arc::new(tokio::sync::Mutex::new(
-                Journal::for_session(&file, rules)
-                    .recognizing_restart_continuations(
-                        self.runner()
-                            .is_some_and(|runner| runner.resume_after_restart()),
-                    )
-                    .leaving_out(left_out)
-                    .noting_reads(self.read_marks()),
-            )),
-            handed: Mutex::new(None),
-            syncing: tokio::sync::Mutex::new(()),
-            wake: tokio::sync::Notify::new(),
-            closed: AtomicBool::new(false),
-            barrier_since: Mutex::new(None),
-            tool_uses: Mutex::default(),
-            reasoning: Mutex::default(),
-            observed_steps: Mutex::default(),
-            live: Mutex::default(),
-            launched: Mutex::default(),
-            installing: Mutex::default(),
-            selection: Mutex::default(),
-            steps: Mutex::default(),
-            image_notes: super::journal::image_note::Notes::for_session(&file, rules),
-            continuations_out: super::journal::held_continuation::applies(rules),
-            resume_continuations: AtomicU8::new(resume_continuations),
-            resume_merges: Default::default(),
-        });
+        let session = Arc::new(self.session_of(launch, id, model, (project, folder, file))?);
+        let file = session.file.clone();
         let (installed, replaced) = {
             let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
             if self.closing.load(Ordering::SeqCst) {

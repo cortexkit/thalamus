@@ -36,19 +36,6 @@ fn fetch_plan_vectors_decode_and_their_composition_digests_recompute() {
             "{name}"
         );
     }
-    for name in ["broca-worker-first-send", "broca-head-first-send"] {
-        let send = fixture(name);
-        let spec = PlanSpec::decode(
-            send["plan"].as_object().unwrap(),
-            false,
-            thalamus_harness_module::runner::GROUPS,
-        )
-        .unwrap();
-        assert_eq!(
-            spec.composition_digest, send["plan"]["composition_digest"],
-            "{name}"
-        );
-    }
     // The first sends carry the plan vectors themselves.
     assert_eq!(
         fixture("broca-worker-first-send")["plan"],
@@ -152,4 +139,27 @@ fn role_describe_documentation_lists_actual_ops_and_groups() {
             "documented {module} capability groups differ from its role.describe"
         );
     }
+    // Antigravity's are in the text below the table, with what a configuration adds.
+    let start = documentation
+        .find("Antigravity sessions declare less.")
+        .unwrap();
+    let text = &documentation[start..];
+    let text = &text[..text.find("With `app_readers`").unwrap()];
+    let (ops, capabilities) = text.split_once("capabilities are").unwrap();
+    let named = |text: &str| -> std::collections::BTreeSet<String> {
+        text.split('`')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_owned)
+            .collect()
+    };
+    let describe = hm::runner::delivery_describe_for("antigravity", true);
+    let describe = serde_json::to_value(describe).unwrap();
+    let declared = |value: &Value| {
+        strings(value)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(named(ops), declared(&describe["majors"][0]["ops"]));
+    assert_eq!(named(capabilities), declared(&describe["capabilities"]));
 }

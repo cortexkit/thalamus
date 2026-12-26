@@ -1,6 +1,6 @@
 use super::{
     cuts::{self, Closed, Cuts, Return},
-    unavailable, value,
+    parts, unavailable, value,
 };
 use crate::{
     agent_streams::{
@@ -8,6 +8,7 @@ use crate::{
         door::{Digest, Door, DoorError, Transport},
         frame::FRAME_VERSION,
     },
+    runner::store::closed_parts::carried::SealedHistory,
     runner_snapshot,
 };
 use cortexkit_role_agent_data::{
@@ -204,6 +205,20 @@ impl Receiver {
         self
     }
 
+    pub(crate) fn door(&self) -> &Door<dyn Transport> {
+        &self.door
+    }
+
+    /// The folder on this computer of the project that `agent` works in: the only one that the
+    /// person approved and that Agents and Projects confirmed as this project's.
+    pub(crate) async fn agent_folder(&self, agent: &str) -> Result<folder::Folder, ErrorBody> {
+        folder::find(self.registry.as_ref(), agent).await
+    }
+
+    pub(crate) async fn project_folder(&self, project: &str) -> Result<folder::Folder, ErrorBody> {
+        folder::of_project(self.registry.as_ref(), project).await
+    }
+
     pub(crate) fn pi_paths(
         &self,
         key: &str,
@@ -269,6 +284,7 @@ impl Receiver {
         let result = self.stage(runner, cuts, request, req).await;
         if result.is_err() && matches!(cuts.status(id), Ok(Step::None)) {
             self.remove_files(id).await;
+            runner.drop_arriving(id).await;
         }
         result
     }
@@ -281,8 +297,10 @@ impl Receiver {
         req: &CutRequest,
     ) -> Result<Value, ErrorBody> {
         let id = req.cut_id.as_str();
+        let moves = runner.moves_sealed_parts();
+        let is_part = |reference: &&Ref| moves && parts::is_part(reference);
         let mut refs = Vec::with_capacity(req.refs.len());
-        for reference in req.refs.as_slice() {
+        for reference in req.refs.iter().filter(|reference| !is_part(reference)) {
             let kind = check_ref(reference)?;
             self.host(kind)?;
             let key = import_key(cuts, &self.door, id, kind, reference).await?;
@@ -302,10 +320,15 @@ impl Receiver {
                         "more than one ref names the same session",
                     ));
                 }
-                let occupied = cuts
+                let (going, occupied) = cuts
                     .db
-                    .with_read(|conn| unavailable_target(conn, key))
+                    .with_read(|conn| {
+                        Ok((being_deleted(conn, key)?, unavailable_target(conn, key)?))
+                    })
                     .map_err(cuts::store_error)?;
+                if going {
+                    return Err(still_deleted(&reference.r#ref));
+                }
                 if occupied {
                     return Err(held(&reference.r#ref));
                 }
@@ -321,7 +344,7 @@ impl Receiver {
                 let path = self.path(id, key);
                 let closed = cuts
                     .db
-                    .with_read(|conn| cuts::closed(conn, key))
+                    .with_read(|conn| kept_copy(conn, key))
                     .map_err(cuts::store_error)?;
                 let pi_paths = if kind == Kind::Pi && closed.is_some() {
                     Some(closed_pi_paths(runner, key, raw)?)
@@ -352,12 +375,7 @@ impl Receiver {
                         if source.harness != kind.harness() {
                             return Err(held(raw));
                         }
-                        check_version(
-                            kind,
-                            &source.host_version,
-                            &version,
-                            &runner.move_fallbacks,
-                        )?;
+                        check_version(kind, &source.host_version, &version)?;
                         let folder = folder::find(self.registry.as_ref(), &source.agent_id).await?;
                         if folder.path != root {
                             return Err(held(raw));
@@ -397,7 +415,8 @@ impl Receiver {
                 .await?;
                 let digest = stage::download(&self.door, id, key, &path).await?;
                 let loaded = load(cuts, key, path, digest.clone(), kind).await?;
-                check_format(kind, &loaded.format, &version, &runner.move_fallbacks)?;
+                check_format(kind, &loaded.format, &version)?;
+                parts::receive::check_own(loaded.needs_part.as_deref(), &req.refs)?;
                 let folder = folder::find(self.registry.as_ref(), &loaded.source.agent_id).await?;
                 let pi_header = if kind == Kind::Pi {
                     let file = loaded.journal().clone();
@@ -443,23 +462,34 @@ impl Receiver {
                 staged.push((key, raw, pending));
             }
         }
-        let reply = value(ImportReply::new(items));
+        let arriving = runner.stage_parts(self, req).await?;
+        // The reply has an item for each reference, in the request's order.
+        let (mut items, mut arrivals) = (items.into_iter(), arriving.iter());
+        let items = req.refs.iter().map(|reference| match is_part(&reference) {
+            true => arrivals.next().map(|part| part.item.clone()),
+            false => items.next(),
+        });
+        let items = items.map(|item| item.expect("each reference has its item"));
+        let reply = value(ImportReply::new(items.collect()));
         cuts.db.with_conn_fenced(|tx| {
             // Check every ref before writing any; another cut or a fresh admission may
             // have installed the same logical or native session while the door was read.
             for (key, raw, pending) in &staged {
                 if unavailable_target(tx, key)?
-                    || cuts::closed(tx, key)? != pending.closed
+                    || kept_copy(tx, key)? != pending.closed
                     || native_reserved(tx, key, &pending.native)?
                 {
                     return Ok(Err(held(raw)));
                 }
             }
             cuts::finish(tx, request, Step::Imported, &reply)?;
+            for part in &arriving {
+                parts::put_arrived(tx, id, &part.container, &part.arrived)?;
+            }
             for (key, _, pending) in &staged {
                 // While a return is staged, billing still describes the local copy.
                 let mut metadata = value(pending);
-                if bring_back::waits_elsewhere(tx, key)? {
+                if bring_back::waits_elsewhere(tx, key)? || deleted(tx, key)? {
                     metadata["previous"] = value(receipt(tx, key)?);
                 }
                 if let Some((true, previous)) = admission(tx, key)? {
@@ -488,7 +518,7 @@ impl Receiver {
         req: &CutRequest,
     ) -> Result<Value, ErrorBody> {
         let id = req.cut_id.as_str();
-        let entries = activation_entries(cuts, id, req.refs.len())?;
+        let entries = activation_entries(cuts, id, &req.refs)?;
         let _gates = runner
             .move_receive_gates(entries.iter().map(|(entry, _)| entry.key.as_str()))
             .await;
@@ -506,8 +536,7 @@ impl Receiver {
                 let receiver_host = self.host(kind)?;
                 let host = receiver_host.connect().await?;
                 let version = host.version().await?;
-                if check_version(kind, &pending.version, &version, &runner.move_fallbacks).is_err()
-                {
+                if check_version(kind, &pending.version, &version).is_err() {
                     return Err(failed(
                         "receiver_host_version_changed",
                         format!(
@@ -563,7 +592,7 @@ impl Receiver {
                         "the staged identity does not match the recorded cut",
                     ));
                 }
-                if !Path::new(&pending.folder.path).is_dir() {
+                if !folder::is_directory(Path::new(&pending.folder.path))? {
                     return Err(failed(
                         "receiver_folder_missing",
                         "the receiver's staged project folder is no longer on disk",
@@ -595,7 +624,7 @@ impl Receiver {
                     Some(Return::Reopen) if present => false,
                     Some(Return::Reopen) => return Err(held(&raw)),
                     Some(Return::Rebuild) if present => {
-                        if started && target.verify(&loaded, &pending).await.is_ok() {
+                        if started && matches_incoming(target.verify(&loaded, &pending).await)? {
                             false
                         } else {
                             self.verify_closed_prefix(cuts, id, &key, &raw, &pending, &target)
@@ -620,8 +649,14 @@ impl Receiver {
                     arrives_at_waiting(cuts, &key, &raw)?
                 };
                 // The billing list can name the chat already, from the copy that was closed or
-                // from the restored record. The history that arrives was billed where it was
-                // written, so the list says how much of it there is before the harness has it.
+                // deleted, or from the restored record. The history that arrives was billed where
+                // it was written, so the list says how much of it there is before the harness has
+                // it.
+                let waits = waits
+                    || cuts
+                        .db
+                        .with_read(|conn| deleted(conn, &key))
+                        .map_err(cuts::store_error)?;
                 let listed = waits || mode == Some(Return::Rebuild);
                 let expected_seq = if kind == Kind::OpenCode && listed {
                     let records = loaded.records().clone();
@@ -641,7 +676,7 @@ impl Receiver {
                             let bytes = loaded.journal().len();
                             stage::blocking(move || {
                                 host.advance_return_billing_cut(&path, &key, &native, bytes)
-                                    .map_err(|why| failed("return_billing_unavailable", why))
+                                    .map_err(unavailable)
                             })
                             .await?;
                             // No wait before the replacement: when Astrocyte finds a listed
@@ -714,7 +749,7 @@ impl Receiver {
                             } else {
                                 runner.publish_return_billing_cut(&key, &pending.native, seq)
                             };
-                            published.map_err(|why| failed("return_billing_unavailable", why.to_string()))?;
+                            published.map_err(|why| unavailable(why.to_string()))?;
                         }
                         Ok(())
                     }).await;
@@ -741,7 +776,7 @@ impl Receiver {
                         let native = pending.native.clone();
                         let (count, actual) = stage::blocking(move || {
                             crate::agent_streams::records::copied_rows(&database, &native)
-                                .map_err(|why| failed("stream_source_mismatch", why))
+                                .map_err(unavailable)
                         })
                         .await?;
                         if let Some(expected) = expected_seq.filter(|_| waits) {
@@ -765,10 +800,13 @@ impl Receiver {
                 snapshots.push((key, raw, loaded.stream.state, pending, mode, Some(seed)));
             }
         }
+        let placed = runner.place_parts(req).await?;
         let reply = value(EmptyReply::new());
         let mut rejected = None;
         let mut replaced = Vec::new();
+        let mut freed = Vec::new();
         let written = cuts.db.with_conn_fenced(|tx| {
+            runner.record_parts(tx, id, &placed, runner.now())?;
             for (key, raw, state, pending, mode, seed) in &snapshots {
                 if !current_target(tx, key, pending)? {
                     rejected = Some(held(raw));
@@ -776,6 +814,9 @@ impl Receiver {
                 }
                 if let Some(closed) = &pending.closed {
                     cuts::open_closed(tx, key, closed)?;
+                } else if deleted(tx, key)? {
+                    let cut = runner.free_deleted_name(tx, key, &pending.native)?;
+                    freed.push((key.as_str(), cut));
                 }
                 let bytes = match state.state_bytes() {
                     Ok(bytes) => bytes,
@@ -800,7 +841,9 @@ impl Receiver {
                         }
                         runner_snapshot::apply(tx, &bytes)
                     }
-                } {
+                }
+                .and_then(|()| runner.take_sealed_history(tx, key, &bytes, &req.refs))
+                {
                     rejected = Some(snapshot_error(error));
                     return Err(rusqlite::Error::InvalidQuery);
                 }
@@ -818,6 +861,7 @@ impl Receiver {
                     _ => return Err(rusqlite::Error::InvalidQuery),
                 }
             }
+            put_activated_at(tx, id, runner.now())?;
             cuts::forget_arrivals(tx, Some(id))?;
             cuts::finish(tx, request, Step::Activated, &reply)
         });
@@ -834,9 +878,16 @@ impl Receiver {
         for key in replaced {
             runner.finish_arrival(key);
         }
+        for (key, cut) in freed {
+            runner.finish_deleted_return(key, cut.as_deref());
+        }
         cuts.gate.arrival_ended(id, None);
         drop(snapshots);
         self.remove_files(id).await;
+        if !placed.is_empty() {
+            runner.drop_arriving(id).await;
+            runner.stream_discard_wake.notify_one();
+        }
         Ok(reply)
     }
 
@@ -884,14 +935,15 @@ impl Receiver {
         })
     }
 
-    pub(crate) async fn check_abort(&self, cuts: &Cuts, id: &str) -> Result<(), ErrorBody> {
-        let entries = staged(cuts, id)?;
-        if entries.iter().any(|entry| entry.started) {
+    /// An abort before the native data are written only drops what was staged. It needs nothing
+    /// from the staged files, so a missing or changed one doesn't hold it up.
+    pub(crate) fn check_abort(&self, cuts: &Cuts, id: &str) -> Result<(), ErrorBody> {
+        if staged(cuts, id)?.iter().any(|entry| entry.started) {
             return Err(unavailable(
                 "native activation has started; repeat activate to finish the move",
             ));
         }
-        self.check_files(id, &entries).await
+        Ok(())
     }
 
     async fn check_files<'a>(
@@ -946,6 +998,28 @@ impl Receiver {
             tracing::warn!(cut, %error, "move staging cleanup did not finish");
         }
     }
+}
+
+// Only evidence that the incoming copy differs permits checking the closed copy for replacement.
+fn matches_incoming(result: Result<(), ErrorBody>) -> Result<bool, ErrorBody> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if error.code == RefusalCode::DigestMismatch => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn returning_move_only_falls_back_to_the_closed_copy_on_a_proven_mismatch() {
+    assert!(matches_incoming(Ok(())).unwrap());
+    assert!(!matches_incoming(Err(digest_mismatch(
+        "native_digest_mismatch",
+        "different bytes"
+    )))
+    .unwrap());
+    let error = matches_incoming(Err(unavailable("the host restarted"))).unwrap_err();
+    assert_eq!(error.code, RefusalCode::Unavailable);
 }
 
 fn closed_pi_paths(
@@ -1066,7 +1140,7 @@ async fn check_exact(
             }).transpose();
             Ok(state.map(|state| (state, source, pi_header, stamp)))
         }).map_err(cuts::store_error)??;
-        let native = cuts::NativeStamp::read(&head).map_err(|_| held(&raw))?;
+        let native = cuts::NativeStamp::read(&head).map_err(stage::io_error)?;
         if stamp != native {
             return Err(held(&raw));
         }
@@ -1082,6 +1156,9 @@ pub struct Loaded {
     /// The cut's format, from the harness version its runner state recorded and the
     /// frame version its header names.
     pub format: String,
+    /// The locator of the sealed part that this chat goes on writing, when it holds messages
+    /// the chat has nowhere else. The cut has to bring it.
+    pub needs_part: Option<String>,
 }
 
 impl Loaded {
@@ -1132,6 +1209,9 @@ fn load_from_replay(
         .with_read(|conn| Ok(runner_snapshot::inspect_move(conn, &bytes, key)))
         .map_err(cuts::store_error)?
         .map_err(snapshot_error)?;
+    let sealed = runner_snapshot::sealed_history(&bytes).map_err(snapshot_error)?;
+    let needs_part = sealed.as_ref().and_then(SealedHistory::needed_own);
+    let needs_part = needs_part.map(|part| part.locator.clone());
     drop(bytes);
     let bad = |message| failed("invalid_cut_stream", message);
     if source.harness != kind.harness() {
@@ -1201,6 +1281,7 @@ fn load_from_replay(
         native,
         source,
         newest,
+        needs_part,
     })
 }
 
@@ -1221,8 +1302,10 @@ fn staged(cuts: &Cuts, id: &str) -> Result<Vec<Staged>, ErrorBody> {
 fn activation_entries(
     cuts: &Cuts,
     id: &str,
-    count: usize,
+    requested: &Refs,
 ) -> Result<Vec<(Staged, String)>, ErrorBody> {
+    let count = requested.len();
+    let chats = count - parts::locators(requested).count();
     let missing = || {
         failed(
             "staging_missing",
@@ -1230,7 +1313,7 @@ fn activation_entries(
         )
     };
     let entries = staged(cuts, id)?;
-    if entries.len() != count {
+    if entries.len() != chats {
         return Err(missing());
     }
     // Import saved its reply in request order. Keep using that ref-to-stream mapping
@@ -1264,18 +1347,100 @@ fn activation_entries(
         .collect()
 }
 
-fn runner_held(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
+/// Note when the chats of cut `id` went live here. The time stands beside the members of
+/// [`Pending`], which an older build then still reads.
+fn put_activated_at(conn: &Connection, id: &str, now: u64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE runner_move_receive SET metadata=json_set(metadata,'$.activated_at',?2)
+         WHERE cut_id=?1",
+        params![id, crate::sqlite_integer::sql_i64(now)?],
+    )?;
+    Ok(())
+}
+
+/// When a move brought the chat `key` to this computer last.
+pub(crate) fn activated_at(conn: &Connection, key: &str) -> rusqlite::Result<Option<u64>> {
     conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM harness_runner_session WHERE session_ref=?1)
-           OR EXISTS(SELECT 1 FROM harness_runner_pending_import WHERE session_ref=?1)",
+        "SELECT json_extract(r.metadata,'$.activated_at') FROM runner_move_receive r
+         JOIN runner_move_cut c USING(cut_id)
+         WHERE r.session_ref=?1 AND c.step='activated'",
+        [key],
+        |row| row.get::<_, Option<i64>>(0),
+    )
+    .optional()
+    .map(|found| found.flatten().and_then(|at| u64::try_from(at).ok()))
+}
+
+fn has_record(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM harness_runner_session WHERE session_ref=?1)",
         [key],
         |r| r.get(0),
     )
 }
 
+/// Whether the runner holds something of `key` that an arriving chat has to be compared with.
+/// What the deletion of a chat that lives elsewhere left isn't: it only keeps the name held.
+fn runner_held(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
+    let pending: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM harness_runner_pending_import WHERE session_ref=?1)",
+        [key],
+        |r| r.get(0),
+    )?;
+    Ok(pending || (has_record(conn, key)? && !deleted(conn, key)?))
+}
+
+/// Whether the chat `key` lives elsewhere and nothing of it is left here, because its owner or
+/// its time limit had the copy deleted. A move or a restore brings it as a chat that was never
+/// here.
+pub(crate) fn deleted(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
+    Ok(cuts::is_held(conn, key)?
+        && (!has_record(conn, key)? || crate::runner::import::install::is_gone(conn, key)?))
+}
+
+/// Whether the copy of the chat `key`, which lives elsewhere, is being deleted now.
+fn being_deleted(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
+    if !cuts::is_held(conn, key)? || deleted(conn, key)? {
+        return Ok(false);
+    }
+    let over: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM harness_runner_session WHERE session_ref=?1
+           AND (json_extract(record,'$.released') IS NOT NULL
+             OR json_extract(record,'$.expired_at') IS NOT NULL))",
+        [key],
+        |r| r.get(0),
+    )?;
+    Ok(over || bring_back::is_parked(conn, key)?)
+}
+
+fn still_deleted(raw: &str) -> ErrorBody {
+    unavailable(format!(
+        "what this computer kept of {raw} is still being deleted; repeat the request"
+    ))
+}
+
+/// The closed copy of `key` that a return may take up again.
+fn kept_copy(conn: &Connection, key: &str) -> rusqlite::Result<Option<Closed>> {
+    match cuts::closed(conn, key)? {
+        Some(closed) if !deleted(conn, key)? => Ok(Some(closed)),
+        _ => Ok(None),
+    }
+}
+
+/// The cut that has staged the chat `key` here and is neither activated nor aborted.
+pub(crate) fn staged_by(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT r.cut_id FROM runner_move_receive r JOIN runner_move_cut c USING(cut_id)
+         WHERE r.session_ref=?1 AND c.step='imported'",
+        [key],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
 fn current_target(conn: &Connection, key: &str, pending: &Pending) -> rusqlite::Result<bool> {
     let replaceable = pending.closed.is_some() || bring_back::waits_elsewhere(conn, key)?;
-    Ok(cuts::closed(conn, key)? == pending.closed
+    Ok(kept_copy(conn, key)? == pending.closed
         && runner_held(conn, key)? == replaceable
         && !retiring(conn, key)?)
 }
@@ -1313,6 +1478,70 @@ fn receipt(conn: &Connection, key: &str) -> rusqlite::Result<Option<Receipt>> {
     .optional()
 }
 
+/// The chat `key` works in `folder` from now on. If a move once brought it here, the receipt
+/// says so too: a start of the chat compares its launch with the receipt before it trusts what
+/// the receipt says of the history that arrived.
+pub(crate) fn replace_folder(
+    conn: &Connection,
+    key: &str,
+    folder: &str,
+    paths: Option<&crate::runner::host::PrivateHostPaths>,
+) -> rusqlite::Result<()> {
+    let Some(receipt) = receipt(conn, key)? else {
+        return Ok(());
+    };
+    let unreadable =
+        |error: serde_json::Error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
+    let mut metadata: Value = serde_json::from_str(&receipt.metadata).map_err(unreadable)?;
+    // The first line of a journal that names its folder grows or shrinks with the folder's
+    // name, and everything behind it moves by as much.
+    if metadata["pi_header"].is_object() {
+        let bytes = |folder: &str| value(folder).to_string().len() as i64;
+        let moved = bytes(folder) - bytes(metadata["folder"]["path"].as_str().unwrap_or(folder));
+        for at in ["/pi_header/receiver_bytes", "/billing_cut/bytes"] {
+            if let Some(length) = metadata.pointer_mut(at) {
+                if let Some(old) = length.as_u64() {
+                    *length = value(old.saturating_add_signed(moved));
+                }
+            }
+        }
+    }
+    metadata["folder"]["path"] = value(folder);
+    if let Some(paths) = paths {
+        metadata["pi_paths"] = value(paths);
+    }
+    conn.execute(
+        "UPDATE runner_move_receive SET metadata=?2 WHERE session_ref=?1",
+        params![key, metadata.to_string()],
+    )?;
+    Ok(())
+}
+
+/// Where the stream of chat `key` ended when a move brought the chat to a server whose usage
+/// is read by sequence numbers, for the chat's conversation `native`. What lies before it was
+/// counted where it was written.
+pub(crate) fn counted_end(
+    conn: &Connection,
+    key: &str,
+    native: &str,
+) -> rusqlite::Result<Option<u64>> {
+    Ok(admission(conn, key)?
+        .filter(|(activated, receipt)| *activated && receipt.native == native)
+        .filter(|(_, receipt)| matches!(receipt.billing_cut, Some(BillingCut::Seq(_))))
+        .map(|(_, receipt)| receipt.digest.end))
+}
+
+/// The server numbered the messages of chat `key` anew. The last one that was counted
+/// elsewhere has the number `seq` now.
+pub(crate) fn recount(conn: &Connection, key: &str, seq: u64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE runner_move_receive SET metadata=json_set(metadata,'$.billing_cut.seq',?2)
+         WHERE session_ref=?1",
+        params![key, i64::try_from(seq).unwrap_or(i64::MAX)],
+    )?;
+    Ok(())
+}
+
 /// Forget what cut `id` staged, and put back the receipts that it had replaced.
 pub(super) fn unstage(conn: &Connection, id: &str) -> rusqlite::Result<()> {
     let staged: Vec<(String, Pending)> = conn
@@ -1338,17 +1567,21 @@ pub(super) fn unstage(conn: &Connection, id: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Whether the stream of `key` is about to be discarded. One without an agent is as soon as
+/// Engram says that it is here, which would be true of a chat that arrives.
 fn retiring(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
-    conn.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_stream_discard WHERE session_ref=?1 AND confirmed=1)", [key], |r| r.get(0))
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_stream_discard WHERE session_ref=?1 AND (confirmed=1 OR agent_id=''))", [key], |r| r.get(0))
 }
 
 fn unavailable_target(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
-    let replaceable = cuts::closed(conn, key)?.is_some() || bring_back::waits_elsewhere(conn, key)?;
+    let replaceable = kept_copy(conn, key)?.is_some() || bring_back::waits_elsewhere(conn, key)?;
     let held = runner_held(conn, key)?;
+    // The receipt of an earlier arrival says nothing against another one.
+    let known = replaceable || deleted(conn, key)?;
     Ok(replaceable != held || retiring(conn, key)? || conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM runner_move_receive r JOIN runner_move_cut c ON c.cut_id=r.cut_id
          WHERE r.session_ref=?1 AND (NOT ?2 OR c.step<>'activated'))",
-        params![key, replaceable], |r| r.get::<_, bool>(0),
+        params![key, known], |r| r.get::<_, bool>(0),
     )?)
 }
 
@@ -1491,49 +1724,58 @@ async fn import_key(
     }
 }
 
-/// The Pi releases whose same-version moves passed the real move tests. Pi releases the
-/// host accepts only for rollback (1.6.x) are not among them, so a computer running one
-/// declares no Pi format and a move is refused before anything freezes.
-const PI_MOVE_VERSIONS: &[&str] = &["1.7.0", "1.8.0", "1.9.0", "1.9.1", "1.10.0", "1.11.0"];
-
-/// Claude Code releases whose same-version moves passed the real move tests.
-const CLAUDE_MOVE_VERSIONS: &[&str] = &[
-    "2.1.332", "2.1.335", "2.1.336", "2.1.337", "2.1.341", "2.1.346", "2.1.347", "2.1.348",
-    "2.1.349", "2.1.350", "2.1.351", "2.1.352", "2.1.353", "2.1.354", "2.1.355", "2.1.356",
-    "2.1.357", "2.1.358",
-];
-
-/// The Antigravity releases this build knows the steps of, oldest first. A chat of an older
-/// release goes on under a newer one, as it does when the agent is updated, and brings the
-/// layout its steps are read with.
+/// The Antigravity releases this build knows the steps of, oldest first. A chat brings the
+/// layout its steps are read with, so one of an older release that isn't here can't go on.
 pub const ANTIGRAVITY_MOVE_VERSIONS: &[&str] = &["1.5.29", "1.5.32", "1.6.1"];
 
-/// The format this build writes for `kind` when its host runs `version`, or `None` when
-/// moves at that version haven't been proven on a real host.
-pub fn write_format(kind: Kind, version: &str) -> Option<String> {
-    let proven = match kind {
-        Kind::OpenCode => true,
-        Kind::Pi => PI_MOVE_VERSIONS.contains(&version),
-        Kind::ClaudeCode => CLAUDE_MOVE_VERSIONS.contains(&version),
-        Kind::Antigravity => true,
-    };
-    proven.then(|| super::format(kind.harness(), version, FRAME_VERSION))
+/// Releases of Pi and Claude Code that have been out before this build. Only [`read_formats`]
+/// needs their names, because it can't say "every older one".
+const PI_RELEASES: &[&str] = &[
+    "1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.0", "1.9.1", "1.10.0", "1.11.0", "1.12.0",
+];
+const CLAUDE_RELEASES: &[&str] = &[
+    "2.1.330", "2.1.331", "2.1.332", "2.1.335", "2.1.336", "2.1.337", "2.1.341", "2.1.346",
+    "2.1.347", "2.1.348", "2.1.349", "2.1.350", "2.1.351", "2.1.352", "2.1.353", "2.1.354",
+    "2.1.355", "2.1.356", "2.1.357", "2.1.358",
+];
+
+/// The format this build writes for `kind` when its host runs `version`. Two computers with the
+/// same version can always move a chat: its files are the harness's own, and a release that is
+/// newer than this build runs here as well. The signed version list names one that doesn't work.
+pub fn write_format(kind: Kind, version: &str) -> String {
+    super::format(kind.harness(), version, FRAME_VERSION)
 }
 
-/// The formats a computer whose host runs `version` reads for `kind`: exactly the one it
-/// writes, because a move between different harness versions is refused until that pair has
-/// passed a real test. Antigravity's are also those of the older releases this build knows.
+/// The formats that a computer whose host runs `version` declares to read for `kind`: its own,
+/// and those of older releases ([`reads_older`]) as far as this build knows their names.
 pub fn read_formats(kind: Kind, version: &str) -> Vec<String> {
-    let mut reads: Vec<String> = write_format(kind, version).into_iter().collect();
-    if kind == Kind::Antigravity {
-        reads.extend(
-            ANTIGRAVITY_MOVE_VERSIONS
-                .iter()
-                .filter(|older| release(older) < release(version))
-                .map(|older| super::format(kind.harness(), older, FRAME_VERSION)),
-        );
-    }
-    reads
+    let known = match kind {
+        Kind::OpenCode => &[],
+        Kind::Pi => PI_RELEASES,
+        Kind::ClaudeCode => CLAUDE_RELEASES,
+        Kind::Antigravity => ANTIGRAVITY_MOVE_VERSIONS,
+    };
+    let older = known
+        .iter()
+        .filter(|older| reads_older(kind, older, version));
+    std::iter::once(write_format(kind, version))
+        .chain(older.map(|older| write_format(kind, older)))
+        .collect()
+}
+
+/// Whether a host that runs `version` goes on with a chat that the release `found` wrote last.
+/// Pi, Claude Code and Antigravity do that whenever the person updates them, and a chat that has
+/// been idle since names the older release also on a computer that has the newer one. A newer
+/// release's chat is refused, and so is any other release's of OpenCode, whose chats arrive
+/// through its own import and not as files.
+fn reads_older(kind: Kind, found: &str, version: &str) -> bool {
+    let older = release(found).is_some_and(|found| Some(found) < release(version));
+    older
+        && match kind {
+            Kind::OpenCode => false,
+            Kind::Pi | Kind::ClaudeCode => true,
+            Kind::Antigravity => ANTIGRAVITY_MOVE_VERSIONS.contains(&found),
+        }
 }
 
 /// The numbers of a release. One that isn't written as numbers comes before every other, so
@@ -1545,8 +1787,8 @@ fn release(version: &str) -> Option<Vec<u64>> {
 /// What `describe` declares: a write format for each harness whose host is enabled and
 /// installed on this computer, and no other. A ref kind is written in the format of the
 /// harness version this computer launches: OpenCode 2's running server or configured
-/// executable, or the configured Pi or Claude Code executable if that release supports
-/// moves, or the Antigravity a chat would be started with now. `reads` holds what each of
+/// executable, the Pi or Claude Code executable, or the Antigravity a chat would be started
+/// with now. `reads` holds what each of
 /// them reads ([`read_formats`]).
 ///
 /// A harness that names no version, because it isn't installed or can't start, is left out.
@@ -1596,85 +1838,73 @@ pub(crate) async fn formats(receiver: Option<&Receiver>) -> Formats {
         .collect();
     let writes: BTreeMap<String, String> = versions
         .into_iter()
-        .filter_map(|(kind, version)| {
-            Some((kind.ref_kind().to_owned(), write_format(kind, &version)?))
-        })
+        .map(|(kind, version)| (kind.ref_kind().to_owned(), write_format(kind, &version)))
         .collect();
     Formats::new(writes, reads)
 }
 
 /// Refuse a cut whose `format` this computer can't read with the host version it runs
 /// ([`read_formats`]).
-pub(crate) fn check_format(
-    kind: Kind,
-    found: &str,
-    running: &str,
-    fallbacks: &MoveFallbacks,
-) -> Result<(), ErrorBody> {
-    if read_formats(kind, running)
-        .iter()
-        .any(|reads| reads == found)
-    {
+pub(crate) fn check_format(kind: Kind, found: &str, running: &str) -> Result<(), ErrorBody> {
+    let required = write_format(kind, running);
+    let written_by = found
+        .strip_prefix(&format!("{}/", kind.harness()))
+        .and_then(|rest| rest.strip_suffix(&format!("/{FRAME_VERSION}")));
+    if found == required || written_by.is_some_and(|found| reads_older(kind, found, running)) {
         return Ok(());
     }
-    let required = write_format(kind, running).unwrap_or_else(|| {
-        // The runtime has no move format. Suggest a supported version, without
-        // advertising it as one this runtime can read.
-        let proven = match kind {
-            Kind::OpenCode | Kind::Antigravity => running,
-            Kind::Pi => fallbacks.pi,
-            Kind::ClaudeCode => fallbacks.claude_code,
-        };
-        super::format(kind.harness(), proven, FRAME_VERSION)
-    });
     Err(ErrorBody::with_typed_detail(
         Detail::IncompatibleVersion(IncompatibleVersionDetail::new(found, &required)),
         format!(
-            "the cut is in format {found}; this computer runs {} {running} and needs {required}. A move between other versions is refused until that pair passes a real test",
+            "the cut is in format {found}, and this computer runs {} {running}. A chat goes on under the release that wrote it, and in Pi, Claude Code and Antigravity also under a newer one",
             kind.name()
         ),
     ))
 }
 
 #[test]
-fn claude_default_and_rollback_journal_formats_require_exact_matches() {
-    let fallbacks = crate::test_assembly::TEST_MOVE_FALLBACKS;
-    for (running, other) in [("2.1.358", "2.1.357"), ("2.1.357", "2.1.358")] {
-        let local = format!("claude-code/{running}/1");
-        let foreign = format!("claude-code/{other}/1");
-        assert_eq!(
-            write_format(Kind::ClaudeCode, running).as_deref(),
-            Some(local.as_str()),
-            "Claude Code {running} must advertise its own journal format"
-        );
-        check_format(Kind::ClaudeCode, &local, running, &fallbacks).unwrap();
-        assert!(check_format(Kind::ClaudeCode, &foreign, running, &fallbacks).is_err());
+fn a_chat_moves_to_the_same_release_or_a_newer_one_also_beyond_this_build() {
+    let taken = |kind: Kind, found: &str, running: &str| {
+        let found = write_format(kind, found);
+        let taken = check_format(kind, &found, running).is_ok();
+        let declared = read_formats(kind, running).contains(&found);
+        (taken, declared)
+    };
+    for kind in [
+        Kind::ClaudeCode,
+        Kind::Pi,
+        Kind::OpenCode,
+        Kind::Antigravity,
+    ] {
+        assert_eq!(taken(kind, "99.1.0", "99.1.0"), (true, true));
+        assert_eq!(taken(kind, "nightly", "nightly"), (true, true));
+        // A newer release's chat, and one whose place in the order isn't known.
+        assert_eq!(taken(kind, "99.1.1", "99.1.0"), (false, false));
+        assert_eq!(taken(kind, "nightly", "99.1.0"), (false, false));
+        assert_eq!(taken(kind, "99.1.0", "nightly"), (false, false));
+        let files = matches!(kind, Kind::ClaudeCode | Kind::Pi);
+        assert_eq!(taken(kind, "99.0.9", "99.1.0"), (files, false));
     }
+    assert_eq!(taken(Kind::ClaudeCode, "2.1.357", "2.1.358"), (true, true));
+    assert_eq!(
+        taken(Kind::ClaudeCode, "2.1.358", "2.1.357"),
+        (false, false)
+    );
+    assert_eq!(taken(Kind::Pi, "1.9.1", "1.10.0"), (true, true));
+    assert_eq!(taken(Kind::Antigravity, "1.5.32", "1.6.1"), (true, true));
+    assert_eq!(taken(Kind::OpenCode, "2.6.6", "2.6.7"), (false, false));
+    let other_frame = format!("pi/1.9.1/{}", FRAME_VERSION + 1);
+    check_format(Kind::Pi, &other_frame, "1.10.0").unwrap_err();
 }
 
 /// [`check_format`] for a conversation recorded at harness version `found` in this
 /// build's frame layout.
-pub fn check_version(
-    kind: Kind,
-    found: &str,
-    running: &str,
-    fallbacks: &MoveFallbacks,
-) -> Result<(), ErrorBody> {
+pub fn check_version(kind: Kind, found: &str, running: &str) -> Result<(), ErrorBody> {
     check_format(
         kind,
         &super::format(kind.harness(), found, FRAME_VERSION),
         running,
-        fallbacks,
     )
-}
-
-/// The host versions a move refusal suggests when the version a computer runs has no
-/// proven move format: the version each file host launches by default. The module's
-/// assembly gives them to the runner (`Runner::build`).
-#[derive(Clone, Copy, Debug)]
-pub struct MoveFallbacks {
-    pub pi: &'static str,
-    pub claude_code: &'static str,
 }
 
 pub(crate) fn claude_move_version(path: &Path, native: &str) -> std::io::Result<Option<String>> {
@@ -1688,19 +1918,30 @@ pub(crate) async fn diverged(
     cuts: &Cuts,
     receiver: Option<&Receiver>,
     req: &CutRequest,
+    moves: bool,
 ) -> Result<Value, ErrorBody> {
     let mut entries = Vec::with_capacity(req.refs.len());
     for reference in req.refs.as_slice() {
+        if moves && parts::is_part(reference) {
+            // `import` compares every file of the part before anything of the chat is live here,
+            // and refuses one that this computer has otherwise. Until then neither it nor
+            // `activate` replaces anything, so nothing here can be lost.
+            entries.push(DivergedEntry::new(DivergedState::AtCut));
+            continue;
+        }
         let kind = check_ref(reference)
             .map_err(|why| ErrorBody::new(RefusalCode::InvalidRequest, why.message))?;
         let key = local_key(cuts, kind, reference)?;
-        let (closed, held) = cuts
+        let (closed, held, going) = cuts
             .db
             .with_read(|conn| {
                 let held = runner_held(conn, &key)? && !bring_back::nothing_here(conn, &key)?;
-                Ok((cuts::closed(conn, &key)?, held))
+                Ok((kept_copy(conn, &key)?, held, being_deleted(conn, &key)?))
             })
             .map_err(cuts::store_error)?;
+        if going {
+            return Err(still_deleted(&reference.r#ref));
+        }
         let state = match (closed, held) {
             (Some(closed), true) => {
                 let receiver =
@@ -1741,6 +1982,20 @@ fn snapshot_error(error: runner_snapshot::Error) -> ErrorBody {
         runner_snapshot::Error::Sql(error) => cuts::store_error(error),
         other => failed(other.code(), other.to_string()),
     }
+}
+
+/// The name and the text of a refusal, for a caller outside a move.
+pub fn named(error: ErrorBody) -> (String, String) {
+    let reason = error
+        .detail
+        .as_ref()
+        .and_then(|detail| detail["reason"].as_str());
+    let code = match reason {
+        Some(reason) => reason.to_owned(),
+        None if error.code == RefusalCode::Unavailable => "unavailable".to_owned(),
+        None => "receiver_refused".to_owned(),
+    };
+    (code, error.message)
 }
 
 pub fn failed(code: &str, message: impl Into<String>) -> ErrorBody {

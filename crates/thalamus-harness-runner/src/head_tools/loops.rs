@@ -1,9 +1,13 @@
 //! Detect repeated cycles of calls with the same tools, arguments and results.
-//! A call clears the history if it carries the same step ID as the previous call
-//! or is admitted while another call is still running.
+//!
+//! The calls that a model makes at once, in one step, are one round, whatever order they run
+//! in: a model that reads the same five files again and again asks for them in one step. A call
+//! without a step ID belongs to the round whose calls still run. A call of another step that
+//! starts while calls run clears the history, because its place in the order isn't known.
 use super::{durable, HeadTools};
+use crate::native_tools::result_intake::answer_digest;
+use crate::runner::cut_steps::ToolCycle;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
@@ -11,7 +15,7 @@ pub(crate) const NEVER_EXECUTED: &str = "not_executed";
 const MAX_PERIOD: usize = 8;
 const STOP_AT: usize = 19;
 const GUIDE_AT: usize = 3;
-const WINDOW: usize = STOP_AT * MAX_PERIOD;
+const WINDOW: usize = (STOP_AT + 1) * MAX_PERIOD;
 const GUIDANCE_PREFIX: &str = "\n\nTool repetition guidance: ";
 
 #[derive(Default)]
@@ -19,96 +23,167 @@ pub(super) struct ToolLoops(Mutex<BTreeMap<String, RunStreak>>);
 
 type RunStreak = (String, Arc<Mutex<Streak>>);
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Call {
     name: String,
     arguments: String,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Entry {
     call: Call,
     answer: [u8; 32],
 }
 
+/// The answered calls of one step, sorted.
+type Round = Vec<Entry>;
+
 #[derive(Default)]
 struct Streak {
-    entries: VecDeque<Entry>,
-    previous_step: Option<String>,
+    /// The finished rounds.
+    rounds: VecDeque<Round>,
+    /// The round that calls still join: its step, its calls as they were let in, and those
+    /// that are answered.
+    step: Option<String>,
+    asked: Vec<Call>,
+    answered: Round,
+    /// Tells the current round from the ones before it that a late answer may belong to.
+    round: u64,
     in_flight: usize,
-    blocked_period: Option<usize>,
-    overlap: bool,
+    /// The cycle that ended the run.
+    blocked: Option<ToolCycle>,
 }
 
 impl Streak {
     fn clear(&mut self) {
-        self.entries.clear();
-        self.previous_step = None;
+        self.rounds.clear();
+        self.begin(None);
     }
 
-    fn matching_period(&self, repeats: usize, next_call: Option<&Call>) -> Option<usize> {
-        let len = self.entries.len();
-        (1..=MAX_PERIOD).find(|&period| {
-            let Some(start) = len.checked_sub(repeats * period) else {
-                return false;
-            };
-            let next = len - period;
-            next_call.is_none_or(|call| *call == self.entries[next].call)
-                && (start..next).all(|i| self.entries[i] == self.entries[i + period])
+    fn begin(&mut self, step: Option<&str>) {
+        self.step = step.map(str::to_owned);
+        self.asked.clear();
+        self.answered.clear();
+        self.round += 1;
+    }
+
+    /// Whether a call of `step` belongs to the round that is open.
+    fn joins(&self, step: Option<&str>) -> bool {
+        !self.asked.is_empty()
+            && self.step.as_deref() == step
+            && (step.is_some() || self.in_flight != 0)
+    }
+
+    /// Put the finished round behind the others and open the one of `step`.
+    fn next(&mut self, step: Option<&str>) {
+        let mut finished = std::mem::take(&mut self.answered);
+        if !finished.is_empty() {
+            finished.sort();
+            if self.rounds.len() == WINDOW {
+                self.rounds.pop_front();
+            }
+            self.rounds.push_back(finished);
+        }
+        self.begin(step);
+    }
+
+    /// The shortest cycle that `rounds` end with `repeats` times: its rounds and its calls.
+    fn cycle(rounds: &[&Round], repeats: usize) -> Option<(usize, usize)> {
+        let len = rounds.len();
+        let period = (1..=MAX_PERIOD).find(|&period| {
+            len.checked_sub(repeats * period)
+                .is_some_and(|start| (start..len - period).all(|i| rounds[i] == rounds[i + period]))
+        })?;
+        let calls = rounds[len - period..].iter().map(|round| round.len()).sum();
+        Some((period, calls))
+    }
+
+    /// The cycle that has run [`STOP_AT`] times, if `call` begins it again.
+    ///
+    /// Calls are let in one by one, so nobody knows yet what else its step asks for. A round of
+    /// several calls could be the known ones and a new one, so it is let run once more: only
+    /// when that was the same again, and the next step begins like it, does the run end. That
+    /// step could still have asked for something new after its first call, but somewhere this
+    /// has to end.
+    fn stops(&self, call: &Call) -> Option<ToolCycle> {
+        if !self.asked.is_empty() {
+            return None;
+        }
+        let rounds: Vec<_> = self.rounds.iter().collect();
+        [STOP_AT, STOP_AT + 1].into_iter().find_map(|repeats| {
+            let (period, calls) = Self::cycle(&rounds, repeats)?;
+            let next = rounds[rounds.len() - period];
+            let enough = next.len() == 1 || repeats > STOP_AT;
+            (enough && next.iter().any(|entry| entry.call == *call)).then_some(ToolCycle {
+                rounds: period,
+                calls,
+                repeats,
+            })
         })
+    }
+
+    /// The cycle that the open round ends for the third time or later, once each of its calls is
+    /// answered: its rounds and its calls.
+    fn repeats(&self) -> Option<(usize, usize)> {
+        if self.in_flight != 0 {
+            return None;
+        }
+        let mut open = self.answered.clone();
+        open.sort();
+        let rounds: Vec<_> = self.rounds.iter().chain([&open]).collect();
+        Self::cycle(&rounds, GUIDE_AT)
     }
 }
 
 pub(super) struct Ticket {
     streak: Arc<Mutex<Streak>>,
     call: Option<Call>,
-    step: Option<String>,
+    round: u64,
 }
 
 impl Ticket {
     #[cfg(test)]
     fn answered(self, result: &mut Value) {
-        self.answered_within(result, |_| true);
+        self.answered_within(result, None, |_| true);
     }
 
     /// Record the call's answer and add guidance to one that ends a third repetition.
     /// Guidance is left out when `host_passes` refuses the longer answer: its host would
     /// shorten the whole result again, and could remove the runner's own cut note.
+    /// `digest` stands for a result that names the file with its whole text, which is another
+    /// one for each call ([`crate::native_tools::Intake::unnamed_digest`]).
     pub(super) fn answered_within(
         mut self,
         result: &mut Value,
+        digest: Option<[u8; 32]>,
         host_passes: impl FnOnce(&Value) -> bool,
     ) {
         let call = self.call.take().expect("an unanswered ticket");
         let mut streak = self.streak.lock().unwrap();
-        let serial = !streak.overlap;
         streak.in_flight -= 1;
-        if !serial {
+        if streak.round != self.round {
             return;
         }
         // The guidance is for the model, not part of the provider's answer identity.
-        let answer =
-            Sha256::digest(serde_json::to_vec(result).expect("tool result is JSON")).into();
-        if streak.entries.len() == WINDOW {
-            streak.entries.pop_front();
-        }
-        streak.entries.push_back(Entry { call, answer });
-        streak.previous_step = self.step.take();
-        let period = streak.matching_period(GUIDE_AT, None);
-        if period.is_none() {
+        let answer = digest.unwrap_or_else(|| answer_digest(result));
+        let tool = call.name.clone();
+        streak.answered.push(Entry { call, answer });
+        let Some((period, calls)) = streak.repeats() else {
             return;
-        }
+        };
+        // The calls of one step are the same in any order.
+        let order = if period > 1 { " in the same order" } else { "" };
         let mut noted = result.clone();
-        match period {
-            Some(1) => add_guidance(&mut noted, &streak.entries.back().unwrap().call.name),
-            Some(period) => append_guidance(
+        if calls == 1 {
+            add_guidance(&mut noted, &tool);
+        } else {
+            append_guidance(
                 &mut noted,
                 &format!(
-                    "{GUIDANCE_PREFIX}You made the same {period} tool calls with the same arguments in the same order 3 times in a row, and got the same results. \
+                    "{GUIDANCE_PREFIX}You made the same {calls} tool calls with the same arguments{order} 3 times in a row, and got the same results. \
                      Repeating them is unlikely to help. Change your approach: use different arguments or another tool, or answer with what you have."
                 ),
-            ),
-            None => {}
+            );
         }
         if host_passes(&noted) {
             *result = noted;
@@ -172,7 +247,7 @@ impl ToolLoops {
         run: Option<&str>,
         step: Option<&str>,
         call: Call,
-    ) -> Result<Option<Ticket>, (String, usize)> {
+    ) -> Result<Option<Ticket>, (String, ToolCycle)> {
         let (run, state) = {
             let mut sessions = self.0.lock().unwrap();
             let known = sessions.get(reference);
@@ -184,8 +259,8 @@ impl ToolLoops {
                     (run.to_owned(), state)
                 }
                 (None, Some((known, state))) => {
-                    return match state.lock().unwrap().blocked_period {
-                        Some(period) => Err((known.clone(), period)),
+                    return match state.lock().unwrap().blocked {
+                        Some(cycle) => Err((known.clone(), cycle)),
                         None => Ok(None),
                     };
                 }
@@ -193,22 +268,33 @@ impl ToolLoops {
             }
         };
         let mut streak = state.lock().unwrap();
-        if let Some(period) = streak.blocked_period {
-            return Err((run, period));
+        if let Some(cycle) = streak.blocked {
+            return Err((run, cycle));
         }
-        streak.overlap = streak.in_flight != 0;
-        if streak.overlap || (step.is_some() && streak.previous_step.as_deref() == step) {
-            streak.clear();
+        if !streak.joins(step) {
+            if streak.in_flight == 0 {
+                streak.next(step);
+            } else {
+                // No round has the number 0, so the answer of this call isn't counted.
+                streak.clear();
+                streak.in_flight += 1;
+                return Ok(Some(Ticket {
+                    streak: state.clone(),
+                    call: Some(call),
+                    round: 0,
+                }));
+            }
         }
-        if let Some(period) = streak.matching_period(STOP_AT, Some(&call)) {
-            streak.blocked_period = Some(period);
-            return Err((run, period));
+        if let Some(cycle) = streak.stops(&call) {
+            streak.blocked = Some(cycle);
+            return Err((run, cycle));
         }
+        streak.asked.push(call.clone());
         streak.in_flight += 1;
         Ok(Some(Ticket {
             streak: state.clone(),
             call: Some(call),
-            step: step.map(str::to_owned),
+            round: streak.round,
         }))
     }
 }
@@ -232,10 +318,10 @@ impl HeadTools {
             },
         ) {
             Ok(ticket) => Ok(ticket),
-            Err((run, period)) => {
+            Err((run, cycle)) => {
                 let code = cortexkit_role_llm_runner::errors::provider_codes::TOOL_LOOP;
                 self.runner
-                    .end_tool_loop_run(reference, &run, period)
+                    .end_tool_loop_run(reference, &run, cycle)
                     .map_err(|_| json!({"accepted":false,"reason":"shim_unavailable"}))?;
                 Err(
                     json!({"accepted":false,"reason":NEVER_EXECUTED,"step_asks":code,"run_over":true}),
@@ -260,7 +346,7 @@ mod tests {
         loops: &ToolLoops,
         step: &str,
         args: Value,
-    ) -> Result<Option<Ticket>, (String, usize)> {
+    ) -> Result<Option<Ticket>, (String, ToolCycle)> {
         loops.admit("session", Some("run"), Some(step), call(args))
     }
 
@@ -338,7 +424,7 @@ mod tests {
             start(&loops, &n.to_string(), json!({}))
                 .unwrap()
                 .unwrap()
-                .answered_within(&mut answer, |noted| {
+                .answered_within(&mut answer, None, |noted| {
                     assert_ne!(*noted, raw, "only a longer answer is checked");
                     n == 4
                 });
@@ -453,11 +539,14 @@ mod tests {
                 "call {n}: {answer}"
             );
         }
-        assert!(matches!(start(&loops, "75", json!(1)), Err((_, 2))));
+        assert!(matches!(
+            start(&loops, "75", json!(1)),
+            Err((_, ToolCycle { calls: 2, .. }))
+        ));
         // A follow-up without an active run still reports the original period.
         assert!(matches!(
             loops.admit("session", None, None, call(json!(0))),
-            Err((_, 2))
+            Err((_, ToolCycle { calls: 2, .. }))
         ));
     }
 
@@ -476,7 +565,68 @@ mod tests {
                 "call {n}"
             );
         }
-        assert!(matches!(start(&loops, "20", json!({})), Err((_, 1))));
+        assert!(matches!(
+            start(&loops, "20", json!({})),
+            Err((_, ToolCycle { calls: 1, .. }))
+        ));
+    }
+
+    /// A step whose calls run at once, and in another order each time, is one round.
+    #[test]
+    fn tool_loop_counts_the_calls_of_one_step_as_one_round() {
+        for at_once in [true, false] {
+            let loops = ToolLoops::default();
+            for n in 1..=20 {
+                let step = n.to_string();
+                let mut files = ["A", "B", "C"];
+                files.rotate_left(n % 3);
+                let mut noted = 0;
+                let mut answered = |ticket: Ticket| {
+                    let mut answer = json!({"outcome":"completed","result":"same"});
+                    ticket.answered(&mut answer);
+                    let text = answer["result"].as_str().unwrap();
+                    noted += usize::from(text.contains("the same 3 tool calls"));
+                };
+                let mut running = Vec::new();
+                for file in files {
+                    let ticket = start(&loops, &step, json!(file)).unwrap().unwrap();
+                    if at_once {
+                        running.push(ticket);
+                    } else {
+                        answered(ticket);
+                    }
+                }
+                running.into_iter().rev().for_each(&mut answered);
+                assert_eq!(noted, usize::from(n >= 3), "step {n}, at once: {at_once}");
+            }
+            assert!(matches!(
+                start(&loops, "21", json!("C")),
+                Err((_, ToolCycle { calls: 3, .. }))
+            ));
+        }
+        // After 19 rounds a step asks for the known files first, and then for something new.
+        let loops = ToolLoops::default();
+        for n in 1..=30 {
+            let new = (n >= 20).then(|| json!(["new", n]));
+            let files = [json!("A"), json!("B")].into_iter().chain(new);
+            for file in files {
+                start(&loops, &n.to_string(), file)
+                    .unwrap_or_else(|_| panic!("step {n} was ended before it was known"))
+                    .unwrap()
+                    .answered(&mut json!({"outcome":"completed","result":"same"}));
+            }
+        }
+        let loops = ToolLoops::default();
+        for n in 1..=40 {
+            let step = n.to_string();
+            let third = json!(["C", n]);
+            for file in [json!("A"), json!("B"), third] {
+                let mut answer = json!({"outcome":"completed","result":"same"});
+                let ticket = start(&loops, &step, file).unwrap().unwrap();
+                ticket.answered(&mut answer);
+                assert_eq!(answer["result"], "same", "step {n}");
+            }
+        }
     }
 
     #[test]
@@ -542,7 +692,10 @@ mod tests {
                 }
             }
             if stable {
-                assert!(matches!(start(&loops, "115", json!("A")), Err((_, 6))));
+                assert!(matches!(
+                    start(&loops, "115", json!("A")),
+                    Err((_, ToolCycle { calls: 6, .. }))
+                ));
             }
         }
     }
@@ -562,10 +715,13 @@ mod tests {
                 .1
                 .lock()
                 .unwrap()
-                .entries
+                .rounds
                 .len(),
-            152
+            160
         );
-        assert!(matches!(start(&loops, "161", json!(1)), Err((_, 8))));
+        assert!(matches!(
+            start(&loops, "161", json!(1)),
+            Err((_, ToolCycle { calls: 8, .. }))
+        ));
     }
 }

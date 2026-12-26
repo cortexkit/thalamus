@@ -122,7 +122,7 @@ async fn config_gate_schema_and_review_are_served_on_the_control_channel() {
     assert_eq!(answer["op"], SCHEMA_OP);
     assert_eq!(
         answer["schema_digest"],
-        "sha256:99706fe010b9029d7d5afd5d7c723d6dedb40abd3765e0661c6d0e4732bb6c8c"
+        "sha256:42f117efe72bb4da0e81108df96acaecdfc5aea27e735b9ba231f33f0c5aabba"
     );
     assert_eq!(
         answer["schema"],
@@ -514,11 +514,30 @@ async fn a_declaration_the_daemon_already_has_goes_on_to_the_settings() {
     assert!(!loaded.unwrap().config.settings.carry_containment);
 }
 
+/// The approved settings are from a newer version, and the person went back to this one. What
+/// it doesn't know is left out, and a program that is switched off stays off.
 #[test]
-fn approved_settings_this_module_refuses_keep_the_reason() {
-    let mut active = view(ConfigStatus::Active, 4, true);
-    active.effective["pi"]["env"] = json!({"NODE_OPTIONS": "not safe"});
-    let chosen = select(ConfigGetReply::new(Some(active), None));
-    assert!(chosen.settings.is_none() && !chosen.unstamped);
-    assert!(chosen.refused.unwrap().contains("/pi/env/NODE_OPTIONS"));
+fn approved_settings_that_this_version_refuses_in_part_are_used_without_that_part() {
+    let mut active = view(ConfigStatus::Active, 4, false);
+    active.effective["pi"]["enabled"] = json!(false);
+    active.effective["pi"]["env"] = json!({"NODE_OPTIONS": "not safe", "TZ": "UTC"});
+    active.effective["opencode2"]["a_later_setting"] = json!(7);
+    active.effective["a_later_harness"] = json!({"enabled": true});
+    let chosen = select(ConfigGetReply::new(Some(active.clone()), None));
+    let settings = chosen.settings.expect("the rest is used");
+    assert!(!settings.pi.enabled && !settings.carry_containment);
+    assert_eq!(settings.pi.env.keys().collect::<Vec<_>>(), ["TZ"]);
+    assert!(settings.opencode2.enabled);
+    assert!(chosen.refused.unwrap().contains("settings at \"/"));
+
+    // A view for somebody else, or the person's own file on a computer without approvals,
+    // starts nothing.
+    let mut other = active.clone();
+    other.project_id = Some("project".into());
+    let mut own = active;
+    (own.status, own.generation) = (ConfigStatus::Unstamped, 0);
+    for refused in [other, own] {
+        let chosen = select(ConfigGetReply::new(Some(refused), None));
+        assert!(chosen.settings.is_none() && chosen.refused.is_some());
+    }
 }

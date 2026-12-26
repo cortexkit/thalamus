@@ -35,6 +35,8 @@ async fn a_finished_run_releases_its_no_choice_log_key() {
 }
 use std::collections::VecDeque;
 
+#[cfg(test)]
+mod after_sleep;
 mod fork_of;
 #[cfg(test)]
 mod request_order;
@@ -4179,7 +4181,7 @@ async fn a_fork_admission_asks_for_the_heads_account_and_is_released_on_its_own(
             model: "opus",
             conversation_key: "fork:k",
             admission_id: "fork:a",
-            requested: &requested,
+            requested: Some(&requested),
         })
         .await;
     assert_eq!(
@@ -4232,7 +4234,7 @@ async fn a_fork_admission_asks_for_the_heads_account_and_is_released_on_its_own(
                 model: "opus",
                 conversation_key: "fork:k",
                 admission_id: "fork:b",
-                requested: &requested,
+                requested: Some(&requested),
             })
             .await,
         ForkAdmission::Refused("account_hold".into())
@@ -4247,7 +4249,7 @@ async fn a_fork_admission_asks_for_the_heads_account_and_is_released_on_its_own(
             model: "opus",
             conversation_key: "fork:k",
             admission_id: "fork:c",
-            requested: &requested,
+            requested: Some(&requested),
         })
         .await
     else {

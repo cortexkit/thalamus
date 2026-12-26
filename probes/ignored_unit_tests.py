@@ -23,6 +23,10 @@ The register covers workspace lib and bin targets and the standalone runner
 conformance crate's `live` integration target. This check refuses an ignored
 test in those targets unless it has an entry with a reason.
 
+Some tests exist only when the module is built with its `test-support` feature.
+A listing without the feature can't show them, so the workspace is listed once
+without it and once with it. Listing runs no test.
+
 Exit codes:
     0  every ignored test is registered and every registered test is still listed
     1  an ignored test is unregistered, or a registered test vanished from the listing
@@ -51,6 +55,7 @@ CORPUS_REPLAYS: set[str] = set()
 # This writes a private store read by a test executable built from a pinned runner.
 LOCAL_ROLLBACK_PROBES = {
     # Run crates/thalamus-harness-module/tests/tool_version_downgrade/run.sh.
+    "thalamus-harness-module harness_versions::tests::the_next_list_is_offered_whole",
     "thalamus-harness-module runner_tests::head_tools_tests::tool_version_tests::write_store_for_tool_version_downgrade",
 }
 
@@ -129,6 +134,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module antigravity::host::tests_real::message_hooks::real_antigravity_a_word_that_a_module_took_out_is_nowhere",
     "thalamus-harness-module antigravity::host::tests_real::message_hooks::real_antigravity_a_hook_taken_away_during_a_run_is_not_asked_after_a_restart",
     "thalamus-harness-module antigravity::host::tests_real::post_tool::real_antigravity_a_secret_across_the_cut_is_hidden",
+    "thalamus-harness-module antigravity::host::tests_real::post_tool::real_antigravity_the_note_names_the_file_with_the_whole_text",
     "thalamus-harness-module antigravity::host::tests_real::parity::real_antigravity_waiting_messages_are_withdrawn_and_promoted",
     "thalamus-harness-module antigravity::host::tests_real::parity::real_antigravity_a_message_the_turn_stopped_for_can_no_longer_be_withdrawn",
     "thalamus-harness-module antigravity::host::tests_real::parity::real_antigravity_an_interrupt_stops_the_turn_and_a_lost_agent_leaves_a_reason",
@@ -251,7 +257,9 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::import::tests_real::opencode2::from_opencode1::real_opencode2_imports_a_long_open_code_1_chat",
     "thalamus-harness-module runner::import::tests_real::opencode2::interrupted::real_opencode2_imports_interrupted_assistants_without_losing_ordinals",
     "thalamus-harness-module runner::import::tests_real::opencode2::marked::real_opencode2_import_keeps_the_prompts_that_a_plugin_marked",
+    "thalamus-harness-module runner::import::tests_real::opencode2::new_place::real_opencode2_starts_an_imported_chat_in_another_folder",
     "thalamus-harness-module runner::import::tests_real::pi::real_pi_imports_the_active_path_and_applies_views",
+    "thalamus-harness-module runner::import::tests_real::pi::real_pi_starts_an_imported_chat_in_another_folder",
     # npm's own install of Pi, and a set of its sign-ins from probes/pi-sign-ins/set.mjs.
     "thalamus-harness-module runner::import::tests_real::persons_pi::real_pi_that_a_person_installed_runs_without_a_deployment_file",
     "thalamus-harness-module runner::tests_opencode2_real::serves::real_opencode2_serves_uses_the_catalog_and_excludes_an_unsupported_driver",
@@ -286,10 +294,12 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::message_hooks::real_claude_code_a_word_that_a_module_took_out_is_nowhere",
     "thalamus-harness-module runner::tests_claude_code_real::message_hooks::real_claude_code_a_hook_taken_away_during_a_run_is_not_asked_after_a_restart",
     "thalamus-harness-module runner::tests_claude_code_real::post_tool::real_claude_code_a_secret_across_the_cut_is_hidden",
+    "thalamus-harness-module runner::tests_claude_code_real::post_tool::real_claude_code_the_note_names_the_file_with_the_whole_text",
     "thalamus-harness-module runner::tests_opencode2_real::pre_tool::real_opencode2_a_denied_and_a_rewritten_tool_call",
     "thalamus-harness-module runner::tests_opencode2_real::message_hooks::real_opencode2_a_word_that_a_module_took_out_is_nowhere",
     "thalamus-harness-module runner::tests_opencode2_real::message_hooks::real_opencode2_a_hook_taken_away_during_a_run_is_not_asked_after_a_restart",
     "thalamus-harness-module runner::tests_opencode2_real::post_tool::real_opencode2_a_secret_across_the_cut_is_hidden",
+    "thalamus-harness-module runner::tests_opencode2_real::post_tool::real_opencode2_the_note_names_the_file_with_the_whole_text",
     # A real server killed during streamed output leaves a partial reply for live intake.
     "thalamus-harness-module runner::tests_opencode2_real::abandoned_reply::unwoken::real_opencode2_resumes_a_cut_turn_whose_prompt_waits_unwoken",
     "thalamus-harness-module runner::tests_opencode2_real::abandoned_reply::unwoken::real_opencode2_a_stop_takes_back_a_resume_prompt_that_waits",
@@ -461,7 +471,8 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_user_command_replies_are_private_to_the_owner_relay",
     "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_stream_resumes_strictly_after_a_read_head",
     "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_retention_expires_a_worker_and_does_not_expire_a_listed_head",
-    "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_interrupt_waits_for_a_running_tool_and_starts_its_own_turn",
+    "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_interrupt_takes_back_a_running_batch_and_starts_its_own_turn",
+    "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_stop_takes_back_a_running_batch",
     "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_interrupt_reconciles_a_waiting_steer",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_with_closed_stdin_retries_once_then_reads_not_delivered",
     # The same setup, with the module controlling the hosted Pi over Pi's RPC mode: a turn's
@@ -508,6 +519,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::message_hooks::real_pi_a_word_that_a_module_took_out_is_nowhere",
     "thalamus-harness-module pi_hosted::tests::real::message_hooks::real_pi_a_hook_taken_away_during_a_run_is_not_asked_after_a_restart",
     "thalamus-harness-module pi_hosted::tests::real::post_tool::real_pi_a_secret_across_the_cut_is_hidden",
+    "thalamus-harness-module pi_hosted::tests::real::post_tool::real_pi_the_note_names_the_file_with_the_whole_text",
     "thalamus-harness-module pi_hosted::tests::real::shared_groups::real_pi_shared_groups_session_usage_does_not_decrease_on_undo",
     "thalamus-harness-module pi_hosted::tests::real::shared_groups::real_pi_shared_groups_system_text_default_requires_the_provider_declaration",
     "thalamus-harness-module pi_hosted::tests::real::shared_groups::real_pi_shared_groups_turn_directives_reads_wake_from_completed_text",
@@ -553,8 +565,6 @@ LOCAL_HOST_BINARY = {
     # as soon as a plain one does.
     "thalamus-harness-module pi_hosted::tests::real::ordered_pace::real_pi_the_ordered_feed_keeps_the_plain_feeds_pace",
     "thalamus-harness-module pi_hosted::tests::real::read_tool::real_pi_read_tool_session_read",
-    # real_pi_read_png_tool_media_refs: test-support only (the test-only sample helper);
-    # the real Pi suite, run with that feature, runs it.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_sends_a_datetime_notice",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_runs_a_run_without_a_variant_at_the_default_level_after_a_restart",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_refuses_a_variant_its_model_cant_run",
@@ -600,6 +610,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::supervise::catalog::tests::real_pi_catalog_lists_scoped_sign_in_models_and_recovers_after_timeout",
     "thalamus-harness-module pi_hosted::tests::real::sign_in_plugins::real_hosted_pi_catalog_probe_stops_while_models_are_pending",
     "thalamus-harness-module pi_hosted::supervise::catalog::tests::real_pi_catalog_ready_notices_refresh_the_serves_list",
+    # New models from the online lists: in a running head, and in a Pi started only for its
+    # list. A file stands in for pi.dev.
+    "thalamus-harness-module pi_hosted::tests::real::online_models::real_hosted_pi_learns_a_new_model_and_the_module_lists_it",
+    "thalamus-harness-module pi_hosted::supervise::catalog::repeat_tests::real_pi_started_for_its_list_offers_a_model_released_after_it",
     "thalamus-harness-module pi_hosted::tests::real::sign_in_plugins::real_hosted_pi_paid_platform_serves_lists_the_exact_catalog_models",
     "thalamus-harness-module pi_hosted::tests::real::sign_in_plugins::real_hosted_pi_runs_google_models_on_claustrums_google_platform_provider",
     # The same setup with a stand-in auth plugin that reports a 429 as `exhausted` through
@@ -708,6 +722,14 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_head::open::tests::intake::real_pi_a_call_closed_without_a_result_is_served_as_an_error_and_can_be_cut",
     "thalamus-harness-module runner::tests_claude_code_real::agent_streams::real_claude_code_session_file_is_rebuilt_exactly_from_its_stream",
     "thalamus-harness-module runner::tests_claude_code_real::agent_streams::real_claude_code_quick_session_comes_back_by_itself",
+    # The same after the computer was lost and its user has another home folder on the new one.
+    "thalamus-harness-module runner::tests_claude_code_real::agent_streams::real_claude_code_session_comes_back_on_another_computer",
+    "thalamus-harness-module runner::tests_claude_code_real::agent_streams::real_claude_code_moved_session_comes_back_on_another_computer",
+    "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_session_comes_back_on_another_computer",
+    "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_moved_session_comes_back_on_another_computer",
+    "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_session_comes_back_on_another_computer",
+    "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_moved_session_comes_back_on_another_computer",
+    "thalamus-harness-module antigravity::host::tests_real::restored_journal::real_antigravity_a_chat_comes_back_on_another_computer",
     # A GPT session admits a plan offering apply_patch and write but no edit. Its
     # apply_patch call runs in the module, and the model gets the result without a prompt.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_plan_without_edit_runs_its_apply_patch",
@@ -862,9 +884,6 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::ordered_pace::real_opencode2_the_ordered_feed_keeps_the_plain_feeds_pace",
     "thalamus-harness-module runner::tests_opencode2_real::ordered_pace::real_opencode2_the_ordered_feed_keeps_pace_when_starts_come_late",
     "thalamus-harness-module runner::tests_opencode2_real::read_tool::real_opencode2_read_tool_session_read",
-    # real_opencode2_read_png_tool_media_refs compiles only with --features test-support
-    # (its sample helper is test-only), so this listing doesn't see it; the real
-    # OpenCode 2 suite, run with that feature, runs it.
     # The same server: a running tool call's start reaches a subscriber while the call
     # runs, before its finish, and a replay from the start taken mid-call carries it.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_running_calls_start_reaches_subscribers_while_it_runs",
@@ -1070,6 +1089,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::host_update_drain::real_opencode2_model_facts_path_change_waits_for_the_next_launch",
     "thalamus-harness-module runner::tests_opencode2_real::host_update_drain::real_opencode2_adopts_carried_server_with_older_model_facts",
     "thalamus-harness-module runner::tests_opencode2_real::host_update_drain::real_opencode2_a_withdrawn_catalog_stops_the_server_until_it_is_trusted_again",
+    "thalamus-harness-module runner::tests_opencode2_real::live_models::real_opencode2_takes_a_new_model_while_it_runs",
     "thalamus-harness-module runner::tests_opencode2_real::host_update_drain::real_opencode2_missing_relay_grant_drains_then_launches_with_a_fresh_grant",
     "thalamus-harness-module runner::tests_opencode2_real::host_update_drain::real_opencode2_launch_update_interrupts_only_at_the_drain_bound",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_runs_end_by_their_holders_evidence_with_its_reason",
@@ -1279,10 +1299,6 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::groups::real_claude_code_takes_a_slash_send_as_plain_user_text",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_gateway_writes_a_payer_row_per_forwarded_request",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_gateway_without_a_request_id_names_its_message_id",
-    # real_claude_code_uses_a_per_credential_company_gateway_and_writes_its_payer_row isn't
-    # listed here: it compiles only with --features test-support, which this listing
-    # doesn't use, so it would show as VANISHED. The real Claude Code suite, run with that
-    # feature, runs it.
     # The send-side groups a Claude Code session serves from the shared runner, each
     # against the conformance kit's cases: marks and client message ids, wake directives,
     # the rich UI stamp, user commands, sender succession, a granted interrupt, the
@@ -1312,8 +1328,6 @@ LOCAL_HOST_BINARY = {
     # reply as soon as a plain one does.
     "thalamus-harness-module runner::tests_claude_code_real::ordered_pace::real_claude_code_the_ordered_feed_keeps_the_plain_feeds_pace",
     "thalamus-harness-module runner::tests_claude_code_real::read_tool::real_claude_code_read_tool_session_read",
-    # real_claude_code_read_png_tool_media_refs: test-support only, like the OpenCode 2
-    # one; the real Claude Code suite runs it.
     # The same real host publishes a hint per model step, including a provider refusal.
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_two_step_turn_publishes_a_step_hint_per_step",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_turn_ended_run_references_match_session_read",
@@ -1479,6 +1493,7 @@ LOCAL_HOST_BINARY = {
     # Without either it refuses to run.
     "thalamus-harness-module runner::tests_claude_code_real::compaction_live::real_claude_code_renders_a_view_mid_tool_loop_on_a_live_model",
     "thalamus-harness-module runner::tests_claude_code_real::stopped_reply::real_claude_code_leaves_a_stopped_answer_out_of_the_chat",
+    "thalamus-harness-module runner::tests_claude_code_real::stopped_reply::real_claude_code_shows_nothing_of_its_own_right_after_a_stop",
     "thalamus-harness-module antigravity::host::tests_real::stopped_reply::real_antigravity_a_stopped_reply_is_neither_shown_nor_sent",
     "thalamus-harness-module antigravity::host::tests_real::stopped_reply::real_antigravity_a_stopped_reply_found_after_a_restart_is_left_out",
     "thalamus-harness-module antigravity::host::tests_real::stopped_reply::real_antigravity_a_stopped_reply_stored_before_the_rule_stays_as_it_was",
@@ -1518,6 +1533,8 @@ LOCAL_HOST_BINARY = {
     # alive by the server's progress, and its long description and result arrive whole.
     "thalamus-harness-module claude_code::mcp::tests::real::real_claude_code_runs_a_plan_tool_and_its_requests_carry_only_the_plan",
     "thalamus-harness-module claude_code::mcp::tests::real::real_claude_code_waits_out_a_held_call_and_reads_its_whole_result",
+    # The real program gives up on a held call when the time that the module sets for it is over.
+    "thalamus-harness-module claude_code::mcp::tests::real::real_claude_code_ends_a_held_call_at_the_time_its_environment_names",
     # How the pinned Claude Code in `THALAMUS_CLAUDE_CODE_BIN` stores a call refused under
     # `--permission-mode dontAsk` (its row's permission decision) and the calls the
     # module's gate refuses (its fixed texts).
@@ -1621,6 +1638,14 @@ LOCAL_CAPACITY = {
     "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::number_fill_cost::opencode2_number_fill_host_cost",
     "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::opencode2_runner_cost_at_123000_messages",
     "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::opencode2_runner_cost_at_240000_messages",
+    # An imported chat's whole history taken in from the server (prints the whole time,
+    # each part's, the store's writes by call site, and the time per 1,000 messages).
+    "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::intake_cost::opencode2_first_intake_cost_at_2000_messages",
+    "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::intake_cost::opencode2_first_intake_cost_at_20000_messages",
+    "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::intake_cost::opencode2_first_intake_cost_at_60000_messages",
+    "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::intake_cost::opencode2_first_intake_cost_at_140000_messages",
+    "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::intake_cost::opencode2_first_intake_cost_of_2000_messages_typed_since",
+    "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::intake_cost::opencode2_first_intake_cost_of_20000_messages_typed_since",
     # A moved session's 123,000 rows taken in from its rows file while a small session
     # runs turns (prints the intake's time and longest write, the turns' times, peak
     # memory and the requests made of the server).
@@ -1660,8 +1685,25 @@ LOCAL_STRESS = {
     "thalamus-harness test_support::executable_tests::executable_writer_survives_concurrent_fork_exec_stress",
 }
 
+# Ignored tests that compile only with the module's `test-support` feature, because they
+# use its test-only helpers. The real-host suites, run with that feature, run them.
+TEST_SUPPORT_ONLY = {
+    # A picture that a tool read, listed under its call on each host.
+    "thalamus-harness-module pi_hosted::tests::real::read_tool::real_pi_read_png_tool_media_refs",
+    "thalamus-harness-module runner::tests_opencode2_real::read_tool::real_opencode2_read_png_tool_media_refs",
+    "thalamus-harness-module runner::tests_claude_code_real::read_tool::real_claude_code_read_png_tool_media_refs",
+    # A company gateway credential through the real CLI, and the payer row of its call.
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_uses_a_per_credential_company_gateway_and_writes_its_payer_row",
+}
+
 WINDOWS_ONLY = {
     "thalamus-harness process_identity::owned_windows::tests::node_reads_the_inherited_token_from_descriptor_three",
+}
+
+# Tests that need a company's policy on the computer, which only the systems with a place for one
+# of their own compile. Run by name on a throwaway machine that has such a policy.
+SYSTEM_POLICY = {
+    "thalamus-harness-module claude_code::host::managed_settings::tests::real_policy_that_the_system_keeps_is_found",
 }
 
 REGISTERED = (
@@ -1671,8 +1713,9 @@ REGISTERED = (
 # These tests are compiled only on Linux, so their registered names are absent from
 # other platforms' listings by design. A new Linux-only module not named here shows up
 # on other platforms as VANISHED until the register is updated.
+CONFORMANCE_LIVE = "harness-llm-runner-conformance::live "
 LINUX_ONLY_MODULES = (
-    "harness-llm-runner-conformance::live ",
+    CONFORMANCE_LIVE,
     "thalamus-harness-module pi_hosted::tests::identity::",
     "thalamus-harness-module runner::import::tests_real::opencode2::converted::",
     "thalamus-harness-module runner::tests_claude_code_real::spend_limit::",
@@ -1681,10 +1724,6 @@ LINUX_ONLY_MODULES = (
 )
 for module in LINUX_ONLY_MODULES:
     assert any(name.startswith(module) for name in REGISTERED), f"no registered test in {module!r}"
-if sys.platform != "linux":
-    REGISTERED = {
-        name for name in REGISTERED if not name.startswith(LINUX_ONLY_MODULES)
-    }
 
 PI_HOSTED = "thalamus-harness-module pi_hosted::tests::real::"
 PI_HOSTED_UNIX_ONLY = tuple(PI_HOSTED + name for name in (
@@ -1693,20 +1732,42 @@ PI_HOSTED_UNIX_ONLY = tuple(PI_HOSTED + name for name in (
     "real_hosted_pi_head_runs_a_run_without_a_variant_at_the_default_level_after_a_restart",
     "plugin_loader::",
 ))
+
+
+def on_this_platform(names: set[str]) -> set[str]:
+    """`names` without the tests that this platform doesn't compile."""
+    if sys.platform == "linux":
+        return names
+    absent = LINUX_ONLY_MODULES
+    if sys.platform == "win32":
+        absent += PI_HOSTED_UNIX_ONLY + ("thalamus-harness-module runner::import::tests_real::pi::",)
+    else:
+        absent += (PI_HOSTED,)
+    return {name for name in names if not name.startswith(absent)}
+
+
+REGISTERED = on_this_platform(REGISTERED)
+TEST_SUPPORT_ONLY = on_this_platform(TEST_SUPPORT_ONLY)
 if sys.platform == "win32":
-    unix_only = PI_HOSTED_UNIX_ONLY + ("thalamus-harness-module runner::import::tests_real::pi::",)
-    REGISTERED = {name for name in REGISTERED if not name.startswith(unix_only)}
     REGISTERED |= WINDOWS_ONLY
-elif sys.platform != "linux":
-    REGISTERED = {name for name in REGISTERED if not name.startswith(PI_HOSTED)}
+if sys.platform in ("win32", "darwin"):
+    REGISTERED |= SYSTEM_POLICY
 
-
-def listed(run_ignored: str) -> set[str]:
-    """Workspace lib/bin tests and standalone conformance tests."""
-    return listed_in(run_ignored, ["--workspace", "--lib", "--bins"]) | listed_in(
-        run_ignored,
-        ["--manifest-path", "probes/harness-llm-runner-conformance/Cargo.toml", "--test", "live"],
-    )
+WORKSPACE = ["--workspace", "--lib", "--bins"]
+CONFORMANCE = [
+    "--manifest-path", "probes/harness-llm-runner-conformance/Cargo.toml", "--test", "live",
+]
+# Each build whose tests are listed: its name, what is listed of it, and the ignored tests
+# it must have, no more and no fewer. The one with the feature takes the options of CI's
+# unit tests, so that CI lists the test programs it has just built.
+BUILDS = (
+    ("default features", [WORKSPACE, CONFORMANCE], REGISTERED),
+    (
+        "test-support",
+        [[*WORKSPACE, "--features", "thalamus-harness-module/test-support"]],
+        {name for name in REGISTERED if not name.startswith(CONFORMANCE_LIVE)} | TEST_SUPPORT_ONLY,
+    ),
+)
 
 
 def listed_in(run_ignored: str, selection: list[str]) -> set[str]:
@@ -1739,8 +1800,14 @@ def listed_in(run_ignored: str, selection: list[str]) -> set[str]:
 
 
 def main() -> int:
-    ignored = listed("ignored-only")
-    every = listed("all")
+    return max(check(*build) for build in BUILDS)
+
+
+def check(build: str, selections: list[list[str]], registered: set[str]) -> int:
+    """Compare the ignored tests of one build with those registered for it."""
+    print(f"{build}:")
+    ignored = set().union(*(listed_in("ignored-only", selection) for selection in selections))
+    every = set().union(*(listed_in("all", selection) for selection in selections))
 
     # A filter returning nothing must be shown capable of returning something,
     # or an empty result reads as a clean workspace when it may mean the list
@@ -1753,8 +1820,8 @@ def main() -> int:
         )
         return 2
 
-    unlisted = sorted(ignored - REGISTERED)
-    departed = sorted(REGISTERED - ignored)
+    unlisted = sorted(ignored - registered)
+    departed = sorted(registered - ignored)
 
     # A registered replay can leave the ignored set two ways, and only one is benign.
     # If the test is still in the full listing it simply lost its #[ignore] and the
@@ -1777,7 +1844,8 @@ def main() -> int:
             "test in that file.\n"
             "\n"
             "Restore the declaration, or delete the name from CORPUS_REPLAYS in this file if\n"
-            "the test was removed deliberately.",
+            "the test was removed deliberately. A test that now compiles only with the\n"
+            "module's test-support feature belongs in TEST_SUPPORT_ONLY.",
             file=sys.stderr,
         )
         return 1
@@ -1798,7 +1866,8 @@ def main() -> int:
         "For a workspace lib/bin test, move it to tests/ if it belongs in the\n"
         "workspace's --run-ignored=all run. If it genuinely needs\n"
         "the local capture corpus, add it to CORPUS_REPLAYS in this file with the\n"
-        "environment variable it reads."
+        "environment variable it reads. A test that compiles only with the module's\n"
+        "test-support feature belongs in TEST_SUPPORT_ONLY."
     )
     return 1
 

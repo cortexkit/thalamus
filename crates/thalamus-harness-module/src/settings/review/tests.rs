@@ -34,7 +34,7 @@ fn review_applies_user_overlay_to_defaults_without_reading_the_snapshot_path() {
             "antigravity": {"enabled": true, "fork_tools": true},
             "opencode2": {"enabled": true, "fork_tools": true, "drain_max_minutes": 10,
                           "env": {}, "enabled_providers": ["z-provider", "a-provider"],
-                          "worker_server": true},
+                          "worker_server": false},
             "payer": {"declare": []},
             "pi": {"enabled": false, "fork_tools": true, "drain_max_minutes": 0,
                    "sessions_max": 6, "idle_stop_minutes": 2, "env": {"EXTRA": ""}},

@@ -884,9 +884,7 @@ async fn import_record_listing_samples_v2_3() {
 #[tokio::test]
 async fn import_record_converted_samples_v4() {
     use crate::runner_tests::runner_import_install_tests::Hosts;
-    use thalamus_harness_runner::test_assembly::{
-        use_module_assembly, ModuleAssembly, TEST_MOVE_FALLBACKS,
-    };
+    use thalamus_harness_runner::test_assembly::{use_module_assembly, ModuleAssembly};
 
     const CHILD: &str = "THALAMUS_TEST_IMPORT_CONVERTED_V3_CHILD";
     let Some(root) = std::env::var_os(CHILD) else {
@@ -931,7 +929,6 @@ async fn import_record_converted_samples_v4() {
     use_module_assembly(ModuleAssembly {
         adapters: crate::runner_assembly::adapters(),
         move_hosts: |_| Box::new(Hosts::default()),
-        fallbacks: TEST_MOVE_FALLBACKS,
     });
     let f = fixture_for("opencode2");
     f.runner.set_harness_move_root(f._dir.path().to_owned());
@@ -1027,9 +1024,7 @@ async fn import_record_opencode1_samples_v3() {
 async fn record_opencode1_samples(set: u8) {
     use crate::runner::{import::install::free_bytes_for_test, move_hosts::NotConverted};
     use crate::runner_tests::runner_import_install_tests::Hosts;
-    use thalamus_harness_runner::test_assembly::{
-        use_module_assembly, ModuleAssembly, TEST_MOVE_FALLBACKS,
-    };
+    use thalamus_harness_runner::test_assembly::{use_module_assembly, ModuleAssembly};
 
     const CHILD: &str = "THALAMUS_TEST_IMPORT_OPENCODE1_CHILD";
     let Some(root) = std::env::var_os(CHILD) else {
@@ -1087,7 +1082,6 @@ async fn record_opencode1_samples(set: u8) {
     use_module_assembly(ModuleAssembly {
         adapters: crate::runner_assembly::adapters(),
         move_hosts: |_| Box::new(Hosts::converting(shared_converter())),
-        fallbacks: TEST_MOVE_FALLBACKS,
     });
     let converter = shared_converter();
     let f = fixture_for("opencode2");

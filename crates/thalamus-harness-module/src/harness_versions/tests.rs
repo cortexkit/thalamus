@@ -11,6 +11,8 @@ use super::{
 const FIXTURE: &str = include_str!("../../tests/fixtures/harness-versions/document.json");
 const ISSUED: &str = "2040-01-01T00:00:00Z";
 const EXPIRES: &str = "2040-01-02T00:00:00Z";
+/// 90 days after [`EXPIRES`].
+const TOO_OLD: &str = "2040-04-01T00:00:00Z";
 
 fn stamp(input: &str) -> jiff::Timestamp {
     input.parse().unwrap()
@@ -21,7 +23,7 @@ fn json_fixture() -> Value {
 }
 
 fn parse_changed(value: &Value) -> Result<Document, String> {
-    Document::parse(&value.to_string(), stamp(ISSUED))
+    Document::parse(&value.to_string())
 }
 
 #[test]
@@ -106,22 +108,18 @@ fn version_order_compares_unbounded_decimal_components_only() {
 
 #[test]
 fn document_header_requires_an_exact_safe_sequence_and_current_window() {
-    let issued = stamp(ISSUED);
-    let expires = stamp(EXPIRES);
-    let document = Document::parse(FIXTURE, issued).unwrap();
+    let document = Document::parse(FIXTURE).unwrap();
     assert_eq!(document.seq(), 1);
     assert!(document
         .check_current(stamp("2040-01-01T23:59:59.999999999Z"))
         .is_ok());
-    assert!(
-        Document::parse(FIXTURE, stamp("2039-12-31T23:59:59.999999999Z"))
-            .unwrap_err()
-            .contains("issued_at")
-    );
-    assert!(Document::parse(FIXTURE, expires)
-        .unwrap_err()
-        .contains("valid_until"));
-    assert!(document.check_current(expires).is_err());
+    let refused = |time: &str| document.check_current(stamp(time)).unwrap_err();
+    assert!(refused(EXPIRES).contains("valid_until"));
+    // A clock that is a little behind the signer's is no reason to refuse the list.
+    assert!(document
+        .check_current(stamp("2039-12-31T00:00:00Z"))
+        .is_ok());
+    assert!(refused("2039-12-30T23:59:59.999999999Z").contains("issued_at"));
     let mut value = json_fixture();
     value["format"] = json!("harness-versions/v2");
     assert!(parse_changed(&value).unwrap_err().contains("format"));
@@ -147,7 +145,6 @@ fn document_header_requires_an_exact_safe_sequence_and_current_window() {
 #[test]
 fn labels_use_exact_versions_and_the_current_build_level() {
     use Harness::{Antigravity, ClaudeCode, OpenCode, Pi};
-    let now = stamp(ISSUED);
     let mut value = json_fixture();
     value["harnesses"]["claude-code"]["versions"][2]["min_level"] = json!(HARNESS_LIST_LEVEL + 1);
     let document = parse_changed(&value).unwrap();
@@ -157,38 +154,29 @@ fn labels_use_exact_versions_and_the_current_build_level() {
         (OpenCode, "2.5.1"),
         (Pi, "1.10.0"),
     ] {
-        assert_eq!(document.label(harness, version, now), Label::Verified);
+        assert_eq!(document.label(harness, version), Label::Verified);
     }
     assert_eq!(
-        document.label(ClaudeCode, "2.1.9", now),
+        document.label(ClaudeCode, "2.1.9"),
         Label::KnownBroken {
             reason: "Stalls before the first reply"
         }
     );
     for version in ["2.1.0", "2.1.8", "2.1.7", "2.1.11"] {
         assert_eq!(
-            document.label(ClaudeCode, version, now),
+            document.label(ClaudeCode, version),
             Label::NotVerifiedYet,
             "{version}"
         );
     }
-    assert_eq!(
-        document.label(ClaudeCode, "2.1.9", stamp(EXPIRES)),
-        Label::NotVerifiedYet
-    );
-    assert_eq!(
-        document.label(OpenCode, "2.6.7", now),
-        Label::NotVerifiedYet
-    );
+    assert_eq!(document.label(OpenCode, "2.6.7"), Label::NotVerifiedYet);
     let mut value = json_fixture();
     value["harnesses"]
         .as_object_mut()
         .unwrap()
         .remove("antigravity");
     assert_eq!(
-        parse_changed(&value)
-            .unwrap()
-            .label(Antigravity, "1.5.29", now),
+        parse_changed(&value).unwrap().label(Antigravity, "1.5.29"),
         Label::NotVerifiedYet
     );
 }
@@ -279,7 +267,7 @@ fn document_rejects_unsafe_managed_version_components_and_case_collisions() {
 fn eligible_defaults_use_the_literal_platform_artifact_matrix_not_the_url() {
     use Harness::{Antigravity, ClaudeCode, OpenCode, Pi};
     let now = stamp(ISSUED);
-    let document = Document::parse(FIXTURE, now).unwrap();
+    let document = Document::parse(FIXTURE).unwrap();
     for (platform, claude_entry, agy_kind, agy_entry) in [
         ("darwin-arm64", "package/claude", "tar.gz", "antigravity"),
         ("linux-x64", "package/claude", "tar.gz", "antigravity"),
@@ -388,10 +376,7 @@ fn ineligible_defaults_do_not_fall_back_or_disable_another_harness() {
             .eligible_default(Antigravity, "linux-x64", now)
             .is_ok());
         if omit == "level" {
-            assert_eq!(
-                document.label(ClaudeCode, "2.1.10", now),
-                Label::NotVerifiedYet
-            );
+            assert_eq!(document.label(ClaudeCode, "2.1.10"), Label::NotVerifiedYet);
         }
     }
 
@@ -432,7 +417,7 @@ fn ineligible_defaults_do_not_fall_back_or_disable_another_harness() {
 fn update_availability_distinguishes_strictly_newer_from_false_and_absent() {
     use Harness::{Antigravity, ClaudeCode, OpenCode, Pi};
     let now = stamp(ISSUED);
-    let document = Document::parse(FIXTURE, now).unwrap();
+    let document = Document::parse(FIXTURE).unwrap();
     assert_eq!(
         document.update_available(ClaudeCode, "linux-x64", Some("2.1.9"), now),
         Some(true)
@@ -461,15 +446,40 @@ fn update_availability_distinguishes_strictly_newer_from_false_and_absent() {
         document.update_available(ClaudeCode, "darwin-x64", Some("2.1.9"), now),
         None
     );
+}
+
+#[test]
+fn a_list_that_ran_out_offers_its_files_for_ninety_days_more() {
+    let set = pi_list(json!([pi_set("1", 3)]));
+    let document = parse_changed(&set).unwrap();
+    let offers = |time: &str| {
+        let time = stamp(time);
+        let default = document.eligible_default(Harness::ClaudeCode, "linux-x64", time);
+        let default = default.map(|default| default.version.to_owned());
+        assert_eq!(
+            document.pi_sign_ins(time).err(),
+            default.as_ref().err().copied()
+        );
+        assert_eq!(
+            document.update_available(Harness::ClaudeCode, "linux-x64", Some("2.1.9"), time),
+            default.is_ok().then_some(true)
+        );
+        default
+    };
+    for time in [ISSUED, EXPIRES, "2040-03-31T23:59:59.999999999Z"] {
+        assert_eq!(offers(time).as_deref(), Ok("2.1.10"), "{time}");
+    }
+    let expired = offers(TOO_OLD).unwrap_err();
+    assert_eq!(expired.code(), "list_expired");
     assert_eq!(
-        document.update_available(ClaudeCode, "linux-x64", Some("2.1.9"), stamp(EXPIRES)),
-        None
+        expired.to_string(),
+        "CortexKit's list of tested versions ran out on 2 January 2040, and no newer one could be fetched. If your internet connection works, it isn't your computer's fault: try again later."
     );
+    let wrong = offers("2039-12-05T12:00:00Z").unwrap_err();
+    assert_eq!(wrong.code(), "clock_wrong");
     assert_eq!(
-        document
-            .eligible_default(ClaudeCode, "linux-x64", stamp(EXPIRES))
-            .unwrap_err(),
-        DefaultRefusal::NoList
+        wrong.to_string(),
+        "This computer's clock seems to be wrong: it says 5 December 2039."
     );
 }
 
@@ -595,7 +605,7 @@ fn sign_ins_of_a_later_level_are_not_read() {
     entry["min_level"] = json!(HARNESS_LIST_LEVEL + 1);
     let document = parse_changed(&value).unwrap();
     assert_eq!(
-        document.label(Harness::OpenCode, "2.6.7", now),
+        document.label(Harness::OpenCode, "2.6.7"),
         Label::NotVerifiedYet
     );
     let default = document.eligible_default(Harness::OpenCode, "linux-x64", now);
@@ -747,8 +757,7 @@ fn pi_names_its_sign_in_plugins_beside_its_versions() {
     let revisions: Vec<_> = sets.iter().map(|set| set.revision()).collect();
     assert_eq!(revisions, ["2", "1"]);
     assert_eq!(sets[0].plugins().len(), 4);
-    assert_eq!(document.label(Harness::Pi, "1.10.0", now), Label::Verified);
-    assert!(document.pi_sign_ins(stamp(EXPIRES)).is_none());
+    assert_eq!(document.label(Harness::Pi, "1.10.0"), Label::Verified);
     let without = parse_changed(&json_fixture()).unwrap();
     assert!(without.pi_sign_ins(now).unwrap().sets().is_empty());
 }
@@ -904,4 +913,33 @@ fn earlier_builds_accept_a_signed_list_that_names_pis_sign_ins() {
     );
     assert_eq!(pi.versions[0].min_level, 1);
     assert!(pi.versions.iter().all(|entry| entry.sign_ins.is_none()));
+}
+
+/// Run before a new list is signed: this build must offer everything it names. The file is the
+/// document alone, as `harness-versions-publish.py publish --dry-run` prints it.
+#[test]
+#[ignore = "needs THALAMUS_TEST_HARNESS_LIST, the document of the list about to be published"]
+fn the_next_list_is_offered_whole() {
+    let file = std::env::var_os("THALAMUS_TEST_HARNESS_LIST").unwrap();
+    let now = jiff::Timestamp::now();
+    let list = Document::parse(&std::fs::read_to_string(file).unwrap()).unwrap();
+    let platforms = [
+        "darwin-arm64",
+        "linux-x64",
+        "linux-arm64",
+        "win32-x64",
+        "win32-arm64",
+    ];
+    for harness in [Harness::ClaudeCode, Harness::Antigravity, Harness::OpenCode] {
+        for platform in platforms {
+            let offered = list.eligible_default(harness, platform, now);
+            let offered = offered.unwrap_or_else(|why| panic!("{harness:?} {platform}: {why:?}"));
+            println!("{harness:?} {platform}: {}", offered.version);
+            if harness == Harness::OpenCode {
+                assert!(offered.sign_ins.is_some());
+                assert!(list.sign_ins_for(offered.version, now).is_ok());
+            }
+        }
+    }
+    assert_eq!(list.pi_sign_ins(now).unwrap().sets().len(), 1);
 }

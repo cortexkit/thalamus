@@ -7,6 +7,8 @@ use std::collections::BTreeSet;
 
 const IDLE_MS: u64 = 60_000;
 const RUN_IDLE_MS: u64 = 300_000;
+/// How long the reads of a chat don't repeat a launch that was refused for good.
+const REFUSED_LAUNCH_REST_MS: u64 = 60_000;
 
 pub(super) struct Lifecycle {
     idle_ms: u64,
@@ -20,6 +22,8 @@ struct Activity {
     version: u64,
     entries: u64,
     idle_since: Option<u64>,
+    /// When a launch of the session's host was last refused for good.
+    launch_refused_at: Option<u64>,
 }
 
 impl Lifecycle {
@@ -54,6 +58,9 @@ enum Parking<'a> {
     Generation(&'a str),
     /// The session is about to be moved, however short it has been idle.
     BeforeMove,
+    /// Its program is about to be removed, however short it has been idle. Names the process,
+    /// so that a later one isn't stopped.
+    ForRemoval(&'a str),
 }
 
 impl Runner {
@@ -597,6 +604,16 @@ impl Runner {
         (stall_ms >= self.lifecycle.run_idle_ms).then_some(stall_ms)
     }
 
+    fn launch_refused_lately(&self, reference: &str) -> bool {
+        let sessions = &self.lifecycle.sessions;
+        let refused = sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(reference)
+            .and_then(|activity| activity.launch_refused_at);
+        refused.is_some_and(|at| self.now().saturating_sub(at) < REFUSED_LAUNCH_REST_MS)
+    }
+
     pub(super) fn forget_host_activity(&self, reference: &str) {
         self.lifecycle
             .sessions
@@ -627,6 +644,14 @@ impl Runner {
         };
         let stored = session.parked && !session.parked_recovery && !session.restore_recovery;
         if stored && self.host_resumes_with_a_process(&session.harness) {
+            return Ok(Some(session));
+        }
+        // An open chat is read every second. The stored messages answer without the host, and
+        // the next message to the chat tries the launch at once.
+        if session.parked
+            && session.relaunch_failure.is_some()
+            && self.launch_refused_lately(reference)
+        {
             return Ok(Some(session));
         }
         if session.parked
@@ -778,6 +803,13 @@ impl Runner {
         session.relaunch_failure = Some(reason.to_owned());
         session.parked = true;
         let now = self.now();
+        self.lifecycle
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(reference.to_owned())
+            .or_default()
+            .launch_refused_at = Some(now);
         let written = self.write_patch(reference, &RecordPatch::between(&read, session), |tx, _| {
             if let Some(cut_off) = cut_off {
                 // A send whose words provably never reached a host (no ledger receipt, or
@@ -787,6 +819,8 @@ impl Runner {
                 // session can run again. Only what the lost host had taken is cut off.
                 let sends: Vec<SendRecord> = tx.sends()?;
                 let runs: Vec<RunRecord> = tx.runs()?;
+                let by_id: std::collections::HashMap<&str, &RunRecord> =
+                    runs.iter().map(|run| (run.run_id.as_str(), run)).collect();
                 let mut queued = std::collections::BTreeSet::new();
                 for send in &sends {
                     let unhanded = match tx.delivery_receipt(&send.delivery_id)? {
@@ -795,9 +829,8 @@ impl Runner {
                             receipt.state == thalamus_harness::ledger::ReceiptState::Accepted
                         }
                     };
-                    let not_started = runs
-                        .iter()
-                        .find(|run| run.run_id == send.run_id)
+                    let not_started = by_id
+                        .get(send.run_id.as_str())
                         .map_or(send.ordered.is_some(), |run| {
                             run.send_id == send.send_id && run.state == "pending"
                         });
@@ -1030,6 +1063,54 @@ impl Runner {
         generation: &str,
         quiet_at_or_before: Option<u64>,
     ) -> Result<bool, Error> {
+        let parking = Parking::Generation(generation);
+        self.park_generation(reference, key, generation, quiet_at_or_before, parking)
+            .await
+    }
+
+    /// Whether session `reference` has something to do that the end of its process
+    /// `generation` would cut off.
+    #[cfg(any(unix, windows))]
+    pub fn generation_has_work(&self, reference: &str, key: &str, generation: &str) -> bool {
+        match self.session(reference) {
+            Ok(Some(session)) => {
+                session.key == key
+                    && !session.parked
+                    && session.ended_reason.is_none()
+                    && session.expired_at.is_none()
+                    && self.serves_generation(&session, generation)
+                    && !self.quiescent(reference)
+            }
+            Ok(None) => false,
+            // What can't be read may be at work.
+            Err(_) => true,
+        }
+    }
+
+    /// End the process `generation` of a chat that has nothing to do, because its program is
+    /// about to be removed. Unlike [`Self::park_host_generation`] it also ends an agent's own
+    /// one. `false` when the chat is at work, or another process serves it by now.
+    #[cfg(any(unix, windows))]
+    pub async fn end_generation_for_removal(
+        &self,
+        reference: &str,
+        key: &str,
+        generation: &str,
+    ) -> Result<bool, Error> {
+        let parking = Parking::ForRemoval(generation);
+        self.park_generation(reference, key, generation, None, parking)
+            .await
+    }
+
+    #[cfg(any(unix, windows))]
+    async fn park_generation(
+        &self,
+        reference: &str,
+        key: &str,
+        generation: &str,
+        quiet_at_or_before: Option<u64>,
+        parking: Parking<'_>,
+    ) -> Result<bool, Error> {
         let mut guard = Some(self.lock(reference).await);
         let Some(mut session) = self.session(reference).map_err(|error| error.message)? else {
             return Ok(false);
@@ -1043,14 +1124,8 @@ impl Runner {
         {
             return Ok(false);
         }
-        self.park_quiescent_bound(
-            reference,
-            &mut session,
-            &mut guard,
-            false,
-            Parking::Generation(generation),
-        )
-        .await
+        self.park_quiescent_bound(reference, &mut session, &mut guard, false, parking)
+            .await
     }
 
     #[cfg(all(any(test, feature = "test-seams"), unix))]
@@ -1071,7 +1146,7 @@ impl Runner {
         }
         // A person may be waiting for a head's next answer, so its process goes only after
         // the longer wait of its host, also when a start would bring it back.
-        if session.head && !matches!(parking, Parking::BeforeMove) {
+        if session.head && !matches!(parking, Parking::BeforeMove | Parking::ForRemoval(_)) {
             let Some(stop) = self.idle_stop(reference, &session.harness, true) else {
                 return Ok(false);
             };
@@ -1089,7 +1164,7 @@ impl Runner {
         // says otherwise can't be moved.
         let recovering = recovering && !session.head;
         let generation = match parking {
-            Parking::Generation(generation) => Some(generation),
+            Parking::Generation(generation) | Parking::ForRemoval(generation) => Some(generation),
             Parking::Idle | Parking::BeforeMove => None,
         };
         if let Some(generation) = generation {

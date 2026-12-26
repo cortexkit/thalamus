@@ -130,11 +130,15 @@ impl Module {
     }
 
     fn served(&self) -> Value {
+        self.serves("harnesses")
+    }
+
+    fn serves(&self, member: &str) -> Value {
         let mut description = json!({});
         self.runner
             .serves
             .describe(&json!({"serves": true}), &mut description);
-        description["serves"]["harnesses"][HARNESS].clone()
+        description["serves"][member][HARNESS].clone()
     }
 }
 
@@ -328,5 +332,65 @@ async fn antigravity_a_refused_first_start_leaves_no_folder() {
     // A chat that did start keeps its folder.
     module.host_start(&module.binding()).await.unwrap();
     assert_eq!(folders().len(), 1);
+    module.host.shutdown().await;
+}
+
+/// The agent reads a company's settings before anything the module gives it, so it isn't
+/// started under settings that send its requests elsewhere, and the chat says why at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_does_not_start_under_a_companys_proxy() {
+    let module = Module::new().await;
+    let log = module.rig.path("starts");
+    let starts = || fs::read_to_string(&log).unwrap_or_default();
+    module.own(&agent(&log, "1.7.0"));
+    let settings = module.rig.path("admin_settings.json");
+    *module.host.company_settings.lock().unwrap() = Some(settings.clone());
+    let company = r#"{"proxy":{"address":"http://proxy.example:8080"}}"#;
+    let chat = module.binding();
+    let reference = chat.session_ref().unwrap();
+
+    fs::write(&settings, company).unwrap();
+    let refusal = module.host_start(&chat).await.unwrap_err();
+    assert!(refusal.message.contains("through a proxy"), "{refusal:?}");
+    assert!(module.runner.session(&reference).unwrap().is_none());
+    assert_eq!(starts(), "");
+    let models = module.host.publish_models(&module.runner);
+    until(|| module.serves("absent") == "not_allowed").await;
+    assert_eq!(module.served(), json!([]));
+    drop(models);
+
+    // A chat from before the company's settings came, whose agent has to start again.
+    fs::remove_file(&settings).unwrap();
+    module.host_start(&chat).await.unwrap();
+    until(|| starts() == "1.7.0\n").await;
+    module.host.open_session(&reference).unwrap().stop().await;
+    fs::write(&settings, company).unwrap();
+    let sent = module
+        .call(
+            &chat,
+            "session.send",
+            json!({"send_id": "one", "prompt": "hi"}),
+        )
+        .await
+        .unwrap();
+    let mut result = json!({});
+    for _ in 0..100 {
+        result = module
+            .call(&chat, "run.result", json!({"run_id": sent["run_id"]}))
+            .await
+            .unwrap();
+        if result["state"] == "error" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(result["error"]["class"], "host_refused", "{result}");
+    assert_eq!(
+        result["error"]["provider_code"], HOST_POLICY_REFUSED,
+        "{result}"
+    );
+    let message = result["error"]["message"].as_str().unwrap();
+    assert!(message.contains("admin_settings.json"), "{message}");
+    assert_eq!(starts(), "1.7.0\n", "the agent started under the settings");
     module.host.shutdown().await;
 }

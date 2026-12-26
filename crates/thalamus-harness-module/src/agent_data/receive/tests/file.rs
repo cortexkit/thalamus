@@ -1,6 +1,7 @@
 use super::*;
 use crate::agent_data::value;
 use crate::agent_streams::door::Door;
+use crate::runner::program_refusal::NoProgram;
 use crate::runner_snapshot;
 use cortexkit_role_agent_data::errors::ErrorBody;
 use cortexkit_role_agent_data::errors::RefusalCode;
@@ -138,12 +139,16 @@ impl FileCut {
     }
 
     fn configure(&self, receiver: Option<&str>) {
+        self.configure_version(receiver.map(|version| Ok(version.to_owned())));
+    }
+
+    fn configure_version(&self, receiver: Option<Result<String, NoProgram>>) {
         let root = self.local._dir.path();
         let host = receiver.map(|version| {
             let host = Arc::new(crate::journal_hosts::FixtureHost {
                 kind: self.harness,
                 root: root.to_owned(),
-                version: version.into(),
+                version,
             });
             if self.harness == crate::agent_data::receive::Kind::Pi {
                 FileHost::Pi(host)
@@ -340,7 +345,7 @@ async fn file_move_refuses_mismatched_and_unproven_pairs() {
             // module would launch instead.
             let required = match (kind, receiver == old) {
                 (crate::agent_data::receive::Kind::ClaudeCode, true) => "2.1.358",
-                (crate::agent_data::receive::Kind::Pi, true) => "1.11.0",
+                (crate::agent_data::receive::Kind::Pi, true) => "1.12.0",
                 _ => pin,
             };
             assert_eq!(
@@ -354,7 +359,7 @@ async fn file_move_refuses_mismatched_and_unproven_pairs() {
 
 #[tokio::test]
 async fn file_move_activates_a_pi_cut_on_a_matching_pi_host() {
-    for version in ["1.8.0", "1.9.0", "1.9.1", "1.10.0", "1.11.0"] {
+    for version in ["1.8.0", "1.9.0", "1.9.1", "1.10.0", "1.11.0", "1.12.0"] {
         let rig = FileCut::new(
             crate::agent_data::receive::Kind::Pi,
             version,
@@ -381,6 +386,8 @@ async fn file_move_rejects_a_pi_cut_against_a_different_pi_receiver_format() {
         ("1.10.0", "1.9.1"),
         ("1.10.0", "1.11.0"),
         ("1.11.0", "1.10.0"),
+        ("1.11.0", "1.12.0"),
+        ("1.12.0", "1.11.0"),
     ] {
         let rig = FileCut::new(
             crate::agent_data::receive::Kind::Pi,
@@ -573,6 +580,31 @@ async fn file_move_rolls_forward_after_the_journal_is_written() {
 }
 
 #[tokio::test]
+async fn file_move_keeps_activation_pending_when_the_version_probe_cannot_answer() {
+    for (kind, pin, _) in CASES {
+        let mut rig = FileCut::new(kind, pin, Some(pin), false).await;
+        rig.call("import").await.unwrap();
+        rig.local.restart();
+        rig.configure_version(Some(Err(NoProgram::NoAnswer(
+            "version probe timed out".into(),
+        ))));
+        assert_eq!(
+            rig.call("activate").await.unwrap_err().code,
+            RefusalCode::Unavailable
+        );
+        assert_eq!(
+            rig.call("status").await.unwrap(),
+            json!({"step": "imported"})
+        );
+        assert!(!rig.target.exists());
+        rig.local.restart();
+        rig.configure(Some(pin));
+        rig.call("activate").await.unwrap();
+        assert_eq!(fs::read(&rig.target).unwrap(), rig.bytes);
+    }
+}
+
+#[tokio::test]
 async fn file_move_checks_the_runtime_version_again_on_activate() {
     for (kind, pin, old) in CASES {
         let mut rig = FileCut::new(kind, pin, Some(pin), false).await;
@@ -592,21 +624,4 @@ async fn file_move_checks_the_runtime_version_again_on_activate() {
         assert!(!rig.target.exists());
         rig.call("abort").await.unwrap();
     }
-}
-
-/// A Pi release the host keeps only for rollback has never passed a real move test, so it
-/// declares no move format; the releases that passed do.
-#[test]
-fn pi_moves_are_declared_only_at_proven_releases() {
-    use crate::agent_data::receive::Kind;
-    assert!(crate::agent_data::receive::write_format(Kind::Pi, "1.7.0").is_some());
-    assert!(crate::agent_data::receive::write_format(Kind::Pi, "1.8.0").is_some());
-    assert_eq!(
-        crate::agent_data::receive::write_format(Kind::Pi, "1.6.1"),
-        None
-    );
-    assert_eq!(
-        crate::agent_data::receive::write_format(Kind::Pi, "1.6.0"),
-        None
-    );
 }

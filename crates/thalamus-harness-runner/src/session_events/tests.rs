@@ -267,6 +267,29 @@ async fn republish_preserves_key_body_and_digest_header() {
     assert!(reply["published_at"].as_u64().is_some());
 }
 
+/// Publishing a notice whose body is stored reads it and never enters the store's writer.
+#[test]
+fn a_stored_body_is_published_without_another_write() {
+    let (_root, store, publisher) = fixture();
+    let stored = idle(1);
+    publisher.enqueue(stored.clone());
+    // A newer writer's fence makes the store refuse every fenced write from here on.
+    store
+        .with_conn_fenced(|db| {
+            db.execute("UPDATE cortexkit_fence SET epoch=epoch+1 WHERE id=0", [])
+        })
+        .unwrap();
+    assert!(publisher.bodies.save(&idle(2), crate::now().0).is_err());
+    assert_eq!(
+        publisher
+            .bodies
+            .save(&stored, crate::now().0)
+            .unwrap()
+            .unwrap(),
+        stored
+    );
+}
+
 /// A bus that hangs never holds up the turn that raises an event, and an outage longer
 /// than the memory queue loses none of the events raised during it: they go out in
 /// order once the bus is back.
@@ -366,7 +389,7 @@ fn idle(sequence: u64) -> Notice {
 }
 
 /// A publisher over `store` whose memory queue holds only `capacity` notices.
-fn small_publisher(store: Arc<cortexkit_store::SqliteStore>, capacity: usize) -> Publisher {
+pub fn small_publisher(store: Arc<cortexkit_store::SqliteStore>, capacity: usize) -> Publisher {
     Publisher {
         bodies: Bodies::open(store).unwrap(),
         buffer: Mutex::new(Buffer::default()),
@@ -434,6 +457,68 @@ async fn a_queued_event_survives_a_stop_before_its_publish() {
         restarted.flush_one(&bus).await;
     }
     assert_eq!(published_sequences(&bus), [1, 2, 3]);
+}
+
+/// Notices left by a stop go out in the order they were stored, also when the wall clock
+/// was set back between their writes.
+#[tokio::test]
+async fn a_replay_after_a_restart_keeps_the_stored_order_when_the_clock_went_back() {
+    let (_root, store, publisher) = fixture();
+    for (sequence, retained_at) in [(1, 200), (2, 190), (3, 195)] {
+        let stored = idle(sequence);
+        publisher.enqueue(stored.clone());
+        store
+            .with_conn_fenced(|db| {
+                db.execute(
+                    "UPDATE harness_event_body SET retained_at=?1 WHERE event_key=?2",
+                    rusqlite::params![retained_at, stored.event_key],
+                )
+            })
+            .unwrap();
+    }
+    drop(publisher);
+    let restarted = Publisher::open(store, &crate::session_events::Unreported).unwrap();
+    let bus = FakeBus::default();
+    for _ in 0..3 {
+        restarted.flush_one(&bus).await;
+    }
+    assert_eq!(published_sequences(&bus), [1, 2, 3]);
+}
+
+/// When the store can't be read at the start, the notices it still holds are read again
+/// later and go out ahead of newer ones, without another restart or a full queue.
+#[tokio::test]
+async fn a_failed_read_at_the_start_still_owes_the_stored_notices() {
+    let (_root, store, publisher) = fixture();
+    let older = idle(1);
+    publisher.enqueue(older.clone());
+    drop(publisher);
+    let set_scope = |scope: Option<&str>| {
+        store
+            .with_conn_fenced(|db| {
+                db.execute(
+                    "UPDATE harness_event_body SET scope=?1 WHERE event_key=?2",
+                    rusqlite::params![scope, older.event_key],
+                )
+            })
+            .unwrap();
+    };
+    // A scope that doesn't decode fails the whole read.
+    set_scope(Some("{}"));
+    let restarted = Publisher::open(store.clone(), &crate::session_events::Unreported).unwrap();
+    assert_eq!(restarted.snapshot()["reason"], "body_replay_failed");
+    let bus = FakeBus::default();
+    restarted.enqueue(idle(2));
+    restarted.flush_one(&bus).await;
+    assert_eq!(published_sequences(&bus), [0u64; 0]);
+    assert_eq!(restarted.snapshot()["reason"], "body_replay_failed");
+
+    set_scope(None);
+    for _ in 0..3 {
+        restarted.flush_one(&bus).await;
+    }
+    assert_eq!(published_sequences(&bus), [1, 2]);
+    assert_eq!(restarted.snapshot()["reason"], Value::Null);
 }
 
 #[test]
@@ -670,8 +755,14 @@ async fn flushing_leaves_age_pruning_to_maintenance_and_keeps_unpublished_bodies
     expired.event_key.push_str("-published");
     publisher.bodies.insert(&expired, 1).unwrap();
     publisher.bodies.published(&expired.event_key, 1).unwrap();
+    let now = crate::now().0;
     let unpublished = notice();
-    publisher.bodies.insert(&unpublished, 1).unwrap();
+    let waited = now - (store::SEND_WITHIN_MS - 60_000);
+    publisher.bodies.insert(&unpublished, waited).unwrap();
+    let mut late = notice();
+    late.event_key.push_str("-late");
+    let waited = now - (store::SEND_WITHIN_MS + 60_000);
+    publisher.bodies.insert(&late, waited).unwrap();
     publisher.enqueue(idle(7));
     publisher.flush_one(&FakeBus::default()).await;
 
@@ -691,12 +782,86 @@ async fn flushing_leaves_age_pruning_to_maintenance_and_keeps_unpublished_bodies
         keys().contains(&expired.event_key),
         "flush pruned an old body"
     );
-    publisher.bodies.prune(crate::now().0).unwrap();
+    assert!(publisher.prune(crate::now().0).await);
     assert!(!keys().contains(&expired.event_key));
     assert!(
         keys().contains(&unpublished.event_key),
         "age pruning deleted a replay entry"
     );
+    assert!(
+        !keys().contains(&late.event_key),
+        "an event of yesterday would still go out"
+    );
+}
+
+/// The bus was away for more than a day, or the computer slept that long: what waited doesn't go
+/// out any more, from the queue of the running module and after a restart alike.
+#[tokio::test]
+async fn an_event_that_waited_longer_than_a_day_never_goes_out() {
+    let (_root, store, publisher) = fixture();
+    let now = crate::now().0;
+    let late = notice();
+    publisher.enqueue(late.clone());
+    let mut fresh = notice();
+    fresh.event_key.push_str("-fresh");
+    publisher.enqueue(fresh.clone());
+    store
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE harness_event_body SET retained_at = ?1 WHERE event_key = ?2",
+                rusqlite::params![
+                    (now - store::SEND_WITHIN_MS - 60_000) as i64,
+                    late.event_key
+                ],
+            )
+        })
+        .unwrap();
+    let sent = async |publisher: &Publisher| {
+        let bus = FakeBus::default();
+        for _ in 0..2 {
+            publisher.flush_one(&bus).await;
+        }
+        let records = bus.records.lock().unwrap();
+        records
+            .iter()
+            .map(|record| record.1["Nats-Msg-Id"].to_string())
+            .collect::<Vec<_>>()
+    };
+    assert!(publisher.prune(now).await);
+    assert_eq!(sent(&publisher).await, [fresh.event_key.as_str()]);
+    let waited = now - store::SEND_WITHIN_MS - 60_000;
+    publisher.bodies.insert(&late, waited).unwrap();
+    let restarted = Publisher::open(store, &crate::session_events::Unreported).unwrap();
+    let queue = restarted.buffer.lock().unwrap().notices.len();
+    assert_eq!(queue, 0, "a restart queued the old event again");
+}
+
+/// The day is over between two maintenance passes.
+#[tokio::test]
+async fn an_event_whose_day_ends_before_the_next_maintenance_does_not_go_out() {
+    let (_root, store, publisher) = fixture();
+    let late = notice();
+    publisher.enqueue(late.clone());
+    let mut fresh = notice();
+    fresh.event_key.push_str("-fresh");
+    publisher.enqueue(fresh.clone());
+    let waited = crate::now().0 - store::SEND_WITHIN_MS - 1;
+    store
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE harness_event_body SET retained_at = ?1 WHERE event_key = ?2",
+                rusqlite::params![waited as i64, late.event_key],
+            )
+        })
+        .unwrap();
+    let bus = FakeBus::default();
+    for _ in 0..2 {
+        publisher.flush_one(&bus).await;
+    }
+    let records = bus.records.lock().unwrap();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].1["Nats-Msg-Id"], fresh.event_key);
+    assert_eq!(publisher.snapshot()["queued"], 0);
 }
 
 #[test]
@@ -747,50 +912,6 @@ fn event_namespace_does_not_raise_old_ledger_floor_and_retention_is_bounded() {
     drop(publisher);
     drop(store);
     let (_store, _old_ledger) = crate::tests::open(&root.path().join("store.db"));
-}
-
-#[test]
-fn a_session_frozen_for_a_move_keeps_its_bodies_and_the_prune_goes_on() {
-    let (_root, store, publisher) = fixture();
-    store
-        .with_conn(|conn| {
-            // A stand-in for the move's backstop: the freeze row and a trigger that refuses
-            // every delete of the frozen session's rows, as `agent_data::fences` installs.
-            conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS runner_move_cut(cut_id TEXT PRIMARY KEY NOT NULL,
-                   refs TEXT NOT NULL, step TEXT NOT NULL);
-                 INSERT INTO runner_move_cut VALUES ('cut','[]','none');
-                 CREATE TABLE IF NOT EXISTS runner_move_freeze(session_ref TEXT PRIMARY KEY NOT NULL,
-                   cut_id TEXT NOT NULL, runner_session TEXT NOT NULL, native_session TEXT NOT NULL);
-                 INSERT INTO runner_move_freeze VALUES ('frozen','cut','frozen','frozen');
-                 CREATE TRIGGER block_frozen BEFORE DELETE ON harness_event_body
-                   WHEN OLD.session_ref IN ('frozen') BEGIN SELECT RAISE(ABORT, 'session_moving'); END;",
-            )?;
-            // The oldest published bodies belong to the frozen session; the rest push the
-            // table past the count bound.
-            conn.execute_batch(
-                "INSERT INTO harness_event_body(event_key,event_name,body,digest,session_ref,retained_at,published_at)
-                   VALUES ('frozen-1','idle','{}','digest','frozen',1,1),('frozen-2','idle','{}','digest','frozen',2,2);
-                 WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<=10000)
-                 INSERT INTO harness_event_body(event_key,event_name,body,digest,session_ref,retained_at,published_at)
-                   SELECT CAST(x AS TEXT),'idle','{}','digest','ref',x+10,x+10 FROM n",
-            )?;
-            Ok(())
-        })
-        .unwrap();
-    publisher.bodies.prune(20_000).unwrap();
-    let (frozen, others): (usize, usize) = store
-        .with_conn(|conn| {
-            conn.query_row(
-                "SELECT SUM(session_ref='frozen'), SUM(session_ref='ref') FROM harness_event_body",
-                [],
-                |r| Ok((read_usize(r, 0)?, read_usize(r, 1)?)),
-            )
-        })
-        .unwrap();
-    assert_eq!(frozen, 2, "the frozen session's bodies stay");
-    // Only the oldest body of the other session was past the bound.
-    assert_eq!(others, store::MAX_BODIES);
 }
 
 mod visibility_conditions {

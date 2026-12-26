@@ -673,6 +673,7 @@ async fn messages_are_counted_questions_cancelled_and_the_end_of_stdout_fails_ca
         // A long reply isn't one.
         json!({"type": "message_end", "message": {"role": "assistant", "content": long}}),
         json!({"type": "extension_ui_request", "id": "q1", "method": "confirm", "title": "Proceed?"}),
+        json!({"type": "extension_ui_request", "id": "q2", "method": "editor", "title": "Edit", "prefill": long}),
     ]
     .iter()
     .map(pi_order)
@@ -681,15 +682,23 @@ async fn messages_are_counted_questions_cancelled_and_the_end_of_stdout_fails_ca
         .write_all(format!("{}\n", records.join("\n")).as_bytes())
         .await
         .unwrap();
-    let mut answer = Vec::new();
-    while !answer.ends_with(b"\n") {
+    let mut answers = Vec::new();
+    while answers.iter().filter(|byte| **byte == b'\n').count() < 2 {
         let mut chunk = [0u8; 256];
         let read = pi_in.read(&mut chunk).await.unwrap();
-        answer.extend_from_slice(&chunk[..read]);
+        answers.extend_from_slice(&chunk[..read]);
     }
+    let mut answers: Vec<Value> = answers
+        .trim_ascii_end()
+        .split(|byte| *byte == b'\n')
+        .map(|line| serde_json::from_slice(line).unwrap())
+        .collect();
+    // Each is written from a task of its own.
+    answers.sort_by_key(|answer| answer["id"].to_string());
     assert_eq!(
-        serde_json::from_slice::<Value>(answer.strip_suffix(b"\n").unwrap()).unwrap(),
-        json!({"type": "extension_ui_response", "id": "q1", "cancelled": true})
+        answers,
+        ["q1", "q2"]
+            .map(|id| json!({"type": "extension_ui_response", "id": id, "cancelled": true}))
     );
     assert_eq!(rpc.stored(), 3);
     assert_eq!(rpc.busy(), Some(true));

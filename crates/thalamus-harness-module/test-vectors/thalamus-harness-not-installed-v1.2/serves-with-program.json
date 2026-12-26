@@ -1,0 +1,13 @@
+{
+  "generation": "e133c0981f57578fc7a19a7186cb96adc257e91cf28e90f847e10b05e9f6356c",
+  "harnesses": {
+    "claude-code": [
+      {
+        "models": "all",
+        "provider": "anthropic"
+      }
+    ],
+    "opencode2": [],
+    "pi": []
+  }
+}

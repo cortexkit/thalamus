@@ -7,6 +7,8 @@ use std::sync::LazyLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::harness_versions::Harness;
+
 pub(crate) mod review;
 
 pub(crate) type Env = BTreeMap<String, String>;
@@ -132,6 +134,21 @@ settings_object!(Settings {
         "Configure how CortexKit runs Antigravity sessions.",
     ), "simple"),
 });
+
+impl Settings {
+    /// The harnesses that the person switched off.
+    pub(crate) fn switched_off(&self) -> impl Iterator<Item = Harness> {
+        [
+            (Harness::ClaudeCode, self.claude_code.enabled),
+            (Harness::Antigravity, self.antigravity.enabled),
+            (Harness::OpenCode, self.opencode2.enabled),
+            (Harness::Pi, self.pi.enabled),
+        ]
+        .into_iter()
+        .filter_map(|(harness, on)| (!on).then_some(harness))
+    }
+}
+
 settings_object!(Payer {
     // No tag: this setting inherits the payer group's expert level.
     declare: Vec<PayerHost> = PayerHost::DEFAULT.to_vec() => |value| titled(json!({
@@ -141,7 +158,7 @@ settings_object!(Payer {
 });
 settings_object!(OpenCode {
     enabled: bool = true => |value| level(boolean(value, "Run OpenCode 2", "Run OpenCode 2 when it is installed."), "simple"),
-    worker_server: bool = true => |value| level(boolean(
+    worker_server: bool = false => |value| level(boolean(
         value,
         "Separate server for workers",
         "Use a separate OpenCode 2 server for new worker sessions.",
@@ -415,6 +432,45 @@ pub(crate) fn from_effective(value: &Value) -> Result<Settings, Problem> {
     }
     check(&settings)?;
     Ok(settings)
+}
+
+/// What this version can use of `approved`, a view that [`from_effective`] refuses. A newer
+/// version, which this computer has gone back from, can have had it approved with settings that
+/// this one doesn't know. Every other setting stays as the person chose it: the defaults alone
+/// would start programs that are switched off.
+pub(crate) fn usable(approved: &Value) -> Option<Settings> {
+    let mut view = approved.clone();
+    // As in `from_effective`, an older view enables no host that it doesn't describe.
+    view.as_object_mut()?
+        .entry("antigravity")
+        .or_insert_with(|| json!({"enabled": false}));
+    loop {
+        let settings = validate(&view).and_then(|()| {
+            let settings = serde_json::from_value(view.clone())
+                .map_err(|_| Problem::new("", "invalid effective settings"))?;
+            check(&settings)?;
+            Ok(settings)
+        });
+        match settings {
+            Ok(settings) => return Some(settings),
+            Err(problem) => remove(&mut view, &problem.pointer)?,
+        }
+    }
+}
+
+/// Take what `pointer` names out of `view`. `None` when that is nothing or all of it.
+fn remove(view: &mut Value, pointer: &str) -> Option<()> {
+    let (parent, key) = pointer.rsplit_once('/')?;
+    let key = key.replace("~1", "/").replace("~0", "~");
+    match view.pointer_mut(parent)? {
+        Value::Object(members) => members.remove(&key).map(drop),
+        Value::Array(items) => {
+            let index = key.parse().ok().filter(|index| *index < items.len())?;
+            items.remove(index);
+            Some(())
+        }
+        _ => None,
+    }
 }
 
 #[test]

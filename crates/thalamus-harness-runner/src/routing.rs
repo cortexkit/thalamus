@@ -28,6 +28,7 @@ mod model_retirement;
 pub(crate) use model_retirement::OPENCODE_GO;
 pub(crate) mod outbox;
 pub(crate) mod request_reports;
+mod runless;
 mod spend_reask;
 pub(crate) use spend_reask::{Reasked, ReaskedChoice};
 #[cfg(any(test, feature = "test-seams"))]
@@ -63,6 +64,10 @@ const NOT_READY: &str = "routing_not_ready";
 pub(crate) const SELECTION_RETRY_FIRST_MS: u64 = 1_000;
 const SELECTION_RETRY_MAX_MS: u64 = 30_000;
 
+/// The longest single sleep towards a time by the wall clock. A sleep stands still while the
+/// computer sleeps, so a long wait goes in pieces and looks at the clock after each.
+pub(crate) const WALL_CLOCK_LOOK_MS: u64 = 60_000;
+
 /// How much sooner than the auth plugin's own deadline the relay stops waiting for
 /// routing, so its answer (a refusal to wait on) reaches the plugin before the plugin
 /// gives up on the ask and reads it as no answer.
@@ -81,6 +86,14 @@ pub(crate) fn plugin_reply_wait(plugin_deadline_ms: Option<u64>) -> Duration {
     }
 }
 const WARM_HINT_WAIT: Duration = Duration::from_millis(300);
+
+/// Members of an account question that an older router refuses. A question that is asked again
+/// under the same admission id has the same ones: routing refuses another question under it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Extras {
+    head_turn: bool,
+    service_tier: bool,
+}
 const PRIOR_OBSERVATION_WAIT: Duration = Duration::from_millis(200);
 
 /// How many of the outbox's oldest observations the relay holds in memory
@@ -359,6 +372,16 @@ impl Choice {
 /// id is never listed in that limit.
 pub const GATEWAY_METHOD: &str = "gateway";
 
+/// The sign-ins to a subscription, whose requests don't count toward a spending limit.
+const SUBSCRIPTIONS: &[&str] = &["oauth", "chatgpt", "antigravity"];
+
+/// Whether a request on a sign-in of the kind `method` is paid by use. A kind that routing
+/// couldn't tell, or that this version doesn't know, counts as paid: a limit that is asked
+/// about in vain costs nothing, and one that isn't asked about can be passed unseen.
+fn is_paid_by_use(method: Option<&str>) -> bool {
+    !method.is_some_and(|method| SUBSCRIPTIONS.contains(&method))
+}
+
 pub fn usable_provider_code(code: &str) -> bool {
     (1..=64).contains(&code.len())
         && code
@@ -604,14 +627,21 @@ impl RunEnd {
         if self.state != "error" {
             return false;
         }
-        let Some(error) = self.error.clone().and_then(|error| {
-            serde_json::from_value::<cortexkit_role_llm_runner::run::RunError>(error).ok()
-        }) else {
-            return false;
-        };
+        self.error.as_ref().is_some_and(refuses_credential)
+    }
+}
+
+/// The `cause` of a run error when the provider or a company's gateway refused a saved key, for
+/// good as far as anybody can tell. Without it `auth_required` is about a sign-in.
+pub(crate) const KEY_REFUSED: &str = "key_refused";
+
+/// Whether a run error says that the provider refused the credential.
+pub(crate) fn refuses_credential(error: &Value) -> bool {
+    let error = serde_json::from_value::<cortexkit_role_llm_runner::run::RunError>(error.clone());
+    error.is_ok_and(|error| {
         error.class == "auth_required"
             && (matches!(error.status, Some(401 | 403)) || error.provider_code == "provider.auth")
-    }
+    })
 }
 
 /// Whether a run error is the provider's rate limit: an HTTP 429, or OpenCode 2's own
@@ -1347,6 +1377,8 @@ pub struct Relay {
     pub(crate) stop_after_hold_commit: AtomicBool,
     runner: std::sync::OnceLock<std::sync::Weak<crate::runner::Runner>>,
     latest: Mutex<BTreeMap<String, Admitted>>,
+    /// Since when a session's host asks for a step whose run the module doesn't know.
+    runless: Mutex<BTreeMap<String, u64>>,
     admissions: Mutex<admissions::ByRun>,
     request_reports: Mutex<request_reports::RequestReports>,
     account_reuse: AtomicBool,
@@ -1441,7 +1473,16 @@ impl Relay {
         store: Arc<cortexkit_store::SqliteStore>,
         parked: Option<ParkedSink>,
     ) -> Result<Arc<Self>, crate::Error> {
-        let outbox = Arc::new(outbox::Outbox::open(store.clone(), parked)?);
+        let outbox = outbox::Outbox::open(store.clone(), parked)?;
+        Self::with_outbox(provider, store, outbox)
+    }
+
+    fn with_outbox(
+        provider: Arc<dyn Provider>,
+        store: Arc<cortexkit_store::SqliteStore>,
+        outbox: outbox::Outbox,
+    ) -> Result<Arc<Self>, crate::Error> {
+        let outbox = Arc::new(outbox);
         let open = admissions::OpenAdmissions::load(&store)?;
         let (stopping, deadline) = tokio::sync::watch::channel(None);
         let counters = Arc::new(Counters::default());
@@ -1465,6 +1506,7 @@ impl Relay {
             stop_after_hold_commit: AtomicBool::new(false),
             runner: Default::default(),
             latest: Mutex::new(open.latest),
+            runless: Default::default(),
             admissions: Mutex::new(open.by_run),
             request_reports: Default::default(),
             account_reuse: AtomicBool::new(ACCOUNT_REUSE),
@@ -1568,9 +1610,8 @@ impl Relay {
     /// the silence back, as before.
     ///
     /// A wait that ends without an account after routing paused it answers
-    /// [`CAPACITY_WAIT_ENDED`], never `NoRun`: the gateway sends a `NoRun` request on an
-    /// account of its own choosing, and this request was held because routing had no
-    /// account for it.
+    /// [`CAPACITY_WAIT_ENDED`], never `NoRun`, which can leave the account to the host: this
+    /// request was held because routing had no account for it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn wait_for_capacity<F: Future<Output = Selection>>(
         &self,
@@ -1635,12 +1676,17 @@ impl Relay {
                 return selection;
             };
             paused = true;
-            let sleep = tokio::time::sleep(Duration::from_millis(delay));
-            tokio::select! {
-                biased;
-                _ = &mut abort => return ended(paused),
-                _ = &mut stopped => return ended(paused),
-                _ = sleep => {}
+            let due = now().saturating_add(delay);
+            let mut left = delay;
+            while left > 0 {
+                let piece = left.min(WALL_CLOCK_LOOK_MS);
+                tokio::select! {
+                    biased;
+                    _ = &mut abort => return ended(paused),
+                    _ = &mut stopped => return ended(paused),
+                    _ = tokio::time::sleep(Duration::from_millis(piece)) => {}
+                }
+                left = if now() >= due { 0 } else { left - piece };
             }
         }
     }
@@ -1676,6 +1722,36 @@ impl Relay {
                 !admitted.side && admitted.provider == provider && admitted.model == model
             })
             .map(|admitted| (admitted.account.clone(), admitted.id.clone()))
+    }
+
+    /// Whether the run's newest request of its own went out on a key, as routing said. Of a
+    /// kind that it couldn't tell nothing is claimed.
+    pub(crate) fn runs_on_key(&self, session: &str, run: &str) -> bool {
+        let admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
+        admissions
+            .get(&(session.to_owned(), run.to_owned()))
+            .and_then(|run| run.held.iter().rev().find(|admitted| !admitted.side))
+            .and_then(|admitted| admitted.account.method.as_deref())
+            .is_some_and(|method| REFUSABLE_METHODS.contains(&method) || method == GATEWAY_METHOD)
+    }
+
+    /// The run's newest admission on `credential_id`, when that sign-in is paid by use.
+    pub(crate) fn paid_admission(
+        &self,
+        session: &str,
+        run: &str,
+        credential_id: &str,
+    ) -> Option<String> {
+        self.admissions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(session.to_owned(), run.to_owned()))?
+            .held
+            .iter()
+            .rev()
+            .find(|admitted| !admitted.side && admitted.account.credential_id == credential_id)
+            .filter(|admitted| is_paid_by_use(admitted.account.method.as_deref()))
+            .map(|admitted| admitted.id.clone())
     }
 
     /// A later request in this run can use the admission already handed to the host,
@@ -2122,10 +2198,55 @@ impl Relay {
             scope,
             None,
             Default::default(),
+            None,
             deadline,
             now,
         )
         .await
+    }
+
+    /// The members that a question about an account takes only from a router that lists them.
+    pub(crate) async fn extras_until(
+        &self,
+        head_scope: bool,
+        requested_tier: cortexkit_role_llm_runner::service_tier::ServiceTier,
+        deadline: tokio::time::Instant,
+    ) -> Extras {
+        if !head_scope && requested_tier.is_standard() {
+            return Extras::default();
+        }
+        let bound = deadline.min(tokio::time::Instant::now() + WARM_HINT_WAIT);
+        match tokio::time::timeout_at(bound, self.provider.target()).await {
+            Ok(Ok((module, listed))) => {
+                self.extras(&module, listed, head_scope, requested_tier, bound)
+                    .await
+            }
+            _ => Extras::default(),
+        }
+    }
+
+    async fn extras(
+        &self,
+        module: &str,
+        mut listed: Option<BTreeSet<String>>,
+        head_scope: bool,
+        requested_tier: cortexkit_role_llm_runner::service_tier::ServiceTier,
+        bound: tokio::time::Instant,
+    ) -> Extras {
+        if !head_scope && requested_tier.is_standard() {
+            return Extras::default();
+        }
+        if listed.is_none() {
+            listed = tokio::time::timeout_at(bound, self.provider.wait_capabilities(module))
+                .await
+                .ok()
+                .flatten();
+        }
+        let lists = |name: &str| listed.as_ref().is_some_and(|names| names.contains(name));
+        Extras {
+            head_turn: head_scope && lists(cortexkit_role_routing::capabilities::ACCOUNT_HEAD_TURN),
+            service_tier: !requested_tier.is_standard() && lists("service_tier"),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2144,6 +2265,7 @@ impl Relay {
         scope: Option<&SessionScope>,
         fence: Option<SelectionFence>,
         requested_tier: cortexkit_role_llm_runner::service_tier::ServiceTier,
+        extras: Option<Extras>,
         deadline: tokio::time::Instant,
         now: impl Fn() -> u64,
     ) -> Selection {
@@ -2172,40 +2294,29 @@ impl Relay {
         let mut spend_denial = None;
         let mut tier_sent = false;
         let result = tokio::time::timeout_at(deadline, async {
-            let (module, mut capabilities) =
-                self.provider.target().await.map_err(|why| match why {
-                    Undiscovered::NoRouter => AccountForError::NoRouter,
-                    Undiscovered::Unavailable => AccountForError::Unavailable,
-                })?;
+            let (module, capabilities) = self.provider.target().await.map_err(|why| match why {
+                Undiscovered::NoRouter => AccountForError::NoRouter,
+                Undiscovered::Unavailable => AccountForError::Unavailable,
+            })?;
             let mut params = json!({
                 "provider":provider,"model":model,"conversation_key":session,"admission_id":id
             });
             // The runner learned head status from the session's daemon-stamped scope.
             // Readers come first: an older router refuses unknown request members.
-            if head_scope || !requested_tier.is_standard() {
-                if capabilities.is_none() {
+            let extras = match extras {
+                Some(extras) => extras,
+                None => {
                     let bound = deadline.min(tokio::time::Instant::now() + WARM_HINT_WAIT);
-                    capabilities =
-                        tokio::time::timeout_at(bound, self.provider.wait_capabilities(&module))
-                            .await
-                            .ok()
-                            .flatten();
+                    self.extras(&module, capabilities, head_scope, requested_tier, bound)
+                        .await
                 }
-                if head_scope
-                    && capabilities.as_ref().is_some_and(|names| {
-                        names.contains(cortexkit_role_routing::capabilities::ACCOUNT_HEAD_TURN)
-                    })
-                {
-                    params["head_turn"] = json!(true);
-                }
-                if !requested_tier.is_standard()
-                    && capabilities
-                        .as_ref()
-                        .is_some_and(|names| names.contains("service_tier"))
-                {
-                    params["service_tier"] = json!(requested_tier);
-                    tier_sent = true;
-                }
+            };
+            if extras.head_turn {
+                params["head_turn"] = json!(true);
+            }
+            if extras.service_tier {
+                params["service_tier"] = json!(requested_tier);
+                tier_sent = true;
             }
             // How long routing may hold this conversation on a blocked account. The auth
             // plugin computes it (its own wait setting, capped by when the account's
@@ -2869,7 +2980,9 @@ impl Relay {
         owned_gateway: bool,
         proof_run: Option<&str>,
     ) {
-        let now = self.outbox.now_ms();
+        // The times in a report are wall-clock times of whoever sent it. The outbox's clock
+        // stands still while the computer sleeps, so it can't judge them.
+        let now = crate::now().0;
         let _order = self.order();
         let id = request_reports::request_id(&report["request_id"]);
         let counters = &self.counters.reports;
@@ -3318,7 +3431,8 @@ impl Relay {
         started: Option<u64>,
         observed: Option<u64>,
     ) {
-        let now = self.outbox.now_ms();
+        // The wall clock, as for a plugin's report.
+        let now = crate::now().0;
         let _order = self.order();
         let counters = &self.counters.reports;
         counters.total.fetch_add(1, Ordering::Relaxed);
@@ -4074,7 +4188,9 @@ pub(crate) struct ForkAccountRequest<'a> {
     pub model: &'a str,
     pub conversation_key: &'a str,
     pub admission_id: &'a str,
-    pub requested: &'a Choice,
+    /// The head's account. `None` when the module doesn't know it, as after its own restart
+    /// for a head that hasn't run since: routing then chooses.
+    pub requested: Option<&'a Choice>,
 }
 
 impl Relay {
@@ -4359,15 +4475,18 @@ fn fork_admission(module: &str, admission_id: &str, run_id: &str) -> Admitted {
 
 /// The `route.account_for` parameters of a fork attempt's account request.
 fn fork_account_params(request: &ForkAccountRequest<'_>) -> Value {
-    json!({
+    let mut params = json!({
         "provider": request.provider,
         "model": request.model,
         "conversation_key": request.conversation_key,
         "admission_id": request.admission_id,
         "hold_wait_max_s": 0,
-        "requested_account": {
-            "account_id": request.requested.account_id,
-            "credential_id": request.requested.credential_id,
-        },
-    })
+    });
+    if let Some(requested) = request.requested {
+        params["requested_account"] = json!({
+            "account_id": requested.account_id,
+            "credential_id": requested.credential_id,
+        });
+    }
+    params
 }

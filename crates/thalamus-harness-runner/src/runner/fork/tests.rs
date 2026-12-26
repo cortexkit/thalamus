@@ -768,3 +768,129 @@ async fn a_fork_is_prepared_only_on_a_head_with_a_served_request() {
     let prepared = f.call(&owner, ops::SESSION_FORK_PREPARE, json!({})).await;
     assert!(prepared.is_ok(), "{prepared:?}");
 }
+
+fn retired(session_ref: &str) -> ForkRecord {
+    serde_json::from_value(json!({
+        "fork_id": "fork_old", "session_ref": session_ref, "principal": "caller",
+        "head": "ses_head", "child": "ses_forkx", "at": "msg_1", "model": {},
+        "prepared_at_ms": 1, "active_at_ms": 1,
+    }))
+    .unwrap()
+}
+
+/// The record of a chat that was over when its computer's backup was made names the folders of
+/// that computer. Whatever lies there on this one isn't the module's to delete, and the
+/// fork's clean-up doesn't wait for it.
+#[tokio::test]
+async fn a_forks_files_are_erased_only_in_the_modules_folder() {
+    use crate::runner::host::PrivateHostPaths;
+    use crate::runner::store::harness_content::ContentLocator;
+
+    let f = crate::runner::stand_in::fixture_for(crate::runner::host::PI);
+    let mut owner = crate::runner::stand_in::owner();
+    owner.identity = subc_protocol::BindIdentity::new(crate::runner::host::PI, "forked");
+    let hello = json!({"prompt": "hello", "send_id": "first"});
+    f.call(&owner, "session.send", hello).await.unwrap();
+    let reference = owner.session_ref().unwrap();
+    f.handover_finished(&reference).await;
+    let root = f._dir.path().canonicalize().unwrap();
+    let (data, elsewhere) = (root.join("data"), root.join("another-computers-data"));
+    std::fs::create_dir(&data).unwrap();
+    f.runner.set_harness_move_root(data.clone());
+    let fork = retired(&reference);
+    let id = "0c5c1f0e-0000-4000-8000-000000000001".to_owned();
+    for (folder, erased) in [(&data, true), (&elsewhere, false)] {
+        let chat = folder.join(&id);
+        let claude = chat
+            .join("config/projects/-work")
+            .join(format!("{id}.jsonl"));
+        let steps = chat.join("home/.gemini/antigravity-cli/conversations");
+        for content in [
+            ContentLocator::Pi {
+                file: chat.join("session.jsonl"),
+                session: id.clone(),
+            },
+            ContentLocator::ClaudeCode {
+                file: claude,
+                session: id.clone(),
+            },
+            ContentLocator::Antigravity {
+                file: steps.join(format!("{id}.db")),
+                session: id.clone(),
+                executable: "/agent".into(),
+                version: "1".into(),
+                sha256: "0".into(),
+            },
+        ] {
+            let harness = content.harness();
+            let mut session = f.runner.session(&reference).unwrap().unwrap();
+            session.content = Some(content);
+            session.launch.private_host_paths = Some(PrivateHostPaths {
+                holder_id: "pi-forked".into(),
+                session_dir: chat.clone(),
+            });
+            f.runner
+                .store
+                .write(&reference, |tx| tx.put_session(&session, 1))
+                .unwrap();
+            let base = match harness {
+                crate::runner::host::PI => chat.join(".thalamus-fork_old.json"),
+                crate::runner::host::CLAUDE_CODE => {
+                    claude_code::base_path(&f.runner, &fork).unwrap().unwrap()
+                }
+                _ => antigravity::base_path(&f.runner, &fork).unwrap().unwrap(),
+            };
+            assert!(base.starts_with(folder), "{base:?}");
+            std::fs::create_dir_all(base.parent().unwrap()).unwrap();
+            std::fs::write(&base, b"{}").unwrap();
+            let done = match harness {
+                crate::runner::host::PI => pi::remove_base(&f.runner, &fork),
+                crate::runner::host::CLAUDE_CODE => claude_code::erase_base(&f.runner, &fork),
+                _ => antigravity::erase_base(&f.runner, &fork),
+            };
+            assert!(done, "{harness}: the clean-up goes on");
+            assert_eq!(!base.exists(), erased, "{harness}: {base:?}");
+        }
+    }
+}
+
+/// After a restart of the module, the account of a head that hasn't run since isn't known.
+/// Routing is asked all the same: without an answer the plugin would take a sign-in of its own.
+#[tokio::test]
+async fn a_fork_without_a_known_account_goes_out_on_the_one_routing_names() {
+    let f = crate::runner::stand_in::fixture();
+    let forks = Arc::new(super::stand_in::StandInForks::default());
+    assert!(f.host.forks.set(forks).is_ok());
+    let (f, _owner, reference) = forkable_with(f, json!(["prefrontal-core"])).await;
+    let fake = crate::routing::tests::Fake::new();
+    *fake.answer.lock().unwrap() =
+        Ok(json!({"account": {"account_id": "a", "credential_id": "c"}}));
+    f.runner
+        .set_routing(crate::routing::Relay::new(fake.clone()));
+    let flight = |model: Value| {
+        Flight::new(
+            "fork_1".into(),
+            "ask".into(),
+            1,
+            "fork-run".into(),
+            reference.clone(),
+            "ses_child".into(),
+            json!({}),
+            None,
+            json!({}),
+        )
+        .with_model(&model)
+    };
+    let known = flight(json!({"providerID": "anthropic", "id": "opus"}));
+    f.runner.fork_admit(&known).await.unwrap();
+    assert_eq!(known.routing_reply()["choice"]["account_id"], "a");
+    let asked = fake.account_requests().pop().unwrap();
+    assert_eq!(asked["provider"], "anthropic");
+    assert_eq!(asked["model"], "opus");
+    assert!(asked.get("requested_account").is_none(), "{asked}");
+
+    *fake.answer.lock().unwrap() = Err(json!({"code": "account_pool_exhausted"}));
+    let refused = flight(json!({"providerID": "anthropic", "id": "opus"}));
+    f.runner.fork_admit(&refused).await.unwrap_err();
+    assert_eq!(refused.routing_reply(), json!({"choice": null}));
+}

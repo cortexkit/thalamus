@@ -739,7 +739,7 @@ impl Endpoint {
                     );
                 }
             }
-            // Not a session the module hosts: the plugin leaves it alone.
+            // Not a session the module hosts: the plugin refuses its request.
             return (StatusCode::OK, json!({"managed": false}));
         };
         if self.runner.pending_native_stop(&reference).unwrap_or(true) {
@@ -877,20 +877,24 @@ impl Endpoint {
     }
 
     fn owns_reference(&self, reference: &str) -> bool {
-        !self.host.uses_split_endpoints()
-            || self
-                .runner
-                .session(reference)
-                .ok()
-                .flatten()
-                .is_some_and(|s| self.host.owns_content(s.content.as_ref()))
+        self.reads_reference(reference).unwrap_or(false)
+    }
+
+    /// [`Self::owns_reference`], telling a session of the other server from one whose record
+    /// couldn't be read.
+    fn reads_reference(&self, reference: &str) -> Result<bool, crate::Error> {
+        if !self.host.uses_split_endpoints() {
+            return Ok(true);
+        }
+        let session = self.runner.session(reference).map_err(|r| r.message)?;
+        Ok(session.is_some_and(|s| self.host.owns_content(s.content.as_ref())))
     }
 
     fn live_reference(&self, native: &str) -> Result<Option<String>, crate::Error> {
-        Ok(self
-            .runner
-            .live_native_session(super::HARNESS, native)?
-            .filter(|reference| self.owns_reference(reference)))
+        match self.runner.live_native_session(super::HARNESS, native)? {
+            Some(reference) if self.reads_reference(&reference)? => Ok(Some(reference)),
+            _ => Ok(None),
+        }
     }
 
     fn recovering(&self, native: &str) -> Result<bool, crate::Error> {
