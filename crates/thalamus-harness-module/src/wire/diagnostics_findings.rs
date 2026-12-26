@@ -43,8 +43,10 @@ pub(super) fn is_request(body: &[u8]) -> bool {
 }
 
 /// Admit an agent's own head route and a running flow's route, by what the daemon stamped on
-/// the route. A flow is admitted whatever its scope's kind, and needs no agent: a flow for
-/// everyone has none. A worker, and a run on an agent's behalf, is neither.
+/// the route. With `owner_authorized` the daemon says that the scope's owner may name flows, so
+/// a flow's scope can belong to any module. A flow needs no agent, because a flow for everyone
+/// has none, and whatever a flow starts carries the flow's name. A worker or a run of an agent
+/// alone is neither.
 pub(super) fn admit(
     principal: Option<&Principal>,
     stamp: Option<&ScopeStamp>,
@@ -53,12 +55,12 @@ pub(super) fn admit(
     let admitted = matches!(principal, Some(Principal::Reserved { .. }))
         && stamp.is_some_and(|stamp| {
             let who = &stamp.attributes;
-            crate::module_identity::is_prefrontal(&stamp.owner)
-                && stamp.owner_authorized
+            stamp.owner_authorized
                 && match &who.flow_id {
                     Some(_) => filled(&who.flow_id),
                     None => {
-                        stamp.kind == ScopeKind::Head
+                        crate::module_identity::is_prefrontal(&stamp.owner)
+                            && stamp.kind == ScopeKind::Head
                             && filled(&who.agent_id)
                             && who.run_id.is_none()
                     }

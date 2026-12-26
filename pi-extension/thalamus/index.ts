@@ -5,6 +5,7 @@ import { registerLifecycle } from "./lifecycle.ts";
 import { registerManagedHead } from "./head/compose.ts";
 import type { ComposeOptions, HeadOptions } from "./head/compose.ts";
 import { createHeadConnector } from "./head/connect.ts";
+import { keepModelsFresh } from "./head/models.ts";
 import { installVault } from "./head/vault.ts";
 
 // What a test passes in place of the process's own: its environment, the head's options,
@@ -15,6 +16,26 @@ export type ThalamusOptions = {
   compose?: Omit<ComposeOptions, "headOptions">;
 };
 
+// Keeps Pi's model list fresh while a session runs (head/models.ts), once `managed` attached it.
+function registerModels(pi: ExtensionAPI, managed: ReturnType<typeof registerManagedHead>, env: NodeJS.ProcessEnv) {
+  const running = new Map<string, () => void>();
+  function begin(id: string, ctx: ExtensionContext) {
+    if (running.has(id)) return;
+    try {
+      running.set(id, keepModelsFresh(ctx, { env, attached: managed.started(id).then(() => managed.session(id) !== undefined) }));
+    } catch {
+      // A fresh list is never worth a Pi that doesn't start.
+    }
+  }
+  function end(id: string) {
+    running.get(id)?.();
+    running.delete(id);
+  }
+  pi.on("session_start", (_event, ctx) => begin(ctx.sessionManager.getSessionId(), ctx));
+  pi.on("session_shutdown", (_event, ctx) => end(ctx.sessionManager.getSessionId()));
+  return { begin, stop: () => { for (const id of [...running.keys()]) end(id); } };
+}
+
 // A Pi head, which the Pi heads module starts, has no launch descriptor. Any launch
 // variables still select the managed path, where malformed settings keep the existing
 // bridge fences. `compose` passes test seams to the head composition, such as its
@@ -24,7 +45,11 @@ export default function thalamus(pi: ExtensionAPI, { env = process.env, headOpti
   installVault(env);
   const launched = Object.keys(env).some((key) => key.startsWith("THALAMUS_BRIDGE_")
     || key === "THALAMUS_PI_VERSION" || key === "THALAMUS_PI_LIFECYCLE_GENERATION");
-  if (!launched) return registerManagedHead(pi, { ...compose, headOptions: { env, ...headOptions } });
+  if (!launched) {
+    const managed = registerManagedHead(pi, { ...compose, headOptions: { env, ...headOptions } });
+    registerModels(pi, managed, env);
+    return managed;
+  }
   const { settings } = takeLaunchSettings(env);
   if (settings?.lifecycle) {
     registerLifecycle(pi, settings);
@@ -61,15 +86,19 @@ export function instance(pi: ExtensionAPI, host: VersionHost, { env = process.en
     deferActivation: true,
     headOptions: { env, connect: (options) => createHeadConnector({ ...options, headers: host.headers, observe: host.observe }) },
   });
+  const models = registerModels(pi, managed, env);
   return {
     async hydrate(sessions: readonly { session_id: string }[], ctx: ExtensionContext) {
       for (const session of sessions) await managed.adopt(session.session_id, ctx);
+      // Only once every session was taken over: otherwise the version before goes on.
+      for (const session of sessions) models.begin(session.session_id, ctx);
     },
     // Called by the loader once this version is the one in use.
     activate() {
       managed.activate();
     },
     async retire() {
+      models.stop();
       await managed.retire();
     },
   };

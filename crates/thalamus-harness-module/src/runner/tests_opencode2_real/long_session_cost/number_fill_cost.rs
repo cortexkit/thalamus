@@ -25,14 +25,14 @@ impl HarnessContent for TimedReader {
         self.inner.messages(mids)
     }
     fn messages_later(
-        &self,
+        self: Arc<Self>,
         mids: Vec<String>,
     ) -> futures_util::future::BoxFuture<'static, Result<HashMap<String, Value>, String>> {
         let n = mids.len();
         let reads = self.reads.clone();
         let reference = self.reference.clone();
         let started = now_us();
-        let future = self.inner.messages_later(mids);
+        let future = self.inner.clone().messages_later(mids);
         Box::pin(async move {
             let answer = future.await;
             let ended = now_us();
@@ -46,7 +46,7 @@ impl HarnessContent for TimedReader {
         })
     }
     fn messages_run_later(
-        &self,
+        self: Arc<Self>,
         mids: Vec<String>,
         previous: Option<String>,
         full_pages: bool,
@@ -55,7 +55,10 @@ impl HarnessContent for TimedReader {
         let reads = self.reads.clone();
         let reference = self.reference.clone();
         let started = now_us();
-        let future = self.inner.messages_run_later(mids, previous, full_pages);
+        let future = self
+            .inner
+            .clone()
+            .messages_run_later(mids, previous, full_pages);
         Box::pin(async move {
             let answer = future.await;
             let ended = now_us();

@@ -263,7 +263,15 @@ class Mock(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'{"error":{"message":"PROBE_PROVIDER_REFUSED","type":"invalid_request_error"}}')
             return
-        if "LIMIT_TURN" in asked:
+        pause_turn = "PLAN_PAUSE_TURN" in text
+        pause_tool_has_result = any(m.get("tool_call_id") == "call_plan_pause" for m in messages)
+        pause_refusal = False
+        if pause_turn and pause_tool_has_result:
+            key = ("plan-pause", headers.get("x-opencode-session-id", headers.get("x-session-id")))
+            with Mock.incomplete_streams_lock:
+                pause_refusal = key not in Mock.incomplete_streams
+                Mock.incomplete_streams.add(key)
+        if "LIMIT_TURN" in asked or pause_refusal:
             # A provider answering that the request's account reached its usage limit.
             self.send_response(429)
             self.send_header("Content-Type", "application/json")
@@ -284,7 +292,15 @@ class Mock(BaseHTTPRequestHandler):
             time.sleep(30)
         ref = re.search(r"REF_REPLY:(\d+)", json.dumps(last.get("content"))) if last.get("role") == "user" else None
         cut_calls = re.search(r"OUTPUT_LIMIT_CALLS:([13])", text)
-        if cut_calls:
+        if pause_turn:
+            if pause_tool_has_result:
+                answer["choices"][0]["message"]["content"] = "The same answer continued on OpenCode."
+            else:
+                answer["choices"][0]["message"] = {"role": "assistant", "content": None,
+                    "tool_calls": [{"id": "call_plan_pause", "type": "function", "function": {
+                        "name": "bash", "arguments": '{"command":"printf PROBE_PLAN","description":"Probe tool result"}'}}]}
+                answer["choices"][0]["finish_reason"] = "tool_calls"
+        elif cut_calls:
             step = sum(m.get("role") == "tool" and str(m.get("tool_call_id", "")).startswith("call_cut_")
                        for m in messages)
             if step < int(cut_calls.group(1)):

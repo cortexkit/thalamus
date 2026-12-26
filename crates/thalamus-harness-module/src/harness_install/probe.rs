@@ -13,6 +13,9 @@ use crate::harness_versions::{
 use super::{ErrorCode, FailureCause, Harness, InstallError, Result};
 
 const DEADLINE: Duration = Duration::from_secs(20);
+/// For a program that was just written to the disk. The system's virus or signature check reads
+/// all of a large one before it lets it start the first time.
+const FIRST_START: Duration = Duration::from_secs(120);
 const STDOUT_LIMIT: u64 = 65_536;
 
 pub(super) async fn verify(
@@ -21,7 +24,7 @@ pub(super) async fn verify(
     folder: &Path,
     expected: &str,
 ) -> Result<()> {
-    let reported = reported(harness, executable, folder).await?;
+    let reported = within(FIRST_START, harness.into(), executable, folder, None).await?;
     if reported != expected {
         return Err(failed(format!(
             "--version reported {reported:?}, expected {expected:?}"
@@ -34,7 +37,27 @@ pub(super) async fn reported(harness: Harness, executable: &Path, folder: &Path)
     status_reported(harness.into(), executable, folder, None).await
 }
 
+/// The version of a copy that was just made of a person's own program.
+pub(crate) async fn copy_reported(
+    harness: ListedHarness,
+    executable: &Path,
+    folder: &Path,
+    node: Option<&Path>,
+) -> Result<String> {
+    within(FIRST_START, harness, executable, folder, node).await
+}
+
 pub(crate) async fn status_reported(
+    harness: ListedHarness,
+    executable: &Path,
+    folder: &Path,
+    node: Option<&Path>,
+) -> Result<String> {
+    within(DEADLINE, harness, executable, folder, node).await
+}
+
+async fn within(
+    limit: Duration,
     harness: ListedHarness,
     executable: &Path,
     folder: &Path,
@@ -50,7 +73,7 @@ pub(crate) async fn status_reported(
         Some(node) => (node, Some(executable.as_path())),
         None => (executable.as_path(), None),
     };
-    let (status, stdout) = run(program, &folder, DEADLINE, harness, entry).await?;
+    let (status, stdout) = run(program, &folder, limit, harness, entry).await?;
     if !status.success() {
         return Err(failed(format!("--version exited unsuccessfully: {status}")));
     }
@@ -130,7 +153,7 @@ async fn run(
 ) -> Result<(ExitStatus, Vec<u8>)> {
     use std::process::Stdio;
 
-    let deadline = Instant::now() + limit;
+    let started = Instant::now();
     let mut child = tokio::process::Command::new(executable)
         .args(args(entry))
         .current_dir(folder)
@@ -147,7 +170,7 @@ async fn run(
         .spawn()
         .map_err(process_error)?;
     let mut stdout = child.stdout.take().expect("piped stdout");
-    let result = collect(deadline, &mut stdout, child.wait()).await;
+    let result = collect(started, limit, &mut stdout, child.wait()).await;
     if result.is_err() {
         end_group(&mut child).await?;
     }
@@ -196,7 +219,7 @@ async fn run(
 ) -> Result<(ExitStatus, Vec<u8>)> {
     use crate::claude_code::process::windows;
 
-    let deadline = Instant::now() + limit;
+    let started = Instant::now();
     let folder_name = folder.to_string_lossy().into_owned();
     let mut env = [
         "HOME",
@@ -218,7 +241,7 @@ async fn run(
         windows::spawn(executable, args(entry), folder, env, |_| Ok(()))
             .map_err(|why| failed(format!("cannot spawn --version: {why}")))?;
     drop(stdin);
-    let result = collect(deadline, &mut stdout, child.wait()).await;
+    let result = collect(started, limit, &mut stdout, child.wait()).await;
     if result.is_err() {
         child.stop(|| ()).await.map_err(process_error)?;
         child.wait().await.map_err(process_error)?;
@@ -227,11 +250,12 @@ async fn run(
 }
 
 async fn collect(
-    deadline: Instant,
+    started: Instant,
+    limit: Duration,
     stdout: &mut (impl AsyncRead + Unpin),
     wait: impl std::future::Future<Output = std::io::Result<ExitStatus>>,
 ) -> Result<(ExitStatus, Vec<u8>)> {
-    timeout_at(deadline, async {
+    timeout_at(started + limit, async {
         let mut bytes = Vec::new();
         stdout
             .take(STDOUT_LIMIT + 1)
@@ -244,11 +268,21 @@ async fn collect(
         Ok((wait.await.map_err(process_error)?, bytes))
     })
     .await
-    .map_err(|_| failed("--version did not finish within 20 seconds"))?
+    .map_err(|_| {
+        let limit = limit.as_secs();
+        failed(format!("--version did not finish within {limit} seconds"))
+            .because(FailureCause::TookTooLong)
+    })?
 }
 
 fn process_error(why: std::io::Error) -> InstallError {
-    failed(format!("--version process: {why}"))
+    use std::io::ErrorKind::{ExecutableFileBusy, OutOfMemory, WouldBlock};
+    // No process or memory is left at the moment, or the file is just being written.
+    let cause = match why.kind() {
+        ExecutableFileBusy | OutOfMemory | WouldBlock => FailureCause::TookTooLong,
+        _ => FailureCause::DoesntStart,
+    };
+    InstallError::failed(cause, format!("--version process: {why}"))
 }
 
 fn failed(reason: impl Into<String>) -> InstallError {
@@ -376,6 +410,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(error.reason.contains("did not finish"), "{error}");
+        assert_eq!(error.cause, FailureCause::TookTooLong);
         assert_reaped(dir.path());
         let descendant = fs::read_to_string(dir.path().join("descendant"))
             .unwrap()
@@ -394,5 +429,26 @@ mod tests {
         })
         .await
         .expect("probe descendant still running after the group was stopped");
+    }
+
+    /// The clock is paused, so it jumps to the deadline as soon as only the program is waited
+    /// for.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_program_gets_two_minutes_for_its_first_start_and_a_known_one_less() {
+        let dir = tempfile::tempdir().unwrap();
+        let silent = script(dir.path(), "exec sleep 300");
+        let started = Instant::now();
+        let error = verify(Harness::ClaudeCode, &silent, dir.path(), "2")
+            .await
+            .unwrap_err();
+        assert_eq!(started.elapsed().as_secs(), 120);
+        assert_eq!(error.cause, FailureCause::TookTooLong);
+        assert!(error.reason.contains("within 120 seconds"), "{error}");
+        let started = Instant::now();
+        let error = reported(Harness::ClaudeCode, &silent, dir.path())
+            .await
+            .unwrap_err();
+        assert_eq!(started.elapsed().as_secs(), 20);
+        assert_eq!(error.cause, FailureCause::TookTooLong);
     }
 }

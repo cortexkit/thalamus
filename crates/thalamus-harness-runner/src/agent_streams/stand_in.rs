@@ -101,8 +101,13 @@ enum TakeoverPhase {
 #[cfg(any(test, feature = "test-seams"))]
 impl Takeover {
     pub fn new() -> std::sync::Arc<Self> {
+        Self::over(std::sync::Arc::new(StandInDoor::uploading()))
+    }
+
+    /// The same for a stream that `door` holds already.
+    pub fn over(door: std::sync::Arc<StandInDoor>) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
-            door: std::sync::Arc::new(StandInDoor::uploading()),
+            door,
             phase: Mutex::new(TakeoverPhase::Source),
             source_admits: 0.into(),
         })
