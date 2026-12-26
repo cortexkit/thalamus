@@ -2347,7 +2347,7 @@ fn record_canonical(
                 if let Some(at) = at {
                     finished["finished_at"] = json!(at);
                 }
-                control(tx, finished);
+                call_times::tell(tx, &mut state, json!({"event": finished, "_order": order}));
             }
         }
         _ => {}
@@ -2432,14 +2432,16 @@ pub(super) fn release_held_starts(tx: &mut store::Tx<'_>) -> rusqlite::Result<bo
     Ok(untold_calls::release(tx, untold)? || changed)
 }
 
-/// Send `mid`'s held start, and its finish if that arrived meanwhile, and forget it.
+/// Send `mid`'s held start, with its finish and its calls' events if those arrived meanwhile,
+/// and forget it.
 fn release_held(tx: &mut store::Tx<'_>, state: &mut Value, mid: &str) -> rusqlite::Result<()> {
-    let held = state["canonical_controls"][mid]["held"].take();
+    let mut held = state["canonical_controls"][mid]["held"].take();
     let order = held["order"].as_u64().unwrap_or(0);
     tx.event(json!({"event": held["event"], "_order": order}));
     if let Some(finish) = held["finish_order"].as_u64() {
         canonical_finished(tx, mid, finish)?;
     }
+    call_times::tell_waiting(tx, &mut held);
     if let Some(recorded) = state["canonical_controls"][mid].as_object_mut() {
         recorded.remove("held");
     }

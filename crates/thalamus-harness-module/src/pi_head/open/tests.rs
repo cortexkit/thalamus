@@ -4103,6 +4103,75 @@ async fn a_pi_call_too_large_for_an_event_starts_once_its_reply_is_stored() {
     assert_eq!(told[0]["arguments_truncated"], false, "{told:?}");
 }
 
+/// Pi runs a call as soon as it has written the reply, which can be before the runner has read
+/// the reply from the journal. The call's start and finish then wait, so that a reader hears of
+/// the reply first.
+#[tokio::test]
+async fn a_pi_call_is_told_after_the_reply_that_holds_it() {
+    use crate::bridge::shim_v4::{EventBatch, WindowIngest};
+    for finishes_first in [false, true] {
+        let f = fixture();
+        let handed = handed_send(&f).await;
+        let runner = f.endpoint.runner.clone();
+        let key = &handed.key;
+        store_entries(&f, key, &[pi_user("entry-user", 10, "hello")]).await;
+        let mut follow = runner
+            .subscribe(&handed.core, &json!({"from": "live"}))
+            .await
+            .unwrap_or_else(|refusal| panic!("session.subscribe refused: {refusal:?}"));
+        let mut told = || {
+            let frames = runner.poll(&mut follow).unwrap();
+            let events = frames.into_iter().map(|frame| frame["event"].clone());
+            events
+                .filter(|event| event["mid"] == "entry-a")
+                .map(|event| event["type"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let send = async |event: Value| {
+            let batch = vec![json!({"kind": "control", "event": event})];
+            let batch = EventBatch { batch, gap: false };
+            runner.events(key, batch).await.unwrap();
+        };
+        let call = |kind: &str| json!({"type": kind, "mid": "entry-a", "tool_call_id": "call_1"});
+        let mut start = call("tool_started");
+        start["name"] = json!("bash");
+        start["arguments"] = json!(r#"{"command":"ls"}"#);
+        let mut finish = call("tool_finished");
+        finish["outcome"] = json!("ok");
+        finish["output_bytes"] = json!(3);
+
+        send(json!({"type": "message_started", "mid": "entry-a", "role": "assistant"})).await;
+        send(json!({"type": "message_finished", "mid": "entry-a", "role": "assistant"})).await;
+        send(start).await;
+        runner
+            .record_call_dispatch(key, "pi-one/entry-a/call_1", "aft", "pin-1")
+            .unwrap();
+        if finishes_first {
+            send(finish.clone()).await;
+        }
+        assert_eq!(told(), Vec::<String>::new());
+
+        let reply = json!([pi_call("call_1", "ls")]);
+        store_entries(&f, key, &[pi_step("entry-a", 20, "toolUse", reply)]).await;
+        if !finishes_first {
+            assert_eq!(
+                told(),
+                ["message_started", "message_finished", "tool_started"]
+            );
+            send(finish).await;
+            assert_eq!(told(), ["tool_finished"]);
+            continue;
+        }
+        let order = [
+            "message_started",
+            "message_finished",
+            "tool_started",
+            "tool_finished",
+        ];
+        assert_eq!(told(), order);
+    }
+}
+
 /// The batch that brings core's delivery's entry lands the delivery before the runner
 /// stores it, so the entry and its reply are the send's run, no person's run is started
 /// for them, and the send's run ends. The same holds when the entry and its reply come
