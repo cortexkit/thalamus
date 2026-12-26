@@ -1,0 +1,82 @@
+name: Rehearse the publishing half
+# Not for main.
+on:
+  push:
+    branches: ['rehearse-publish-*']
+permissions:
+  contents: read
+jobs:
+  publish:
+    name: Everything a tag does, with a draft that is deleted again
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+    env:
+      RELEASE_REVISION: f22c4af4f156a06afb5a8644b37af75044f83f10
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v0.1.0
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: f22c4af4f156a06afb5a8644b37af75044f83f10
+          persist-credentials: false
+
+      # The files that people tried, never new ones: those of the newest green run of this
+      # workflow for this very commit on this version's branch.
+      - name: Find the run that made this version's files
+        id: files
+        run: |
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?head_sha=$RELEASE_REVISION&event=push&status=success&per_page=100" \
+            --jq "[.workflow_runs[] | select(.head_branch == \"release/$TAG\")] | first | .id // empty")
+          if [[ -z "$run" ]]; then
+            echo "::error::no green run on release/$TAG made files from $RELEASE_REVISION; push that branch first"
+            exit 1
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "The files are those of run $run." >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets
+          run-id: ${{ steps.files.outputs.run }}
+          github-token: ${{ github.token }}
+
+      - name: Check that the files are whole and of this commit
+        run: |
+          cd release-assets
+          for target in darwin-arm64 linux-x64 linux-arm64 windows-x64 windows-arm64; do
+            sha256sum --check "ck-thalamus-harness-$target.zip.sha256"
+          done
+          sha256sum --check module-thalamus-harness.md.sha256
+          [[ $(jq --raw-output '.binaries["ck-thalamus-harness"].reports' release-manifest.json) == "$RELEASE_REVISION" ]]
+          { echo '```'; cat ./*.zip.sha256; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      # Written with the tag, because its link has to lead to a page that is online by now.
+      - name: Write the release's title and text
+        uses: cortexkit/commons/.github/actions/release-text@fb38d47a94ec9b57926f247efc2aab981f929244
+        with:
+          module-id: thalamus-harness
+          module-name: Thalamus
+          version: 0.1.0
+          page: docs/module/thalamus-harness.md
+          manifest: release-assets/release-manifest.json
+          first-version: 0.1.0
+          changes: .cortexkit/release-notes/v0.1.0.md
+
+      - name: Upload to a draft, verify remote bytes, delete the draft
+        run: |
+          [[ -z "$(gh release view "$TAG" --json tagName --jq .tagName 2>/dev/null)" ]]
+          trap 'gh release delete "$TAG" --yes' EXIT
+          gh release create "$TAG" release-assets/* --draft --target "$RELEASE_REVISION" \
+            --title "$(cat release-text/title.txt)" --notes-file release-text/text.md
+          gh release download "$TAG" --pattern '*' --dir draft-assets
+          diff -r release-assets draft-assets
+          cat release-text/title.txt release-text/text.md; ls -la draft-assets; echo "every file came back the same"
+          [[ $(gh release view "$TAG" --json isDraft --jq .isDraft) == true ]]
