@@ -266,6 +266,8 @@ It checks CortexKit and says what is wrong and what to do. It also works while C
 
 **A chat asks you to sign in.** The account's sign-in has ended. Sign in again in the Alfonso app, then send the message again. If you use a key instead of a sign-in, the provider or your company's gateway doesn't accept it any more: save a new one in the Alfonso app.
 
+**An answer waits because your plan's limit is used up.** It goes on by itself after the reset, or earlier if another of your accounts can take it. What it has done so far stays, and messages you send meanwhile wait behind it. If you don't want to wait, stop the answer or choose another model. After two weeks the answer ends.
+
 **An answer stopped when CortexKit restarted.** The chat waits, then goes on by itself. If it was just using a tool, or if the wait lasts longer than two weeks, the answer ends instead. Send your message again.
 
 **Installing a program doesn't work.** The command says why. For a failed download, check the internet connection and run it again. If the network checks each file before it lets it through, nothing seems to happen for up to five minutes. For a full disk, free some space first. If the program took too long to start, close other programs and run the command again. If CortexKit's list of tested versions ran out, no newer list could be fetched for a long time: check the internet connection, and if it works, try again later. If this computer's clock is wrong, set it right first.

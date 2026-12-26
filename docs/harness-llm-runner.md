@@ -1296,6 +1296,10 @@ change requests that already went out.
 
 ### A message that waits for the plan's reset (`wait_for_account`)
 
+This wait is built and not offered yet: the runner refuses the member, as any it doesn't know,
+until the published contract names it. A message that is sent while the limit is used up starts
+its turn, and the turn waits as described [below](#an-answer-that-waits-for-the-plans-reset).
+
 A send with `wait_for_account: true` doesn't start its turn while the plan's limit closes every
 path of the chat's model. It stays `pending`, and its `send_awaits` says so:
 
@@ -1326,8 +1330,8 @@ error, it follows the rules below.
 
 ### An answer that waits for the plan's reset
 
-If the provider's usage limit stops a turn in a person's chat, the runner can keep
-the same run open and continue it automatically. Worker jobs, a spent balance,
+If the provider's usage limit stops a turn in a person's chat, the runner keeps
+the same run open and continues it automatically. Worker jobs, a spent balance,
 spending limits, sign-in failures and ordinary rate or concurrency limits do not
 enter this wait. The failed request's account admission is released and the next
 request makes a fresh choice. Tool calls and their results already received stay
