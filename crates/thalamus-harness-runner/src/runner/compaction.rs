@@ -3702,11 +3702,16 @@ pub(super) fn length_refusal_of(error: Option<&Value>) -> Option<Option<u64>> {
 /// or an app did for the person, and otherwise a notice of the module that sent it. A
 /// provider leaves notices out of its summaries as the person's words, so a person's message
 /// must never become one.
+///
+/// A host can join several sends into one stored message. With a turn of the person's among
+/// them it is no notice, and one kept notice keeps the whole message.
 pub(super) fn notice_origins(
     owner: Option<&str>,
     delivered: Vec<super::store::DeliveredMessage>,
 ) -> HashMap<String, cortexkit_role_compaction::read::NoticeOrigin> {
-    let mut notices = HashMap::new();
+    let mut notices: HashMap<String, cortexkit_role_compaction::read::NoticeOrigin> =
+        HashMap::new();
+    let mut persons_turns = HashSet::new();
     for message in delivered {
         let Some(sender) = message.sender else {
             continue;
@@ -3715,10 +3720,16 @@ pub(super) fn notice_origins(
         let persons = message.from_app
             || owner.is_some_and(|owner| crate::module_identity::same_module(owner, &sender));
         if persons && !marked {
+            notices.remove(&message.mid);
+            persons_turns.insert(message.mid);
             continue;
         }
-        let mut origin =
-            cortexkit_role_compaction::read::NoticeOrigin::new(sender).with_keep(message.keep);
+        if persons_turns.contains(&message.mid) {
+            continue;
+        }
+        let kept = notices.get(&message.mid).is_some_and(|origin| origin.keep);
+        let mut origin = cortexkit_role_compaction::read::NoticeOrigin::new(sender)
+            .with_keep(message.keep || kept);
         if let Some(template) = message.template {
             origin = origin.with_template(template);
         }
@@ -3821,6 +3832,30 @@ mod notice_tests {
         let mut found: Vec<_> = notices.keys().map(String::as_str).collect();
         found.sort_unstable();
         assert_eq!(found, ["kept", "marked", "module", "template"]);
+    }
+
+    /// A host that stores several sends as one message: the person's own turn wins over any
+    /// notice in it, whichever came first, and a kept notice isn't lost to a later plain one.
+    #[test]
+    fn a_message_of_several_sends_is_a_notice_only_without_a_persons_turn() {
+        let owner = Some("prefrontal-core");
+        let inbox = |mid| delivered(mid, owner, None, false, true);
+        let notices = super::notice_origins(
+            owner,
+            vec![
+                delivered("turn_first", owner, None, false, false),
+                inbox("turn_first"),
+                inbox("turn_last"),
+                delivered("turn_last", owner, None, false, false),
+                delivered("kept_first", owner, None, true, true),
+                inbox("kept_first"),
+                inbox("notices"),
+                inbox("notices"),
+            ],
+        );
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(notices["kept_first"].keep);
+        assert!(!notices["notices"].keep);
     }
 
     /// An owner's send marked `notice` whose mark counts, such as core's inbox bundle,
