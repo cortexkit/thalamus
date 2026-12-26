@@ -1741,7 +1741,11 @@ impl Endpoint {
                     .runner
                     .compaction_rows_below(reference, marker)
                     .await
-                    .map_err(|_| "shim_unavailable")?;
+                    .map_err(|refusal| {
+                        tracing::info!(target: "opencode2", session = reference, code = %refusal.code,
+                            reason = %refusal.message, "the rows below a compaction marker couldn't be read now; the plugin asks again");
+                        "shim_unavailable"
+                    })?;
                 let texts = self.row_texts(session, marker, &rows).await?;
                 match value.get("page") {
                     // A plugin that reads the rows in one answer.

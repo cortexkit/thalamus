@@ -1946,6 +1946,11 @@ export function createThalamus({
         const page = set === undefined ? { from: texts.length } : { from: texts.length, set };
         const answer = await call("/oc2/rows", { session_id: sessionID, marker, page });
         if (answer?.refused === "rows_changed") break;
+        // The session changed while the module read the rows. Reading them again is harmless.
+        if (answer?.reason === "shim_unavailable" && restart < 2) {
+          await new Promise((resolve) => setTimeout(resolve, RETRY_MS));
+          break;
+        }
         const part = answer?.row_texts;
         if (!Array.isArray(part) || !part.every((text) => typeof text === "string")) throw failure("thalamus_rows_unavailable");
         texts.push(...part);
