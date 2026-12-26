@@ -794,6 +794,9 @@ async fn stop_all_asks_the_providers_on_the_plans_other_computers() {
             RouteValue::new("Laptop", LAPTOP),
         ],
     ));
+    // Only tools that their provider marks for it can run on another computer.
+    let remote = &f.provider.remote_tools;
+    remote.lock().unwrap().insert(("aft".into(), "bash".into()));
     let send = json!({"prompt": "work on it", "send_id": "first", "plan": plan});
     let sent = f.call(&owner(), "session.send", send).await.unwrap();
     assert!(!sent["run_id"].is_null(), "{sent}");

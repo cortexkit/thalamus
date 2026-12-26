@@ -43,9 +43,16 @@ async fn real_claude_code_plan_pause_resumes_the_request_after_a_tool() {
         .native_id
         .0;
     let folder = rig.root.join("claude-code/sessions").join(native);
-    let process = earlier_launch(&folder)
-        .unwrap()
-        .expect("Claude Code started before its tool call");
+    let process = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(process) = earlier_launch(&folder).unwrap() {
+                break process;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Claude Code wasn't started");
     gate.add_permits(1);
 
     let paused = tokio::time::timeout(Duration::from_secs(30), async {

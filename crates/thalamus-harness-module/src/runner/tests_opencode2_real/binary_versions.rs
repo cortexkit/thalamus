@@ -99,6 +99,9 @@ async fn real_opencode2_move_formats_follow_the_file_only_when_no_server_runs() 
         false,
     )
     .await;
+    // A host starts a server by itself. This one is to be without.
+    idle.host().start_server().await.unwrap();
+    idle.host().shutdown().await;
     for (runner, host, root) in [
         (&idle_runner, idle.host(), &idle_root),
         (&running.runner, running.running.host(), &running.root),

@@ -557,9 +557,13 @@ async fn opencode_move_with_backup(
                 Some(source.running.host().clone()),
             ));
         }
-        source
-            .runner
-            .watch_tracker_catalog_for_test()
+        // The open copy's backup came with a new runner. A listing counts only while its sender
+        // lives.
+        let restored = (story == RestoreStory::WasOpen)
+            .then(|| source.runner.watch_tracker_catalog_for_test());
+        restored
+            .as_ref()
+            .unwrap_or(&catalog)
             .send_replace((0, Absent));
         for op in [
             "agent_data.diverged",

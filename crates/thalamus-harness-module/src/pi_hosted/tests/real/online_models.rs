@@ -46,7 +46,11 @@ async fn real_hosted_pi_learns_a_new_model_and_the_module_lists_it() {
     })
     .await;
     let before = deepseek().unwrap();
-    assert!(!before.as_array().unwrap().contains(&json!(LATER)));
+    assert!(
+        !before.as_array().unwrap().contains(&json!(LATER)),
+        "{before}\n{}",
+        std::fs::read_to_string(online.path().join("asked")).unwrap_or_default()
+    );
     let pi = head_holder(&rig.data).host.unwrap().identity;
 
     std::fs::write(online.path().join("online"), "").unwrap();
