@@ -45,6 +45,8 @@ pub const KEY_CONFLICT: &str = "call_key_conflict";
 /// before it is sent again: a result the provider kept for the earlier sending is used
 /// instead.
 const LATE_CHECK: Duration = Duration::from_secs(5);
+/// The pause before a provider that couldn't be asked is asked again.
+const ASK_LATE_AGAIN: Duration = Duration::from_secs(5);
 
 /// Retry a failed outcome write briefly, never the provider call.
 const OUTCOME_COMMIT_RETRY: Duration = Duration::from_millis(250);
@@ -139,6 +141,33 @@ pub(super) type Modes = Vec<(String, String, ExecutionMode)>;
 
 /// Keyed calls this instance waits on, by session reference and call key.
 pub(super) type Keyed = Arc<Mutex<BTreeMap<(String, String), KeyedEntry>>>;
+
+/// The cancels, by session reference and call key, that found no call: the host gave the call
+/// up before this instance could take it. The call can still come, because a host's plugin
+/// repeats one that got no answer; it is answered as stopped then and never sent. Only the
+/// newest are kept.
+#[derive(Default)]
+pub(super) struct CancelledUnseen(Mutex<std::collections::VecDeque<(String, String)>>);
+
+impl CancelledUnseen {
+    const KEPT: usize = 512;
+
+    fn add(&self, call: (String, String)) {
+        let mut calls = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if calls.contains(&call) {
+            return;
+        }
+        if calls.len() == Self::KEPT {
+            calls.pop_front();
+        }
+        calls.push_back(call);
+    }
+
+    fn has(&self, call: &(String, String)) -> bool {
+        let calls = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        calls.contains(call)
+    }
+}
 
 /// A keyed call this instance waits on.
 pub(super) struct KeyedEntry {
@@ -659,7 +688,11 @@ impl HeadTools {
                 return Ok(self.answer_of_wait(&map_key, already, until).await);
             }
         };
-        if let Some(reply) = self.stopped_before_sent(reference) {
+        let stopped = self.stopped_before_sent(reference).or_else(|| {
+            let cancelled = self.cancelled_unseen.has(&map_key);
+            cancelled.then(checks::turn_stopped)
+        });
+        if let Some(reply) = stopped {
             self.unclaim_keyed(&map_key, settled, &answer, Some(reply.clone()));
             return Ok(Some(reply));
         }
@@ -1986,11 +2019,17 @@ impl HeadTools {
             .runner
             .tool_call_record(reference, key)
             .map_err(|_| "shim_unavailable")?;
+        let call = (reference.to_owned(), key.to_owned());
+        if record.is_none() {
+            // Before the look for a claim: a call that is claimed after that look finds this.
+            // A claimed call can also be given up unsent and come once more.
+            self.cancelled_unseen.add(call.clone());
+        }
         let claimed = self
             .keyed
             .lock()
             .unwrap()
-            .get(&(reference.to_owned(), key.to_owned()))
+            .get(&call)
             .map(|entry| {
                 *entry.cancelled.lock().unwrap() = true;
             })
@@ -2176,13 +2215,31 @@ impl HeadTools {
         Some(waiting)
     }
 
+    /// Whether the provider of `record`'s call keeps late results. A withdrawal ends the call,
+    /// so a provider that can't be asked yet (it is starting, say) is asked until the call's
+    /// deadline is near.
     async fn inherited_late_results(&self, reference: &str, record: &ToolCallRecord) -> bool {
-        let (Some(provider), Ok(Some(session)), Ok(scope)) = (
+        let until = instant_at(record.deadline_at.saturating_sub(RELAY_MARGIN_MS));
+        loop {
+            if let Some(kept) = self.ask_late_results(reference, record).await {
+                return kept;
+            }
+            let next = tokio::time::Instant::now() + ASK_LATE_AGAIN;
+            if next >= until {
+                return false;
+            }
+            tokio::time::sleep_until(next).await;
+        }
+    }
+
+    async fn ask_late_results(&self, reference: &str, record: &ToolCallRecord) -> Option<bool> {
+        let session = self.runner.session(reference).ok()?;
+        let (Some(provider), Some(session), Ok(scope)) = (
             self.runner.plan_provider(),
-            self.runner.session(reference),
+            session,
             serde_json::from_str::<SessionScope>(&record.scope),
         ) else {
-            return false;
+            return Some(false);
         };
         // A routed tool uses its owning selection's preset and parameters, but the
         // catalog request goes to the provider that actually received the call.

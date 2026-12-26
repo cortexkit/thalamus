@@ -14,6 +14,8 @@ type Answer = Result<Value, Refusal>;
 type Flights = Arc<Mutex<BTreeMap<Key, Arc<Flight>>>>;
 type Pulls = Arc<Mutex<BTreeMap<Key, Pull>>>;
 pub(super) const MAX_PULLS: usize = 4;
+/// Ten minutes of looks, one each pull interval, while the computer is awake.
+const MAX_MISSED: u32 = 120;
 
 pub(in crate::runner) struct Tasks {
     pub(super) runner: Weak<Runner>,
@@ -39,6 +41,8 @@ pub(super) struct FlightGuard {
 struct Pull {
     next_ms: u64,
     running: bool,
+    /// How many looks at the feed failed once the command's time was over.
+    missed: u32,
 }
 
 pub(super) struct PullGuard {
@@ -98,6 +102,17 @@ impl Tasks {
         (flight, guard)
     }
 
+    /// Note that a look at the feed failed after the command's time was over, and answer
+    /// whether that has happened often enough to give up.
+    pub(super) fn missed(&self, session: &str, call_key: &str) -> bool {
+        let mut pulls = self.pulls.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(pull) = pulls.get_mut(&(session.into(), call_key.into())) else {
+            return true;
+        };
+        pull.missed += 1;
+        pull.missed >= MAX_MISSED
+    }
+
     pub(super) fn pull(
         &self,
         session: &str,
@@ -114,11 +129,13 @@ impl Tasks {
             return None;
         }
         let permit = self.slots.clone().try_acquire_owned().ok()?;
+        let missed = pulls.get(&key).map_or(0, |pull| pull.missed);
         pulls.insert(
             key.clone(),
             Pull {
                 next_ms: now.saturating_add(interval),
                 running: true,
+                missed,
             },
         );
         Some(PullGuard {
@@ -214,6 +231,22 @@ impl Drop for PullGuard {
             }
         } else {
             pulls.remove(&self.key);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_feed_that_stays_unreadable_ends_a_command_after_ten_minutes_of_looks() {
+        let tasks = Tasks::new(Weak::new(), 0);
+        for look in 1..=MAX_MISSED {
+            let at = u64::from(look) * 5_000;
+            let guard = tasks.pull("session", "command", at, 5_000).unwrap();
+            assert_eq!(tasks.missed("session", "command"), look == MAX_MISSED);
+            drop(guard);
         }
     }
 }

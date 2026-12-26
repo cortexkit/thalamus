@@ -183,3 +183,57 @@ async fn a_command_whose_hour_passed_in_a_sleep_still_takes_the_result_in_the_fe
         assert_eq!(ended["latest"]["state"], state, "{ended}");
     }
 }
+
+/// The provider is only just coming back when the computer wakes. A look that couldn't be made
+/// doesn't say that no result arrived.
+#[tokio::test(start_paused = true)]
+async fn a_command_is_not_given_up_while_its_feed_cannot_be_read() {
+    use crate::runner::user_commands::Invocation;
+    let f = fixture();
+    describe(&f, "magic-context", &["late_results", "late_results.ack"]);
+    admit(&f, plan(&["magic-context"])).await.unwrap();
+    let reference = owner().session_ref().unwrap();
+    let now = f.runner.now();
+    let accepted = json!({"state":"accepted", "text":"working"});
+    let record: Invocation = serde_json::from_value(json!({
+        "invocation_id":"slept", "call_key":"uc_slept", "provider":"magic-context",
+        "first":accepted, "latest":accepted, "forwarded":true, "progress":[], "seen":[],
+        "started_ms":now, "next_pull_ms":now, "terminal_ms":null
+    }))
+    .unwrap();
+    let store = &f.runner.store;
+    store
+        .write(&reference, |tx| tx.put_user_command(&record))
+        .unwrap();
+    f.provider.late.lock().unwrap().push(
+        json!({"kind":"result", "event_id":"finished", "call_key":"uc_slept",
+        "custodian":format!("reserved:{}", crate::MODULE_ID),
+        "result":{"state":"done", "text":"the finished result"}}),
+    );
+    let away = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let gates = &f.provider.pull_gates;
+    gates
+        .lock()
+        .unwrap()
+        .insert("magic-context".into(), away.clone());
+    let look = async || {
+        f.clock
+            .fetch_add(2 * 60 * 60 * 1000, std::sync::atomic::Ordering::SeqCst);
+        let session = f.runner.session(&reference).unwrap().unwrap();
+        f.runner
+            .poll_user_commands(&reference, &session)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        let record: Option<Invocation> = store
+            .snapshot(&reference, |tx| tx.user_command_key("uc_slept"))
+            .unwrap();
+        serde_json::to_value(record.unwrap()).unwrap()
+    };
+    let waiting = look().await;
+    assert_eq!(waiting["latest"]["state"], "accepted", "{waiting}");
+    assert_eq!(waiting["terminal_ms"], Value::Null, "{waiting}");
+    away.add_permits(100);
+    let ended = look().await;
+    assert_eq!(ended["latest"]["state"], "done", "{ended}");
+}

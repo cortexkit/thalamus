@@ -201,6 +201,8 @@ pub struct HeadTools {
     incarnation: String,
     /// Keyed calls this instance waits on, by session reference and call key.
     keyed: durable::Keyed,
+    /// The calls whose cancel came before them.
+    cancelled_unseen: durable::CancelledUnseen,
     /// The module this process runs as, which carries its calls to their providers: the
     /// custodian a provider names on their late results.
     carrier: &'static str,
@@ -233,6 +235,7 @@ impl HeadTools {
             running: Arc::default(),
             incarnation: uuid::Uuid::new_v4().to_string(),
             keyed: Arc::default(),
+            cancelled_unseen: Default::default(),
             carrier: crate::MODULE_ID,
             calling: Arc::default(),
             unnamed: Arc::default(),
@@ -281,6 +284,11 @@ impl HeadTools {
     /// comes later still: it finds the claim and marks it cancelled, and the lane looks at
     /// that mark as it hands the call to its provider. A call that the host cancelled before
     /// its request arrived is claimed after the stop was stored, and finds it here.
+    ///
+    /// A host whose call gets no answer, because its provider or this module is away, ends the
+    /// turn at once and sends the cancel, while its plugin may still repeat the call. The cancel
+    /// then finds no call, and by the time of the repeat the turn's run has ended. So such a
+    /// cancel is remembered ([`durable::CancelledUnseen`]).
     fn stopped_before_sent(&self, reference: &str) -> Option<Value> {
         self.interrupt_tool_answer(reference).or_else(|| {
             self.runner

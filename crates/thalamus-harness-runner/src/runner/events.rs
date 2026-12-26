@@ -83,11 +83,16 @@ pub(super) fn not_delivered(
     changed_runs: &mut BTreeSet<String>,
 ) {
     mark_not_delivered(send, reason);
-    let Some(run) = runs.iter_mut().find(|run| {
-        run.run_id == send.run_id && run.send_id == send.send_id && run.state == "pending"
-    }) else {
+    let Some(run) = runs.iter_mut().find(|run| starts(run, send)) else {
         return;
     };
+    if run.cancel_requested {
+        run.state = cortexkit_role_llm_runner::run::states::CANCELLED.to_owned();
+        run.ended_at = Some(now);
+        changed_runs.insert(run.run_id.clone());
+        events.push(json!({"event": "run_ended", "run_id": run.run_id, "state": run.state}));
+        return;
+    }
     let class = if reason == cortexkit_role_llm_runner::send::REASON_HOST_UNAVAILABLE {
         cortexkit_role_llm_runner::errors::run_error_classes::HOST_UNAVAILABLE
     } else {
@@ -107,6 +112,18 @@ pub(super) fn not_delivered(
     run.ended_at = Some(now);
     changed_runs.insert(run.run_id.clone());
     events.push(json!({"event": "run_ended", "run_id": run.run_id, "state": run.state}));
+}
+
+/// Whether `run` is the one that `send` starts, and hasn't begun.
+fn starts(run: &RunRecord, send: &SendRecord) -> bool {
+    run.run_id == send.run_id && run.send_id == send.send_id && run.state == "pending"
+}
+
+/// Whether a caller has stopped the turn that `send` starts. Its host provably never took the
+/// message, so it isn't handed over a second time: it ends with [`not_delivered`].
+pub(super) fn stopped_before_start(send: &SendRecord, runs: &[RunRecord]) -> bool {
+    runs.iter()
+        .any(|run| starts(run, send) && run.cancel_requested)
 }
 
 pub(super) fn mark_not_delivered(send: &mut SendRecord, reason: &str) {
@@ -2428,12 +2445,9 @@ impl Runner {
                 if permanent_refusal.is_none()
                     && session.ended_reason.is_none()
                     && send.delivered.is_none()
-                    && runs.iter().any(|run| {
-                        run.run_id == send.run_id
-                            && run.send_id == send.send_id
-                            && run.state == "pending"
-                    })
+                    && runs.iter().any(|run| starts(run, send))
                 {
+                    let stopped = stopped_before_start(send, &runs);
                     // An earlier input held this one back. It is handed over again once that
                     // input's outcome is known. When nobody tells it (the input names nothing
                     // that can be read, or an earlier version recorded this receipt without a
@@ -2442,7 +2456,8 @@ impl Runner {
                     let held_back = proof.cause
                         == thalamus_harness::ledger::not_forwarded_causes::BLOCKED
                         && (proof.blocked_by.is_none() || !receipt.blocker_resolved);
-                    if held_back && now < receipt.updated_at.0.saturating_add(HELD_BACK_RETRY_MS) {
+                    let waits = now < receipt.updated_at.0.saturating_add(HELD_BACK_RETRY_MS);
+                    if held_back && waits && !stopped {
                         continue;
                     }
                     // A full holder says nothing about this prompt or its host, so it
@@ -2451,7 +2466,7 @@ impl Runner {
                     let full =
                         proof.cause == thalamus_harness::ledger::not_forwarded_causes::HOLDER_FULL;
                     holder_full |= full;
-                    if full || held_back || !send.redelivered {
+                    if !stopped && (full || held_back || !send.redelivered) {
                         let earlier =
                             super::send::hand_over_again(send, receipt.request.text.clone());
                         send.redelivered |= !full && !held_back;
@@ -2460,7 +2475,11 @@ impl Runner {
                         not_delivered(
                             send,
                             &mut runs,
-                            cortexkit_role_llm_runner::send::REASON_HANDOVER_FAILED,
+                            if stopped {
+                                cortexkit_role_llm_runner::send::REASON_WITHDRAWN
+                            } else {
+                                cortexkit_role_llm_runner::send::REASON_HANDOVER_FAILED
+                            },
                             Some(&proof.cause),
                             now,
                             &mut events,
@@ -2488,12 +2507,22 @@ impl Runner {
                 }
             ) && session.ended_reason.is_none()
                 && send.delivered.is_none()
-                && runs.iter().any(|run| {
-                    run.run_id == send.run_id
-                        && run.send_id == send.send_id
-                        && run.state == "pending"
-                })
+                && runs.iter().any(|run| starts(run, send))
             {
+                if stopped_before_start(send, &runs) {
+                    not_delivered(
+                        send,
+                        &mut runs,
+                        cortexkit_role_llm_runner::send::REASON_WITHDRAWN,
+                        None,
+                        now,
+                        &mut events,
+                        &mut changed_runs,
+                    );
+                    retire.push(send.delivery_id.clone());
+                    changed_sends.push(index);
+                    continue;
+                }
                 let earlier = super::send::hand_over_again(send, receipt.request.text.clone());
                 moved_uploads.push((earlier, send.delivery_id.clone()));
                 if !changed_sends.contains(&index) {
@@ -3566,6 +3595,9 @@ impl Runner {
                 .iter_mut()
                 .filter(|run| run.state == "error" && host_failed.contains(&run.run_id))
             {
+                if super::service_tier::name_refusal(run) {
+                    continue;
+                }
                 // Somebody who saved a key has nothing to sign in to again.
                 if let Some(error) = run.error.as_mut() {
                     if crate::routing::refuses_credential(error)

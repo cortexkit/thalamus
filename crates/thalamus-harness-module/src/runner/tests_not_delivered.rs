@@ -1065,3 +1065,61 @@ async fn retiring_a_delivery_happens_in_the_sends_own_write() {
         ReceiptState::Accepted
     );
 }
+
+/// Hand `text` over to a host that proves it never took it, with the send waiting for its next
+/// hand-over.
+async fn proven_untaken(f: &Fixture, text: &str, id: &str) -> SendRecord {
+    use thalamus_harness::ledger::{not_forwarded_causes as causes, NotForwarded};
+    *f.host.not_forwarded.lock().unwrap() = Some(NotForwarded {
+        cause: causes::BLOCKED.into(),
+        blocked_by: None,
+    });
+    send_and_wait_for_handover(f, send(text, id)).await;
+    let waiting = stored_send(f, id);
+    let receipt = receipt_of(f, &waiting.delivery_id).unwrap();
+    assert!(matches!(receipt.state, ReceiptState::NotSent { .. }));
+    assert_eq!(status(f, id).await["state"], "pending");
+    *f.host.not_forwarded.lock().unwrap() = None;
+    waiting
+}
+
+/// The person stopped the turn while its message was on the way, and the host never took it.
+/// Handing it over again would run the turn they stopped.
+#[tokio::test]
+async fn a_stopped_message_that_its_host_never_took_is_not_handed_over_again() {
+    let mut f = fixture();
+    let waiting = proven_untaken(&f, "stopped on the way", "stopped").await;
+    f.runner
+        .store
+        .write(&key(), |tx| {
+            let mut run: crate::runner::RunRecord = tx.run(&waiting.run_id)?.unwrap();
+            run.cancel_requested = true;
+            tx.put_run(&waiting.run_id, &run)
+        })
+        .unwrap();
+    f.observe(&key()).await;
+    let answer = status(&f, "stopped").await;
+    assert_eq!(answer["state"], "not_delivered", "{answer}");
+    assert_eq!(answer["reason"], "withdrawn", "{answer}");
+    let result = call(&f, "run.result", json!({"run_id": waiting.run_id})).await;
+    assert_eq!(result["state"], "cancelled", "{result}");
+    holds_through_restarts(&mut f, "stopped", "stopped on the way", 0, &answer).await;
+}
+
+/// Taking back a message that waits for its second hand-over takes it back.
+#[tokio::test]
+async fn a_message_that_its_host_never_took_can_be_taken_back() {
+    let f = fixture();
+    let waiting = proven_untaken(&f, "take me back", "taken-back").await;
+    let answer = call(
+        &f,
+        "session.retract",
+        json!({"submission_id": waiting.send_id}),
+    )
+    .await;
+    assert_eq!(answer, "retracted");
+    for _ in 0..3 {
+        f.observe(&key()).await;
+    }
+    assert_eq!(received(&f, "take me back"), 0);
+}

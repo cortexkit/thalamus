@@ -7,7 +7,11 @@ use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 
 pub(crate) const RESUME_AFTER_RESTART: bool = true;
+/// For how long after its cut an answer still goes on by itself. In a chat that a person talks
+/// to, that covers a computer that was shut down over a weekend or a holiday. A job that some
+/// module started waits an hour: whoever wanted its answer has long given up after that.
 const MAX_PAUSE_MS: u64 = 60 * 60 * 1_000;
+const MAX_CHAT_PAUSE_MS: u64 = 14 * 24 * MAX_PAUSE_MS;
 const MAX_CUTS: u8 = 3;
 pub(super) const REASON: &str = "restart";
 pub(super) const LOOP: &str = "restart_loop";
@@ -218,11 +222,22 @@ impl Restart {
         !self.is_spend() && self.cuts >= MAX_CUTS
     }
 
-    pub fn expired(&self, now: u64) -> bool {
+    /// Whether the cut answer has waited too long, `in_chat` or in a module's job.
+    pub fn expired(&self, now: u64, in_chat: bool) -> bool {
+        let limit = if in_chat {
+            MAX_CHAT_PAUSE_MS
+        } else {
+            MAX_PAUSE_MS
+        };
         !self.is_spend()
             && self
                 .since_ms
-                .is_some_and(|since| now.saturating_sub(since) >= MAX_PAUSE_MS)
+                .is_some_and(|since| now.saturating_sub(since) >= limit)
+    }
+
+    /// The id of the resume prompt chosen for this cut, once one was offered.
+    pub(super) fn trigger(&self) -> Option<&str> {
+        self.trigger.as_deref()
     }
 
     /// The id of the resume prompt chosen for this cut, once one was offered.
@@ -520,8 +535,10 @@ impl Runner {
                 let Some(restart) = run.restart.as_ref().filter(|r| r.awaits_restart()) else {
                     continue;
                 };
-                if let Some(reason) =
-                    permanent_host_failure.or_else(|| restart.expired(now).then_some(EXPIRED))
+                let session = tx.session::<SessionRecord>()?;
+                let in_chat = session.is_some_and(|session| session.head_scope);
+                if let Some(reason) = permanent_host_failure
+                    .or_else(|| restart.expired(now, in_chat).then_some(EXPIRED))
                 {
                     run = tx.run(&run.run_id)?.ok_or(rusqlite::Error::InvalidQuery)?;
                     end(tx, &mut run, now, "interrupted", Some(reason))?;
@@ -1625,6 +1642,37 @@ mod tests {
         assert_eq!(status["reason"], "restart_expired");
     }
 
+    /// The computer was shut down in the evening while a Fonso wrote, and starts on Monday.
+    #[tokio::test]
+    async fn a_cut_answer_of_a_persons_chat_waits_for_two_weeks() {
+        let f = fixture();
+        let (binding, reference, run) = started(&f).await;
+        f.runner
+            .store
+            .write(&reference, |tx| {
+                let mut session: SessionRecord = tx.session()?.unwrap();
+                session.head_scope = true;
+                tx.put_session(&session, 0)
+            })
+            .unwrap();
+        let first = f.runner.now();
+        f.runner.shutdown().await.unwrap();
+        for (waited, goes_on) in [
+            (MAX_PAUSE_MS, true),
+            (MAX_CHAT_PAUSE_MS - 1, true),
+            (MAX_CHAT_PAUSE_MS, false),
+        ] {
+            f.clock.store(first + waited, Ordering::SeqCst);
+            let waits = f.runner.settle_restart_wait(&reference, None).unwrap();
+            assert_eq!(waits, goes_on, "after {waited} ms");
+        }
+        let status = f
+            .call(&binding, "run.status", json!({"run_id": run}))
+            .await
+            .unwrap();
+        assert_eq!(status["reason"], "restart_expired", "{status}");
+    }
+
     /// A new tool call for a session whose run a restart cut, written while the run waits
     /// to take its step again, is never recorded, so it is never sent: the seal let the
     /// run resume because no call of the cut step had reached its provider. A call of a
@@ -2051,11 +2099,11 @@ mod tests {
             json!(read.awaits()),
             json!({"party":"runner", "reason":"restart", "since_ms":17})
         );
-        assert!(!read.expired(3_600_016));
-        assert!(read.expired(3_600_017));
+        assert!(!read.expired(3_600_016, false));
+        assert!(read.expired(3_600_017, false));
         read.resumed();
         assert!(read.awaits().is_none());
-        assert!(!read.expired(u64::MAX));
+        assert!(!read.expired(u64::MAX, false));
     }
 
     #[test]

@@ -410,6 +410,7 @@ impl Runner {
         // for the provider reads it and stores each entry; the pull asks it for a read
         // that starts now, waits for that read (at most one pull interval), and then
         // takes the command's own entries.
+        let mut looked = true;
         if let (Some(plans), Some(scope)) = (self.plans.clone(), route.scope.clone()) {
             let source = crate::native_tools::RouteSource::opening(
                 plans,
@@ -418,7 +419,7 @@ impl Runner {
                 Some(&route.bind),
                 scope,
             );
-            crate::native_tools::read_late_once(
+            looked = crate::native_tools::read_late_once(
                 &self.ledger,
                 &record.provider,
                 Arc::new(source),
@@ -429,9 +430,8 @@ impl Runner {
         let stored: Vec<Value> = self
             .ledger
             .lock()
-            .ok()
-            .and_then(|ledger| ledger.late_entries(&record.provider, &record.call_key).ok())
-            .unwrap_or_default()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .late_entries(&record.provider, &record.call_key)?
             .iter()
             .filter_map(|entry| serde_json::from_str(entry).ok())
             .collect();
@@ -456,8 +456,12 @@ impl Runner {
         latest.apply_late(&stored, received);
         // Runner CONTRACT §9.10: stop pulling after an hour and say no result arrived. It does
         // not establish failure. The hour can pass in a sleep, with the result in the feed since
-        // before it, so a pull that began after the hour comes first.
-        if latest.active() && began.saturating_sub(latest.started_ms) >= HOUR_MS {
+        // before it, so a pull that began after the hour comes first. One that couldn't read
+        // the feed doesn't count, up to a limit: the provider may just be coming back.
+        if latest.active()
+            && began.saturating_sub(latest.started_ms) >= HOUR_MS
+            && (looked || self.command_tasks.missed(session_ref, key))
+        {
             latest.cutoff(received);
         }
         if latest != before {

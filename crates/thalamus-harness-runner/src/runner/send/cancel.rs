@@ -70,7 +70,13 @@ impl Runner {
             // An adapter may already be preparing the handoff. Retire the delivery
             // in the same commit as the retraction so it cannot be admitted later.
             let retired = match tx.delivery_receipt(&send.delivery_id)? {
-                Some(receipt) if receipt.state != ReceiptState::Accepted => {
+                // A message that its host provably never took waits to be offered again.
+                Some(receipt)
+                    if receipt.state != ReceiptState::Accepted
+                        && !(starts_run
+                            && matches!(receipt.state, ReceiptState::NotSent { .. })
+                            && receipt.not_forwarded.is_some()) =>
+                {
                     return Ok(None);
                 }
                 Some(_) => tx.retire_unhanded(&ledger, &send.delivery_id, now)?,

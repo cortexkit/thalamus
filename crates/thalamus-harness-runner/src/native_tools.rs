@@ -1271,24 +1271,23 @@ pub(crate) async fn probe_plan_catalog(
 
 /// A session-scoped catalog probe for the provider of an inherited call. Unlike
 /// `role.describe`, this checks whether the catalog opts that session into late results.
+/// `None` when the provider couldn't be asked.
 pub(crate) async fn catalog_has_late_results(
     provider: &Arc<dyn Provider>,
     module: &str,
     bind: &subc_protocol::BindIdentity,
     scope: &crate::management::SessionScope,
     request: CatalogRequest,
-) -> bool {
-    tokio::time::timeout(
+) -> Option<bool> {
+    let catalog = tokio::time::timeout(
         Duration::from_millis(DISCOVERY_MS),
         fetch_catalog_inner::<CatalogAnswer>(provider, module, bind, scope, request, true),
     )
     .await
-    .is_ok_and(|answer| {
-        answer.is_ok_and(|catalog| {
-            catalog
-                .declares(cortexkit_role_tool_provider::catalog::session_capabilities::LATE_RESULTS)
-        })
-    })
+    .ok()?
+    .ok()?;
+    use cortexkit_role_tool_provider::catalog::session_capabilities::LATE_RESULTS;
+    Some(catalog.declares(LATE_RESULTS))
 }
 
 /// Whether a lane's call routes to `module_id` opt into `reply_custody` (tool-provider
@@ -2276,13 +2275,14 @@ pub(crate) fn keep_late_source(
 
 /// Have `provider`'s late-results feed read in a read that starts after this call, through
 /// `source` if no other route serves, and wait until that read finished or `limit`
-/// passed. Callers asking before that read starts share it.
+/// passed. Callers asking before that read starts share it. `false` when it brought nothing
+/// because the feed couldn't be read, or not to its end.
 pub async fn read_late_once(
     ledger: &SharedLedger,
     provider: &str,
     source: Arc<dyn LateSource>,
     limit: Duration,
-) {
+) -> bool {
     let feed = late_feed(ledger, provider);
     let mut finished = feed.finished.subscribe();
     let (_lent, target) = {
@@ -2292,6 +2292,8 @@ pub async fn read_late_once(
         (lent, state.started + 1)
     };
     let _ = tokio::time::timeout(limit, finished.wait_for(|read| *read >= target)).await;
+    let read_through = *feed.committed.borrow() >= target;
+    read_through
 }
 
 /// Read after a bus wake, sharing the feed's serialized intake and durable cursor with
@@ -2922,6 +2924,10 @@ impl LateFeed {
                     Err(error)
                 }
             };
+            let more = matches!(&read, Ok(page) if page.more);
+            if read.is_ok() && !more {
+                self.committed.send_replace(self.state().started);
+            }
             self.finished.send_modify(|read| *read += 1);
             let pause = {
                 let mut state = self.state();
@@ -2939,10 +2945,6 @@ impl LateFeed {
                 state.pace = (pause * 2).min(LATE_SLOW);
                 pause
             };
-            let more = matches!(&read, Ok(page) if page.more);
-            if read.is_ok() && !more {
-                self.committed.send_replace(self.state().started);
-            }
             after = (!more).then(|| (tokio::time::Instant::now(), pause));
         }
     }

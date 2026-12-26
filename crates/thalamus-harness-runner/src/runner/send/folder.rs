@@ -40,7 +40,7 @@ async fn is_gone(folder: &str, look: FolderLook) -> bool {
 }
 
 impl Runner {
-    #[cfg(any(test, feature = "test-seams"))]
+    #[cfg(any(test, feature = "test-seams", feature = "test-support"))]
     pub fn look_for_folders(&self, look: fn(&str) -> bool) {
         *self.folder_look.write().unwrap() = look;
     }
