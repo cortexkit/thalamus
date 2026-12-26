@@ -3809,8 +3809,6 @@ impl Drop for Relay {
 /// away nor routing's own word on it, and sending it again now would meet the same
 /// answer.
 mod parked_for {
-    /// Routing answered, but its answer couldn't be read.
-    pub(super) const UNREADABLE_ANSWER: &str = "unreadable_answer";
     /// The row itself couldn't be read back from the outbox, so it was never sent.
     pub(super) const UNREADABLE_ROW: &str = "unreadable_row";
     /// Prefixes the daemon's code when the daemon refused it for a reason no wait
@@ -3829,6 +3827,8 @@ enum Sent {
     /// (`timeout`). Also when routing itself says that it can't take the observation yet, as
     /// it does in its first seconds.
     Away(String),
+    /// There is no usable acknowledgement; try again without holding up other rows.
+    NoAcknowledgement,
     /// Sending it again would meet the same answer: why, as its row is parked under.
     Park(String),
 }
@@ -3836,9 +3836,10 @@ enum Sent {
 impl Sent {
     fn of(result: Result<Result<Value, CallFailure>, tokio::time::error::Elapsed>) -> Self {
         match result {
-            Ok(Ok(answer)) => Self::Delivered {
+            Ok(Ok(answer)) if answer["observation"].is_object() => Self::Delivered {
                 duplicate: answer["observation"]["duplicate"] == true,
             },
+            Ok(Ok(_)) | Ok(Err(CallFailure::Unreadable)) => Self::NoAcknowledgement,
             Ok(Err(CallFailure::Refused(refusal))) => match refusal["code"].as_str() {
                 Some(code)
                     if code == NOT_READY
@@ -3866,9 +3867,6 @@ impl Sent {
                 Self::Away("unreachable".to_owned())
             }
             Ok(Err(CallFailure::ScopeUnavailable)) => Self::Away("scope_unavailable".to_owned()),
-            Ok(Err(CallFailure::Unreadable)) => {
-                Self::Park(parked_for::UNREADABLE_ANSWER.to_owned())
-            }
             Err(_) => Self::Away("timeout".to_owned()),
         }
     }
@@ -3918,9 +3916,15 @@ async fn send_observations(
         let row = match outbox.storage(|outbox| outbox.next()).await {
             Ok(Next::Send(row)) => row,
             Ok(Next::Done) => return,
-            Ok(Next::Wait) => {
+            Ok(Next::Wait(retry)) => {
                 tokio::select! {
                     () = outbox.stored() => continue,
+                    () = async {
+                        match retry {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    } => continue,
                     () = drain_deadline(&mut stopping) => return,
                 }
             }
@@ -3939,6 +3943,23 @@ async fn send_observations(
             return;
         }
         let observation = &row.observation;
+        if row.reply_retry_expired(outbox.now_ms()) {
+            let expired = row.clone();
+            match outbox.storage(move |outbox| outbox.remove(&expired)).await {
+                Ok(()) => {
+                    tracing::warn!(target: "routing", event_id = %observation.event_id, kind = %observation.kind,
+                        "account observation lost after a day without a usable acknowledgement");
+                }
+                Err(error) => {
+                    tracing::warn!(target: "routing", event_id = %observation.event_id, %error,
+                        "could not remove an expired account observation; trying again");
+                    if !pause(&mut backoff, &mut stopping).await {
+                        return;
+                    }
+                }
+            }
+            continue;
+        }
         if row.unreadable {
             // Sent as it reads back it would be some other observation, or none: it is
             // kept as stored instead.
@@ -4116,6 +4137,21 @@ async fn send_observations(
                 outbox
                     .storage(move |outbox| outbox.remove(&settle_row))
                     .await
+            }
+            Sent::NoAcknowledgement => {
+                if let Err(error) = outbox
+                    .storage(move |outbox| outbox.defer_reply(&settle_row))
+                    .await
+                {
+                    tracing::warn!(target: "routing", event_id = %observation.event_id, %error,
+                        "could not schedule an account observation's next try; trying again");
+                    if !pause(&mut backoff, &mut stopping).await {
+                        return;
+                    }
+                } else {
+                    counters.parked.fetch_add(1, Ordering::Relaxed);
+                }
+                continue;
             }
             Sent::Park(reason) => {
                 counters.parked.fetch_add(1, Ordering::Relaxed);

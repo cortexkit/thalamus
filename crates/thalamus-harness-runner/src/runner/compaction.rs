@@ -3229,7 +3229,7 @@ impl Runner {
         };
         if !compaction
             .sessions
-            .media_ride_ready(session_ref, &facts)
+            .may_ride_for_media(session_ref, &facts)
             .map_err(unavailable)?
         {
             return Ok(None);

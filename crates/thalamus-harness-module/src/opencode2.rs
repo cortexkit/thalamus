@@ -1009,7 +1009,7 @@ pub struct Opencode2Host {
     listed_digest: Mutex<Option<[u8; 32]>>,
     /// The configured executable and the version it reported, asked for while no server
     /// ran to say its own ([`Self::serving_version`]).
-    probed: Mutex<Option<(PathBuf, String)>>,
+    probed: Mutex<Option<(program::Executable, String)>>,
     /// The runner, for the files a delivery's send attached.
     runner: OnceLock<std::sync::Weak<crate::runner::Runner>>,
     /// Per session, the turns OpenCode failed or interrupted itself, oldest first. OpenCode

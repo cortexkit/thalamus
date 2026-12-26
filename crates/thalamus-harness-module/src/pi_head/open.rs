@@ -736,6 +736,10 @@ impl Endpoint {
             );
         }
         if let Err(reason) = &result {
+            if path == shim_v4::PI_ROUTING {
+                // A billing report that reached neither store must not get a success reply.
+                return (StatusCode::SERVICE_UNAVAILABLE, json!({"error":reason}));
+            }
             // The extension retries some refusals silently, so the module names each one.
             tracing::warn!(target: "pi_head", %session, %path, %reason, "Pi head request refused");
         }
@@ -798,7 +802,7 @@ impl Endpoint {
                         .pi_fork_routing(reference, fork_session, &value)
                         .await);
                 }
-                return Ok(self.runner.route_account_reply(reference, &value).await);
+                return self.runner.try_route_account_reply(reference, &value).await;
             }
             shim_v4::PI_FORK_TAKE => return Ok(self.runner.pi_fork_take(reference, &value).await),
             shim_v4::PI_FORK_ANSWER => return Ok(self.runner.pi_fork_answer(reference, &value)),

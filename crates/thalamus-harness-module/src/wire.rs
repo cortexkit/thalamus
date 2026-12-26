@@ -806,9 +806,7 @@ pub(crate) fn open_runner(
             let folder = root.join("opencode-sessions");
             format!("the folder {} can't be used: {error}", folder.display())
         })?;
-    // The payer store Astrocyte reads who paid for each request from. One that can't open
-    // costs only the payer rows: every session is served as before, and its calls are
-    // recorded without their payer.
+    // The separate payer store can come up after the runner has started serving chats.
     let declare = config
         .settings
         .payer
@@ -816,20 +814,11 @@ pub(crate) fn open_runner(
         .iter()
         .map(|host| host.feed())
         .collect();
-    match crate::payer::Payer::open_declaring(
+    runner.start_payer(
         root,
         Some(routes.management_transport("astrocyte")),
         declare,
-    ) {
-        Ok(payer) => {
-            if let Err(error) = runner.enable_payer(payer) {
-                tracing::error!(target: "payer", %error, "the payer store didn't start; requests go without payer rows");
-            }
-        }
-        Err(error) => {
-            tracing::error!(target: "payer", %error, "the payer store didn't open; requests go without payer rows");
-        }
-    }
+    );
     open_compaction(
         &runner,
         store,

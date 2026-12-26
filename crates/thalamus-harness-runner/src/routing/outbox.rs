@@ -28,6 +28,10 @@ use std::{
 /// the start and each time the count passes another multiple of it while it grows.
 /// Nothing is dropped to keep it under this.
 pub(super) const WARN_ROWS: u64 = 10_000;
+const REPLY_RETRY_PREFIX: &str = "unreadable_answer_retry:";
+const REPLY_RETRY_FIRST: u64 = 60_000;
+const REPLY_RETRY_MAX: u64 = 60 * REPLY_RETRY_FIRST;
+const REPLY_RETRY_LIFETIME: u64 = 24 * REPLY_RETRY_MAX;
 
 /// Hears the outbox's parked rows for the module's health: a reason naming how many
 /// rows are parked and the event id of the oldest, or `None` once none is.
@@ -47,6 +51,51 @@ pub(super) struct Row {
     pub stored_at_ms: u64,
     /// Resolved from the run record when the sender takes the row, not persisted in the outbox.
     pub scope: Option<Arc<SessionScope>>,
+}
+
+impl Row {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        let event_id = text(row, 1)?;
+        let module = text(row, 2)?;
+        let kind = text(row, 3)?;
+        // A row that doesn't read back the way the relay stored it is never sent.
+        let params = match row.get_ref(4)? {
+            ValueRef::Text(json) => serde_json::from_slice::<Value>(json).ok(),
+            _ => None,
+        };
+        let unreadable =
+            event_id.is_none() || module.is_none() || kind.is_none() || params.is_none();
+        Ok(Row {
+            seq: row.get(0)?,
+            observation: Queued {
+                event_id: event_id.unwrap_or_default(),
+                module: module.unwrap_or_default(),
+                kind: kind.unwrap_or_default(),
+                params: params.unwrap_or(Value::Null),
+                session: None,
+            },
+            parked: text(row, 5)?,
+            unreadable,
+            stored_at_ms: row.get::<_, i64>(6).unwrap_or(0).max(0) as u64,
+            scope: None,
+        })
+    }
+
+    fn reply_retry(&self) -> Option<(u64, u64, u64)> {
+        let value = self.parked.as_deref()?.strip_prefix(REPLY_RETRY_PREFIX)?;
+        let (due, rest) = value.split_once(':')?;
+        let (expires, delay) = rest.split_once(':')?;
+        Some((
+            due.parse().ok()?,
+            expires.parse().ok()?,
+            delay.parse().ok()?,
+        ))
+    }
+
+    pub(super) fn reply_retry_expired(&self, now: u64) -> bool {
+        self.reply_retry()
+            .is_some_and(|(_, expires, _)| now >= expires)
+    }
 }
 
 const STORED_RUN_SCOPE: &str =
@@ -115,7 +164,7 @@ pub(super) enum Next {
     /// parked.
     Send(Row),
     /// Nothing is left to send: wait until another observation is stored.
-    Wait,
+    Wait(Option<tokio::time::Instant>),
     /// A stop closed the outbox and nothing is left to send.
     Done,
 }
@@ -136,6 +185,8 @@ struct Pending {
     stream_ranges: Vec<RangeInclusive<i64>>,
     stream_range_open: bool,
     stream_mode: Option<bool>,
+    /// Next check for a delayed reply, or zero to read the schedule after opening.
+    reply_retry_at: Option<u64>,
 }
 
 pub(super) struct Outbox {
@@ -205,6 +256,7 @@ impl Outbox {
                 stream_ranges: Vec::new(),
                 stream_range_open: false,
                 stream_mode: None,
+                reply_retry_at: (parked > 0).then_some(0),
             }),
             held: AtomicU64::new(held),
             parked: AtomicU64::new(parked as u64),
@@ -355,44 +407,49 @@ impl Outbox {
     /// memory queue has run dry and the store holds more.
     pub(super) fn next(&self) -> Result<Next, Error> {
         let mut pending = self.lock();
-        if pending.rows.is_empty() && pending.spilled {
+        let delayed = if pending
+            .reply_retry_at
+            .is_some_and(|due| due <= self.now_ms())
+        {
+            let first = self.store.with_read(|connection| {
+                connection
+                    .query_row(
+                        "SELECT seq,event_id,module,kind,params,parked,stored_at_ms
+                     FROM harness_runner_routing_outbox WHERE parked GLOB ?1
+                     ORDER BY parked,seq LIMIT 1",
+                        [format!("{REPLY_RETRY_PREFIX}*")],
+                        Row::read,
+                    )
+                    .optional()
+            })?;
+            match first {
+                Some(row)
+                    if row
+                        .reply_retry()
+                        .is_some_and(|(due, _, _)| due > self.now_ms()) =>
+                {
+                    pending.reply_retry_at = row.reply_retry().map(|(due, _, _)| due);
+                    None
+                }
+                Some(row) => Some(row),
+                None => {
+                    pending.reply_retry_at = None;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if delayed.is_none() && pending.rows.is_empty() && pending.spilled {
             let after = pending.last_seq;
             let rows: Vec<Row> = self.store.with_read(|connection| {
                 connection
                     .prepare(
                         "SELECT seq,event_id,module,kind,params,parked,stored_at_ms FROM harness_runner_routing_outbox \
-                         WHERE seq>?1 ORDER BY seq LIMIT ?2",
+                         WHERE seq>?1 AND (parked IS NULL OR parked NOT GLOB ?3)
+                         ORDER BY seq LIMIT ?2",
                     )?
-                    .query_map(params![after, QUEUE_CAPACITY as i64], |row| {
-                        let event_id = text(row, 1)?;
-                        let module = text(row, 2)?;
-                        let kind = text(row, 3)?;
-                        // Only the relay writes these columns, the parameters always as
-                        // JSON. A row that reads back otherwise is kept and parked, never
-                        // sent as something it wasn't.
-                        let params = match row.get_ref(4)? {
-                            ValueRef::Text(json) => serde_json::from_slice::<Value>(json).ok(),
-                            _ => None,
-                        };
-                        let unreadable = event_id.is_none()
-                            || module.is_none()
-                            || kind.is_none()
-                            || params.is_none();
-                        Ok(Row {
-                            seq: row.get(0)?,
-                            observation: Queued {
-                                event_id: event_id.unwrap_or_default(),
-                                module: module.unwrap_or_default(),
-                                kind: kind.unwrap_or_default(),
-                                params: params.unwrap_or(Value::Null),
-                                session: None,
-                            },
-                            parked: text(row, 5)?,
-                            unreadable,
-                            stored_at_ms: row.get::<_, i64>(6).unwrap_or(0).max(0) as u64,
-                            scope: None,
-                        })
-                    })?
+                    .query_map(params![after, QUEUE_CAPACITY as i64, format!("{REPLY_RETRY_PREFIX}*")], Row::read)?
                     .collect()
             })?;
             pending.spilled = rows.len() == QUEUE_CAPACITY;
@@ -401,11 +458,14 @@ impl Outbox {
             }
             pending.rows.extend(rows);
         }
-        let Some(mut row) = pending.rows.front().cloned() else {
+        let Some(mut row) = delayed.or_else(|| pending.rows.front().cloned()) else {
             return Ok(if pending.closed {
                 Next::Done
             } else {
-                Next::Wait
+                Next::Wait(pending.reply_retry_at.map(|due| {
+                    self.clock.1
+                        + std::time::Duration::from_millis(due.saturating_sub(self.clock.0))
+                }))
             });
         };
         drop(pending);
@@ -447,6 +507,34 @@ impl Outbox {
     /// Set `row`, the one [`Outbox::next`] gave, aside: it stays in the store marked with
     /// `reason`, and sending moves on to the row after it. The next start sends it again.
     pub(super) fn park(&self, row: &Row, reason: &str) -> Result<(), Error> {
+        let marked = self.mark_parked(row, reason);
+        self.pop(row);
+        self.report_parked();
+        marked
+    }
+
+    /// Delay a row with an unusable reply, preserving its original event id and the
+    /// retry horizon even if the process restarts. Older builds still see a parked row.
+    pub(super) fn defer_reply(&self, row: &Row) -> Result<(), Error> {
+        let now = self.now_ms();
+        let (expires, delay) = row.reply_retry().map_or_else(
+            || (now + REPLY_RETRY_LIFETIME, REPLY_RETRY_FIRST),
+            |(_, expires, delay)| (expires, delay.saturating_mul(2).min(REPLY_RETRY_MAX)),
+        );
+        let due = (now + delay).min(expires);
+        // The fixed-width deadline lets SQLite pick the earliest retry without decoding rows.
+        let marker = format!("{REPLY_RETRY_PREFIX}{due:020}:{expires}:{delay}");
+        self.mark_parked(row, &marker)?;
+        {
+            let mut pending = self.lock();
+            pending.reply_retry_at = Some(pending.reply_retry_at.map_or(due, |old| old.min(due)));
+        }
+        self.pop(row);
+        self.report_parked();
+        Ok(())
+    }
+
+    fn mark_parked(&self, row: &Row, reason: &str) -> Result<(), Error> {
         let marked = self.store.with_conn_fenced(|tx| {
             let was_parked = tx
                 .query_row(
@@ -464,8 +552,6 @@ impl Outbox {
         if matches!(marked, Ok(true)) {
             self.parked.fetch_add(1, Ordering::Relaxed);
         }
-        self.pop(row);
-        self.report_parked();
         marked?;
         Ok(())
     }
@@ -480,7 +566,9 @@ impl Outbox {
         {
             pending.rows.pop_front();
         }
-        self.advanced.store(row.seq, Ordering::Release);
+        if row.reply_retry().is_none() {
+            self.advanced.fetch_max(row.seq, Ordering::Release);
+        }
         self.removed.notify_waiters();
     }
 
@@ -515,13 +603,15 @@ impl Outbox {
                 outbox.store.with_read(|connection| {
                     let mut query = connection.prepare_cached(
                         "SELECT EXISTS(SELECT 1 FROM harness_runner_routing_outbox \
-                         WHERE event_id >= ?1 AND event_id < ?2 AND seq > ?3)",
+                         WHERE event_id >= ?1 AND event_id < ?2 AND seq > ?3
+                           AND (parked IS NULL OR parked NOT GLOB ?4))",
                     )?;
                     let advanced = outbox.advanced.load(Ordering::Acquire);
                     for (start, end) in ranges.iter() {
-                        if query
-                            .query_row(params![start, end, advanced], |row| row.get::<_, bool>(0))?
-                        {
+                        if query.query_row(
+                            params![start, end, advanced, format!("{REPLY_RETRY_PREFIX}*")],
+                            |row| row.get::<_, bool>(0),
+                        )? {
                             return Ok(true);
                         }
                     }
@@ -560,9 +650,8 @@ impl Outbox {
             .map(|publisher| publisher.delivery_changes())
     }
 
-    /// When a row stored now was stored, for [`Self::stream_deadline`] alone. This clock falls
-    /// behind the wall clock by all the time the computer sleeps, so never compare it with a time
-    /// that anyone else wrote.
+    /// The outbox clock for stream and reply retry deadlines. It is not a clock for facts
+    /// from other modules.
     pub(super) fn now_ms(&self) -> u64 {
         // Anchor stored wall-clock timestamps to a monotonic clock so wall-clock
         // corrections cannot extend the unacknowledged-publish wait beyond 30 seconds.
@@ -625,10 +714,15 @@ impl Outbox {
         match parked {
             Ok((count, oldest)) => {
                 let (event_id, reason) = oldest.unwrap_or_default();
+                let reason = reason.as_deref().unwrap_or_default();
+                let reason = if reason.starts_with(REPLY_RETRY_PREFIX) {
+                    "unusable acknowledgement, retry scheduled"
+                } else {
+                    reason
+                };
                 sink(Some(format!(
-                    "{count} routing observations parked; first {} ({})",
-                    event_id.unwrap_or_default(),
-                    reason.unwrap_or_default()
+                    "{count} routing observations parked; first {} ({reason})",
+                    event_id.unwrap_or_default()
                 )))
             }
             Err(error) => {

@@ -630,6 +630,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_runs_a_turn_and_stores_it",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_turn_ended_run_references_match_session_read",
     # These also need the other OpenCode release in THALAMUS_OPENCODE2_COMPARE_BIN.
+    "thalamus-harness-module runner::tests_opencode2_real::binary_versions::real_opencode2_move_formats_follow_the_file_only_when_no_server_runs",
     "thalamus-harness-module runner::tests_opencode2_real::binary_versions::real_opencode2_omits_empty_signature_on_a_custom_anthropic_provider",
     "thalamus-harness-module runner::tests_opencode2_real::binary_versions::real_opencode2_reopens_on_the_other_binary_without_changing_request_bytes",
     "thalamus-harness-module runner::tests_opencode2_real::binary_versions::real_opencode2_responses_adds_only_status_to_a_replayed_tool_call",

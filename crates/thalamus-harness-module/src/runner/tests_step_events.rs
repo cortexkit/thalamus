@@ -954,6 +954,72 @@ fn native_of(f: &Fixture, key: &str) -> String {
         .0
 }
 
+#[tokio::test(start_paused = true)]
+async fn payer_recovers_and_exports_the_attempt_billed_while_it_was_closed() {
+    let f = fixture();
+    let publisher = publisher(&f);
+    let root = tempfile::tempdir().unwrap();
+    let blocked = root.path().join("payer");
+    std::fs::write(&blocked, "cannot open this as a directory").unwrap();
+    f.runner.start_payer(root.path(), None, Default::default());
+    assert!(f.runner.payer().is_none());
+
+    let (key, run) = active_run(&f).await;
+    let report = billing("during-outage", json!({"input":12,"output":3}), None);
+    let acknowledgement = f
+        .runner
+        .try_route_account_reply(&key, &json!({"op":"report","report":report}))
+        .await
+        .unwrap();
+    assert_eq!(acknowledgement, json!({"choice":null}));
+    let row = opencode2_step(
+        "m_paid",
+        2_000,
+        2_400,
+        "stop",
+        json!({"input":12,"output":3,"reasoning":0,"cache":{"read":0,"write":0}}),
+    );
+    store_row(
+        &f,
+        &publisher,
+        &key,
+        crate::runner::host::OPENCODE2,
+        (&run, "m_paid", &row),
+        None,
+    )
+    .await;
+    assert!(f.runner.payer().is_none());
+    std::fs::remove_file(blocked).unwrap();
+    let payer = tokio::time::timeout(std::time::Duration::from_secs(16), async {
+        loop {
+            if let Some(payer) = f.runner.payer() {
+                break payer;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("payer did not open on its first retry");
+    for _ in 0..2 {
+        let rows = payer_rows(&f, &payer);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["attempt_id"], "during-outage");
+        assert_eq!(rows[0]["session"], native_of(&f, &key));
+        assert_eq!(rows[0]["step_ref"], "m_paid");
+    }
+    let credential: String = payer
+        .store()
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT auth_selection FROM payer_record WHERE attempt_id='during-outage'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(credential, "cred-1");
+}
+
 /// A report with valid `cache`, matched to the step's row before the hint is built: the
 /// hint carries exactly that cache. Declare lists no host, so the facts are not held back
 /// for a declaration.

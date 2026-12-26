@@ -349,6 +349,16 @@ impl Payer {
     /// answers. Astrocyte learns whose work those rows are (the head's owner) only from the
     /// session's declaration, so it is declared whenever its head is known here.
     pub fn observe_fork(&self, fork: &crate::runner::fork::ForkRecord) {
+        if let Err(error) = self.try_observe_fork(fork) {
+            tracing::warn!(target: "payer", child = %fork.child, %error,
+                "a fork's session could not be declared in the payer store");
+        }
+    }
+
+    pub(crate) fn try_observe_fork(
+        &self,
+        fork: &crate::runner::fork::ForkRecord,
+    ) -> Result<(), crate::Error> {
         let rows_only = crate::runner::fork::billed_by_rows(&fork.child);
         let harness = if crate::runner::fork::pi::is_fork_session(&fork.child) {
             "pi"
@@ -363,7 +373,7 @@ impl Payer {
             .known(&fork.session_ref)
             .filter(|known| known.harness == harness)
         else {
-            return;
+            return Ok(());
         };
         let reference = fork.child.clone();
         let declare = {
@@ -383,29 +393,25 @@ impl Payer {
             (parent.declared || rows_only) && !known.done && !known.declared
         };
         if !declare {
-            return;
+            return Ok(());
         }
-        match store::declare(
+        store::declare(
             &self.store,
             harness,
             &fork.child,
             parent.owner.as_deref(),
             self.now(),
-        ) {
-            Ok(()) => {
-                if let Some(known) = self
-                    .sessions
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get_mut(&reference)
-                    .filter(|known| known.owner == parent.owner)
-                {
-                    known.declared = true;
-                }
-            }
-            Err(error) => tracing::warn!(target: "payer", child = %fork.child, %error,
-                "a fork's session could not be declared in the payer store"),
+        )?;
+        if let Some(known) = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(&reference)
+            .filter(|known| known.owner == parent.owner)
+        {
+            known.declared = true;
         }
+        Ok(())
     }
 
     /// What is known of the runner session `session_ref`.
@@ -449,14 +455,25 @@ impl Payer {
     /// the session record. A write that changes the record goes through [`Self::commit`]
     /// instead, because it can still be rolled back.
     pub fn observe(&self, session_ref: &str, record: &Value) {
+        if let Err(error) = self.try_observe(session_ref, record) {
+            tracing::warn!(target: "payer", session = %session_ref, %error,
+                "the session could not be declared in the payer store");
+        }
+    }
+
+    pub(crate) fn try_observe(
+        &self,
+        session_ref: &str,
+        record: &Value,
+    ) -> Result<(), crate::Error> {
         let Some(observed) = Observed::of(record) else {
-            return;
+            return Ok(());
         };
         observed.apply(
             session_ref,
             &mut self.sessions.lock().unwrap_or_else(|p| p.into_inner()),
         );
-        self.declare_known(session_ref);
+        self.try_declare_known(session_ref)
     }
 
     /// Lock the known sessions for a runner write about to commit, which changed
@@ -476,37 +493,38 @@ impl Payer {
     /// its next start. A failed declaration is logged and fails nothing: the session's
     /// calls are then recorded without their payer, as they were before this store.
     pub(crate) fn declare_known(&self, session_ref: &str) {
+        if let Err(error) = self.try_declare_known(session_ref) {
+            tracing::warn!(target: "payer", session = %session_ref, %error,
+                "the session could not be declared in the payer store");
+        }
+    }
+
+    fn try_declare_known(&self, session_ref: &str) -> Result<(), crate::Error> {
         let _one = self.declaring.lock().unwrap_or_else(|p| p.into_inner());
         // Only a host the configuration declares; its rows are written all the same.
         let Some(known) = self
             .known(session_ref)
             .filter(|known| !known.declared && !known.done && self.declare.contains(known.harness))
         else {
-            return;
+            return Ok(());
         };
-        match store::declare(
+        store::declare(
             &self.store,
             known.harness,
             &known.session,
             known.owner.as_deref(),
             self.now(),
-        ) {
-            Ok(()) => {
-                if let Some(now) = self
-                    .sessions
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get_mut(session_ref)
-                    .filter(|now| now.session == known.session && now.owner == known.owner)
-                {
-                    now.declared = true;
-                }
-            }
-            Err(error) => {
-                tracing::warn!(target: "payer", session = %session_ref, %error,
-                    "the session could not be declared in the payer store");
-            }
+        )?;
+        if let Some(now) = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(session_ref)
+            .filter(|now| now.session == known.session && now.owner == known.owner)
+        {
+            now.declared = true;
         }
+        Ok(())
     }
 
     /// Note that a runner write being made left rows for [`run`] to write.

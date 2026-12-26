@@ -106,6 +106,18 @@ impl Runner {
     /// reads as null, and the plugin sends on an account
     /// of its own choosing.
     pub async fn route_account_reply(&self, session: &str, value: &Value) -> Value {
+        self.try_route_account_reply(session, value)
+            .await
+            .unwrap_or_else(|error| json!({"error": error}))
+    }
+
+    /// Like [`Self::route_account_reply`], but a billing report that wasn't stored
+    /// returns an error so the host can withhold acknowledgement.
+    pub async fn try_route_account_reply(
+        &self,
+        session: &str,
+        value: &Value,
+    ) -> Result<Value, &'static str> {
         if value["op"] == "unused" {
             let relay = self
                 .store
@@ -116,7 +128,7 @@ impl Runner {
             if let (Some(relay), Some(ask)) = (relay, value["ask"].as_str()) {
                 relay.unused(session, ask);
             }
-            return json!({});
+            return Ok(json!({}));
         }
         // The auth plugin's turn-note reports come through the same accessor, but belong
         // to the runner (`turn_notes`), whether or not routing is reachable. So do its
@@ -124,10 +136,10 @@ impl Runner {
         // billing reports, which become payer rows (`runner::store::payer_queue`).
         if value["op"] == "report"
             && (self.take_cache_report(session, &value["report"])
-                || self.take_billing_report(session, &value["report"])
+                || self.take_billing_report_for_run(session, &value["report"], None)?
                 || self.take_turn_note_report(session, &value["report"]).await)
         {
-            return json!({"choice": null});
+            return Ok(json!({"choice": null}));
         }
         let choice = match value["op"].as_str() {
             Some("account_for") => {
@@ -239,7 +251,7 @@ impl Runner {
                     }
                     reply["ask"] = json!(ask);
                 }
-                return reply;
+                return Ok(reply);
             }
             Some("report") => {
                 let relay = self
@@ -257,7 +269,7 @@ impl Runner {
             }
             _ => Value::Null,
         };
-        json!({"choice": choice})
+        Ok(json!({"choice": choice}))
     }
 
     /// The module's own gateway saw the provider refuse a request of `session`, sent on an

@@ -103,9 +103,6 @@ pub struct Receiver {
     door: Door<dyn Transport>,
     registry: Arc<dyn Registry>,
     opencode: Option<Arc<dyn Host>>,
-    /// What the configured OpenCode 2 executable reported when no server was running.
-    /// The executable is fixed for the module's life, so it is asked at most once.
-    probed_opencode: tokio::sync::OnceCell<String>,
     pi: Option<FileHost>,
     claude_code: Option<FileHost>,
     chats: Option<chat::ChatHost>,
@@ -173,7 +170,6 @@ impl Receiver {
             door: Door::new(door),
             registry,
             opencode,
-            probed_opencode: tokio::sync::OnceCell::new(),
             pi: None,
             claude_code: None,
             chats: None,
@@ -248,11 +244,7 @@ impl Receiver {
         if let Some(version) = host.running_version().await? {
             return Ok(Some(version));
         }
-        self.probed_opencode
-            .get_or_try_init(|| host.probe_version())
-            .await
-            .cloned()
-            .map(Some)
+        host.probe_version().await.map(Some)
     }
 
     fn host(&self, kind: Kind) -> Result<&dyn Host, ErrorBody> {

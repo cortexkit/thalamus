@@ -686,8 +686,13 @@ impl Endpoint {
             )
             && self.fork_child(&session)
         {
-            self.runner.take_billing_report(&session, &value["report"]);
-            return (StatusCode::OK, json!({}));
+            return match self
+                .runner
+                .take_billing_report_for_run(&session, &value["report"], None)
+            {
+                Ok(_) => (StatusCode::OK, json!({})),
+                Err(error) => (StatusCode::SERVICE_UNAVAILABLE, json!({"error": error})),
+            };
         }
         // A fork's child session asking its question now: answered for the fork
         // (`runner::fork`), never as a hosted session.
@@ -847,6 +852,10 @@ impl Endpoint {
             );
         }
         if let Err(reason) = &result {
+            if path == ROUTING {
+                // A billing report that reached neither store must not get a success reply.
+                return (StatusCode::SERVICE_UNAVAILABLE, json!({"error": reason}));
+            }
             tracing::warn!(target: "opencode2", %session, %path, %reason, "OpenCode 2 plugin request refused");
         }
         #[cfg(test)]
@@ -1656,7 +1665,7 @@ impl Endpoint {
                     .request(reference, shim_v4::PRE_USER, value)
                     .await
             }
-            ROUTING => Ok(self.runner.route_account_reply(reference, &value).await),
+            ROUTING => self.runner.try_route_account_reply(reference, &value).await,
             // The host is writing a compaction marker: its text and checkpoint, when the
             // runner asked for one; otherwise an empty answer, and the plugin refuses it.
             // The marker the runner's record says it asked for is noted first: a refusal

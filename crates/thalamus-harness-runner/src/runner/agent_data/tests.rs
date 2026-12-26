@@ -1581,7 +1581,7 @@ async fn describe_names_the_formats_this_build_writes_and_reads_only_those() {
             "reads": reads,
         })
     };
-    // With no server running, the configured executable is asked once per module start.
+    // With no server running, the host answers for the presently configured executable.
     for _ in 0..2 {
         let reply = describe(&f).await.unwrap();
         assert_eq!(
@@ -1590,12 +1590,12 @@ async fn describe_names_the_formats_this_build_writes_and_reads_only_those() {
         );
         assert_eq!(reply["formats"], formats("opencode2/2.4.3/1"));
     }
-    assert_eq!(opencode.probes(), 1);
+    assert_eq!(opencode.probes(), 2);
     // A running server answers for the version it runs.
     *opencode.running.lock().unwrap() = Some("2.4.2".into());
     let reply = describe(&f).await.unwrap();
     assert_eq!(reply["formats"], formats("opencode2/2.4.2/1"));
-    assert_eq!(opencode.probes(), 1);
+    assert_eq!(opencode.probes(), 2);
 }
 
 #[tokio::test]
