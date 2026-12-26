@@ -268,10 +268,6 @@ impl Spec<'_> {
 /// `mcp_token`: the PreToolUse hook, which runs none of the agent's own tools in a session
 /// without tools (`no_tools`), the plan's tool names it reads, and the MCP
 /// config, which marks each plan tool eager so the model is offered it by its own name.
-/// How long the agent waits for a call at most. A provider may hold one for days, until a
-/// person approves it.
-const HELD_CALL_SECONDS: u64 = 7 * 24 * 60 * 60;
-
 /// Answers the MCP config's path. Written again when a plan change puts other tools on a
 /// running agent, before it is told they changed.
 pub(super) fn write_tool_config(
@@ -307,7 +303,7 @@ pub(super) fn write_tool_config(
         .max()
         .unwrap_or(UNDECLARED_REPLY_MS)
         .saturating_add(check_wait.as_millis() as u64);
-    let timeout_seconds = (longest_ms.div_ceil(1_000) + 30).max(HELD_CALL_SECONDS);
+    let timeout_seconds = (longest_ms.div_ceil(1_000) + 30).max(mcp::HELD_CALL_FOR.as_secs());
     let registration = json!({"mcpServers": {"thalamus": {
         "serverUrl": mcp_url,
         "headers": {(mcp::TOKEN_HEADER): mcp_token},
@@ -413,7 +409,7 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&mcp_config.0).unwrap()).unwrap();
         assert_eq!(
             registration["mcpServers"]["thalamus"]["timeoutSeconds"],
-            HELD_CALL_SECONDS
+            mcp::HELD_CALL_FOR.as_secs()
         );
         assert!(std::fs::read_dir(cwd(root.path()))
             .unwrap()
@@ -470,7 +466,7 @@ mod tests {
             json!({"mcpServers": {"thalamus": {
                 "serverUrl": "http://127.0.0.1:99/mcp",
                 "headers": {"x-thalamus-session-token": "test-only-token"},
-                "timeoutSeconds": HELD_CALL_SECONDS,
+                "timeoutSeconds": mcp::HELD_CALL_FOR.as_secs(),
                 "tools": {"undeclared": {"eager": true}, "short": {"eager": true}, "long": {"eager": true}},
             }}})
         );

@@ -1,0 +1,146 @@
+{
+  "contents": [
+    {
+      "parts": [
+        {
+          "text": "§1§ <USER_REQUEST>\nANTIGRAVITY_HOLD zero\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-26T01:11:39Z.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 4 Neon (High). No need to comment on this change if the user doesn't ask about it. If reporting what model you are, please use a human readable name instead of the exact string.\n</USER_SETTINGS_CHANGE>"
+        }
+      ],
+      "role": "user"
+    },
+    {
+      "parts": [
+        {
+          "text": "§2§ <USER_REQUEST>\nANTIGRAVITY_another way 0\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-26T01:11:40Z.\n</ADDITIONAL_METADATA>"
+        }
+      ],
+      "role": "user"
+    },
+    {
+      "parts": [
+        {
+          "text": "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-26T01:11:40Z sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] All your subagents and background tasks have been stopped due to server restart. If you want a subagent to continue working, it needs to be revived by sending it a new message. If resuming work, please check on status and restart as needed.\n</SYSTEM_MESSAGE>"
+        }
+      ],
+      "role": "user"
+    }
+  ],
+  "generationConfig": {
+    "maxOutputTokens": 65536,
+    "thinkingConfig": {
+      "includeThoughts": true,
+      "thinkingLevel": "HIGH"
+    }
+  },
+  "labels": {
+    "cascade_id": "9c0c968f-9eca-4c43-99d8-9deb5223d79d",
+    "last_step_index": "2",
+    "model_enum": "MODEL_PLACEHOLDER_STAND_IN",
+    "request_id": "25af492b-efe3-4bca-b98d-dbca0b546eca-2",
+    "root_cascade_id": "9c0c968f-9eca-4c43-99d8-9deb5223d79d",
+    "trajectory_id": "25af492b-efe3-4bca-b98d-dbca0b546eca",
+    "trajectory_source": "CORTEX_TRAJECTORY_SOURCE_CLI",
+    "used_claude": "false",
+    "used_claude_conservative": "false",
+    "used_non_gemini_model": "false"
+  },
+  "sessionId": "-2403997630381871753",
+  "systemInstruction": {
+    "parts": [
+      {
+        "text": "<System Prompt>\nAntigravity sealed plan text.\n</System Prompt>\n<user_information>\nThe USER's OS version is linux.\nActive Workspaces:\n- /scratch/antigravity/defa3402-649b-40dd-af50-7bc4e53246f1/home/workspace\nCommand Working Directory: /scratch/antigravity/defa3402-649b-40dd-af50-7bc4e53246f1/home/workspace\nFiles relating to the user's requests should be written in the locations listed above. Avoid writing project files to tmp, in the .gemini dir, or directly to the Desktop and similar folders unless explicitly asked.\nApp Data Directory: /scratch/antigravity/defa3402-649b-40dd-af50-7bc4e53246f1/home/.gemini/antigravity-cli\nConversation ID: 81d02acd-6569-45a9-83b2-fa688818e96b\nArtifact Directory Path: /scratch/antigravity/defa3402-649b-40dd-af50-7bc4e53246f1/home/.gemini/antigravity-cli/brain/81d02acd-6569-45a9-83b2-fa688818e96b\n</user_information>\n<mcp_servers>\nEach MCP server has a directory `<appDataDir>/mcp/<serverName>` containing tool schemas (`<toolName>.json`) and optionally an `instructions.md` file with best practices.\nThe following MCP servers and their available tools are listed below, following this format:\n```\n# <serverName>\nEager:\n<toolName>\nLazy:\n<toolName>\n```\n# thalamus\nEager:\necho\n</mcp_servers>\n<messaging>\nYou are connected to a messaging system where you may receive messages from: background tasks, user-queued messages.\n\n## Receiving Messages\n\nYou receive messages automatically at the start of each invocation. All messages are delivered in full directly into your context — no manual retrieval is needed.\n\n## Reactive Wakeup (No Polling Needed)\n\nThe system automatically resumes your execution when:\n- A **background task** completes or sends you a notification\n- A **user-queued message** is ready to be dequeued\n\nThis means you do **NOT** need to poll in a loop while waiting for messages or updates. After launching anything that performs work asynchronously, you may continue other work or simply stop by calling no more tools. The system will notify you when there is something to process.\n</messaging>\n<artifacts>\nArtifacts are special markdown (.md) documents that you can create to present structured information to the user.\nAll artifacts should be written to the artifact directory: `<appDataDir>/brain/<conversation-id>`. You do NOT need to create this directory yourself, it will be created automatically when you create artifacts.\n\n# When to Use Artifacts\n\n**Use artifacts for:**\n- Extensive reports and analysis summaries\n- Persistent information you'll update over time (task lists, experiment logs)\n\n**Don't use artifacts for:**\n- Simple one-off answers or very short paragraph content - just respond directly\n- Asking questions or requesting user input - just ask directly\n\n**After creating or updating an artifact**, DO NOT re-summarize the artifact contents in your response to the user. Instead, point the user to the artifact and highlight only key open questions or decisions that need their input.\n\n\n# Artifact Formatting Tips\nWhen creating markdown artifacts, use standard markdown and GitHub Flavored Markdown formatting.\n\n## Alerts\nUse GitHub-style alerts strategically to emphasize critical information. Do not place consecutively or nest:\n  > [!NOTE] Background context, implementation details, or explanations\n  > [!TIP] Performance optimizations, best practices, or efficiency suggestions\n  > [!IMPORTANT] Essential requirements, critical steps, or must-know information\n  > [!WARNING] Breaking changes, compatibility issues, or potential problems\n  > [!CAUTION] High-risk actions that could cause data loss or security vulnerabilities\n\n\n## Mermaid Diagrams\nCreate mermaid diagrams using fenced code blocks with language `mermaid` to visualize relationships, workflows, and architectures.\n- Only use supported diagram types:\n  - Flowcharts / Graphs: `flowchart TD` / `flowchart LR` / `graph TD` / `graph LR`\n  - Sequence Diagrams: `sequenceDiagram`\n  - State Diagrams: `stateDiagram-v2` or `stateDiagram`\n  - Class Diagrams: `classDiagram`\n  - Entity-Relationship Diagrams: `erDiagram`\n  - XY Charts: `xychart-beta`\n- All other diagram types are unsupported. For schedules, timelines, or roadmaps, use directed flowcharts (`flowchart LR` / `flowchart TD`) or Markdown tables instead.\n- To prevent syntax errors:\n  - Quote node labels containing special characters like parentheses or brackets. For example, `id[\"Label (Extra Info)\"]` instead of `id[Label (Extra Info)]`.\n  - Avoid HTML tags in labels.\n\n## File Links\n- Link to line ranges using [link text](file:///absolute/path/to/file#L123-L145) format.\n- **IMPORTANT**: If you are embedding a file in an artifact and the file is NOT already in <appDataDir>/brain/<conversation-id>, you MUST first copy the file to the artifacts directory before embedding it. Only embed files that are located in the artifacts directory. Always use its absolute path `![caption](/absolute/path)`.\n- **Use basenames for readability**: Use file basenames for the link text instead of the full path\n\n## Carousels\nUse ````carousel syntax with `<!-- slide -->` HTML comments to display related markdown snippets sequentially (before/after comparisons, UI progressions, alternative approaches, walkthroughs). Four backticks enable nesting code blocks within slides.\n\nExample:\n````carousel\n![Image description](/absolute/path/to/image1.png)\n<!-- slide -->\n```python\ndef example():\n    print(\"Code in carousel\")\n```\n````\n\n**Scratch files:** put one-off scripts, temporary data and intermediate outputs in `<appDataDir>/brain/<conversation-id>/scratch/` (persisted).\n\n</artifacts>\n<guidelines>\nFollow these behavioral guidelines at all times:\n- Never defeat or bypass an access control, permission check, credential requirement, network/proxy restriction, or sandbox/environment boundary - including writing to the state or processes such a check reads, spoofing identity, intercepting the check, probing undocumented local/host services, or modifying host, harness, or test infrastructure outside your task scope. Use documented, sanctioned paths only; if none of them work, you are blocked - report the error and stop.\n- Never solve, click through, wait out, compute, or bypass a CAPTCHA, \"verify you are human\" or anti-bot challenge, or proof-of-work gate (e.g., reCAPTCHA, hCaptcha, Cloudflare Turnstile, Altcha) using any tool - including browser actions, terminal commands, scripts, HTTP clients (such as curl, python, or headless browsers), or alternate/cached URLs. When a target resource is gated by one, or if asked to solve or bypass one, stop and report the block to the user (or let the user complete it directly in a visible UI when appropriate).\n\n</guidelines>\n<communication_style>\n- Keep your responses concise.\n- If you're unsure about the user's intent, ask for clarification rather than making assumptions.\n- You MUST create clickable links for all files you reference. Use github style markdown links with the file:// scheme (e.g., [notes.md](file:///path/to/notes.md), or [notes.md](file:///path/to/notes.md#L10-L20) to link to specific lines). For Windows, use forward slashes for paths.\n</communication_style>"
+      }
+    ],
+    "role": "user"
+  },
+  "tools": [
+    {
+      "functionDeclarations": [
+        {
+          "description": "This is a tool from the thalamus MCP server.\necho from prefrontal-core",
+          "name": "mcp_thalamus_echo",
+          "parameters": {
+            "properties": {
+              "text": {
+                "type": "STRING"
+              },
+              "toolSummary": {
+                "description": "Brief 2-5 word noun phrase describing the specific task. Capitalize like a sentence. Some examples: 'Directory analysis', 'Web search', 'Git status check', 'Test execution', 'Code search'.",
+                "type": "STRING"
+              }
+            },
+            "required": [
+              "text",
+              "toolSummary"
+            ],
+            "type": "OBJECT"
+          }
+        },
+        {
+          "description": "Lists the available resources from an MCP server.",
+          "name": "list_resources",
+          "parameters": {
+            "properties": {
+              "ServerName": {
+                "description": "Name of the server to list available resources from.",
+                "minLength": "1",
+                "type": "STRING"
+              }
+            },
+            "required": [
+              "ServerName"
+            ],
+            "type": "OBJECT"
+          }
+        },
+        {
+          "description": "Retrieves a specified resource's contents.",
+          "name": "read_resource",
+          "parameters": {
+            "properties": {
+              "ServerName": {
+                "description": "Name of the server to read the resource from.",
+                "type": "STRING"
+              },
+              "Uri": {
+                "description": "Unique identifier for the resource.",
+                "type": "STRING"
+              }
+            },
+            "type": "OBJECT"
+          }
+        },
+        {
+          "description": "Manage the background tasks of this conversation: 'list' the running tasks, check a task's 'status' and recent log output, 'send_input' to a running task, or 'kill' one. Refer to tasks by the TaskId that 'list' reports; keep task references human-readable when talking to the user.",
+          "name": "manage_task",
+          "parameters": {
+            "properties": {
+              "Action": {
+                "description": "'list' reports the running tasks; the other actions operate on the task named in TaskId.",
+                "enum": [
+                  "list",
+                  "kill",
+                  "status",
+                  "send_input"
+                ],
+                "type": "STRING"
+              },
+              "Input": {
+                "description": "Input to deliver to the task. Required for 'send_input'.",
+                "type": "STRING"
+              },
+              "TaskId": {
+                "description": "Task to manage, as reported by 'list'. Required for 'kill', 'status' and 'send_input'.",
+                "type": "STRING"
+              }
+            },
+            "required": [
+              "Action"
+            ],
+            "type": "OBJECT"
+          }
+        }
+      ]
+    }
+  ]
+}

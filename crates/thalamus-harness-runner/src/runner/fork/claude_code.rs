@@ -27,6 +27,8 @@ pub fn base_path(runner: &Runner, fork: &ForkRecord) -> Result<Option<PathBuf>, 
 /// A retired fork's base goes even if Claude Code isn't configured on this module start.
 pub fn erase_base(runner: &Runner, fork: &ForkRecord) -> bool {
     match base_path(runner, fork) {
+        // The record of a chat from another computer's backup names that computer's folder.
+        Ok(Some(path)) if runner.outside_data(&path) => true,
         Ok(Some(path)) => match std::fs::remove_file(path) {
             Ok(()) => true,
             Err(error) if error.kind() == io::ErrorKind::NotFound => true,

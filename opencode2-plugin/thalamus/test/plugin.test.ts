@@ -1089,6 +1089,14 @@ test("rows kept below a marker read in pages build the same request as one answe
   });
   assert.equal(again.sent, whole.sent);
   assert.deepEqual(again.pages, [{ from: 0 }, { from: 1, set: "s1" }, { from: 0 }, { from: 1, set: "s2" }]);
+  // A module that can't read them at this moment is asked twice more.
+  let busy = 2;
+  const later = await render(() => busy-- > 0
+    ? { accepted: false, reason: "shim_unavailable" }
+    : { row_texts: [keptRowText, failedRowText] });
+  assert.equal(later.sent, whole.sent);
+  assert.equal(later.pages.length, 3);
+  await assert.rejects(render({ accepted: false, reason: "shim_unavailable" }), { code: "thalamus_rows_unavailable" });
   // A page that doesn't move on refuses the request.
   await assert.rejects(render({ row_texts: [], set: "s1", next: 0 }), { code: "thalamus_rows_unavailable" });
 });

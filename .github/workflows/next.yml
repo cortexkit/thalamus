@@ -1,0 +1,30 @@
+name: The archive's tests on Windows
+# Not for main.
+on:
+  push:
+    branches: ['win-archive-*']
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_TERM_COLOR: never
+jobs:
+  archive:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-11-arm]
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: Tests
+        shell: bash
+        run: |
+          cargo test --locked -p thalamus-harness-archive --no-fail-fast
+          for i in 1 2 3 4 5 6 7 8; do cargo test -q --locked -p thalamus-harness-archive --test carried || exit 1; done

@@ -141,7 +141,7 @@ async fn real_opencode2_adopts_carried_server_with_older_model_facts() {
     assert!(rig.runner.host_drain_health()[crate::opencode2::held::HOST_ID].is_null());
     assert_eq!(held::read(&holders, &held_record(&rig)), Some(old.clone()));
     #[cfg(target_os = "linux")]
-    crate::model_facts::assert_process_paths(pid, &old);
+    crate::model_facts::assert_process_paths(pid, &rig.running.host().own_paths(&old));
 
     rig.running.shutdown().await;
     let (rig, reached) = rig.reopened(None).await;
@@ -151,7 +151,10 @@ async fn real_opencode2_adopts_carried_server_with_older_model_facts() {
     assert_ne!(fresh.launch_digest, before.launch_digest);
     assert_eq!(held::read(&holders, &fresh), Some(new.clone()));
     #[cfg(target_os = "linux")]
-    crate::model_facts::assert_process_paths(fresh.host.unwrap().identity.pid, &new);
+    crate::model_facts::assert_process_paths(
+        fresh.host.unwrap().identity.pid,
+        &rig.running.host().own_paths(&new),
+    );
     rig.running.shutdown().await;
 }
 
@@ -244,7 +247,7 @@ async fn real_opencode2_a_withdrawn_catalog_stops_the_server_until_it_is_trusted
         Some(facts.clone())
     );
     #[cfg(target_os = "linux")]
-    crate::model_facts::assert_process_paths(new, &facts);
+    crate::model_facts::assert_process_paths(new, &rig.running.host().own_paths(&facts));
     let result = rig.turn(&waiting, turn("recovered")).await;
     assert_eq!(result["state"], "completed", "{result}");
     assert_eq!(rig.running.server_pid().await, Some(new));
