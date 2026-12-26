@@ -206,6 +206,7 @@ impl StatusReader {
                 }
             }
             let target = InstallTarget::from(&default.map_err(default_refusal)?);
+            self.clear_damaged(harness, harness, &target).await?;
             let progress = self
                 .store
                 .start_or_join(harness, target, self.list.clone())
@@ -265,10 +266,17 @@ impl StatusReader {
         paths: &SearchPaths<'_>,
     ) -> Result<Reply<StatusRow>, Refusal> {
         let version = row.version.clone().unwrap_or_default();
-        let plugins = self
-            .store
-            .selected(SIGN_INS, SelectionMode::Status)
-            .map_err(store_refusal)?;
+        let plugins = match self.store.selected(SIGN_INS, SelectionMode::Status) {
+            // Damaged ones are downloaded again, like missing ones.
+            Err(why) if why.kind == ErrorCode::Conflict => {
+                if let Ok(target) = self.listed_sign_ins(&version) {
+                    self.clear_damaged(DiscoverableHarness::OpenCode, SIGN_INS, &target)
+                        .await?;
+                }
+                None
+            }
+            plugins => plugins.map_err(store_refusal)?,
+        };
         let progress = match plugins {
             Some(_) => {
                 self.renew_sign_ins(&version);
@@ -289,6 +297,28 @@ impl StatusReader {
             }
         }
         Ok(Reply { result: row })
+    }
+
+    /// Make room for `target` in `store` where a damaged copy of it lies. OpenCode's idle servers
+    /// run from its files between turns, and stop for this as for a removal.
+    async fn clear_damaged(
+        &self,
+        harness: DiscoverableHarness,
+        store: DiscoverableHarness,
+        target: &InstallTarget,
+    ) -> Result<(), Refusal> {
+        let cleared = self.store.clear_damaged(store, target);
+        let in_use = matches!(&cleared, Err(why) if why.kind == ErrorCode::Busy);
+        let Some(host) = self.servers(harness).filter(|_| in_use) else {
+            return cleared.map_err(store_refusal);
+        };
+        let _let_go = host
+            .let_go()
+            .await
+            .map_err(|_| store_refusal(InstallError::busy()))?;
+        self.store
+            .clear_damaged(store, target)
+            .map_err(store_refusal)
     }
 
     async fn pi_now(&self, paths: &SearchPaths<'_>) -> Result<StatusRow, Refusal> {
@@ -318,7 +348,11 @@ impl StatusReader {
                 Ok(target) => {
                     return self
                         .store
-                        .start_or_join(SIGN_INS, target, self.list.clone())
+                        .clear_damaged(SIGN_INS, &target)
+                        .and_then(|()| {
+                            self.store
+                                .start_or_join(SIGN_INS, target, self.list.clone())
+                        })
                         .map_err(store_refusal)
                 }
             }
@@ -334,14 +368,15 @@ impl StatusReader {
     }
 
     /// Start a download in the background when the sign-in plugins for a person's own OpenCode
-    /// `version` are missing, or the list names newer ones. They're CortexKit's own parts, so
-    /// nobody is asked.
+    /// `version` are missing or damaged, or the list names newer ones. They're CortexKit's own
+    /// parts, so nobody is asked.
     pub(crate) fn renew_sign_ins(&self, version: &str) {
         let Ok(target) = self.listed_sign_ins(version) else {
             return;
         };
         let present = match self.store.selected(SIGN_INS, SelectionMode::Status) {
             Ok(present) => present.map(|plugins| plugins.version),
+            Err(why) if why.kind == ErrorCode::Conflict => None,
             Err(_) => return,
         };
         if present.as_deref() == Some(target.folder()) {
@@ -355,10 +390,11 @@ impl StatusReader {
         if !self.own_opencode.may_try(target.folder(), wait) {
             return;
         }
-        if let Err(error) = self
-            .store
-            .start_or_join(SIGN_INS, target, self.list.clone())
-        {
+        let started = self.store.clear_damaged(SIGN_INS, &target).and_then(|()| {
+            self.store
+                .start_or_join(SIGN_INS, target, self.list.clone())
+        });
+        if let Err(error) = started {
             tracing::warn!(target: "opencode2", %error, "the sign-in plugins can't be downloaded");
         }
     }
