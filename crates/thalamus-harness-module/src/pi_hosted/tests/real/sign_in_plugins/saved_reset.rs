@@ -88,7 +88,7 @@ async fn turn_on(chat: &Chat, folder: &Path, label: &str, transport: Option<&str
 /// `response.failed`. They report no limit and ask for no account, and the turn ends at once
 /// with the provider's error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs real Pi 1.11.0 (PI_BIN), the Pi sign-in packages with pi-openai-auth 1.32.1 or later (THALAMUS_TEST_PI_AUTH_PACKAGES), Node and python3"]
+#[ignore = "needs real Pi 1.12.0 (PI_BIN), the Pi sign-in packages with pi-openai-auth 1.32.1 or later (THALAMUS_TEST_PI_AUTH_PACKAGES), Node and python3"]
 async fn real_hosted_pi_chatgpt_turn_waits_for_a_saved_reset_and_goes_on() {
     let folder = tempfile::tempdir().unwrap();
     let chat = Chat::whose_reset_opens_the_account(folder.path());
@@ -99,7 +99,7 @@ async fn real_hosted_pi_chatgpt_turn_waits_for_a_saved_reset_and_goes_on() {
 /// The counter-check over the WebSocket: a turn that must not wait doesn't.
 /// `pi-openai-auth` 1.32.0 and older fail here for the same reason.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs real Pi 1.11.0 (PI_BIN), the Pi sign-in packages with pi-openai-auth 1.32.1 or later (THALAMUS_TEST_PI_AUTH_PACKAGES), Node and python3"]
+#[ignore = "needs real Pi 1.12.0 (PI_BIN), the Pi sign-in packages with pi-openai-auth 1.32.1 or later (THALAMUS_TEST_PI_AUTH_PACKAGES), Node and python3"]
 async fn real_hosted_pi_chatgpt_turn_with_no_account_left_ends_on_its_limit() {
     let folder = tempfile::tempdir().unwrap();
     let chat = Chat::whose_accounts_are_all_at_their_limit(folder.path());
@@ -108,7 +108,7 @@ async fn real_hosted_pi_chatgpt_turn_with_no_account_left_ends_on_its_limit() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs real Pi 1.11.0 (PI_BIN), the Pi sign-in packages (THALAMUS_TEST_PI_AUTH_PACKAGES), Node and python3"]
+#[ignore = "needs real Pi 1.12.0 (PI_BIN), the Pi sign-in packages (THALAMUS_TEST_PI_AUTH_PACKAGES), Node and python3"]
 async fn real_hosted_pi_chatgpt_turn_over_http_waits_for_a_saved_reset_and_goes_on() {
     let folder = tempfile::tempdir().unwrap();
     let chat = Chat::whose_reset_opens_the_account(folder.path());
@@ -118,7 +118,7 @@ async fn real_hosted_pi_chatgpt_turn_over_http_waits_for_a_saved_reset_and_goes_
 
 /// The counter-check over HTTP: a turn that must not wait doesn't.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs real Pi 1.11.0 (PI_BIN), the Pi sign-in packages (THALAMUS_TEST_PI_AUTH_PACKAGES), Node and python3"]
+#[ignore = "needs real Pi 1.12.0 (PI_BIN), the Pi sign-in packages (THALAMUS_TEST_PI_AUTH_PACKAGES), Node and python3"]
 async fn real_hosted_pi_chatgpt_turn_over_http_with_no_account_left_ends_on_its_limit() {
     let folder = tempfile::tempdir().unwrap();
     let chat = Chat::whose_accounts_are_all_at_their_limit(folder.path());

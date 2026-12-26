@@ -23,6 +23,7 @@ mod media;
 mod not_delivered;
 mod notices;
 mod retention;
+mod sealed_idle;
 mod step_cost;
 mod stop_all;
 mod tool_calls;
