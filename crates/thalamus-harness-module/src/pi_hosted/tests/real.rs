@@ -1632,7 +1632,8 @@ async fn real_hosted_pi_head_refused_at_attach_and_sent_nothing_is_started_again
     // Pi ends within a moment of the refusal, and its attach state goes with it. What stays is
     // that its plan was asked for, which no provider answered.
     until("the Pi's attach to be refused", 30, &rig.stderr, || {
-        let asked = rig.f.provider.requests.lock().unwrap();
+        let provider = open_tests::provider(&rig.f);
+        let asked = provider.requests.lock().unwrap();
         asked.iter().any(|(module, _)| module == "aft")
     })
     .await;
