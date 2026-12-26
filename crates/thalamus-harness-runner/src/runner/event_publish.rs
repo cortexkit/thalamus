@@ -156,6 +156,71 @@ mod tests {
         assert!(busy, "a one-flag follower ends idle: {shown:?}");
     }
 
+    /// Turn notices that the memory queue had no room for wait in the store, whose rows name
+    /// no run. They still name their runs when their chat is erased before they go out.
+    #[tokio::test]
+    async fn waiting_turn_notices_name_their_runs_after_their_chat_is_erased() {
+        #[derive(Default)]
+        struct Sent(std::sync::Mutex<Vec<Notice>>);
+        #[async_trait::async_trait]
+        impl crate::session_events::Bus for Sent {
+            async fn publish(&self, notice: &Notice) -> Result<(), &'static str> {
+                self.0.lock().unwrap().push(notice.clone());
+                Ok(())
+            }
+        }
+        let f = fixture();
+        let publisher = std::sync::Arc::new(crate::session_events::tests::small_publisher(
+            f.store.clone(),
+            1,
+        ));
+        f.runner.set_step_publisher(publisher.clone());
+        for (prompt, id) in [("hello", "a"), ("then", "b")] {
+            f.call(&owner(), "session.send", send(prompt, id))
+                .await
+                .unwrap();
+        }
+        f.host.answer(&f.host.only(), "first done");
+        let reference = owner().session_ref().unwrap();
+        f.observe(&reference).await;
+        f.observe(&reference).await;
+        let run = |id: &str| -> String {
+            let sent = f.runner.store.read(&reference, |tx| tx.send::<Value>(id));
+            sent.unwrap().unwrap()["run_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let (first, next) = (run("a"), run("b"));
+        let mut session = f.runner.session(&reference).unwrap().unwrap();
+        f.runner
+            .retire(&reference, &mut session, f.runner.now())
+            .unwrap();
+
+        let bus = Sent::default();
+        for _ in 0..10 {
+            publisher.flush_one(&bus).await;
+        }
+        let told: Vec<_> = bus
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|notice| {
+                crate::session_events::TURN_EVENTS.contains(&notice.event_name.as_str())
+            })
+            .map(|notice| (notice.event_name.clone(), notice.run_id.clone()))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                ("turn_started".to_owned(), Some(first.clone())),
+                ("turn_ended".to_owned(), Some(first)),
+                ("turn_started".to_owned(), Some(next)),
+            ]
+        );
+    }
+
     /// A turn notice for run `run` of one OpenCode 2 session.
     fn turn(kind: &str, run: &str, sequence: u64) -> Notice {
         use thalamus_harness::contract::{

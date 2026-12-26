@@ -380,8 +380,11 @@ extra fields. The lifecycle notice headers are:
   digest representation follow [the lifecycle events section of Basal's templates contract](https://github.com/cortexkit/basal/blob/master/docs/templates.md#lifecycle-events).
 - `session_ref`: the correlation-only session hash.
 - `run_id`, on `turn_started` and `turn_ended`: the run that the turn is. `run.result` asks
-  how exactly this run ended, also when the next one has ended since. An event that was
-  stored before a restart and whose run the event log no longer names goes out without it.
+  how exactly this run ended, also when the next one has ended since. An event that waited
+  in SQLite alone, because the memory queue was full or the module restarted, gets the run
+  from the session's event log, or from its send records once the chat is erased. If
+  neither names the run, as when no send started or joined it, the event goes out without
+  `run_id`.
 - `agent`: derived from the session's daemon-attested route scope, never from an event
   body or the caller's claimed agent. The stamp must match the recorded owner, scope
   reference and epoch, and authorize the Prefrontal owner. If it does not resolve an

@@ -385,7 +385,7 @@ fn idle(sequence: u64) -> Notice {
 }
 
 /// A publisher over `store` whose memory queue holds only `capacity` notices.
-fn small_publisher(store: Arc<cortexkit_store::SqliteStore>, capacity: usize) -> Publisher {
+pub fn small_publisher(store: Arc<cortexkit_store::SqliteStore>, capacity: usize) -> Publisher {
     Publisher {
         bodies: Bodies::open(store).unwrap(),
         buffer: Mutex::new(Buffer::default()),

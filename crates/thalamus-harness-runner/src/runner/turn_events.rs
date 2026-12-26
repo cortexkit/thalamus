@@ -118,8 +118,9 @@ pub fn notices_without_run_records(
 /// queues a handful of events, far fewer than this.
 const EVENTS_PER_WRITE: u64 = 4096;
 
-/// The run whose start or end the turn event `body` tells, from the session's event log. For a
-/// notice that was stored and is read back, because its row names no run.
+/// The run whose start or end the turn event `body` tells, from the session's event log, or
+/// from its send records once that log is erased. For a notice that was stored and is read
+/// back, because its row names no run.
 pub(crate) fn run_of(
     conn: &rusqlite::Connection,
     session_ref: &str,
@@ -135,23 +136,34 @@ pub(crate) fn run_of(
     ) else {
         return Ok(None);
     };
+    let told = |mut named: rusqlite::Rows<'_>| -> rusqlite::Result<Option<String>> {
+        while let Some(row) = named.next()? {
+            let Some(run_id) = row.get::<_, Option<String>>(0)? else {
+                continue;
+            };
+            if contract::TurnToken::derive(&session, &run_id).as_str() == turn_id {
+                return Ok(Some(run_id));
+            }
+        }
+        Ok(None)
+    };
     // Any event of that write can name the run. Its own place isn't the one that `seq` gives
     // when the write added others, such as the end of a call that a stop cut off.
     let mut events = conn.prepare_cached(
         "SELECT json_extract(event,'$.run_id') FROM harness_runner_event WHERE session_ref=?1 AND wal_seq=?2",
     )?;
     let write = (seq / EVENTS_PER_WRITE) as i64;
-    let mut named = events.query_map(rusqlite::params![session_ref, write], |row| row.get(0))?;
-    named
-        .find_map(|run_id: rusqlite::Result<Option<String>>| match run_id {
-            Ok(Some(run_id)) => {
-                let token = contract::TurnToken::derive(&session, &run_id);
-                (token.as_str() == turn_id).then_some(Ok(run_id))
-            }
-            Ok(None) => None,
-            Err(error) => Some(Err(error)),
-        })
-        .transpose()
+    let logged = told(events.query(rusqlite::params![session_ref, write])?)?;
+    if logged.is_some() {
+        return Ok(logged);
+    }
+    // Erasing a chat empties its event log but keeps its sends, without their words, and
+    // each names the run it went into. A run that no send started or joined is lost.
+    let mut sends = conn.prepare_cached(
+        "SELECT json_extract(record,'$.run_id') FROM harness_runner_send WHERE session_ref=?1",
+    )?;
+    let sent = told(sends.query([session_ref])?)?;
+    Ok(sent)
 }
 
 /// The session's scope as v1 names it: owner, reference and epoch. When v1 can't
