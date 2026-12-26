@@ -205,9 +205,8 @@ impl Flight {
         self.steps.load(Ordering::SeqCst)
     }
 
-    /// Preserve the first refusal of the initial request. An explicit spending denial
-    /// of a later request is also returned to the caller, even if a host reports only
-    /// a failed answer after seeing it.
+    /// Preserve the first refusal of the initial request. A spending denial of a later
+    /// request is kept, too: it ends the question, whatever the host makes of it.
     pub fn refuse(&self, refusal: crate::runner::Refusal) {
         if refusal.code == cortexkit_role_budget::SPEND_LIMIT_REACHED {
             // A host can echo the code, but only the budget check knows the limit.

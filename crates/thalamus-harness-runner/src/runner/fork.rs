@@ -75,9 +75,10 @@ pub const TOOL_CALL_REFUSED: &str = "tool_call_refused";
 /// The refusal of a model request in a fork's session while no question is asked there.
 pub const NOT_ASKING: &str = "fork_not_asking";
 
-/// The refusals of a fork's model request an ask answers as they are. Any other refusal
-/// is the plugin failing on its own, before any model call, which the ask answers
-/// `model_error`.
+/// The refusals of a fork's model request that end the turn at once. An ask answers them as
+/// they are when they come before any model call. The spending limit comes only after one, so
+/// its ask answers `model_error` with the usage of the requests that went out. Any other
+/// refusal is the plugin failing on its own, which the ask answers `model_error`, too.
 pub const REFUSALS: &[&str] = &[
     errors::FORK_BASE_UNAVAILABLE,
     errors::FORK_ACCOUNT_HELD,

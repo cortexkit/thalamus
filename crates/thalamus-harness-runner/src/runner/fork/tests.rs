@@ -1144,7 +1144,7 @@ async fn second_fork_step_asks_the_budget_owner_on_the_forks_own_hold() {
 }
 
 #[tokio::test]
-async fn a_denied_fork_step_refuses_instead_of_granting_or_pausing() {
+async fn a_denied_fork_step_ends_the_question_with_what_it_spent() {
     let f = crate::runner::stand_in::fixture();
     let host = Arc::new(super::stand_in::StandInForks::default());
     host.two_steps
@@ -1177,10 +1177,23 @@ async fn a_denied_fork_step_refuses_instead_of_granting_or_pausing() {
     {
         *fake.verdict_reply.lock().unwrap() = Ok(verdict);
         let ask_id = format!("side-{index}");
-        let reply = f.call(&owner, ops::SESSION_FORK_ASK,
-            json!({"fork_id":fork_id,"ask_id":ask_id,"question":"side", "allowed_tools":["test"]})).await.unwrap_err();
-        assert_eq!(reply.code, "spend_limit_reached");
-        assert_eq!(reply.detail.unwrap()["limit"], limit);
+        let question = json!({"fork_id":fork_id, "ask_id":ask_id, "question":"side",
+            "allowed_tools":["test"]});
+        let reply = f
+            .call(&owner, ops::SESSION_FORK_ASK, question.clone())
+            .await
+            .unwrap();
+        assert_eq!(reply["finish"], "model_error", "{reply}");
+        assert_eq!(reply["answer"], "");
+        assert_eq!(reply["usage"]["input_tokens"], 8, "{reply}");
+        let again = f
+            .call(&owner, ops::SESSION_FORK_ASK, question)
+            .await
+            .unwrap();
+        assert_eq!(
+            again, reply,
+            "the answer is kept, so it isn't asked and paid twice"
+        );
         assert!(!f.runner.stopped_at_spending_limit(&reference));
         let ask = f
             .runner

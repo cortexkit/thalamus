@@ -396,12 +396,17 @@ impl Runner {
                 outcome = host.turn(self, &fork, &flight, &request.question) => outcome,
             };
             let closed = run.close(tools::RunClose::Finished);
-            let budget_refusal = (closed != tools::RunClose::Stopped)
-                .then(|| flight.refusal().filter(spending::is_budget_refusal))
-                .flatten();
-            if let Some(refusal) = budget_refusal {
-                Err(refusal)
-            } else if closed == tools::RunClose::Stopped
+            // A spending limit met by a later request comes after requests that were paid for.
+            // The ask then answers a failed reply with their usage, never a refusal, which
+            // would say that nothing was spent.
+            let over_limit = flight.refusal().filter(spending::is_budget_refusal);
+            if let Some(refusal) = &over_limit {
+                tracing::warn!(target: "budget", fork = %fork.fork_id, ask = %request.ask_id,
+                    steps = flight.steps(), limit = ?refusal.detail,
+                    "a side question ended at the spending limit");
+            }
+            if over_limit.is_some()
+                || closed == tools::RunClose::Stopped
                 // A refusal for the model catalog names no step that went out: a flight
                 // takes none after its first.
                 || (outcome

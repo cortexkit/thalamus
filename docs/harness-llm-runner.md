@@ -2607,9 +2607,10 @@ request prefix so a provider can serve that prefix from its prompt cache.
   no account to ask for: the attempt goes out on the one routing names, and is held when
   routing doesn't answer.
   A pay-per-use side question can have a spending hold of its own. Later requests that
-  use that hold are checked before they go out: `spend_limit_reached` ends the question
-  rather than pausing it, and an ended question releases its hold unless a granted
-  request may have begun a reply whose usage was not recorded.
+  use that hold are checked before they go out. A limit reached there ends the question
+  rather than pausing it: the answer is `finish: "model_error"` with the usage of the
+  requests that went out, and the log names the limit. An ended question releases its hold
+  unless a granted request may have begun a reply whose usage was not recorded.
 - **OpenCode 2 billing and cleanup.** A fork's child session is declared to Astrocyte
   in the billing roots file's shared entry before it is created, as its own item:
   `session_ref` is the fork's id and `owner_principal` the head's owner. Once the fork takes no more questions
