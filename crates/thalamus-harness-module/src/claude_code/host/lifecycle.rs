@@ -103,7 +103,7 @@ impl ClaudeCodeHost {
         {
             return self.check_managed_settings_at(&path);
         }
-        self.check_managed_settings_at(managed_settings::platform_path())
+        self.note_managed_settings(managed_settings::check_computer())
     }
 
     #[cfg(test)]
@@ -114,8 +114,12 @@ impl ClaudeCodeHost {
             .unwrap_or_else(|p| p.into_inner()) = Some(path);
     }
 
+    #[cfg(test)]
     pub(super) fn check_managed_settings_at(&self, path: &std::path::Path) -> Result<(), String> {
-        let result = managed_settings::check(path);
+        self.note_managed_settings(managed_settings::check(path))
+    }
+
+    fn note_managed_settings(&self, result: Result<(), String>) -> Result<(), String> {
         if let Some(health) = self.health.get() {
             health.host_for("claude-code-managed-policy", result.clone().err());
         }

@@ -2,7 +2,7 @@ use serde::Deserialize;
 use serde_json::{value::RawValue, Value};
 
 use super::{decode_mutation, DiscoverableHarness, StatusReader};
-use crate::runner::Refusal;
+use crate::{harness_versions::Harness, runner::Refusal};
 
 pub(crate) const STATUS: &str = "harness.status";
 pub(crate) const INSTALL: &str = "harness.install";
@@ -58,12 +58,7 @@ impl WireRequest {
     }
 
     pub(crate) fn confirmation(&self, reader: &StatusReader) -> Result<Option<String>, Refusal> {
-        let name = |harness| match harness {
-            DiscoverableHarness::ClaudeCode => "Claude Code",
-            DiscoverableHarness::Antigravity => "Antigravity",
-            DiscoverableHarness::OpenCode | DiscoverableHarness::OpenCodeSignIns => "OpenCode",
-            DiscoverableHarness::Pi => "Pi",
-        };
+        let name = |harness: DiscoverableHarness| Harness::from(harness).name();
         // A person reads this in the question whether it's them.
         Ok(Some(match self.op {
             WireOp::Status => return Ok(None),

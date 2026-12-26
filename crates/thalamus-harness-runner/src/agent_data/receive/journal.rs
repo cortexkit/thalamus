@@ -162,7 +162,7 @@ pub trait JournalHost: Send + Sync {
     fn data_root(&self) -> &Path;
 
     /// The host version moves are written and read in; `Err` names why it can't be read.
-    async fn move_version(&self) -> Result<String, String>;
+    async fn move_version(&self) -> Result<String, crate::runner::program_refusal::NoProgram>;
 
     /// The journal file of session `key` (native id `native`, project folder `project`)
     /// under `root`, the canonical data root. `stored` is the holder and session directory
@@ -248,14 +248,21 @@ impl Host for FileHost {
 
 impl FileHost {
     pub(super) async fn version(&self) -> Result<String, ErrorBody> {
-        match self {
+        use crate::runner::program_refusal::NoProgram;
+        let (kind, result) = match self {
             #[cfg(any(unix, windows))]
-            Self::Pi(host) => host.move_version().await,
-            Self::ClaudeCode(host) => host.move_version().await,
+            Self::Pi(host) => (Kind::Pi, host.move_version().await),
+            Self::ClaudeCode(host) => (Kind::ClaudeCode, host.move_version().await),
             #[cfg(any(test, feature = "test-seams"))]
-            Self::Fixture { version, .. } => Ok(version.clone()),
-        }
-        .map_err(|why| failed("receiver_host_version_unreadable", why))
+            Self::Fixture { kind, version, .. } => (*kind, Ok(version.clone())),
+        };
+        result.map_err(|why| {
+            let message = why.refusal(kind.harness()).message;
+            match why {
+                NoProgram::NoAnswer(_) => super::unavailable(message),
+                _ => failed("receiver_host_version_unreadable", message),
+            }
+        })
     }
 
     #[cfg(any(unix, windows))]
@@ -333,6 +340,33 @@ pub(super) fn present(path: &Path) -> Result<bool, ErrorBody> {
     }
 }
 
+/// Where `host` keeps the journal of a chat whose record came back from a backup without the
+/// journal. The record's `file` stays when it already lies in the host's data root and the
+/// chat's folder is still `recorded`: a chat that came back on its own computer changes
+/// nothing. Otherwise the chat goes where a move would put it, which must be free, or hold the
+/// chat already.
+pub fn returned(
+    host: &dyn JournalHost,
+    kind: Kind,
+    (key, native): (&str, &str),
+    file: &Path,
+    (recorded, project): (&str, &Path),
+) -> Result<PathBuf, ErrorBody> {
+    let root = host.data_root().canonicalize().map_err(io_error)?;
+    let ours = file.starts_with(host.data_root()) || file.starts_with(&root);
+    if ours && Path::new(recorded) == project {
+        return Ok(file.to_owned());
+    }
+    let target = host.target(&root, key, native, project, None)?;
+    if target != file && present(&target)? {
+        let held = private_fs::open_regular(&target).map_err(io_error)?;
+        if native_in(kind, held).ok().as_deref() != Some(native) {
+            return Err(occupied());
+        }
+    }
+    Ok(target)
+}
+
 pub fn occupied() -> ErrorBody {
     failed(
         "receiver_journal_path_taken",
@@ -384,7 +418,11 @@ pub(super) fn write(path: &Path, expected: &spool::File, replace: bool) -> Resul
 }
 
 pub fn native(kind: Kind, file: &spool::File) -> Result<String, ErrorBody> {
-    let mut reader = BufReader::new(file.open().map_err(io_error)?);
+    native_in(kind, file.open().map_err(io_error)?)
+}
+
+fn native_in(kind: Kind, journal: impl Read) -> Result<String, ErrorBody> {
+    let mut reader = BufReader::new(journal);
     let bad = |message| failed("invalid_cut_stream", message);
     let mut line = Vec::new();
     let mut id = None;

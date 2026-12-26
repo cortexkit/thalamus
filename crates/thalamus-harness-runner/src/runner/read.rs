@@ -21,6 +21,7 @@ use cortexkit_role_llm_runner::{
 use serde_json::value::RawValue;
 use thalamus_harness::contract::DeliveryId;
 
+pub(super) mod kept;
 mod moved;
 pub(super) mod sealed;
 
@@ -1273,7 +1274,17 @@ impl RunMeta {
     }
 
     fn run_error(&self) -> Option<RunError> {
-        serde_json::from_value(self.error.clone()?).ok()
+        let error = self
+            .plan_pause()
+            .map(|plan| &plan.error)
+            .or(self.error.as_ref())?;
+        serde_json::from_value(error.clone()).ok()
+    }
+
+    pub(super) fn plan_pause(&self) -> Option<&super::plan_pause::PlanPause> {
+        (!self.terminal())
+            .then_some(self.restart.as_ref()?)?
+            .plan_pause()
     }
 
     pub(super) fn ending_awaits(
@@ -1598,8 +1609,9 @@ impl Runner {
         .map(Some)
     }
 
-    /// The page of closed rows of `span`, with what `finish` adds to it, small enough for one
-    /// transport frame. A single row that isn't is refused.
+    /// The page of closed rows of `span`, with what `finish` adds to it, within the bytes asked
+    /// for and small enough for one transport frame. A single row is served over the first
+    /// bound and refused over the second.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn closed_page_of(
         &self,
@@ -1611,10 +1623,7 @@ impl Runner {
         form: Form<'_>,
         finish: impl Fn(&ClosedRows, &mut Value) -> Result<(), Refusal>,
     ) -> Result<String, Refusal> {
-        loop {
-            let mut page = self
-                .closed_rows(session_ref, border, span, (limit, cap), form)
-                .await?;
+        let envelope = |page: &ClosedRows| -> Result<Value, Refusal> {
             let mut answer = json!({
                 "history_version": session.history_version,
                 "incarnation": session.incarnation(),
@@ -1622,11 +1631,32 @@ impl Runner {
             if matches!(form, Form::Rows(_)) {
                 answer["row_shape"] = json!("broca");
             }
-            finish(&page, &mut answer)?;
+            finish(page, &mut answer)?;
+            answer["messages"] = json!([]);
+            Ok(answer)
+        };
+        // The bytes asked for hold the rows and what is around them. A page in the middle of
+        // the closed rows has about the most of that; the numbers in it can still be longer.
+        let asked = cap;
+        let middle = ClosedRows {
+            rows: Vec::new(),
+            first: border.ordinal,
+            next: border.ordinal,
+        };
+        cap = cap.saturating_sub(envelope(&middle)?.to_string().len());
+        loop {
+            let mut page = self
+                .closed_rows(session_ref, border, span, (limit, cap), form)
+                .await?;
+            let mut answer = envelope(&page)?;
             let rows = page.rows.len();
             let ordinal = page.rows.first().map(|row| row["ordinal"].clone());
             answer["messages"] = Value::Array(std::mem::take(&mut page.rows));
             let answer = answer.to_string();
+            if rows > 1 && answer.len() > asked {
+                cap = cap.saturating_sub(answer.len() - asked);
+                continue;
+            }
             let framed = crate::runner::runner_reply_body(&answer)
                 .map_err(|_| Refusal::transient("a page of closed messages cannot be encoded"))?
                 .len() as u64
@@ -1961,7 +1991,7 @@ impl Runner {
                 if !ended {
                     return Ok(None);
                 }
-                tx.last_run_ordinal(&session.lineage, run_id)
+                tx.last_visible_run_ordinal(&session.lineage, run_id, &session.excluded_message_ids)
             })?;
             finals
                 .lock()
@@ -2059,6 +2089,7 @@ impl Runner {
                     &session.lineage,
                     start.map(|start| start as u64),
                     limit.saturating_add(1),
+                    &session.excluded_message_ids,
                 )
             })?
         };
@@ -2863,9 +2894,39 @@ impl Runner {
 
     /// The facts a read serves beside the entry at `ordinal` (message `mid`, of `role`,
     /// written by run `run_id`), never inside it, as `options` asks. These come from the
-    /// stored message and runner records such as send, call dispatch and timing records.
+    /// stored message and runner records such as send, call dispatch and timing records, and
+    /// for a call that a change of harness brought here from what was kept of it.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn beside(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        ordinal: u64,
+        mid: &str,
+        role: &str,
+        message: &Value,
+        run_id: Option<&str>,
+        options: ReadOptions,
+    ) -> Result<Beside, Refusal> {
+        let mut beside = self.own_beside(
+            session_ref,
+            session,
+            ordinal,
+            mid,
+            role,
+            message,
+            run_id,
+            options,
+        )?;
+        if options.display_facts && beside.role.unwrap_or(role) == "assistant" {
+            beside.keep_times(self.store.snapshot(session_ref, |tx| tx.kept_calls(mid))?);
+        }
+        Ok(beside)
+    }
+
+    /// [`Self::beside`] from the stored message and this session's own records alone.
+    #[allow(clippy::too_many_arguments)]
+    fn own_beside(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -3608,9 +3669,7 @@ impl Runner {
                 run_id: run.run_id.clone(),
                 state: if paused { "paused".to_owned() } else { state },
                 reason,
-                // Only a run paused for an account limit has one, and this runner
-                // never pauses for that: such a run ends with an account wait.
-                resume_not_before_ms: None,
+                resume_not_before_ms: run.plan_pause().and_then(|plan| plan.resume_floor()),
                 awaits: wait,
             });
             if let Some(detail) = run.spend_limit() {
@@ -3810,6 +3869,7 @@ impl Runner {
             if let Some(detail) = run.spend_limit() {
                 status = status.with_spend_limit(detail.clone());
             }
+            status.resume_not_before_ms = run.plan_pause().and_then(|plan| plan.resume_floor());
             status = status.with_held_calls(live.held_calls);
         }
         if let Some(error) = run.run_error() {
@@ -3894,7 +3954,6 @@ impl Runner {
         } else {
             Some(self.live_run(session_ref, run)?)
         };
-        // Only the run's status says what an unfinished run waits for.
         let pause = live.filter(|live| live.paused);
         let state = if pause.is_some() {
             "paused"
@@ -3916,7 +3975,11 @@ impl Runner {
         if let Some(error) = run.run_error() {
             result = result.with_error(error);
         }
-        if let Some(wait) = run.ending_awaits(self.now()) {
+        if let Some(wait) = run
+            .plan_pause()
+            .map(|plan| plan.awaits())
+            .or_else(|| run.ending_awaits(self.now()))
+        {
             result = result.with_awaits(wait);
         }
         let facts = self.run_facts(session_ref, session, &run.run_id)?;

@@ -37,6 +37,14 @@ pub(super) async fn find(registry: &dyn Registry, agent: &str) -> Result<Folder,
                 format!("agent {agent} has no project on the receiver"),
             )
         })?;
+    of_project(registry, project).await
+}
+
+/// The one approved folder on this computer that belongs to `project`.
+pub(super) async fn of_project(
+    registry: &dyn Registry,
+    project: &str,
+) -> Result<Folder, ErrorBody> {
     let inventory = query(registry, "enumerate", json!({})).await?;
     let projects = inventory["projects"]
         .as_array()
@@ -53,7 +61,7 @@ pub(super) async fn find(registry: &dyn Registry, agent: &str) -> Result<Folder,
             let path = root["root"]
                 .as_str()
                 .ok_or_else(|| malformed("enumerate"))?;
-            if !Path::new(path).is_absolute() || !Path::new(path).is_dir() {
+            if !Path::new(path).is_absolute() || !is_directory(Path::new(path))? {
                 continue;
             }
             if query(registry, "resolve", json!({"canonicalRoot": path})).await?["projectId"]
@@ -81,6 +89,21 @@ pub(super) async fn find(registry: &dyn Registry, agent: &str) -> Result<Folder,
         project: project.to_owned(),
         path: path.to_owned(),
     })
+}
+
+pub(super) fn is_directory(path: &Path) -> Result<bool, ErrorBody> {
+    match path.metadata() {
+        Ok(metadata) => Ok(metadata.is_dir()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(super::stage::io_error(error)),
+    }
 }
 
 fn malformed(method: &str) -> ErrorBody {

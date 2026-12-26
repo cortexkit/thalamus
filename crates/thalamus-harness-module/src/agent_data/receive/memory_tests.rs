@@ -332,6 +332,7 @@ async fn check_round_trip(kind: Kind, snapshot: bool, count: usize) {
             Kind::ClaudeCode => Some("msg_memory_fixture".into()),
             Kind::OpenCode | Kind::Antigravity => None,
         },
+        needs_part: None,
     };
     if kind == Kind::Pi {
         loaded.rewrite_pi(TO, None).unwrap();
@@ -370,7 +371,7 @@ async fn check_round_trip(kind: Kind, snapshot: bool, count: usize) {
             Arc::new(crate::journal_hosts::FixtureHost {
                 kind,
                 root: PathBuf::new(),
-                version: String::new(),
+                version: Ok(String::new()),
             }),
         )
     };

@@ -72,18 +72,19 @@ repository = "https://github.com/cortexkit/thalamus"
 # tree hash at the old and new revs rather than the full tree, since the consumed
 # code can be identical while docs differ.
 #
-subc-protocol = "=0.40.1"
-subc-transport = "=0.20.0"
-subc-client-rs = "=0.50.4"
-subc-config = "=0.2.3"
-subc-jsonc = "=0.1.5"
-subc-os = "=0.1.62"
-cortexkit-role-tool-provider = "=0.15.42"
+subc-protocol = "=0.40.15"
+subc-transport = "=0.20.3"
+subc-client-rs = "=0.52.32"
+subc-config = "=0.2.18"
+subc-jsonc = "=0.1.7"
+subc-os = "=0.1.93"
+cortexkit-role-tool-provider = "=0.15.43"
 cortexkit-role-step-transform-provider = "=0.6.0"
 cortexkit-role-agent-data = "0.4.2"
 # The Claude Code gateway uses this protocol to serve history reads with message tags
 # it assigns.
-cortexkit-role-llm-runner = "=0.10.73"
+# `saved-output-files`: the writer of the files that keep a cut tool result whole.
+cortexkit-role-llm-runner = { version = "=0.10.81", features = ["saved-output-files"] }
 cortexkit-role-budget = "=0.1.11"
 fusiform-protocol = "=0.110.0"
 # The daemon's own project-root canonicalization: the spelling every route bind presents.
@@ -95,7 +96,7 @@ cortexkit-usage-steps = "=0.2.11"
 
 cortexkit-anthropic-policy = "=0.1.5"
 cortexkit-length-refusal = "=0.1.0"
-cortexkit-claustrum-client = "=0.22.0"
+cortexkit-claustrum-client = "=0.25.0"
 
 # The compaction wire contract and the library that renders replacement history views.
 cortexkit-role-compaction = "=0.5.6"
@@ -179,7 +180,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", 
 # where the workflow disagrees with this table, or where the daemon source at this
 # commit lacks a linked subc crate or declares an older version of it than Cargo.lock.
 #
-# The daemon at this commit is subc-daemon 0.64.18. Since 0.41.0 it carries a module's
+# The daemon at this commit is subc-daemon 0.75.5. Since 0.41.0 it carries a module's
 # containment (its process group and the hosted processes in it)
 # across a restart when `subc.jsonc` sets `carry_containment` for it, and sends
 # `module.draining {reason, deadline_ms}` before every stop. The module's own
@@ -197,8 +198,8 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", 
 # before the containment change is placed.
 [workspace.metadata.subc-test-daemon]
 repository = "cortexkit/subconscious"
-rev = "e94cd97aefcee9f05c7c2b8e742baf69a0a9403c"
-subc-daemon = "0.64.18"
+rev = "3ac7d34727c8ecb3a665d8b923a2c8b8dbbadf4b"
+subc-daemon = "0.75.5"
 
 # The production build this line's first card (a staged executable/configuration
 # deployment) rolls back to. Update when production moves; the ancestry boundary,
