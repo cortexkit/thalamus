@@ -86,6 +86,80 @@ pub fn turns(conn: &Connection, chat: &str, turns: usize) {
     tx.commit().unwrap();
 }
 
+/// When [`open_opencode_2`] converted the store: after everything that [`turns`] writes.
+#[allow(dead_code)]
+pub const CONVERTED_AT: i64 = 10_000;
+
+/// Open the store with OpenCode 2 for the first time: it adds its tables and converts every
+/// chat, here chats of text alone. It keeps the ids and the times, and leaves OpenCode 1's own
+/// tables as they are.
+#[allow(dead_code)]
+pub fn open_opencode_2(conn: &Connection) {
+    conn.execute_batch(include_str!("testdata/opencode2-2.6.7.sql"))
+        .unwrap();
+    conn.execute_batch(
+        "INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version,
+            time_created, time_updated)
+         SELECT id, project_id, parent_id, slug, directory, title, version, time_created,
+            time_updated FROM session;
+         INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+         SELECT id, session_id, json_extract(data, '$.role'),
+            ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY time_created, id) - 1,
+            time_created, time_updated,
+            (SELECT CASE json_extract(message.data, '$.role')
+                WHEN 'user' THEN json_object('text', json_extract(part.data, '$.text'),
+                    'time', json_object('created', message.time_created))
+                ELSE json_object('agent', 'build',
+                    'model', json_object('providerID', 'fixture', 'id', 'model'),
+                    'content', json_array(json(part.data)), 'finish', 'stop', 'time',
+                    json_object('created', message.time_created, 'completed', message.time_created + 1))
+                END FROM part WHERE part.message_id=message.id)
+         FROM message;",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO kv VALUES ('migration.v1-v2', '{\"phase\":\"completed\"}', ?1, ?1)",
+        [CONVERTED_AT],
+    )
+    .unwrap();
+}
+
+/// Go on with the chat in OpenCode 1: a prompt and an answer at `at`.
+#[allow(dead_code)]
+pub fn go_on(conn: &Connection, chat: &str, at: i64) {
+    for (role, at) in [("user", at), ("assistant", at + 5)] {
+        let id = format!("msg_{chat}_later_{at}");
+        message(conn, chat, &id, role, at);
+        let text = json!({"type": "text", "text": format!("{role} at {at} of {chat}")});
+        part(conn, chat, &id, &format!("prt_{id}"), text);
+    }
+    touch(conn, "session", chat, at + 6);
+}
+
+/// Go on with the chat in OpenCode 2, with a prompt.
+#[allow(dead_code)]
+pub fn go_on_in_2(conn: &Connection, chat: &str, at: i64) {
+    let data = json!({"text": format!("OpenCode 2 at {at}"), "time": {"created": at}});
+    conn.execute(
+        "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+         VALUES (?1, ?2, 'user', (SELECT IFNULL(MAX(seq), -1) + 1 FROM session_message
+            WHERE session_id=?2), ?3, ?3, ?4)",
+        params![format!("msg_{chat}_new_{at}"), chat, at, data.to_string()],
+    )
+    .unwrap();
+    touch(conn, "session_v2", chat, at);
+}
+
+/// Change the chat in `table` at `at`, as a new title does.
+#[allow(dead_code)]
+pub fn touch(conn: &Connection, table: &str, chat: &str, at: i64) {
+    let changed = conn.execute(
+        &format!("UPDATE {table} SET time_updated=?2 WHERE id=?1"),
+        params![chat, at],
+    );
+    assert_eq!(changed.unwrap(), 1);
+}
+
 /// What the Magic Context plugin of OpenCode 1 wrote as the summary of its marker.
 pub const PLUGIN_SUMMARY: &str =
     "[Compacted by magic-context — session history is managed by the plugin]";

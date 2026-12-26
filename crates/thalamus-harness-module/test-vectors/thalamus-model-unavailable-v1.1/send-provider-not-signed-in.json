@@ -1,0 +1,8 @@
+{
+  "code": "provider_not_signed_in",
+  "detail": {
+    "model": "big-model",
+    "provider": "example-provider"
+  },
+  "message": "There is no active key or sign-in for example-provider. Add one, or choose another model."
+}

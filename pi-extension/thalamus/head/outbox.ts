@@ -25,7 +25,8 @@ export type QueuedReport = {
 export type ReportQueue = {
   // Keeps `entry`, durably, before it is sent.
   add(entry: QueuedReport): void;
-  // Every entry kept, oldest first.
+  // Every entry kept, oldest first. Throws when the queue can't be read, as `refusals` and
+  // `settle` do; it is then as it was.
   entries(): QueuedReport[];
   // How many refusals for this run and step are still queued.
   refusals(key: ReportKey): number;
@@ -34,9 +35,12 @@ export type ReportQueue = {
   settle(sent: QueuedReport[], acks: unknown): void;
 };
 
+const UNREAD = "unread";
+
 // The queue kept in `file`, which only this process writes: owner-only, each entry
 // appended and flushed to disk before the report is sent.
 export function fileQueue(file: string): ReportQueue {
+  // Which state of the file `pending` was read from; undefined is no file.
   let stamp: string | undefined;
   let pending: QueuedReport[] = [];
   const counts = new Map<string, number>();
@@ -55,16 +59,29 @@ export function fileQueue(file: string): ReportQueue {
     try {
       const { ino, size, mtimeNs } = statSync(file, { bigint: true });
       return `${ino}:${size}:${mtimeNs}`;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
+  }
+  // After a write of this queue's own. When the file can't be looked at, the next read takes
+  // it whole.
+  function written() {
+    try {
+      stamp = fingerprint();
     } catch {
-      return undefined;
+      stamp = UNREAD;
     }
   }
   function lines(): string[] {
     let text: string;
     try {
       text = readFileSync(file, "utf8");
-    } catch {
-      return [];
+    } catch (error) {
+      // Only a missing file is an empty queue. After any other failure the reports are still
+      // there, so nothing may be written over them.
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
     }
     return text.split("\n").filter((line) => line.trim() !== "");
   }
@@ -87,7 +104,13 @@ export function fileQueue(file: string): ReportQueue {
   }
   return {
     add(entry) {
-      refresh();
+      let known = true;
+      try {
+        refresh();
+      } catch {
+        // The new report is kept all the same, and the next read takes the whole file.
+        known = false;
+      }
       mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
       const fd = openSync(file, "a", 0o600);
       try {
@@ -96,7 +119,11 @@ export function fileQueue(file: string): ReportQueue {
       } finally {
         closeSync(fd);
       }
-      stamp = fingerprint();
+      if (!known) {
+        stamp = UNREAD;
+        return;
+      }
+      written();
       pending.push(entry);
       count(entry);
     },
@@ -135,7 +162,7 @@ export function fileQueue(file: string): ReportQueue {
         }
         renameSync(next, file);
       }
-      stamp = fingerprint();
+      written();
       replace(left);
     },
   };

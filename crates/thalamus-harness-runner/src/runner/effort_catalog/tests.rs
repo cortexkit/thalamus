@@ -151,6 +151,7 @@ async fn uncovered_plane_counts_as_a_catalog_answer_not_an_outage() {
             Err(Error::Refused {
                 code: "no_coverage".into(),
                 message: "no billing plane declared".into(),
+                detail: None,
             })
         }
     }

@@ -3,6 +3,8 @@
 use super::*;
 
 const PENDING: &str = "pending_tool_starts";
+/// The events of a reply's calls that wait behind its own held start.
+const CALLS: &str = "calls";
 
 pub(super) fn recorded(
     tx: &store::Tx<'_>,
@@ -37,8 +39,43 @@ pub(super) fn start(
         hold(state, &key, control, run);
         return Ok(());
     }
-    tx.event(control);
+    tell(tx, state, control);
     Ok(())
+}
+
+/// Write one of a call's events. While the start of the reply that holds the call waits to be
+/// told (`canonical_controls[mid].held`), the event waits behind it: Pi can run a call before
+/// the runner has read the reply from its journal, and a call is never told of before the
+/// message that it is in.
+pub(super) fn tell(tx: &mut store::Tx<'_>, state: &mut Value, control: Value) {
+    let held = control["event"]["mid"]
+        .as_str()
+        .and_then(|mid| {
+            state
+                .get_mut("canonical_controls")?
+                .get_mut(mid)?
+                .get_mut("held")
+        })
+        .and_then(Value::as_object_mut);
+    let Some(held) = held else {
+        tx.event(control);
+        return;
+    };
+    match held.get_mut(CALLS).and_then(Value::as_array_mut) {
+        Some(calls) => calls.push(control),
+        None => {
+            held.insert(CALLS.into(), json!([control]));
+        }
+    }
+}
+
+/// Write the calls' events that waited behind `held`, a reply's start that was just told.
+pub(super) fn tell_waiting(tx: &mut store::Tx<'_>, held: &mut Value) {
+    if let Value::Array(calls) = held[CALLS].take() {
+        for control in calls {
+            tx.event(control);
+        }
+    }
 }
 
 /// OpenCode supplies its own start time. Only the dispatch record, not the runner's
@@ -84,6 +121,13 @@ pub(in crate::runner) fn dispatched(tx: &mut store::Tx<'_>, key: &str) -> rusqli
     Ok(())
 }
 
+/// Whether any call's start waits here for its dispatch.
+pub(super) fn any_waits(state: &Value) -> bool {
+    state[PENDING]
+        .as_object()
+        .is_some_and(|pending| !pending.is_empty())
+}
+
 /// Commit an early start exactly once, also when the host ended it without a dispatch.
 pub(super) fn release(
     tx: &mut store::Tx<'_>,
@@ -105,7 +149,7 @@ pub(super) fn release(
             control["event"]["started_at"] = json!(at);
         }
     }
-    tx.event(control);
+    tell(tx, state, control);
     Ok(true)
 }
 
