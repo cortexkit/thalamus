@@ -56,14 +56,14 @@ async fn finished(rig: &Rig, mock: &Mock, harness: &str, session: &str, run: &st
     }
 }
 
-/// What a reader sees of the chat: each message's number, its role and its words.
+/// What a reader sees of the chat: each message's number, its role and the program's own body.
 async fn told(rig: &Rig, harness: &str, session: &str) -> Vec<Value> {
     let page = rig
         .session_call_for(harness, session, "session.read", json!({}))
         .await;
     let messages = page["messages"].as_array();
     let messages = messages.unwrap_or_else(|| panic!("{harness}: {page}"));
-    let told = |message: &Value| json!([message["ordinal"], message["role"], message["text"]]);
+    let told = |message: &Value| json!([message["ordinal"], message["role"], message["message"]]);
     messages.iter().map(told).collect()
 }
 
@@ -177,7 +177,8 @@ async fn update(way: Way) {
             before[..],
             "{harness}'s old messages"
         );
-        let words = json!(after).to_string();
+        let asked = after.iter().filter(|message| message[1] == "user");
+        let words = json!(asked.collect::<Vec<_>>()).to_string();
         for once in ["at-work", "waits for its turn", "asked-after"] {
             assert_eq!(words.matches(once).count(), 1, "{harness} {once}: {words}");
         }
