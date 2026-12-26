@@ -1,0 +1,141 @@
+[
+  {
+    "cursor": {
+      "session": "9a0e94e00a012eac",
+      "sub_index": 0,
+      "wal_seq": 6
+    },
+    "delivery": "queue",
+    "kind": "control",
+    "run_id": "run_6b788645ab38af726a74e48d",
+    "runner_event": "send_accepted",
+    "send_id": "[\"prefrontal-core\",\"text-2\"]",
+    "seq": 1
+  },
+  {
+    "cursor": {
+      "session": "9a0e94e00a012eac",
+      "sub_index": 0,
+      "wal_seq": 7
+    },
+    "event": {
+      "mid": "8d3f2c546c49034bdf38aab2db2d6f825548f2104fbbca9e48dba7c58def8fb9",
+      "type": "message_started"
+    },
+    "kind": "control",
+    "seq": 2
+  },
+  {
+    "cursor": {
+      "session": "9a0e94e00a012eac",
+      "sub_index": 1,
+      "wal_seq": 7
+    },
+    "event": {
+      "mid": "8d3f2c546c49034bdf38aab2db2d6f825548f2104fbbca9e48dba7c58def8fb9",
+      "type": "message_finished"
+    },
+    "kind": "control",
+    "mid": "8d3f2c546c49034bdf38aab2db2d6f825548f2104fbbca9e48dba7c58def8fb9",
+    "ordinal": 4,
+    "role": "user",
+    "runner_event": "message",
+    "seq": 3
+  },
+  {
+    "as": "turn",
+    "cursor": {
+      "session": "9a0e94e00a012eac",
+      "sub_index": 0,
+      "wal_seq": 8
+    },
+    "kind": "control",
+    "ref": "run_6b788645ab38af726a74e48d",
+    "runner_event": "delivered",
+    "send_id": "[\"prefrontal-core\",\"text-2\"]",
+    "seq": 4
+  },
+  {
+    "cursor": {
+      "session": "9a0e94e00a012eac",
+      "sub_index": 1,
+      "wal_seq": 8
+    },
+    "event": {
+      "run_id": "run_6b788645ab38af726a74e48d",
+      "type": "run_started"
+    },
+    "kind": "control",
+    "run_id": "run_6b788645ab38af726a74e48d",
+    "runner_event": "run_started",
+    "seq": 5
+  },
+  {
+    "event": {
+      "kind": "reasoning",
+      "mid": "msg_text_stopped",
+      "order": 0,
+      "type": "block_started"
+    },
+    "kind": "display",
+    "seq": 6
+  },
+  {
+    "event": {
+      "delta": "thinking it over",
+      "message_id": "",
+      "mid": "msg_text_stopped",
+      "order": 0,
+      "part": "0",
+      "type": "reasoning_delta"
+    },
+    "kind": "display",
+    "seq": 7
+  },
+  {
+    "event": {
+      "kind": "text",
+      "mid": "msg_text_stopped",
+      "order": 1,
+      "type": "block_started"
+    },
+    "kind": "display",
+    "seq": 8
+  },
+  {
+    "event": {
+      "delta": "The unfinished words.",
+      "message_id": "",
+      "mid": "msg_text_stopped",
+      "order": 1,
+      "part": "1",
+      "type": "text_delta"
+    },
+    "kind": "display",
+    "seq": 9
+  },
+  {
+    "event": {
+      "type": "display_reset"
+    },
+    "kind": "display",
+    "seq": 10
+  },
+  {
+    "cursor": {
+      "session": "9a0e94e00a012eac",
+      "sub_index": 0,
+      "wal_seq": 9
+    },
+    "event": {
+      "reason": "cancelled",
+      "run_id": "run_6b788645ab38af726a74e48d",
+      "type": "run_finished"
+    },
+    "kind": "control",
+    "run_id": "run_6b788645ab38af726a74e48d",
+    "runner_event": "run_ended",
+    "seq": 11,
+    "state": "cancelled"
+  }
+]

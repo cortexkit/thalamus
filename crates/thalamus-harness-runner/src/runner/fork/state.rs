@@ -42,6 +42,8 @@ pub struct Flight {
     pub step: Value,
     /// The head's account the fork must be served on, when the head's was routed.
     pub account: Option<super::FrozenAccount>,
+    /// The provider and model that the fork's request goes to, as routing names them.
+    route: Option<(String, String)>,
     /// The head's system text and tools, which the child's sessions offer.
     pub tools: Value,
     pub effort_change: Option<super::effort::Change>,
@@ -87,6 +89,9 @@ impl Flight {
             session_ref,
             child,
             step,
+            route: account
+                .as_ref()
+                .map(|account| (account.provider.clone(), account.model.clone())),
             account,
             tools,
             effort_change: None,
@@ -105,6 +110,23 @@ impl Flight {
     pub fn with_effort(mut self, change: Option<super::effort::Change>) -> Self {
         self.effort_change = change;
         self
+    }
+
+    /// The fork is on `model` (`{providerID, id}`). The head's account names its provider and
+    /// model itself, when the module knows it.
+    pub fn with_model(mut self, model: &Value) -> Self {
+        let named = || {
+            let provider = model["providerID"].as_str()?;
+            let provider = crate::runner::provider_names::fleet_provider(provider);
+            Some((provider.to_owned(), model["id"].as_str()?.to_owned()))
+        };
+        self.route = self.route.or_else(named);
+        self
+    }
+
+    /// The provider and model to ask routing for.
+    pub fn route(&self) -> Option<(String, String)> {
+        self.route.clone()
     }
 
     pub fn effort_sent(&self) {

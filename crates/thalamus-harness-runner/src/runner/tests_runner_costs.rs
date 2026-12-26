@@ -386,6 +386,11 @@ async fn an_expired_session_whose_cleanup_finished_is_not_visited_again() {
 async fn the_entries_of_an_expired_cleaned_session_are_dropped() {
     let rig = stand_in::fixture();
     let reference = expired_and_cleaned(&rig, &owner_named("costs-expired-entries")).await;
+    let living = settled(&rig, &owner_named("costs-living-entries")).await;
+    for session in [&reference, &living] {
+        rig.runner.record_answered_output(session, &json!({}));
+        rig.runner.note_pi_move_version(session, "native", "1.12.0");
+    }
     for _ in 0..61 {
         tokio::time::advance(std::time::Duration::from_secs(1)).await;
         rig.runner.sweep().await;
@@ -403,4 +408,10 @@ async fn the_entries_of_an_expired_cleaned_session_are_dropped() {
         (false, false, false),
         "lock, send gate, signal kept"
     );
+    let caps = rig.runner.answered_output_caps.lock().unwrap();
+    let versions = rig.runner.pi_move_versions.lock().unwrap();
+    for (session, kept) in [(&reference, false), (&living, true)] {
+        assert_eq!(caps.contains_key(session), kept);
+        assert_eq!(versions.contains_key(session), kept);
+    }
 }
