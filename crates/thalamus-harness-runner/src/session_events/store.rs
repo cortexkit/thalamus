@@ -93,13 +93,16 @@ impl Bodies {
         )
         .transpose()
     }
-    /// The oldest retained bodies with no recorded publish, at most `limit`, oldest first.
+    /// The first retained bodies with no recorded publish, at most `limit`, in the order
+    /// they were stored. That order is the rowid's: `retained_at` is the wall clock, which
+    /// can be set back between two writes, and a turn's end sent after the next turn's
+    /// start shows a working chat as idle.
     /// A body is stored when its notice is queued, so one whose module stopped before
     /// publishing it is found here, as is one the memory queue had no room for and one
     /// the bus took but whose publish mark failed.
     pub(super) fn unpublished(&self, limit: usize) -> Result<Vec<Notice>, Error> {
         let keys = self.0.with_read(|conn| {
-            let mut statement = conn.prepare("SELECT event_key FROM harness_event_body WHERE published_at IS NULL ORDER BY retained_at, rowid LIMIT ?1")?;
+            let mut statement = conn.prepare("SELECT event_key FROM harness_event_body WHERE published_at IS NULL ORDER BY rowid LIMIT ?1")?;
             let keys = statement
                 .query_map([sql_i64(limit)?], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;

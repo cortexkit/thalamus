@@ -436,6 +436,68 @@ async fn a_queued_event_survives_a_stop_before_its_publish() {
     assert_eq!(published_sequences(&bus), [1, 2, 3]);
 }
 
+/// Notices left by a stop go out in the order they were stored, also when the wall clock
+/// was set back between their writes.
+#[tokio::test]
+async fn a_replay_after_a_restart_keeps_the_stored_order_when_the_clock_went_back() {
+    let (_root, store, publisher) = fixture();
+    for (sequence, retained_at) in [(1, 200), (2, 190), (3, 195)] {
+        let stored = idle(sequence);
+        publisher.enqueue(stored.clone());
+        store
+            .with_conn_fenced(|db| {
+                db.execute(
+                    "UPDATE harness_event_body SET retained_at=?1 WHERE event_key=?2",
+                    rusqlite::params![retained_at, stored.event_key],
+                )
+            })
+            .unwrap();
+    }
+    drop(publisher);
+    let restarted = Publisher::open(store, &crate::session_events::Unreported).unwrap();
+    let bus = FakeBus::default();
+    for _ in 0..3 {
+        restarted.flush_one(&bus).await;
+    }
+    assert_eq!(published_sequences(&bus), [1, 2, 3]);
+}
+
+/// When the store can't be read at the start, the notices it still holds are read again
+/// later and go out ahead of newer ones, without another restart or a full queue.
+#[tokio::test]
+async fn a_failed_read_at_the_start_still_owes_the_stored_notices() {
+    let (_root, store, publisher) = fixture();
+    let older = idle(1);
+    publisher.enqueue(older.clone());
+    drop(publisher);
+    let set_scope = |scope: Option<&str>| {
+        store
+            .with_conn_fenced(|db| {
+                db.execute(
+                    "UPDATE harness_event_body SET scope=?1 WHERE event_key=?2",
+                    rusqlite::params![scope, older.event_key],
+                )
+            })
+            .unwrap();
+    };
+    // A scope that doesn't decode fails the whole read.
+    set_scope(Some("{}"));
+    let restarted = Publisher::open(store.clone(), &crate::session_events::Unreported).unwrap();
+    assert_eq!(restarted.snapshot()["reason"], "body_replay_failed");
+    let bus = FakeBus::default();
+    restarted.enqueue(idle(2));
+    restarted.flush_one(&bus).await;
+    assert_eq!(published_sequences(&bus), [0u64; 0]);
+    assert_eq!(restarted.snapshot()["reason"], "body_replay_failed");
+
+    set_scope(None);
+    for _ in 0..3 {
+        restarted.flush_one(&bus).await;
+    }
+    assert_eq!(published_sequences(&bus), [1, 2]);
+    assert_eq!(restarted.snapshot()["reason"], Value::Null);
+}
+
 #[test]
 fn visibility_is_core_authorized_agent_or_exact_own_scope() {
     let n = notice();

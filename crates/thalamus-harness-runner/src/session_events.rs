@@ -235,10 +235,11 @@ impl FailureReporter for TracingFailureReporter {
 #[derive(Default)]
 pub struct Buffer {
     notices: VecDeque<Notice>,
-    // Set while stored notices wait that the memory queue doesn't hold, because it was
-    // full when they arrived. Until a read of the store finds none left behind, every
-    // new notice waits in the store too, so none overtakes an older one.
-    spilled: bool,
+    // Set while stored notices may wait that the memory queue doesn't hold: it was full
+    // when they arrived, or the store couldn't be read when the module started. Until a
+    // read of the store finds none left behind, every new notice waits in the store too,
+    // so none overtakes an older one.
+    refill_owed: bool,
     // How many notices went to the store alone, so a read of the store can tell whether
     // one arrived while it ran and may be missing from what it read.
     spills: u64,
@@ -321,22 +322,29 @@ impl Publisher {
         // failed) are queued again, oldest first, ahead of new events. They keep their
         // original keys, so a consumer that deduplicates by key recognizes one the bus
         // did deliver. More than the queue holds wait in the store and are read back as
-        // the queue drains.
-        let notices: VecDeque<Notice> = match bodies.unpublished(BUFFER_CAPACITY) {
-            Ok(notices) => notices.into(),
+        // the queue drains. A read that fails says nothing about what waits there, so
+        // the worker owes the store another one before any newer notice goes out.
+        let mut reason = None;
+        let (notices, refill_owed) = match bodies.unpublished(BUFFER_CAPACITY) {
+            Ok(notices) => {
+                let full = notices.len() == BUFFER_CAPACITY;
+                (VecDeque::from(notices), full)
+            }
             Err(_) => {
+                reason = Some("body_replay_failed");
                 failure_reporter.report("body_replay_failed");
-                VecDeque::new()
+                (VecDeque::new(), true)
             }
         };
         let publisher = Arc::new(Self {
             bodies,
             snapshot: Snapshot {
                 queued: AtomicUsize::new(notices.len()),
+                reason: Mutex::new(reason),
                 ..Snapshot::default()
             },
             buffer: Mutex::new(Buffer {
-                spilled: notices.len() == BUFFER_CAPACITY,
+                refill_owed,
                 notices,
                 ..Buffer::default()
             }),
@@ -378,7 +386,7 @@ impl Publisher {
                     publisher.failure_reporter.report(reason);
                 } else {
                     let buffer = publisher.buffer.lock().unwrap_or_else(|p| p.into_inner());
-                    if buffer.notices.is_empty() && !buffer.spilled {
+                    if buffer.notices.is_empty() && !buffer.refill_owed {
                         *publisher
                             .snapshot
                             .reason
@@ -456,12 +464,12 @@ impl Publisher {
     pub(crate) fn stores_in(&self, store: &Arc<cortexkit_store::SqliteStore>) -> bool {
         self.bodies.stored_in(store)
     }
-    /// Once the memory queue has drained, queue the stored notices it had no room for,
-    /// oldest first. False when the store could not be read.
+    /// Once the memory queue has drained, queue the stored notices it doesn't hold, in the
+    /// order they were stored. False when the store could not be read.
     async fn refill(&self) -> bool {
         let seen = {
             let buffer = self.buffer.lock().unwrap_or_else(|p| p.into_inner());
-            if !buffer.notices.is_empty() || !buffer.spilled {
+            if !buffer.notices.is_empty() || !buffer.refill_owed {
                 return true;
             }
             buffer.spills
@@ -471,6 +479,11 @@ impl Publisher {
         let Ok(Ok(stored)) =
             tokio::task::spawn_blocking(move || bodies.unpublished(capacity)).await
         else {
+            *self
+                .snapshot
+                .reason
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some("body_replay_failed");
             self.failure_reporter.report("body_replay_failed");
             return false;
         };
@@ -478,7 +491,7 @@ impl Publisher {
         // Notices stay in the store while more wait there than the queue holds, or when one
         // was stored while the read ran and may be missing from it: a later notice must
         // not go out ahead of it.
-        buffer.spilled = stored.len() == capacity || buffer.spills != seen;
+        buffer.refill_owed = stored.len() == capacity || buffer.spills != seen;
         buffer.notices.extend(stored);
         self.snapshot
             .queued
@@ -518,7 +531,7 @@ impl Publisher {
                 self.snapshot.queued.store(buffer.notices.len(), Ordering::Relaxed);
             }
             tracing::debug!(target: "session_events", reason = "step_seq_not_increasing", "step hint dropped");
-            if !buffer.notices.is_empty() || buffer.spilled {
+            if !buffer.notices.is_empty() || buffer.refill_owed {
                 self.notify.notify_one();
             }
             true
@@ -585,7 +598,7 @@ impl Publisher {
                     .reason
                     .lock()
                     .unwrap_or_else(|p| p.into_inner()) = None;
-                if !buffer.notices.is_empty() || buffer.spilled {
+                if !buffer.notices.is_empty() || buffer.refill_owed {
                     self.notify.notify_one();
                 }
             }
@@ -634,8 +647,8 @@ impl Staged<'_> {
         } = self;
         let mut refused = 0;
         for (notice, stored) in notices {
-            if stored && (buffer.spilled || buffer.notices.len() == publisher.capacity) {
-                buffer.spilled = true;
+            if stored && (buffer.refill_owed || buffer.notices.len() == publisher.capacity) {
+                buffer.refill_owed = true;
                 buffer.spills = buffer.spills.wrapping_add(1);
             } else {
                 if buffer.notices.len() == publisher.capacity {

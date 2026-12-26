@@ -223,7 +223,7 @@ fn stored_unpublished(f: &stand_in::Fixture) -> Vec<String> {
         .with_read(|conn| {
             let mut statement = conn.prepare(
                 "SELECT event_key FROM harness_event_body WHERE published_at IS NULL \
-                 ORDER BY retained_at, rowid",
+                 ORDER BY rowid",
             )?;
             let keys = statement
                 .query_map([], |row| row.get::<_, String>(0))?

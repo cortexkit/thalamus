@@ -392,8 +392,10 @@ commits, the publisher writes each notice's exact body to SQLite before queueing
 This may wait for the SQLite writer, but not for a credential RPC, NATS or a publish
 acknowledgement. A separate worker publishes the notices.
 The memory queue holds at most 256; stored notices beyond that limit wait in SQLite
-and are read back oldest first. After a restart the worker retries retained bodies
-without a recorded acknowledgement, using their original keys. If the body write
+and are read back in the order they were stored. After a restart the worker retries
+retained bodies without a recorded acknowledgement in that order, using their original
+keys. If they can't be read, `body_replay_failed` stays the last reason code, and newer
+stored notices wait until a read succeeds. If the body write
 fails, the notice can only be queued in memory; when that queue is already full,
 adding it drops the oldest notice and increments `dropped_oldest`.
 
