@@ -659,11 +659,11 @@ async fn a_removal_takes_the_chat_out_of_a_copy_that_has_it_on_an_earlier_line()
         .with_read(|conn| {
             conn.prepare(read)?
                 .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect::<Result<Vec<(String, u64)>, _>>()
+                .collect::<Result<Vec<(String, u32)>, _>>()
         })
         .unwrap();
     let count = retained_names(&db).len();
-    let (reference, generation) = &chats[0];
+    let (reference, generation) = (&chats[0].0, u64::from(chats[0].1));
     let release = |generation| {
         let line = crate::runner::lineage::lineage_id(reference, generation);
         let ids = crate::runner::retention::removal_ids(reference, &line, 123, "policy_released");
@@ -673,7 +673,7 @@ async fn a_removal_takes_the_chat_out_of_a_copy_that_has_it_on_an_earlier_line()
     };
     // The chat of an earlier lifetime was released on this generation, and the present one began
     // on it.
-    assert_eq!(release(*generation), count, "a later chat was removed");
+    assert_eq!(release(generation), count, "a later chat was removed");
     assert_eq!(release(generation + 1), count - 1);
 }
 
