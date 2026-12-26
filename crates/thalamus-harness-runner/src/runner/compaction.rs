@@ -1114,7 +1114,12 @@ impl Runner {
         }
         let rows = match host.transcript_after(&session.key, &handle.id, after).await {
             Ok(rows) => Ok(rows),
-            Err(thalamus_harness::read_surface::ReadError::Unsupported) => {
+            // A host that answers only for the chats in its memory has nothing of an idle one. Its
+            // finished messages are all written, and the harness's store has them.
+            Err(
+                thalamus_harness::read_surface::ReadError::Unsupported
+                | thalamus_harness::read_surface::ReadError::SessionGone,
+            ) => {
                 let reader = self
                     .store
                     .read(session_ref, |tx| tx.content_reader())
