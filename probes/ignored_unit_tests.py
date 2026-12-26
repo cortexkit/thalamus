@@ -51,6 +51,7 @@ CORPUS_REPLAYS: set[str] = set()
 # This writes a private store read by a test executable built from a pinned runner.
 LOCAL_ROLLBACK_PROBES = {
     # Run crates/thalamus-harness-module/tests/tool_version_downgrade/run.sh.
+    "thalamus-harness-module harness_versions::tests::the_next_list_is_offered_whole",
     "thalamus-harness-module runner_tests::head_tools_tests::tool_version_tests::write_store_for_tool_version_downgrade",
 }
 
@@ -129,6 +130,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module antigravity::host::tests_real::message_hooks::real_antigravity_a_word_that_a_module_took_out_is_nowhere",
     "thalamus-harness-module antigravity::host::tests_real::message_hooks::real_antigravity_a_hook_taken_away_during_a_run_is_not_asked_after_a_restart",
     "thalamus-harness-module antigravity::host::tests_real::post_tool::real_antigravity_a_secret_across_the_cut_is_hidden",
+    "thalamus-harness-module antigravity::host::tests_real::post_tool::real_antigravity_the_note_names_the_file_with_the_whole_text",
     "thalamus-harness-module antigravity::host::tests_real::parity::real_antigravity_waiting_messages_are_withdrawn_and_promoted",
     "thalamus-harness-module antigravity::host::tests_real::parity::real_antigravity_a_message_the_turn_stopped_for_can_no_longer_be_withdrawn",
     "thalamus-harness-module antigravity::host::tests_real::parity::real_antigravity_an_interrupt_stops_the_turn_and_a_lost_agent_leaves_a_reason",
@@ -286,10 +288,12 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::message_hooks::real_claude_code_a_word_that_a_module_took_out_is_nowhere",
     "thalamus-harness-module runner::tests_claude_code_real::message_hooks::real_claude_code_a_hook_taken_away_during_a_run_is_not_asked_after_a_restart",
     "thalamus-harness-module runner::tests_claude_code_real::post_tool::real_claude_code_a_secret_across_the_cut_is_hidden",
+    "thalamus-harness-module runner::tests_claude_code_real::post_tool::real_claude_code_the_note_names_the_file_with_the_whole_text",
     "thalamus-harness-module runner::tests_opencode2_real::pre_tool::real_opencode2_a_denied_and_a_rewritten_tool_call",
     "thalamus-harness-module runner::tests_opencode2_real::message_hooks::real_opencode2_a_word_that_a_module_took_out_is_nowhere",
     "thalamus-harness-module runner::tests_opencode2_real::message_hooks::real_opencode2_a_hook_taken_away_during_a_run_is_not_asked_after_a_restart",
     "thalamus-harness-module runner::tests_opencode2_real::post_tool::real_opencode2_a_secret_across_the_cut_is_hidden",
+    "thalamus-harness-module runner::tests_opencode2_real::post_tool::real_opencode2_the_note_names_the_file_with_the_whole_text",
     # A real server killed during streamed output leaves a partial reply for live intake.
     "thalamus-harness-module runner::tests_opencode2_real::abandoned_reply::unwoken::real_opencode2_resumes_a_cut_turn_whose_prompt_waits_unwoken",
     "thalamus-harness-module runner::tests_opencode2_real::abandoned_reply::unwoken::real_opencode2_a_stop_takes_back_a_resume_prompt_that_waits",
@@ -461,7 +465,8 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_user_command_replies_are_private_to_the_owner_relay",
     "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_stream_resumes_strictly_after_a_read_head",
     "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_retention_expires_a_worker_and_does_not_expire_a_listed_head",
-    "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_interrupt_waits_for_a_running_tool_and_starts_its_own_turn",
+    "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_interrupt_takes_back_a_running_batch_and_starts_its_own_turn",
+    "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_stop_takes_back_a_running_batch",
     "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_interrupt_reconciles_a_waiting_steer",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_with_closed_stdin_retries_once_then_reads_not_delivered",
     # The same setup, with the module controlling the hosted Pi over Pi's RPC mode: a turn's
@@ -508,6 +513,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::message_hooks::real_pi_a_word_that_a_module_took_out_is_nowhere",
     "thalamus-harness-module pi_hosted::tests::real::message_hooks::real_pi_a_hook_taken_away_during_a_run_is_not_asked_after_a_restart",
     "thalamus-harness-module pi_hosted::tests::real::post_tool::real_pi_a_secret_across_the_cut_is_hidden",
+    "thalamus-harness-module pi_hosted::tests::real::post_tool::real_pi_the_note_names_the_file_with_the_whole_text",
     "thalamus-harness-module pi_hosted::tests::real::shared_groups::real_pi_shared_groups_session_usage_does_not_decrease_on_undo",
     "thalamus-harness-module pi_hosted::tests::real::shared_groups::real_pi_shared_groups_system_text_default_requires_the_provider_declaration",
     "thalamus-harness-module pi_hosted::tests::real::shared_groups::real_pi_shared_groups_turn_directives_reads_wake_from_completed_text",
@@ -600,6 +606,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::supervise::catalog::tests::real_pi_catalog_lists_scoped_sign_in_models_and_recovers_after_timeout",
     "thalamus-harness-module pi_hosted::tests::real::sign_in_plugins::real_hosted_pi_catalog_probe_stops_while_models_are_pending",
     "thalamus-harness-module pi_hosted::supervise::catalog::tests::real_pi_catalog_ready_notices_refresh_the_serves_list",
+    # New models from the online lists: in a running head, and in a Pi started only for its
+    # list. A file stands in for pi.dev.
+    "thalamus-harness-module pi_hosted::tests::real::online_models::real_hosted_pi_learns_a_new_model_and_the_module_lists_it",
+    "thalamus-harness-module pi_hosted::supervise::catalog::repeat_tests::real_pi_started_for_its_list_offers_a_model_released_after_it",
     "thalamus-harness-module pi_hosted::tests::real::sign_in_plugins::real_hosted_pi_paid_platform_serves_lists_the_exact_catalog_models",
     "thalamus-harness-module pi_hosted::tests::real::sign_in_plugins::real_hosted_pi_runs_google_models_on_claustrums_google_platform_provider",
     # The same setup with a stand-in auth plugin that reports a 429 as `exhausted` through
@@ -708,6 +718,14 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_head::open::tests::intake::real_pi_a_call_closed_without_a_result_is_served_as_an_error_and_can_be_cut",
     "thalamus-harness-module runner::tests_claude_code_real::agent_streams::real_claude_code_session_file_is_rebuilt_exactly_from_its_stream",
     "thalamus-harness-module runner::tests_claude_code_real::agent_streams::real_claude_code_quick_session_comes_back_by_itself",
+    # The same after the computer was lost and its user has another home folder on the new one.
+    "thalamus-harness-module runner::tests_claude_code_real::agent_streams::real_claude_code_session_comes_back_on_another_computer",
+    "thalamus-harness-module runner::tests_claude_code_real::agent_streams::real_claude_code_moved_session_comes_back_on_another_computer",
+    "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_session_comes_back_on_another_computer",
+    "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_moved_session_comes_back_on_another_computer",
+    "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_session_comes_back_on_another_computer",
+    "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_moved_session_comes_back_on_another_computer",
+    "thalamus-harness-module antigravity::host::tests_real::restored_journal::real_antigravity_a_chat_comes_back_on_another_computer",
     # A GPT session admits a plan offering apply_patch and write but no edit. Its
     # apply_patch call runs in the module, and the model gets the result without a prompt.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_plan_without_edit_runs_its_apply_patch",
@@ -1070,6 +1088,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::host_update_drain::real_opencode2_model_facts_path_change_waits_for_the_next_launch",
     "thalamus-harness-module runner::tests_opencode2_real::host_update_drain::real_opencode2_adopts_carried_server_with_older_model_facts",
     "thalamus-harness-module runner::tests_opencode2_real::host_update_drain::real_opencode2_a_withdrawn_catalog_stops_the_server_until_it_is_trusted_again",
+    "thalamus-harness-module runner::tests_opencode2_real::live_models::real_opencode2_takes_a_new_model_while_it_runs",
     "thalamus-harness-module runner::tests_opencode2_real::host_update_drain::real_opencode2_missing_relay_grant_drains_then_launches_with_a_fresh_grant",
     "thalamus-harness-module runner::tests_opencode2_real::host_update_drain::real_opencode2_launch_update_interrupts_only_at_the_drain_bound",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_runs_end_by_their_holders_evidence_with_its_reason",
@@ -1479,6 +1498,7 @@ LOCAL_HOST_BINARY = {
     # Without either it refuses to run.
     "thalamus-harness-module runner::tests_claude_code_real::compaction_live::real_claude_code_renders_a_view_mid_tool_loop_on_a_live_model",
     "thalamus-harness-module runner::tests_claude_code_real::stopped_reply::real_claude_code_leaves_a_stopped_answer_out_of_the_chat",
+    "thalamus-harness-module runner::tests_claude_code_real::stopped_reply::real_claude_code_shows_nothing_of_its_own_right_after_a_stop",
     "thalamus-harness-module antigravity::host::tests_real::stopped_reply::real_antigravity_a_stopped_reply_is_neither_shown_nor_sent",
     "thalamus-harness-module antigravity::host::tests_real::stopped_reply::real_antigravity_a_stopped_reply_found_after_a_restart_is_left_out",
     "thalamus-harness-module antigravity::host::tests_real::stopped_reply::real_antigravity_a_stopped_reply_stored_before_the_rule_stays_as_it_was",
@@ -1621,6 +1641,14 @@ LOCAL_CAPACITY = {
     "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::number_fill_cost::opencode2_number_fill_host_cost",
     "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::opencode2_runner_cost_at_123000_messages",
     "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::opencode2_runner_cost_at_240000_messages",
+    # An imported chat's whole history taken in from the server (prints the whole time,
+    # each part's, the store's writes by call site, and the time per 1,000 messages).
+    "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::intake_cost::opencode2_first_intake_cost_at_2000_messages",
+    "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::intake_cost::opencode2_first_intake_cost_at_20000_messages",
+    "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::intake_cost::opencode2_first_intake_cost_at_60000_messages",
+    "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::intake_cost::opencode2_first_intake_cost_at_140000_messages",
+    "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::intake_cost::opencode2_first_intake_cost_of_2000_messages_typed_since",
+    "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::intake_cost::opencode2_first_intake_cost_of_20000_messages_typed_since",
     # A moved session's 123,000 rows taken in from its rows file while a small session
     # runs turns (prints the intake's time and longest write, the turns' times, peak
     # memory and the requests made of the server).
