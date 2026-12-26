@@ -16,6 +16,7 @@ pub mod opencode2;
 #[path = "list_pi.rs"]
 pub mod pi;
 
+use opencode1::Origin;
 pub use opencode2::classify_native as classify_opencode2;
 pub(crate) use pi::classify as classify_pi;
 
@@ -84,6 +85,11 @@ struct Session {
     supported: bool,
     unsupported: Option<Unsupported>,
     installed: Option<Installed>,
+    /// Said only of a chat that OpenCode 2 has converted and that went on in OpenCode 1
+    /// afterwards: it is listed and imported as OpenCode 1 has it. Magic Context refuses such
+    /// a chat unless the row says so.
+    #[serde(rename = "read_from", skip_serializing_if = "Origin::is_unsaid")]
+    origin: Origin,
 }
 
 impl Session {
@@ -221,6 +227,7 @@ fn decode_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
         supported: true,
         unsupported: None,
         installed: None,
+        origin: Origin::default(),
     })
 }
 
@@ -365,6 +372,7 @@ fn import_list_installed_uses_the_harness_and_native_id() {
         supported: true,
         unsupported: None,
         installed: None,
+        origin: Origin::default(),
     };
     let mut page = Page::new(
         Path::new("/source"),

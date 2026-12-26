@@ -11,6 +11,8 @@ use crate::{
 use std::{collections::BTreeMap, fs, net::TcpListener, path::PathBuf, sync::Arc};
 
 #[cfg(target_os = "linux")]
+mod both_programs;
+#[cfg(target_os = "linux")]
 mod converted;
 #[cfg(target_os = "linux")]
 mod from_opencode1;

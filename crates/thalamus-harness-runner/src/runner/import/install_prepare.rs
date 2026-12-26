@@ -267,9 +267,14 @@ pub async fn serve_from(
         if let Err(refusal) = opencode2::resolve(location, root) {
             return fail(runner, &request, &dest, &digest, &id, refusal);
         }
-        let store = location.to_owned();
-        (gate, opencode1_store) =
-            blocking(gate, move || opencode1::is_source(&store).then_some(store)).await?;
+        let (store, chat) = (location.to_owned(), native.clone());
+        let is_source;
+        (gate, is_source) = blocking(gate, move || opencode1::is_source(&store, &chat)).await?;
+        match is_source {
+            Ok(true) => opencode1_store = Some(location.to_owned()),
+            Ok(false) => {}
+            Err(refusal) => return fail(runner, &request, &dest, &digest, &id, refusal),
+        }
     }
     if let Some(store) = opencode1_store {
         let work = opencode1::Work {
@@ -308,15 +313,23 @@ pub async fn serve_from(
         request.tag_floor,
     );
     let (_gate, outcome) = blocking(gate, move || {
-        prepare(
+        let location = location.as_deref();
+        let sealed = prepare(
             hosts.as_ref(),
             &stage,
             &root,
-            location.as_deref(),
+            location,
             &native,
             floor,
             before_check,
-        )
+        )?;
+        // The chat can go on in OpenCode 1 meanwhile, which OpenCode 2's tables don't show.
+        if let Some(store) = location.filter(|_| stage.harness == "opencode2") {
+            if opencode1::is_source(store, &native)? {
+                return Err(super::source_changed());
+            }
+        }
+        Ok(sealed)
     })
     .await?;
     finish(runner, &request, &dest, &digest, &id, outcome)

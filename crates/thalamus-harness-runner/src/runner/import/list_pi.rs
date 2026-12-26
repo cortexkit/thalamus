@@ -186,6 +186,7 @@ impl Candidate {
                 supported: true,
                 unsupported: None,
                 installed: None,
+                origin: Default::default(),
             },
             path,
             modified: metadata.and_then(|m| m.modified().ok()),
