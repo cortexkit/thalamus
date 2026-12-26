@@ -73,7 +73,12 @@ fn journal(folder: &Path, id: &str, empty: bool) -> String {
                         "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}}}),
             json!({"type":"context_edit","id":"a0000004","parentId":"a0000003","timestamp":AT,
                 "targetId":"a0000003","replacement":{"content":[{"type":"text","text":"PI_EDITED_ANSWER"}]}}),
-            json!({"type":"message","id":"a0000005","parentId":"a0000004","timestamp":AT,
+            // The Magic Context plugin's own marker, as version 0.49 left it. Pi by itself would
+            // begin at the kept message; here only the import's view says what the model gets.
+            json!({"type":"compaction","id":"a0000006","parentId":"a0000004","timestamp":AT,
+                "summary":"PI_OLD_MARKER","firstKeptEntryId":"a0000003","tokensBefore":9,
+                "details":{"source":"magic-context","lastCompactedOrdinal":1},"fromHook":true}),
+            json!({"type":"message","id":"a0000005","parentId":"a0000006","timestamp":AT,
                 "message":{"role":"user","timestamp":5,"content":[{"type":"text","text":"PI_DROP_THIS"},{"type":"text","text":"PI_KEEP_THIS"}]}}),
         ]);
     }
@@ -300,7 +305,7 @@ async fn scenario(source: PathBuf) {
             .turn(&runner, &rig.model, "PI_FIRST_AFTER_IMPORT")
             .await;
         chat.assert_first_request(&first, cut, dropped, "PI_FIRST_AFTER_IMPORT");
-        for absent in ["PI_ABANDONED", "PI_UNEDITED"] {
+        for absent in ["PI_ABANDONED", "PI_UNEDITED", "PI_OLD_MARKER"] {
             assert!(!first.contains(absent), "{first}");
         }
         chat.assert_indexed(&runner, cut.saturating_sub(1), chat.rows.len());

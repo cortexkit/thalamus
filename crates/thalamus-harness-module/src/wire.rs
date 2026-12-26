@@ -304,6 +304,7 @@ pub(crate) fn manifest_with_harnesses(
             },
         }))
         .role_declarations(routing_declarations(harnesses))
+        .provider_declarations(Some(vault_declaration()))
         .events(Some(
             crate::session_events::EVENT_NAMES
                 .iter()
@@ -333,6 +334,20 @@ pub(crate) fn manifest_with_harnesses(
         .module_name(Some(MODULE_NAME.to_owned()))
         .expect("the module's own name is valid plain text")
         .build()
+}
+
+/// What this module reads from the Credential Vault: people's model logins, company gateways,
+/// and the key of the encrypted chat files, which it shares with Model Runner. The vault takes
+/// the declaration from a module that the daemon marks as CortexKit's own. Without it the module
+/// would depend on rows that Setup writes, and a person can remove those on the Permissions page.
+fn vault_declaration() -> subc_protocol::provider_declarations::ProviderDeclarations {
+    let grants = ["llm-provider", "llm-gateway", "llm-runner"]
+        .map(|category| serde_json::json!({"category": category, "operation": "read"}));
+    let entry = [
+        ("v".to_owned(), 1.into()),
+        ("grants".to_owned(), grants.to_vec().into()),
+    ];
+    [("claustrum".to_owned(), entry.into_iter().collect())].into()
 }
 
 /// The module's name as people see it in the CortexKit apps and `ck`: what it does, since

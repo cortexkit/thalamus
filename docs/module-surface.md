@@ -471,6 +471,11 @@ reported as a warning. The launcher removes `CLAUSTRUM_SUBC_CONNECTION`,
 `OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE` from the combined variables,
 regardless of their source.
 
+In its manifest the module declares to the vault that it reads the logins of model
+providers, company gateways and the key of the encrypted chat files (the categories
+`llm-provider`, `llm-gateway` and `llm-runner`). The vault takes that from a module that the
+daemon marks as CortexKit's own, so removing a row on the Permissions page doesn't cut it off.
+
 The module starts the vault relay without a configuration switch. The relay gives hosted
 auth plugins access to their accounts through the module's vault grant, without giving a
 plugin a direct vault connection.
