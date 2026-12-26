@@ -351,6 +351,45 @@ async fn an_interrupt_cannot_be_retracted_while_its_stop_or_handoff_waits() {
     assert_eq!(f.host.session(|session| session.interrupts), 1);
 }
 
+/// The session can change while its host is asked to stop the turn, and the host's answer then
+/// counts for nothing. The send is recorded by then: its sender isn't refused, and the host is
+/// asked again at once, not at the runner's next pass over its chats.
+#[tokio::test]
+async fn an_interrupt_goes_on_although_the_session_changed_while_the_turn_was_stopped() {
+    let f = held_fixture();
+    let binding = owner();
+    let reference = binding.session_ref().unwrap();
+    let first = f
+        .call(&binding, "session.send", send("long turn", "first"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    let (stopping, stopped) = tokio::sync::oneshot::channel();
+    let (go_on, let_stop) = tokio::sync::oneshot::channel();
+    *f.host.pause_next_interrupt.lock().unwrap() = Some((stopping, let_stop));
+    let task = tokio::spawn({
+        let (runner, binding) = (f.runner.clone(), binding.clone());
+        async move {
+            let mut interrupt = send("take over", "interrupt");
+            interrupt["delivery"] = json!("interrupt");
+            runner.send(&binding, interrupt).await
+        }
+    });
+    let wait = std::time::Duration::from_secs(5);
+    tokio::time::timeout(wait, stopped).await.unwrap().unwrap();
+    f.runner.throw_away_looks(1);
+    go_on.send(()).unwrap();
+    let sent = tokio::time::timeout(wait, task).await.unwrap().unwrap();
+    let sent = sent.expect("a recorded send is answered, not refused");
+    assert_eq!(f.runner.throw_away_looks(0), 0);
+    assert!(send_record(&f, "interrupt").interrupt_target.is_none());
+    assert_eq!(f.host.session(|session| session.interrupts), 1);
+    f.observe(&reference).await;
+    assert_eq!(run_state(&f, &first["run_id"]), "cancelled");
+    assert_eq!(run_state(&f, &sent["run_id"]), "active");
+}
+
 async fn interrupt_recorded_before_restart(target_ends: bool) {
     let mut f = held_fixture();
     let binding = owner();

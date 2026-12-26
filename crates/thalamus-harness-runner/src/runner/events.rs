@@ -1968,7 +1968,7 @@ impl Runner {
                                 send,
                             ))
                             .await
-                            .map_err(|refusal| refusal.message)?
+                            .map_err(super::io_phase::passed_on)?
                             {
                                 break;
                             }

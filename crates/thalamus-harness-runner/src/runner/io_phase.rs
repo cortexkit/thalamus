@@ -225,6 +225,17 @@ pub(super) fn stale_refusal(refusal: &super::Refusal) -> bool {
     *refusal == super::Refusal::from(Box::new(Stale) as crate::Error)
 }
 
+/// Turns a refusal met while the runner looks at a session on its host into that look's error.
+/// When the refusal says that the session changed meanwhile, the error does too ([`stale`]), so
+/// that the look is repeated.
+pub(super) fn passed_on(refusal: super::Refusal) -> crate::Error {
+    if stale_refusal(&refusal) {
+        Box::new(Stale)
+    } else {
+        refusal.message.into()
+    }
+}
+
 /// For tests: per session, how many times the runner released the session's lock to
 /// wait on work outside it ([`Runner::session_io`] and its variants).
 #[cfg(any(test, feature = "test-seams"))]

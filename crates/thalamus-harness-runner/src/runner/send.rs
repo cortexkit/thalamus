@@ -3836,11 +3836,24 @@ impl Runner {
         // Most hosts take the prompt first and then stop the running turn; a host that
         // drops a prompt posted before its interrupt takes it after.
         let retained_interrupt = send.interrupt_target.is_some();
-        let interrupt_ready = !retained_interrupt
-            || (starter_turn
-                && decision_ready
-                && Box::pin(self.settle_send_interrupt(session_ref, guard, &session, &send))
-                    .await?);
+        // The session can change while its host is asked to stop the turn. The send is
+        // recorded by now, so its caller isn't refused: the host is asked again below, and that
+        // isn't left to the runner's next pass over its sessions, up to a second later.
+        let mut stop_again = false;
+        let interrupt_ready = if !retained_interrupt {
+            true
+        } else if starter_turn && decision_ready {
+            let settling = self.settle_send_interrupt(session_ref, guard, &session, &send);
+            match Box::pin(settling).await {
+                Err(refusal) if super::io_phase::stale_refusal(&refusal) => {
+                    stop_again = true;
+                    false
+                }
+                settled => settled?,
+            }
+        } else {
+            false
+        };
         let interrupt_first = interrupting
             && !retained_interrupt
             && self.host_for(&session)?.interrupts_before_delivery();
@@ -3872,7 +3885,11 @@ impl Runner {
             self.interrupt_host(session_ref, guard, &session).await?;
         }
         super::send_clock::mark("deliver");
-        self.observe_locked(session_ref, guard).await;
+        if stop_again {
+            self.observe_locked_at_send(session_ref, guard).await;
+        } else {
+            self.observe_locked(session_ref, guard).await;
+        }
         let (session, send, run) = self.store.read(session_ref, |tx| {
             let send: SendRecord = tx.send(&send_id)?.expect("send was written");
             let run = tx.run(&send.run_id)?;
