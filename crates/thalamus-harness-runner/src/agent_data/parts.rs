@@ -155,7 +155,7 @@ pub(crate) fn discard_sent(conn: &Connection, cut: &str, now: u64) -> rusqlite::
         .query_map([cut, SENT], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     for container in &containers {
-        discard::owe(conn, container, now)?;
+        discard::owe(conn, container, true, now)?;
         conn.execute(
             "DELETE FROM runner_move_reply WHERE cut_id=?1 AND op=?2",
             params![cut, format!("{SENT}{container}")],

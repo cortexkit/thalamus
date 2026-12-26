@@ -557,6 +557,49 @@ async fn a_waiting_chat_can_be_deleted_and_only_our_own_stream_goes() {
     assert_eq!(owed(), [reference("ours")].into());
 }
 
+/// Nobody has said yet who has the first chat, and that the other one is elsewhere was known
+/// only until a look that got no answer. Neither may pass for a chat of this computer when it is
+/// deleted.
+#[tokio::test]
+async fn deleting_a_waiting_chat_never_confirms_the_discard_of_its_stream() {
+    let names = ["never_asked", "elsewhere_before"];
+    let mut rig = Rig::streaming(&names).await;
+    rig.lose(&names);
+    for name in names {
+        let theirs = json!({"place":"another_computer", "inUse":false});
+        rig.door.set_status(&reference(name), theirs);
+    }
+    let worker = rig.worker();
+    // The newest chat comes first.
+    assert_eq!(worker.step().await.unwrap(), Some(0));
+    assert_eq!(rig.row("elsewhere_before").unwrap().state, ELSEWHERE);
+    rig.f.clock.fetch_add(REST, SeqCst);
+    rig.door
+        .refuse_next("session.status", "unavailable", Value::Null);
+    assert_eq!(worker.step().await.unwrap(), Some(0));
+    assert_eq!(rig.row("elsewhere_before").unwrap().state, WAITING);
+
+    for name in names {
+        rig.f
+            .call(&binding(name), "session.release", json!({}))
+            .await
+            .unwrap();
+        let record = rig.f.runner.session(&reference(name)).unwrap().unwrap();
+        assert!(record.expired_at.is_some(), "{name}");
+    }
+    assert!(!rig.start(false));
+    let store = &rig.f.store;
+    assert_eq!(
+        crate::agent_streams::discard::owed(store).unwrap(),
+        names.map(reference).into(),
+        "it is still to be asked"
+    );
+    assert!(crate::agent_streams::discard::fenced(store)
+        .unwrap()
+        .is_empty());
+    assert_eq!(rig.door.calls("session.discard"), 0);
+}
+
 /// An Engram without `session.status` is asked by an empty write. It can't say who has a stream
 /// that isn't on this computer, so only an agent's chat comes back then.
 #[tokio::test]

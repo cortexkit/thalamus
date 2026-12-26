@@ -1474,8 +1474,10 @@ pub(super) fn unstage(conn: &Connection, id: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Whether the stream of `key` is about to be discarded. One without an agent is as soon as
+/// Engram says that it is here, which would be true of a chat that arrives.
 fn retiring(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
-    conn.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_stream_discard WHERE session_ref=?1 AND confirmed=1)", [key], |r| r.get(0))
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_stream_discard WHERE session_ref=?1 AND (confirmed=1 OR agent_id=''))", [key], |r| r.get(0))
 }
 
 fn unavailable_target(conn: &Connection, key: &str) -> rusqlite::Result<bool> {

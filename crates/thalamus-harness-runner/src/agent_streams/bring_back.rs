@@ -9,7 +9,7 @@
 //!
 //! One background task ([`Service`]) then takes one chat after the other, the one somebody
 //! asked for first and the most recently used before the others. It asks whether the chat may
-//! come back here (`Worker::may_return`) and gives it its places on this computer
+//! come back here ([`may_return`]) and gives it its places on this computer
 //! ([`crate::runner::Runner::place_returning`]): the store can be from a computer with other
 //! folders. A chat whose folder nobody knows waits for that. Then its data are rebuilt as the
 //! operator's restore does ([`super::restore::Restorer::bring_back`]), and what they hold
@@ -423,6 +423,112 @@ fn later(code: &str, reason: impl Into<String>, after: u64) -> Answer {
     }
 }
 
+/// Whether the chat may come back on this computer now. The one place that decides it, for the
+/// background task and for the operator's restore: a chat that goes on elsewhere must never come
+/// back a second time.
+///
+/// An agent's chat follows its agent. After a computer is lost, its agents still live
+/// there until the person brings them over, and the chat waits for that. While an agent
+/// moves, the move brings the chat. Then Engram says who writes the chat's stream.
+async fn may_return(
+    door: &Door<dyn Transport>,
+    residence: Option<&dyn Residence>,
+    restorer: &Restorer,
+    session: &str,
+    record: &SessionRecord,
+) -> Answer {
+    let lives = match residence {
+        Some(residence) => residence.residence(&record.session).await,
+        None => Err(DoorError::new(
+            "unavailable",
+            "nobody can say yet where the agent lives",
+        )),
+    };
+    match lives {
+        Ok(found) => match found["state"].as_str() {
+            Some("here" | "not_registered") => {}
+            Some("unclaimed") if found["epoch"].as_u64() == Some(0) => {}
+            Some("elsewhere") => {
+                return Answer::Elsewhere {
+                    code: "residence_elsewhere",
+                    name: found["holder_name"].as_str().map(str::to_owned),
+                }
+            }
+            Some("moving") => return later(MOVING, "the agent is being moved", CLAIMED),
+            _ => {
+                return later(
+                    "residence_unknown",
+                    "it isn't known yet on which computer the agent lives",
+                    CLAIMED,
+                )
+            }
+        },
+        // Without an answer only an agent's own chat has to wait.
+        Err(error) if super::is_agent_head(record) => {
+            return later("residence_unknown", error.to_string(), CLAIMED)
+        }
+        Err(_) => {}
+    }
+    let mut streams = match restorer.streams(session) {
+        Ok(streams) => streams,
+        Err(refused) => return later(&refused.code, refused.message, AWAY),
+    };
+    while let Some(stream) = streams.first() {
+        let status = match door.place(&stream.container).await {
+            Ok(status) => status,
+            Err(error) if error.is_unknown_operation() => {
+                return probe(door, streams, super::is_agent_head(record)).await
+            }
+            Err(error) => return later("unavailable", error.to_string(), AWAY),
+        };
+        return match status.place {
+            Place::Free if status.in_use => later(
+                STREAM_CLAIMED,
+                "the computer that had the chat last still holds it",
+                CLAIMED,
+            ),
+            Place::ThisComputer | Place::Free => Answer::Yes(streams),
+            Place::AnotherComputer | Place::MovedAway => Answer::Elsewhere {
+                code: "stream_elsewhere",
+                name: status.computer_name,
+            },
+            Place::None => {
+                streams.remove(0);
+                continue;
+            }
+            Place::Unavailable => later("unavailable", "the backup can't be reached", AWAY),
+        };
+    }
+    Answer::NotBackedUp
+}
+
+/// The same question to an Engram without `session.status` ([`Door::probe`]). An agent's chat
+/// follows its agent when Engram can't tell; any other waits for a newer Engram, so that it
+/// never goes on in two places.
+async fn probe(door: &Door<dyn Transport>, streams: Vec<Cursor>, follows_agent: bool) -> Answer {
+    for stream in &streams {
+        match door.probe(&stream.container).await {
+            Ok(Place::ThisComputer) => {}
+            Ok(Place::Unavailable) if follows_agent => {}
+            Ok(Place::Unavailable) => {
+                return later(
+                    "backup_outdated",
+                    "Backup and Restore is too old to say whether the chat goes on elsewhere",
+                    REST,
+                )
+            }
+            Ok(_) => {
+                return Answer::Elsewhere {
+                    code: "stream_elsewhere",
+                    name: None,
+                }
+            }
+            Err(error) => return later("unavailable", error.to_string(), AWAY),
+        }
+    }
+    Answer::Yes(streams)
+}
+
 /// Whether the try only has to wait until something is there again.
 fn passes(code: &str) -> bool {
     code.starts_with(RESIDENCE)
@@ -660,7 +766,9 @@ impl Worker {
             return self.put_off(runner, row, now + REST);
         }
         let mut next = row.clone();
-        let streams = match self.may_return(session, &record).await {
+        let residence = Some(self.residence.as_ref());
+        let answer = may_return(&self.door, residence, &self.restorer, session, &record).await;
+        let streams = match answer {
             Answer::Yes(streams) => streams,
             Answer::Later {
                 code,
@@ -831,105 +939,6 @@ impl Worker {
             )?;
             Ok(true)
         })?)
-    }
-
-    /// Whether the chat may come back on this computer now. The one place that decides it:
-    /// a chat that goes on elsewhere must never come back a second time.
-    ///
-    /// An agent's chat follows its agent. After a computer is lost, its agents still live
-    /// there until the person brings them over, and the chat waits for that. While an agent
-    /// moves, the move brings the chat. Then Engram says who writes the chat's stream.
-    async fn may_return(&self, session: &str, record: &SessionRecord) -> Answer {
-        match self.residence.residence(&record.session).await {
-            Ok(found) => match found["state"].as_str() {
-                Some("here" | "not_registered") => {}
-                Some("unclaimed") if found["epoch"].as_u64() == Some(0) => {}
-                Some("elsewhere") => {
-                    return Answer::Elsewhere {
-                        code: "residence_elsewhere",
-                        name: found["holder_name"].as_str().map(str::to_owned),
-                    }
-                }
-                Some("moving") => return later(MOVING, "the agent is being moved", CLAIMED),
-                _ => {
-                    return later(
-                        "residence_unknown",
-                        "it isn't known yet on which computer the agent lives",
-                        CLAIMED,
-                    )
-                }
-            },
-            // Without an answer only an agent's own chat has to wait.
-            Err(error) if super::is_agent_head(record) => {
-                return later("residence_unknown", error.to_string(), CLAIMED)
-            }
-            Err(_) => {}
-        }
-        let mut streams = match self.restorer.streams(session) {
-            Ok(streams) => streams,
-            Err(refused) => return later(&refused.code, refused.message, AWAY),
-        };
-        while let Some(stream) = streams.first() {
-            let status = match self.door.place(&stream.container).await {
-                Ok(status) => status,
-                Err(error) if error.is_unknown_operation() => {
-                    return self.probe(streams, super::is_agent_head(record)).await
-                }
-                Err(error) => return later("unavailable", error.to_string(), AWAY),
-            };
-            return match status.place {
-                Place::Free if status.in_use => later(
-                    STREAM_CLAIMED,
-                    "the computer that had the chat last still holds it",
-                    CLAIMED,
-                ),
-                Place::ThisComputer | Place::Free => Answer::Yes(streams),
-                Place::AnotherComputer | Place::MovedAway => Answer::Elsewhere {
-                    code: "stream_elsewhere",
-                    name: status.computer_name,
-                },
-                Place::None => {
-                    streams.remove(0);
-                    continue;
-                }
-                Place::Unavailable => later("unavailable", "the backup can't be reached", AWAY),
-            };
-        }
-        Answer::NotBackedUp
-    }
-
-    /// The same question to an Engram without `session.status`: an empty write at an offset
-    /// that no stream has. It writes nothing and takes nothing over. For a stream that this
-    /// computer doesn't hold, Engram can't tell this way whether the chat goes on elsewhere. An
-    /// agent's chat follows its agent then; any other waits for a newer Engram, so that it
-    /// never goes on in two places.
-    async fn probe(&self, streams: Vec<Cursor>, follows_agent: bool) -> Answer {
-        const NOWHERE: u64 = 9_007_199_254_740_991;
-        for stream in &streams {
-            match self.door.admit(&stream.container, NOWHERE, b"").await {
-                Ok(_) => {}
-                Err(error) => match error.code.as_str() {
-                    "offset_mismatch"
-                        if follows_agent
-                            || error
-                                .detail_u64("expectedOffset")
-                                .is_some_and(|end| end > 0) => {}
-                    "offset_mismatch" => return later(
-                        "backup_outdated",
-                        "Backup and Restore is too old to say whether the chat goes on elsewhere",
-                        REST,
-                    ),
-                    "container_handed_off" | "cut_pending_handoff" | "lease_held_elsewhere" => {
-                        return Answer::Elsewhere {
-                            code: "stream_elsewhere",
-                            name: None,
-                        }
-                    }
-                    _ => return later("unavailable", error.to_string(), AWAY),
-                },
-            }
-        }
-        Answer::Yes(streams)
     }
 
     fn report(&self, rows: &[Row]) {

@@ -318,7 +318,7 @@ impl Runner {
             store.put_arrived_part(&arrived.name, &arrived.header.part, now)?;
             // What an earlier stay of the part left says nothing about it any more.
             super::forget_earlier(tx, container, cut)?;
-            discard::owe(tx, container, now)?;
+            discard::owe(tx, container, true, now)?;
         }
         Ok(())
     }

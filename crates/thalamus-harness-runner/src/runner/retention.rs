@@ -1191,7 +1191,9 @@ pub(crate) fn retire_lifetime(
     }
     tx.start_content_erase()?;
     if owes_discard {
-        crate::agent_streams::discard::owe(tx.tx, tx.session_ref, now)?;
+        // What this store knows isn't enough to say that the chat is here: it can be an older
+        // copy, from before the chat went to another computer.
+        crate::agent_streams::discard::owe(tx.tx, tx.session_ref, false, now)?;
     }
     Ok(())
 }

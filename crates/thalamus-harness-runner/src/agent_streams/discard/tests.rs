@@ -420,6 +420,79 @@ async fn an_owed_discard_outlives_a_long_outage() {
     assert_eq!(worker.one().await.unwrap(), None);
 }
 
+/// A deleted chat may go on on another computer, which this one's store needn't know: its
+/// stream is discarded only once Engram says that it is here.
+#[tokio::test(start_paused = true)]
+async fn a_deleted_chats_stream_is_discarded_only_when_engram_says_that_it_is_here() {
+    for (status, ours) in [
+        (
+            json!({"place":"another_computer", "inUse":false, "computerName":"Example"}),
+            false,
+        ),
+        (json!({"place":"moved_away", "inUse":false}), false),
+        // The computer that the backup is from still uses it.
+        (json!({"place":"free", "inUse":true}), false),
+        (json!({"place":"free", "inUse":false}), true),
+        (json!({"place":"this_computer", "inUse":false}), true),
+    ] {
+        let mut rig = Rig::asking(false, true, [], false).await;
+        let naming = crate::agent_data::STREAM_NAMING;
+        let producer = rig.producer(naming, None);
+        let worker = rig.worker(&producer);
+        rig.release().await;
+        // The question gets no answer, or one that says nothing.
+        rig.door
+            .door
+            .refuse_next("session.status", "unavailable", Value::Null);
+        rig.door.door.set_status(
+            &rig.container(),
+            json!({"place":"unavailable", "inUse":false}),
+        );
+        for pause in [5_000, 10_000] {
+            assert_eq!(worker.one().await.unwrap(), Some(0), "{status}");
+            assert_eq!(worker.one().await.unwrap(), Some(pause), "{status}");
+            rig.advance(pause);
+        }
+        assert!(fenced(&rig.runner.store).unwrap().is_empty(), "{status}");
+        assert_eq!(
+            owed(&rig.runner.store).unwrap(),
+            [rig.session.clone()].into(),
+            "{status}"
+        );
+        drop((worker, producer));
+        rig.runner.restart();
+        assert!(rig.discards().is_empty(), "{status}");
+
+        rig.door.door.set_status(&rig.container(), status.clone());
+        let producer = rig.producer(naming, None);
+        let worker = rig.worker(&producer);
+        assert_eq!(worker.one().await.unwrap(), Some(0), "{status}");
+        assert_eq!(worker.one().await.unwrap(), None, "{status}");
+        assert_eq!(rig.discards().len(), usize::from(ours), "{status}");
+        assert!(owed(&rig.runner.store).unwrap().is_empty(), "{status}");
+    }
+}
+
+/// An Engram without `session.status` can still tell a stream that this computer holds.
+#[tokio::test(start_paused = true)]
+async fn an_older_engram_is_asked_by_an_empty_write_whether_the_stream_is_here() {
+    for held in [true, false] {
+        let rig = Rig::asking(false, true, [], false).await;
+        rig.door.door.forget_status_operation();
+        let door = Door::new(rig.door.clone() as Arc<dyn Transport>);
+        door.admit(&rig.container(), 0, b"chat").await.unwrap();
+        if !held {
+            rig.door.door.keep_only_in_cloud(&rig.container());
+        }
+        let producer = rig.producer(crate::agent_data::STREAM_NAMING, None);
+        let worker = rig.worker(&producer);
+        rig.release().await;
+        assert_eq!(worker.one().await.unwrap(), Some(0));
+        assert_eq!(worker.one().await.unwrap(), (!held).then_some(5_000));
+        assert_eq!(rig.discards().len(), usize::from(held));
+    }
+}
+
 async fn confirm(rig: &Rig, worker: &Worker) {
     rig.release().await;
     assert_eq!(

@@ -180,7 +180,10 @@ Which sessions are streamed, on OpenCode 2, Pi, Claude Code and Antigravity:
 
 The stream of a session without an agent ends with the session. Once the session was
 released or has expired and is erased here, the module discards its container
-(`session.discard`), at once and without asking Agents and Projects. The discard is owed in
+(`session.discard`), at once and without asking Agents and Projects. First it asks Engram
+where the chat is (`session.status`): a store that was restored can hold a chat that goes on
+on another computer. The stream of such a chat is left alone, also when the computer that the
+backup is from still uses it, and without an answer the module asks again. The discard is owed in
 the store and repeated until Engram takes it. An agent's stream is discarded only after
 Agents and Projects has confirmed twice that the agent is deleted.
 
