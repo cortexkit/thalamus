@@ -88,6 +88,7 @@ impl Rig {
             app_data: None,
             program_files: None,
             data_home: None,
+            shared_dirs: Vec::new(),
             login_dirs: Vec::new(),
         });
         self.config(json!({"format": 2}));
@@ -107,6 +108,7 @@ impl Rig {
             app_data: None,
             program_files: None,
             data_home: None,
+            shared_dirs: Vec::new(),
             login_dirs: Vec::new(),
         });
         rig.config(json!({"format": 2}));
@@ -157,6 +159,7 @@ impl Rig {
             app_data: None,
             program_files: None,
             data_home: None,
+            shared_dirs: &[],
             login_dirs: &[],
         };
         let status = self.reader.rows(config, &paths).await.unwrap();

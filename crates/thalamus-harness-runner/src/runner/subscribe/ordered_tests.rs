@@ -1776,6 +1776,68 @@ async fn block_order_server_history_does_not_accumulate_pending_display() {
     }
 }
 
+/// While a run is active, a stored reply no reader was shown waits for its display's end.
+/// The replies of a history taken in for the first time don't, except the newest of each
+/// batch: they are recorded as having no orders, as they would be a minute after their run
+/// ended, when the runner gives up waiting for their displays.
+#[tokio::test]
+async fn block_order_a_first_history_intake_keeps_no_display_of_a_reply_another_follows() {
+    let (f, owner) = ready(crate::runner::host::OPENCODE2).await;
+    let reference = owner.session_ref().unwrap();
+    let displays = || {
+        f.runner
+            .store
+            .snapshot(&reference, |tx| tx.pending_displays())
+            .unwrap()
+            .into_keys()
+            .collect::<Vec<_>>()
+    };
+    let orders = |index: usize| {
+        let mid = format!("history-{index:06}");
+        f.runner
+            .store
+            .snapshot(&reference, |tx| tx.block_orders(&mid))
+            .unwrap()
+    };
+    assert!(f.runner.begin_intake(&reference));
+    for batch in 0..3 {
+        ingest_server_history(&f, &reference, batch * 4..batch * 4 + 4).await;
+    }
+    assert_eq!(
+        displays(),
+        ["history-000003", "history-000007", "history-000011"]
+    );
+    assert_eq!((orders(2), orders(3)), (Some(vec![]), None));
+    f.runner.end_intake(&reference).await;
+    ingest_server_history(&f, &reference, 12..16).await;
+    assert_eq!(displays().len(), 7, "an ordinary intake waits as before");
+    // Giving up the wait leaves the same row for a reply that waited.
+    f.runner
+        .abandon_ordered_display(&reference, |_, _| true)
+        .unwrap();
+    assert_eq!(displays(), Vec::<String>::new());
+    assert_eq!((orders(3), orders(14)), (Some(vec![]), Some(vec![])));
+}
+
+/// The transport state holds an entry for each reply whose display hasn't ended, so a
+/// batch that decoded it for each of its messages would take time in the square of them.
+#[tokio::test]
+async fn block_order_a_batch_decodes_the_display_state_as_often_however_long_it_is() {
+    let (f, owner) = ready(crate::runner::host::OPENCODE2).await;
+    let reference = owner.session_ref().unwrap();
+    ingest_server_history(&f, &reference, 0..5).await;
+    let mut decodes = Vec::new();
+    for range in [5..10, 10..50] {
+        crate::runner::tests_sweep_cost::PROFILE
+            .with_borrow_mut(|profile| *profile = Some(Default::default()));
+        ingest_server_history(&f, &reference, range).await;
+        let profile = crate::runner::tests_sweep_cost::PROFILE.take().unwrap();
+        decodes.push(profile.decode_calls("window transport"));
+    }
+    assert!(decodes[0] > 0);
+    assert_eq!(decodes[0], decodes[1]);
+}
+
 #[tokio::test]
 async fn block_order_a_stale_row_is_resolved_the_same_way_everywhere() {
     use crate::runner::block_order::stored;

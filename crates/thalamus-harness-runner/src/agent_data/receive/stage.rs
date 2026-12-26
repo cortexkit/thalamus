@@ -1,7 +1,7 @@
 use super::{cuts, digest_mismatch, door_refusal, failed, spool, ErrorBody, Kind as Harness};
 use crate::agent_data::bounded;
 use crate::agent_streams::{
-    door::{Digest, Door, Transport, PAYLOAD_CAP},
+    door::{Digest, Door, Page, Transport, PAYLOAD_CAP},
     frame::{self, Frame, Kind},
     hash,
 };
@@ -21,30 +21,13 @@ pub struct Stream {
     pub hash: hash::State,
 }
 
-pub(super) async fn download(
+pub(crate) async fn download(
     door: &Door<dyn Transport>,
     cut: &str,
     reference: &str,
     path: &Path,
 ) -> Result<Digest, ErrorBody> {
-    let mut from = 0;
-    let mut first = door.read_cut(cut, reference, from).await;
-    if let Err(error) = &first {
-        if error.code == "below_floor" {
-            from = error
-                .detail_u64("floor")
-                .filter(|floor| *floor > 0)
-                .ok_or_else(|| failed("invalid_cut_floor", "Engram did not name the trim floor"))?;
-            first = door.read_cut(cut, reference, from).await;
-        }
-    }
-    let (mut page, digest) = first.map_err(door_refusal)?;
-    if digest.floor != from {
-        return Err(failed(
-            "invalid_cut_floor",
-            "Engram's cut does not start at its trim floor",
-        ));
-    }
+    let (mut page, digest) = first_page(door, cut, reference).await?;
     let mut state = hasher(&digest)?;
     let path = path.to_owned();
     let parent = path.parent().expect("staging folder").to_owned();
@@ -61,17 +44,7 @@ pub(super) async fn download(
         if end == digest.end {
             break;
         }
-        let next = door
-            .read_cut(cut, reference, end)
-            .await
-            .map_err(door_refusal)?;
-        if next.1 != digest {
-            return Err(digest_mismatch(
-                "cut_digest_mismatch",
-                "Engram changed the digest or range while reading the cut",
-            ));
-        }
-        page = next.0;
+        page = cut_page(door, cut, reference, end, &digest).await?;
     }
     if state.hex() != digest.digest {
         return Err(digest_mismatch(
@@ -88,7 +61,55 @@ pub(super) async fn download(
     Ok(digest)
 }
 
-pub(super) async fn blocking<T: Send + 'static>(
+/// The cut's first page, at its trim floor, and its range and digest.
+pub(crate) async fn first_page(
+    door: &Door<dyn Transport>,
+    cut: &str,
+    reference: &str,
+) -> Result<(Page, Digest), ErrorBody> {
+    let mut from = 0;
+    let mut first = door.read_cut(cut, reference, from).await;
+    if let Err(error) = &first {
+        if error.code == "below_floor" {
+            from = error
+                .detail_u64("floor")
+                .filter(|floor| *floor > 0)
+                .ok_or_else(|| failed("invalid_cut_floor", "Engram did not name the trim floor"))?;
+            first = door.read_cut(cut, reference, from).await;
+        }
+    }
+    let (page, digest) = first.map_err(door_refusal)?;
+    if digest.floor != from {
+        return Err(failed(
+            "invalid_cut_floor",
+            "Engram's cut does not start at its trim floor",
+        ));
+    }
+    Ok((page, digest))
+}
+
+/// A further page of the cut that `digest` describes.
+pub(crate) async fn cut_page(
+    door: &Door<dyn Transport>,
+    cut: &str,
+    reference: &str,
+    from: u64,
+    digest: &Digest,
+) -> Result<Page, ErrorBody> {
+    let (page, now) = door
+        .read_cut(cut, reference, from)
+        .await
+        .map_err(door_refusal)?;
+    if now != *digest {
+        return Err(digest_mismatch(
+            "cut_digest_mismatch",
+            "Engram changed the digest or range while reading the cut",
+        ));
+    }
+    Ok(page)
+}
+
+pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, ErrorBody> + Send + 'static,
 ) -> Result<T, ErrorBody> {
     tokio::task::spawn_blocking(work)
@@ -419,7 +440,7 @@ pub(crate) fn malformed(message: impl Into<String>) -> ErrorBody {
     failed("invalid_cut_stream", message)
 }
 
-pub(super) fn io_error(error: impl std::fmt::Display) -> ErrorBody {
+pub(crate) fn io_error(error: impl std::fmt::Display) -> ErrorBody {
     super::super::unavailable(format!("move staging: {error}"))
 }
 

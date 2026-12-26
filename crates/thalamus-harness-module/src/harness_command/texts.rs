@@ -290,6 +290,8 @@ pub(super) fn left(harness: &str) -> String {
     )
 }
 
+pub(super) const WAITS_FOR_CONFIRMATION: &str = "CortexKit waits until you confirm on this computer that it's you. If nothing asks you, press Ctrl-C and run the command in a terminal.";
+
 pub(super) fn lost_sight(harness: &str) -> String {
     format!(
         "The CortexKit service stopped answering, so it isn't known whether {} was installed. Run `ck harness status` to see.",
