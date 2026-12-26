@@ -167,7 +167,8 @@ async fn a_billing_burst_finishes_with_the_sequential_publication_bytes() {
     assert_eq!(coalesced, sequential);
 }
 
-/// The limit that a move set is a sequence number, and OpenCode gives a chat's messages new ones
+/// When a move brings a chat here, a limit says up to which message its usage was counted
+/// already. For OpenCode that limit is a sequence number, and OpenCode gives a chat's messages new ones
 /// when they come back. A chat that waits for them isn't listed, or the old limit would hide
 /// messages or count some twice. It is listed while its messages are taken in, and before a move
 /// brings them, whose usage was counted where they come from.

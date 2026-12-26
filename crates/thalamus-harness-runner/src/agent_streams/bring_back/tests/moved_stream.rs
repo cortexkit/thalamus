@@ -1,4 +1,5 @@
-//! The stream of a chat that a move had brought to the lost computer.
+//! The backup stream of a chat that was moved between computers once, and whose computer was
+//! lost after that.
 use super::*;
 use crate::agent_streams::frame::{encode, Kind};
 use crate::agent_streams::producer::{Head, Heads};

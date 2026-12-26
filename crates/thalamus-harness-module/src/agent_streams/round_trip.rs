@@ -21,8 +21,8 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 const FILE_MOVE_CUT: &str = "3ca04221932c46e1bddce3c22c15ad97";
-/// The id of a chat's second move. The store still holds the first one's as finished, and takes
-/// no other move under it.
+/// The id of a chat's second move. The store keeps the first move's id as finished, and refuses
+/// another move that names the same id.
 const ONWARD_MOVE_CUT: &str = "3ca04221932c46e1bddce3c22c15ad98";
 
 pub(crate) const MOVE_RIDE: &str = "Clock note that moved with its tool result.";
@@ -1484,6 +1484,14 @@ pub(crate) async fn comes_back_on_another_computer(
     let reads = door.calls("session.read");
     assert!(super::bring_back::prepare(&store, true).unwrap());
     runner.close_returning_for_test();
+    // As the module's start does: what the restored store lost is repaired chat by chat, for a
+    // chat without its data once these are back.
+    crate::high_water::runner_state::settle_lost_sessions(
+        &store,
+        &crate::high_water::test_handle(&store),
+        &mut crate::high_water::Transition(runner),
+    )
+    .unwrap();
     // The module's start recovers its sessions in the background while the chats are brought
     // back. A chat that comes back after that is recovered once it is there.
     tokio::spawn(runner.background_recovery());
@@ -1538,6 +1546,11 @@ pub(crate) async fn comes_back_on_another_computer(
     assert_eq!(record.project_root, folder);
     assert_eq!(record.launch.project_root, folder);
     assert_eq!(runs(), before, "no run starts for what came with the chat");
+    let repaired = |conn: &rusqlite::Connection| {
+        let left = "SELECT count(*) FROM high_water_affected WHERE subject=?1";
+        conn.query_row(left, [&reference], |row| row.get::<_, i64>(0))
+    };
+    assert_eq!(store.with_read(repaired).unwrap(), 0);
     assert!(!std::path::Path::new(old_folder).exists());
 }
 
