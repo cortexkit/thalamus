@@ -1596,6 +1596,43 @@ async fn app_harness_move_translate_refusals_keep_the_hold_unchanged() {
     );
 }
 
+/// Every model that Claude Code runs can be the target, also one that a company gateway serves
+/// under the gateway's own name.
+#[tokio::test]
+async fn app_harness_move_takes_the_newest_models_and_those_of_a_company_gateway() {
+    let (f, owner, request) = app_source(false).await;
+    f.runner.serves.1.replace(std::collections::BTreeMap::from([
+        ("company-claude".to_owned(), "anthropic".to_owned()),
+        ("company-other".to_owned(), "openai".to_owned()),
+    ]));
+    for (provider, model, taken) in [
+        ("anthropic", "claude-fable-5-2", true),
+        ("anthropic", "claude-mythos-5-2", true),
+        ("company-claude", "claude-haiku-5-5", true),
+        ("company-claude", "claude-fable-5-2", true),
+        ("company-other", "claude-haiku-5-5", false),
+        ("anthropic", "claude-nobody-knows", false),
+    ] {
+        freeze(&f, &owner, false, "").await;
+        let mut asked = params(&request);
+        asked["model"]["provider"] = json!(provider);
+        asked["model"]["model"] = json!(model);
+        let answer = call(&f, &owner, TRANSLATE, asked, "").await;
+        match answer {
+            Ok(answer) => assert!(
+                taken && answer["list"]["id"].is_string(),
+                "{provider}/{model}"
+            ),
+            Err(refusal) => {
+                assert!(!taken, "{provider}/{model}: {refusal:?}");
+                assert_eq!(refusal.code, "invalid_params");
+                assert_eq!(refusal.detail, Some(json!({"field": "model"})));
+            }
+        }
+        call(&f, &owner, ABORT, json!({}), "").await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn app_harness_move_refuses_unmovable_tail_without_reopening_source() {
     for (row, code, sample) in [

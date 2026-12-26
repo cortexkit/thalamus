@@ -891,7 +891,7 @@ impl Runner {
             });
         }
         let limits = match direction {
-            Direction::ToClaude => self.move_hosts.claude_limits(&model),
+            Direction::ToClaude => self.claude_target_limits(&model),
             Direction::ToAntigravity => self.move_hosts.antigravity_limits(&model),
             Direction::ToPi => self
                 .move_hosts
@@ -1087,6 +1087,15 @@ impl Runner {
         }
     }
 
+    /// Claude Code's limits for `model`, Anthropic's own or one that a company gateway serves.
+    fn claude_target_limits(&self, model: &crate::management::OpenModel) -> Option<(u64, u64)> {
+        self.move_hosts
+            .claude_limits(&crate::management::OpenModel {
+                provider: self.served_provider(&model.provider),
+                id: model.id.clone(),
+            })
+    }
+
     /// Check what a request says about its destination, before anything is read. Answers the
     /// reference of a destination that the caller named.
     fn check_request(
@@ -1144,14 +1153,7 @@ impl Runner {
             ));
         }
         if direction == Direction::ToClaude
-            && (self.served_provider(&request.model.provider) != "anthropic"
-                || self
-                    .move_hosts
-                    .claude_limits(&crate::management::OpenModel {
-                        provider: self.served_provider(&request.model.provider),
-                        ..request.model.open()
-                    })
-                    .is_none())
+            && self.claude_target_limits(&request.model.open()).is_none()
         {
             return Err(Refusal::new(
                 "invalid_params",

@@ -14,9 +14,11 @@ use super::{ClaudeCodeHost, PROVIDER};
 pub const MODEL_LIMITS: &[(&str, u64, u64)] = &[
     ("claude-fable-5", 1_000_000, 64_000),
     ("claude-fable-5-1", 1_000_000, 64_000),
+    ("claude-fable-5-2", 1_000_000, 128_000),
     ("claude-haiku-5-5", 1_000_000, 128_000),
     ("claude-mythos-5", 1_000_000, 64_000),
     ("claude-mythos-5-1", 1_000_000, 64_000),
+    ("claude-mythos-5-2", 1_000_000, 128_000),
     ("claude-opus-5", 1_000_000, 64_000),
     ("claude-opus-5-5", 1_000_000, 128_000),
     ("claude-opus-5-6", 1_000_000, 128_000),
