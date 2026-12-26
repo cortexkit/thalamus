@@ -307,7 +307,7 @@ jobs:
         run: echo "RUST_MIN_STACK=16777216" >> "$GITHUB_ENV"
 
       - name: Test native workspace packages
-        run: cargo test --locked --workspace --lib --bins --tests --features thalamus-harness-module/test-support
+        run: cargo test --locked --workspace --lib --bins --tests --no-fail-fast --features thalamus-harness-module/test-support
 
       # What a person's new computer does: both programs from the public version list and their
       # publishers, each started once.
