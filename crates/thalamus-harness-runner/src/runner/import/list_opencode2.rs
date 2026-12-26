@@ -1,10 +1,11 @@
 use super::{
-    clean_title, nonnegative_integer, opencode1, source_root, text_content, Code, Cursor, Page,
-    Session, State, Subagent, Unsupported,
+    clean_title, decode_session_row, opencode1, source_root, text_content, Code, Cursor, Page,
+    Session, State, Unsupported,
 };
 use crate::{
     host_db,
     runner::{host::ServerRole, import::marked_message},
+    sqlite_integer::read_u64,
 };
 use rusqlite::OptionalExtension;
 use serde_json::Value;
@@ -106,6 +107,11 @@ pub const PAGE_QUERY: &str = "
         ORDER BY time_updated DESC, id LIMIT ?3
     ) AS page ORDER BY time_updated DESC, id";
 
+/// The count of [`PAGE_QUERY`], for one chat.
+const COUNT_QUERY: &str = "
+    SELECT COUNT(*) FROM session_message INDEXED BY session_message_session_type_seq_idx
+    WHERE session_id = ?1 AND type IN ('user', 'assistant')";
+
 const FIRST_USER_QUERY: &str = "
     SELECT id, data, seq FROM session_message INDEXED BY session_message_session_type_seq_idx
     WHERE session_id = ?1 AND type = 'user' ORDER BY seq LIMIT 1";
@@ -195,31 +201,20 @@ fn sessions(
     // SQLite's timestamps are signed. Every stored row is older than a cursor above i64::MAX.
     let time = after.and_then(|(time, _)| i64::try_from(time).ok());
     let id = after.map(|(_, id)| id);
+    // More statements than the connection keeps ready by itself are run for each chat of a page.
+    conn.set_prepared_statement_cache_capacity(32);
     let tx = conn.unchecked_transaction()?;
     if opencode1::is_store(&tx)? {
         return Ok(opencode1::sessions(&tx, time, id, limit)?);
     }
-    let mut stmt = tx.prepare(PAGE_QUERY)?;
-    let rows = stmt.query_map((time, id, i64::from(limit) + 1), |row| {
-        Ok(Session {
-            session: row.get(0)?,
-            title: row
-                .get::<_, Option<String>>(1)?
-                .as_deref()
-                .and_then(clean_title)
-                .unwrap_or_default(),
-            folder: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-            created_at_ms: nonnegative_integer(row, 3)?,
-            updated_at_ms: nonnegative_integer(row, 4)?,
-            writer_version: row.get(5)?,
-            message_count: nonnegative_integer(row, 6)?,
-            subagent: Subagent::No,
-            supported: true,
-            unsupported: None,
-            installed: None,
-        })
-    })?;
-    let mut rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    let shared = opencode1::is_shared(&tx)?;
+    let mut rows = if shared {
+        opencode1::shared_sessions(&tx, time, id, limit)?
+    } else {
+        tx.prepare(PAGE_QUERY)?
+            .query_map((time, id, i64::from(limit) + 1), decode_session_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
     let indexed_blobs: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND tbl_name='blob_ref_v2'
          AND name='blob_ref_v2_session_seq_idx')",
@@ -229,6 +224,14 @@ fn sessions(
     let has_old_tables = marked_message::has_old_tables(&tx)?;
     // The extra row only signals another page; it does not need a title or classification.
     for row in rows.iter_mut().take(usize::from(limit)) {
+        if row.origin != opencode1::Origin::OpenCode2 {
+            continue;
+        }
+        if shared {
+            row.message_count = tx
+                .prepare_cached(COUNT_QUERY)?
+                .query_row([&row.session], |count| read_u64(count, 0))?;
+        }
         if candidate_family(row.writer_version.as_deref()).is_none() {
             row.refuse(unproven_version());
         } else if indexed_blobs {

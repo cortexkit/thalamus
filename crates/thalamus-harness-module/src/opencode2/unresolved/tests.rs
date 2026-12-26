@@ -645,3 +645,54 @@ async fn a_lost_resume_prompt_is_resolved_and_releases_what_waits_behind_it() {
     assert_eq!(rig.prompts().len(), 2 * resume.lines().count());
     rig.host.shutdown().await;
 }
+
+/// The answer to a resume prompt is lost while the server is still opening the folder. The
+/// person stops the run before the server has stored the prompt, so there is nothing to take
+/// back yet. When the prompt lands after all, the turn that it starts is ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resume_prompt_that_lands_after_the_stop_starts_no_turn() {
+    use crate::runner::stand_in;
+    let rig = Rig::new().await;
+    let f = stand_in::fixture();
+    let owner = stand_in::owner();
+    let first = json!({"prompt":"hello", "send_id":"first"});
+    let sent = f.call(&owner, "session.send", first).await.unwrap();
+    let reference = owner.session_ref().unwrap();
+    f.handover_finished(&reference).await;
+    let stop = json!({"run_id": sent["run_id"]});
+    f.call(&owner, "run.cancel", stop).await.unwrap();
+    f.observe(&reference).await;
+    let interrupts = || f.host.session(|session| session.interrupts);
+    let before = interrupts();
+
+    let session = SessionId(SESSION.into());
+    for marker in ["absent", "lose-next"] {
+        std::fs::write(rig.markers.join(marker), "").unwrap();
+    }
+    assert!(!rig.host.resume_cut_turn(&session, "msg_resume").await);
+    // The stand-in of the runner knows no run that waits for this prompt.
+    rig.host.attached.lock().unwrap().insert(
+        "head".into(),
+        Attached {
+            session: session.clone(),
+            reference: reference.clone(),
+            directory: rig.markers.display().to_string(),
+        },
+    );
+    rig.host.runner.set(Arc::downgrade(&f.runner)).ok().unwrap();
+    rig.host.settle_unresolved().await;
+    assert_eq!(interrupts(), before, "nothing has landed yet");
+    assert!(rig.host.has_unresolved());
+
+    std::fs::remove_file(rig.markers.join("absent")).unwrap();
+    rig.host.settle_unresolved().await;
+    assert_eq!(interrupts(), before + 1);
+    assert!(!rig.host.has_unresolved());
+    // A chat that isn't hosted any more gets no prompt either.
+    rig.host.attached.lock().unwrap().remove("head");
+    std::fs::write(rig.markers.join("absent"), "").unwrap();
+    let prompts = rig.prompts().len();
+    assert!(!rig.host.resume_cut_turn(&session, "msg_again").await);
+    assert_eq!(rig.prompts().len(), prompts);
+    rig.host.shutdown().await;
+}

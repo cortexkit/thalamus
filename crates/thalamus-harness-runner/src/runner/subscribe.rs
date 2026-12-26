@@ -13,7 +13,9 @@ mod ordered;
 mod ordered_tests;
 #[cfg(test)]
 mod run_start_tests;
+mod untold_calls;
 mod withdrawn;
+pub(super) use ordered::WindowRows;
 use ordered::{Ordered, PartKey};
 
 /// Emit the two measured controls from a real-host test, without run-specific IDs or arguments.
@@ -291,6 +293,7 @@ impl Runner {
     ) -> Result<Subscription, Refusal> {
         if let Ok(reference) = binding.session_ref() {
             self.check_left(&reference, ops::SESSION_SUBSCRIBE)?;
+            self.check_held_elsewhere(&reference, ops::SESSION_SUBSCRIBE)?;
         }
         self.admit_session(binding, ops::SESSION_SUBSCRIBE)?;
         if let Some(name) = params.as_object().and_then(|p| {
@@ -581,13 +584,19 @@ impl Runner {
     }
 
     /// The next page's events, or the frames that answer the poll at once: the gap that
-    /// ends a subscription whose session moved to another history line or expired.
+    /// ends a subscription whose session moved to another history line or expired. The
+    /// subscription of a chat that went to live elsewhere ends with the refusal that a new one
+    /// would get.
     fn poll_events(
         &self,
         subscription: &mut Subscription,
     ) -> Result<Result<EventPage, Vec<Value>>, Error> {
         if subscription.invalidated {
             return Err("subscription source changed; reattach".into());
+        }
+        if let Some(held) = self.store.cuts.gate.elsewhere(&subscription.session_ref) {
+            subscription.invalidated = true;
+            return Err(Box::new(ReadRevoked(held.into())));
         }
         // Check the lineage and fetch its page in one snapshot so a concurrent prune
         // cannot remove events from a page that still sees the previous lineage.
@@ -805,10 +814,17 @@ impl Runner {
                     .as_str()
                     .unwrap_or_default()
                     .to_owned();
+                // A harness that takes in the history of a changed chat can report its calls.
+                let kept = self.store.snapshot(&subscription.session_ref, |tx| {
+                    Ok(tx.kept_calls(&mid)?.take(&call))
+                })?;
                 let own = event["event"]["call_key"].as_str().map(str::to_owned);
                 // The key the call is served under, replays included: a call a moved
                 // session imported keeps its old runner's key and names that runner.
                 let served = self.store.snapshot(&subscription.session_ref, |tx| {
+                    if kept.is_some() {
+                        return Ok(None);
+                    }
                     let index = super::call_identity::index_of(tx);
                     let keyed = if pi && !call.is_empty() {
                         Some(keys.pi_named(&index, &mid, &call)?)
@@ -818,15 +834,21 @@ impl Runner {
                     let Some(keyed) = keyed else {
                         return Ok(None);
                     };
-                    let pin = match super::call_identity::dispatch_of(tx, &keyed, &call, pi)? {
+                    let dispatched =
+                        super::call_identity::dispatch_or_refusal_of(tx, &keyed, &call, pi)?;
+                    let pin = match dispatched {
+                        Some(Dispatched::To(_, pin)) => Some(pin),
+                        // A refused call ran under no definition. Its record still names the
+                        // one it was offered under, which must not be told as a dispatch.
+                        Some(Dispatched::Refused(_)) => None,
                         // A Claude Code call's pin is the one its MCP gate dispatched it
                         // under, kept on the gate's record of the call while that is kept,
                         // as its display row serves it.
                         None if claude_code => tx
                             .tool_call_record(&keyed.key)?
-                            .filter(|record| !record.schema_pin.is_empty())
-                            .map(|record| (record.provider, record.schema_pin)),
-                        found => found,
+                            .map(|record| record.schema_pin)
+                            .filter(|pin| !pin.is_empty()),
+                        None => None,
                     };
                     Ok(Some((keyed, pin)))
                 })?;
@@ -840,9 +862,12 @@ impl Runner {
                             }
                         }
                     }
-                    if let Some((_, pin)) = pin {
+                    if let Some(pin) = pin {
                         event["event"]["schema_pin"] = json!(pin);
                     }
+                }
+                if let Some(kept) = kept {
+                    super::read::kept::announce(&mut event["event"], &kept);
                 }
             }
             if event["event"]["type"] == "tool_started" {
@@ -1115,8 +1140,8 @@ impl Runner {
 }
 
 /// The caller of an open subscription may no longer read its session (a plan change
-/// dropped it from the readers, say): the subscription ends, and a new one is refused
-/// with the same refusal.
+/// dropped it from the readers, or the chat lives elsewhere now): the subscription ends, and
+/// a new one is refused with the same refusal.
 #[derive(Debug)]
 pub struct ReadRevoked(pub Refusal);
 
@@ -1286,19 +1311,55 @@ impl DisplayState {
                     return;
                 };
                 let kind = kind.strip_suffix("_delta").expect("delta type");
-                let raw = format!(
-                    "{}{delta}",
-                    self.raw
-                        .get(&(key.to_owned(), PartKey::new(part)))
-                        .map_or("", String::as_str)
-                );
                 let key = key.to_owned();
                 self.active.insert(key.clone());
-                self.show_as(&key, event["mid"].is_null(), part, kind, raw, Some(order));
+                let slot = (key, PartKey::new(part));
+                if self.lengthen(&slot, kind, delta, order) {
+                    return;
+                }
+                let mut raw = self.raw.remove(&slot).unwrap_or_default();
+                raw.push_str(delta);
+                self.show_as(
+                    &slot.0,
+                    event["mid"].is_null(),
+                    part,
+                    kind,
+                    raw,
+                    Some(order),
+                );
             }
             "tool_input_delta" => self.tool_input(event, order),
             _ => {}
         }
+    }
+
+    /// Put `delta` at the end of a part that readers see as it was written, and send it to
+    /// them. A long reply comes in thousands of pieces, so its text isn't copied for each.
+    /// `false`, with nothing changed, for a part that isn't shown like that.
+    fn lengthen(&mut self, slot: &(String, PartKey), kind: &str, delta: &str, order: u64) -> bool {
+        if self.clean_text && kind == "text" {
+            return false;
+        }
+        let (Some(whole), Some(raw)) = (self.parts.get_mut(slot), self.raw.get_mut(slot)) else {
+            return false;
+        };
+        let same_kind = whole["type"]
+            .as_str()
+            .and_then(|t| t.strip_suffix("_delta"))
+            == Some(kind);
+        if !same_kind || whole["delta"].as_str().map(str::len) != Some(raw.len()) {
+            return false;
+        }
+        if let Value::String(shown) = &mut whole["delta"] {
+            shown.push_str(delta);
+        }
+        raw.push_str(delta);
+        if !delta.is_empty() {
+            let mut chunk = with_delta(whole, delta, None);
+            chunk["_order"] = json!(order);
+            self.send_delta(chunk);
+        }
+        true
     }
 
     /// Take a chunk of a tool call's arguments as the model writes them. Readers can parse
@@ -1324,13 +1385,10 @@ impl DisplayState {
         let slot = (key.to_owned(), PartKey::new(part));
         let mut chunk = match self.parts.get_mut(&slot) {
             Some(whole) if whole["tool_call_id"] == call && whole["tool_name"].is_string() => {
-                let joined = format!("{}{delta}", whole["delta"].as_str().unwrap_or(""));
-                whole["delta"] = json!(joined);
-                let mut chunk = whole.clone();
-                if let Some(object) = chunk.as_object_mut() {
-                    object.remove("tool_name");
+                if let Value::String(written) = &mut whole["delta"] {
+                    written.push_str(delta);
                 }
-                chunk
+                with_delta(whole, delta, Some("tool_name"))
             }
             Some(_) => return,
             None => {
@@ -1354,7 +1412,6 @@ impl DisplayState {
         if delta.is_empty() {
             return;
         }
-        chunk["delta"] = json!(delta);
         chunk["_order"] = json!(order);
         self.send_delta(chunk);
     }
@@ -1506,19 +1563,16 @@ impl DisplayState {
         fields.insert("part".into(), json!(id));
         fields.insert("delta".into(), json!(shown));
         let whole = Value::Object(fields);
-        self.parts.insert(key.clone(), whole.clone());
+        let mut chunk = with_delta(&whole, &delta, None);
+        self.parts.insert(key.clone(), whole);
         self.raw.insert(key, raw);
         if !delta.is_empty() && !rewrite {
-            let mut chunk = whole;
-            chunk["delta"] = json!(delta);
             if let Some(order) = order {
                 chunk["_order"] = json!(order);
             }
             self.send_delta(chunk);
         } else if rewrite {
             if !delta.is_empty() {
-                let mut chunk = whole;
-                chunk["delta"] = json!(delta);
                 if let Some(order) = order {
                     chunk["_order"] = json!(order);
                 }
@@ -1537,6 +1591,18 @@ impl DisplayState {
             }
         }
     }
+}
+
+/// The live part `whole` with `delta` in place of its text, without its member `left_out`.
+fn with_delta(whole: &Value, delta: &str, left_out: Option<&str>) -> Value {
+    let members = whole.as_object().into_iter().flatten();
+    members
+        .filter(|(name, _)| Some(name.as_str()) != left_out)
+        .map(|(name, value)| match name.as_str() {
+            "delta" => (name.clone(), json!(delta)),
+            _ => (name.clone(), value.clone()),
+        })
+        .collect()
 }
 
 /// Whether a session's live model text is cleaned of tag markers: the same rule that
@@ -1652,8 +1718,16 @@ pub(super) fn record_stored_opencode2(
     if tx.source_retired(mid)? {
         return Ok(());
     }
-    // A reply whose text streamed live already started then (`opencode2::driver`).
-    let (_, mut state) = tx.transport()?;
+    // A reply whose text streamed live already started then (`opencode2::driver`). A
+    // message of a history the runner takes in has nothing recorded, and then the state,
+    // which grows with the replies stored before it, is neither copied nor written.
+    let (_, state) = tx.transport_shared()?;
+    let mut state = if state["canonical_controls"][mid].is_null() && !call_times::any_waits(&state)
+    {
+        json!({})
+    } else {
+        std::rc::Rc::unwrap_or_clone(state)
+    };
     let live = state["canonical_controls"]
         .as_object_mut()
         .and_then(|controls| controls.remove(mid));
@@ -2010,6 +2084,11 @@ fn record_canonical(
     if !recorded.is_object() {
         *recorded = json!({"tools": {}});
     }
+    if untold_calls::holds(recorded, event) && tx.message_assignment(mid)?.is_none() {
+        untold_calls::hold(recorded, event, order);
+        tx.put_transport(&state)?;
+        return Ok(());
+    }
     match kind {
         "message_started" if recorded["started"] != true => {
             // The message's live text went out under this `live_id` before Pi stored it:
@@ -2268,7 +2347,7 @@ fn record_canonical(
                 if let Some(at) = at {
                     finished["finished_at"] = json!(at);
                 }
-                control(tx, finished);
+                call_times::tell(tx, &mut state, json!({"event": finished, "_order": order}));
             }
         }
         _ => {}
@@ -2302,7 +2381,7 @@ fn sender_settled(tx: &mut store::Tx<'_>, mid: &str) -> rusqlite::Result<bool> {
 /// right after a run's start. A user message's start stays held while a delivery handed to
 /// the host is still waiting to be matched to the message it wrote.
 pub(super) fn release_held_starts(tx: &mut store::Tx<'_>) -> rusqlite::Result<bool> {
-    let (_, mut state) = tx.transport()?;
+    let (_, state) = tx.transport_shared()?;
     let held: Vec<String> = state["canonical_controls"]
         .as_object()
         .map(|controls| {
@@ -2313,6 +2392,11 @@ pub(super) fn release_held_starts(tx: &mut store::Tx<'_>) -> rusqlite::Result<bo
                 .collect()
         })
         .unwrap_or_default();
+    let untold = untold_calls::stored(tx, &state)?;
+    if held.is_empty() {
+        return untold_calls::release(tx, untold);
+    }
+    let mut state = std::rc::Rc::unwrap_or_clone(state);
     let mut changed = false;
     for mid in held {
         let after_run = state["canonical_controls"][&mid]["held"]["after_run"]
@@ -2345,17 +2429,19 @@ pub(super) fn release_held_starts(tx: &mut store::Tx<'_>) -> rusqlite::Result<bo
     if changed {
         tx.put_transport(&state)?;
     }
-    Ok(changed)
+    Ok(untold_calls::release(tx, untold)? || changed)
 }
 
-/// Send `mid`'s held start, and its finish if that arrived meanwhile, and forget it.
+/// Send `mid`'s held start, with its finish and its calls' events if those arrived meanwhile,
+/// and forget it.
 fn release_held(tx: &mut store::Tx<'_>, state: &mut Value, mid: &str) -> rusqlite::Result<()> {
-    let held = state["canonical_controls"][mid]["held"].take();
+    let mut held = state["canonical_controls"][mid]["held"].take();
     let order = held["order"].as_u64().unwrap_or(0);
     tx.event(json!({"event": held["event"], "_order": order}));
     if let Some(finish) = held["finish_order"].as_u64() {
         canonical_finished(tx, mid, finish)?;
     }
+    call_times::tell_waiting(tx, &mut held);
     if let Some(recorded) = state["canonical_controls"][mid].as_object_mut() {
         recorded.remove("held");
     }
@@ -3477,12 +3563,24 @@ impl Runner {
                     } else {
                         Default::default()
                     };
+                    // A run holds many pieces of few messages.
+                    let mut placed = std::collections::BTreeMap::<&str, (bool, bool)>::new();
                     for frame in run.iter().filter(|frame| {
                         matches!(frame["kind"].as_str(), Some("display" | "block_started"))
                     }) {
                         let event = canonical_event(frame);
                         if let Some(mid) = event["mid"].as_str() {
-                            let in_history = tx.message_assignment(mid)?.is_some();
+                            let (in_history, retired) = match placed.get(mid) {
+                                Some(known) => *known,
+                                None => {
+                                    let known = (
+                                        tx.message_assignment(mid)?.is_some(),
+                                        tx.source_retired(mid)?,
+                                    );
+                                    placed.insert(mid, known);
+                                    known
+                                }
+                            };
                             if in_history {
                                 if !block_order || !pending.contains_key(mid) {
                                     *late_text.entry(mid.to_owned()).or_default() += 1;
@@ -3490,7 +3588,7 @@ impl Runner {
                                 }
                                 stored_pending.insert(mid.to_owned());
                             }
-                            if tx.source_retired(mid)? {
+                            if retired {
                                 continue;
                             }
                         }
@@ -3665,7 +3763,15 @@ pub(super) fn record_run_end(tx: &mut store::Tx<'_>, endings: &[Value]) -> rusql
     if endings.is_empty() {
         return Ok(());
     }
-    let (_, mut state) = tx.transport()?;
+    // A write that takes a history in can end hundreds of runs, none with anything live.
+    let (_, state) = tx.transport_shared()?;
+    let live = ["canonical_controls", ANTHROPIC_CALLS, DISPLAY_ACTIVE]
+        .iter()
+        .any(|member| state.get(member).is_some());
+    if !live && !call_times::any_waits(&state) {
+        return Ok(());
+    }
+    let mut state = std::rc::Rc::unwrap_or_clone(state);
     let mut changed = false;
     for ending in endings {
         let Some(run) = ending["run_id"].as_str() else {

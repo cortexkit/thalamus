@@ -95,9 +95,9 @@ test("every send checks first, and its refusal is final", async () => {
   for (const send of [sends.http, sends.handshake, sends.frame]) await assert.rejects(send({} as never), refusal);
   const message = (await createTrustCheck({ env: { [TRUST_ENV]: "x" }, read: async () => file("withdrawn") })!())!.message;
   const retry = { error: { message }, decision: { retry: true, delay: 1 } };
-  sends.retry(retry as never);
+  await sends.retry(retry as never);
   assert.deepEqual(retry.decision, { retry: false });
   const other = { error: { message: "overloaded" }, decision: { retry: true, delay: 1 } };
-  sends.retry(other as never);
+  await sends.retry(other as never);
   assert.deepEqual(other.decision, { retry: true, delay: 1 });
 });

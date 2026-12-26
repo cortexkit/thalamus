@@ -1,7 +1,7 @@
 # Thalamus Pi extension
 
 TypeScript with no build step: Pi loads the `.ts` sources as they are, and
-`npm run typecheck` checks them against Pi 1.11.0's own declarations. Every Pi head that the `thalamus-harness` module runs loads it: the module
+`npm run typecheck` checks them against Pi 1.12.0's own declarations. Every Pi head that the `thalamus-harness` module runs loads it: the module
 starts each head headless as
 `pi --mode rpc --session <session file> --no-extensions -e <dir>/index.ts -e <sign-in package> ...`,
 with this folder staged for the module's build as
@@ -9,8 +9,8 @@ with this folder staged for the module's build as
 configured with a loader folder passes that folder's `index.ts` instead: the loader
 (`loader/index.ts`) loads a version of this extension and switches versions only at a
 run's start. The extension attaches the head's session to the module and, from then on,
-makes every model request carry only what the module plans for it. Pi 1.11.0 is pinned
-for hosted heads, with 1.10.0 for rollback. The extension still accepts Pi 1.9.1, 1.9.0, 1.8.0, 1.7.0, 1.6.1 and 1.6.0.
+makes every model request carry only what the module plans for it. Pi 1.12.0 is pinned
+for hosted heads, with 1.11.0 for rollback. The extension still accepts Pi 1.10.0, 1.9.1, 1.9.0, 1.8.0, 1.7.0, 1.6.1 and 1.6.0.
 The module takes sign-in packages from [`pi.plugins`](../../docs/module-surface.md#32-hosted-heads).
 
 On Pi, as measured on Pi 1.3.0 (`test/live.py`), a handler that throws in `context` or
@@ -207,6 +207,16 @@ session's initial state:
   with. Valid arguments reach the module exactly as the model wrote them; invalid ones
   fail the call before it runs, with Pi's own wording of the failure, and so does every
   call when that package can't be loaded.
+- **New models.** `head/models.ts` has Pi ask pi.dev for its providers' model lists once
+  claustrum-auth has said that its models are complete, or five seconds after the attach if it
+  says nothing, and then every 30 minutes. Pi sends a request for a provider at most every
+  four hours. When Pi offers other models afterwards, the extension tells the module with a
+  notice on Pi's RPC pipe. A Pi that the module starts only for its model list looks once as
+  its session starts (`catalog.ts`). The module starts every Pi with `--offline`, so that
+  Pi itself looks for nothing, and lets the extension look with `THALAMUS_MODEL_LISTS`. A
+  `PI_OFFLINE` in the deployment's variables turns all of this off.
+  What the module does with it is in
+  [`docs/module-surface.md`](../../docs/module-surface.md#new-models).
 - **Compaction markers.** When the module asks for a marker, the extension writes it as
   Pi's own compaction entry at the next turn boundary. Pi's own compactions are refused.
 
@@ -215,7 +225,8 @@ session's initial state:
 | Path | Role |
 |---|---|
 | `index.ts` | Entry: head mode without launch variables, otherwise the module-launched path. |
-| `head/` | Head mode: `bootstrap.ts` (checks and attach), `connect.ts` (the holder connection, `/pi/open` and the module's routes), `compose.ts` (wiring and the unattached fence), `window.ts` (the request gate and the turn-end write notice), `step.ts` with `asks.ts` (asked and locally joined requests), `tools.ts` with `arguments.ts` (plan tools and their argument check), `marker.ts` and the rest of the head's parts. |
+| `head/` | Head mode: `bootstrap.ts` (checks and attach), `connect.ts` (the holder connection, `/pi/open` and the module's routes), `compose.ts` (wiring and the unattached fence), `window.ts` (the request gate and the turn-end write notice), `step.ts` with `asks.ts` (asked and locally joined requests), `tools.ts` with `arguments.ts` (plan tools and their argument check), `marker.ts`, `models.ts` (new models from pi.dev) and the rest of the head's parts. |
+| `catalog.ts` | The entry of a Pi that is started only for its model list: vault access and one look for new models. |
 | `loader/` | The fixed extension a hosted Pi loads when the module is configured with a loader: it loads a version of this extension and switches versions at a run's start. |
 | `shim/` | The host-neutral transport, queue, event and digest code. |
 | `vendor/compaction-view/` | The compaction view library built to WebAssembly, which stays JavaScript, with a declaration file beside its loader. |
@@ -223,12 +234,12 @@ session's initial state:
 | `transport.ts` | The loopback HTTP envelope and limits both paths use. |
 | `host.ts` | The parts of Pi's extension interface the extension uses, from Pi's published declarations. |
 | `wire.ts` | The JSON the module sends the extension and expects back, with the Rust type each shape mirrors. |
-| `test/` | `node:test` suites against fake modules and fake Pi runners (head mode runs on the pinned Pi 1.11.0 development dependency), and `live.py`, a local-only test of the module-launched path with a real Pi 1.3.0 and a fake module. |
+| `test/` | `node:test` suites against fake modules and fake Pi runners (head mode runs on the pinned Pi 1.12.0 development dependency), and `live.py`, a local-only test of the module-launched path with a real Pi 1.3.0 and a fake module. |
 
 ## Verification
 
 From the repository root, use Node 24 (as CI does) or Node 22.19 or newer in the 22.x
-series. Pi 1.11.0 requires at least 22.19, and both series run TypeScript directly by
+series. Pi 1.12.0 requires at least 22.19, and both series run TypeScript directly by
 removing type annotations. The tests import Pi itself and the type check reads Pi's
 declarations, so install the exact versions from the lockfile first:
 

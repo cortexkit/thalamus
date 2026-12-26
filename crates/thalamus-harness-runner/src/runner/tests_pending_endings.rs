@@ -144,3 +144,50 @@ async fn run_cancel_leaves_a_pending_run_whose_send_is_not_handed_over() {
     resume.send(()).unwrap();
     f.handover_finished(&owner().session_ref().unwrap()).await;
 }
+
+/// `session.stop_all` without a run id stops the turn a person sees running, also while the
+/// host holds its prompt and hasn't reported it: `run.status` already reads it as `active`.
+#[tokio::test]
+async fn stop_all_without_a_run_id_stops_a_pending_run_whose_prompt_the_host_holds() {
+    let f = fixture();
+    let run = parked_send(&f, "parked").await;
+    let interrupts = f.host.session(|s| s.interrupts);
+    f.call(
+        &owner(),
+        "session.stop_all",
+        json!({"request_id": "stop-parked"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(f.host.session(|s| s.interrupts), interrupts + 1);
+    let ended = stored_run(&f, &run);
+    assert_eq!(ended.state, "cancelled", "{ended:?}");
+    assert!(ended.cancel_requested);
+}
+
+/// A send that is still on its way to the host is no current turn, so `session.stop_all`
+/// without a run id leaves it alone, as `run.cancel` does.
+#[tokio::test]
+async fn stop_all_without_a_run_id_leaves_a_send_that_is_not_handed_over() {
+    let wait = std::time::Duration::from_secs(5);
+    let f = fixture();
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (resume, paused) = tokio::sync::oneshot::channel();
+    *f.host.pause_next_delivery.lock().unwrap() = Some((entered, paused));
+    let reply = f
+        .call(&owner(), "session.send", send("hello there", "unhanded"))
+        .await
+        .unwrap();
+    let run = reply["run_id"].as_str().unwrap().to_owned();
+    tokio::time::timeout(wait, waiting).await.unwrap().unwrap();
+    let request = json!({"request_id": "stop-unhanded"});
+    tokio::time::timeout(wait, f.call(&owner(), "session.stop_all", request))
+        .await
+        .expect("session.stop_all waited on the hand-over")
+        .unwrap();
+    let stored = stored_run(&f, &run);
+    assert_eq!(stored.state, "pending", "{stored:?}");
+    assert!(!stored.cancel_requested);
+    resume.send(()).unwrap();
+    f.handover_finished(&owner().session_ref().unwrap()).await;
+}

@@ -356,6 +356,62 @@ fn lines_longer_than_a_block_read_whole() {
     }
 }
 
+/// A line of many blocks is put together once when a backward walk finds its start, not
+/// again for each block it crosses, and the lines around it read as they were written.
+#[test]
+fn a_backward_walk_puts_a_long_line_together_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let lines = [
+        header(),
+        message("m0", None, "before"),
+        message("m1", Some("m0"), &"y".repeat(64 * BLOCK_BYTES + 11)),
+        message("m2", Some("m1"), "after"),
+    ];
+    write(&path, &lines);
+    let size = std::fs::metadata(&path).unwrap().len();
+    let mut journal = Journal::new(&path, SESSION);
+    let found = journal.entries(&["m0", "m1", "m2"]).unwrap();
+    for (id, line) in ["m0", "m1", "m2"].into_iter().zip(&lines[1..]) {
+        assert!(found[id].entry == *line, "{id} reads differently");
+    }
+    assert!(
+        (size / 2..2 * size).contains(&journal.bytes_joined),
+        "putting the lines of a {size}-byte journal together copied {} bytes",
+        journal.bytes_joined
+    );
+}
+
+/// Many neighbouring entries read by their ids cost about their own bytes, although the ids
+/// are given in no order: they are read in the order of the file. An edit far from its entry
+/// is still found.
+#[test]
+fn entries_read_by_id_are_read_in_file_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let size = chain_journal(&path, 20_000, &[]);
+    let last = edit("e", "m19999", "m5000", json!({"content": "edited"}));
+    append(&path, std::slice::from_ref(&last));
+    let mut journal = Journal::new(&path, SESSION);
+    // Index the whole path first, so only the entries' own lines are read below.
+    assert!(journal.entries(&["m0"]).unwrap().contains_key("m0"));
+    let before = journal.bytes_read;
+    let ids: Vec<String> = (4_000..6_000).map(|n| format!("m{n}")).collect();
+    let wanted: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let found = journal.entries(&wanted).unwrap();
+    assert_eq!(found.len(), ids.len());
+    for id in &ids {
+        assert_eq!(found[id].entry["id"], id.as_str());
+        let edited = (id == "m5000").then_some(&last);
+        assert_eq!(found[id].last_edit.as_ref(), edited, "{id}");
+    }
+    let read = journal.bytes_read - before;
+    assert!(
+        read < size / 10 + 4 * BLOCK_BYTES as u64,
+        "a tenth of a {size}-byte journal read {read} bytes"
+    );
+}
+
 /// An entry no longer on the active path is answered as off it from its own line: the
 /// walk ends there, not at the root, for a point read and for a window starting after it,
 /// and a reader that already passed its line answers at once.
