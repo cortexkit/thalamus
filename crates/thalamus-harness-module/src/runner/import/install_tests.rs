@@ -180,7 +180,7 @@ impl MoveHosts for Hosts {
     fn import_pi_rows(&self, path: &Path, native: &str) -> std::io::Result<Vec<Value>> {
         crate::runner_assembly::test_move_hosts().import_pi_rows(path, native)
     }
-    fn pi_header(&self, path: &Path) -> Option<Value> {
+    fn pi_header(&self, path: &Path) -> std::io::Result<Option<Value>> {
         crate::runner_assembly::test_move_hosts().pi_header(path)
     }
     async fn opencode_limits(

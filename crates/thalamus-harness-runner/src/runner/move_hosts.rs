@@ -177,8 +177,8 @@ pub trait MoveHosts: Send + Sync {
     ) -> std::io::Result<super::host::PrivateHostPaths>;
     fn import_pi_rows(&self, path: &Path, native: &str) -> std::io::Result<Vec<Value>>;
     /// The header of the Pi session journal at `path`, as Pi reads it; `None` when the file
-    /// holds no readable header.
-    fn pi_header(&self, path: &Path) -> Option<Value>;
+    /// was read and holds no header.
+    fn pi_header(&self, path: &Path) -> std::io::Result<Option<Value>>;
 
     async fn copy_opencode_scenario(
         &self,

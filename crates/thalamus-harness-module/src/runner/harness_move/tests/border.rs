@@ -207,7 +207,7 @@ pub(super) fn journal_rows(bytes: &[u8]) -> Vec<Value> {
 pub(super) fn pi_rows(bytes: &[u8]) -> Vec<Value> {
     let mut file = tempfile::NamedTempFile::new().unwrap();
     file.write_all(bytes).unwrap();
-    let native = hosts().pi_header(file.path()).unwrap()["id"].clone();
+    let native = hosts().pi_header(file.path()).unwrap().unwrap()["id"].clone();
     hosts()
         .import_pi_rows(file.path(), native.as_str().unwrap())
         .unwrap()

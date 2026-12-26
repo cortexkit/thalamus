@@ -286,8 +286,8 @@ impl MoveHosts for Adapters {
             })
     }
 
-    fn pi_header(&self, path: &Path) -> Option<Value> {
-        thalamus_harness_pi::session_file::read_header(path)
+    fn pi_header(&self, path: &Path) -> std::io::Result<Option<Value>> {
+        thalamus_harness_pi::session_file::try_read_header_from(std::fs::File::open(path)?)
     }
 
     async fn copy_opencode_scenario(

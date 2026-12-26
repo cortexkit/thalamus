@@ -79,6 +79,7 @@ pub(super) fn snapshot(
     output.sync_all().map_err(internal)?;
     let Some(header) = hosts
         .pi_header(image)
+        .map_err(host_unavailable)?
         .filter(|header| header["id"] == native)
     else {
         return Err(source_changed());

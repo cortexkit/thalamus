@@ -211,7 +211,7 @@ impl MoveHosts for TestMoveHosts {
         unavailable("a Pi journal's rows")
     }
 
-    fn pi_header(&self, _path: &Path) -> Option<Value> {
+    fn pi_header(&self, _path: &Path) -> std::io::Result<Option<Value>> {
         unavailable("a Pi journal's header")
     }
 

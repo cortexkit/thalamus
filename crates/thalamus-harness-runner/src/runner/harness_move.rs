@@ -2361,7 +2361,7 @@ impl Runner {
                     .collect::<Result<_, _>>()?
             }
             Direction::ToPi => {
-                let native = self.move_hosts.pi_header(path);
+                let native = self.move_hosts.pi_header(path).map_err(unavailable)?;
                 let native = native.as_ref().and_then(|header| header["id"].as_str());
                 let native =
                     native.ok_or_else(|| unavailable("the staged journal has no header"))?;
