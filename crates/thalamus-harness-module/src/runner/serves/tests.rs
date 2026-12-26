@@ -1,5 +1,6 @@
 use crate::opencode2::MODEL_POLL;
 use crate::runner::key_providers::KeyProviders;
+use crate::runner::program_refusal::NoProgram;
 use crate::runner::serves::all_models;
 use crate::runner::serves::bounded_list;
 use crate::runner::serves::claude_code_list;
@@ -25,7 +26,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 #[test]
-fn serves_generation_hashes_canonical_harnesses_only() {
+fn serves_generation_hashes_the_canonical_lists_and_reasons() {
     let build = |models: &[&str]| {
         let harnesses = BTreeMap::from([
             ("pi".into(), vec![all_models("anthropic")]),
@@ -39,18 +40,22 @@ fn serves_generation_hashes_canonical_harnesses_only() {
                 .with_login(ServesLogin::None)],
             ),
         ]);
-        Serves::new(generation(&harnesses)).with_harnesses(harnesses)
+        let absent = BTreeMap::from([("claude-code".into(), "not_installed".into())]);
+        Serves::new(generation(&harnesses, &absent))
+            .with_harnesses(harnesses)
+            .with_absent(absent)
     };
     let first = build(&["beta-free", "alpha-free"]);
     assert_eq!(
         to_value(&first).unwrap(),
         json!({
-            "generation": "44079fa1e68490607f622fa5fbff2608f033351496ab7354609a1ecfb113fcac",
+            "generation": "11d3b646024f27a91a4a1364f165e5ab2c88e2db960f6203bf5eeadbbeaeeac7",
             "harnesses": {
                 "claude-code": [],
                 "opencode2": [{"provider": "opencode", "models": ["alpha-free", "beta-free"], "login": "none"}],
                 "pi": [{"provider": "anthropic", "models": "all"}]
-            }
+            },
+            "absent": {"claude-code": "not_installed"}
         })
     );
     assert_eq!(
@@ -61,7 +66,7 @@ fn serves_generation_hashes_canonical_harnesses_only() {
 }
 
 #[test]
-fn published_contracts_accept_the_serves_capture_without_changing_its_bytes() {
+fn published_contracts_accept_the_serves_capture_with_the_reasons() {
     const HELLO: &str =
         include_str!("../../../../thalamus-harness-module/test-vectors/routing-runner-serves-v1/all-harnesses.json");
     const DESCRIBE: &str =
@@ -76,12 +81,52 @@ fn published_contracts_accept_the_serves_capture_without_changing_its_bytes() {
     let mut reply: Value = serde_json::from_str(DESCRIBE).unwrap();
     let raw = reply.as_object_mut().unwrap().remove(SERVES).unwrap();
     let serves = decode_serves(&raw, runner.harnesses.as_deref()).unwrap();
-    assert_eq!(
-        serves.generation,
-        generation(serves.harnesses.as_ref().unwrap())
-    );
+    let serves = serves.with_absent(BTreeMap::new());
     State(Mutex::new(serves), Default::default()).describe(&json!({"serves": true}), &mut reply);
+    let served = reply[SERVES].as_object_mut().unwrap();
+    // It says so when nothing is absent, too: a reader knows by it that the words are used.
+    assert_eq!(served.remove("absent"), Some(json!({})));
     assert_eq!(reply.to_string(), DESCRIBE);
+}
+
+/// Where [`the_reasons_for_an_absent_harness_are_pinned`] writes the replies.
+const OUTPUT: &str = "THALAMUS_SERVES_ABSENT_VECTOR_OUTPUT";
+
+#[test]
+fn the_reasons_for_an_absent_harness_are_pinned() {
+    let output = std::env::var_os(OUTPUT).map(std::path::PathBuf::from);
+    let vectors = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("test-vectors/routing-runner-serves-v4");
+    let state = State::new(|harness| harness != "opencode2");
+    state.replace("claude-code", claude_code_list(vec![]));
+    state.replace("antigravity", Some(vec![all_models("google-antigravity")]));
+    let mut generations = BTreeSet::new();
+    let declared = ["antigravity", "claude-code", "opencode2", "pi"].map(str::to_owned);
+    for (name, why) in [
+        ("empty-without-a-reason", NoList::Empty),
+        ("not-installed", NoList::Absent(Absent::NotInstalled)),
+        ("broken", NoList::Absent(Absent::Broken)),
+        ("not-allowed", NoList::Absent(Absent::NotAllowed)),
+        ("not-known-yet", NoList::NotReady),
+    ] {
+        state.withdraw("pi", why);
+        let mut reply = json!({});
+        state.describe(&json!({"serves": true}), &mut reply);
+        let raw = &reply[SERVES];
+        assert!(generations.insert(raw["generation"].to_string()), "{name}");
+        let served = decode_serves(raw, Some(&declared)).unwrap();
+        let word = (name != "empty-without-a-reason" && name != "not-known-yet")
+            .then(|| name.replace('-', "_"));
+        assert_eq!(served.absent_reason("pi"), word.as_deref(), "{name}");
+        let file = format!("{name}.json");
+        if let Some(output) = &output {
+            std::fs::create_dir_all(output).unwrap();
+            std::fs::write(output.join(&file), raw.to_string()).unwrap();
+        } else {
+            let pinned = std::fs::read_to_string(vectors.join(&file)).unwrap();
+            assert_eq!(raw.to_string(), pinned, "{name}");
+        }
+    }
 }
 
 #[test]
@@ -479,7 +524,7 @@ async fn serves_catalog_is_absent_when_unreadable_but_an_empty_read_is_known() {
             .keys()
             .map(String::as_str)
             .collect::<Vec<_>>(),
-        ["claude-code", "pi"]
+        ["antigravity", "claude-code", "pi"]
     );
     let result = wait_for_providers(
         &enabled,
@@ -495,8 +540,60 @@ async fn serves_catalog_is_absent_when_unreadable_but_an_empty_read_is_known() {
     state.describe(&json!({"serves": true}), &mut describe);
     assert_eq!(
         describe["serves"]["harnesses"],
-        json!({"claude-code":[], "opencode2":[], "pi":[]})
+        json!({"antigravity":[], "claude-code":[], "opencode2":[], "pi":[]})
     );
+    // OpenCode 2 runs and nothing on it can be used. The others have no host here.
+    assert_eq!(
+        describe["serves"]["absent"],
+        json!({"antigravity":"switched_off", "claude-code":"switched_off", "pi":"switched_off"})
+    );
+}
+
+/// The app says of a harness that isn't installed something else than of one whose logins are
+/// missing, and both have an empty list.
+#[test]
+fn serves_names_why_a_harness_has_no_list_and_every_reason_is_news() {
+    let state = State::new(|_| true);
+    let serves = || {
+        let mut describe = json!({});
+        state.describe(&json!({"serves": true}), &mut describe);
+        describe["serves"].take()
+    };
+    assert_eq!(serves()["harnesses"], json!({}));
+    assert_eq!(serves()["absent"], json!({}), "sent although it is empty");
+    let mut seen = BTreeSet::new();
+    for (why, list, reason) in [
+        (NoList::Empty, json!([]), json!(null)),
+        (
+            (&NoProgram::NotInstalled).into(),
+            json!([]),
+            json!("not_installed"),
+        ),
+        (
+            (&NoProgram::Broken("x".into())).into(),
+            json!([]),
+            json!("broken"),
+        ),
+        (
+            NoList::Absent(Absent::SwitchedOff),
+            json!([]),
+            json!("switched_off"),
+        ),
+        (
+            (&NoProgram::NoAnswer("x".into())).into(),
+            json!(null),
+            json!(null),
+        ),
+    ] {
+        state.withdraw("pi", why);
+        let now = serves();
+        assert_eq!(now["harnesses"]["pi"], list, "{why:?}");
+        assert_eq!(now["absent"]["pi"], reason, "{why:?}");
+        assert!(seen.insert(now["generation"].to_string()), "{why:?}");
+    }
+    state.withdraw("pi", NoList::Absent(Absent::NotInstalled));
+    state.replace("pi", Some(vec![all_models("anthropic")]));
+    assert_eq!(serves()["absent"], json!({}), "a program is there now");
 }
 
 #[tokio::test]
@@ -527,7 +624,7 @@ async fn serves_describe_is_opt_in_and_identical_on_all_harness_bindings() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(initial["serves"]["harnesses"], json!({}));
+    assert_eq!(initial["serves"]["harnesses"], json!({"antigravity":[]}));
     runner
         .serves
         .replace("claude-code", claude_code_list(vec![]));
@@ -564,12 +661,13 @@ async fn serves_describe_is_opt_in_and_identical_on_all_harness_bindings() {
         previous = Some(serves);
     }
     let snapshot = previous.unwrap();
-    let declared = ["opencode2", "claude-code", "pi"].map(str::to_owned);
+    let declared = ["opencode2", "claude-code", "pi", "antigravity"].map(str::to_owned);
     let typed: Serves = serde_json::from_value(snapshot.clone()).unwrap();
     check_serves(&typed, Some(&declared)).unwrap();
     assert_eq!(
         snapshot["harnesses"],
         json!({
+            "antigravity":[],
             "claude-code":[{"provider":"anthropic","models":"all"}],
             "opencode2":[{"provider":"openai","models":["model"]}],
         })
@@ -624,13 +722,16 @@ async fn serves_vault_refreshes_every_five_minutes_and_keeps_the_last_good_list(
     let _task = state.watch_vault(
         vault.clone(),
         watch::channel(()).1,
-        move || ready(Some(installed.borrow().clone())),
+        move || ready(Ok(installed.borrow().clone())),
         |_| {},
     );
     tokio::task::yield_now().await;
     let snapshot = || to_value(&*state.0.lock().unwrap()).unwrap();
     let initial = snapshot();
-    assert_eq!(initial["harnesses"], json!({"opencode2":[], "pi":[]}));
+    assert_eq!(
+        initial["harnesses"],
+        json!({"antigravity":[], "opencode2":[], "pi":[]})
+    );
     assert_eq!(vault.reads.load(Ordering::Relaxed), 1);
 
     let mut good: Value = serde_json::from_str(include_str!(
@@ -754,7 +855,11 @@ async fn without_a_program_the_listing_is_reported_and_nothing_is_served() {
     let _task = state.watch_vault(
         vault.clone(),
         program.clone(),
-        move || ready(program.borrow().then(Vec::new)),
+        move || {
+            let installed = *program.borrow();
+            let missing = NoList::Absent(Absent::NotInstalled);
+            ready(installed.then(Vec::new).ok_or(missing))
+        },
         {
             let reports = reports.clone();
             move |rows: &[ListedCredential]| {
@@ -834,7 +939,10 @@ async fn serves_catalog_is_empty_while_the_program_is_missing() {
         let absent = absent.clone();
         state.watch_catalog_with(
             rx,
-            move || absent.load(SeqCst),
+            move || match absent.load(SeqCst) {
+                true => NoList::Absent(Absent::NotInstalled),
+                false => NoList::NotReady,
+            },
             |_| async { Ok(vec![all_models("openai")]) },
         )
     };
@@ -856,7 +964,7 @@ async fn serves_catalog_refreshes_after_attach_after_fifteen_minutes_and_on_repl
     let state = Arc::new(State::new(|harness| harness == "opencode2"));
     let (tx, rx) = watch::channel(None);
     let reads = Arc::new(Mutex::new(Vec::new()));
-    let _task = state.watch_catalog_with(rx, || false, {
+    let _task = state.watch_catalog_with(rx, || NoList::NotReady, {
         let reads = reads.clone();
         move |server: Arc<&'static str>| {
             let mut reads = reads.lock().unwrap();
@@ -885,7 +993,7 @@ async fn serves_catalog_refreshes_after_attach_after_fifteen_minutes_and_on_repl
         first["harnesses"]["opencode2"][0]["models"],
         json!(["first-1"])
     );
-    tokio::time::advance(Duration::from_secs(899)).await;
+    tokio::time::advance(Duration::from_secs(299)).await;
     assert_eq!(snapshot(), first);
     tokio::time::advance(Duration::from_secs(1)).await;
     tokio::task::yield_now().await;
@@ -911,7 +1019,7 @@ async fn serves_catalog_failed_refresh_keeps_the_last_good_list_and_generation()
     let state = Arc::new(State::new(|harness| harness == "opencode2"));
     let (_attachment, receiver) = watch::channel(Some(Arc::new(())));
     let reads = Arc::new(Mutex::new(0));
-    let _task = state.watch_catalog_with(receiver, || false, {
+    let _task = state.watch_catalog_with(receiver, || NoList::NotReady, {
         let reads = reads.clone();
         move |_| {
             let mut reads = reads.lock().unwrap();
@@ -934,7 +1042,7 @@ async fn serves_catalog_failed_refresh_keeps_the_last_good_list_and_generation()
         json!(["probe"])
     );
 
-    tokio::time::advance(Duration::from_secs(15 * 60)).await;
+    tokio::time::advance(Duration::from_secs(5 * 60)).await;
     tokio::task::yield_now().await;
     assert_eq!(*reads.lock().unwrap(), 2);
     assert_eq!(snapshot(), good);
@@ -946,7 +1054,7 @@ async fn serves_catalog_failed_first_read_retries_after_thirty_seconds() {
     let (_attachment, receiver) = watch::channel(Some(Arc::new(())));
     let reads = Arc::new(Mutex::new(Vec::new()));
     let start = tokio::time::Instant::now();
-    let _task = state.watch_catalog_with(receiver, || false, {
+    let _task = state.watch_catalog_with(receiver, || NoList::NotReady, {
         let reads = reads.clone();
         move |_| {
             let mut reads = reads.lock().unwrap();
@@ -977,12 +1085,12 @@ async fn serves_catalog_failed_first_read_retries_after_thirty_seconds() {
         json!(["probe"])
     );
 
-    tokio::time::advance(Duration::from_secs(899)).await;
+    tokio::time::advance(Duration::from_secs(299)).await;
     tokio::task::yield_now().await;
     assert_eq!(*reads.lock().unwrap(), [0, 30]);
     tokio::time::advance(Duration::from_secs(1)).await;
     tokio::task::yield_now().await;
-    assert_eq!(*reads.lock().unwrap(), [0, 30, 930]);
+    assert_eq!(*reads.lock().unwrap(), [0, 30, 330]);
 }
 
 /// Every provider is waited for until it is known to have no login, also one that is asked

@@ -1392,6 +1392,7 @@ async fn harness_move_computer_snapshot_preserves_a_viewed_translated_tail() {
                     },
                     border: None,
                     messages: &[],
+                    runs: &[],
                     move_in_tag_floor: None,
                     newest: tail,
                     ordinal: 2,
@@ -1833,7 +1834,7 @@ async fn harness_move_stages_claude_import_under_the_given_route_name() {
     assert_eq!(
         list["session"],
         json!({
-            "runner": crate::runner_module(claude_code::HARNESS), "harness": "claude-code", "session": name,
+            "runner": crate::MODULE_ID, "harness": "claude-code", "session": name,
         })
     );
     assert_eq!(
@@ -1969,7 +1970,7 @@ async fn harness_move_request_has_magic_contexts_forward_setup_fields() {
     assert_eq!(
         wire["session"],
         json!({
-            "runner": crate::runner_module(claude_code::HARNESS), "harness": "claude-code", "session": name,
+            "runner": crate::MODULE_ID, "harness": "claude-code", "session": name,
         })
     );
     assert_eq!(

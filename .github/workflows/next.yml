@@ -1,0 +1,185 @@
+name: The next changes alone
+
+# Not for main.
+on:
+  push:
+    branches: ['next-changes-*']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+concurrency:
+  group: next-changes-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy, rustfmt" }
+      - run: cargo fmt --all --check
+      - if: ${{ !cancelled() }}
+        run: cargo clippy --locked --workspace --all-targets --features thalamus-harness-module/test-support --keep-going -- -D warnings
+  module:
+    name: Module tests ${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: { shard: ['1/2', '2/2'] }
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: The programs that the tests start
+        run: cargo build --locked -p thalamus-harness-module --features test-support --bins
+      - name: Tests
+        shell: bash -o pipefail {0}
+        run: |
+          export THALAMUS_TEST_HOLDER_IMAGE=$PWD/target/debug/ck-thalamus-harness
+          curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ~/.cargo/bin
+          printf '[profile.default]\nslow-timeout = { period = "60s", terminate-after = 15 }\n' > $RUNNER_TEMP/nt.toml
+          cargo nextest run --locked --config-file $RUNNER_TEMP/nt.toml -p thalamus-harness-module --features test-support --lib --no-fail-fast --partition hash:${{ matrix.shard }} --status-level none --final-status-level fail --failure-output final 2>&1 | cut -c1-3000
+  runner:
+    name: Runner and OpenCode library tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: The runner's own tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p thalamus-harness-runner -p thalamus-harness-opencode --lib --no-fail-fast 2>&1 | grep -avE "^test .* ok$" | tail -250
+        shell: bash -o pipefail {0}
+  real:
+    name: Real programs through a proxy, and logins
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix: { shard: ['1/1'] }
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - name: Programs
+        run: |
+          set -eux
+          curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ~/.cargo/bin
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          H=$RUNNER_TEMP/hosts; mkdir -p $H
+          E() { echo "$1=$2" >> $GITHUB_ENV; }
+          bash probes/antigravity-linux/fetch.sh $H/agy; tar xzf $H/agy/*.tar.gz -C $H/agy; E THALAMUS_ANTIGRAVITY_BIN $(find $H/agy -type f -perm -u+x -size +10M | head -1)
+          bash probes/opencode-linux/fetch.sh $H/oc 2.6.7; E THALAMUS_OPENCODE2_BIN $H/oc/opencode
+          bash probes/opencode-linux/fetch.sh $H/oc251 2.5.1; E THALAMUS_OPENCODE2_COMPARE_BIN $H/oc251/opencode
+          bash probes/claude-code-linux/fetch.sh $H/cc; E THALAMUS_CLAUDE_CODE_BIN $H/cc/claude
+          bash probes/claude-code-linux/fetch.sh $H/cc357 2.1.357; E THALAMUS_CC_MID_TURN_RESUME_BIN $H/cc357/claude
+          (cd pi-extension/thalamus && npm ci --ignore-scripts --no-audit --no-fund)
+          E PI_BIN $PWD/pi-extension/thalamus/node_modules/.bin/pi
+          mkdir -p $H/pi110 && (cd $H/pi110 && npm install --ignore-scripts --no-audit --no-fund --prefix . @earendil-works/pi-coding-agent@1.10.0); E PI_ROLLBACK_BIN $H/pi110/node_modules/.bin/pi
+          E THALAMUS_TEST_HOLDER_IMAGE $PWD/target/debug/ck-thalamus-harness
+      - name: Build
+        run: |
+          cargo build --locked -p thalamus-harness-module --features test-support --bin ck-thalamus-harness
+          cargo test --locked -p thalamus-harness-module --features test-support --lib --no-run
+      - name: Tests
+        run: |
+          cargo nextest run --locked -p thalamus-harness-module --features test-support --lib --run-ignored ignored-only --no-fail-fast --test-threads 4 --partition hash:${{ matrix.shard }} -E '(test(through_a_proxy) | test(login) | test(real_claude_code_move) | test(real_claude_code_rebuilds_after_return) | test(a_waiting_message_never_cuts) | test(real_pi_fork_after_a_pi_restart)) - test(real_opencode2_logins_on_one_server)' --final-status-level fail --status-level none --failure-output final 2>&1 | cut -c1-2500
+        shell: bash -o pipefail {0}
+  integration:
+    name: Integration and real-daemon tests (Ubuntu)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      # Use the same small debug build for the daemon pre-build and in-test builds.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    defaults:
+      run:
+        working-directory: thalamus
+    steps:
+      - name: Checkout thalamus
+        uses: actions/checkout@v5
+        with:
+          path: thalamus
+          persist-credentials: false
+
+      # The E2E harness builds this exact sibling source tree directly. Keep the checkout
+      # at the revision in Cargo.toml's [workspace.metadata.subc-test-daemon]. The source
+      # is public, so it needs no credential beyond the read-only checkout token.
+      - name: Checkout subconscious
+        uses: actions/checkout@v5
+        with:
+          repository: cortexkit/subconscious
+          ref: 3ac7d34727c8ecb3a665d8b923a2c8b8dbbadf4b
+          path: subconscious
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@1.100.1
+
+      - name: Install nextest
+        uses: taiki-e/install-action@nextest
+
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          workspaces: |
+            thalamus -> target
+            subconscious -> target
+          save-if: ${{ github.event_name == 'push' && github.ref_name == github.event.repository.default_branch }}
+
+      # nextest runs the whole integration slice INCLUDING the #[ignore]'d real-daemon
+      # e2es (--run-ignored=all). Each e2e builds the sibling checkout's `ck-subc` binary
+      # and binds loopback ports.
+      # Each real-daemon test shells out to `cargo build --locked --bin ck-subc` in the sibling
+      # checkout. On a cold cache that compiles the entire dependency tree from inside
+      # a test, and since several of those tests run concurrently the rest then queue
+      # on the cargo package-cache lock, so a test can spend its whole budget waiting
+      # rather than testing. Building it once here turns every in-test build into a
+      # cache hit. The command deliberately matches the one the test runs, so both
+      # resolve identically and share the same artifacts.
+      # The subc daemon refuses to publish its connection file under a directory another
+      # user could write to. Some runner images ship ~/.local/share group-writable (0775),
+      # which a real home never is, and the real-daemon tests keep their runs below it.
+      - name: Make the runner's data home owner-writable only
+        run: mkdir -p "$HOME/.local/share" && chmod go-w "$HOME" "$HOME/.local" "$HOME/.local/share"
+      - name: Pre-build the supervisor the daemon tests spawn
+        if: ${{ !cancelled() }}
+        run: cargo build --locked --bin ck-subc
+        working-directory: subconscious
+
+      # The upgrade cases build separate daemon and CLI binaries with test seams.
+      # Warm those artifacts too so a cold compile doesn't consume their test timeout.
+      - name: Pre-build the daemon upgrade binaries
+        if: ${{ !cancelled() }}
+        run: >-
+          cargo build --locked -p subc-core --features test-support
+          --bin ck-subc-under-test --bin ck
+        working-directory: subconscious
+
+      - name: Integration + real-daemon e2e (nextest)
+        if: ${{ !cancelled() }}
+        env:
+          THALAMUS_SUBCONSCIOUS_ROOT: ${{ github.workspace }}/subconscious
+        # One run names every failure, not only the first.
+        run: cargo nextest run --workspace -E 'kind(test)' --run-ignored=all --locked --no-fail-fast
+
+      - name: Real-daemon in-place upgrade (test-support)
+        if: ${{ !cancelled() }}
+        env:
+          THALAMUS_SUBCONSCIOUS_ROOT: ${{ github.workspace }}/subconscious
+        run: >-
+          cargo nextest run --locked -p thalamus-harness-module --features test-support
+          --test real_daemon_e2e --run-ignored only
+          -E 'test(=live_upgrade::real_daemon_in_place_upgrade_resumes_runner_process_and_session)
+          | test(=live_upgrade::real_daemon_in_place_upgrade_resumes_runner_with_containment_carry)'

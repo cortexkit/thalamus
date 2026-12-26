@@ -1,0 +1,200 @@
+//! The update from the last public version. That version's own program writes the chats, the
+//! settings and the store, and this build goes on with them. `THALAMUS_TEST_PUBLIC_MODULE` names
+//! the program as it was published, and `THALAMUS_TEST_PUBLIC_TREE` a checkout of its tag, for the
+//! plugins it loads into its hosts.
+use super::held_hosts::{active, hosted_pi, release_model};
+use super::staging_cases::config;
+use super::*;
+
+/// How the new program takes the old one's place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Way {
+    /// As `ck upgrade` does it while the service runs: the module is stopped for its update,
+    /// its program replaced, and the module switched on again.
+    WhileTheServiceRuns,
+    /// The service itself ends, and starts again with the new program.
+    WithTheService,
+}
+
+const PROGRAM: &str = "the public release's ck-thalamus-harness";
+const TREE: &str = "a checkout of the public release's tag";
+
+fn extension_of(rig: &Rig, data: &Path, program: &Path, tree: &Path) {
+    let version = version(program, &rig.root.join("versions/program"));
+    let commit = version.split("(commit ").nth(1).unwrap_or_default();
+    let commit = commit.get(..9).unwrap_or_else(|| panic!("{version}"));
+    let folder = data.join(format!("pi-extension-{commit}"));
+    #[cfg(target_os = "linux")]
+    std::os::unix::fs::symlink(tree.join("pi-extension/thalamus"), &folder).unwrap();
+    #[cfg(target_os = "macos")]
+    assert!(Command::new("/bin/cp")
+        .args(["-R", "-X"])
+        .arg(tree.join("pi-extension/thalamus"))
+        .arg(&folder)
+        .status()
+        .unwrap()
+        .success());
+}
+
+/// The run's status once it has ended, while the stand-in model's held replies are let go.
+async fn finished(rig: &Rig, mock: &Mock, harness: &str, session: &str, run: &str) -> Value {
+    let deadline = Instant::now() + 2 * MODULE_START;
+    loop {
+        let status = rig
+            .session_call_for(harness, session, "run.status", json!({"run_id": run}))
+            .await;
+        if !matches!(status["state"].as_str(), Some("active" | "paused")) {
+            return status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{harness}'s run stayed open: {status}\n{}",
+            logs(&rig.root)
+        );
+        release_model(mock);
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// What a reader sees of the chat: each message's number, its role and its words.
+async fn told(rig: &Rig, harness: &str, session: &str) -> Vec<Value> {
+    let page = rig
+        .session_call_for(harness, session, "session.read", json!({}))
+        .await;
+    let messages = page["messages"].as_array();
+    let messages = messages.unwrap_or_else(|| panic!("{harness}: {page}"));
+    let told = |message: &Value| json!([message["ordinal"], message["role"], message["text"]]);
+    messages.iter().map(told).collect()
+}
+
+async fn turn(rig: &Rig, mock: &Mock, harness: &str, session: &str, name: &str) {
+    let name = format!("{name}-{harness}");
+    let run = active(rig, mock, harness, session, &name).await;
+    let status = finished(rig, mock, harness, session, &run).await;
+    assert_eq!(status["state"], "completed", "{harness} {name}: {status}");
+}
+
+async fn update(way: Way) {
+    let public = staged("THALAMUS_TEST_PUBLIC_MODULE", PROGRAM);
+    let tree = staged("THALAMUS_TEST_PUBLIC_TREE", TREE);
+    let mock = Mock::start();
+    // A short root, so that the vault relay can bind its socket below it.
+    let scratch = tempfile::Builder::new()
+        .prefix("th-public-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let old = scratch.path().join("ckdev-thalamus-harness-public");
+    let copy = |from: &Path, to: &Path| {
+        let from = std::fs::File::open(from).unwrap();
+        thalamus_harness::test_support::write_executable(to, from).unwrap();
+    };
+    copy(&public, &old);
+    let mut configuration = config(&mock);
+    configuration["opencode2"]["plugin"] = json!(tree.join("opencode2-plugin/thalamus"));
+    configuration["pi"] = pi_config()["pi"].clone();
+    let env = json!({});
+    let mut rig = Rig::start_binary_at(scratch.path(), configuration, env, Some(old.clone())).await;
+    let data = rig.module_data().await;
+    let new = staged_module_exe();
+    extension_of(&rig, &data, &old, &tree);
+    extension_of(&rig, &data, &new, &repo());
+
+    let (_, _, pi) = hosted_pi(&rig, &mock, "demo").await;
+    let chats = [("opencode2", "public-update"), ("pi", pi.as_str())];
+    let mut before = Vec::new();
+    for (harness, session) in chats {
+        turn(&rig, &mock, harness, session, "answered-before").await;
+        before.push(told(&rig, harness, session).await);
+    }
+    // One turn is at work at each program, and a message waits behind it.
+    let mut open = Vec::new();
+    for (harness, session) in chats {
+        let at_work = format!("at-work-{harness}");
+        let run = active(&rig, &mock, harness, session, &at_work).await;
+        let waiting = json!({"prompt": "waits for its turn", "send_id": "waiting",
+            "delivery": "queue", "model": {"provider": "probe", "model": "probe"}});
+        rig.session_call_for(harness, session, "session.send", waiting)
+            .await;
+        open.push(run);
+    }
+
+    let replace = |rig: &Rig| {
+        let next = rig.root.join("bin/next");
+        copy(&new, &next);
+        std::fs::rename(&next, &rig.module_exe).unwrap();
+        // The release's own configuration names the plugin that comes with it.
+        let file = rig.root.join("harness.json");
+        let mut harness: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        harness["opencode2"]["plugin"] = json!(repo().join("opencode2-plugin/thalamus"));
+        std::fs::write(&file, harness.to_string()).unwrap();
+    };
+    match way {
+        Way::WhileTheServiceRuns => {
+            let module = rig.module().await;
+            let mut control = rig.control().await;
+            let stop = json!({"op": "supervisor.stop_for_update", "module_id": MODULE_ID,
+                "within_ms": 1_800_000});
+            request_within(&mut control, 1, stop, Duration::from_secs(300))
+                .await
+                .unwrap();
+            let deadline = Instant::now() + MODULE_START;
+            while !proven_gone(&module) {
+                assert!(Instant::now() < deadline, "{}", logs(&rig.root));
+                sleep(Duration::from_millis(50)).await;
+            }
+            replace(&rig);
+            rig.set_enabled(true).await;
+            rig.wait_for_module_hello().await;
+        }
+        Way::WithTheService => {
+            rig.stop_daemon().await;
+            replace(&rig);
+            rig.restart_daemon().await;
+        }
+    }
+
+    for ((harness, session), (run, before)) in chats.iter().zip(open.iter().zip(&before)) {
+        let status = finished(&rig, &mock, harness, session, run).await;
+        assert_eq!(status["state"], "completed", "{harness}: {status}");
+        let deadline = Instant::now() + 2 * MODULE_START;
+        let waited = loop {
+            let asked = json!({"send_id": "waiting"});
+            let sent = rig
+                .session_call_for(harness, session, "session.send_status", asked)
+                .await;
+            if let Some(run) = sent["run_id"].as_str() {
+                break finished(&rig, &mock, harness, session, run).await;
+            }
+            assert!(Instant::now() < deadline, "{sent}\n{}", logs(&rig.root));
+            sleep(Duration::from_millis(100)).await;
+        };
+        assert_eq!(waited["state"], "completed", "{harness}: {waited}");
+        turn(&rig, &mock, harness, session, "asked-after").await;
+
+        let after = told(&rig, harness, session).await;
+        assert_eq!(
+            after[..before.len()],
+            before[..],
+            "{harness}'s old messages"
+        );
+        let words = json!(after).to_string();
+        for once in ["at-work", "waits for its turn", "asked-after"] {
+            assert_eq!(words.matches(once).count(), 1, "{harness} {once}: {words}");
+        }
+        eprintln!("PUBLIC_UPDATE {way:?} {harness}: {words}");
+    }
+    let health = rig.health().await.unwrap();
+    eprintln!("PUBLIC_UPDATE {way:?} health: {health}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the pinned daemon, real OpenCode 2, Claude Code and Pi, and the last public release (THALAMUS_TEST_PUBLIC_MODULE, THALAMUS_TEST_PUBLIC_TREE)"]
+async fn chats_of_the_public_version_go_on_after_an_update_while_the_service_runs() {
+    update(Way::WhileTheServiceRuns).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the pinned daemon, real OpenCode 2, Claude Code and Pi, and the last public release (THALAMUS_TEST_PUBLIC_MODULE, THALAMUS_TEST_PUBLIC_TREE)"]
+async fn chats_of_the_public_version_go_on_after_an_update_with_the_service() {
+    update(Way::WithTheService).await;
+}

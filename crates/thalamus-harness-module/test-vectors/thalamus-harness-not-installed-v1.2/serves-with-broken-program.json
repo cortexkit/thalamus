@@ -1,0 +1,15 @@
+{
+  "absent": {
+    "antigravity": "switched_off",
+    "claude-code": "broken",
+    "opencode2": "switched_off",
+    "pi": "switched_off"
+  },
+  "generation": "ae4f1301f2970f9abd2fa3c589b7515f4c48116de63f2e620d4e9fec17f70171",
+  "harnesses": {
+    "antigravity": [],
+    "claude-code": [],
+    "opencode2": [],
+    "pi": []
+  }
+}

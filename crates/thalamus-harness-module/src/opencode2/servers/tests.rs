@@ -492,3 +492,21 @@ async fn an_unbound_chat_reaches_a_stopped_workers_server_but_no_unproven_one() 
     rig.host.mark_dormant();
     assert_eq!(quiet(&rig.host), NotClassified);
 }
+
+/// A chat that ran on the workers' server of a lost computer comes back also where there is no
+/// such server: on the one for agents, as new chats of workers do.
+#[test]
+fn a_returning_chat_of_a_worker_takes_the_server_that_is_here() {
+    let name = |role: ServerRole| role.handle_id();
+    let lost = |role| format!("/home/lost/thalamus-harness/{}", name(role));
+    for (workers, expected) in [(true, ServerRole::Workers), (false, ServerRole::Heads)] {
+        let rig = Rig::new(workers);
+        let place = |server: &str| rig.host.same_server_here(server).unwrap();
+        let folder = |role| rig.root.join(name(role)).to_string_lossy().into_owned();
+        assert_eq!(place(&lost(ServerRole::Workers)), folder(expected));
+        assert_eq!(place(&lost(ServerRole::Heads)), folder(ServerRole::Heads));
+        // The lost computer had the same user name, so its path is right here, too.
+        assert_eq!(place(&folder(ServerRole::Workers)), folder(expected));
+        assert!(rig.host.same_server_here("/home/lost/elsewhere").is_err());
+    }
+}

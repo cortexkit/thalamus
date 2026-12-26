@@ -14,10 +14,13 @@ mod listing_tests;
 mod moved;
 mod notes;
 mod program;
+pub(super) use program::NoStart;
 #[cfg(test)]
 mod result_limits_tests;
 mod resume;
 mod run_start;
+#[cfg(test)]
+mod signed_out_tests;
 mod starts;
 mod steers;
 #[cfg(all(test, any(target_os = "linux", windows)))]
@@ -25,6 +28,7 @@ mod tests_real;
 mod turns;
 
 use super::{acp, descriptor, gateway, history, hook, process, route, tools, Config, HARNESS};
+use crate::agent_streams::journal::ChatFolders;
 use crate::bridge::shim_v4::{StepEnding, StepFacts, StepTiming};
 use crate::claude_code::mcp;
 use crate::harness_programs::Hold;
@@ -33,12 +37,13 @@ use crate::native_tools::HostFailedResults;
 use crate::neutral::antigravity::StepNames;
 use crate::runner::{
     host::{
-        Host, HostState, Launch, LaunchCommit, LaunchLease, Launched, SteerHandoff, TurnEnding,
-        UntakenSteers,
+        ChatPlace, Host, HostState, Launch, LaunchCommit, LaunchLease, Launched, ModelUnavailable,
+        SteerHandoff, TurnEnding, UntakenSteers,
     },
     store::harness_content::ContentLocator,
-    Runner,
+    Runner, SessionRecord,
 };
+use cortexkit_role_llm_runner::errors::causes::HOST_POLICY_REFUSED;
 use cortexkit_role_llm_runner::run::RunError;
 use cortexkit_role_llm_runner::tool_result_limit::{HostErrorLimit, HostUnit};
 use serde_json::{json, value::RawValue, Value};
@@ -78,6 +83,7 @@ pub(crate) struct AntigravityHost {
     runner: OnceLock<Weak<Runner>>,
     pub(crate) catalog_trust: crate::catalog_trust::Gate,
     services: Mutex<Option<Arc<Services>>>,
+    logins: OnceLock<crate::listed_logins::ListedLogins>,
     forks: Arc<crate::runner::fork::Forks>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     starts: starts::Starts,
@@ -91,6 +97,9 @@ pub(crate) struct AntigravityHost {
     /// prompt ([`steers::Gate`]).
     #[cfg(test)]
     steer_gate: Mutex<Option<Arc<steers::Gate>>>,
+    /// The company's settings file, instead of the computer's own.
+    #[cfg(test)]
+    company_settings: Mutex<Option<PathBuf>>,
 }
 
 struct Session {
@@ -273,6 +282,7 @@ impl AntigravityHost {
             runner: OnceLock::new(),
             catalog_trust: Default::default(),
             services: Mutex::default(),
+            logins: OnceLock::new(),
             forks: Arc::default(),
             sessions: Mutex::default(),
             starts: Default::default(),
@@ -281,7 +291,28 @@ impl AntigravityHost {
             steers_with_agent: Mutex::default(),
             #[cfg(test)]
             steer_gate: Mutex::default(),
+            #[cfg(test)]
+            company_settings: Mutex::default(),
         })
+    }
+
+    fn company_settings_path(&self) -> PathBuf {
+        let path = super::company::platform_path();
+        #[cfg(test)]
+        let path = self
+            .company_settings
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or(path);
+        path
+    }
+
+    /// Whether a company's settings on this computer leave the agent's requests and tools to
+    /// the module ([`super::company`]).
+    fn check_company_settings(&self) -> Result<(), String> {
+        super::company::check(&self.company_settings_path())
+            .map_err(|why| format!("{HOST_POLICY_REFUSED}: {why}"))
     }
 
     pub fn attach_runner(&self, runner: &Arc<Runner>) {
@@ -298,6 +329,11 @@ impl AntigravityHost {
             gateway: Some(gateway),
             tools,
         }));
+    }
+
+    /// The vault that the gateway reads its logins from.
+    pub(crate) fn set_logins(&self, logins: crate::listed_logins::ListedLogins) {
+        let _ = self.logins.set(logins);
     }
 
     /// The gateway's part for forks, while the gateway runs.
@@ -478,6 +514,7 @@ impl AntigravityHost {
         model: &RunModel,
         route_id: &'static str,
     ) -> Result<(Uuid, Arc<history::Journal>, Arc<Live>), String> {
+        self.check_company_settings()?;
         let services = self
             .services
             .lock()
@@ -1017,10 +1054,19 @@ impl Drop for Lease {
     }
 }
 
+/// What a company's settings say against a start, when they are why it failed.
+fn policy(error: &str) -> Option<&str> {
+    error.strip_prefix(HOST_POLICY_REFUSED)?.strip_prefix(": ")
+}
+
 fn refused(error: impl std::fmt::Display) -> Value {
     // A caller keeps only the code in its own log line.
+    let error = error.to_string();
     tracing::warn!(target: "antigravity", reason = %error, "a session's agent was not started");
-    json!({"ok":false,"error":"antigravity_launch_refused","message":error.to_string()})
+    match policy(&error) {
+        Some(why) => json!({"ok":false,"error":HOST_POLICY_REFUSED,"message":why}),
+        None => json!({"ok":false,"error":"antigravity_launch_refused","message":error}),
+    }
 }
 
 /// Whether this release of the agent reads a chat's newest stored steps exactly as the
@@ -1061,6 +1107,10 @@ fn selected_route(model: &RunModel) -> Result<&'static str, route::RouteError> {
 
 #[async_trait::async_trait]
 impl Host for AntigravityHost {
+    fn ends_with_module(&self) -> bool {
+        true
+    }
+
     fn fork_host(&self) -> Option<&dyn crate::runner::fork::ForkHost> {
         Some(self)
     }
@@ -1361,6 +1411,16 @@ impl Host for AntigravityHost {
             .is_some_and(|models| models.contains(&model.id))
             .then(|| "google.code_assist".to_owned()))
     }
+    /// The gateway sends with an Antigravity login alone. Routing chooses which one, so any
+    /// that is active counts.
+    async fn model_unavailable(&self, model: &OpenModel) -> Option<ModelUnavailable> {
+        let logins = self.logins.get()?;
+        let lack = self.serves_provider(&model.provider)
+            && logins
+                .lack(crate::harness_sign_ins::is_antigravity_login)
+                .await;
+        lack.then_some(ModelUnavailable::NotSignedIn)
+    }
     /// A variant is the effort, and each effort of a model is a route of its own.
     fn selects_variant(&self, model: &crate::management::OpenModel, variant: &str) -> bool {
         selected_route(&RunModel {
@@ -1634,6 +1694,105 @@ impl Host for AntigravityHost {
         Ok(())
     }
 
+    async fn place_here(
+        &self,
+        _reference: &str,
+        session: &SessionRecord,
+        _project: &Path,
+    ) -> Result<ChatPlace, (String, String)> {
+        let Some(ContentLocator::Antigravity {
+            file,
+            session: native,
+            executable,
+            version,
+            sha256,
+        }) = &session.content
+        else {
+            return Err((
+                "agent_stream_no_session_record".into(),
+                "the record names no Antigravity chat".into(),
+            ));
+        };
+        let root = std::fs::canonicalize(&self.root).ok();
+        let ours = file.starts_with(&self.root) || root.is_some_and(|root| file.starts_with(root));
+        let file = if ours {
+            file.clone()
+        } else {
+            ChatFolders::journal(self, &self.root.join(native), native)
+                .map_err(|why| ("invalid_cut_stream".to_owned(), why))?
+        };
+        // Without a program here the chat is still read, by the layout of its steps that comes
+        // with it.
+        let (executable, version, sha256) = match self.program().await {
+            Ok(program) => (program.path, program.version, program.sha256),
+            Err(_) if executable.is_file() => (executable.clone(), version.clone(), sha256.clone()),
+            Err(_) => (PathBuf::new(), version.clone(), sha256.clone()),
+        };
+        Ok(ChatPlace {
+            content: ContentLocator::Antigravity {
+                file,
+                session: native.clone(),
+                executable,
+                version,
+                sha256,
+            },
+            private_host_paths: session.launch.private_host_paths.clone(),
+        })
+    }
+
+    /// The steps are read as an open session's are, by a session that isn't installed and has
+    /// no agent.
+    async fn take_in_stored(
+        &self,
+        _runner: &Runner,
+        reference: &str,
+        session: &SessionRecord,
+    ) -> Result<(), crate::Error> {
+        let Some(content) = &session.content else {
+            return Err("the record names no Antigravity chat".into());
+        };
+        let ContentLocator::Antigravity {
+            file,
+            session: native,
+            executable,
+            version,
+            sha256,
+        } = content
+        else {
+            return Err("the record names no Antigravity chat".into());
+        };
+        let native: Uuid = native.parse()?;
+        let folder =
+            ChatFolders::folder(self, file).ok_or("the chat's database lies in no chat folder")?;
+        let launch_id = folder
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.parse().ok())
+            .ok_or("the chat's folder isn't named by an id")?;
+        let decoder = descriptor::recorded(executable, version, sha256, Some(&self.layouts()))?;
+        let names = self.step_names(reference, native)?;
+        let read = Session {
+            reference: reference.to_owned(),
+            journal: Arc::new(history::Journal::new(file.clone(), decoder.clone(), names)),
+            decoder,
+            content: content.clone(),
+            folder,
+            launch_id,
+            native,
+            live: AsyncMutex::new(None),
+            indexing: AsyncMutex::new(()),
+            turn: Mutex::default(),
+            previous: Mutex::default(),
+            tool_order: Mutex::default(),
+            answers: Mutex::default(),
+            streaming: AtomicI64::new(-1),
+            discarded: AtomicI64::new(-1),
+            blocks: Mutex::default(),
+            notes: Default::default(),
+        };
+        self.sync(&read).await
+    }
+
     async fn catch_up(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {
         if let Some(session) = self.session(key, session) {
             self.sync(&session).await?;
@@ -1732,11 +1891,23 @@ impl Host for AntigravityHost {
         let Some(held) = self.session(key, session) else {
             return false;
         };
+        let original = match self
+            .runner()
+            .map(|runner| runner.session(&held.reference))
+            .transpose()
+        {
+            Ok(record) => record
+                .flatten()
+                .filter(|record| record.session == session.0)
+                .map_or(held.launch_id, |record| record.launch.open_id),
+            Err(_) => return false,
+        };
         if self.stop(key, session).await.is_err() {
             return false;
         }
         self.forget_requests(&held.reference);
-        remove(&held.folder).await
+        self.erase_chat_folders(Some(held.native), original, Some(&held.folder))
+            .await
     }
 
     async fn delete_recorded(&self, key: &str, session: &SessionId, launch: &Launch) -> bool {
@@ -1744,19 +1915,70 @@ impl Host for AntigravityHost {
             return false;
         }
         self.forget_requests(&launch.session_ref);
-        // A chat moved here lives in a folder named by its conversation's id instead of the
-        // launch's.
-        let moved = session
-            .0
-            .parse()
-            .ok()
-            .and_then(|native| self.moved_launch(native));
-        if let Some(moved) = moved {
-            if !remove(&self.root.join(moved.to_string())).await {
+        self.erase_chat_folders(session.0.parse().ok(), launch.open_id, None)
+            .await
+    }
+
+    async fn prune_return_copies(
+        &self,
+        native: &str,
+        original_launch: Option<Uuid>,
+    ) -> Result<(), String> {
+        let native_id = native.parse::<Uuid>().map_err(|why| why.to_string())?;
+        let folders: Vec<_> = [Some(native_id), original_launch]
+            .into_iter()
+            .flatten()
+            .map(|id| self.root.join(id.to_string()))
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            crate::agent_streams::journal::prune_move_copies(&folders)
+        })
+        .await
+        .map_err(|why| why.to_string())?
+        .map_err(|why| why.to_string())
+    }
+}
+
+impl AntigravityHost {
+    async fn erase_chat_folders(
+        &self,
+        native: Option<Uuid>,
+        launch: Uuid,
+        held: Option<&Path>,
+    ) -> bool {
+        let original = self.root.join(launch.to_string());
+        let mut folders = vec![original.clone()];
+        let mut current = vec![original];
+        if let Some(held) = held {
+            folders.push(held.to_owned());
+            current.push(held.to_owned());
+        }
+        if let Some(native) = native.filter(|id| *id != launch) {
+            let moved = self.root.join(native.to_string());
+            // Copies set aside from the move's folder can remain even when its live chat is gone.
+            folders.push(moved.clone());
+            match tokio::fs::metadata(history::path(&process::home(&moved), native)).await {
+                Ok(meta) if meta.is_file() => current.push(moved),
+                Ok(_) => return false,
+                Err(why) if why.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return false,
+            }
+        }
+        let Ok(Ok(older)) = tokio::task::spawn_blocking(move || {
+            crate::agent_streams::journal::copies_for_delete(&folders)
+        })
+        .await
+        else {
+            return false;
+        };
+        current.sort_unstable();
+        current.dedup();
+        for folder in older.iter().chain(&current) {
+            if !remove(folder).await {
                 return false;
             }
         }
-        remove(&self.root.join(launch.open_id.to_string())).await
+        true
     }
 }
 
@@ -1770,6 +1992,83 @@ async fn remove(folder: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn folder_host(rig: &crate::runner::stand_in::Fixture) -> Arc<AntigravityHost> {
+        AntigravityHost::new(
+            rig.ledger.clone(),
+            Config {
+                executable: rig._dir.path().join("unused"),
+                version: "unused".into(),
+                gateway: true,
+            },
+            rig._dir.path(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_recorded_antigravity_chat_deletes_copies_of_both_folders_even_after_the_move_folder_is_gone(
+    ) {
+        let rig = crate::runner::stand_in::fixture();
+        let host = folder_host(&rig);
+        let native = Uuid::new_v4();
+        let launch_id = Uuid::new_v4();
+        let launch: Launch =
+            serde_json::from_value(json!({"project_root": "/p", "open_id": launch_id})).unwrap();
+        let original = host.root.join(launch_id.to_string());
+        let operator = host
+            .root
+            .join(format!("{launch_id}.set-aside-20260101T000000Z"));
+        let moved = host
+            .root
+            .join(format!("{native}.set-aside-20260102T000000Z-move"));
+        let another = host
+            .root
+            .join(format!("{}.set-aside-20260101T000000Z", Uuid::new_v4()));
+        for folder in [&original, &operator, &moved, &another] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("db"), "previous conversation").unwrap();
+        }
+        assert!(
+            host.delete_recorded("closed", &SessionId(native.to_string()), &launch)
+                .await
+        );
+        assert!(!original.exists());
+        assert!(!operator.exists());
+        assert!(!moved.exists());
+        assert!(another.is_dir());
+    }
+
+    #[tokio::test]
+    async fn an_antigravity_return_prunes_only_older_marked_move_copies_across_both_names() {
+        let rig = crate::runner::stand_in::fixture();
+        let host = folder_host(&rig);
+        let native = Uuid::new_v4();
+        let launch = Uuid::new_v4();
+        let older = host
+            .root
+            .join(format!("{launch}.set-aside-20260102T000000Z-move"));
+        let newer = host
+            .root
+            .join(format!("{native}.set-aside-20260102T000000Z-move-10"));
+        let middle = host
+            .root
+            .join(format!("{native}.set-aside-20260102T000000Z-move-9"));
+        let operator = host
+            .root
+            .join(format!("{native}.set-aside-20260103T000000Z"));
+        let active = host.root.join(native.to_string());
+        for folder in [&older, &newer, &middle, &operator, &active] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        host.prune_return_copies(&native.to_string(), Some(launch))
+            .await
+            .unwrap();
+        assert!(!older.exists());
+        assert!(!middle.exists());
+        assert!(newer.is_dir());
+        assert!(operator.is_dir());
+        assert!(active.is_dir());
+    }
 
     #[test]
     fn antigravity_fallback_selection_requires_an_explicit_opt_in_and_no_compaction_provider() {

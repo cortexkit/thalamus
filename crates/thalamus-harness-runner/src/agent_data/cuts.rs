@@ -1,9 +1,14 @@
-use super::{fences, freeze::Gate, unavailable, value};
+use super::{
+    fences,
+    freeze::Gate,
+    parts::{self, hold::Holds},
+    unavailable, value,
+};
 use crate::agent_streams::{bring_back, door::Digest};
 use cortexkit_role_agent_data::{
     errors::{Detail, ErrorBody, InvalidStateDetail, RefusalCode},
     idempotency::{compare, Repeat},
-    refs::Refs,
+    refs::{Ref, Refs},
     release::{ReleaseReply, ReleaseRequest, ReleaseTarget},
     request::Request,
     step::{self, Step, StepRefusal},
@@ -22,6 +27,8 @@ use std::{
 pub struct Cuts {
     pub db: Arc<SqliteStore>,
     pub gate: Gate,
+    /// The sealed parts whose files a cut that isn't over needs as they are.
+    pub(crate) parts: Holds,
     locks: Arc<Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<()>>>>>,
 }
 
@@ -104,7 +111,7 @@ impl NativeStamp {
     }
 }
 
-pub(super) fn closed(conn: &Connection, key: &str) -> rusqlite::Result<Option<Closed>> {
+pub(crate) fn closed(conn: &Connection, key: &str) -> rusqlite::Result<Option<Closed>> {
     let row: Option<(String, String)> = conn
         .query_row(
             "SELECT f.cut_id, f.native_session FROM runner_move_freeze f
@@ -147,7 +154,7 @@ pub(super) enum Return {
     Rebuild,
 }
 
-pub(super) fn open_closed(conn: &Connection, key: &str, closed: &Closed) -> rusqlite::Result<()> {
+pub(crate) fn open_closed(conn: &Connection, key: &str, closed: &Closed) -> rusqlite::Result<()> {
     fences::remove(conn, &closed.cut)?;
     if conn.execute(
         "DELETE FROM runner_move_freeze WHERE session_ref=?1 AND cut_id=?2",
@@ -218,7 +225,9 @@ impl Cuts {
         let mut added = Vec::new();
         let begun = self.db.with_conn_fenced(|tx| {
             for &key in keys {
-                if !bring_back::waits_elsewhere(tx, key)? {
+                if !bring_back::waits_elsewhere(tx, key)?
+                    && !(bring_back::checking(tx, key)? && is_closed(tx, key)?)
+                {
                     continue;
                 }
                 match self.gate.arrive(id, key) {
@@ -259,6 +268,7 @@ impl Cuts {
         }
         Ok(Self {
             gate,
+            parts: Holds::load(&db)?,
             db,
             locks: Default::default(),
         })
@@ -287,10 +297,15 @@ impl Cuts {
     }
 
     /// For mutation callers holding the cut lock: replay precedes the step and ref checks.
-    pub(crate) fn next(&self, request: &Request) -> Result<Option<Value>, ErrorBody> {
+    /// `others` is what a `prepare` names beside its own references.
+    pub(crate) fn next(
+        &self,
+        request: &Request,
+        others: Option<&Refs>,
+    ) -> Result<Option<Value>, ErrorBody> {
         let op = request.op();
         let id = request.cut_id().expect("cut operation").as_str();
-        let (previous, (current, started), harness_move) =
+        let (previous, (current, started), harness_move, before) =
             self.db
                 .with_read(|conn| {
                     let previous = conn.query_row(
@@ -299,7 +314,8 @@ impl Cuts {
                 |r| Ok((read_json::<Value>(r, 0)?, read_json::<Value>(r, 1)?)),
             ).optional()?;
                     let harness_move = crate::runner::harness_move::owns_cut(conn, id)?;
-                    Ok((previous, cut(conn, id)?, harness_move))
+                    let before = parts::others(conn, id)?;
+                    Ok((previous, cut(conn, id)?, harness_move, before))
                 })
                 .map_err(store_error)?;
         // A harness switch (moving a head's conversation to another harness on this
@@ -315,7 +331,8 @@ impl Cuts {
         if let Some((params, reply)) = previous {
             let first = Request::decode(op.method(), &params)
                 .map_err(|_| unavailable("the saved agent-data request is malformed"))?;
-            return if compare(&first, request) == Repeat::Replay {
+            let same = op != Op::Prepare || same_others(before.as_ref(), others);
+            return if same && compare(&first, request) == Repeat::Replay {
                 Ok(Some(reply))
             } else {
                 Err(ErrorBody::new(
@@ -379,14 +396,14 @@ impl Cuts {
         &self,
         request: &Request,
         req: &ReleaseRequest,
-        sessions: &[(&str, Option<&str>)],
+        sessions: &[(&Ref, &str, Option<&str>)],
         now: u64,
     ) -> Result<Value, ErrorBody> {
         let id = req.cut_id.as_str();
         let reply = value(ReleaseReply::new(true));
         self.db.with_conn_fenced(|tx| {
             let digests = export_digests(tx, id)?;
-            for (reference, &(session, _)) in req.refs.as_slice().iter().zip(sessions) {
+            for &(reference, session, _) in sessions {
                 if !digests.iter().any(|(key, _)| key == session) {
                     return Ok(Err(unavailable(format!("the exported stream digest for {} was not recorded", reference.r#ref))));
                 }
@@ -401,27 +418,36 @@ impl Cuts {
             finish(tx, request, Step::Released, &reply)?;
             fences::remove(tx, id)?;
             fences::install(tx, id)?;
-            for &(key, agent) in sessions {
+            for &(_, key, agent) in sessions {
                 if let Some(agent) = agent {
                     crate::agent_streams::discard::enqueue_closed(tx, key, agent, now)?;
                 }
             }
+            parts::discard_sent(tx, id, now)?;
             Ok(Ok(()))
         }).map_err(store_error)??;
         self.gate.close(
-            sessions.iter().map(|(key, _)| *key),
+            sessions.iter().map(|(_, key, _)| *key),
             release_detail(&req.target),
         );
+        self.parts.end(id);
         Ok(reply)
     }
 
-    pub(crate) fn finish_abort(&self, request: &Request, reply: &Value) -> Result<(), ErrorBody> {
+    pub(crate) fn finish_abort(
+        &self,
+        request: &Request,
+        reply: &Value,
+        now: u64,
+    ) -> Result<(), ErrorBody> {
         let id = request.cut_id().expect("abort has a cut").as_str();
         self.finish_thaw(id, |tx, keys| {
             let outcome = finish_after_export(tx, request, Step::Aborted, reply)?;
             if matches!(outcome, Finish::Done) {
                 super::receive::unstage(tx, id)?;
                 forget_arrivals(tx, Some(id))?;
+                parts::discard_sent(tx, id, now)?;
+                parts::forget_arrived(tx, None, Some(id))?;
                 for key in keys {
                     erase_export_proof(tx, id, key)?;
                 }
@@ -437,7 +463,7 @@ impl Cuts {
     /// finish keeps the freeze: harness bytes must never follow a partial frame, so a
     /// retry of the same prepare or an abort finishes the frame first. A finished frame
     /// may stay in the stream, because a later prepare appends a newer one.
-    pub(crate) fn cancel_prepare(&self, id: &str) -> Result<(), ErrorBody> {
+    pub(crate) fn cancel_prepare(&self, id: &str, now: u64) -> Result<(), ErrorBody> {
         self.finish_thaw(id, |tx, _| {
             if cut(tx, id)?.0 != Step::None {
                 return Err(rusqlite::Error::InvalidQuery);
@@ -445,6 +471,7 @@ impl Cuts {
             if !super::export::clear(tx, id)? {
                 return Ok(Finish::StateWriting);
             }
+            parts::discard_sent(tx, id, now)?;
             tx.execute(
                 "DELETE FROM runner_move_cut WHERE cut_id=?1 AND step='none'",
                 [id],
@@ -481,6 +508,7 @@ impl Cuts {
         // work start even if SQLite rolled back the thaw. A racing writer can be refused
         // once more, but cannot slip through a freeze that is still durable.
         self.gate.thaw(id, keys.iter().map(String::as_str));
+        self.parts.end(id);
         Ok(outcome)
     }
 }
@@ -493,16 +521,80 @@ pub(crate) fn is_closed(conn: &Connection, key: &str) -> rusqlite::Result<bool> 
     )
 }
 
-pub(crate) fn retiring_closed(
+/// Whether the chat `key` lives elsewhere, so that its name stays held here: a move closed the
+/// copy that stayed, or the restored record that waited for the chat was deleted.
+pub(crate) fn is_held(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
+    Ok(is_closed(conn, key)? || bring_back::is_parked(conn, key)?)
+}
+
+/// Retire what is left here of the chat `key`, which [`is_held`], past its move's fence.
+pub(crate) fn retiring_held(
     conn: &Connection,
     key: &str,
     work: impl FnOnce() -> rusqlite::Result<()>,
 ) -> rusqlite::Result<()> {
-    let closed = closed(conn, key)?.ok_or(rusqlite::Error::InvalidQuery)?;
+    let Some(closed) = closed(conn, key)? else {
+        return past_held_fence(conn, key, work);
+    };
     fences::remove(conn, &closed.cut)?;
     work()?;
     erase_export_proof(conn, &closed.cut, key)?;
     fences::install(conn, &closed.cut)
+}
+
+/// Do `work` on the rows of the closed copy `key`, which its move fences.
+pub(crate) fn past_closed_fence<T>(
+    conn: &Connection,
+    key: &str,
+    work: impl FnOnce() -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    let closed = closed(conn, key)?.ok_or(rusqlite::Error::InvalidQuery)?;
+    fences::remove(conn, &closed.cut)?;
+    let done = work()?;
+    fences::install(conn, &closed.cut)?;
+    Ok(done)
+}
+
+/// Do `work` on the rows of the chat `key`, which [`is_held`]. No fence stands around the
+/// record that only waited for its chat.
+pub(crate) fn past_held_fence<T>(
+    conn: &Connection,
+    key: &str,
+    work: impl FnOnce() -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    if is_closed(conn, key)? {
+        past_closed_fence(conn, key, work)
+    } else if bring_back::is_parked(conn, key)? {
+        work()
+    } else {
+        Err(rusqlite::Error::InvalidQuery)
+    }
+}
+
+/// The chat `key` comes to this computer again after what was left of it here was deleted: its
+/// name is free. Answers the cut that had closed its copy, if a move had.
+pub(crate) fn free_name(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    let closed = closed(conn, key)?;
+    if let Some(closed) = &closed {
+        open_closed(conn, key, closed)?;
+    }
+    bring_back::forget(conn, key)?;
+    // Here stands whether the chat's stream is to be discarded once its agent is deleted. Left
+    // from the copy that went, it could empty the stream of the chat that arrives.
+    conn.execute(
+        "DELETE FROM harness_runner_stream_discard WHERE session_ref=?1",
+        [key],
+    )?;
+    Ok(closed.map(|closed| closed.cut))
+}
+
+/// Whether a repeated `prepare` names the same rest of its cut. A missing list differs from an
+/// empty one, as any other member of a request does.
+fn same_others(first: Option<&Refs>, again: Option<&Refs>) -> bool {
+    match (first, again) {
+        (Some(first), Some(again)) => first.same_set(again),
+        (first, again) => first.is_none() && again.is_none(),
+    }
 }
 
 enum Finish {

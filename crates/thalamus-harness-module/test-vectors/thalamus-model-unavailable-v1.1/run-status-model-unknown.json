@@ -1,0 +1,23 @@
+{
+  "awaits": {
+    "party": "nobody",
+    "since_ms": 1000000
+  },
+  "error": {
+    "class": "permanent",
+    "detail": {
+      "model": "big-model",
+      "provider": "example-provider"
+    },
+    "message": "The model big-model from example-provider isn't available here. Choose another model.",
+    "provider": "example-provider",
+    "provider_code": "model_unknown"
+  },
+  "state": "error",
+  "undelivered_steers": [],
+  "usage": {
+    "by_model": [],
+    "steps": 0,
+    "unreported_steps": 0
+  }
+}

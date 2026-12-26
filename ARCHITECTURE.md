@@ -74,7 +74,9 @@ wiring are in `crates/thalamus-harness-module/`. `src/` paths below are in one o
   update check gets its own token, limited to the plugin families it loads. Adopted
   hosts keep their access across module restarts; once a host is proven gone, the relay
   revokes its token and closes its connections. If the relay cannot open, hosts start
-  without relay access to the vault, and health reports the relay unavailable.
+  without relay access to the vault. The module retries opening the relay in the
+  background; later launches get access, and health says that hosts started without the
+  relay need another launch.
 - **Agent streams and moves** (`src/agent_streams/`, `src/agent_data/`): back up every
   agent head's harness history to Engram's `session-door`, with its session reference
   as the container name. The internal `agent-data/v1` service lets Entorhinal move
@@ -120,18 +122,19 @@ The module:
   what `config.json` names, else the person's own copy, else the private one. OpenCode comes
   with its four sign-in plugins, as one installed version: each plugin has its own folder
   under `sign-ins/` with whole npm packages of itself and of what it loads. Another set of
-  them is another installed version, and only an OpenCode version this build knows is
-  installed. A person's own OpenCode (`src/opencode2/installed/own.rs`) gets the plugins
-  alone, and runs from a copy of its program, so that an update of theirs never touches a
-  running chat. Nothing of it starts until somebody needs OpenCode here. Pi is only ever the
+  them is another installed version. A newer OpenCode comes with the version list, which
+  says when it needs a newer CortexKit. A person's own OpenCode
+  (`src/opencode2/installed/own.rs`) gets the plugins alone, and runs from a copy of its
+  program, so that an update of theirs never touches a running chat. Nothing of it starts until somebody needs OpenCode here. Pi is only ever the
   person's own (`src/pi_program.rs`): its npm package is copied with the packages it needs,
   its plugins come from the list's `sign_ins` of `pi`, and it waits for a need in the same
   way. Which version is installed, and from where, comes from a signed list that the module
   fetches about once an hour from `models.cortexkit.io` (`src/harness_versions/`). The build
   carries the one key that may sign it. Once the computer has accepted the fleet's own
-  signed list of keys, that key counts for nothing, for good. Programs come only from their
-  publishers' own places (Claude Code's, OpenCode's and CortexKit's npm packages, npm's
-  `jsonc-parser`, `xdg-basedir`, `xxhash-wasm` and `zod`, and Google's releases of its
+  signed list of keys, that list alone says who may sign, for good. Programs come only
+  from their publishers' own places (Claude Code's, OpenCode's and CortexKit's npm
+  packages, npm's `jsonc-parser`, `xdg-basedir`, `xxhash-wasm` and `zod`, and Google's
+  releases of its
   agent) and are checked against the size and SHA-256 in the list before anything is
   unpacked.
 
@@ -216,7 +219,8 @@ A Pi head runs the same runner with a different host:
 
 - **Versions.** Pi 1.6.0 and every later 1.x runs, named by `config.json` or found as the
   person's own (`src/harness_versions/pi.rs`, and the same rule in the extension). The
-  tested ones are listed in `src/pi_head/open.rs`; all write version 3 session journals.
+  tested ones are listed in `pi-extension/thalamus/test/pi-versions.ts`; all write version 3
+  session journals.
   Network session moves still require matching Pi releases with proven move support.
 - **Start.** `ck-thalamus-harness pi-head add` lists a head. The module starts each
   listed head headless, as `pi --mode rpc` on its session file with the Thalamus
@@ -248,7 +252,7 @@ A Pi head runs the same runner with a different host:
   (`get_state`), stops a turn (`clear_queue`, then `abort`), and sets a run's model
   (`set_model`, `set_thinking_level`). A listed head that hasn't attached within 30 s
   of launch is stopped through its holder (stdin closed first) and started again. An
-  on-demand Pi has 10 s from launch to attach and report its installed tools; on timeout
+  on-demand Pi has 60 s from launch to attach and report its installed tools; on timeout
   the module stops it and refuses the send. A refused attach can stop only the matching
   on-demand launch, not a listed head. An attach names the Pi's launch token, checked
   by its hash, which the holder's record keeps; before the
@@ -432,23 +436,15 @@ unreduced until the provider's first view applies.
 The module opens its main SQLite store at the path the daemon gives in `HELLO_ACK`,
 through `cortexkit-store` under the daemon's single-writer lease. The separate payer
 store records who paid for each model request.
-The main store has twenty-seven migration chains: the runner schema, delivery ledger,
-and restore high-water state, plus independent chains for open routing admissions,
-agent-data moves, head stream discard, the media digest boundary, superseded
-head backup cleanup, the tool-call tombstone expiry index, pending session erasure,
-the delivery index for retirement lookups by host session, chat imports, pending
-budget releases, held model steps, Pi payer rows waiting for their run, block order,
-stopped-step facts, the submit-call lookup indexes, chat import preparations,
-tool-result format proofs and cut facts, the restart indexes for tool calls,
-deliveries and queued routing reports, the idle checks for runs and sends, the
-sealed parts of chats, the lookup of a message that an app sends again, the checks before
-tool calls, the pictures of Antigravity steps, and how far a backup has read a chat's own
-database.
+The main store has one migration chain for the runner schema, one for the delivery ledger and
+one for the restore high-water state. Each group of tables or indexes that came later has a
+chain of its own, which an older build ignores; the
+[data model](docs/data-model.md#2-migration-chains) lists them all.
 `--migration-chains` prints them, and a test requires a fresh store to record exactly
-those chains. In-place upgrades require all versions from the last build before the squash;
-see the [migration chains](docs/data-model.md#2-migration-chains). Migrations only go
-forward, and a migration that has shipped is never edited: a test starts a store from a
-committed schema baseline and requires the same schema a fresh store gets.
+those chains. In-place upgrades require all versions from the last build before the squash.
+Migrations only go forward, and a migration that has shipped is never edited: a test starts a
+store from the committed schema of an earlier build, one of them the first public version, and
+requires the same schema a fresh store gets.
 
 When the runner cuts a tool result for the model (llm-runner §11.3.1), it records
 the two omitted counts. These are runner-owned metadata, kept apart from the provider's
@@ -469,8 +465,9 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
 
 - **Start.** Handshake with the daemon and read the deployment file and the user
   settings: through the daemon's config gate when it offers one (a stamped computer with
-  no approved settings starts on the built-in defaults with `Degraded` health), otherwise
-  from the user settings file. With valid settings, read the hosts' keys from the vault, open the store (replaying
+  no approved settings starts on the built-in defaults with `Degraded` health, and one whose
+  approved settings hold something that this version doesn't know leaves only that out),
+  otherwise from the user settings file. With valid settings, read the hosts' keys from the vault, open the store (replaying
   the removals journal, checking high-water, then opening the ledger); pin the executable
   for host launches; write the backup catalog; open the runner, session events, routing and compaction
   (sessions a restore affected start a new history line, so no cursor or number handed
@@ -556,8 +553,10 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   doesn't know the session yet starts the 120 s once it is read again.
 - **Retention.** An idle session expires at its last activity plus its retention or its
   retention policy, or when its owner releases it (`session.release`). The removal is
-  journaled before its rows are erased. `restore-install --from-backup` also marks for
-  removal, at the next start, every restored session whose policy says `backup: false`.
+  journaled before its rows are erased. A restore from the backup (`restore`, or
+  `restore-install --from-backup`) also marks for removal, at the next start, every
+  restored session whose policy says `backup: false`. That start also ends every message,
+  run and call the copy still had open (`runner::from_backup`).
   The harness's own copy of a finished session (its rows on the OpenCode 2 server, its
   Claude Code folder, or a send-started Pi session's folder) normally waits for Astrocyte
   to read it for billing. If the daemon's watched module catalog confirms Astrocyte is
@@ -578,8 +577,9 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   notice says why the module stops. On a `restart`, the user setting `carry_containment`
   allows the module to keep its held hosts for the next instance. The daemon must also
   be configured to keep the containment, and the next build must be able to adopt every
-  held host. When those conditions hold, each `claude` is stopped and its active runs
-  are sealed as cut; every other session's runs stay open, and the OpenCode 2 servers
+  held host. When those conditions hold, the active runs of Claude Code and Antigravity
+  are sealed as cut and their programs stopped, neither waiting for the other's; every
+  other session's runs stay open, and the OpenCode 2 servers
   and the hosted Pi heads are let go to their holders for the next instance to adopt
   with their turns in flight. A restart that cannot keep its hosts, or any other stop,
   ends the hosts: the Pi heads are closed to new runs and dispatch, every active run is
@@ -590,7 +590,7 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   and shows as waiting on the runner (`restart`); the next instance replays its cut
    step from the stored records, without the half-written reply. It ends `interrupted`
    instead when the host never recorded a result for a dispatched tool call, when the
-   same step is cut a third time (`restart_loop`) or after an hour's wait (`restart_expired`), and
+   same step is cut a third time (`restart_loop`) or after a wait of 14 days, or an hour in a session that isn't a person's chat (`restart_expired`), and
   `cancelled` when its owner had asked to cancel it. Either way the module gives the
   stop at most 20 s from the end of the control connection, whatever deadline the notice
   named (that deadline bounds the daemon's wait in that phase of the drain); then the
