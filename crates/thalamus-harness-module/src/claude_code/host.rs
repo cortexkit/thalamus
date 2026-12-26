@@ -4311,6 +4311,17 @@ impl Host for ClaudeCodeHost {
         self.returned_place(reference, session, project)
     }
 
+    fn before_restored_file_replacement(
+        &self,
+        path: &std::path::Path,
+        reference: &str,
+        native: &str,
+        bytes: u64,
+    ) -> Result<(), String> {
+        self.billing()
+            .advance_return_cut(path, reference, native, bytes)
+    }
+
     async fn take_in_stored(
         &self,
         runner: &Runner,

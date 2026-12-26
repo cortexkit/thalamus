@@ -322,7 +322,7 @@ impl FileConnection {
     }
 }
 
-pub(super) fn present(path: &Path) -> Result<bool, ErrorBody> {
+pub(crate) fn present(path: &Path) -> Result<bool, ErrorBody> {
     // Inspect ancestors as well: a redirect at a private journal directory must
     // not make an unrelated file the activation target.
     for parent in path.ancestors().skip(1) {

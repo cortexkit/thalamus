@@ -349,6 +349,7 @@ async fn check_round_trip(kind: Kind, snapshot: bool, count: usize) {
         pi_header: None,
         digest,
         closed: None,
+        downloaded_reopen: false,
         pi_paths: None,
         billing_cut: None,
         closed_chat: None,

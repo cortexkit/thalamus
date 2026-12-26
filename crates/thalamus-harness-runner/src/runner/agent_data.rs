@@ -555,10 +555,9 @@ impl Runner {
                         // The copy that stayed here when the chat left takes no writes, so
                         // nothing in it is in use. The driver asks for it before it brings
                         // the chat back.
-                        // Nor in the record of a chat that another computer has and whose data
-                        // are missing here, whatever ran when the store was copied.
+                        // Nor in a restored copy that an arriving cut is allowed to replace.
                         if cuts.gate.closed(key)
-                            || agent_streams::bring_back::nothing_here(conn, key)?
+                            || agent_streams::bring_back::replaceable_elsewhere(conn, key)?
                         {
                             return Ok(BusyEntry::new(BusyState::Idle));
                         }

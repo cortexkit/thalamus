@@ -20,6 +20,7 @@ const ELSEWHERE_CODE: &str = "session_held_elsewhere";
 struct Journals {
     root: PathBuf,
     cuts: Mutex<Vec<(PathBuf, u64)>>,
+    replace: AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -54,7 +55,11 @@ impl JournalHost for Journals {
         _native: &str,
         bytes: u64,
     ) -> Result<(), String> {
-        assert!(!journal.exists(), "the limit comes before the journal");
+        if self.replace.load(SeqCst) {
+            assert_eq!(std::fs::read(journal).unwrap(), b"older local copy\n");
+        } else {
+            assert!(!journal.exists(), "the limit comes before the journal");
+        }
         self.cuts.lock().unwrap().push((journal.into(), bytes));
         Ok(())
     }
@@ -132,7 +137,11 @@ impl Arrival {
     /// The restored computer: the chat had a run here when its store was copied, and since
     /// then it goes on at another computer, which now sends it back.
     async fn new() -> Self {
-        let mut rig = Rig::streaming(&["pattern"]).await;
+        Self::with_saved_location(None).await
+    }
+
+    async fn with_saved_location(local_file_present: Option<bool>) -> Self {
+        let rig = Rig::streaming(&["pattern"]).await;
         rig.change("pattern", |record| {
             record.launch.agent = Some(MOVED_AGENT.into());
             record.retention_policy = None;
@@ -150,7 +159,6 @@ impl Arrival {
             end = admitted.durable_offset;
         }
         rig.door.seal_for_move(CUT, &key, end);
-        rig.lose(&["pattern"]);
         rig.residence(
             "pattern",
             Ok(json!({"state":"elsewhere", "agent_id":MOVED_AGENT, "holder_name":"Example"})),
@@ -160,8 +168,30 @@ impl Arrival {
         let journals = Arc::new(Journals {
             root,
             cuts: Mutex::default(),
+            replace: AtomicBool::new(false),
         });
-        let this = Self { rig, journals };
+        let mut this = Self { rig, journals };
+        if let Some(present) = local_file_present {
+            let paths = this.journals.pi_paths(&key).unwrap();
+            let file = this.target();
+            if present {
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(&file, b"older local copy\n").unwrap();
+            }
+            this.rig.change("pattern", |record| {
+                record.launch.private_host_paths = Some(paths);
+                record.content = Some(ContentLocator::Pi {
+                    file,
+                    session: "native-pattern".into(),
+                });
+            });
+        }
+        if local_file_present == Some(true) {
+            this.rig.f.clock.fetch_add(SECOND, SeqCst);
+            assert!(this.rig.start(true));
+        } else {
+            this.rig.lose(&["pattern"]);
+        }
         this.receive();
         this
     }
@@ -309,6 +339,67 @@ impl Arrival {
             })
             .unwrap();
         filled
+    }
+}
+
+#[tokio::test]
+async fn a_move_replaces_the_present_files_of_a_chat_checked_elsewhere() {
+    let this = Arrival::with_saved_location(Some(true)).await;
+    let target = this.target();
+    this.journals.replace.store(true, SeqCst);
+    assert_eq!(this.row().unwrap().state, CHECK);
+    assert_eq!(this.rig.work(&this.rig.worker()).await, Some(REST));
+    assert!(this.row().unwrap().held_files);
+    let refused = this.rig.send("pattern").await.unwrap_err();
+    assert_eq!(refused.code, ELSEWHERE_CODE);
+    assert!(refused.message.contains("Example"));
+    assert_eq!(
+        this.call("diverged").await.unwrap()["refs"][0]["state"],
+        "at_cut"
+    );
+    this.call("import").await.unwrap();
+    this.call("activate").await.unwrap();
+    assert!(this.row().is_none());
+    let journal = std::fs::read_to_string(target).unwrap();
+    assert!(journal.contains("native-pattern"));
+    assert!(!journal.contains("older local copy"));
+}
+
+#[tokio::test]
+async fn missing_closed_files_rebuild_from_a_move_or_an_archive() {
+    for archive in [false, true] {
+        let mut this = Arrival::with_saved_location(Some(false)).await;
+        let key = reference("pattern");
+        let mut digest = Door::new(this.rig.door.clone())
+            .cut_metadata(CUT, &key)
+            .await
+            .unwrap();
+        if !archive {
+            digest.end -= 1;
+        }
+        this.rig.closed("pattern", &digest);
+        assert!(this.rig.start(true));
+        this.receive();
+        let request = |op| {
+            let mut params = json!({"cutId": CUT, "refs":[{"ref_kind":"pi-session","ref":key}]});
+            if archive {
+                params["sourceCutId"] = json!("00000000000000000000000000000051");
+            }
+            Request::decode(&format!("agent_data.{op}"), &params).unwrap()
+        };
+        for op in ["import", "activate"] {
+            this.rig
+                .f
+                .runner
+                .agent_data(request(op))
+                .await
+                .unwrap_or_else(|why| panic!("archive={archive}, {op}: {why:?}"));
+        }
+        assert!(!this.rig.f.runner.store.cuts.gate.closed(&key));
+        assert!(this.row().is_none());
+        assert!(std::fs::read_to_string(this.target())
+            .unwrap()
+            .contains("native-pattern"));
     }
 }
 

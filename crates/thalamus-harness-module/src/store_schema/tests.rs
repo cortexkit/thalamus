@@ -42,7 +42,7 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
                                   'thalamus_pre_tool', 'thalamus_post_tool',
                                   'thalamus_step_pictures', 'thalamus_journal_position',
                                   'thalamus_bring_back', 'thalamus_bring_back_chosen_folder',
-                                  'thalamus_open_turn_notes',
+                                  'thalamus_bring_back_held_files', 'thalamus_open_turn_notes',
                                   'thalamus_ride_refs')
          ORDER BY namespace, version",
     )
@@ -130,6 +130,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_journal_position".into(), 1),
         ("thalamus_bring_back".into(), 1),
         ("thalamus_bring_back_chosen_folder".into(), 1),
+        ("thalamus_bring_back_held_files".into(), 1),
         ("thalamus_open_turn_notes".into(), 1),
         ("thalamus_ride_refs".into(), 1),
     ])
@@ -283,6 +284,7 @@ fn recovery_index_covers_existing_calls_and_tracks_rollback_writes() {
                     | "thalamus_journal_position"
                     | "thalamus_bring_back"
                     | "thalamus_bring_back_chosen_folder"
+                    | "thalamus_bring_back_held_files"
                     | "thalamus_open_turn_notes"
                     | "thalamus_ride_refs"
             ) {
@@ -760,6 +762,7 @@ fn a_previous_store_upgrades_to_an_indexed_delivery_retirement_lookup() {
     previous.remove("thalamus_journal_position");
     previous.remove("thalamus_bring_back");
     previous.remove("thalamus_bring_back_chosen_folder");
+    previous.remove("thalamus_bring_back_held_files");
     previous.remove("thalamus_open_turn_notes");
     previous.remove("thalamus_ride_refs");
     for (name, chain) in crate::store_schema::CHAINS {

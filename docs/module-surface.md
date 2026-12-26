@@ -216,10 +216,21 @@ on, the stream says so in a `record_remove` frame without ids that holds `host_v
 #### Chats that come back after a restore
 
 A start that finds its store restored lists the streamed sessions whose harness data are
-missing (`harness_runner_bring_back`) and brings them back in the background, one at a time,
-the most recently used first. A session that somebody calls goes ahead. An ordinary start
-lists nothing. A session that was released, has expired, went to another computer or goes on
-in another session is left out.
+missing (`harness_runner_bring_back`) and brings them back in the background, one at a time.
+It also checks where a backed-up agent's chat belongs if the restored record says the chat
+moved away or if its files are still present. A residence check does not change what the
+chat's callers can do while the answer is pending. An ordinary start does not list new work.
+A session that was released, has expired or goes on in another harness is left out.
+
+A closed copy that now belongs here stays held while its history is taken in. A copy whose
+chat lives elsewhere is held once the answer arrives, unless this computer has accepted a
+send or started a run for it since the restore. In that case the module reports
+`written_since_restore` and doesn't replace it. A held copy can be replaced by an arriving
+move or by a verified backup when the chat belongs here again. Missing, unreadable or shorter
+backup history does not authorize replacing it. The health report separates `checking` from
+`waiting` and names checks or replacements that could not safely complete.
+A journal can stay held even when native message IDs match if its bytes differ after adjusting
+the backup's recorded working directory to the directory used on this computer.
 
 Until its data are back, a session refuses every operation except `role.describe`,
 `session.send_status` and `session.release`, nothing of it is recovered, and its stream isn't

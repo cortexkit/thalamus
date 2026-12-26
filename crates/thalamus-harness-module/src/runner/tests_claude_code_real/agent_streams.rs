@@ -53,6 +53,24 @@ async fn real_claude_code_rebuilds_after_return_preserving_request_except_device
 }
 
 async fn claude_move_and_return(rebuild: bool, named: bool) {
+    claude_move_with_backup(rebuild, named, None).await;
+}
+
+use crate::agent_streams::round_trip::RestoreStory;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_restored_open_copy_allows_the_move_back() {
+    claude_move_with_backup(true, false, Some(RestoreStory::WasOpen)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_restored_closed_copy_opens_with_its_new_history() {
+    claude_move_with_backup(true, false, Some(RestoreStory::WasClosed)).await;
+}
+
+async fn claude_move_with_backup(rebuild: bool, named: bool, story: Option<RestoreStory>) {
     use crate::agent_data::receive::FileHost;
     use crate::agent_streams::round_trip::{
         change_cwd_for_measurement, check_move_ride, check_running_move, for_agent_move,
@@ -61,7 +79,7 @@ async fn claude_move_and_return(rebuild: bool, named: bool) {
     use crate::claude_code::process::session_file;
     use crate::runner::host::Host;
 
-    let a = Rig::start_with("cc-move-source", None, &json!({})).await;
+    let mut a = Rig::start_with("cc-move-source", None, &json!({})).await;
     let b = Rig::start_with("cc-move-receiver", None, &json!({})).await;
     let c = Rig::start_with("cc-move-cwd-control", None, &json!({})).await;
     let with_ride = !rebuild && !named;
@@ -135,6 +153,10 @@ async fn claude_move_and_return(rebuild: bool, named: bool) {
         new_folder,
         id,
     );
+    let backup = a.root.join("store-backup");
+    if story == Some(RestoreStory::WasOpen) {
+        crate::agent_streams::round_trip::back_up_store(&a.root, &backup);
+    }
     let mut cut =
         StreamMove::export(&a.runner, &reference, name, "claude-code-session", rebuild).await;
     // Claude Code has written the lines it adds as it ends, so its file stays as it was cut.
@@ -212,6 +234,71 @@ async fn claude_move_and_return(rebuild: bool, named: bool) {
         );
         advance_mock_ids(&b, &[&a]).await;
     }
+    if let Some(story) = story {
+        use crate::agent_data::receive::{test_root, Receiver, TestInventory};
+        use crate::agent_streams::round_trip::{
+            append_return, back_up_store, check_restored_chat, whole_chat,
+        };
+        const RETURN: &str = "f5dd0b926aba4700a6389615b5e43a90";
+        cut.release(&a.runner, None).await;
+        cut.stop_source();
+        if story == RestoreStory::WasClosed {
+            back_up_store(&a.root, &backup);
+        } else {
+            use_claude_backup(&mut a, &backup).await;
+            check_restored_chat(&a.runner, &from, cut.door(), None, story).await;
+        }
+        let state = b.runner.move_snapshot_with_source_for_test(
+            &reference,
+            Some(crate::runner_snapshot::Source {
+                agent_id: "agent-1".into(),
+                harness: "claude-code".into(),
+                host_version: real_claude_version().into(),
+            }),
+        );
+        let end = cut.door().records(&reference).last().unwrap().1;
+        let end = append_return(
+            cut.door(),
+            &reference,
+            end,
+            crate::agent_streams::frame::Kind::FileSnapshot,
+            &std::fs::read(&target).unwrap(),
+            &state,
+        )
+        .await;
+        cut.door().seal_for_move(RETURN, &reference, end);
+        let inventory = TestInventory {
+            roots: vec![test_root(old_folder, "bound")],
+            resolves: "the-project",
+        };
+        a.runner.set_move_receiver(
+            Receiver::new(&a.root, cut.door().clone(), Arc::new(inventory), None)
+                .with_file_hosts(None, Some(FileHost::ClaudeCode(a.host.clone()))),
+        );
+        for op in [
+            "agent_data.diverged",
+            "agent_data.import",
+            "agent_data.activate",
+        ] {
+            let reply = a
+                .runner
+                .agent_data(cut.request_at(op, RETURN))
+                .await
+                .unwrap();
+            if op == "agent_data.diverged" {
+                assert_eq!(reply["refs"][0]["state"], "at_cut");
+            }
+        }
+        adopt_moved(&a, &from).await;
+        let said = whole_chat(&a.runner, &from).await;
+        assert_eq!(said, whole_chat(&b.runner, &to).await);
+        if story == RestoreStory::WasClosed {
+            use_claude_backup(&mut a, &backup).await;
+            check_restored_chat(&a.runner, &from, cut.door(), None, story).await;
+            assert_eq!(whole_chat(&a.runner, &from).await, said);
+        }
+        return;
+    }
     cut.return_copy(
         &a.runner,
         &from,
@@ -262,6 +349,12 @@ async fn claude_move_and_return(rebuild: bool, named: bool) {
     );
     assert_only_device_id_differs(&actual, &sent_with(&a, next));
     assert_only_device_id_differs(&actual, &sent_with(&c, next));
+}
+
+async fn use_claude_backup(rig: &mut Rig, backup: &std::path::Path) {
+    (rig.store, rig.ledger) = crate::tests::open(&backup.join("store.db"));
+    assert!(crate::agent_streams::bring_back::prepare(&rig.store, true).unwrap());
+    rig.reopen().await;
 }
 
 /// Which message ends which run, as a reader is told.

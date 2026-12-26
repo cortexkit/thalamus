@@ -290,6 +290,13 @@ pub struct StandInHost {
     pub stored_history: Mutex<BTreeMap<String, Vec<Value>>>,
     /// While set, that history can't be read.
     pub fail_stored_history: AtomicBool,
+    /// Pause a restored chat before taking in the messages its file holds.
+    pub pause_stored_history: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     /// The chats that came back and were declared for billing.
     pub declared: Mutex<Vec<String>>,
     /// Called while the store writes a chat's new places, or its first launch.
@@ -394,6 +401,7 @@ impl StandInHost {
             chat_files: Mutex::default(),
             stored_history: Mutex::default(),
             fail_stored_history: AtomicBool::new(false),
+            pause_stored_history: Mutex::default(),
             declared: Mutex::default(),
             on_owner_asked: Mutex::default(),
             moved_unstarted: Mutex::default(),
@@ -831,6 +839,11 @@ impl host::Host for StandInHost {
         reference: &str,
         _session: &super::SessionRecord,
     ) -> Result<(), crate::Error> {
+        let pause = self.pause_stored_history.lock().unwrap().take();
+        if let Some((entered, resume)) = pause {
+            let _ = entered.send(());
+            let _ = resume.await;
+        }
         if self.fail_stored_history.load(Ordering::SeqCst) {
             return Err("the chat's file can't be read".into());
         }

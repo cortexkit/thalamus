@@ -130,6 +130,54 @@ impl Runner {
         self.store.cuts.gate.begin_returning(reference);
     }
 
+    pub(crate) fn reopen_from_backup(
+        &self,
+        reference: &str,
+        closed: &crate::agent_data::cuts::Closed,
+    ) -> Result<bool, crate::Error> {
+        use crate::agent_data::cuts;
+        let gate = &self.store.cuts.gate;
+        let mut held = false;
+        let opened = self.db().with_conn_fenced(|tx| {
+            if self.is_arriving(reference)
+                || !crate::agent_streams::bring_back::checking(tx, reference)?
+                || cuts::closed(tx, reference)?.as_ref() != Some(closed)
+                || crate::agent_data::receive::staged_by(tx, reference)?.is_some()
+            {
+                return Ok(false);
+            }
+            let wanted = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM harness_runner_session WHERE session_ref=?1
+                 AND json_extract(record,'$.released') IS NULL
+                 AND json_extract(record,'$.expired_at') IS NULL)",
+                [reference],
+                |row| row.get::<_, bool>(0),
+            )?;
+            if !wanted {
+                return Ok(false);
+            }
+            // Install the wait before removing the freeze, so no send can enter before intake.
+            gate.begin_returning(reference);
+            held = true;
+            cuts::open_closed(tx, reference, closed)?;
+            crate::agent_streams::bring_back::start_checked_recovery(tx, reference)?;
+            Ok(true)
+        });
+        match opened {
+            Ok(true) => {
+                gate.thaw(&closed.cut, [reference]);
+                Ok(true)
+            }
+            Ok(false) => Ok(false),
+            Err(error) => {
+                if held {
+                    gate.returned(reference);
+                }
+                Err(error.into())
+            }
+        }
+    }
+
     /// Hold the chat for the work that writes its harness data back. Refused for one that was
     /// deleted or ended meanwhile: what the person deleted must not lie on the disk again. No
     /// deletion begins while the answer is held.

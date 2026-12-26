@@ -447,7 +447,7 @@ fn entry(id: &str, message: Value) -> Value {
         "timestamp": "2026-10-31T10:00:00.000Z", "message": message})
 }
 
-fn user(id: &str, text: &str) -> Value {
+pub(super) fn user(id: &str, text: &str) -> Value {
     let content = json!([{"type": "text", "text": text}]);
     entry(
         id,

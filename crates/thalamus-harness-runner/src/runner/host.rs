@@ -582,6 +582,18 @@ pub trait Host: std::any::Any + Send + Sync {
     /// By default the data name no folder that the host goes by.
     fn fit_to_folder(&self, _data: &mut Vec<u8>, _folder: &str) {}
 
+    /// Before replacing a journal file, tell the billing reader how many bytes to skip:
+    /// the computer that previously ran the chat already accounted for those messages.
+    fn before_restored_file_replacement(
+        &self,
+        _path: &std::path::Path,
+        _reference: &str,
+        _native: &str,
+        _bytes: u64,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Hand the runner the messages that this host's store holds of the chat `session` and
     /// the runner's index doesn't, as [`Self::catch_up`] does for one that runs. The chat
     /// isn't open: no process or turn is started for it, and it stays closed afterwards. It

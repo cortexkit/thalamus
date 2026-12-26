@@ -14,6 +14,8 @@ use std::io::{Read, Seek, SeekFrom};
 use std::sync::{Arc, OnceLock, Weak};
 use tokio::time::Instant;
 
+pub(crate) mod held;
+
 /// A stream read back and verified against Engram's digest.
 pub struct ReadBack {
     /// Engram's durable end, which the bytes reach.
@@ -880,6 +882,17 @@ pub trait ImportHost: Send + Sync {
     /// `POST /api/experimental/session/import` with `body`, the request's JSON text, to
     /// the server whose state folder is `server`; the reply's `data`.
     async fn import(&self, server: &str, body: Vec<u8>) -> Result<Value, String>;
+    fn supports_import_file(&self) -> bool {
+        false
+    }
+    async fn import_file(
+        &self,
+        _server: &str,
+        _body: std::fs::File,
+        _len: u64,
+    ) -> Result<Value, String> {
+        Err("this server cannot import a staged session".into())
+    }
     /// Start the server whose state folder is `server`, unless it runs.
     async fn start(&self, server: &str) -> Result<(), String>;
     /// Delete session `native`.
@@ -973,6 +986,10 @@ pub trait RestoreHeads: Send + Sync {
         Ok(None)
     }
 
+    fn held_files(&self, _session_ref: &str) -> Result<bool, crate::Error> {
+        Ok(false)
+    }
+
     /// Whether an earlier import of the session was started and never found whole.
     fn importing(&self, _session_ref: &str) -> Result<bool, crate::Error> {
         Ok(false)
@@ -1019,6 +1036,16 @@ pub struct RunnerRecords(pub Weak<crate::runner::Runner>);
 
 #[async_trait::async_trait]
 impl RestoreHeads for RunnerRecords {
+    fn held_files(&self, session_ref: &str) -> Result<bool, crate::Error> {
+        let Some(runner) = self.0.upgrade() else {
+            return Ok(false);
+        };
+        Ok(runner
+            .db()
+            .with_read(|conn| super::bring_back::held_files_since(conn, session_ref))?
+            .is_some())
+    }
+
     async fn place(&self, session_ref: &str) -> Result<Placed, (String, String)> {
         match self.0.upgrade() {
             Some(runner) if runner.is_returning(session_ref) => {
@@ -1041,6 +1068,7 @@ impl RestoreHeads for RunnerRecords {
     }
 
     async fn settle(&self, session_ref: &str) -> Result<(), (String, String)> {
+        self.can_settle(session_ref)?;
         match self.0.upgrade() {
             Some(runner) if runner.is_returning(session_ref) => {
                 runner.settle_return(session_ref).await
@@ -1086,10 +1114,13 @@ impl RestoreHeads for RunnerRecords {
                 "the runner stopped before the restore".into(),
             )
         })?;
-        runner
+        let activity = runner
             .enter_return(session_ref)
-            .map(Some)
-            .map_err(|refusal| (refusal.code, refusal.message))
+            .map_err(|refusal| (refusal.code, refusal.message))?;
+        // Check after entering: a residence check may have installed the hold while
+        // the operator was asking whether the chat belongs here.
+        self.can_settle(session_ref)?;
+        Ok(Some(activity))
     }
 
     fn importing(&self, session_ref: &str) -> Result<bool, crate::Error> {
@@ -1130,6 +1161,25 @@ impl RestoreHeads for RunnerRecords {
     }
 }
 
+impl RunnerRecords {
+    fn can_settle(&self, session: &str) -> Result<(), (String, String)> {
+        let held = self
+            .held_files(session)
+            .map_err(|why| ("unavailable".into(), why.to_string()))?;
+        if held {
+            return Err(held_by_recovery());
+        }
+        Ok(())
+    }
+}
+
+fn held_by_recovery() -> (String, String) {
+    (
+        "session_restoring".into(),
+        "the background restore is checking the chat before replacing its local copy".into(),
+    )
+}
+
 /// The code of a chat that waits until its folder on this computer is known.
 pub(crate) const NEEDS_FOLDER: &str = "needs_folder";
 
@@ -1143,7 +1193,7 @@ pub(super) struct Refused {
 }
 
 impl Refused {
-    fn new(code: &str, message: impl Into<String>) -> Self {
+    pub(super) fn new(code: &str, message: impl Into<String>) -> Self {
         Self {
             code: code.into(),
             message: message.into(),
@@ -1265,9 +1315,17 @@ impl Restorer {
     /// for its data anyway. One that waits because its chat goes on elsewhere stays closed.
     async fn bring_one(&self, cursor: &Cursor) -> Result<&'static str, (String, String)> {
         let session = &cursor.session_ref;
+        if self
+            .heads
+            .held_files(session)
+            .map_err(|why| ("unavailable".into(), why.to_string()))?
+        {
+            return Err(held_by_recovery());
+        }
         if let Some(record) = self.heads.waiting(session)? {
             super::bring_back::check_may_return(self, session, &record).await?;
         }
+        let _still_here = self.heads.begin_restore(session)?;
         if let Placed::NoFolder(folder) = self.heads.place(session).await? {
             return Err((
                 NEEDS_FOLDER.to_owned(),

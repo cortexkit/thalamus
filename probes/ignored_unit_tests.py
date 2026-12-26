@@ -731,6 +731,11 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::agent_streams::real_claude_code_moved_session_comes_back_on_another_computer",
     "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_session_comes_back_on_another_computer",
     "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_moved_session_comes_back_on_another_computer",
+    # A store backup from before a move or from when the chat was away, with real native files.
+    "thalamus-harness-module runner::tests_claude_code_real::agent_streams::real_claude_code_restored_open_copy_allows_the_move_back",
+    "thalamus-harness-module runner::tests_claude_code_real::agent_streams::real_claude_code_restored_closed_copy_opens_with_its_new_history",
+    "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_restored_open_copy_allows_the_move_back",
+    "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_restored_closed_copy_opens_with_its_new_history",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_session_comes_back_on_another_computer",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_moved_session_comes_back_on_another_computer",
     "thalamus-harness-module antigravity::host::tests_real::restored_journal::real_antigravity_a_chat_comes_back_on_another_computer",

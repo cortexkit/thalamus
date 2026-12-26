@@ -364,6 +364,18 @@ impl Gate {
         }
     }
 
+    /// Hold a live chat only if no operation that could write to it has already entered.
+    pub(crate) fn hold_for_restore(&self, session: &str, why: Returning) -> bool {
+        let Some(mut state) = self.lock() else {
+            return false;
+        };
+        if state.blocked(session, None).is_some() {
+            return false;
+        }
+        state.returning.insert(session.to_owned(), why);
+        true
+    }
+
     #[cfg(any(test, feature = "test-seams"))]
     pub(crate) fn wait_for_test(&self, session: &str, why: Returning) {
         let mut state = self.lock().expect("a gate with a store");

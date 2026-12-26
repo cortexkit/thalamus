@@ -273,9 +273,16 @@ impl Store {
                          FROM runner_move_receive r JOIN harness_runner_session s USING(session_ref)
                          WHERE json_extract(r.metadata,'$.billing_cut.seq') IS NOT NULL",
                     )?;
-                    let received: super::super::billing::MoveCuts = query.query_map([], |row| {
+                    let mut received: super::super::billing::MoveCuts = query.query_map([], |row| {
                         Ok((row.get(0)?, (row.get(1)?, super::read_u64(row, 2)?)))
                     })?.collect::<rusqlite::Result<_>>()?;
+                    // A held copy can be rebuilt from the backup without an arriving move.
+                    // Its existing billing identity must still pass the publication check.
+                    if let Some((reference, native, seq)) = required_return {
+                        if crate::agent_streams::bring_back::held_files_since(tx, reference)?.is_some() {
+                            received.insert(reference.to_owned(), (native.to_owned(), seq));
+                        }
+                    }
                      let mut query = tx.prepare(
                          "SELECT r.session_ref, r.native_session, json_extract(r.metadata,'$.billing_cut.seq')
                           FROM runner_move_receive r JOIN runner_move_cut c USING(cut_id)

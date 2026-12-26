@@ -128,6 +128,9 @@ pub struct Pending {
     pub digest: Digest,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed: Option<Closed>,
+    /// An equal cut was downloaded because there was no local journal to reopen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub downloaded_reopen: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pi_paths: Option<crate::runner::host::PrivateHostPaths>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -377,7 +380,10 @@ impl Receiver {
                         .cut_metadata(id, key)
                         .await
                         .map_err(door_refusal)?;
-                    if return_mode(raw, closed, &cut)? == Return::Reopen && reopens(closed, req) {
+                    if return_mode(raw, closed, &cut)? == Return::Reopen
+                        && reopens(closed, req)
+                        && closed_present(runner, &host, key, raw, closed).await?
+                    {
                         let Exact {
                             pi_header,
                             source,
@@ -403,6 +409,7 @@ impl Receiver {
                             version: source.host_version,
                             digest: cut,
                             closed: Some(closed.clone()),
+                            downloaded_reopen: false,
                             pi_paths,
                             billing_cut: None,
                             closed_chat,
@@ -444,7 +451,7 @@ impl Receiver {
                 } else {
                     None
                 };
-                let pending = Pending {
+                let mut pending = Pending {
                     folder,
                     kind,
                     pi_header,
@@ -453,6 +460,7 @@ impl Receiver {
                     version: loaded.source.host_version,
                     digest,
                     closed,
+                    downloaded_reopen: false,
                     pi_paths,
                     billing_cut: None,
                     closed_chat,
@@ -470,6 +478,11 @@ impl Receiver {
                         self.verify_closed_prefix(cuts, id, key, raw, &pending, &target)
                             .await?;
                     }
+                    Some(closed) if !present && closed.native == pending.native => {
+                        pending.downloaded_reopen =
+                            return_mode(raw, closed, &pending.digest)? == Return::Reopen;
+                    }
+                    None if waits && cut_can_replace_files(cuts, key, raw)? => {}
                     None if !present => {}
                     _ => return Err(held(raw)),
                 }
@@ -567,28 +580,46 @@ impl Receiver {
                     ));
                 }
                 if let Some(closed) = pending.closed.as_ref().filter(|_| exact(&pending)) {
-                    let Exact {
-                        state,
-                        source,
-                        root,
-                        ..
-                    } = check_exact(runner, cuts, &key, &raw, closed, Some(self.root.join(id)))
-                        .await?;
-                    if source.agent_id != pending.agent
-                        || root != pending.folder.path
-                        || !host.target(&key, &pending)?.present().await?
-                    {
+                    if host.target(&key, &pending)?.present().await? {
+                        let Exact {
+                            state,
+                            source,
+                            root,
+                            ..
+                        } = check_exact(runner, cuts, &key, &raw, closed, Some(self.root.join(id)))
+                            .await?;
+                        if source.agent_id != pending.agent || root != pending.folder.path {
+                            return Err(held(&raw));
+                        }
+                        snapshots.push((
+                            key,
+                            raw,
+                            state.expect("activation spools exact return state"),
+                            pending,
+                            Some(Return::Reopen),
+                            None,
+                        ));
+                        continue;
+                    }
+                    // The exact import needed no payload, but the file disappeared before
+                    // activation. Keep the intent to rebuild so a repeat verifies the data
+                    // from this download, not the stamp of the vanished file.
+                    let digest =
+                        stage::download(&self.door, id, &key, &self.path(id, &key)).await?;
+                    if digest != pending.digest {
                         return Err(held(&raw));
                     }
-                    snapshots.push((
-                        key,
-                        raw,
-                        state.expect("activation spools exact return state"),
-                        pending,
-                        Some(Return::Reopen),
-                        None,
-                    ));
-                    continue;
+                    let saved = cuts.db.with_conn_fenced(|tx| {
+                        Ok(current_target(tx, &key, &pending)? && tx.execute(
+                            "UPDATE runner_move_receive SET metadata=json_set(metadata,'$.downloaded_reopen',json('true'))
+                             WHERE cut_id=?1 AND session_ref=?2",
+                            params![id, key],
+                        )? == 1)
+                    }).map_err(cuts::store_error)?;
+                    if !saved {
+                        return Err(held(&raw));
+                    }
+                    pending.downloaded_reopen = true;
                 }
                 let (mut loaded, _) = load(
                     cuts,
@@ -635,11 +666,19 @@ impl Receiver {
                 }
                 let target = host.target(&key, &pending)?;
                 let present = target.present().await?;
+                let held_files = cut_can_replace_files(cuts, &key, &raw)?;
                 let mode = pending
                     .closed
                     .as_ref()
                     .map(|closed| return_mode(&raw, closed, &pending.digest))
-                    .transpose()?;
+                    .transpose()?
+                    .map(|mode| {
+                        if pending.downloaded_reopen {
+                            Return::Rebuild
+                        } else {
+                            mode
+                        }
+                    });
                 let replace = match mode {
                     Some(Return::Reopen) if present => false,
                     Some(Return::Reopen) => return Err(held(&raw)),
@@ -647,6 +686,11 @@ impl Receiver {
                         if started && matches_incoming(target.verify(&loaded, &pending).await)? {
                             false
                         } else {
+                            if pending.downloaded_reopen {
+                                // This target was empty when staged. Do not overwrite any
+                                // copy that appeared meanwhile and isn't the staged one.
+                                return Err(held(&raw));
+                            }
                             self.verify_closed_prefix(cuts, id, &key, &raw, &pending, &target)
                                 .await?;
                             runner
@@ -655,8 +699,20 @@ impl Receiver {
                             true
                         }
                     }
-                    Some(Return::Rebuild) if started => false,
-                    Some(Return::Rebuild) => return Err(held(&raw)),
+                    Some(Return::Rebuild) => false,
+                    None if present && held_files => {
+                        if started && matches_incoming(target.verify(&loaded, &pending).await)? {
+                            false
+                        } else {
+                            runner
+                                .stop_closed_for_rebuild(
+                                    &key,
+                                    receiver_host.stream_database().is_some(),
+                                )
+                                .await?;
+                            true
+                        }
+                    }
                     None if present && !started => return Err(held(&raw)),
                     None => false,
                 };
@@ -841,6 +897,7 @@ impl Receiver {
                 }
                 if let Some(closed) = &pending.closed {
                     cuts::open_closed(tx, key, closed)?;
+                    bring_back::forget_check(tx, key)?;
                 } else if deleted(tx, key)? {
                     let cut = runner.free_deleted_name(tx, key, &pending.native)?;
                     freed.push((key.as_str(), cut));
@@ -863,8 +920,9 @@ impl Receiver {
                         if bring_back::waits_elsewhere(tx, key)? {
                             // Everything the restored store knew of the chat, the wait for its
                             // data included. The snapshot says how the chat is now.
+                            let held_files = bring_back::held_files_since(tx, key)?.is_some();
                             runner.drop_waiting_for_arrival(tx, key)?;
-                            replaced.push(key.as_str());
+                            replaced.push((key.as_str(), held_files));
                         }
                         runner_snapshot::apply(tx, &bytes)
                     }
@@ -902,8 +960,11 @@ impl Receiver {
                 cuts.gate.thaw(&closed.cut, [key.as_str()]);
             }
         }
-        for key in replaced {
+        for (key, held_files) in replaced {
             runner.finish_arrival(key);
+            if held_files {
+                crate::agent_streams::restore::held::forget_spool(runner, key);
+            }
         }
         for (key, cut) in freed {
             runner.finish_deleted_return(key, cut.as_deref());
@@ -1093,10 +1154,42 @@ fn closed_chat_file(
 }
 
 fn exact(pending: &Pending) -> bool {
-    pending
-        .closed
+    !pending.downloaded_reopen
+        && pending.closed.as_ref().is_some_and(|closed| {
+            cuts::compare_closed(closed, &pending.digest) == Some(Return::Reopen)
+        })
+}
+
+/// A failed native lookup must not fall through to the cut's replacement path.
+async fn closed_present(
+    runner: &crate::runner::Runner,
+    host: &host::Connected,
+    key: &str,
+    raw: &str,
+    closed: &Closed,
+) -> Result<bool, ErrorBody> {
+    use crate::agent_streams::sources::Source;
+    let record = runner
+        .session(key)
+        .map_err(|why| unavailable(why.message))?;
+    let Some((source, native)) = record
         .as_ref()
-        .is_some_and(|closed| cuts::compare_closed(closed, &pending.digest) == Some(Return::Reopen))
+        .and_then(|record| record.content.as_ref())
+        .and_then(Source::of)
+    else {
+        return Err(held(raw));
+    };
+    if native != closed.native {
+        return Err(held(raw));
+    }
+    match (host, source) {
+        (host::Connected::OpenCode(server), Source::Records { .. }) => {
+            Ok(server.session_info(&native).await?.is_some())
+        }
+        (host::Connected::File(_), Source::File { path }) => journal::present(&path),
+        (host::Connected::Chat(_), Source::Journal { file, .. }) => journal::present(&file),
+        _ => Err(held(raw)),
+    }
 }
 
 struct Exact {
@@ -1492,13 +1585,35 @@ fn arrives_at_waiting(cuts: &Cuts, key: &str, raw: &str) -> Result<bool, ErrorBo
         .db
         .with_read(|conn| {
             let waits = bring_back::waits_elsewhere(conn, key)?;
-            Ok((waits, waits && bring_back::nothing_here(conn, key)?))
+            Ok((
+                waits,
+                waits && bring_back::replaceable_elsewhere(conn, key)?,
+            ))
         })
         .map_err(cuts::store_error)?;
     if waits && !nothing {
         return Err(held(raw));
     }
     Ok(waits)
+}
+
+fn cut_can_replace_files(cuts: &Cuts, key: &str, raw: &str) -> Result<bool, ErrorBody> {
+    let replace = cuts
+        .db
+        .with_read(|conn| {
+            let Some(at) = bring_back::held_files_since(conn, key)? else {
+                return Ok(None);
+            };
+            Ok(Some(
+                bring_back::waits_elsewhere(conn, key)?
+                    && !bring_back::written_since(conn, key, at)?,
+            ))
+        })
+        .map_err(cuts::store_error)?;
+    replace.map_or(
+        Ok(false),
+        |replace| if replace { Ok(true) } else { Err(held(raw)) },
+    )
 }
 
 fn receipt(conn: &Connection, key: &str) -> rusqlite::Result<Option<Receipt>> {
@@ -1975,7 +2090,8 @@ pub(crate) async fn diverged(
         let (closed, held, going) = cuts
             .db
             .with_read(|conn| {
-                let held = runner_held(conn, &key)? && !bring_back::nothing_here(conn, &key)?;
+                let held =
+                    runner_held(conn, &key)? && !bring_back::replaceable_elsewhere(conn, &key)?;
                 Ok((kept_copy(conn, &key)?, held, being_deleted(conn, &key)?))
             })
             .map_err(cuts::store_error)?;

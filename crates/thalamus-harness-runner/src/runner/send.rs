@@ -1025,6 +1025,9 @@ impl Runner {
         }
         let _move_activity =
             self.move_activity(&session_ref, crate::agent_data::freeze::Work::Write)?;
+        // History intake may write while a restored chat is held; sends may not. Recheck
+        // after entering, since the chat can have started reopening after dispatch.
+        self.store.cuts.gate.check_served(&session_ref)?;
         super::send_clock::mark("gate");
         let object = params.as_object().cloned().unwrap_or_default();
         // An unkeyed send is refused first, by who sent it, before any other check reads

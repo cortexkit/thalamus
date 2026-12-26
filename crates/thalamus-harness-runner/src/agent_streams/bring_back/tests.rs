@@ -11,8 +11,10 @@ use crate::test_assembly::StoreAssembly as _;
 use std::sync::atomic::Ordering::SeqCst;
 
 mod arrival;
+mod durable_replace;
 mod moved_stream;
 mod places;
+mod residence_checks;
 
 const AGENT: &str = "agent_example";
 /// The cut of a move that is long over.
@@ -169,7 +171,7 @@ impl Rig {
     }
 
     fn start(&mut self, restored: bool) -> bool {
-        let listed = prepare(&self.f.store, restored).unwrap();
+        let listed = prepare_at(&self.f.store, restored, || self.f.runner.now()).unwrap();
         self.f.restart();
         listed
     }

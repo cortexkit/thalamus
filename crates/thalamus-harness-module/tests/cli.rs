@@ -214,6 +214,7 @@ fn version_and_migration_chains_are_offline() {
                 ("thalamus_journal_position", 1_u32),
                 ("thalamus_bring_back", 1_u32),
                 ("thalamus_bring_back_chosen_folder", 1_u32),
+                ("thalamus_bring_back_held_files", 1_u32),
                 ("thalamus_open_turn_notes", 1_u32),
                 ("thalamus_ride_refs", 1_u32),
             ]
@@ -353,6 +354,7 @@ fn restore_install_accepts_the_squash_point_but_refuses_an_older_backup() {
             ("thalamus_block_order".into(), 1),
             ("thalamus_bring_back".into(), 1),
             ("thalamus_bring_back_chosen_folder".into(), 1),
+            ("thalamus_bring_back_held_files".into(), 1),
             ("thalamus_budget_release".into(), 1),
             ("thalamus_call_recovery".into(), 1),
             ("thalamus_client_messages".into(), 1),

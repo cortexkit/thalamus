@@ -3336,6 +3336,19 @@ impl Host for PiHeadHost {
         }
     }
 
+    #[cfg(any(unix, windows))]
+    fn before_restored_file_replacement(
+        &self,
+        path: &std::path::Path,
+        reference: &str,
+        native: &str,
+        bytes: u64,
+    ) -> Result<(), String> {
+        self.session_supervisor()
+            .ok_or_else(|| "the session's supervisor is not running".to_owned())?
+            .advance_return_billing_cut(path, reference, native, bytes)
+    }
+
     /// The endpoint reads the journal that the record names, whether a Pi is attached or not.
     #[cfg(any(unix, windows))]
     async fn take_in_stored(

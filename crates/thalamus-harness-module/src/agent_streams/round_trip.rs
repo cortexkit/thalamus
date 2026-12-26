@@ -1347,6 +1347,63 @@ pub(crate) fn replay(door: &StandInDoor, session_ref: &str) -> Replay {
 /// Agents and Projects, which knows none of the chats.
 struct NoAgents;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestoreStory {
+    WasClosed,
+    WasOpen,
+}
+
+struct RestoreResidence(bool);
+
+#[async_trait::async_trait]
+impl super::bring_back::Residence for RestoreResidence {
+    async fn residence(&self, _: &str) -> Result<Value, super::door::DoorError> {
+        Ok(if self.0 {
+            json!({"state":"here"})
+        } else {
+            json!({"state":"elsewhere", "holder_name":"The other computer"})
+        })
+    }
+}
+
+pub(crate) async fn check_restored_chat(
+    runner: &Arc<Runner>,
+    binding: &crate::runner::Binding,
+    door: &Arc<StandInDoor>,
+    importer: Option<Arc<dyn ImportHost>>,
+    story: RestoreStory,
+) {
+    use super::bring_back::Service;
+    let reference = binding.session_ref().unwrap();
+    let here = story == RestoreStory::WasClosed;
+    if here {
+        door.set_status(&reference, json!({"place":"this_computer", "inUse":true}));
+    }
+    let store = runner.move_store_for_test();
+    let restorer = Restorer::new(store.clone(), door.clone(), runner, importer)
+        .unwrap()
+        .with_move_cursors(store.clone())
+        .unwrap();
+    let status = Service::check_one_for_test(
+        store,
+        door.clone(),
+        Arc::new(RestoreResidence(here)),
+        Arc::new(restorer),
+        runner,
+    )
+    .await;
+    assert!(status.failed.is_none(), "{status:?}");
+    assert_eq!(status.chats["checking"], 0);
+    if !here {
+        let body = json!({"method":"session.send", "params":{"prompt":"must not run", "send_id":"restored-held"}}).to_string();
+        let refusal = Box::pin(runner.dispatch(binding, body.as_bytes()))
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.code, "session_held_elsewhere");
+        assert!(refusal.message.contains("The other computer"));
+    }
+}
+
 #[async_trait::async_trait]
 impl super::bring_back::Residence for NoAgents {
     async fn residence(&self, _: &str) -> Result<Value, super::door::DoorError> {

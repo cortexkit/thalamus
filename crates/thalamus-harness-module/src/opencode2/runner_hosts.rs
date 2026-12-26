@@ -156,6 +156,22 @@ impl ImportHost for Opencode2Host {
         import(server, body).await
     }
 
+    fn supports_import_file(&self) -> bool {
+        true
+    }
+
+    async fn import_file(
+        &self,
+        server: &str,
+        body: std::fs::File,
+        len: u64,
+    ) -> Result<Value, String> {
+        client(server)?
+            .session_import_file(body, len)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     async fn start(&self, server: &str) -> Result<(), String> {
         let content = crate::runner::store::harness_content::ContentLocator::Opencode2 {
             session: String::new(),

@@ -182,6 +182,7 @@ fn a_harness_backup_is_placed_and_its_next_start_detects_the_restore() {
             ("thalamus_journal_position".into(), 1),
             ("thalamus_bring_back".into(), 1),
             ("thalamus_bring_back_chosen_folder".into(), 1),
+            ("thalamus_bring_back_held_files".into(), 1),
             ("thalamus_open_turn_notes".into(), 1),
             ("thalamus_ride_refs".into(), 1),
         ])

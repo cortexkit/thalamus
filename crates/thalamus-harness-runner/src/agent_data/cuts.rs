@@ -111,7 +111,7 @@ impl NativeStamp {
     }
 }
 
-pub(super) fn closed(conn: &Connection, key: &str) -> rusqlite::Result<Option<Closed>> {
+pub(crate) fn closed(conn: &Connection, key: &str) -> rusqlite::Result<Option<Closed>> {
     let row: Option<(String, String)> = conn
         .query_row(
             "SELECT f.cut_id, f.native_session FROM runner_move_freeze f
@@ -154,7 +154,7 @@ pub(super) enum Return {
     Rebuild,
 }
 
-pub(super) fn open_closed(conn: &Connection, key: &str, closed: &Closed) -> rusqlite::Result<()> {
+pub(crate) fn open_closed(conn: &Connection, key: &str, closed: &Closed) -> rusqlite::Result<()> {
     fences::remove(conn, &closed.cut)?;
     if conn.execute(
         "DELETE FROM runner_move_freeze WHERE session_ref=?1 AND cut_id=?2",
@@ -225,7 +225,9 @@ impl Cuts {
         let mut added = Vec::new();
         let begun = self.db.with_conn_fenced(|tx| {
             for &key in keys {
-                if !bring_back::waits_elsewhere(tx, key)? {
+                if !bring_back::waits_elsewhere(tx, key)?
+                    && !(bring_back::checking(tx, key)? && is_closed(tx, key)?)
+                {
                     continue;
                 }
                 match self.gate.arrive(id, key) {

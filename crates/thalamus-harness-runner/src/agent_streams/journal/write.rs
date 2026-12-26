@@ -544,6 +544,24 @@ pub(crate) fn matches(
     source: &Source,
     records: &spool::RecordSpool,
 ) -> Result<(), Refused> {
+    compare(host, source, records, true)
+}
+
+/// Verify that replacing the database would not leave out any local row or file.
+pub(crate) fn covers(
+    host: &dyn ChatFolders,
+    source: &Source,
+    records: &spool::RecordSpool,
+) -> Result<(), Refused> {
+    compare(host, source, records, false)
+}
+
+fn compare(
+    host: &dyn ChatFolders,
+    source: &Source,
+    records: &spool::RecordSpool,
+    check_removals: bool,
+) -> Result<(), Refused> {
     let Source::Journal { file, .. } = source else {
         return Err(failed("the chat isn't kept in a database"));
     };
@@ -564,7 +582,7 @@ pub(crate) fn matches(
             held: records,
             full_scan: true,
             scan,
-            check_removals: true,
+            check_removals,
             missing_file: crate::agent_streams::files::MissingFile::RefuseMove,
             // The chat's facts always go out from an empty position, and aren't rows.
             // A difference is refused at once, so little of one is ever held.

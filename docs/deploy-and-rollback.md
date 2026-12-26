@@ -143,6 +143,10 @@ can reopen the upgraded store and ignores the new records. A store created fresh
 the squash build has no old records and is not a rollback target for a pre-squash
 binary. The separate payer store is unchanged.
 
+A rollback to 0.1.0 can reopen a restored chat's stale local copy without checking which
+computer has it. Before rolling back, list those held copies on a consistent store backup
+with `SELECT session_ref, state, reason FROM harness_runner_bring_back WHERE held_files = 1;`.
+
 **Payer schema 2 has a separate rollback floor.** The rollback-floor probe does not
 measure `payer.db`. Before placement, use Astrocyte to read an isolated SQLite payer
 database migrated from schema 1 with the new build. Compare the reader result against the

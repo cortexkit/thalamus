@@ -429,7 +429,7 @@ pub(super) fn check_state_size(len: u64) -> Result<(), ErrorBody> {
     Ok(())
 }
 
-pub(super) fn check_size(len: u64) -> Result<(), ErrorBody> {
+pub(crate) fn check_size(len: u64) -> Result<(), ErrorBody> {
     if len > bounded::ITEM_BYTES as u64 {
         return Err(malformed(bounded::too_large().to_string()));
     }
