@@ -94,3 +94,23 @@ async fn real_pi_read_png_tool_media_refs() {
     .await;
     hosted.shutdown().await;
 }
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the pinned Pi in PI_BIN, Node and python3; loopback stand-in model"]
+async fn real_pi_hands_on_the_webp_of_a_tool_as_it_is() {
+    use crate::tests::tool_media_refs;
+    let rig = rig_with_commit("012345678".into()).await;
+    let plan = tool_media_refs::webp_plan(&open_tests::provider(&rig.f));
+    open_tests::set_attach_plan(&rig.f, plan.clone());
+    let hosted = rig.start().await;
+    let runner = open_tests::runner(&rig.f);
+    let core = rig.core();
+    rig.adopt_plan(&runner, plan).await;
+    let send = json!({"send_id": "read-webp", "prompt": "TOOL_MEDIA_SAMPLE"});
+    let turn = open_tests::went_out(&runner, &core, &send).await;
+    let status = open_tests::run_end(&runner, &core, &turn["run_id"]).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    tool_media_refs::check_webp_reached(&open_tests::captures(rig.mock.1));
+    hosted.shutdown().await;
+}

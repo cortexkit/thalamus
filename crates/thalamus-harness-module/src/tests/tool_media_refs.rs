@@ -22,11 +22,40 @@ pub(crate) fn image_input() -> Value {
 /// The hosted plans expose the provider's `read`, not the host's built-in. The stand-in provider
 /// returns the PNG file in the same image block that the real provider sends.
 pub(crate) fn plan(provider: &FakeProvider) -> (Value, Vec<u8>) {
+    let png = STANDARD.decode(PNG).unwrap();
+    (plan_of(provider, IMAGE_TEXT, "image/png", &png), png)
+}
+
+/// A drawing of 1600 by 1000 pixels as lossless WebP: large enough for a program that makes large
+/// pictures smaller.
+pub(crate) const WEBP: &[u8] = include_bytes!("testdata/tool-picture.webp");
+
+/// [`plan`] with a tool that returns a lossless WebP.
+pub(crate) fn webp_plan(provider: &FakeProvider) -> Value {
+    let text = "Read image attachment (image/webp, 1600×1000).";
+    plan_of(provider, text, "image/webp", WEBP)
+}
+
+/// The model got the tool's WebP byte for byte, and as one: the program neither left it out nor
+/// drew it again in another form.
+pub(crate) fn check_webp_reached(requests: &[Value]) {
+    let data = STANDARD.encode(WEBP);
+    let newest = requests.last().expect("a model request").to_string();
+    let pictures: Vec<_> = ["image/webp", "image/png", "image/jpeg", "image/gif"]
+        .into_iter()
+        .filter(|mime| {
+            newest.contains(&format!("\"{mime}\"")) || newest.contains(&format!("data:{mime};"))
+        })
+        .collect();
+    assert!(
+        newest.contains(&data),
+        "the model didn't get the tool's bytes; the request names {pictures:?}"
+    );
+    assert_eq!(pictures, ["image/webp"]);
+}
+
+fn plan_of(provider: &FakeProvider, text: &str, mime: &str, picture: &[u8]) -> Value {
     let plan = read_tool::plan(provider);
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("fixture.png");
-    fs::write(&path, STANDARD.decode(PNG).unwrap()).unwrap();
-    let png = fs::read(&path).unwrap();
     provider
         .tool_replies_by_input
         .lock()
@@ -36,11 +65,11 @@ pub(crate) fn plan(provider: &FakeProvider) -> (Value, Vec<u8>) {
         .push((
             image_input(),
             Ok(json!({"content": [
-                {"type": "text", "text": IMAGE_TEXT},
-                {"type": "image", "mimeType": "image/png", "data": STANDARD.encode(&png)}
+                {"type": "text", "text": text},
+                {"type": "image", "mimeType": mime, "data": STANDARD.encode(picture)}
             ]})),
         ));
-    (plan, png)
+    plan
 }
 
 async fn call(runner: &Runner, binding: &Binding, method: &str, params: Value) -> String {

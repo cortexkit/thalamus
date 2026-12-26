@@ -70,3 +70,18 @@ async fn real_opencode2_read_png_tool_media_refs() {
     .await;
     rig.running.shutdown().await;
 }
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_hands_on_the_webp_of_a_tool_as_it_is() {
+    use crate::tests::tool_media_refs;
+    let rig = Rig::start("real-opencode2-read-webp").await;
+    let binding = rig.binding("ses_readwebp00001");
+    let plan = tool_media_refs::webp_plan(&rig.provider);
+    let send = json!({"prompt": "TOOL_MEDIA_SAMPLE", "send_id": "read-webp", "model": model(), "plan": plan});
+    let status = rig.turn(&binding, send).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    tool_media_refs::check_webp_reached(&rig.captures());
+    rig.running.shutdown().await;
+}
