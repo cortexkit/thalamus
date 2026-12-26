@@ -153,8 +153,9 @@ async fn real_pi_released_chat_leaves_nothing_whether_idle_or_running() {
         assert!(file.is_file());
 
         assert_eq!(supervisor.readers_done_for_test(), 1);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        // The module erases it by itself; no caller asks again.
+        // The module erases it by itself; no caller asks again. A try from before the readers were
+        // done is followed by the next one a minute later.
+        let deadline = Instant::now() + Duration::from_secs(90);
         while !runner
             .cleanup_complete(&reference, &session.lineage)
             .unwrap()

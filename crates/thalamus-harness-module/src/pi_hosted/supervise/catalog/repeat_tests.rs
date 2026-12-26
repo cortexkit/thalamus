@@ -345,7 +345,7 @@ pub(crate) fn write_online_list(folder: &std::path::Path) {
 
 /// A sign-in package that puts the stand-in for pi.dev into the Pi that loads it.
 pub(crate) fn online_package(folder: &std::path::Path) -> PathBuf {
-    let package = folder.join("online");
+    let package = folder.join("package");
     std::fs::create_dir(&package).unwrap();
     std::fs::write(
         package.join("package.json"),
