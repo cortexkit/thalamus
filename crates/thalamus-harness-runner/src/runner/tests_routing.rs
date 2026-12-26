@@ -1024,6 +1024,12 @@ async fn an_api_key_the_provider_refused_is_reported_as_credential_refused_once(
         error["cause"], "key_refused",
         "there is no sign-in to renew"
     );
+    let ended: crate::runner::read::RunMeta = f
+        .runner
+        .store
+        .read(&session, |tx| tx.run(&ended.run_id))
+        .unwrap()
+        .unwrap();
     let wait = ended.ending_awaits(crate::now().0).unwrap();
     assert_eq!(
         serde_json::to_value(wait).unwrap()["person"],

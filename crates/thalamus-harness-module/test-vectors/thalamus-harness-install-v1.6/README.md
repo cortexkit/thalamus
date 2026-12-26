@@ -213,7 +213,7 @@ with newer plugins.
 | `opencode-update-available` | `harness.status` | A newer list has the same version with newer plugins. |
 | `opencode-update` | `harness.install` | Starts the update. The installed copy stays usable. |
 | `opencode-remove` | `harness.remove` | Removes the new copy and the one before it. |
-| `opencode-refusal-update-required` | `harness.install` | The list names only an OpenCode this build doesn't know. |
+| `opencode-refusal-update-required` | `harness.install` | The list names only an OpenCode that needs a newer CortexKit. |
 | `opencode-too-new` | `harness.status` | The same list: OpenCode has `can_install: false`, the others don't. |
 
 ## A person's own OpenCode

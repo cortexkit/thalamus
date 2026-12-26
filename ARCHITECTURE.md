@@ -123,9 +123,9 @@ The module:
   with its four sign-in plugins, as one installed version: each plugin has its own folder
   under `sign-ins/` with whole npm packages of itself and of what it loads. Another set of
   them is another installed version. A newer OpenCode comes with the version list, which
-  says when it needs a newer CortexKit. A person's own OpenCode (`src/opencode2/installed/own.rs`) gets the plugins
-  alone, and runs from a copy of its program, so that an update of theirs never touches a
-  running chat. Nothing of it starts until somebody needs OpenCode here. Pi is only ever the
+  says when it needs a newer CortexKit. A person's own OpenCode
+  (`src/opencode2/installed/own.rs`) gets the plugins alone, and runs from a copy of its
+  program, so that an update of theirs never touches a running chat. Nothing of it starts until somebody needs OpenCode here. Pi is only ever the
   person's own (`src/pi_program.rs`): its npm package is copied with the packages it needs,
   its plugins come from the list's `sign_ins` of `pi`, and it waits for a need in the same
   way. Which version is installed, and from where, comes from a signed list that the module

@@ -744,7 +744,9 @@ impl StreamMove {
             .unwrap();
         assert_eq!(described["ref_kinds"], json!([self.kind]));
         assert_eq!(described["formats"]["writes"][self.kind], self.format);
-        assert_eq!(described["formats"]["reads"], json!([self.format]));
+        let reads = described["formats"]["reads"].as_array().unwrap();
+        // Its own format, and for Claude Code those of the earlier versions beside it.
+        assert_eq!(reads[0], json!(self.format));
         let imported = samples
             .call(receiver, self.request("agent_data.import"), "import")
             .await

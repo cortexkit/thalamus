@@ -106,7 +106,7 @@ pub enum Grant {
     },
     Verdict {
         ordinal: u64,
-        question: Question,
+        question: Box<Question>,
     },
 }
 
@@ -325,7 +325,11 @@ impl Runner {
                             question.credential_id().unwrap_or_default(),
                         )?;
                     }
-                    allow(&mut run, now, Grant::Verdict { ordinal, question })?;
+                    let grant = Grant::Verdict {
+                        ordinal,
+                        question: Box::new(question),
+                    };
+                    allow(&mut run, now, grant)?;
                     tx.put_run_state(&run.run_id, &run)?;
                 } else if let Some(hold) = &placed {
                     tx.owe_budget_release(hold, asked.scope.as_ref())?;

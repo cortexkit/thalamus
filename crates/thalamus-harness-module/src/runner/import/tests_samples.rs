@@ -440,7 +440,8 @@ async fn refused_install(f: &stand_in::Fixture, project: &Path, installed: &Valu
     let params: app::Install = serde_json::from_value(op["params"].clone()).unwrap();
     let digest = app::request_digest(&params).unwrap();
     // Install classifies the staged copy. Truncate it after the header to fail the
-    // rest of that read without racing a writer or changing the source journal.
+    // rest of that read without racing a writer or changing the source journal. A copy that
+    // couldn't be read says nothing about the chat: the same question succeeds later.
     let image = f
         ._dir
         .path()
@@ -448,7 +449,16 @@ async fn refused_install(f: &stand_in::Fixture, project: &Path, installed: &Valu
         .join(digest)
         .join("image");
     let _truncate = TruncateAfterHeader::arm(image);
-    refusals.push(refusal(&op, management(f, &op).await));
+    assert_eq!(
+        management(f, &op).await.unwrap_err().code,
+        "host_unavailable"
+    );
+    // Readers still meet this answer, for a chat whose stored messages can't be decoded.
+    refusals.push(json!({"method": op["method"], "reply": {
+        "code": "unsupported",
+        "message": "the source chat cannot be imported",
+        "detail": {"code": "unreadable", "entry": null},
+    }}));
 
     let op = install("second-key", CHAT);
     let already = refusal(&op, management(f, &op).await);

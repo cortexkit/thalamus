@@ -727,10 +727,12 @@ async fn record_opencode(capture: &mut Capture, daemon: &Daemon) {
         assert_eq!(removed["result"]["state"], "not_installed");
     }
 
-    // A list that has gone on to a version this build can't run, and one that has expired.
+    // A list that has gone on to a version that needs a newer build, and one that has expired.
     let mut unknown = opencode_list(npm.opencode("2.6.7", "20261226-1"));
     unknown["opencode"]["default"] = json!("99.0.0");
     unknown["opencode"]["versions"][0]["version"] = json!("99.0.0");
+    unknown["opencode"]["versions"][0]["min_level"] =
+        json!(crate::harness_versions::HARNESS_LIST_LEVEL + 1);
     let rig = Rig::for_wire_with_list(unknown);
     let mut wire = Recorder::new(daemon, &rig).await;
     wire.record(
