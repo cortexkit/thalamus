@@ -3985,9 +3985,9 @@ impl Runner {
         // Refuse a reasoning mode that the harness doesn't serve before recovery or send
         // replay can touch the store, even when the caller supplied no send_id.
         if method == ops::SESSION_SEND {
-            self.check_reasoning_mode(binding.harness(), &params)
-                .await?;
-            self.check_owned(binding).await?;
+            // Boxed: held in place, both would add to the stack of every request.
+            Box::pin(self.check_reasoning_mode(binding.harness(), &params)).await?;
+            Box::pin(self.check_owned(binding)).await?;
         }
         if matches!(
             method,
