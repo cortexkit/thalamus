@@ -270,7 +270,8 @@ fn ensure_agent(data: &Path, before_publish: impl FnOnce()) -> Result<PathBuf, S
     before_publish();
     // Ordinary rename can replace an empty directory that appeared after the first check.
     // The filesystem must arbitrate this race so even an invalid winner stays untouched.
-    match crate::publish_new::publish_new(stage.path(), &path) {
+    let publish = || crate::publish_new::publish_new(stage.path(), &path);
+    match thalamus_harness::files::retry_held(publish) {
         Ok(()) => {
             let _ = stage.keep();
         }

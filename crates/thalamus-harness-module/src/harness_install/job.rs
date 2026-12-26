@@ -576,7 +576,7 @@ impl InstallJob {
                     let cause = error.cause;
                     InstallError::at(ErrorCode::Conflict, entry, error).because(cause)
                 })?;
-            self.clear_scratch()?;
+            self.clear_scratch();
         } else if candidate.is_none() {
             let lease = self.lease.clone();
             self = self
@@ -651,7 +651,7 @@ impl InstallJob {
                 Asked::Silent
             }
         };
-        self.clear_scratch()?;
+        self.clear_scratch();
         Ok(Some((version, asked)))
     }
 
@@ -670,7 +670,7 @@ impl InstallJob {
             probe::verify(job.harness, &entry, &folder, &job.target.version).await?;
         }
         job.checked_stage(job.scratch.as_ref())?;
-        job.clear_scratch()?;
+        job.clear_scratch();
         Ok(job)
     }
 
@@ -766,13 +766,18 @@ impl InstallJob {
         Ok(stage.path.clone())
     }
 
-    fn clear_scratch(&mut self) -> Result<()> {
-        if let Some(scratch) = self.scratch.take() {
-            self.store
-                .layout(self.harness)
-                .delete_owned_tree(&scratch.name, scratch.directory)?;
+    /// Delete the work folder of the programs that were tried. Nothing needs it afterwards, so
+    /// one that a virus scanner still holds is left to the next install
+    /// ([`Layout::delete_leftovers`]) and doesn't end this one.
+    fn clear_scratch(&mut self) {
+        let Some(scratch) = self.scratch.take() else {
+            return;
+        };
+        let layout = self.store.layout(self.harness);
+        if let Err(error) = layout.delete_owned_tree(&scratch.name, scratch.directory) {
+            tracing::warn!(target: "lifecycle", %error, folder = %scratch.name,
+                "an install's work folder can't be deleted yet");
         }
-        Ok(())
     }
 
     /// Drop the target's record when its folder is gone, so that the version is downloaded
@@ -1180,8 +1185,8 @@ impl InstallJob {
             Ok(())
         };
         drop(active);
-        let scratch = self.clear_scratch();
-        placed.and(staged).and(scratch)
+        self.clear_scratch();
+        placed.and(staged)
     }
 
     #[cfg(test)]
