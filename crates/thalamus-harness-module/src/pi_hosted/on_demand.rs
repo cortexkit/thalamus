@@ -22,21 +22,10 @@ mod restart;
 #[path = "on_demand/tests.rs"]
 mod tests;
 
-/// Pi alone has reached session_start within 340 ms; allow time for the holder,
-/// open and tool installation, but less than Pi's own process startup budget.
-pub const SESSION_ATTACH_WITHIN: Duration = Duration::from_secs(10);
-
-/// A live test starts Pi and the daemon on the same builder; allow the rig to give
-/// their launch and tool report more time without changing the shipped deadline.
-#[cfg(feature = "test-support")]
-fn test_attach_within() -> Duration {
-    std::env::var("THALAMUS_TEST_PI_ATTACH_SECS")
-        .ok()
-        .and_then(|seconds| seconds.parse::<std::num::NonZeroU32>().ok())
-        .map_or(SESSION_ATTACH_WITHIN, |seconds| {
-            Duration::from_secs(seconds.get().into())
-        })
-}
+/// How long the holder, Node, Pi, the extension and the sign-in plugins have to load and
+/// report the session's tools. A fast computer needs less than a second, an old or busy one
+/// most of a minute. A Pi that ends sooner ends the wait at once.
+pub const SESSION_ATTACH_WITHIN: Duration = Duration::from_secs(60);
 
 const SECRET_CLEANUP_WITHIN: Duration = Duration::from_secs(2);
 
@@ -515,7 +504,7 @@ impl Drop for PendingLaunch {
 fn error(code: &str) -> Value {
     match code {
         "pi_sessions_full" => {
-            json!({"ok": false, "error": code, "message": "no idle Pi could make room under the current session limit"})
+            json!({"ok": false, "error": code, "message": "as many Pi chats are working as the settings allow at a time. Wait until one has finished, or raise \"Concurrent Pi sessions\" in Settings"})
         }
         "startup_timeout" => {
             json!({"ok": false, "error": code, "message": "the started Pi did not attach and report its tools in time"})
@@ -582,13 +571,17 @@ impl Supervisor {
         &self.settings.data
     }
 
-    pub(crate) async fn move_version(&self) -> Result<String, String> {
+    pub(crate) async fn move_version(
+        &self,
+    ) -> Result<String, crate::runner::program_refusal::NoProgram> {
+        use crate::runner::program_refusal::NoProgram;
         use std::{process::Stdio, time::Duration};
         use tokio::io::AsyncReadExt;
         const STDOUT_LIMIT: u64 = 64 * 1024;
         let config = &hosted_for(&self.settings);
-        let scratch = tempfile::tempdir_in(&self.settings.data)
-            .map_err(|why| format!("Pi version probe needs a private folder: {why}"))?;
+        let scratch = tempfile::tempdir_in(&self.settings.data).map_err(|why| {
+            NoProgram::NoAnswer(format!("Pi version probe needs a private folder: {why}"))
+        })?;
         #[cfg(unix)]
         let mut command = tokio::process::Command::new(&config.pi);
         #[cfg(windows)]
@@ -608,31 +601,44 @@ impl Supervisor {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        // Node on Windows ends at once without it: it finds the system's random numbers there.
+        #[cfg(windows)]
+        command.envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)));
         let (status, bytes) = tokio::time::timeout(Duration::from_secs(10), async {
-            let io_error = |why| format!("pi --version: {why}");
-            let mut child = command.spawn().map_err(io_error)?;
+            let io_error = |why| NoProgram::NoAnswer(format!("pi --version: {why}"));
+            let mut child = command.spawn().map_err(|why| {
+                if why.kind() == std::io::ErrorKind::NotFound {
+                    NoProgram::NotInstalled
+                } else {
+                    io_error(why)
+                }
+            })?;
             let mut stdout = child
                 .stdout
                 .take()
-                .ok_or("pi --version has no stdout")?
+                .ok_or_else(|| NoProgram::Broken("pi --version has no stdout".into()))?
                 .take(STDOUT_LIMIT + 1);
             let mut bytes = Vec::new();
             let read = async {
                 stdout.read_to_end(&mut bytes).await.map_err(io_error)?;
                 if bytes.len() as u64 > STDOUT_LIMIT {
-                    return Err("pi --version exceeded 64 KiB of stdout".to_owned());
+                    return Err(NoProgram::Broken(
+                        "pi --version exceeded 64 KiB of stdout".into(),
+                    ));
                 }
                 Ok(())
             };
             let (status, ()) =
                 tokio::try_join!(async { child.wait().await.map_err(io_error) }, read)?;
-            Ok::<_, String>((status, bytes))
+            Ok::<_, NoProgram>((status, bytes))
         })
         .await
-        .map_err(|_| "pi --version did not answer".to_owned())??;
+        .map_err(|_| NoProgram::NoAnswer("pi --version did not answer".into()))??;
         let version = std::str::from_utf8(&bytes).unwrap_or_default().trim();
         if !status.success() || version.is_empty() || version.chars().any(char::is_whitespace) {
-            return Err("pi --version did not report a version".into());
+            return Err(NoProgram::Broken(
+                "pi --version did not report a version".into(),
+            ));
         }
         Ok(version.to_owned())
     }
@@ -661,10 +667,7 @@ impl Supervisor {
             startup: watch::Sender::new(false),
             halt,
             room: Mutex::default(),
-            #[cfg(not(feature = "test-support"))]
             attach_within: SESSION_ATTACH_WITHIN,
-            #[cfg(feature = "test-support")]
-            attach_within: test_attach_within(),
         }
     }
 
@@ -691,6 +694,34 @@ impl Supervisor {
         bytes: u64,
     ) -> Result<(), String> {
         self.billing.advance_return_cut(journal, key, native, bytes)
+    }
+
+    /// Whether the session folder `stored`, which a chat's record names, is one of this
+    /// module's, there or not.
+    pub(crate) fn keeps(&self, stored: &Path) -> bool {
+        crate::pi_hosted::sessions::launch_dir(self.data(), stored).is_some()
+    }
+
+    /// Declare the session folder of a chat whose journal was written back before a Pi ran on
+    /// it here. A move that brought the chat to its earlier computer limits what counts.
+    pub(crate) fn declare_returned(
+        &self,
+        launch: &crate::runner::host::Launch,
+    ) -> Result<(), String> {
+        let Some(paths) = &launch.private_host_paths else {
+            return Ok(());
+        };
+        let runner = self.runner().ok_or("the runner isn't attached")?;
+        let (_, imported_through_bytes) = runner
+            .pi_move_billing_at(launch, paths)
+            .map_err(|why| why.to_string())?;
+        self.billing
+            .declare_imported(paths, launch, imported_through_bytes)
+            .map_err(|why| format!("the chat's session folder couldn't be declared: {why:?}"))?;
+        match &launch.native_id {
+            Some(native) => self.billing.bind(launch, &native.0, false),
+            None => Ok(()),
+        }
     }
 
     fn declare_session_root(
@@ -742,12 +773,14 @@ impl Supervisor {
             return Err(error("pi_session_path_taken"));
         }
         request.launch.private_host_paths = Some(paths);
+        let no_folder = || {
+            json!({"ok": false, "error": "invalid_working_directory",
+                "folder": request.launch.project_root})
+        };
         // Only a missing or non-directory path ends recovery. Other I/O failures
         // do not establish that the working directory is gone.
         let working_dir_error = |err: std::io::Error| match err.kind() {
-            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
-                error("invalid_working_directory")
-            }
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => no_folder(),
             _ => error("pi_start_failed"),
         };
         let working_dir =
@@ -756,7 +789,7 @@ impl Supervisor {
             .map_err(working_dir_error)?
             .is_dir()
         {
-            return Err(error("invalid_working_directory"));
+            return Err(no_folder());
         }
         // The time a Pi has to attach starts later: a first start copies the person's Pi and
         // fetches its sign-ins.
@@ -767,7 +800,7 @@ impl Supervisor {
                 .map_err(|why| match why {
                     NotStarted::Missing(missing) => missing.launch_reply(crate::pi_head::HARNESS),
                     NotStarted::Unanswered(why) => {
-                        json!({"ok": false, "error": "host_unavailable", "message": why})
+                        json!({"ok": false, "error": "host_unavailable", "message": why.reason})
                     }
                 })?;
         }
@@ -1302,6 +1335,62 @@ impl Supervisor {
         }
     }
 
+    fn generations(&self) -> Vec<Arc<Generation>> {
+        let room = self.room.lock().unwrap();
+        let slots = room.slots.values();
+        slots.map(|slot| slot.generation.clone()).collect()
+    }
+
+    /// Whether the end of these Pis would cut something off: a chat works in one, or one is
+    /// being started for a chat.
+    pub(crate) fn in_use(&self) -> bool {
+        let runner = self.runner();
+        self.generations().iter().any(|generation| {
+            let phase = generation.state.borrow().phase;
+            match phase {
+                Phase::Retired => false,
+                // One of an earlier module instance that hasn't come back yet isn't at work as
+                // far as anybody knows.
+                Phase::Reserved | Phase::Committing => generation.reopen.is_none(),
+                Phase::Active => runner.as_ref().is_some_and(|runner| {
+                    let request = &generation.request;
+                    runner.generation_has_work(
+                        &request.launch.session_ref,
+                        &request.key,
+                        generation.id(),
+                    )
+                }),
+            }
+        })
+    }
+
+    /// Stop every Pi whose chat has nothing to do, however short it has been idle, because the
+    /// program is about to be removed. The chat's next message starts another.
+    pub(crate) async fn stop_idle(&self) {
+        let Some(runner) = self.runner() else { return };
+        let stops = self
+            .generations()
+            .into_iter()
+            .filter(|generation| generation.is_active())
+            .map(|generation| {
+                let runner = &runner;
+                async move {
+                    let request = &generation.request;
+                    let stopped = runner
+                        .end_generation_for_removal(
+                            &request.launch.session_ref,
+                            &request.key,
+                            generation.id(),
+                        )
+                        .await;
+                    if let Err(error) = stopped {
+                        tracing::warn!(target: "pi_hosted", key = %request.key, %error, "an idle Pi could not be stopped for a removal");
+                    }
+                }
+            });
+        futures_util::future::join_all(stops).await;
+    }
+
     fn forget(&self, generation: &Arc<Generation>, clean_secret: bool) {
         self.settings.host.forget_on_demand_binding(generation);
         self.settings
@@ -1684,7 +1773,7 @@ impl Supervisor {
         super::note_files(settings, hold.as_ref(), &spec.host_id)?;
         let found = super::spawn_holder(settings, &hosted, &spec, catalog.paths).await?;
         let found = generation.holder.get_or_init(|| found);
-        let (send, events) = tokio::sync::mpsc::unbounded_channel();
+        let (send, events) = super::held_events();
         let answer = super::plugin_answerer(settings, generation.id(), &request.key);
         let hash = generation.hash.clone();
         let plugin: thalamus_holder::attached::PluginAnswerer =

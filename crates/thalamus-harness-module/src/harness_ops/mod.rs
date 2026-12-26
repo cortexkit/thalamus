@@ -8,10 +8,12 @@ mod probes;
 mod public_list_tests;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod tests;
+pub(crate) mod updates;
 mod wire_request;
 pub(crate) use probes::FileStamp;
 
 use std::{
+    cmp::Ordering,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -25,7 +27,7 @@ use crate::{
     config::{self, HarnessPaths},
     harness_discovery::{
         self, DiscoverableHarness, FailureKind, PrivateCandidate, SearchPaths, SearchPlatform,
-        Selection, SelectionMode, SelectionRequest, Source, Unusable,
+        Selection, SelectionMode, SelectionRequest, Source, Unusable, SHARED_DIRS,
     },
     harness_install::{
         ArtifactPlatform, DownloadProgress, FailureCause, InstallStore, InstallTarget, JobState,
@@ -33,15 +35,16 @@ use crate::{
     },
     harness_programs::NotStarted,
     harness_versions::{
-        Document, Harness, Label, ListClient, ListEndpoint, ListError, ListState, Trust,
+        compare_versions, DefaultRefusal, Document, Harness, Label, ListClient, ListEndpoint,
+        ListError, ListState, Trust,
     },
     opencode2::installed::own::{Own, SIGN_INS},
     pi_program::find,
-    runner::program_refusal::NoProgram,
+    runner::{connection::Fault, program_refusal::NoProgram},
 };
 
 pub use operations::{decode_mutation, Reply};
-pub(crate) use wire_request::{WireRequest, INSTALL, REMOVE, STATUS};
+pub(crate) use wire_request::{WireRequest, CHOOSE_FOLDER, INSTALL, REMOVE, STATUS};
 
 /// [`StatusRow::source`] of a copy that the person installed.
 const PERSON: &str = "person";
@@ -80,11 +83,24 @@ pub struct StatusRow {
     pub label: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// Why, for the app's own text. Only on a `failed` row.
+    /// Why, for the app's own text. Only on a `failed` row, and not when nothing but `reason`
+    /// says what is wrong with the person's own program.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<FailureCause>,
+    /// Beside a failed download, when the server's certificate or the proxy kept it from a
+    /// connection: the code that the error of a run has for the same.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update_available: Option<bool>,
+    /// The version that the list advises, when it is newer than `version`. Without it, an
+    /// update that is available brings the same program with newer sign-in plugins.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub newer_version: Option<String>,
+    /// `version` was installed by itself, and the OpenCode that runs goes on in the version
+    /// before it until none of its chats is working.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub waits_for_idle: bool,
     /// How much an install would download, when no copy can be used and the list says it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub download_bytes: Option<u64>,
@@ -92,6 +108,10 @@ pub struct StatusRow {
     pub received_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_bytes: Option<u64>,
+    /// The person switched this harness off in the settings, so no chat runs in it, whatever
+    /// `state` says of the program.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub switched_off: bool,
 }
 
 impl StatusRow {
@@ -107,10 +127,14 @@ impl StatusRow {
             label: None,
             reason: None,
             reason_code: None,
+            connection: None,
             update_available: None,
+            newer_version: None,
+            waits_for_idle: false,
             download_bytes: None,
             received_bytes: None,
             total_bytes: None,
+            switched_off: false,
         }
     }
 
@@ -138,7 +162,7 @@ impl StatusRow {
     fn fail(&mut self, why: Unusable) {
         self.state = State::Failed;
         self.reason = Some(why.reason);
-        self.reason_code = Some(why.cause);
+        self.reason_code = why.cause.named();
     }
 
     /// Whether some copy can be used, or could once it's set up.
@@ -152,6 +176,7 @@ impl StatusRow {
     }
 
     pub fn apply_job(&mut self, job: JobState) {
+        self.connection = None;
         let progress = match job {
             JobState::Running(progress) => {
                 self.state = State::Installing;
@@ -162,9 +187,11 @@ impl StatusRow {
             JobState::Failed {
                 reason,
                 cause,
+                connection,
                 progress,
             } => {
                 self.fail(Unusable::new(cause, reason));
+                self.connection = connection.map(Fault::code);
                 progress
             }
         };
@@ -189,11 +216,16 @@ pub struct StatusReader {
     /// The person's own OpenCode.
     own_opencode: Arc<Own>,
     looked: watch::Sender<()>,
+    /// Held while the notes of [`updates`] are changed.
+    notes: std::sync::Mutex<()>,
     /// The host of the OpenCode servers, which run on between turns: a removal asks it to
     /// stop them.
     opencode: std::sync::OnceLock<std::sync::Weak<crate::opencode2::Opencode2Host>>,
     /// What sets the person's Pi up; none in a reader that only looks.
     pi: std::sync::OnceLock<std::sync::Weak<crate::pi_program::PersonsPi>>,
+    /// The harnesses that the settings of this start switch off. Not set in a reader that only
+    /// looks, or before the settings are read.
+    switched_off: std::sync::OnceLock<Vec<Harness>>,
     #[cfg(test)]
     search: Option<SearchEnvironment>,
 }
@@ -207,6 +239,7 @@ struct SearchEnvironment {
     app_data: Option<PathBuf>,
     program_files: Option<PathBuf>,
     data_home: Option<PathBuf>,
+    shared_dirs: Vec<PathBuf>,
     login_dirs: Vec<PathBuf>,
 }
 
@@ -228,6 +261,7 @@ impl SearchEnvironment {
             data_home: std::env::var_os("XDG_DATA_HOME")
                 .filter(|folder| !folder.is_empty())
                 .map(PathBuf::from),
+            shared_dirs: SHARED_DIRS.map(PathBuf::from).to_vec(),
             login_dirs: Vec::new(),
         }
     }
@@ -241,6 +275,7 @@ impl SearchEnvironment {
             app_data: self.app_data.as_deref(),
             program_files: self.program_files.as_deref(),
             data_home: self.data_home.as_deref(),
+            shared_dirs: &self.shared_dirs,
             login_dirs: &self.login_dirs,
         }
     }
@@ -269,6 +304,7 @@ impl StatusReader {
             app_data: None,
             program_files: None,
             data_home: None,
+            shared_dirs: Vec::new(),
             login_dirs: Vec::new(),
         });
         reader
@@ -298,6 +334,7 @@ impl StatusReader {
             app_data,
             program_files: None,
             data_home: None,
+            shared_dirs: Vec::new(),
             login_dirs: Vec::new(),
         });
         reader
@@ -338,8 +375,10 @@ impl StatusReader {
             probes: Default::default(),
             nodes: Default::default(),
             looked: watch::Sender::new(()),
+            notes: Default::default(),
             opencode: Default::default(),
             pi: Default::default(),
+            switched_off: Default::default(),
             #[cfg(test)]
             search: None,
         }
@@ -367,6 +406,15 @@ impl StatusReader {
         let _ = self.pi.set(Arc::downgrade(pi));
     }
 
+    pub(crate) fn set_switched_off(&self, harnesses: Vec<Harness>) {
+        let _ = self.switched_off.set(harnesses);
+    }
+
+    fn mark_switched_off(&self, row: &mut StatusRow) {
+        row.switched_off = (self.switched_off.get())
+            .is_some_and(|off| off.iter().any(|harness| harness.as_str() == row.harness));
+    }
+
     fn pi_set_up(&self) -> Option<Arc<crate::pi_program::PersonsPi>> {
         self.pi.get()?.upgrade()
     }
@@ -381,13 +429,13 @@ impl StatusReader {
                     Selection::Ready(copy) => Ok(copy.path),
                     Selection::NotInstalled => Err(NotStarted::Missing(NoProgram::NotInstalled)),
                     Selection::Broken(failure) => Err(match failure.kind {
-                        FailureKind::Failed(why) => NotStarted::Unanswered(why.reason),
+                        FailureKind::Failed(why) => NotStarted::Unanswered(why),
                         _ => NotStarted::Missing(NoProgram::Broken(failure.reason().to_owned())),
                     }),
                 },
             )
             .await?;
-        let unanswered = |why: Unusable| NotStarted::Unanswered(why.reason);
+        let unanswered = NotStarted::Unanswered;
         let package = find::package(&found).map_err(unanswered)?;
         let search = self.search_environment();
         let node = self
@@ -397,24 +445,30 @@ impl StatusReader {
         Ok((package, node))
     }
 
-    /// The sets of sign-in plugins that the current list names for Pi, in its order. Without
-    /// a list it is asked for first.
-    pub(crate) async fn pi_sign_in_sets(&self) -> Vec<SignInSet> {
-        if self.snapshot().0.is_none() {
+    /// The sets of sign-in plugins that the list names for Pi, in its order, or why they can't
+    /// be fetched. Without a current list one is asked for first.
+    pub(crate) async fn pi_sign_in_sets(&self) -> Result<Vec<SignInSet>, DefaultRefusal> {
+        if self.wants_newer_list() {
             self.list.fetch_now(operations::LIST_WAIT).await;
         }
         self.listed_pi_sign_ins()
     }
 
-    fn listed_pi_sign_ins(&self) -> Vec<SignInSet> {
-        let (document, now) = self.snapshot();
-        document
-            .as_ref()
-            .and_then(|document| document.pi_sign_ins(now))
-            .into_iter()
-            .flat_map(|sign_ins| sign_ins.sets())
-            .map(SignInSet::new)
-            .collect()
+    pub(crate) fn listed_pi_sign_ins(&self) -> Result<Vec<SignInSet>, DefaultRefusal> {
+        self.list.read(|state, trust, now| {
+            let sign_ins = state.offers(trust, now)?.pi_sign_ins(now)?;
+            Ok(sign_ins.sets().iter().map(SignInSet::new).collect())
+        })
+    }
+
+    /// Whether there is no list, or only one that ran out or that this computer's clock puts
+    /// into the future: before something is installed, a newer one is asked for.
+    fn wants_newer_list(&self) -> bool {
+        self.list.read(|state, trust, now| {
+            !state
+                .offers(trust, now)
+                .is_ok_and(|list| !list.ran_out(now))
+        })
     }
 
     /// Wakes after each status read, which can be the first to see that a person installed
@@ -507,12 +561,11 @@ impl StatusReader {
 
     fn snapshot(&self) -> (Option<Document>, Timestamp) {
         self.list
-            .read(|state, trust, now| (state.snapshot(trust, now), now))
+            .read(|state, trust, now| (state.snapshot(trust), now))
     }
 
     fn revalidate(&self) -> Result<Option<u64>, ListError> {
-        self.list
-            .read(|state, trust, now| state.revalidate(trust, now))
+        self.list.read(|state, trust, _| state.revalidate(trust))
     }
 
     async fn rows(
@@ -568,9 +621,11 @@ impl StatusReader {
                     row.apply_job(job);
                 }
             }
-            return Ok(StatusRows {
-                harnesses: [claude, antigravity, opencode, pi],
-            });
+            let mut harnesses = [claude, antigravity, opencode, pi];
+            harnesses
+                .iter_mut()
+                .for_each(|row| self.mark_switched_off(row));
+            return Ok(StatusRows { harnesses });
         }
     }
 
@@ -612,6 +667,7 @@ impl StatusReader {
             app_data: None,
             program_files: None,
             data_home: None,
+            shared_dirs: &[],
             login_dirs: &[],
         };
         #[cfg(test)]
@@ -689,6 +745,13 @@ impl StatusReader {
                 row.version.as_deref(),
                 list.now,
             );
+            let advised = document.advised(harness.into(), platform.as_str(), list.now);
+            row.newer_version = advised
+                .zip(row.version.as_deref())
+                .filter(|(advised, version)| {
+                    compare_versions(advised, version) == Some(Ordering::Greater)
+                })
+                .map(|(advised, _)| advised.to_owned());
             let default = document.eligible_default(harness.into(), platform.as_str(), list.now);
             if let Ok(default) = default {
                 row.can_install = true;
@@ -706,6 +769,10 @@ impl StatusReader {
         }
         if usable && harness == DiscoverableHarness::OpenCode && row.source == Some(PERSON) {
             self.own_row(&mut row, list);
+        }
+        if usable && installed.is_some() {
+            let host = self.servers(harness);
+            row.waits_for_idle = host.is_some_and(|host| host.waits_for_idle());
         }
         row
     }
@@ -814,11 +881,16 @@ impl StatusReader {
         let mut row = self
             .discover_with(DiscoverableHarness::Pi, None, paths, list, || Ok(None))
             .await;
+        // The other programs name this cause for one that CortexKit downloaded. This Pi is the
+        // person's own, and the reason says what is wrong with it.
+        if row.reason_code == Some(FailureCause::DoesntStart) {
+            row.reason_code = None;
+        }
         let set_up = self.pi_set_up();
         // Installing is an app's word for it: a person's yes to a Pi they already have.
         if row.state == State::Ready {
             let ready = crate::pi_program::is_set_up(&self.root);
-            let sets = self.listed_pi_sign_ins();
+            let sets = self.listed_pi_sign_ins().unwrap_or_default();
             row.can_install = ready || !sets.is_empty();
             if !ready {
                 row.state = State::NotInstalled;
@@ -880,8 +952,7 @@ struct CurrentList<'a> {
 
 impl<'a> CurrentList<'a> {
     fn label(&self, harness: Harness, version: &str) -> Label<'a> {
-        self.document.map_or(Label::NotVerifiedYet, |doc| {
-            doc.label(harness, version, self.now)
-        })
+        self.document
+            .map_or(Label::NotVerifiedYet, |doc| doc.label(harness, version))
     }
 }

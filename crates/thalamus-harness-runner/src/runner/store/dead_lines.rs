@@ -56,6 +56,13 @@ const LINE_TABLES: &[(&str, &str)] = &[
     ("harness_runner_entry", "ordinal"),
 ];
 
+/// Whether each row of `table` belongs to one line, which its `lineage` column names, so that a
+/// dead line's rows of it are deleted here.
+pub(crate) fn holds_lines(table: &str) -> bool {
+    ["harness_runner_window", "harness_runner_lineage"].contains(&table)
+        || LINE_TABLES.iter().any(|(name, _)| *name == table)
+}
+
 /// The condition, on a session row `s`, for a live session: its record has no expiry and
 /// the session is not retired.
 macro_rules! live {

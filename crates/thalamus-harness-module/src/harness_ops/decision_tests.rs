@@ -38,6 +38,7 @@ fn test_paths(dirs: &[PathBuf]) -> SearchPaths<'_> {
         app_data: None,
         program_files: None,
         data_home: None,
+        shared_dirs: &[],
         login_dirs: &[],
     }
 }
@@ -190,15 +191,13 @@ async fn mutation_antigravity_finds_the_personal_copy_when_disabled_but_honors_a
     assert_eq!(install(&rig, AGY).await.unwrap(), json!({"result":person}));
     assert_eq!(fs::read(&agy).unwrap(), bytes);
     assert_eq!(fs::read_to_string(&log).unwrap(), "run\n");
-    rig.expired.store(true, Ordering::SeqCst);
-    let unlabeled = &rig.rows(&config).await[1];
-    assert_eq!(unlabeled["label"], "not_verified_yet");
-    assert_eq!(
-        install(&rig, AGY).await.unwrap(),
-        json!({"result":unlabeled})
-    );
+    // A list whose end has long passed still says which versions work.
+    rig.expire_list();
+    let old = &rig.rows(&config).await[1];
+    assert_eq!(old["label"], "verified");
+    assert_eq!(install(&rig, AGY).await.unwrap(), json!({"result":old}));
     assert_eq!(fs::read(&agy).unwrap(), bytes);
-    rig.expired.store(false, Ordering::SeqCst);
+    rig.set_clock(fixture::now());
 
     let counted_path = rig.path("bin/agy.exe");
     fs::remove_file(&counted_path).unwrap();
@@ -289,13 +288,15 @@ async fn mutation_install_keeps_a_usable_private_copy_until_a_new_default_is_nee
         "kind":"tgz","sha256":"1".repeat(64)}});
     let rig = Rig::with_bundle(&signed_bundle(listed("2.1.400", 1, artifact)));
     let config = rig.config(json!({"format":2}));
-    for (installed, expired) in [
+    for (installed, too_old) in [
         ("2.1.400", false),
         ("2.01.0400", false),
         ("2.1.401", false),
         ("1.2-RC", true),
     ] {
-        rig.expired.store(expired, Ordering::SeqCst);
+        if too_old {
+            rig.expire_list();
+        }
         let entry = seed(&rig, installed, None);
         let bytes = fs::read(&entry).unwrap();
         let expected = &rig.rows(&config).await[0];
@@ -315,7 +316,15 @@ async fn mutation_install_keeps_a_usable_private_copy_until_a_new_default_is_nee
 async fn mutation_install_refuses_each_ineligible_default_without_a_usable_copy() {
     let rig = Rig::new();
     rig.config(json!({"format":2}));
-    rig.expired.store(true, Ordering::SeqCst);
+    for (time, code) in [
+        (fixture::too_old(), "list_expired"),
+        ("2039-12-01T00:00:00Z".parse().unwrap(), "clock_wrong"),
+    ] {
+        rig.set_clock(time);
+        assert_eq!(install(&rig, CLAUDE).await.unwrap_err().code, code);
+        assert_eq!(job(&rig), None);
+    }
+    let rig = Rig::without_list();
     assert_eq!(install(&rig, CLAUDE).await.unwrap_err().code, "no_list");
     assert_eq!(job(&rig), None);
     for (harnesses, code) in [
@@ -383,7 +392,8 @@ async fn mutation_install_joins_polls_retries_and_downloads_a_strictly_newer_def
         initial,
         json!({"result":{
             "harness":"claude-code", "state":"installing", "source":"thalamus", "path":old_entry,
-            "version":old, "label":"not_verified_yet", "update_available":true, "received_bytes":0,
+            "version":old, "label":"not_verified_yet", "update_available":true, "newer_version":newer,
+            "received_bytes":0,
         }})
     );
     let pending = receive(&server).await;

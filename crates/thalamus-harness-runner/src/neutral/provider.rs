@@ -156,6 +156,8 @@ pub struct RideOutcome {
     pub view: Option<View>,
     /// The provider holds no Setup for the session: call it before the next notice.
     pub setup_required: bool,
+    /// False when the ride stopped before the call or the route never opened.
+    pub(crate) dispatched: bool,
     /// Only a failure before dispatch can be an absence. A timeout after dispatch
     /// still means no view, since the provider may already have acted on the ride.
     pub(crate) absence: Option<crate::absent::Absence>,
@@ -165,6 +167,7 @@ pub async fn ride(route: &dyn Route, request: &RideRequest) -> RideOutcome {
     let deadline = Duration::from_millis(request.deadline_ms);
     let started = tokio::time::Instant::now();
     let bound = started + deadline;
+    let mut dispatched = false;
     let reply = tokio::time::timeout_at(bound, async {
         if !route.notices_before_ride().await {
             return Err(CallError::Failed(
@@ -182,6 +185,7 @@ pub async fn ride(route: &dyn Route, request: &RideRequest) -> RideOutcome {
             .deadline_ms
             .saturating_sub(started.elapsed().as_millis() as u64);
         let answer_budget = Duration::from_millis(request.deadline_ms);
+        dispatched = true;
         answer::<RideAnswer>(route, ops::COMPACTION_RIDE, &request, answer_budget).await
     })
     .await
@@ -192,23 +196,26 @@ pub async fn ride(route: &dyn Route, request: &RideRequest) -> RideOutcome {
     });
     match reply {
         Ok(RideAnswer::View { view }) => RideOutcome {
+            dispatched,
             view: Some(view),
             setup_required: false,
             absence: None,
         },
-        // Nothing, an answer this runner doesn't know, or no answer: the request goes out
-        // with the view the runner has.
+        // Without a new view, the model request goes out with the view the runner has.
         Ok(_) | Err(CallError::Failed(_)) => RideOutcome {
+            dispatched,
             view: None,
             setup_required: false,
             absence: None,
         },
         Err(CallError::Refused(refusal)) => RideOutcome {
+            dispatched,
             view: None,
             setup_required: refusal.code == codes::UNKNOWN_SESSION,
             absence: None,
         },
         Err(error) => RideOutcome {
+            dispatched: false,
             view: None,
             setup_required: false,
             absence: unopened(&error),
