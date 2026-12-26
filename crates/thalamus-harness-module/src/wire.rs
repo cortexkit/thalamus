@@ -763,6 +763,9 @@ pub(crate) fn open_runner(
     );
     runner.set_harness_move_root(root.to_path_buf());
     runner.set_switched_off(crate::runner_assembly::switched_off(&config.settings));
+    // An answer that meets the plan's limit goes on by itself after the reset. A message can't
+    // ask for that wait yet (`Runner::set_plan_waits`): its contract isn't published.
+    runner.set_plan_pauses(true);
     runner.set_package_source(Arc::new(
         crate::runner::harness_move::package_route::Daemon::new(
             connection_file_path.to_path_buf(),
