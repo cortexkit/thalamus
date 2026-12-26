@@ -217,7 +217,9 @@ Some company networks let programs reach the internet only through a proxy. The 
 
 **Backup.** If CortexKit's backup is on, it covers your Fonsos' chats in all four programs, and every quick session whose starter asked for a backup. It doesn't cover the chats of a Fonso's helpers unless their starter asked for it, or the programs themselves, which you install again. When you delete a quick session, its backup goes too. If you have switched its program off, CortexKit deletes its own records and the backup at once, and the program's copy of the chat as soon as you switch the program on again.
 
-After you restore the backup on a new computer, the chats come back by themselves, one after the other, the most recently used first. If you open a chat that isn't back yet, it says "This chat is being brought back from the backup." and goes ahead of the others; try again a little later. A chat works in a folder. If its folder isn't on the new computer, the chat waits until you choose one: "This chat comes back once its folder is chosen on this computer." If a chat says that it couldn't be brought back yet, CortexKit keeps trying. What was said in a chat after the last backup of the chat list is there too, as far as the chat itself was backed up. A chat that you use on another computer isn't brought back a second time, and a Fonso's chat waits until you have brought the Fonso over. The encrypted old messages of a chat that changed its program are in the backup too. Their key lies in your vault, and the vault can't come back from CortexKit's backup yet. Until an update brings that, only the newer messages of such a chat can be read on the new computer.
+After you restore the backup on a new computer, the chats come back by themselves, one after the other, the most recently used first. If you open a chat that isn't back yet, it says "This chat is being brought back from the backup." and goes ahead of the others; try again a little later. A chat works in a folder. If its folder isn't on the new computer, the chat waits until you choose one: "This chat comes back once its folder is chosen on this computer." If a chat says that it couldn't be brought back yet, CortexKit keeps trying. What was said in a chat after the last backup of the chat list is there too, as far as the chat itself was backed up. A chat that you use on another computer isn't brought back a second time, and a Fonso's chat waits until you have brought the Fonso over: remove the lost computer from your account first, then run `ck agents take <name>` on the new one. The encrypted old messages of a chat that changed its program are in the backup too. Their key lies in your vault, and the vault can't come back from CortexKit's backup yet. Until an update brings that, only the newer messages of such a chat can be read on the new computer.
+
+**When you uninstall CortexKit or a program.** The chats stay in CortexKit's data folder: `~/.local/share/cortexkit` on macOS and Linux, `%LOCALAPPDATA%\cortexkit` on Windows. `ck harness remove` leaves them, too. If you give the computer away, delete that folder after you have uninstalled CortexKit.
 
 **What the programs may do.** The tools of a chat run with the rights of your user account. CortexKit gives a chat only the tools meant for it, but it doesn't lock the programs away from the rest of your computer.
 
@@ -242,13 +244,15 @@ It checks CortexKit and says what is wrong and what to do. It also works while C
 
 **A chat says that the proxy can't be reached, refuses the connection or wants a sign-in.** Your message wasn't sent. Check the proxy's address in the variables or in this computer's network settings. If it is right, ask whoever manages the network to let CortexKit reach the provider of the model, or to give you a name and password for the proxy. For OpenCode and Pi, a proxy that can't be reached sometimes looks like a provider that can't be reached. See [Behind a proxy](#behind-a-proxy).
 
-**A chat asks you to sign in.** The account's sign-in has ended. Sign in again in the Alfonso app, then send the message again.
+**A chat asks you to sign in.** The account's sign-in has ended. Sign in again in the Alfonso app, then send the message again. If you use a key instead of a sign-in, the provider or your company's gateway doesn't accept it any more: save a new one in the Alfonso app.
 
 **An answer stopped when CortexKit restarted.** The chat waits, then goes on by itself. If it was just using a tool, or if the wait lasts longer than an hour, the answer ends instead. Send your message again.
 
 **Installing a program doesn't work.** The command says why. For a failed download, check the internet connection and run it again. For a full disk, free some space first.
 
 **Claude Code or OpenCode is refused on a computer that a company manages.** The company's own rules for these programs can prevent what CortexKit needs, or send your chats to the company's own address instead of the account you chose. `ck doctor` says so, and whoever manages the computer can change it.
+
+**A Fonso can't move to another computer because of its program.** Both computers need the same version of the program that the Fonso works in. Your own copy may have updated itself on one of them. Update it on the other, then move the Fonso again.
 
 **A Pi chat is refused because too many are running.** Wait until one has finished, or raise "Concurrent Pi sessions" in Settings.
 
