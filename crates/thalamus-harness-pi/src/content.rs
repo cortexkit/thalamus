@@ -166,6 +166,9 @@ pub struct Journal {
     /// Bytes read from the file, for the cost test.
     #[cfg(any(test, debug_assertions))]
     bytes_read: u64,
+    /// Bytes copied to put lines together that begin before the cached bytes.
+    #[cfg(test)]
+    bytes_joined: u64,
     /// Lines already parsed for a windowed read ([`Self::path_after`]), by offset. A line
     /// never changes while the file keeps its identity, so the next read parses only
     /// lines new since; lines before the window are dropped.
@@ -273,6 +276,8 @@ impl Journal {
             cache: Vec::new(),
             #[cfg(any(test, debug_assertions))]
             bytes_read: 0,
+            #[cfg(test)]
+            bytes_joined: 0,
             parsed: HashMap::new(),
             served: HashMap::new(),
             served_heap: 0,
@@ -934,25 +939,34 @@ impl Journal {
             return Ok(Some((0, Vec::new())));
         }
         self.block_before(file, content_end)?;
-        // The bytes from here to `content_end` hold no newline.
-        let mut searched = content_end;
+        let last_newline = |bytes: &[u8]| bytes.iter().rposition(|b| *b == b'\n');
+        let mut newline = last_newline(&self.cache[..(content_end - self.cache_start) as usize]);
+        // Where the bytes searched so far start, and the blocks of them that aren't in the
+        // cache, newest first. They are put into the cache only once the line's start is
+        // found: a cache that grew by each block would copy a long line again and again.
+        let mut searched_from = self.cache_start;
+        let mut earlier = Vec::new();
         let line_start = loop {
-            let before = &self.cache[..(searched - self.cache_start) as usize];
-            if let Some(at) = before.iter().rposition(|b| *b == b'\n') {
-                break self.cache_start + at as u64 + 1;
+            if let Some(at) = newline {
+                break searched_from + at as u64 + 1;
             }
-            if self.cache_start == 0 {
+            if searched_from == 0 {
                 break 0;
             }
-            if self.cache_start < floor {
+            if searched_from < floor {
                 return Ok(None);
             }
-            if content_end - self.cache_start > MAX_LINE_BYTES as u64 {
+            if content_end - searched_from > MAX_LINE_BYTES as u64 {
                 return Err(Error::Invalid("an entry is larger than 64 MiB".into()));
             }
-            searched = self.cache_start;
-            self.extend_back(file, end)?;
+            let block = self.read_block_before(file, searched_from)?;
+            searched_from -= block.len() as u64;
+            newline = last_newline(&block);
+            earlier.push(block);
         };
+        if !earlier.is_empty() {
+            self.extend_back(searched_from, &earlier, end);
+        }
         if line_start < floor {
             return Ok(None);
         }
@@ -961,15 +975,9 @@ impl Journal {
         Ok(Some((line_start, self.cache[from..to].to_vec())))
     }
 
-    /// Read the block before the cached bytes into the cache, ahead of them, keeping the
-    /// cached bytes before `keep_until`. A backward walk that meets a line begun before
-    /// the cache so finds its start without reading its end again, and the next step back
-    /// finds the line before it already cached: the walk reads each byte once.
-    fn extend_back(&mut self, file: &mut File, keep_until: u64) -> Result<(), Error> {
-        let to = self.cache_start;
+    /// The block of the file that ends at `to`, read past the cache.
+    fn read_block_before(&mut self, file: &mut File, to: u64) -> Result<Vec<u8>, Error> {
         let from = to.saturating_sub(BLOCK_BYTES as u64);
-        let cached_end = self.cache_start + self.cache.len() as u64;
-        let kept = (keep_until.min(cached_end) - to) as usize;
         let mut block = vec![0; (to - from) as usize];
         file.seek(SeekFrom::Start(from))?;
         file.read_exact(&mut block)
@@ -978,10 +986,29 @@ impl Journal {
         {
             self.bytes_read += block.len() as u64;
         }
-        block.extend_from_slice(&self.cache[..kept]);
-        self.cache = block;
+        Ok(block)
+    }
+
+    /// Put the blocks before the cached bytes, `earlier` (newest first, the oldest starting
+    /// at `from`), into the cache, ahead of them, keeping the cached bytes before
+    /// `keep_until`. A backward walk that meets a line begun before the cache so finds its
+    /// start without reading its end again, and the next step back finds the line before it
+    /// already cached: the walk reads each byte once.
+    fn extend_back(&mut self, from: u64, earlier: &[Vec<u8>], keep_until: u64) {
+        let cached_end = self.cache_start + self.cache.len() as u64;
+        let end = keep_until.min(cached_end);
+        let kept = (end - self.cache_start) as usize;
+        let mut cache = Vec::with_capacity((end - from) as usize);
+        for block in earlier.iter().rev() {
+            cache.extend_from_slice(block);
+        }
+        cache.extend_from_slice(&self.cache[..kept]);
+        #[cfg(test)]
+        {
+            self.bytes_joined += cache.len() as u64;
+        }
+        self.cache = cache;
         self.cache_start = from;
-        Ok(())
     }
 
     /// Cached bytes from `at` onward: the cache when it covers `at`, else a block read
