@@ -2309,6 +2309,56 @@ async fn a_steady_records_pass_only_reads_digests_for_rows_under_review() {
     assert_eq!(index.byte_total_scans.load(Ordering::Relaxed), 0);
 }
 
+/// A first fill compares the rows it sent once, not on each of its passes. It does so before
+/// the stream is covered, also when that happens early because the window is full.
+#[tokio::test]
+async fn a_first_fill_compares_the_rows_it_sent_once_before_it_is_covered() {
+    use std::sync::atomic::Ordering;
+
+    const ROWS: i64 = 256;
+    let session = "record-fill-work";
+    let whole = Pacing::default().first_fill_window;
+    for first_fill_window in [whole, 64 * 1024] {
+        let (rig, db) = record_rig_with(StandInDoor::new(), session);
+        let rest = "x".repeat(1000);
+        let message = |text: &str| format!(r#"{{"time":{{"created":1}},"text":"{text}{rest}"}}"#);
+        for seq in 1..=ROWS {
+            db.put(&format!("msg_{seq}"), "user", seq, seq, &message("first"));
+        }
+        let paced = Pacing {
+            pass_budget: 16 * 1024,
+            first_fill_window,
+            ..pacing()
+        };
+        let mut driver = rig.driver(paced, false);
+        driver.round().await;
+        driver.round().await;
+        let begun = rig.stored(session);
+        assert!(begun.end > 0 && !begun.covered);
+        db.put("msg_1", "user", 1, 1000, &message("edited"));
+        db.0.execute("DELETE FROM session_message WHERE id = 'msg_2'", [])
+            .unwrap();
+        let mut edit_held = false;
+        let mut rounds = 0;
+        while !rig.stored(session).covered {
+            assert!(rounds < 64, "the fill was never covered");
+            // The round that ends the cover sends more, so look at the stream before it.
+            edit_held = rig.replay(session).records[0] == db.expected()[0];
+            driver.round().await;
+            rounds += 1;
+        }
+        assert!(edit_held, "the stream was covered without the edit");
+        if first_fill_window == whole {
+            assert!(rig.replay(session).records == db.expected());
+            let reads = driver.cursors().digest_rows_read.load(Ordering::Relaxed);
+            assert!(
+                reads <= 2 * ROWS as usize,
+                "filling {ROWS} rows compared {reads} of them"
+            );
+        }
+    }
+}
+
 /// An OpenCode 2 server that takes imports into the rig's database.
 struct Server {
     database: std::path::PathBuf,

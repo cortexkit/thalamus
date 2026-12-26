@@ -91,7 +91,8 @@ struct Stream {
     dirty: bool,
     /// Compare the session's record ids with the stream's on the next caught-up pass.
     removals: bool,
-    /// Look at every streamed record for edits, or the whole file prefix for changes.
+    /// Look at every streamed record for edits, or the whole file prefix for changes, before
+    /// the stream is caught up.
     full_scan: bool,
     /// Look at the ended run's records for edits.
     run_ended: bool,
@@ -1357,7 +1358,7 @@ impl Task {
             // Taken before the read, so a write during it is found by the next sweep.
             stream.stamp = Some(stamp(file));
         }
-        let produced = match self.derive(key, &cursor).await {
+        let produced = match self.derive(key, &cursor, room).await {
             Ok(produced) => produced,
             Err(SourceError::Busy(why)) => {
                 tracing::debug!(target: "agent_streams", session = %key, why, "harness data busy");
@@ -1501,10 +1502,12 @@ impl Task {
         }
     }
 
-    /// Derive the frames past the cursor's position, off this task's thread.
-    async fn derive(&self, key: &str, cursor: &Cursor) -> Result<Produced, SourceError> {
+    /// Derive the frames past the cursor's position, off this task's thread. A stream that
+    /// isn't covered is covered once it fills its `room`.
+    async fn derive(&self, key: &str, cursor: &Cursor, room: u64) -> Result<Produced, SourceError> {
         let stream = &self.streams[key];
         let budget = self.pacing.pass_budget;
+        let cover_at = if cursor.covered { u64::MAX } else { room };
         match stream.head.source.clone() {
             Source::File { path } => {
                 if cursor.partial.is_some() && stream.pending.is_some() {
@@ -1523,6 +1526,7 @@ impl Task {
                         path: &path,
                         position: &position,
                         full_check,
+                        cover_at,
                         missing_file,
                         budget,
                         partial: partial.as_ref(),
@@ -1545,7 +1549,13 @@ impl Task {
                 let cursors = self.cursors.clone();
                 let session_ref = key.to_owned();
                 let position = cursor.position.clone();
+                let partial = cursor.partial.clone();
+                let filling =
+                    stream.full_scan && (!cursor.covered || self.first_fill_pending(cursor));
                 let edits = match (stream.full_scan, stream.compared) {
+                    // No pass of this fill has compared yet, so the comparison leaves out no
+                    // row, however old its last edit is.
+                    (true, None) if filling => Edits::All { since: i64::MIN },
                     (true, last) => Edits::All {
                         // The module hasn't compared this session since it started. Before the
                         // restart it compared all rows at least once in this time, so older
@@ -1578,6 +1588,9 @@ impl Task {
                         message_bytes,
                         info: &info,
                         edits,
+                        filling,
+                        cover_at,
+                        partial: partial.as_ref(),
                         check_removals: removals,
                         budget,
                         snapshot_ratio: ratio,

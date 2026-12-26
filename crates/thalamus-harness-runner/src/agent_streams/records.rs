@@ -6,7 +6,7 @@
 //! without an HTTP read. Each `record_put` payload is that object with `data`'s text
 //! spliced in byte for byte. The session's own record (`session_info`) is the public
 //! `Session.Info`, read over the API by the caller and passed in.
-use super::cursor::{Cursors, IdChanges, Position, Put};
+use super::cursor::{Cursors, IdChanges, Partial, Position, Put};
 use super::frame::Kind;
 use super::sources::{Out, Produced, SourceError};
 use rusqlite::OptionalExtension as _;
@@ -77,6 +77,14 @@ pub(crate) struct Input<'a> {
     /// The session's public info as the server serves it now, encoded.
     pub info: &'a [u8],
     pub edits: Edits,
+    /// The stream is in its first fill: `edits` waits for the pass that catches up. Each
+    /// pass before it would read everything the earlier ones sent, and the last comparison
+    /// finds the same edits.
+    pub filling: bool,
+    /// Once a pass sends this many bytes, the stream may be covered before it is caught up.
+    /// Such a pass of a first fill compares too.
+    pub cover_at: u64,
+    pub partial: Option<&'a Partial>,
     /// Compare the session's ids with the stream's and send a removal.
     pub check_removals: bool,
     pub budget: u64,
@@ -146,11 +154,46 @@ pub fn copied_rows(database: &Path, session: &str) -> Result<(u64, u64), String>
         .map_err(|error| error.to_string())
 }
 
-/// The frames a pass sends, in order: the session info when it changed, then each edited
-/// or new finished message (its blobs first), then any removals. When the bytes since the
-/// last snapshot exceed `snapshot_ratio` times the estimated snapshot size, try to send a
-/// single `record_snapshot` instead.
+/// The frames a pass sends. A pass amid a first fill sends new messages only.
 pub(crate) fn produce(input: Input<'_>) -> Result<Produced, SourceError> {
+    // With no message held there is nothing to compare, and `pass` finds that out at once.
+    if input.filling && matches!(input.position, Position::Records { count: 1.., .. }) {
+        let mut produced = pass(&input, false)?;
+        let first = produced.frames.first();
+        let sent: u64 = produced
+            .frames
+            .iter()
+            .map(|frame| (super::frame::HEADER_LEN + frame.payload.len()) as u64)
+            .sum();
+        match input.partial {
+            // The rest of a frame that is half sent goes first, whichever pass made it.
+            Some(partial)
+                if first.is_some_and(|frame| {
+                    let bytes = super::frame::encode(frame.kind, &frame.payload);
+                    super::writer::same_frame(&bytes, partial)
+                }) =>
+            {
+                produced.caught_up = false;
+                return Ok(produced);
+            }
+            // A snapshot holds every message as it is now.
+            None if first.is_some_and(|frame| frame.snapshot)
+                || (!produced.caught_up && sent < input.cover_at) =>
+            {
+                return Ok(produced)
+            }
+            _ => {}
+        }
+    }
+    pass(&input, true)
+}
+
+/// The frames of one pass, in order: the session info when it changed, then with
+/// `check_held` each edited message, then the new finished ones (a message's blobs before
+/// it), then with `check_held` any removals. When the bytes since the last snapshot exceed
+/// `snapshot_ratio` times the estimated snapshot size, try to send a single
+/// `record_snapshot` instead.
+fn pass(input: &Input<'_>, check_held: bool) -> Result<Produced, SourceError> {
     let Position::Records {
         seq,
         count,
@@ -176,7 +219,7 @@ pub(crate) fn produce(input: Input<'_>) -> Result<Produced, SourceError> {
     if input.message_bytes > 0
         && since_snapshot > input.snapshot_ratio.saturating_mul(snapshot_size)
     {
-        return snapshot(&reader, &input, &info_digest);
+        return snapshot(&reader, input, &info_digest);
     }
     let mut frames = Vec::new();
     let mut after = input.position.clone();
@@ -199,12 +242,12 @@ pub(crate) fn produce(input: Input<'_>) -> Result<Produced, SourceError> {
         });
     }
     let (mut look_after, since) = reader
-        .read(|conn| Ok(input.edits.bounds(conn, &input, seq)?))
+        .read(|conn| Ok(input.edits.bounds(conn, input, seq)?))
         .map_err(busy)?;
     let mut used = 0u64;
     let mut caught_up = true;
     // First the rows the stream holds that may have been edited since, then the new ones.
-    let mut checking = true;
+    let mut checking = check_held;
     let mut through = seq;
     'pages: loop {
         let page = reader
@@ -316,7 +359,7 @@ pub(crate) fn produce(input: Input<'_>) -> Result<Produced, SourceError> {
             });
         }
     }
-    if input.check_removals && caught_up {
+    if check_held && input.check_removals && caught_up {
         let current = ids(&reader, input.native).map_err(busy)?;
         let gone: Vec<String> = input
             .cursors
