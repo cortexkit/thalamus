@@ -1,0 +1,56 @@
+name: A few tests
+
+# Not for main.
+on:
+  push:
+    branches: ['oldpi-*']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  few:
+    name: ${{ matrix.what }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { what: 'Old Pi chat', ref: '${{ github.sha }}', times: 1, tests: 'test(real_pi_old_magic_context_chat)' }
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false, ref: '${{ matrix.ref }}' }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - name: Programs
+        run: |
+          set -eux
+          curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ~/.cargo/bin
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          H=$RUNNER_TEMP/hosts; mkdir -p $H
+          E() { echo "$1=$2" >> $GITHUB_ENV; }
+          (cd pi-extension/thalamus && npm ci --ignore-scripts --no-audit --no-fund)
+          E OLD_PI_LISTS $RUNNER_TEMP/lists
+          E PI_BIN $PWD/pi-extension/thalamus/node_modules/.bin/pi
+          E THALAMUS_TEST_HOLDER_IMAGE $PWD/target/debug/ck-thalamus-harness
+      - name: Build
+        run: |
+          cargo build --locked -p thalamus-harness-module --features test-support --bin ck-thalamus-harness
+          cargo test --locked -p thalamus-harness-module --features test-support --lib --no-run
+      - name: Tests
+        run: |
+          for n in $(seq ${{ matrix.times }}); do
+            cargo nextest run --locked -p thalamus-harness-module --features test-support --lib --run-ignored ignored-only --no-fail-fast --test-threads 2 -E '${{ matrix.tests }}' --final-status-level all --status-level none --failure-output final --success-output final 2>&1 | cut -c1-6000 || bad=1
+          done
+          exit ${bad:-0}
+        shell: bash -o pipefail {0}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: old-pi-lists
+          path: ${{ runner.temp }}/lists
