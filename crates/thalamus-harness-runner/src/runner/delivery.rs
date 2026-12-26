@@ -79,6 +79,9 @@ impl Runner {
         session: &SessionRecord,
         send: &SendRecord,
     ) -> Result<bool, Error> {
+        if self.stops_everything(session_ref) {
+            return Ok(false);
+        }
         // The fence is for held-host recovery. Hosts without a holder keep their
         // existing paths; Claude Code already hands its starts over one at a time.
         if !self

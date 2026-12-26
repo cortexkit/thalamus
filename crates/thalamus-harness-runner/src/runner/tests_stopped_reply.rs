@@ -8,6 +8,7 @@ use crate::runner::store::entries::{EntryInput, SourceCheckpoint};
 use crate::runner::store::tool_call_records::{CallState, ToolCallRecord};
 use crate::runner::store::truncate::{CutOutcome, LineCut};
 use crate::runner::tests::send;
+use crate::runner::window_ingest::{PartOfRead, ReadSoFar, Then};
 use crate::session_events::{Publisher, STEP_FINISHED};
 use std::sync::Arc;
 
@@ -134,7 +135,16 @@ impl Rig {
         let mark = self.f.runner.dispatch_mark();
         self.f
             .runner
-            .batch_before_stopped_reply(&self.key, batch, mark, None)
+            .batch_of_read(
+                &self.key,
+                batch,
+                mark,
+                PartOfRead {
+                    order: None,
+                    so_far: &ReadSoFar::default(),
+                    then: Then::MoreOfTheTurn,
+                },
+            )
             .await
             .unwrap();
     }

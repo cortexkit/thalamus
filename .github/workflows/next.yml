@@ -1,0 +1,43 @@
+name: The runner's tests and two recordings
+
+# Not for main.
+on:
+  push:
+    branches: ['runner-now-*']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_TERM_COLOR: never
+
+concurrency:
+  group: next-changes-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  runner:
+    name: Runner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - run: curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ~/.cargo/bin
+      - name: Build
+        run: cargo test --locked -p thalamus-harness-runner --lib --no-run
+      - name: Record
+        run: |
+          O=$PWD/target/rec/out; mkdir -p "$O"
+          THALAMUS_MODEL_UNAVAILABLE_SAMPLES="$O/thalamus-model-unavailable-v1.1" cargo test -q --locked -p thalamus-harness-runner --lib the_published_samples_are_what 2>&1 | tail -6
+          THALAMUS_RUNNER_ENTRY_SAMPLES="$O/switched-off" cargo test -q --locked -p thalamus-harness-runner --lib tests_switched_off 2>&1 | tail -12
+          tar czf target/rec/vectors.tgz -C "$O" .; find "$O" -type f
+      - uses: actions/upload-artifact@v4
+        with: { name: samples, path: target/rec/vectors.tgz }
+      - name: Tests
+        run: |
+          cargo nextest run --locked -p thalamus-harness-runner --lib --no-fail-fast --final-status-level fail --status-level none --failure-output final 2>&1 | cut -c1-2000
+        shell: bash -o pipefail {0}

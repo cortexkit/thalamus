@@ -8,7 +8,7 @@ const FINGERPRINT: &str = "5eb94746bbabfdb0835f9ea91fe36f6c";
 
 /// The stamps of a phone that proved its released app, as in Connected Devices' recorded
 /// `phone_production` bind. This module declares no `scope-federated`, so it gets no scope.
-fn phone() -> Value {
+pub(super) fn phone() -> Value {
     json!({
         "op":"route.bind", "route_channel":CHANNEL, "epoch":EPOCH,
         "principal":{"kind":"reserved", "module_id":"callosum"},

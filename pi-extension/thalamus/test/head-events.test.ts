@@ -173,6 +173,56 @@ test("controls_exceeding_one_drain_byte_budget_are_reoffered", async () => {
   r.events.close();
 });
 
+test("a reply of many pieces keeps one message object", async () => {
+  const r = rig(), started = assistant();
+  r.events.agentStart();
+  r.events.messageStart({ message: started });
+  // Pi hands over a copy of the reply with each piece.
+  for (let i = 0; i < 100; i++) update(r.events, assistant(), 0, "a");
+  update(r.events, started, 0, "b");
+  assert.equal(r.events.kept(), 1);
+  const ended = fake<AgentMessage>({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "a".repeat(100) + "b" }] });
+  r.events.messageEnd({ message: ended });
+  r.events.turnEnd({ message: ended, messageEntryId: "entry" });
+  await r.drain();
+  const words = r.frames().filter((item) => item.kind === "display");
+  assert.equal(words.map((item) => item.event.delta).join(""), "a".repeat(100) + "b");
+  assert.deepEqual(types(r.frames().filter((item) => item.kind === "control")), ["message_started", "message_finished"]);
+  assert.equal(r.frames().at(-1)!.event.mid, "entry");
+  r.events.close();
+});
+
+test("a call with very large arguments starts once, without them", async () => {
+  const r = rig(), message = assistant();
+  r.events.agentStart();
+  r.ids.set(message, "a");
+  r.events.messageStart({ message });
+  const args = { path: "a.txt", content: 'ü"'.repeat(300_000) };
+  r.events.toolStart({ toolCallId: "call-1", toolName: "write", args });
+  await r.drain();
+  const starts = r.frames().filter((item) => item.event.type === "tool_started");
+  assert.equal(starts.length, 1);
+  const { arguments: text, arguments_truncated: truncated } = starts[0]!.event;
+  assert.equal(truncated, true);
+  assert.equal(text, "");
+  assert.ok(r.posts.every((post) => !post.gap));
+  assert.equal(r.events.queue.stats().queued, 0);
+  r.events.close();
+});
+
+test("a call whose start was missed says that its arguments are missing", async () => {
+  const r = rig(), message = assistant();
+  r.events.agentStart();
+  r.ids.set(message, "a");
+  r.events.messageStart({ message });
+  r.events.toolEnd({ toolCallId: "call-1", toolName: "read", result: { content: "ok" } });
+  await r.drain();
+  const start = r.frames().find((item) => item.event.type === "tool_started")!;
+  assert.equal(start.event.arguments_truncated, true);
+  assert.equal(start.event.arguments, "");
+  r.events.close();
+});
+
 test("overflow_recovery_does_not_overtake_a_sequence_waiting_for_a_native_id", async () => {
   const r = rig({ capacity: 1 }), first = assistant(), second = assistant();
   r.events.agentStart();

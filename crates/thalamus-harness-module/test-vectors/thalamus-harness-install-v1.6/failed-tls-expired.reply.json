@@ -1,0 +1,39 @@
+{
+  "result": {
+    "harnesses": [
+      {
+        "can_install": true,
+        "connection": "tls_expired",
+        "download_bytes": 4,
+        "harness": "claude-code",
+        "reason": "artifact request failed: the server's certificate has expired or isn't valid yet",
+        "reason_code": "download_failed",
+        "received_bytes": 0,
+        "sign_ins": [
+          "oauth:anthropic"
+        ],
+        "state": "failed"
+      },
+      {
+        "can_install": true,
+        "harness": "antigravity",
+        "sign_ins": [
+          "antigravity:google"
+        ],
+        "state": "not_installed"
+      },
+      {
+        "can_install": false,
+        "harness": "opencode",
+        "sign_ins": [],
+        "state": "not_installed"
+      },
+      {
+        "can_install": false,
+        "harness": "pi",
+        "sign_ins": [],
+        "state": "not_installed"
+      }
+    ]
+  }
+}
