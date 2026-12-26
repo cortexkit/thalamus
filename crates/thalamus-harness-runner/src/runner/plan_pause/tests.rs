@@ -235,6 +235,32 @@ impl Rig {
 }
 
 #[tokio::test]
+async fn sends_queue_behind_the_same_account_paused_run_with_or_without_opt_in() {
+    for opt_in in [false, true] {
+        let rig = Rig::new(true).await;
+        rig.f.runner.set_plan_waits(true);
+        rig.says(json!({"blocked":true,"resets_at_ms":RESET}));
+        rig.fail("failure", Some(RESET)).await;
+        let before = rig.status().await;
+        assert_eq!(before["state"], "paused");
+        let mut send = json!({"send_id":"after", "prompt":"after"});
+        if opt_in {
+            send["wait_for_account"] = json!(true);
+        }
+        let reply = rig.call("session.send", send).await;
+        assert_eq!(reply["state"], "pending");
+        rig.f.handover_finished(&rig.session).await;
+        rig.f.observe(&rig.session).await;
+        assert_eq!(rig.status().await, before);
+        assert_eq!(rig.offers(), 0);
+        let native = rig.f.host.only();
+        let hosts = rig.f.host.sessions.lock().unwrap();
+        assert!(hosts[&native].rows.iter().all(|row| row["text"] != "after"));
+        assert!(hosts[&native].inbox.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn plan_pause_follows_a_new_reset_then_uses_prior_proof_to_resume_early() {
     let rig = Rig::new(true).await;
     rig.says(json!({"blocked":true,"resets_at_ms":RESET}));

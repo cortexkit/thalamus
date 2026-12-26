@@ -82,6 +82,18 @@ impl Runner {
         if self.stops_everything(session_ref) {
             return Ok(false);
         }
+        // A plan-paused run still owns its turn even if the host looks idle. Don't check or
+        // offer the next prompt until that run resumes and ends.
+        if self.takes_plan_pauses()
+            && self.store.snapshot(session_ref, |tx| {
+                Ok(tx
+                    .live_runs_on::<super::read::RunMeta>(&session.lineage)?
+                    .iter()
+                    .any(|run| run.plan_pause().is_some()))
+            })?
+        {
+            return Ok(false);
+        }
         // The fence is for held-host recovery. Hosts without a holder keep their
         // existing paths; Claude Code already hands its starts over one at a time.
         if !self
