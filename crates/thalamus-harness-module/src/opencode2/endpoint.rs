@@ -19,6 +19,9 @@
 //!   auth plugin's reports (turn notes and cache touches go to the runner).
 //! - `/oc2/step/rendered`: how long a model request's render took, logged once per
 //!   request.
+mod kept_texts;
+
+use self::kept_texts::{same_message, KeptTexts};
 use super::Opencode2Host;
 use crate::bridge::shim_v4::{self, Transport};
 use crate::runner::request_rides::RidePlan;
@@ -98,34 +101,6 @@ struct Planned {
 
 fn plan_of(planned: &Option<Planned>) -> Option<&crate::neutral::plan::HostPlan> {
     planned.as_ref().map(|planned| &planned.plan)
-}
-
-/// The JSON text OpenCode wrote for each row one session keeps below compaction marker
-/// `marker`, by message id.
-#[derive(Default)]
-struct KeptTexts {
-    marker: String,
-    texts: std::collections::HashMap<String, String>,
-}
-
-impl KeptTexts {
-    /// For each of `rows`, its kept text while that text still decodes to the row, and
-    /// `None` for a row to read afresh: one not kept yet, or one OpenCode rewrote since
-    /// its text was kept. Every text is taken out; the caller keeps the current ones again.
-    fn reuse(&mut self, rows: &[Value]) -> Vec<Option<String>> {
-        let mut texts = std::mem::take(&mut self.texts);
-        rows.iter()
-            .map(|row| {
-                let text = texts.remove(row["id"].as_str()?)?;
-                decodes_to(&text, row).then_some(text)
-            })
-            .collect()
-    }
-}
-
-/// Whether JSON `text` decodes to `row`.
-fn decodes_to(text: &str, row: &Value) -> bool {
-    serde_json::from_str::<Value>(text).is_ok_and(|decoded| decoded == *row)
 }
 
 /// How many rows' texts the endpoint read from the server, by OpenCode session id, for
@@ -686,8 +661,13 @@ impl Endpoint {
             )
             && self.fork_child(&session)
         {
-            self.runner.take_billing_report(&session, &value["report"]);
-            return (StatusCode::OK, json!({}));
+            return match self
+                .runner
+                .take_billing_report_for_run(&session, &value["report"], None)
+            {
+                Ok(_) => (StatusCode::OK, json!({})),
+                Err(error) => (StatusCode::SERVICE_UNAVAILABLE, json!({"error": error})),
+            };
         }
         // A fork's child session asking its question now: answered for the fork
         // (`runner::fork`), never as a hosted session.
@@ -739,7 +719,7 @@ impl Endpoint {
                     );
                 }
             }
-            // Not a session the module hosts: the plugin leaves it alone.
+            // Not a session the module hosts: the plugin refuses its request.
             return (StatusCode::OK, json!({"managed": false}));
         };
         if self.runner.pending_native_stop(&reference).unwrap_or(true) {
@@ -847,6 +827,10 @@ impl Endpoint {
             );
         }
         if let Err(reason) = &result {
+            if path == ROUTING {
+                // A billing report that reached neither store must not get a success reply.
+                return (StatusCode::SERVICE_UNAVAILABLE, json!({"error": reason}));
+            }
             tracing::warn!(target: "opencode2", %session, %path, %reason, "OpenCode 2 plugin request refused");
         }
         #[cfg(test)]
@@ -877,20 +861,24 @@ impl Endpoint {
     }
 
     fn owns_reference(&self, reference: &str) -> bool {
-        !self.host.uses_split_endpoints()
-            || self
-                .runner
-                .session(reference)
-                .ok()
-                .flatten()
-                .is_some_and(|s| self.host.owns_content(s.content.as_ref()))
+        self.reads_reference(reference).unwrap_or(false)
+    }
+
+    /// [`Self::owns_reference`], telling a session of the other server from one whose record
+    /// couldn't be read.
+    fn reads_reference(&self, reference: &str) -> Result<bool, crate::Error> {
+        if !self.host.uses_split_endpoints() {
+            return Ok(true);
+        }
+        let session = self.runner.session(reference).map_err(|r| r.message)?;
+        Ok(session.is_some_and(|s| self.host.owns_content(s.content.as_ref())))
     }
 
     fn live_reference(&self, native: &str) -> Result<Option<String>, crate::Error> {
-        Ok(self
-            .runner
-            .live_native_session(super::HARNESS, native)?
-            .filter(|reference| self.owns_reference(reference)))
+        match self.runner.live_native_session(super::HARNESS, native)? {
+            Some(reference) if self.reads_reference(&reference)? => Ok(Some(reference)),
+            _ => Ok(None),
+        }
     }
 
     fn recovering(&self, native: &str) -> Result<bool, crate::Error> {
@@ -1652,7 +1640,7 @@ impl Endpoint {
                     .request(reference, shim_v4::PRE_USER, value)
                     .await
             }
-            ROUTING => Ok(self.runner.route_account_reply(reference, &value).await),
+            ROUTING => self.runner.try_route_account_reply(reference, &value).await,
             // The host is writing a compaction marker: its text and checkpoint, when the
             // runner asked for one; otherwise an empty answer, and the plugin refuses it.
             // The marker the runner's record says it asked for is noted first: a refusal
@@ -1753,7 +1741,11 @@ impl Endpoint {
                     .runner
                     .compaction_rows_below(reference, marker)
                     .await
-                    .map_err(|_| "shim_unavailable")?;
+                    .map_err(|refusal| {
+                        tracing::info!(target: "opencode2", session = reference, code = %refusal.code,
+                            reason = %refusal.message, "the rows below a compaction marker couldn't be read now; the plugin asks again");
+                        "shim_unavailable"
+                    })?;
                 let texts = self.row_texts(session, marker, &rows).await?;
                 match value.get("page") {
                     // A plugin that reads the rows in one answer.
@@ -2001,7 +1993,7 @@ impl Endpoint {
                 // OpenCode rewrote the row since the runner last read it: what it serves
                 // now is what it would build the request from without the marker, and the
                 // runner reads the rewrite at its next pass.
-                if decoded != rows[at] {
+                if !same_message(&decoded, &rows[at]) {
                     tracing::warn!(target: "opencode2", session = %native, message_id = %rows[at]["id"],
                         "a row below the compaction marker differs from the runner's copy");
                 }

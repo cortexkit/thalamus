@@ -5,6 +5,7 @@ import type {
 } from "@opencode/plugin/promise/session";
 import { isTrustRefusal } from "./catalog-trust.ts";
 import type { TrustCheck } from "./catalog-trust.ts";
+import { reportsTaken } from "./routing.ts";
 import { tierFrame, tierHandshake, tierHttp } from "./service-tier.ts";
 
 export function createSends(untrusted: TrustCheck | undefined) {
@@ -27,9 +28,11 @@ export function createSends(untrusted: TrustCheck | undefined) {
       await trusted();
       tierFrame(event);
     },
+    // OpenCode runs this for each failed attempt, before it tells anybody of the failure.
     // Trust comes back only when Model Catalog publishes a verified list, which no retry's
     // wait is long enough for.
-    retry(event: SessionRetry) {
+    async retry(event: SessionRetry) {
+      await reportsTaken(event.sessionID);
       if (isTrustRefusal(event.error.message)) event.decision = { retry: false };
     },
   };

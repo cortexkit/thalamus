@@ -748,6 +748,8 @@ async fn fork_of_retries_only_the_contract_hold_codes() {
         }}),
         json!({"code": "account_hold", "detail": {"reason": "other_hold", "until_ms": 700100}}),
         json!({"code": "account_pool_exhausted"}),
+        json!({"code": "account_hold", "detail": {"retry_after_s": 40}}),
+        json!({"code": "account_pool_exhausted", "detail": {"reset_at_ms": u64::MAX}}),
         json!({"code": "account_selection_unavailable"}),
         json!({"code": "invalid_request", "detail": {"field": "fork_of"}}),
         json!({"code": "expired_parent"}),
@@ -780,6 +782,14 @@ async fn fork_of_retries_only_the_contract_hold_codes() {
             for (key, value) in error["detail"].as_object().into_iter().flatten() {
                 assert_eq!(&detail[key], value, "{key}");
             }
+            // Holds that ended long ago, one that says how long, and a reset, which is no hold.
+            let wait = match &error["detail"] {
+                named if named.get("until_ms").is_some() => Some(0),
+                named => named["retry_after_s"].as_u64(),
+            };
+            assert_eq!(detail["retry_after_s"].as_u64(), wait, "{error}");
+            let seconds = wait.map(|seconds| seconds as f64);
+            assert_eq!(detail["retry_after_secs"].as_f64(), seconds, "{error}");
         } else {
             assert_eq!(detail, json!({"routing_code": error["code"]}));
         }

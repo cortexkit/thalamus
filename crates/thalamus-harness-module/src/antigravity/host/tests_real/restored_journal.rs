@@ -4,6 +4,7 @@ use super::*;
 use crate::agent_streams::journal::{ChatFolders, Column, Row, Stand};
 use crate::agent_streams::round_trip::{for_agent_move, Listed, StreamMove, Streaming};
 use crate::agent_streams::sources::Source;
+use crate::antigravity::backup::REQUEST;
 use crate::opencode2::runner_hosts::LiveHosts;
 
 /// A request's `contents`, `tools` and system text, as sent.
@@ -38,9 +39,10 @@ fn as_sent(folder: &Path) -> [String; 2] {
 }
 
 /// `text` without the times the agent puts beside each prompt and into its notice after a
-/// restart, which no two runs share.
+/// restart, which no two runs share. The agent writes them in the computer's own time zone:
+/// a `Z` in UTC, the distance to it elsewhere.
 fn without_time(text: &str) -> String {
-    const LENGTH: usize = "2026-01-01T00:00:00Z".len();
+    const LENGTH: usize = "2026-01-01T00:00:00".len();
     let mut text = text.to_owned();
     for time in ["The current local time is: ", "[Message] timestamp="] {
         let mut out = String::new();
@@ -48,8 +50,12 @@ fn without_time(text: &str) -> String {
         while let Some((before, after)) = rest.split_once(time) {
             out.push_str(before);
             out.push_str(time);
-            assert!(after[..LENGTH].ends_with('Z'), "{}", &after[..LENGTH]);
-            rest = &after[LENGTH..];
+            let zone = match after.as_bytes()[LENGTH] {
+                b'Z' => 1,
+                b'+' | b'-' => "+00:00".len(),
+                _ => panic!("no time zone: {}", &after[..LENGTH + 1]),
+            };
+            rest = &after[LENGTH + zone..];
         }
         text = out + rest;
     }
@@ -236,9 +242,16 @@ fn hosts(host: &Arc<AntigravityHost>) -> Arc<LiveHosts> {
     })
 }
 
-/// Every row of the chat's database, as SQL literals.
-fn dump(file: &Path) -> Vec<String> {
+/// Every row of the chat's database, as SQL literals. The data of the newest model request are
+/// given as `newest`, if that is set: the stream leaves out of them what the agent takes out at
+/// the next request ([`shortened`]).
+fn dump(file: &Path, newest: Option<&[u8]>) -> Vec<String> {
     let db = rusqlite::Connection::open(file).unwrap();
+    if let Some(newest) = newest {
+        db.execute("CREATE TEMP TABLE newest(data)", []).unwrap();
+        db.execute("INSERT INTO temp.newest VALUES (?1)", [newest])
+            .unwrap();
+    }
     let tables: Vec<String> = db
         .prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")
         .unwrap()
@@ -253,7 +266,14 @@ fn dump(file: &Path) -> Vec<String> {
             .unwrap()
             .query_map([], |row| row.get::<_, String>(0))
             .unwrap()
-            .map(|name| format!("quote(\"{}\")", name.unwrap()))
+            .map(|name| match (table.as_str(), name.unwrap()) {
+                ("gen_metadata", name) if name == "data" && newest.is_some() => {
+                    "quote(CASE WHEN idx=(SELECT max(idx) FROM gen_metadata)
+                        THEN (SELECT data FROM temp.newest) ELSE data END)"
+                        .into()
+                }
+                (_, name) => format!("quote(\"{name}\")"),
+            })
             .collect();
         let mut query = db
             .prepare(&format!(
@@ -265,6 +285,32 @@ fn dump(file: &Path) -> Vec<String> {
         all.extend(rows.map(|row| format!("{table}: {}", row.unwrap())));
     }
     all
+}
+
+/// The number and the data of the newest model request.
+fn newest_request(db: &rusqlite::Connection) -> (i64, Vec<u8>) {
+    db.query_row(
+        "SELECT idx, data FROM gen_metadata ORDER BY idx DESC LIMIT 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .unwrap()
+}
+
+/// What the stream takes of `request`, the data of the chat's newest model request.
+fn shortened(module: &Module, reference: &str, request: &[u8]) -> Vec<u8> {
+    let locator = module.runner.recorded_content_locator(reference).unwrap();
+    let source = Source::of(&locator.unwrap()).unwrap().0;
+    let row = Row {
+        key: crate::agent_streams::journal::Key::Number(0),
+        columns: vec![("data".into(), Column::Blob(request.into()))],
+    };
+    let rules = module.host.rules(&source).unwrap();
+    let short = rules.shorten("gen_metadata", &row).unwrap();
+    let Some(Column::Blob(short)) = short.get("data") else {
+        unreachable!("the row keeps its column");
+    };
+    short.clone()
 }
 
 /// Compare without printing a request, whose text would fill the log.
@@ -309,6 +355,11 @@ async fn real_antigravity_a_restored_chat_sends_the_request_it_would_have_sent()
     let mut streaming = Streaming::start(listed.clone(), hosts(&module.host));
     streaming.settle().await;
     let read = messages(&module, &binding).await;
+    let journal = history::path(&process::home(&folder), native);
+    let newest = newest_request(&rusqlite::Connection::open(&journal).unwrap());
+    let short = shortened(&module, &reference, &newest.1);
+    assert!(short.len() < newest.1.len(), "nothing was left out");
+    let decoder = module.host.decoder().await.unwrap().1;
     module.stop().await;
     let layouts: Vec<u64> = std::fs::read_dir(rig.root.join(HARNESS).join("step-layouts"))
         .unwrap()
@@ -316,8 +367,7 @@ async fn real_antigravity_a_restored_chat_sends_the_request_it_would_have_sent()
         .collect();
     eprintln!("the saved step layouts take {layouts:?} bytes");
     let saved = rig.save("before");
-    let journal = history::path(&process::home(&folder), native);
-    let before = dump(&journal);
+    let before = dump(&journal, Some(&short));
     let pictures = process::home(&folder).join(format!(
         ".gemini/antigravity-cli/brain/{native}/.system_generated/steps"
     ));
@@ -345,6 +395,20 @@ async fn real_antigravity_a_restored_chat_sends_the_request_it_would_have_sent()
     let control = planners(&rig, from);
     assert!(control[0].system.contains(CHANGED));
     assert!(!control[0].system.contains(SYSTEM));
+    // The agent itself leaves the same of that request once it has sent the next one.
+    let left: Vec<u8> = rusqlite::Connection::open(&journal)
+        .unwrap()
+        .query_row(
+            "SELECT data FROM gen_metadata WHERE idx=?1",
+            [newest.0],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let ordered = |request: &[u8]| decoder.with_ordered_maps(REQUEST, request).unwrap();
+    assert!(
+        ordered(&left) == ordered(&short),
+        "the agent left another request"
+    );
 
     rig.go_back(&saved);
     std::fs::remove_dir_all(&folder).unwrap();
@@ -353,7 +417,7 @@ async fn real_antigravity_a_restored_chat_sends_the_request_it_would_have_sent()
     streaming
         .restore_with(&reference, None, Some(module.host.clone()))
         .await;
-    assert_eq!(dump(&journal), before);
+    assert_eq!(dump(&journal, None), before);
     assert_eq!(find(), shown);
     for file in shown {
         assert_eq!(std::fs::read(file).unwrap(), picture(300));
@@ -382,10 +446,12 @@ async fn moves(mut from: Rig, to: Rig) {
     else {
         panic!("the chat has no step journal");
     };
+    let journal = history::path(&process::home(&folder), native);
+    let newest = newest_request(&rusqlite::Connection::open(&journal).unwrap());
+    let short = shortened(&module, &reference, &newest.1);
     module.stop().await;
     let saved = from.save("before-the-move");
-    let journal = history::path(&process::home(&folder), native);
-    let before = dump(&journal);
+    let before = dump(&journal, Some(&short));
     let ask = "ANTIGRAVITY_TOOL_CASE what comes after the move?";
     let at = logged(&from);
     let module = from.start().await;
@@ -426,7 +492,7 @@ async fn moves(mut from: Rig, to: Rig) {
     cut.receive_step(&there.runner, "activate").await;
     let place = to.root.join(HARNESS).join(native.to_string());
     let moved = history::path(&process::home(&place), native);
-    assert_eq!(dump(&moved), before);
+    assert_eq!(dump(&moved, None), before);
 
     // Forget what this process knows of the program, as another computer never knew it.
     descriptor::forget(&sha256);
@@ -565,6 +631,98 @@ async fn real_antigravity_a_chat_of_an_older_release_moves_to_a_newer_one() {
     moves(older, newer).await;
 }
 
+/// The computer of a chat is lost, and its store comes back on a computer whose user has
+/// another home folder and no agent installed yet. The store is older than the chat's stream.
+/// The chat waits for its folder and comes back whole in this computer's places. It goes on
+/// there once the agent is installed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, the module image and python3"]
+async fn real_antigravity_a_chat_comes_back_on_another_computer() {
+    use crate::agent_streams::round_trip::{
+        back_up_store, backed_up, comes_back_on_another_computer, whole_chat, NewComputer,
+    };
+
+    let old = Rig::new();
+    let mut new = Rig::new();
+    let there = old.binding();
+    let reference = there.session_ref().unwrap();
+    let module = old.start().await;
+    let first = json!({"send_id":"first", "prompt":"ANTIGRAVITY_TOOL_CASE", "plan":plan(),
+        "model":{"provider":"google","model":AGENT_MODEL}, "retention_policy":backed_up()});
+    let run = module.start_run_with(&there, first).await;
+    let ended = settle(&module.runner, &there, &run, 60).await;
+    assert_eq!(ended["state"], "completed", "{ended}");
+    let copy = new.root.join("restored");
+    back_up_store(&old.root, &copy);
+    turn(&module, &there, "tool", "ANTIGRAVITY_STREAMED_TOOL show").await;
+    turn(&module, &there, "words", "Please keep these words.").await;
+    let listed = Listed::new(&module.runner, &[&reference]);
+    let mut streaming = Streaming::start(listed, hosts(&module.host));
+    streaming.settle().await;
+    streaming.stop();
+    let said = whole_chat(&module.runner, &there).await;
+    let session = module.host.open_session(&reference).unwrap();
+    let native = session.native;
+    let journal = history::path(&process::home(&session.folder), native);
+    let newest = newest_request(&rusqlite::Connection::open(&journal).unwrap());
+    let short = shortened(&module, &reference, &newest.1);
+    let before = dump(&journal, Some(&short));
+    drop(session);
+    let record = module.runner.session(&reference).unwrap().unwrap();
+    let Some(ContentLocator::Antigravity { sha256, .. }) = &record.content else {
+        panic!("the chat has no step journal");
+    };
+    module.stop().await;
+    drop(old);
+    descriptor::forget(sha256);
+
+    (new.store, new.ledger) = crate::tests::open(&copy.join("store.db"));
+    let here = new.binding();
+    let installed = new.config.clone();
+    new.config.executable = new.root.join("not-installed");
+    let module = new.start().await;
+    let computer = NewComputer {
+        opencode2: None,
+        journals: Some(module.host.clone()),
+    };
+    comes_back_on_another_computer(
+        &module.runner,
+        &here,
+        &streaming.door,
+        &computer,
+        &record.project_root,
+    )
+    .await;
+    let place = new.root.join(HARNESS).join(native.to_string());
+    let journal = history::path(&process::home(&place), native);
+    let record = module.runner.session(&reference).unwrap().unwrap();
+    let Some(ContentLocator::Antigravity { file, .. }) = &record.content else {
+        panic!("the chat has no step journal");
+    };
+    assert_eq!(*file, journal);
+    assert_eq!(dump(&journal, None), before);
+    assert_eq!(whole_chat(&module.runner, &here).await, said);
+    assert_eq!(logged(&new), 0, "nothing was sent to the model");
+    module.stop().await;
+
+    new.config = installed;
+    let module = new.start().await;
+    module.runner.background_recovery().await;
+    assert_eq!(whole_chat(&module.runner, &here).await, said);
+    turn(&module, &here, "next", "What comes on this computer?").await;
+    module.stop().await;
+    let sent = planners(&new, 0);
+    let request = &sent.last().unwrap().contents;
+    for text in [
+        "ANTIGRAVITY_TOOL_CASE",
+        "ANTIGRAVITY_STREAMED_TOOL show",
+        "Please keep these words.",
+        "What comes on this computer?",
+    ] {
+        assert!(request.contains(text), "{text}: {request}");
+    }
+}
+
 /// A chat that was switched here from another harness starts with a marker instead of a plan
 /// text, and its calls name another conversation than its own. Both come from what the
 /// stream holds: restored without them the agent isn't started at all.
@@ -594,7 +752,7 @@ async fn real_antigravity_a_restored_chat_from_another_harness_keeps_its_marker_
     let program = module.host.program().await.map_err(String::from).unwrap();
     let place = module.host.root.join(id.to_string());
     let journal = history::path(&process::home(&place), id);
-    let before = dump(&journal);
+    let before = dump(&journal, None);
     let source = Source::Journal {
         file: journal.clone(),
         native: id.to_string(),
@@ -620,7 +778,7 @@ async fn real_antigravity_a_restored_chat_from_another_harness_keeps_its_marker_
     streaming
         .restore_with(REFERENCE, None, Some(module.host.clone()))
         .await;
-    assert_eq!(dump(&journal), before);
+    assert_eq!(dump(&journal, None), before);
     let mut launch: Launch = serde_json::from_value(json!({
         "project_root": "/p", "open_id": Uuid::new_v4(), "native_id": id.to_string(),
         "session_ref": REFERENCE, "model": {"provider":"google","id":AGENT_MODEL},

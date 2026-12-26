@@ -83,6 +83,23 @@ fn stored_send(f: &Fixture, send_id: &str) -> SendRecord {
         .unwrap()
 }
 
+/// The look that hands a promoted message over can be thrown away, because the session changed
+/// while the host was asked. The host is asked again at once: the running turn may be about to
+/// take its next step.
+#[tokio::test]
+async fn a_promoted_send_is_handed_over_although_the_session_changed_meanwhile() {
+    let f = fixture();
+    f.host.delivered_steers.store(true, Ordering::SeqCst);
+    running(&f).await;
+    queued(&f, "queued", "Send this now", json!({})).await;
+    // The first one is the look before the decision.
+    f.runner.throw_away_looks(2);
+    let promoted = promote(&f, "queued", "promote-1").await;
+    assert_eq!(promoted, json!({"outcome": "promoted"}));
+    assert_eq!(f.runner.throw_away_looks(0), 0);
+    assert_eq!(user_rows_saying(&f, "Send this now"), 1);
+}
+
 /// A queued send promoted during a run goes to the host as a steer of that run at once,
 /// without waiting for the turn to end, and settles as an ordinary steer of that run
 /// does. A repeat of the same request answers the first answer without acting again,

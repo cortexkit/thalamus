@@ -553,6 +553,7 @@ impl Transport for Facts {
                 return Err(TransportError::Refused {
                     code: "catalog_withdrawn".into(),
                     message: "withdrawn".into(),
+                    detail: None,
                 });
             }
             json!({"source":"models.dev", "resolved_at_ms":1, "catalog_version":1,
