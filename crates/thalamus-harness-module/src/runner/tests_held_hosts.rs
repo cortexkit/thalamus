@@ -405,6 +405,80 @@ async fn interrupt_recorded_before_restart(target_ends: bool) {
     );
 }
 
+/// Where the module stops between an interrupting send and the run it starts.
+#[derive(Clone, Copy, Debug)]
+enum Cut {
+    /// The send is recorded, and the host hasn't been told to stop.
+    BeforeTheStop,
+    /// The host stopped its turn, and doesn't have the message yet.
+    BeforeTheHandOver,
+}
+
+/// An interrupting send survives a restart on either side of its stop. The old run ends
+/// `cancelled` once, and the message is given to the host once and starts one run.
+#[tokio::test]
+async fn an_interrupting_message_starts_one_run_across_a_restart() {
+    for cut in [Cut::BeforeTheStop, Cut::BeforeTheHandOver] {
+        let mut f = held_fixture();
+        let binding = owner();
+        let reference = binding.session_ref().unwrap();
+        let first = f
+            .call(&binding, "session.send", send("long turn", "first"))
+            .await
+            .unwrap();
+        f.handover_finished(&reference).await;
+        f.observe(&reference).await;
+        assert_eq!(run_state(&f, &first["run_id"]), "active");
+
+        let (reached, at_cut) = tokio::sync::oneshot::channel();
+        let (_resume, resumed) = tokio::sync::oneshot::channel();
+        let recorded = match cut {
+            Cut::BeforeTheStop => Some(reached),
+            Cut::BeforeTheHandOver => {
+                *f.host.pause_next_delivery.lock().unwrap() = Some((reached, resumed));
+                None
+            }
+        };
+        let runner = f.runner.clone();
+        let task = tokio::spawn(crate::runner::send::SEND_RECORDED_BARRIER.scope(
+            std::cell::RefCell::new(recorded),
+            async move {
+                let mut interrupt = send("take over", "interrupt");
+                interrupt["delivery"] = json!("interrupt");
+                runner.send(&binding, interrupt).await
+            },
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), at_cut)
+            .await
+            .unwrap()
+            .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(given_to_host(&f, "take over"), 0, "{cut:?}");
+
+        for _ in 0..2 {
+            // The host keeps its session, so the module must not launch a new one.
+            *f.host.refuse.lock().unwrap() = Some(json!({"error":"resume_unsupported"}));
+            f.restart();
+            f.runner.recover().await.unwrap();
+            f.observe(&reference).await;
+            f.observe(&reference).await;
+        }
+        let next = json!(send_record(&f, "interrupt").run_id);
+        assert_eq!(run_state(&f, &first["run_id"]), "cancelled", "{cut:?}");
+        assert_eq!(run_state(&f, &next), "active", "{cut:?}");
+        assert_eq!(given_to_host(&f, "take over"), 1, "{cut:?}");
+        assert_eq!(f.host.session(|session| session.interrupts), 1, "{cut:?}");
+        let events = f.runner.store.events_after(&reference, None, 200).unwrap();
+        let told = |kind: &str, run: &Value| {
+            let of_run = |event: &Value| event["event"] == kind && &event["run_id"] == run;
+            events.iter().filter(|(_, event)| of_run(event)).count()
+        };
+        assert_eq!(told("run_ended", &first["run_id"]), 1, "{cut:?}");
+        assert_eq!(told("run_started", &next), 1, "{cut:?}");
+    }
+}
+
 #[test]
 fn recovery_reads_do_not_inline_the_send_future_into_every_dispatch() {
     let f = held_fixture();

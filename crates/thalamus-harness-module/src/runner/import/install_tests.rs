@@ -177,10 +177,10 @@ impl MoveHosts for Hosts {
     ) -> io::Result<crate::runner::host::PrivateHostPaths> {
         crate::runner_assembly::test_move_hosts().import_pi_host_paths(data, reference)
     }
-    fn import_pi_rows(&self, path: &Path, native: &str) -> Result<Vec<Value>, String> {
+    fn import_pi_rows(&self, path: &Path, native: &str) -> std::io::Result<Vec<Value>> {
         crate::runner_assembly::test_move_hosts().import_pi_rows(path, native)
     }
-    fn pi_header(&self, path: &Path) -> Option<Value> {
+    fn pi_header(&self, path: &Path) -> std::io::Result<Option<Value>> {
         crate::runner_assembly::test_move_hosts().pi_header(path)
     }
     async fn opencode_limits(
@@ -471,24 +471,17 @@ impl Rig {
         path
     }
 
-    async fn assert_served_parts(&self, request: &Install, reply: &Value, rows: Vec<Value>) {
-        use cortexkit_role_compaction::{
-            read::{Detail, ReadRequest, Select},
-            view::View,
-        };
+    /// Install an empty view of the chat that `request` imported, start the chat and return its
+    /// binding with the plan that it started with.
+    async fn start_imported(
+        &self,
+        request: &Install,
+        reply: &Value,
+        key: &str,
+    ) -> (crate::runner::Binding, Value) {
+        use cortexkit_role_compaction::view::View;
 
         let dest = self.dest(request);
-        let list: Value = serde_json::from_slice(&fs::read(dest.list()).unwrap()).unwrap();
-        let sealed: Vec<Entry> =
-            serde_json::from_slice(&fs::read(dest.entries()).unwrap()).unwrap();
-        self.f.host.sessions.lock().unwrap().insert(
-            "installed host history".into(),
-            StandInSession {
-                native: request.source.session.clone(),
-                rows,
-                ..StandInSession::default()
-            },
-        );
         self.f.host.compaction.store(true, Ordering::SeqCst);
         *self.f.host.limits.lock().unwrap() = Some((100_000, Some(10_000)));
         let mut binding = owner();
@@ -507,7 +500,7 @@ impl Rig {
         };
 
         let action = json!({"method":"import.install_view", "params":{
-            "request_key":"view", "session_id_new":binding.identity.session,
+            "request_key":key, "session_id_new":binding.identity.session,
             "view":View::seal(1, Vec::new()), "tag_checkpoint":reply["installed"]["tag_highest"],
         }});
         let action =
@@ -527,6 +520,86 @@ impl Rig {
             )
             .await
             .unwrap();
+        (binding, plan)
+    }
+
+    /// Adopt the started chat and let its owner delete it. The stand-in host leaves Pi's
+    /// journal, which a real one deletes.
+    async fn delete_imported(
+        &self,
+        request: &Install,
+        binding: &crate::runner::Binding,
+        plan: Value,
+    ) {
+        self.f
+            .call(
+                binding,
+                "session.adopt",
+                json!({"send_id":"adopt","plan":plan}),
+            )
+            .await
+            .unwrap();
+        self.f
+            .call(binding, "session.release", json!({}))
+            .await
+            .unwrap();
+        let reference = self.dest(request).reference;
+        let record = self.f.runner.session(&reference).unwrap().unwrap();
+        assert!(self
+            .f
+            .runner
+            .cleanup_complete(&reference, &record.lineage)
+            .unwrap());
+        fs::remove_file(self.pi_destination(request)).unwrap();
+    }
+
+    /// How many files below `imports/` hold `text`, and how many records say that a chat is
+    /// installed.
+    fn left_of_imports(&self, text: &str) -> (usize, i64) {
+        fn holding(folder: &Path, text: &str) -> usize {
+            fs::read_dir(folder)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .map(|path| match path.is_dir() {
+                    true => holding(&path, text),
+                    false => String::from_utf8_lossy(&fs::read(&path).unwrap())
+                        .contains(text)
+                        .into(),
+                })
+                .sum()
+        }
+        let records = self
+            .f
+            .store
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT (SELECT count(*) FROM thalamus_import_installed)
+                          + (SELECT count(*) FROM thalamus_import_range)
+                          + (SELECT count(*) FROM thalamus_import_claim)",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        (holding(&self.root().join("imports"), text), records)
+    }
+
+    async fn assert_served_parts(&self, request: &Install, reply: &Value, rows: Vec<Value>) {
+        use cortexkit_role_compaction::read::{Detail, ReadRequest, Select};
+
+        let dest = self.dest(request);
+        let list: Value = serde_json::from_slice(&fs::read(dest.list()).unwrap()).unwrap();
+        let sealed: Vec<Entry> =
+            serde_json::from_slice(&fs::read(dest.entries()).unwrap()).unwrap();
+        self.f.host.sessions.lock().unwrap().insert(
+            "installed host history".into(),
+            StandInSession {
+                native: request.source.session.clone(),
+                rows,
+                ..StandInSession::default()
+            },
+        );
+        let (mut binding, _) = self.start_imported(request, reply, "view").await;
 
         binding.principal = Some(subc_protocol::Principal::Reserved {
             module_id: "magic-context".into(),
@@ -910,6 +983,69 @@ async fn import_install_pi_preserves_bytes_and_stages_only_the_line() {
         serde_json::to_vec(&rig.serve(call()).await.unwrap()).unwrap(),
         serde_json::to_vec(&reply).unwrap()
     );
+}
+
+const PRIVATE: &str = "a sentence that goes with its chat";
+
+fn private_row() -> Value {
+    let mut row = pi_row("first", None);
+    row["message"]["content"][0]["text"] = json!(PRIVATE);
+    row
+}
+
+#[tokio::test]
+async fn import_install_pi_takes_a_deleted_chat_again_and_keeps_none_of_its_text() {
+    let mut rig = Rig::for_harness("pi");
+    rig.pi_source(&[private_row()]);
+    let first = request("pi", PI_ID, "install-first");
+    let reply = rig
+        .serve(request("pi", PI_ID, "install-first"))
+        .await
+        .unwrap();
+    let (binding, plan) = rig.start_imported(&first, &reply, "view-first").await;
+    assert!(rig.left_of_imports(PRIVATE).0 > 0);
+
+    rig.delete_imported(&first, &binding, plan).await;
+    assert_eq!(rig.left_of_imports(PRIVATE), (0, 0));
+
+    let second = request("pi", PI_ID, "install-second");
+    let again = rig
+        .serve(request("pi", PI_ID, "install-second"))
+        .await
+        .unwrap();
+    assert_eq!(
+        again["installed"]["session_ref_new"],
+        reply["installed"]["session_ref_new"]
+    );
+    rig.start_imported(&second, &again, "view-second").await;
+    let reference = rig.dest(&second).reference;
+    let record = rig.f.runner.session(&reference).unwrap().unwrap();
+    assert!(record.expired_at.is_none());
+}
+
+#[tokio::test]
+async fn import_install_pi_cleans_up_after_a_chat_whose_import_outlived_it() {
+    let mut rig = Rig::for_harness("pi");
+    rig.pi_source(&[private_row()]);
+    let first = request("pi", PI_ID, "install-first");
+    let reply = rig
+        .serve(request("pi", PI_ID, "install-first"))
+        .await
+        .unwrap();
+    let (binding, plan) = rig.start_imported(&first, &reply, "view-first").await;
+    // While the source is in use, the deletion leaves the import alone, so everything of it
+    // stays, as after a deletion by a build that knew nothing of the import.
+    let gate = Gate::take(&rig.f.runner, "pi", PI_ID).unwrap();
+    rig.delete_imported(&first, &binding, plan).await;
+    drop(gate);
+    assert!(rig.left_of_imports(PRIVATE).0 > 0);
+
+    rig.restart();
+    rig.f.runner.clean_import_preparations().await;
+    assert_eq!(rig.left_of_imports(PRIVATE), (0, 0));
+    rig.serve(request("pi", PI_ID, "install-second"))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

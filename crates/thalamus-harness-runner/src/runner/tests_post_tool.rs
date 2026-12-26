@@ -13,6 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use store::tool_call_records::CallState;
 
+mod saved_output;
+
 /// What a provider that hides secrets is there for. No twelve characters of it occur in any
 /// other text here, so half of it is found as surely as all of it.
 const SECRET: &str = "no-Q7vWz2LrT9xKc4NmB8yHd3FgJ6pRs5aUeXo1ViGwDtMhZqCnYbKf";
@@ -119,8 +121,18 @@ impl Rig {
     /// A session whose plan names `items`, with the user's grant for `rules` to replace the
     /// results of `bash`, and a provider prepared for `way`.
     async fn results(items: Vec<Value>, way: Way) -> Self {
+        Self::results_of(items, way, |_, _| {}).await
+    }
+
+    /// The same with `change` made to the plan first.
+    async fn results_of(
+        items: Vec<Value>,
+        way: Way,
+        change: impl FnOnce(&super::stand_in::Fixture, &mut Value),
+    ) -> Self {
         crate::head_tools::set_thread_wait_slice_for_test(Duration::from_millis(300));
         Self::with(items, |f, plan| {
+            change(f, plan);
             plan["user_grants"] =
                 json!([{"module": "rules", "hook": "post_tool", "tools": ["bash"]}]);
             let bash = ("aft".to_owned(), "bash".to_owned());

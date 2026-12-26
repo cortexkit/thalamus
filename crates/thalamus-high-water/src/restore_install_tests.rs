@@ -48,6 +48,9 @@ fn module(default_dir: &Path) -> Module<'static> {
         migrate: &migrate,
         check_placement: None,
         removals: None,
+        chats: None,
+        payer: None,
+        closed_history_local: &[],
     }
 }
 
@@ -512,7 +515,7 @@ fn install_moves_the_old_files_aside_keeps_the_sidecar_and_the_next_open_detects
         );
     }
     assert!(!placed.undo.join(restore_install::PLACING_FILE).exists());
-    assert!(!placed.undo.join(restore_install::INCOMING_FILE).exists());
+    assert!(!placed.undo.join("incoming").exists());
     assert_eq!(
         std::fs::read(rig.live.join(SIDECAR_FILE)).unwrap(),
         sidecar,
@@ -692,7 +695,7 @@ fn a_restored_folder_is_never_in_place_without_its_store() {
     let rig = rig();
     let from = closed_history(&rig);
     let before = snapshot(&rig.live);
-    let refusal = install_with_tree(&rig, &from, Fault::FailAfterTree).unwrap_err();
+    let refusal = install_with_tree(&rig, &from, Fault::FailBeforeStore).unwrap_err();
     assert!(
         matches!(
             refusal,
@@ -712,7 +715,7 @@ fn a_restored_folder_is_never_in_place_without_its_store() {
             std::fs::remove_dir_all(rig.live.join(restore_install::CLOSED_HISTORY)).unwrap();
         }
         let before = snapshot(&rig.live);
-        install_with_tree(&rig, &from, Fault::CrashAfterTree).unwrap_err();
+        install_with_tree(&rig, &from, Fault::CrashBeforeStore).unwrap_err();
         assert!(rig.live.join("closed-history/heads/one/head").exists());
         assert!(!rig.live.join("store.db").exists());
         restore_install::install_with_marker(
@@ -1165,3 +1168,6 @@ fn a_live_journal_naming_another_owner_is_refused_by_name() {
     let refusal = refused_by(&journaled_module(&rig.live), &rig, &request(&rig));
     assert_eq!(refusal.code(), "removals-owner-mismatch", "{refusal:?}");
 }
+
+#[path = "restore_install/backup_tests.rs"]
+mod backup;

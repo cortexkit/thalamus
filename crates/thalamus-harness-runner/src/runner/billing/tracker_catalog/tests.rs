@@ -59,6 +59,7 @@ async fn tracker_retention_catalog_follows_changes_without_polling_and_fails_clo
         .unwrap();
         let mut generation = 1;
         let mut modules = json!([]);
+        let mut complete = json!(true);
         let mut watch_corr = None;
         loop {
             let (request, request_body): (_, Value) = tokio::select! {
@@ -70,7 +71,8 @@ async fn tracker_retention_catalog_follows_changes_without_polling_and_fails_clo
                 }
                 Some(next) = changes.recv() => {
                     generation += 1;
-                    modules = next;
+                    modules = next["modules"].clone();
+                    complete = next["complete"].clone();
                     let push = Frame::build(FrameType::StreamData, Flags(0), 0, 0, watch_corr.unwrap(),
                         json!({"op":"catalog.watch", "generation":generation}).to_string().into_bytes()).unwrap();
                     write_frame(&mut peer, &push).await.unwrap();
@@ -93,7 +95,8 @@ async fn tracker_retention_catalog_follows_changes_without_polling_and_fails_clo
                     observed.fetch_add(1, Ordering::SeqCst);
                     (
                         FrameType::Response,
-                        json!({"op":"catalog.list", "generation":generation, "subc_ops":[], "modules":modules}),
+                        json!({"op":"catalog.list", "generation":generation, "subc_ops":[],
+                            "modules":modules, "catalog_complete":complete}),
                     )
                 }
                 other => panic!("unexpected catalog request {other}"),
@@ -130,16 +133,28 @@ async fn tracker_retention_catalog_follows_changes_without_polling_and_fails_clo
     assert_eq!(reads.load(Ordering::SeqCst), 1);
 
     change
-        .send(json!([{
+        .send(json!({"complete": true, "modules": [{
             "module_id":"astrocyte", "state":"stopped", "roles":[], "control_ops":[],
             "capabilities":{"provides":[],"requires":[],"must_never_reach":[]}
-        }]))
+        }]}))
         .await
         .unwrap();
     expect(Installed).await;
-    change.send(json!([])).await.unwrap();
-    expect(Absent).await;
-    change.send(json!("an unreadable catalog")).await.unwrap();
+    // The daemon is still adding modules, or is an older one that can't tell.
+    for complete in [json!(false), Value::Null] {
+        let none = json!({"complete": complete, "modules": []});
+        change.send(none).await.unwrap();
+        expect(Unknown).await;
+        change
+            .send(json!({"complete": true, "modules": []}))
+            .await
+            .unwrap();
+        expect(Absent).await;
+    }
+    change
+        .send(json!({"modules": "an unreadable catalog"}))
+        .await
+        .unwrap();
     expect(Unknown).await;
     daemon.abort();
     let _ = daemon.await;

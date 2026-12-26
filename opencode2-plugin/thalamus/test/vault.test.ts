@@ -48,6 +48,7 @@ test("a receipt is the vault's, field for field, and only the relay's fields are
       accountId: "00000000-0000-4000-8000-000000000000",
       email: "consumer@example.invalid",
       orgName: "Example Org",
+      auth: undefined, hosts: undefined, invalidKey: undefined, baseUrl: undefined, headers: undefined,
     });
     assert.deepEqual(relay.hellos, [{ token: TOKEN, plugin: "anthropic-auth" }]);
     assert.deepEqual(relay.requests, [{ id: 1, op: "credential.get_scoped", params: { credential_id: "oauth:anthropic", min_ttl_ms: 300000 } }]);

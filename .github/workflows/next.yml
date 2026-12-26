@@ -1,0 +1,69 @@
+name: The conformance kit
+# Not for main.
+on:
+  push:
+    branches: ['kit-*']
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+jobs:
+  kit:
+    name: ${{ matrix.host }} ${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [opencode2, claude-code, pi]
+        shard: [1, 2, 3, 4]
+    defaults:
+      run:
+        working-directory: thalamus
+        shell: bash -o pipefail {0}
+    steps:
+      - uses: actions/checkout@v5
+        with: { path: thalamus, persist-credentials: false }
+      - uses: actions/checkout@v5
+        with: { repository: cortexkit/subconscious, ref: 3ac7d34727c8ecb3a665d8b923a2c8b8dbbadf4b, path: subconscious, persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - run: mkdir -p "$HOME/.local/share" && chmod go-w "$HOME" "$HOME/.local" "$HOME/.local/share"
+      - name: The cases
+        run: |
+          M=probes/harness-llm-runner-conformance/Cargo.toml
+          cargo build --locked --manifest-path $M --example inventory
+          mkdir -p $RUNNER_TEMP/kit
+          cargo run --quiet --locked --manifest-path $M --example inventory > $RUNNER_TEMP/kit/inventory.log
+          python3 probes/harness-llm-runner-conformance/kit_shards.py split $RUNNER_TEMP/kit/inventory.log 4 $RUNNER_TEMP/kit
+          tr ',' '\n' < $RUNNER_TEMP/kit/cases-${{ matrix.shard }}.txt | wc -l
+      # The watchdog keeps 16 GiB free for other jobs on a shared build server. This machine
+      # has 16 GB in all and runs nothing else.
+      - name: A memory floor for a machine of its own
+        run: |
+          sed -i 's/^MIN_AVAILABLE_MEMORY_BYTES = 16 \* 1024\*\*3$/MIN_AVAILABLE_MEMORY_BYTES = 1 * 1024**3/' probes/linux_resource_watchdog.py
+          grep -qx 'MIN_AVAILABLE_MEMORY_BYTES = 1 \* 1024\*\*3' probes/linux_resource_watchdog.py
+          # Pi's extension is only taken from a clean checkout.
+          git -c user.name=ci -c user.email=ci@example.invalid commit -qam "A memory floor for a machine of its own" && git status --short
+      - name: A message server for the event cases
+        working-directory: ${{ runner.temp }}
+        run: |
+          V=2.12.3
+          curl -fsSL --retry 5 -o n.tgz https://github.com/nats-io/nats-server/releases/download/v$V/nats-server-v$V-linux-amd64.tar.gz
+          tar xzf n.tgz && echo "CK_NATS_SERVER_BIN=$PWD/nats-server-v$V-linux-amd64/nats-server" >> $GITHUB_ENV
+          ./nats-server-v$V-linux-amd64/nats-server --version
+      - name: Run them
+        env:
+          KIT_HOST: ${{ matrix.host }}
+          KIT_OPENCODE_VERSION: '2.6.7'
+          KIT_CASES_MAX: '1000'
+          KIT_LOADER: '1'
+        run: |
+          export KIT_SUBCONSCIOUS_SOURCE=$GITHUB_WORKSPACE/subconscious LINUX_FILTERED_EVIDENCE=$RUNNER_TEMP/kit/evidence
+          mkdir -p $LINUX_FILTERED_EVIDENCE
+          KIT_CASES=$(cat $RUNNER_TEMP/kit/cases-${{ matrix.shard }}.txt) bash probes/harness-llm-runner-conformance/filtered-kit.sh 2>&1 | cut -c1-1500
+      - name: The report
+        if: ${{ !cancelled() }}
+        run: find $RUNNER_TEMP/kit/evidence -name '*report*' -type f -exec cat {} + | cut -c1-700
