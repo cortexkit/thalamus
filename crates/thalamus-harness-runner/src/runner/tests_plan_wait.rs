@@ -39,8 +39,7 @@ impl Rig {
         first["plan"]["model"] = model("model-a");
         this.call("session.send", first).await;
         this.f.handover_finished(&this.reference).await;
-        this.f.host.answer(&this.f.host.only(), "finished");
-        this.f.observe(&this.reference).await;
+        this.answered("first").await;
         this.says(json!({"blocked":true, "retry_after_secs":900, "resets_at_ms":RESET}));
         this
     }
@@ -71,6 +70,26 @@ impl Rig {
         self.settle().await;
     }
 
+    /// The program answers `id`, and the turn ends. The stand-in writes its rows as OpenCode 2
+    /// does. The other programs' readers find no end of a turn in them, so it is stored here.
+    async fn answered(&self, id: &str) {
+        self.f.host.answer(&self.f.host.only(), "finished");
+        self.f.observe(&self.reference).await;
+        let run = self.status(id).await["run_id"].clone();
+        let store = &self.f.runner.store;
+        store
+            .write(&self.reference, |tx| {
+                let mut run = tx.run::<super::RunRecord>(run.as_str().unwrap())?.unwrap();
+                if !run.terminal() {
+                    run.state = "completed".into();
+                    run.ended_at = Some(self.f.clock.load(SeqCst));
+                    tx.put_run(&run.run_id, &run)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
     async fn settle(&self) {
         self.f.handover_finished(&self.reference).await;
         self.f.runner.sweep().await;
@@ -89,13 +108,14 @@ impl Rig {
 
     /// Which of the messages the program got, in its order.
     fn given(&self) -> Vec<&'static str> {
+        // A program that was started again has the rows of the one before.
+        let running = self.f.host.only();
         let sessions = self.f.host.sessions.lock().unwrap();
-        let rows = sessions.values().flat_map(|session| &session.rows);
+        let rows = sessions[&running].rows.iter();
         rows.filter_map(|row| {
-            let row = row.to_string();
             ["first", "second", "third"]
                 .into_iter()
-                .find(|id| row.contains(&format!("\"{id}\"")))
+                .find(|id| row["text"] == *id)
         })
         .collect()
     }
@@ -138,11 +158,11 @@ async fn a_message_waits_for_the_plans_reset_and_goes_out_by_itself() {
         assert_eq!(status["state"], "pending", "{harness} {held}");
         assert_eq!(status["send_awaits"], waits(), "{harness} {held}");
         assert_eq!(rig.asked(), ["model-a"], "{harness} {held}");
-        let head = rig.call("session.head", json!({})).await;
-        assert_ne!(
-            head["last_run_state"]["state"], "paused",
-            "{harness} {held}"
-        );
+        // The other programs' readers can't read the stand-in's rows, which the head needs.
+        if harness == OPENCODE2 {
+            let head = rig.call("session.head", json!({})).await;
+            assert_ne!(head["last_run_state"]["state"], "paused", "{held}");
+        }
 
         // It isn't looked at all the time, and a look that finds the limit changes nothing.
         rig.after(1_000).await;
@@ -228,8 +248,7 @@ async fn later_messages_keep_their_place_and_a_new_one_is_a_reason_to_look() {
         rig.says(json!({"blocked":false}));
         rig.after(LOOK).await;
         assert_eq!(rig.given(), ["first", "second"], "{harness} {held}");
-        rig.f.host.answer(&rig.f.host.only(), "finished");
-        rig.f.observe(&rig.reference).await;
+        rig.answered("second").await;
         rig.after(LOOK).await;
         assert_eq!(
             rig.given(),
