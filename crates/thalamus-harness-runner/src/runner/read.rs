@@ -859,6 +859,7 @@ pub(super) fn loop_finished(last: &Row, latest_user: Option<&str>) -> bool {
 pub struct ReadOptions {
     pub rich_ui: bool,
     pub reply_method: bool,
+    pub turn_end_word: bool,
     pub display_facts: bool,
     pub senders: bool,
     pub marks: bool,
@@ -867,6 +868,8 @@ pub struct ReadOptions {
 }
 
 type ReadReplyMethods = std::sync::Mutex<BTreeMap<String, Option<super::reply_method::Recorded>>>;
+type ReadTurnEndStamps =
+    std::sync::Mutex<BTreeMap<String, Option<super::turn_end_stamp::RunStamp>>>;
 
 /// Each tool call's stored times, in call order (llm-runner `read_display_facts`). An
 /// OpenCode tool part keeps its call's start and end in `state.time`, keyed by the
@@ -1089,6 +1092,8 @@ pub(super) struct Entry<'a> {
     pub rich_ui: Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_method: Option<super::reply_method::ReplyMethod>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_end_word: Option<super::turn_end_stamp::TurnEndStamp>,
     /// The client id a sent user message carried, as on its display row, served only
     /// when the read asks for display facts.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1728,6 +1733,7 @@ impl Runner {
                 "tool_media",
                 "include_rich_ui",
                 "include_reply_method",
+                "include_turn_end_word",
                 "include_display_facts",
             ],
         )?;
@@ -1737,6 +1743,13 @@ impl Runner {
             .map_err(Refusal::invalid)?;
         request
             .check_reply_method(&super::declared_host_groups(binding.harness()))
+            .map_err(Refusal::invalid)?;
+        request
+            .check_turn_end_word(if self.serves_turn_end_stamps() {
+                &[cortexkit_role_llm_runner::capabilities::TURN_END_STAMP][..]
+            } else {
+                &[]
+            })
             .map_err(Refusal::invalid)?;
         let tool_media_refs = request.tool_media.is_some();
         if tool_media_refs {
@@ -1803,6 +1816,7 @@ impl Runner {
                         display_facts: request.include_display_facts,
                         rich_ui: request.include_rich_ui,
                         reply_method: request.include_reply_method,
+                        turn_end_word: request.include_turn_end_word,
                         media: request.media.unwrap_or_default(),
                         tool_media: tool_media_refs,
                     },
@@ -1826,6 +1840,7 @@ impl Runner {
                         ReadOptions {
                             rich_ui: request.include_rich_ui,
                             reply_method: request.include_reply_method,
+                            turn_end_word: request.include_turn_end_word,
                             display_facts: request.include_display_facts,
                             tool_media_refs,
                             ..ReadOptions::default()
@@ -1902,6 +1917,7 @@ impl Runner {
         session_ref: &str,
         session: &SessionRecord,
         stored: &super::store::entries::Entry,
+        turn_end_word: bool,
     ) -> Result<String, Refusal> {
         self.project_page(
             session_ref,
@@ -1917,6 +1933,7 @@ impl Runner {
                 // A harness that records none answers none, except for a message that came from
                 // another one.
                 reply_method: true,
+                turn_end_word,
                 display_facts: true,
                 // These switches change session.history or the body, not the read facts.
                 senders: false,
@@ -2013,6 +2030,7 @@ impl Runner {
         );
         let stamps: std::sync::Mutex<BTreeMap<String, RunStamps>> = Default::default();
         let reply_methods = ReadReplyMethods::default();
+        let turn_end_stamps = ReadTurnEndStamps::default();
         let stamp_of = |run_id: &str,
                         ordinal: u64|
          -> Result<
@@ -2278,6 +2296,13 @@ impl Runner {
                     && super::reply_method::enabled(&session.harness)
                     && beside.role.unwrap_or(&row.role) == "assistant",
             )?;
+            let turn_end_word = self.read_turn_end_stamp(
+                session_ref,
+                stored,
+                &turn_end_stamps,
+                options.turn_end_word && beside.role.unwrap_or(&row.role) == "assistant",
+                moved.is_some(),
+            )?;
             let completed_at = options
                 .display_facts
                 .then(|| completed_at(&session.harness, &message, &row.role, &row.time))
@@ -2321,6 +2346,7 @@ impl Runner {
                 run,
                 rich_ui,
                 reply_method,
+                turn_end_word,
                 client_message_id: beside.client_message_id,
                 sender: beside.sender,
                 send_id: beside.send_id,
@@ -2433,6 +2459,7 @@ impl Runner {
                             &final_of,
                             &entry_stamp,
                             &reply_methods,
+                            &turn_end_stamps,
                             options,
                             block_orders.as_ref(),
                             moved.get(&stored.mid).and_then(|row| row.beside.as_ref()),
@@ -2899,6 +2926,41 @@ impl Runner {
         Ok(found)
     }
 
+    fn read_turn_end_stamp(
+        &self,
+        reference: &str,
+        entry: &super::store::entries::Entry,
+        stamps: &ReadTurnEndStamps,
+        requested: bool,
+        moved: bool,
+    ) -> Result<Option<super::turn_end_stamp::TurnEndStamp>, Refusal> {
+        if !requested || entry.origin != "host" || entry.role != "assistant" {
+            return Ok(None);
+        }
+        if let Some(value) = self.store.snapshot(reference, |tx| {
+            tx.imported_display::<Value>("turn_end_word", &entry.mid)
+        })? {
+            return Ok(super::turn_end_stamp::decode(value));
+        }
+        if moved {
+            return Ok(None);
+        }
+        let Some(run_id) = &entry.run_id else {
+            return Ok(None);
+        };
+        let mut stamps = stamps.lock().unwrap_or_else(|p| p.into_inner());
+        if !stamps.contains_key(run_id) {
+            let run = self
+                .store
+                .snapshot(reference, |tx| tx.run_summary(run_id))?;
+            stamps.insert(run_id.clone(), run);
+        }
+        Ok(stamps[run_id]
+            .as_ref()
+            .and_then(|run| run.at(entry.ordinal))
+            .cloned())
+    }
+
     /// The facts a read serves beside the entry at `ordinal` (message `mid`, of `role`,
     /// written by run `run_id`), never inside it, as `options` asks. These come from the
     /// stored message and runner records such as send, call dispatch and timing records, and
@@ -3284,6 +3346,7 @@ impl Runner {
         final_of: &dyn Fn(&str) -> Result<Option<u64>, Refusal>,
         entry_stamp: &EntryStamp<'_>,
         reply_methods: &ReadReplyMethods,
+        turn_end_stamps: &ReadTurnEndStamps,
         options: ReadOptions,
         block_orders: Option<&super::block_order::ReadOrders>,
         moved: Option<&store::moved_messages::Beside>,
@@ -3361,6 +3424,13 @@ impl Runner {
                 && super::reply_method::enabled(&session.harness)
                 && beside.role.unwrap_or(role) == "assistant",
         )?;
+        let turn_end_word = self.read_turn_end_stamp(
+            session_ref,
+            stored,
+            turn_end_stamps,
+            options.turn_end_word && beside.role.unwrap_or(role) == "assistant",
+            moved.is_some(),
+        )?;
         // OpenCode 2 keeps a message's time at the top level; a Pi entry's is the time Pi
         // wrote it, from its own `timestamp`. A Messages API message has none.
         let pi_time = (session.harness == "pi").then(|| {
@@ -3398,6 +3468,7 @@ impl Runner {
             run,
             rich_ui,
             reply_method,
+            turn_end_word,
             client_message_id: beside.client_message_id,
             sender: beside.sender,
             send_id: beside.send_id,
@@ -3591,6 +3662,11 @@ impl Runner {
             first_ordinal,
             session.last_activity,
         );
+        if self.serves_turn_end_stamps() {
+            if let Some(reply) = super::turn_end_stamp::plan_reply(session) {
+                meta = meta.with_plan_reply(reply);
+            }
+        }
         if let Some(policy) = session.reported_policy() {
             meta = policy.report(meta);
         }

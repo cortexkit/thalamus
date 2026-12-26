@@ -2184,6 +2184,8 @@ impl Runner {
             Some(&pending.plan_identity),
             pending.generation,
         );
+        let previous_word =
+            super::turn_end_stamp::plan_reply(&session).and_then(|reply| reply.turn_end_word);
         session.plan_identity = Some(pending.plan_identity.clone());
         session.senders = pending.senders.clone();
         session.readers = pending.readers.clone();
@@ -2276,14 +2278,18 @@ impl Runner {
             cortexkit_role_llm_runner::capabilities::RICH_UI_STAMP,
         );
         let reply_method_enabled = super::reply_method::enabled(&session.harness);
+        let word = super::turn_end_stamp::from_applied_word(pending.turn_end_word.as_ref());
+        let word_changed = self.serves_turn_end_stamps() && previous_word != word;
         // Reserve the display position without holding the display lock across the
         // store write. The next step cannot start until this apply returns.
         let order = mid_run
             .as_ref()
-            .filter(|_| rich_ui_enabled || reply_method_enabled)
+            .filter(|_| rich_ui_enabled || reply_method_enabled || word_changed)
             .map(|_| self.next_display_order(session_ref));
         let (floored, stamp_control) = self.store.write(session_ref, |tx| {
-            use cortexkit_role_llm_runner::live::{LiveEvent, ReplyMethodChanged, RichUiChanged};
+            use cortexkit_role_llm_runner::live::{
+                LiveEvent, ReplyMethodChanged, RichUiChanged, TurnEndWordChanged,
+            };
 
             let mut stamp_control = None;
             if let Some((applied, ordinal)) = &mid_run {
@@ -2308,7 +2314,17 @@ impl Runner {
                         reply_method: pending.reply_method,
                     });
                 }
-                if rich_ui_changed || method_changed {
+                let stamp_changed = run
+                    .turn_end_stamp
+                    .as_deref()
+                    .and_then(|stamp| stamp.latest())
+                    != word.as_ref();
+                if stamp_changed {
+                    run.turn_end_stamp
+                        .get_or_insert_with(Default::default)
+                        .change(*ordinal, word.clone());
+                }
+                if rich_ui_changed || method_changed || stamp_changed {
                     tx.put_run_state(&applied.run_id, &run)?;
                 }
                 if let Some(order) = order {
@@ -2320,7 +2336,16 @@ impl Runner {
                     });
                     // These controls are the first events in the batch. Fence at the
                     // last one so a page split cannot deliver words between them.
-                    for (index, event) in rich.into_iter().chain(method).enumerate() {
+                    let closing_word = word
+                        .clone()
+                        .filter(|_| word_changed)
+                        .map(|word| LiveEvent::TurnEndWordChanged(TurnEndWordChanged::new(word)));
+                    for (index, event) in rich
+                        .into_iter()
+                        .chain(method)
+                        .chain(closing_word)
+                        .enumerate()
+                    {
                         let wal_seq = tx.first_event(json!({"event": event, "_order": order}))?;
                         stamp_control = Some((wal_seq, index as u64));
                     }

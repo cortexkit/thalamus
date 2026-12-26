@@ -102,9 +102,11 @@ pub(super) fn of(
             if let Some(changed) = &changed {
                 changed_by.clone_from(&changed[mid(&rows.rows[at])]);
             }
+            let turn_end_word = facts.turn_end_word.take();
             beside[at] = Some(Beside {
                 incomplete_calls: incomplete_calls.collect(),
                 facts,
+                turn_end_word,
                 changed_by,
                 results_at: rows.shares[at]
                     .iter()

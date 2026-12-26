@@ -49,6 +49,7 @@ pub(in crate::runner) struct Members {
     pub display_facts: bool,
     pub rich_ui: bool,
     pub reply_method: bool,
+    pub turn_end_word: bool,
     pub media: MediaMode,
     /// `tool_media: "refs"`: a tool result with media keeps its parts.
     pub tool_media: bool,
@@ -577,6 +578,7 @@ pub(in crate::runner) fn served(
         name if ALWAYS.contains(&name) => true,
         "rich_ui" => members.rich_ui,
         "reply_method" => members.reply_method,
+        "turn_end_word" => members.turn_end_word,
         _ => members.display_facts,
     };
     read_row(row, asked, members.media, members.tool_media)

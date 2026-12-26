@@ -101,12 +101,15 @@ pub(super) struct MapRow<'a> {
     pub(super) merged_into: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) reply_method: Option<crate::runner::reply_method::ReplyMethod>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) turn_end_word: Option<crate::runner::turn_end_stamp::TurnEndStamp>,
 }
 
 impl MapRow<'_> {
     fn identity(
         source: &Source,
         reply_method: Option<crate::runner::reply_method::ReplyMethod>,
+        turn_end_word: Option<crate::runner::turn_end_stamp::TurnEndStamp>,
     ) -> Result<MapRow<'_>, Refusal> {
         Ok(MapRow {
             id: Some(&source.mid),
@@ -116,6 +119,7 @@ impl MapRow<'_> {
             })?,
             merged_into: None,
             reply_method,
+            turn_end_word,
         })
     }
 }
@@ -317,6 +321,7 @@ impl Runner {
             ExportFile::stage(&record.folder, &record.name()).map_err(unavailable)?;
         let source = source_identity(&head.session);
         let reply_method_enabled = crate::runner::reply_method::enabled(&head.session.harness);
+        let turn_end_stamps = self.serves_turn_end_stamps();
         let (session, tag_floor) = if head.session.harness == OPENCODE2 {
             let host = self.host_for(&head.session).map_err(unavailable)?;
             let native = if let Some(handle) = &head.session.host {
@@ -362,12 +367,25 @@ impl Runner {
                     )
                 })?;
             }
+            let mut words = BTreeMap::new();
+            if turn_end_stamps {
+                self.store.snapshot(reference, |tx| {
+                    crate::runner_snapshot::display::visit_turn_end_words(
+                        tx.tx,
+                        reference,
+                        |mid, word| {
+                            words.insert(mid.to_owned(), word.clone());
+                            Ok(())
+                        },
+                    )
+                })?;
+            }
             let session = native_projection(
                 &raw,
                 &index,
                 source,
                 self.settled_prompt(reference, &head)?,
-                &methods,
+                (&methods, &words),
                 &mut BufWriter::new(Writer(&mut export_file)),
                 &mut BufWriter::new(Writer(&mut map_file)),
             )?;
@@ -437,11 +455,17 @@ impl Runner {
                     list.messages.collect_reply_methods(tx.tx, reference)
                 })?;
             }
+            if turn_end_stamps {
+                self.store.snapshot(reference, |tx| {
+                    list.messages.collect_turn_end_words(tx.tx, reference)
+                })?;
+            }
             list.messages
                 .write_source_map(
                     BufWriter::new(Writer(&mut map_file)),
                     &source,
                     reply_method_enabled,
+                    turn_end_stamps,
                 )
                 .map_err(unavailable)?;
             (
@@ -660,12 +684,17 @@ fn exported_candidates(
     Ok(rows)
 }
 
+type SourceStamps<'a> = (
+    &'a BTreeMap<String, crate::runner::reply_method::ReplyMethod>,
+    &'a BTreeMap<String, crate::runner::turn_end_stamp::TurnEndStamp>,
+);
+
 fn native_projection(
     raw: &[u8],
     index: &[Source],
     source: Value,
     settled_prompt: Option<&str>,
-    methods: &BTreeMap<String, crate::runner::reply_method::ReplyMethod>,
+    (methods, words): SourceStamps<'_>,
     export: &mut impl Write,
     map: &mut impl Write,
 ) -> Result<String, Refusal> {
@@ -747,7 +776,13 @@ fn native_projection(
             let rows = index
                 .iter()
                 .filter(|row| matched.contains(row.mid.as_str()))
-                .map(|row| MapRow::identity(row, methods.get(&row.mid).copied()))
+                .map(|row| {
+                    MapRow::identity(
+                        row,
+                        methods.get(&row.mid).copied(),
+                        words.get(&row.mid).cloned(),
+                    )
+                })
                 .collect::<Result<_, _>>()?;
             write_native_projection(export, document, kept).map_err(unavailable)?;
             #[derive(Serialize)]
@@ -821,7 +856,7 @@ mod tests {
                 &index,
                 json!({"harness":"opencode2","session":"s"}),
                 None,
-                &BTreeMap::new(),
+                (&BTreeMap::new(), &BTreeMap::new()),
                 &mut export,
                 &mut map,
             )?;
@@ -892,7 +927,7 @@ mod tests {
             &index,
             json!({"harness":"opencode2","session":"s"}),
             None,
-            &BTreeMap::new(),
+            (&BTreeMap::new(), &BTreeMap::new()),
             &mut export,
             &mut map,
         )
@@ -931,7 +966,7 @@ mod tests {
             &index,
             json!({"harness":"opencode2","session":"s"}),
             None,
-            &BTreeMap::new(),
+            (&BTreeMap::new(), &BTreeMap::new()),
             &mut Vec::new(),
             &mut Vec::new(),
         )

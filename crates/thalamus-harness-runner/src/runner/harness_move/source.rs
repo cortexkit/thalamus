@@ -716,7 +716,10 @@ impl FromPackage {
             written_at: self.written_at,
             results_at: None,
             told: (told.is_some() || !thoughts.is_empty()).then(|| {
-                let facts = told.cloned().unwrap_or_default();
+                let mut facts = told.cloned().unwrap_or_default();
+                if entry.role != Role::Assistant {
+                    facts.turn_end_word = None;
+                }
                 let slots = slots.iter().map(|slot| match slot {
                     OriginalSlot::Part(at) => Slot::Part(entry.parts[*at].id().to_owned()),
                     OriginalSlot::Result(call) => {

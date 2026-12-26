@@ -76,6 +76,12 @@ pub(in crate::runner::harness_move) fn told(
     let refuse = |why: &str| message_refusal(source.entry.ordinal, &source.entry.mid, why);
     let wrong = || refuse("the message's facts name a part that it doesn't have");
     let mut light = without_media(source);
+    // Keep the stamp out of the sealed conversion; the move package stores it in EntryFacts.
+    let word = light
+        .facts
+        .remove("turn_end_word")
+        .and_then(crate::runner::turn_end_stamp::decode)
+        .filter(|_| source.entry.role == Role::Assistant);
     let beside = light.facts.remove(thinking::FIELD);
     let thoughts = thoughts(source, beside).ok_or_else(wrong)?;
     // A frame's own marks, the host's words before and after a person's, follow from
@@ -170,15 +176,16 @@ pub(in crate::runner::harness_move) fn told(
         facts.insert("file_names".into(), Value::Array(names));
     }
     facts.retain(|_, value| !value.as_array().is_some_and(Vec::is_empty));
-    if facts.is_empty() && thoughts.is_empty() {
+    if facts.is_empty() && thoughts.is_empty() && word.is_none() {
         return Ok(None);
     }
     // The contract's type refuses a member it doesn't know, so none is lost in silence.
-    let facts = serde_json::from_value(Value::Object(facts)).map_err(|error| {
+    let mut facts: EntryFacts = serde_json::from_value(Value::Object(facts)).map_err(|error| {
         refuse(&format!(
             "the move package can't express the message's facts: {error}"
         ))
     })?;
+    facts.turn_end_word = word;
     let calls = source
         .entry
         .parts

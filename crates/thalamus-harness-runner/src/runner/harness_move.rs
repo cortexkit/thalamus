@@ -2162,13 +2162,16 @@ impl Runner {
     /// runner reads itself. Without a border the runs of the messages go along too.
     fn collect_facts(&self, reference: &str, head: &Head, list: &MoveList) -> Result<(), Refusal> {
         let methods = super::reply_method::enabled(&head.session.harness);
+        // A rolled-back snapshot writer rejects unknown imported display kinds.
+        let turn_end_stamps = self.serves_turn_end_stamps();
         self.store
             .read(reference, |tx| match &list.detail {
                 Some(detail) => list
                     .messages
                     .collect_sends_of(tx.tx, reference, &detail.moved),
                 None => {
-                    list.messages.collect_facts(tx.tx, reference, methods)?;
+                    list.messages
+                        .collect_facts(tx.tx, reference, methods, turn_end_stamps)?;
                     list.messages
                         .collect_runs(tx.tx, reference, &head.session.lineage)
                 }

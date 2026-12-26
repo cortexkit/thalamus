@@ -124,7 +124,7 @@ pub fn snapshot_with_source(
     session_ref: &str,
     source: Option<Source>,
 ) -> Result<Vec<u8>, Error> {
-    snapshot_with_parts(tx, session_ref, source, None)
+    snapshot_with_parts(tx, session_ref, source, None, false)
 }
 
 /// [`snapshot_with_source`] of a chat that takes its list of sealed parts along.
@@ -133,6 +133,7 @@ pub(crate) fn snapshot_with_parts(
     session_ref: &str,
     source: Option<Source>,
     sealed_history: Option<SealedHistory>,
+    turn_end_stamps: bool,
 ) -> Result<Vec<u8>, Error> {
     let raw =
         session::read(tx, session_ref)?.ok_or_else(|| refuse("session_not_found", session_ref))?;
@@ -172,7 +173,8 @@ pub(crate) fn snapshot_with_parts(
             _ => {}
         }
     }
-    display::collect(tx, &mut snapshot)?;
+    display::collect(tx, &mut snapshot, turn_end_stamps)?;
+    display::remove_beside_stamps(tx, &mut snapshot)?;
     media::collect(tx, &mut snapshot)?;
     snapshot.version = validate::expected_version(&snapshot)?;
     validate::document(tx, &snapshot)?;

@@ -1615,6 +1615,7 @@ impl Runner {
                         rich_ui_steps: Vec::new(),
                         reply_method: None,
                         reply_method_steps: Vec::new(),
+                        turn_end_stamp: None,
                         route_decision_id: send.route_decision_id.clone(),
                         requested_tier: super::service_tier::starting(send, &session),
                         applied_tier: Default::default(),
@@ -2770,6 +2771,8 @@ impl Runner {
                             // starts.
                             run.rich_ui = super::rich_ui::for_start(&session);
                             run.reply_method = super::reply_method::for_start(&session);
+                            run.turn_end_stamp =
+                                super::turn_end_stamp::Recorded::for_start(&session);
                             // So is its cache policy: a refresh accepted since the send
                             // reaches this run, and none accepted from now on does.
                             run.cache = super::cache_policy::of_frozen(&session.frozen);
@@ -3822,6 +3825,7 @@ impl Runner {
                 rich_ui_steps: Vec::new(),
                 reply_method: None,
                 reply_method_steps: Vec::new(),
+                turn_end_stamp: None,
                 route_decision_id: send.route_decision_id.clone(),
                 requested_tier: super::service_tier::starting(send, &session),
                 applied_tier: Default::default(),
@@ -3997,6 +4001,7 @@ impl Runner {
                         if let Some(run) = runs.iter_mut().find(|run| run.run_id == run_id) {
                             run.rich_ui = super::rich_ui::of_frozen(&session.frozen);
                             run.reply_method = super::reply_method::for_start(&session);
+                            run.turn_end_stamp = super::turn_end_stamp::Recorded::for_start(&session);
                             *event = run.started_event();
                         }
                     }
@@ -4876,6 +4881,7 @@ pub(super) fn pending_ordered_run(
         rich_ui_steps: Vec::new(),
         reply_method: None,
         reply_method_steps: Vec::new(),
+        turn_end_stamp: None,
         route_decision_id: send.route_decision_id.clone(),
         requested_tier: super::service_tier::starting(send, session),
         applied_tier: Default::default(),

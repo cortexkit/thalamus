@@ -11,6 +11,7 @@ const FACTS: Members = Members {
     display_facts: true,
     rich_ui: true,
     reply_method: true,
+    turn_end_word: false,
     media: MediaMode::Inline,
     tool_media: false,
 };

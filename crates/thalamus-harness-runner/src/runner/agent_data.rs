@@ -280,8 +280,12 @@ impl Runner {
     ) -> Vec<u8> {
         self.store
             .snapshot(reference, |tx| {
-                Ok(crate::runner_snapshot::snapshot_with_source(
-                    tx.tx, reference, source,
+                Ok(crate::runner_snapshot::snapshot_with_parts(
+                    tx.tx,
+                    reference,
+                    source,
+                    None,
+                    self.serves_turn_end_stamps(),
                 ))
             })
             .unwrap()
@@ -855,8 +859,9 @@ impl Runner {
         let cut_owned = cut.to_owned();
         let reference_owned = reference.clone();
         let key = key.to_owned();
+        let turn_end_stamps = self.serves_turn_end_stamps();
         let (head, snapshot) = tokio::task::spawn_blocking(move || {
-            snapshot_for_export(&store, &cut_owned, &reference_owned, &key)
+            snapshot_for_export(&store, &cut_owned, &reference_owned, &key, turn_end_stamps)
         })
         .await
         .map_err(cuts::store_error)??;
@@ -885,9 +890,15 @@ impl Runner {
         let cut_owned = cut.to_owned();
         let reference_owned = reference.clone();
         let key_owned = key.to_owned();
+        let turn_end_stamps = self.serves_turn_end_stamps();
         let (snapshot, native, pi_header) = tokio::task::spawn_blocking(move || {
-            let (head, snapshot) =
-                snapshot_for_export(&store, &cut_owned, &reference_owned, &key_owned)?;
+            let (head, snapshot) = snapshot_for_export(
+                &store,
+                &cut_owned,
+                &reference_owned,
+                &key_owned,
+                turn_end_stamps,
+            )?;
             let native = cuts::NativeStamp::read(&head).map_err(cuts::store_error)?;
             let pi_header = cuts::NativeStamp::pi_header(&head).map_err(cuts::store_error)?;
             Ok::<_, ErrorBody>((snapshot, native, pi_header))
@@ -1071,6 +1082,7 @@ fn snapshot_for_export(
     cut: &str,
     reference: &Ref,
     key: &str,
+    turn_end_stamps: bool,
 ) -> Result<(Head, Vec<u8>), ErrorBody> {
     store
         .snapshot(key, |tx| {
@@ -1123,14 +1135,18 @@ fn snapshot_for_export(
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
             let moving: Vec<&str> = parts::locators(&refs).collect();
             let sealed = tx.sealed_history(&moving)?;
-            Ok(
-                crate::runner_snapshot::snapshot_with_parts(tx.tx, key, source, sealed)
-                    .map(|snapshot| (head, snapshot))
-                    .map_err(|error| match error {
-                        crate::runner_snapshot::Error::Sql(error) => cuts::store_error(error),
-                        _ => export_refusal(error.code(), error.to_string()),
-                    }),
+            Ok(crate::runner_snapshot::snapshot_with_parts(
+                tx.tx,
+                key,
+                source,
+                sealed,
+                turn_end_stamps,
             )
+            .map(|snapshot| (head, snapshot))
+            .map_err(|error| match error {
+                crate::runner_snapshot::Error::Sql(error) => cuts::store_error(error),
+                _ => export_refusal(error.code(), error.to_string()),
+            }))
         })
         .map_err(cuts::store_error)?
 }

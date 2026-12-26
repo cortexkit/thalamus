@@ -2160,6 +2160,22 @@ asks no host or provider.
   Readers following a live turn start with `last_run_reply_method` at the head's cursor
   and follow `run_started` and `reply_method_changed`. A pending plan never changes
   the method. The method is for display only and does not change model requests.
+- `turn_end_stamp` (llm-runner §9.32) is stored even before rollout. A reply
+  keeps the closing word in force when its step was sent: a string, `null` for
+  a plan with no word, or absent when there was no plan or the word is unknown.
+  The runner does not use today's plan to fill in an old reply's missing stamp.
+  With the rollout switch on, display history and `run_started` carry
+  `turn_end_word`; `session.read` carries it only with `include_turn_end_word: true`.
+  `session.head` reports `plan_reply` from the applied plan, without fetching
+  the plan or moving `history_version` or `updated_at`. Live readers start with
+  that value at the head's cursor, or with `run_started`, then follow
+  `turn_end_word_changed` at durable mid-run applies before the next step.
+  The switch is off by default and does not change `role.describe`. Readers
+  already accept stamps on incoming computer moves and harness move packages;
+  exports to other builds leave them out until the switch is on. A change of
+  harness within the same runner keeps stamps beside messages transferred after
+  a sealed border. The older move path without a border requires the switch:
+  a rolled-back source build would reject those display facts on a later move.
 - `turn_end_word` (the `turn_end_word` group, llm-runner §9.27, on all four harnesses)
   is the current plan's end-of-turn word, the fixed word its guidance tells
   the model to end a turn with when it has already answered through a tool. Apps hide a
@@ -2171,8 +2187,8 @@ asks no host or provider.
   word clears it then. A change that differs from the plan in force only in its word
   touches no surface: under every rung it applies at the next run's start, never idle or
   at a mid-run riding point, and writes no plan note and asks for no surface-change
-  ride. The word is display data: it never reaches the model, a run, a
-  stored message or a read, though it is part of the plan's identity like any member.
+  ride. The word is display data: it never reaches the model, though it is
+  part of the plan's identity like any other member.
   At admission (`plan::PlanSpec::decode_with`, before anything is fetched or written) a
   word is refused `invalid_params {field: "plan.turn_end_word"}` unless it is a string
   of 1 to 32 bytes with no leading or trailing whitespace, control character or line

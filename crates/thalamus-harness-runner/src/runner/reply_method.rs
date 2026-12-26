@@ -89,6 +89,13 @@ impl RunRecord {
         if let Some(method) = self.reply_method {
             event["reply_method"] = serde_json::json!(method);
         }
+        if let Some(word) = self
+            .turn_end_stamp
+            .as_deref()
+            .and_then(|stamp| stamp.start.as_ref())
+        {
+            event["turn_end_word"] = serde_json::json!(word);
+        }
         event
     }
 }

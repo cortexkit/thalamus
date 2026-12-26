@@ -681,6 +681,7 @@ impl Runner {
         let mut result = Vec::new();
         let tool_versions = self.tool_versions_on(&harness);
         let reply_method = super::reply_method::enabled(&harness);
+        let turn_end_stamp = self.serves_turn_end_stamps();
         let replaying = subscription.replay_through.as_ref().is_some_and(|through| {
             subscription
                 .after
@@ -717,6 +718,9 @@ impl Runner {
             if !reply_method && event["event"]["type"] == "reply_method_changed" {
                 continue;
             }
+            if !turn_end_stamp && event["event"]["type"] == "turn_end_word_changed" {
+                continue;
+            }
             if !event["event"].is_object() {
                 let legacy = event
                     .as_object_mut()
@@ -733,6 +737,14 @@ impl Runner {
                         {
                             if reply_method {
                                 started["reply_method"] = method;
+                            }
+                        }
+                        if let Some(word) = event
+                            .as_object_mut()
+                            .and_then(|e| e.remove("turn_end_word"))
+                        {
+                            if turn_end_stamp {
+                                started["turn_end_word"] = word;
                             }
                         }
                         started

@@ -103,6 +103,7 @@ pub(crate) mod reply_method;
 mod reply_model;
 mod restart;
 mod service_tier;
+pub(crate) mod turn_end_stamp;
 #[cfg(any(test, feature = "test-seams"))]
 pub use restart::{RestartOfferGate, RESTART_OFFER_GATES};
 mod tool_discovery;
@@ -242,6 +243,8 @@ mod tests_stopped_reply;
 mod tests_tag_read;
 #[cfg(test)]
 mod tests_temperature;
+#[cfg(all(test, feature = "test-support"))]
+mod tests_turn_end_stamp;
 #[cfg(test)]
 mod tests_turn_end_word;
 #[cfg(all(test, feature = "test-support"))]
@@ -2639,6 +2642,8 @@ pub struct RunRecord {
     reply_method: Option<reply_method::ReplyMethod>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     reply_method_steps: Vec<reply_method::StepStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_end_stamp: Option<Box<turn_end_stamp::Recorded>>,
     /// The caller's routing decision the run was started under (`route_decision_id`),
     /// fixed for the run: routing answers the run's account requests for that decision,
     /// and a send joining the run may not name another one.
@@ -2864,6 +2869,7 @@ pub struct Runner {
     /// Whether a send may ask for that wait. Off until the contract names the member: a runner
     /// that takes a member which it doesn't declare misleads its callers.
     plan_waits: std::sync::atomic::AtomicBool,
+    turn_end_stamps: std::sync::atomic::AtomicBool,
     session_holds: std::sync::atomic::AtomicBool,
     spend_limit_refusals: std::sync::atomic::AtomicBool,
     plan_pauses: std::sync::atomic::AtomicBool,
@@ -3340,6 +3346,7 @@ impl Runner {
             route_preflights: Mutex::new(std::collections::BTreeSet::new()),
             plan_looks: Default::default(),
             plan_waits: Default::default(),
+            turn_end_stamps: Default::default(),
             session_holds: Default::default(),
             spend_limit_refusals: Default::default(),
             plan_pauses: Default::default(),

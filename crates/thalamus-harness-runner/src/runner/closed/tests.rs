@@ -1146,6 +1146,7 @@ fn the_read_entry_shape_has_an_explicit_facts_policy() {
         run: None,
         rich_ui: None,
         reply_method: None,
+        turn_end_word: None,
         client_message_id: Some("fixture-client".into()),
         sender: Some("fixture-module".into()),
         send_id: Some("fixture-send".into()),

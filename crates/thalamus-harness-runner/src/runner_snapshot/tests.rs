@@ -152,16 +152,22 @@ fn seed(tx: &Transaction<'_>, harness: &str) -> String {
 fn the_sends_of_the_moved_messages_are_those_of_the_whole_visit() {
     let compare = |tx: &Connection, reference: &str| {
         let mut whole = BTreeMap::<String, Vec<(String, bool)>>::new();
-        display::visit_translation(tx, reference, true, |kind, id, value, replace, element| {
-            if kind == "message" {
-                let kept = whole.entry(id.to_owned()).or_default();
-                if replace {
-                    kept.clear();
+        display::visit_translation(
+            tx,
+            reference,
+            true,
+            false,
+            |kind, id, value, replace, element| {
+                if kind == "message" {
+                    let kept = whole.entry(id.to_owned()).or_default();
+                    if replace {
+                        kept.clear();
+                    }
+                    kept.push((value, element));
                 }
-                kept.push((value, element));
-            }
-            Ok(())
-        })
+                Ok(())
+            },
+        )
         .unwrap();
         let moved = |mids: &[&str]| {
             let mut found = BTreeMap::<String, Vec<(String, bool)>>::new();
@@ -290,6 +296,61 @@ fn reply_method_snapshot_carries_only_the_source_assistant_fact() {
     assert!(display::validate(&invalid).is_err());
 }
 
+#[test]
+fn turn_end_stamp_snapshot_preserves_null_and_legacy_bytes() {
+    let mut source = store();
+    let source = source.transaction().unwrap();
+    let reference = seed(&source, crate::runner::host::CLAUDE_CODE);
+    let legacy = snapshot(&source, &reference).unwrap();
+    let put = |mid, word: Value| {
+        source
+            .execute(
+                "INSERT INTO harness_runner_imported_display VALUES (?1,'turn_end_word',?2,?3)",
+                params![reference, mid, word.to_string()],
+            )
+            .unwrap();
+    };
+    put("null-word", Value::Null);
+    put("invalid-word", json!(" "));
+    source.execute(
+        "UPDATE harness_runner_moved_message SET beside=json_set(beside,'$.turn_end_word','sent') WHERE session_ref=?1 AND mid='reply'",
+        [&reference],
+    ).unwrap();
+    assert_eq!(snapshot(&source, &reference).unwrap(), legacy);
+    let bytes = snapshot_with_parts(&source, &reference, None, None, true).unwrap();
+
+    let mut receiver = store();
+    let target = receiver.transaction().unwrap();
+    apply(&target, &bytes).unwrap();
+    write_session(
+        &target,
+        &reference,
+        &json!({"harness":"claude-code","session":NATIVE,"lineage":"destination-line"}),
+    );
+    assert!(take_pending(&target, &reference).unwrap());
+    let tx = Tx::detached(&target, &reference);
+    assert_eq!(
+        tx.imported_display::<Value>("turn_end_word", "reply")
+            .unwrap(),
+        Some(json!("sent"))
+    );
+    assert_eq!(
+        tx.imported_display::<Value>("turn_end_word", "null-word")
+            .unwrap(),
+        Some(Value::Null)
+    );
+    assert_eq!(
+        tx.imported_display::<Value>("turn_end_word", "invalid-word")
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        tx.imported_display::<Value>("turn_end_word", "user")
+            .unwrap(),
+        None
+    );
+}
+
 /// A build from before sealed parts takes the snapshot versions 1 to 3 and refuses any other. It
 /// would take in a chat with sealed messages without them, so the version has to stop it.
 #[test]
@@ -319,7 +380,7 @@ fn an_older_build_refuses_a_chat_whose_older_messages_are_sealed() {
     let source = source.transaction().unwrap();
     let reference = seed(&source, crate::runner::host::PI);
     let version = |history: Option<SealedHistory>| {
-        let bytes = snapshot_with_parts(&source, &reference, None, history).unwrap();
+        let bytes = snapshot_with_parts(&source, &reference, None, history, false).unwrap();
         let written: Value = serde_json::from_slice(&bytes).unwrap();
         written["version"].as_u64().unwrap()
     };

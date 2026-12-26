@@ -360,6 +360,31 @@ const BETWEEN: [(Shape, Direction, Shape); 2] = [
     (Shape::ClaudeCode, Direction::ToOpenCode, Shape::Opencode2),
 ];
 
+#[tokio::test]
+async fn turn_end_stamp_no_border_spool_writes_only_when_enabled() {
+    for stamps in [false, true] {
+        let rig = source(Shape::Opencode2).await;
+        rig.runner.set_turn_end_stamps(stamps);
+        rig.runner.store.write(&rig.key, |tx| {
+            tx.tx.execute("INSERT INTO harness_runner_imported_display VALUES (?1,'turn_end_word',?2,'null')", rusqlite::params![rig.key, mid(1)])?;
+            Ok(())
+        }).unwrap();
+        let moved = moved(&rig, Direction::ToClaude, None).await.unwrap();
+        let target = there(Shape::ClaudeCode, &moved).await;
+        let stored: (i64, Option<String>) = target.runner.store.read(&target.key, |tx| {
+            tx.tx.query_row("SELECT count(*),min(facts) FROM harness_runner_imported_display WHERE session_ref=?1 AND kind='turn_end_word'", [&target.key], |row| Ok((row.get(0)?, row.get(1)?)))
+        }).unwrap();
+        assert_eq!(
+            stored,
+            if stamps {
+                (1, Some("null".into()))
+            } else {
+                (0, None)
+            }
+        );
+    }
+}
+
 /// Every place serves a call after the change exactly as before it, and again on the way back.
 #[tokio::test]
 async fn harness_move_without_a_border_keeps_what_every_call_says_there_and_back() {

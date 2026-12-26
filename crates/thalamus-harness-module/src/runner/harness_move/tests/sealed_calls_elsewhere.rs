@@ -355,6 +355,56 @@ async fn rows_in_use(rig: &Rig, border: u64) -> Vec<Value> {
     page["messages"].as_array().unwrap().clone()
 }
 
+#[tokio::test]
+async fn turn_end_stamp_package_writes_only_when_enabled_and_imports_when_off() {
+    use super::beside::{assert_turn_end_stamps, chat_with_records, seed_turn_end_stamps};
+    use cortexkit_role_llm_runner::turn_end_stamp::TurnEndStamp;
+
+    let mut legacy_entries = None;
+    for (recorded, stamps) in [(false, false), (true, false), (true, true)] {
+        let (mut world, mut first) = chat_with_records(Shape::Opencode2).await;
+        first.runner = world.runner();
+        if recorded {
+            seed_turn_end_stamps(&first);
+        }
+        first.runner.set_turn_end_stamps(stamps);
+        let (frozen, package) = go_there(&world, &mut first, "one").await;
+        let (_, entries) = decoded(&package.bytes);
+        let words: Vec<_> = entries
+            .iter()
+            .filter_map(|entry| entry.facts.as_ref()?.turn_end_word.as_ref())
+            .cloned()
+            .collect();
+        if !stamps {
+            assert!(words.is_empty());
+            // The package envelope has a fresh package ID; its message bytes must
+            // be unchanged when the store has stamps but export is switched off.
+            let rows = serde_json::to_vec(&entries).unwrap();
+            if recorded {
+                assert_eq!(legacy_entries.as_ref(), Some(&rows));
+            } else {
+                legacy_entries = Some(rows);
+            }
+            continue;
+        }
+        assert_eq!(
+            words,
+            [TurnEndStamp::Word("sent".into()), TurnEndStamp::NoWord]
+        );
+
+        // The runner recreated by go_there has the switch off. It still takes the facts in.
+        let to = Shape::ClaudeCode;
+        let request = serve_theirs(&world, theirs(&package, |_| {}), "two", to.harness());
+        let route = import_route(&first, "two", to.harness());
+        let imported = call(&first.runner, &route, IMPORT, request).await.unwrap();
+        let (intent, view) = start(&mut world, &first, &imported, FirstCut::Translated).await;
+        let mut second = chat_at(&world, &first, to, &intent, &view);
+        let (system, tools) = surface();
+        second.step(&system, &tools).await;
+        assert_turn_end_stamps(&second, border_of(&frozen) + 1).await;
+    }
+}
+
 /// The chat goes there and back twice, and the second time its last closed messages lie in a
 /// part that the other runner wrote.
 #[tokio::test]

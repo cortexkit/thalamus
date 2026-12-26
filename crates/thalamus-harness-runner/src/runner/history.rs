@@ -163,6 +163,7 @@ impl DisplayRows<'_> {
             super::read::sealed::bind_display(reference, read, &mut row)?;
             row.runner_entry.clone_from(&read.runner_entry);
             row.reply_method = read.reply_method;
+            row.turn_end_word.clone_from(&read.turn_end_word);
             Ok(row)
         });
         self.projected.insert(read.ordinal, row);
@@ -1131,6 +1132,7 @@ impl Runner {
                         senders: super::declares_group(&session.harness, groups::MESSAGE_SENDERS),
                         marks: super::declares_group(&session.harness, groups::MESSAGE_MARKS),
                         display_rows: display,
+                        turn_end_word: display && self.serves_turn_end_stamps(),
                         ..super::read::ReadOptions::default()
                     },
                     rows.as_mut(),

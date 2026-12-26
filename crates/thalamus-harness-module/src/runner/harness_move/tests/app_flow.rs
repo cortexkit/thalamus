@@ -960,7 +960,7 @@ async fn app_harness_move_broca_source_map_matches_fold_and_drop_sample() {
     translated
         .list
         .messages
-        .write_source_map(&mut map, &identity, false)
+        .write_source_map(&mut map, &identity, false, false)
         .unwrap();
     let exported: Value = serde_json::from_slice(&export).unwrap();
     let mapped: Value = serde_json::from_slice(&map).unwrap();

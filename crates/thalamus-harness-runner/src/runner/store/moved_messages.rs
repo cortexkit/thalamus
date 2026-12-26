@@ -32,6 +32,13 @@ pub struct MovedMessage {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Beside {
     pub facts: EntryFacts,
+    /// Kept outside the closed EntryFacts object so a rollback can still read this row.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::runner::turn_end_stamp::decode_optional"
+    )]
+    pub(crate) turn_end_word: Option<crate::runner::turn_end_stamp::TurnEndStamp>,
     /// The modules that changed the message before it was first stored. It stands here and not
     /// in `facts`, which decode only as a whole: a build from before it would refuse the row.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

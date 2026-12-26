@@ -361,7 +361,12 @@ impl<'a> Rows<'a> {
         let mut facts = match row.indexed.as_ref() {
             Some(indexed) => {
                 let native = runner
-                    .closed_read_row(reference, self.session, indexed)
+                    .closed_read_row(
+                        reference,
+                        self.session,
+                        indexed,
+                        self.purpose != Purpose::Sealed,
+                    )
                     .await
                     .map_err(|error| refuse(&error.message))?;
                 let facts = serde_json::from_str(&native)

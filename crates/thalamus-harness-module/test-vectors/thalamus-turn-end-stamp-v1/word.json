@@ -1,0 +1,253 @@
+{
+  "display": {
+    "history_version": 0,
+    "incarnation": "inc_0da06c50c0bc421083a92cda616e6299",
+    "messages": [
+      {
+        "mid": "m0003",
+        "ordinal": 1,
+        "row": {
+          "parts": [
+            {
+              "part": "0",
+              "text": "Please send it.",
+              "type": "text"
+            }
+          ],
+          "role": "user",
+          "sender": "prefrontal-core",
+          "text": "Please send it."
+        },
+        "written_at": 3
+      },
+      {
+        "mid": "m0004",
+        "ordinal": 2,
+        "row": {
+          "parts": [
+            {
+              "part": "0",
+              "text": "It's ready.\nsent",
+              "type": "text"
+            }
+          ],
+          "reply_method": "say",
+          "role": "assistant",
+          "text": "It's ready.\nsent",
+          "turn_end_word": "sent"
+        },
+        "written_at": 4
+      }
+    ]
+  },
+  "head": {
+    "first_ordinal": 1,
+    "head": {
+      "session": "00e01c18b76c0892",
+      "sub_index": 0,
+      "wal_seq": 5
+    },
+    "history_version": 0,
+    "host": "unknown",
+    "incarnation": "inc_0da06c50c0bc421083a92cda616e6299",
+    "input": {
+      "attachments": "unknown"
+    },
+    "last_ordinal": 2,
+    "last_run_reply_method": "say",
+    "last_run_state": {
+      "run_id": "run_de09060cdd69c851050125f5",
+      "state": "completed"
+    },
+    "model": {
+      "model": "claude-opus-5",
+      "provider": "anthropic"
+    },
+    "plan_reply": {
+      "reply_method": "say",
+      "turn_end_word": "sent"
+    },
+    "retention_policy": {
+      "archive_after_days": 0,
+      "backup": false,
+      "keep": "forever",
+      "request_dumps": false
+    },
+    "retention_state": {
+      "source": "runner"
+    },
+    "sender": {
+      "interrupt": true,
+      "modes": [
+        "tool_result",
+        "turn_system_cleared",
+        "steer",
+        "idle_start"
+      ],
+      "owner": true
+    },
+    "service_tier": "standard",
+    "updated_at": 1000000,
+    "usage": {
+      "by_model": [
+        {
+          "model": "",
+          "provider": "",
+          "steps": 1,
+          "unreported_steps": 1
+        }
+      ],
+      "since": "run_de09060cdd69c851050125f5",
+      "steps": 1,
+      "unreported_steps": 1
+    }
+  },
+  "read": {
+    "answer": {
+      "head": {
+        "session": "00e01c18b76c0892",
+        "sub_index": 0,
+        "wal_seq": 5
+      },
+      "history_version": 0,
+      "incarnation": "inc_0da06c50c0bc421083a92cda616e6299",
+      "messages": [
+        {
+          "delivered_as": {
+            "mode": "idle_start"
+          },
+          "message": {
+            "id": "m0003",
+            "text": "Please send it.",
+            "time": {
+              "created": 3
+            },
+            "type": "user"
+          },
+          "mid": "m0003",
+          "ordinal": 1,
+          "role": "user",
+          "run": {
+            "episode": "1",
+            "final": false,
+            "run_id": "run_de09060cdd69c851050125f5"
+          },
+          "time": {
+            "created": 3
+          },
+          "tool_calls": [],
+          "written_at": 3
+        },
+        {
+          "message": {
+            "content": [
+              {
+                "text": "It's ready.\nsent",
+                "type": "text"
+              }
+            ],
+            "finish": "stop",
+            "id": "m0004",
+            "time": {
+              "completed": 4,
+              "created": 4
+            },
+            "type": "assistant"
+          },
+          "mid": "m0004",
+          "ordinal": 2,
+          "role": "assistant",
+          "run": {
+            "episode": "1",
+            "final": true,
+            "run_id": "run_de09060cdd69c851050125f5"
+          },
+          "time": {
+            "completed": 4,
+            "created": 4
+          },
+          "tool_calls": [],
+          "turn_end_word": "sent",
+          "written_at": 4
+        }
+      ]
+    },
+    "request": {
+      "include_turn_end_word": true
+    }
+  },
+  "read_without_opt_in": {
+    "head": {
+      "session": "00e01c18b76c0892",
+      "sub_index": 0,
+      "wal_seq": 5
+    },
+    "history_version": 0,
+    "incarnation": "inc_0da06c50c0bc421083a92cda616e6299",
+    "messages": [
+      {
+        "delivered_as": {
+          "mode": "idle_start"
+        },
+        "message": {
+          "id": "m0003",
+          "text": "Please send it.",
+          "time": {
+            "created": 3
+          },
+          "type": "user"
+        },
+        "mid": "m0003",
+        "ordinal": 1,
+        "role": "user",
+        "run": {
+          "episode": "1",
+          "final": false,
+          "run_id": "run_de09060cdd69c851050125f5"
+        },
+        "time": {
+          "created": 3
+        },
+        "tool_calls": [],
+        "written_at": 3
+      },
+      {
+        "message": {
+          "content": [
+            {
+              "text": "It's ready.\nsent",
+              "type": "text"
+            }
+          ],
+          "finish": "stop",
+          "id": "m0004",
+          "time": {
+            "completed": 4,
+            "created": 4
+          },
+          "type": "assistant"
+        },
+        "mid": "m0004",
+        "ordinal": 2,
+        "role": "assistant",
+        "run": {
+          "episode": "1",
+          "final": true,
+          "run_id": "run_de09060cdd69c851050125f5"
+        },
+        "time": {
+          "completed": 4,
+          "created": 4
+        },
+        "tool_calls": [],
+        "written_at": 4
+      }
+    ]
+  },
+  "run_started": {
+    "reply_method": "say",
+    "run_id": "run_de09060cdd69c851050125f5",
+    "turn_end_word": "sent",
+    "type": "run_started"
+  }
+}

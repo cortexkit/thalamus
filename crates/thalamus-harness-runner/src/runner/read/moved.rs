@@ -25,6 +25,13 @@ pub(super) fn answer(entry: &mut Entry<'_>, beside: &Beside, options: ReadOption
         // counts as another's.
         entry.role = "user";
     }
+    if options.turn_end_word {
+        if entry.role != "assistant" {
+            entry.turn_end_word = None;
+        } else if let Some(word) = &beside.turn_end_word {
+            entry.turn_end_word = Some(word.clone());
+        }
+    }
     if options.display_facts || options.senders {
         entry.sender = facts.sender;
         entry.send_id = facts.send_id;

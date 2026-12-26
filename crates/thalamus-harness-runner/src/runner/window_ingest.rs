@@ -1523,6 +1523,7 @@ fn person_run(
         rich_ui_steps: Vec::new(),
         reply_method: super::reply_method::for_start(session),
         reply_method_steps: Vec::new(),
+        turn_end_stamp: super::turn_end_stamp::Recorded::for_start(session),
         // A run the person started in the host carries no decision, and runs under
         // whatever model the host has in use.
         route_decision_id: None,
