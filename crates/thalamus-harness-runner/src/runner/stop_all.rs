@@ -1,7 +1,7 @@
 //! `session.stop_all` (llm-runner `stop_all`): stop a run and request provider cleanup.
 //! Ordinary Stop (`run.cancel`) ends only the turn; work a tool provider runs for the
 //! session (a handed-back call, a background command, a consult) may go on. The runner
-//! cancels the named or active run as an immediate Stop does, then asks the eligible
+//! cancels the named or current run as an immediate Stop does, then asks the eligible
 //! tool providers to stop their work for the session (`tool.stop_session`, tool-provider
 //! `stop-session/v1`). Each provider gets an outcome in the reply, even if it wasn't
 //! contacted. The spawned cancellation, end polling and provider calls share a
@@ -85,11 +85,12 @@ impl Runner {
             ),
             None => None,
         };
-        // The addressed run, or without one the session's active run, ends as `run.cancel`
-        // with `at: "now"` ends it; a run that already ended needs nothing.
+        // The addressed run, or without one the session's current run, ends as `run.cancel`
+        // with `at: "now"` ends it; a run that already ended needs nothing. The current run
+        // can still be stored as `pending`: the host has its prompt but hasn't reported it.
         let ending = match &addressed {
             Some(run) => (!run.terminal()).then(|| run.run_id.clone()),
-            None => self.active_run_id(&session_ref),
+            None => self.current_run_to_cancel(&session_ref)?,
         };
         ended_run.clone_from(&ending);
         if let Some(run_id) = &ending {
