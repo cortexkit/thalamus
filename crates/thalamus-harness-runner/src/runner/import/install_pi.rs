@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::{
     fs::{self, File},
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
 };
 
@@ -54,21 +54,22 @@ pub(super) fn snapshot(
     hosts: &dyn MoveHosts,
     location: &Path,
     native: &str,
+    destination: &str,
     image: &Path,
 ) -> Result<Snapshot, Refusal> {
     let folders = fs::read_dir(location).map_err(|error| match error.kind() {
         io::ErrorKind::NotFound => not_found(),
         _ => host_unavailable(error),
     })?;
-    let path = pi::install_candidate(hosts, folders, native)
+    let path = pi::install_candidate(folders, native, |path| hosts.pi_header(path))
         .map_err(host_unavailable)?
         .ok_or_else(not_found)?
         .map_err(unsupported)?;
     let mut source = File::open(&path).map_err(|error| match error.kind() {
         io::ErrorKind::NotFound => source_changed(),
-        _ => unreadable(None),
+        _ => host_unavailable(error),
     })?;
-    let stamp = Stamp::read(&source).map_err(|_| unreadable(None))?;
+    let stamp = Stamp::read(&source).map_err(host_unavailable)?;
     let mut output = File::options()
         .create_new(true)
         .read(true)
@@ -77,13 +78,15 @@ pub(super) fn snapshot(
         .map_err(internal)?;
     copy_snapshot(&mut source, &mut output, stamp.size)?;
     output.sync_all().map_err(internal)?;
-    let Some(header) = hosts
+    let Some(mut header) = hosts
         .pi_header(image)
+        .map_err(host_unavailable)?
         .filter(|header| header["id"] == native)
     else {
         return Err(source_changed());
     };
-    let verdict = list::classify_pi(image, native, header["version"].as_u64(), stamp.size);
+    let verdict = list::classify_pi(image, native, header["version"].as_u64(), stamp.size)
+        .map_err(host_unavailable)?;
     if let Some(reason) = verdict.unsupported {
         return Err(unsupported(reason));
     }
@@ -96,14 +99,24 @@ pub(super) fn snapshot(
     let folder = header["cwd"].as_str().unwrap_or_default().into();
     let rows = hosts
         .import_pi_rows(image, native)
-        .map_err(|error| unreadable(Some(error)))?;
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::InvalidData => unreadable(Some(error.to_string())),
+            _ => host_unavailable(error),
+        })?;
+    if destination != native {
+        // A Pi journal's session ID is in its header. The rest of the journal, including
+        // entry IDs and links between entries, belongs to the source history unchanged.
+        header["id"] = serde_json::json!(destination);
+        rewrite_header(image, output, &header).map_err(internal)?;
+    }
     let check = move || -> Result<_, Refusal> {
-        if File::open(&path)
+        let current = File::open(&path)
             .and_then(|current| Stamp::read(&current))
-            .ok()
-            .as_ref()
-            != Some(&stamp)
-        {
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::NotFound => source_changed(),
+                _ => host_unavailable(error),
+            })?;
+        if current != stamp {
             return Err(source_changed());
         }
         serde_json::to_value(stamp).map_err(internal)
@@ -117,6 +130,21 @@ pub(super) fn snapshot(
         check: Box::new(check),
         opencode_marker: None,
     })
+}
+
+fn rewrite_header(image: &Path, mut old: File, header: &Value) -> io::Result<()> {
+    old.rewind()?;
+    let mut old = BufReader::new(old);
+    old.skip_until(b'\n')?;
+    let next = image.with_extension("journal");
+    let mut out = BufWriter::new(File::create_new(&next)?);
+    serde_json::to_writer(&mut out, header)?;
+    out.write_all(b"\n")?;
+    io::copy(&mut old, &mut out)?;
+    out.flush()?;
+    out.get_ref().sync_all()?;
+    drop((old, out));
+    fs::rename(next, image)
 }
 
 #[derive(Serialize)]
@@ -223,7 +251,7 @@ fn copy_snapshot(source: &mut File, output: &mut File, mut remaining: u64) -> Re
             .read_exact(&mut buffer[..len])
             .map_err(|error| match error.kind() {
                 io::ErrorKind::UnexpectedEof => source_changed(),
-                _ => unreadable(None),
+                _ => host_unavailable(error),
             })?;
         output.write_all(&buffer[..len]).map_err(internal)?;
         remaining -= len as u64;

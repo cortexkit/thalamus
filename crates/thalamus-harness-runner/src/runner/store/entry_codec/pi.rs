@@ -170,6 +170,7 @@ impl EntryCodec for Pi {
                     step_usage(usage, message)
                 },
                 step_timing: None,
+                body_finished_at: created.filter(|_| settled),
                 reply_marker: message["responseId"]
                     .as_str()
                     .is_some_and(|id| !id.is_empty()),

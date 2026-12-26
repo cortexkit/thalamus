@@ -60,6 +60,8 @@ pub fn erase_base(runner: &Runner, fork: &ForkRecord) -> bool {
     let mut gone = true;
     for ending in FILE_ENDINGS {
         let removed = match file(runner, fork, ending) {
+            // The record of a chat from another computer's backup names that computer's folder.
+            Ok(Some(path)) if runner.outside_data(&path) => Ok(()),
             Ok(Some(path)) => std::fs::remove_file(path).map_err(crate::Error::from),
             Ok(None) => Ok(()),
             Err(error) => Err(error),

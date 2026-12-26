@@ -513,7 +513,8 @@ async fn real_opencode2_chat_goes_on_once_it_is_installed_updated_and_removed() 
     computer
         .completes(&worker, send("worker-1", "Say hello.", CLAUDE))
         .await;
-    assert!(computer.root.join("opencode2-worker-server").exists());
+    // One server runs every chat, unless the settings ask for a second one.
+    assert!(!computer.root.join("opencode2-worker-server").exists());
 
     computer.restart().await;
     computer.routes_to("oauth:anthropic");

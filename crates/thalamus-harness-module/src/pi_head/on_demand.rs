@@ -37,17 +37,27 @@ pub(super) fn session_file_missing(file: &Path) -> bool {
 }
 
 fn check_file(file: &Path, launch: &Launch, taken_nothing: bool) -> Result<bool, &'static str> {
-    let absent = session_file_missing(file);
     let Some(expected) = launch.native_id.as_ref() else {
-        return absent.then_some(true).ok_or("pi_session_path_taken");
+        return session_file_missing(file)
+            .then_some(true)
+            .ok_or("pi_session_path_taken");
     };
-    if absent {
-        return taken_nothing.then_some(true).ok_or("pi_session_file_lost");
+    let missing = || taken_nothing.then_some(true).ok_or("pi_session_file_lost");
+    match std::fs::symlink_metadata(file) {
+        Ok(metadata) if metadata.is_file() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return missing(),
+        _ => return Err(RECOVERING),
     }
-    let same = std::fs::symlink_metadata(file).is_ok_and(|file| file.is_file())
-        && thalamus_harness_pi::session_file::read_header(file)
-            .is_some_and(|header| header["id"] == expected.0);
-    same.then_some(false).ok_or("pi_session_file_lost")
+    let file = match std::fs::File::open(file) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return missing(),
+        Err(_) => return Err(RECOVERING),
+    };
+    // A readable header naming a different chat is evidence; a missing header isn't.
+    let header = thalamus_harness_pi::session_file::read_header_from(file).ok_or(RECOVERING)?;
+    (header["id"] == expected.0)
+        .then_some(false)
+        .ok_or("pi_session_file_lost")
 }
 
 impl Generation {
@@ -246,8 +256,13 @@ impl PiHeadHost {
             .ok_or_else(|| refused("module_stopping"))?;
         let (paths, taken_nothing) = match &launch.private_host_paths {
             Some(stored) => (
-                pi_hosted::sessions::stored_paths(data, stored)
-                    .ok_or_else(|| refused("pi_session_file_lost"))?,
+                pi_hosted::sessions::checked_stored_paths(data, stored).map_err(|error| {
+                    refused(if pi_hosted::sessions::no_folder(&error) {
+                        "pi_session_file_lost"
+                    } else {
+                        RECOVERING
+                    })
+                })?,
                 runner
                     .pi_took_nothing(&launch.session_ref)
                     .map_err(|_| refused(RECOVERING))?,

@@ -397,6 +397,16 @@ async fn scenario(source: PathBuf) {
     let first = chat.turn(&runner, &model, "THE_FIRST_MESSAGE").await;
     assert!(first.contains("THE_FIRST_MESSAGE"));
 
+    let theirs = fs::read(
+        modules
+            .join(crate::pi_program::find::PACKAGE)
+            .join("package.json"),
+    );
+    let theirs: Value = serde_json::from_slice(&theirs.unwrap()).unwrap();
+    let version = theirs["version"].as_str().unwrap();
+    // A chat that moves to this computer is taken in only by a Pi that says which one it is.
+    let supervisor = host.session_supervisor().expect("the hosted Pis run");
+    assert_eq!(supervisor.move_version().await.as_deref(), Ok(version));
     let own = fs::read_dir(data.join("hosts/pi"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -405,7 +415,7 @@ async fn scenario(source: PathBuf) {
                 .unwrap()
                 .to_str()
                 .unwrap()
-                .starts_with("own-1.11.0-")
+                .starts_with(&format!("own-{version}-"))
         })
         .expect("the copy");
     let package = Path::new(crate::pi_program::find::PACKAGE);

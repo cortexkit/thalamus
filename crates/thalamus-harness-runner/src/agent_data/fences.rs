@@ -111,6 +111,26 @@ pub(crate) fn lift_all(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Run `write` with every move fence lifted, in the caller's transaction.
+pub(crate) fn lifted<T>(
+    conn: &Connection,
+    write: impl FnOnce() -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    let fenced: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='runner_move_freeze')",
+        [],
+        |row| row.get(0),
+    )?;
+    if fenced {
+        lift_all(conn)?;
+    }
+    let written = write()?;
+    if fenced {
+        restore(conn)?;
+    }
+    Ok(written)
+}
+
 fn installed(conn: &Connection) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE type='table' AND name=?1)",
@@ -130,7 +150,10 @@ fn install_triggers(conn: &Connection) -> rusqlite::Result<()> {
            closed INTEGER NOT NULL, PRIMARY KEY (name, cut)) WITHOUT ROWID;
          CREATE INDEX temp.{NAMES}_cut ON {NAMES} (cut);"
     ))?;
-    // The producer must still catch up and cover the stream while the head is frozen.
+    // The producer must still catch up and cover the stream while the head is frozen. And what
+    // this computer has to send on its own account doesn't move: bills for requests it made, and
+    // events of what happened here. One that couldn't be marked as sent would hold up those of
+    // every other session, for good after a move.
     let tables = conn
         .prepare(
             "SELECT m.name FROM main.sqlite_schema m, pragma_table_info(m.name) p
@@ -139,7 +162,9 @@ fn install_triggers(conn: &Connection) -> rusqlite::Result<()> {
               'harness_runner_agent_stream','harness_runner_agent_stream_id',
               'harness_runner_move_stream','harness_runner_move_stream_id',
               'harness_runner_journal_position','harness_runner_bring_back',
-              'harness_runner_stream_version')",
+              'harness_runner_stream_version','harness_event_body',
+              'harness_runner_payer_report','harness_runner_payer_awaiting',
+              'harness_runner_payer_pending_run')",
         )?
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;

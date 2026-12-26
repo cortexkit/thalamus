@@ -453,6 +453,7 @@ async fn a_refused_read_counts_as_a_withdrawal_and_is_kept() {
             Err(TransportError::Refused {
                 code: refusal["code"].as_str().unwrap().into(),
                 message: refusal["message"].as_str().unwrap().into(),
+                detail: None,
             })
         }
     }

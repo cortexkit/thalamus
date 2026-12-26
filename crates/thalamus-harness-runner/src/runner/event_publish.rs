@@ -96,6 +96,26 @@ mod tests {
         )
         .await
         .expect("the turn notices did not reach the publisher");
+        // Each names its run, also when it is read back from the store after a restart.
+        let runs = |notices: &[Notice]| -> std::collections::BTreeMap<String, String> {
+            notices
+                .iter()
+                .filter(|notice| {
+                    crate::session_events::TURN_EVENTS.contains(&notice.event_name.as_str())
+                })
+                .map(|notice| {
+                    let run = &notice.headers()[crate::session_events::RUN_HEADER];
+                    (notice.event_key.clone(), run.clone())
+                })
+                .collect()
+        };
+        let named = runs(&queue);
+        assert_eq!(named.len(), 3, "{named:?}");
+        let next_run = next["run_id"].as_str().unwrap();
+        assert_eq!(named.values().filter(|run| *run == next_run).count(), 1);
+        let restarted =
+            Publisher::open(f.store.clone(), &crate::session_events::Unreported).unwrap();
+        assert_eq!(runs(&restarted.pending_for_test(3).await), named);
         let turns: Vec<(String, Value)> = queue
             .iter()
             .filter(|notice| {
@@ -134,6 +154,72 @@ mod tests {
             busy = name == "turn_started";
         }
         assert!(busy, "a one-flag follower ends idle: {shown:?}");
+    }
+
+    /// Turn notices that the memory queue had no room for wait in the store, whose rows name
+    /// no run. They still name their runs when their chat is erased before they go out.
+    #[tokio::test]
+    async fn waiting_turn_notices_name_their_runs_after_their_chat_is_erased() {
+        #[derive(Default)]
+        struct Sent(std::sync::Mutex<Vec<Notice>>);
+        #[async_trait::async_trait]
+        impl crate::session_events::Bus for Sent {
+            async fn publish(&self, notice: &Notice) -> Result<(), &'static str> {
+                self.0.lock().unwrap().push(notice.clone());
+                Ok(())
+            }
+        }
+        let f = fixture();
+        let publisher = std::sync::Arc::new(crate::session_events::tests::small_publisher(
+            f.store.clone(),
+            1,
+        ));
+        f.runner.set_step_publisher(publisher.clone());
+        for (prompt, id) in [("hello", "a"), ("then", "b")] {
+            f.call(&owner(), "session.send", send(prompt, id))
+                .await
+                .unwrap();
+        }
+        f.host.answer(&f.host.only(), "first done");
+        let reference = owner().session_ref().unwrap();
+        f.observe(&reference).await;
+        f.observe(&reference).await;
+        let run = |id: &str| -> String {
+            let id = json!(["prefrontal-core", id]).to_string();
+            let sent = f.runner.store.read(&reference, |tx| tx.send::<Value>(&id));
+            sent.unwrap().unwrap()["run_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let (first, next) = (run("a"), run("b"));
+        let mut session = f.runner.session(&reference).unwrap().unwrap();
+        f.runner
+            .retire(&reference, &mut session, f.runner.now())
+            .unwrap();
+
+        let bus = Sent::default();
+        for _ in 0..10 {
+            publisher.flush_one(&bus).await;
+        }
+        let told: Vec<_> = bus
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|notice| {
+                crate::session_events::TURN_EVENTS.contains(&notice.event_name.as_str())
+            })
+            .map(|notice| (notice.event_name.clone(), notice.run_id.clone()))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                ("turn_started".to_owned(), Some(first.clone())),
+                ("turn_ended".to_owned(), Some(first)),
+                ("turn_started".to_owned(), Some(next)),
+            ]
+        );
     }
 
     /// A turn notice for run `run` of one OpenCode 2 session.
@@ -178,6 +264,7 @@ mod tests {
             session_ref: of.session_ref.clone(),
             agent: None,
             scope: None,
+            run_id: None,
         }
     }
 

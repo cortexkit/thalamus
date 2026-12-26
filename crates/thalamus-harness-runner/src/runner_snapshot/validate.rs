@@ -66,8 +66,12 @@ pub(super) fn document(tx: &Connection, snapshot: &Snapshot) -> Result<(), Error
     }
     if snapshot.version != expected_version(snapshot)? {
         return Err(invalid(
-            "runner state version does not match its translated seed or landed rides",
+            "runner state version does not match its sealed parts, translated seed or landed rides",
         ));
+    }
+    if let Some(history) = &snapshot.sealed_history {
+        cortexkit_role_llm_runner::sealed::check_parts(&history.earlier)
+            .map_err(|error| invalid(format!("sealed_history.earlier: {error}")))?;
     }
     references(snapshot)?;
     output_refs(snapshot)?;
@@ -77,6 +81,14 @@ pub(super) fn document(tx: &Connection, snapshot: &Snapshot) -> Result<(), Error
 }
 
 pub(super) fn expected_version(snapshot: &Snapshot) -> Result<u64, Error> {
+    let version = version_without_parts(snapshot)?;
+    Ok(match snapshot.sealed_history {
+        Some(_) => SEALED_HISTORY_VERSION,
+        None => version,
+    })
+}
+
+fn version_without_parts(snapshot: &Snapshot) -> Result<u64, Error> {
     let version = if snapshot.landed_rides.is_empty() {
         VERSION
     } else {
