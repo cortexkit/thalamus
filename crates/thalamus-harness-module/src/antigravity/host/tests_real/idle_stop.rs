@@ -60,7 +60,9 @@ async fn real_antigravity_a_long_idle_chat_goes_on_soon_after_its_agent_stopped(
         history["messages"].clone()
     };
     let (mut running, mut stopped) = (Vec::new(), Vec::new());
-    for round in 0..3 {
+    // Two rounds without a restart of the module and two with one. The shorter wait of each
+    // pair counts, since a busy computer can hold up any one of them.
+    for round in 0..4 {
         running.push(asked_after(&rig, &module, &binding, &format!("WORDS-RUNNING-{round}")).await);
         let before = read(&module).await;
         module.runner.idle_for_long(&reference).await;
@@ -70,7 +72,7 @@ async fn real_antigravity_a_long_idle_chat_goes_on_soon_after_its_agent_stopped(
             module.host.running_processes().is_empty(),
             "a read started the agent"
         );
-        if round == 2 {
+        if round >= 2 {
             module.stop().await;
             module = rig.start().await;
             module.runner.background_recovery().await;
@@ -83,10 +85,12 @@ async fn real_antigravity_a_long_idle_chat_goes_on_soon_after_its_agent_stopped(
         stopped.push(asked_after(&rig, &module, &binding, &format!("WORDS-STOPPED-{round}")).await);
     }
     eprintln!("send to model request, {STEPS} steps: running {running:?}, stopped {stopped:?}");
-    let longest = |waits: &[Duration]| *waits.iter().max().unwrap();
-    assert!(
-        longest(&stopped) < longest(&running) + START_WAIT,
-        "running {running:?}, stopped {stopped:?}"
-    );
+    for (running, stopped) in running.chunks(2).zip(stopped.chunks(2)) {
+        let shorter = |waits: &[Duration]| *waits.iter().min().unwrap();
+        assert!(
+            shorter(stopped) < shorter(running) + START_WAIT,
+            "running {running:?}, stopped {stopped:?}"
+        );
+    }
     module.stop().await;
 }

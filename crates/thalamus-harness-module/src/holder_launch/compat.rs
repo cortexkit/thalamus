@@ -16,6 +16,33 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use thalamus_harness::process_identity::ProcessIdentity;
 use thalamus_holder::record::HolderRecord;
+use tokio::time::{Duration, Instant};
+
+/// A persistent read failure must not hold a live server's chats forever. After this wait,
+/// judge launch compatibility using the original launch digest or assuming no saved relay grant.
+pub(crate) const READ_AGAIN_FOR: Duration = Duration::from_secs(120);
+
+#[derive(Debug, Default)]
+struct ReadWait(Mutex<BTreeMap<String, (ProcessIdentity, Instant)>>);
+
+impl ReadWait {
+    fn pending(&self, record: &HolderRecord, failed: bool) -> bool {
+        let mut waits = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if !failed {
+            waits.remove(&record.host_id);
+            return false;
+        }
+        let identity = &record.holder.identity;
+        let (held, since) = waits
+            .entry(record.host_id.clone())
+            .or_insert_with(|| (identity.clone(), Instant::now()));
+        if held != identity {
+            *held = identity.clone();
+            *since = Instant::now();
+        }
+        since.elapsed() < READ_AGAIN_FOR
+    }
+}
 
 /// The holders that didn't answer the start's preflight `describe` within its wait
 /// ([`crate::preflight`]), each judged from its record instead. The start's adoption then
@@ -252,6 +279,8 @@ pub struct Compat {
     relay_missing: Arc<Mutex<BTreeSet<String>>>,
     /// Set when this start's vault relay didn't open ([`Self::relay_unavailable`]).
     relay_unavailable: Arc<std::sync::atomic::AtomicBool>,
+    sign_in_read: Arc<ReadWait>,
+    relay_read: Arc<ReadWait>,
 }
 
 /// What a program launched now gets from the model catalog.
@@ -295,6 +324,24 @@ struct Latest {
     opencode2_launch: Option<(std::path::PathBuf, serde_json::Value)>,
 }
 
+impl Latest {
+    fn measured(source: Source, paths: Option<crate::model_facts::Paths>) -> Self {
+        let applied = match &paths {
+            Some(paths) => source.with_model_paths(paths),
+            None => source.clone(),
+        };
+        let opencode2_launch =
+            crate::opencode2::auth_plugins::expectation(&applied.root, &applied.config);
+        let digests = super::digest::expectations(&applied);
+        Self {
+            paths,
+            source,
+            digests,
+            opencode2_launch,
+        }
+    }
+}
+
 impl Default for Compat {
     fn default() -> Self {
         Self::this_build()
@@ -326,8 +373,12 @@ impl thalamus_holder::client::AttachPolicy for Compat {
         self.silent.take(record)
     }
 
-    fn note_missing_relay(&self, record: &HolderRecord) {
-        self.note_missing_relay(record);
+    fn check_relay_read(
+        &self,
+        record: &HolderRecord,
+        restored: Result<Option<bool>, String>,
+    ) -> Result<(), String> {
+        self.check_relay_read(record, restored)
     }
 
     fn execute_routes(&self) -> &'static [&'static str] {
@@ -383,6 +434,8 @@ impl Compat {
             judged: JudgedHosts::default(),
             relay_missing: Arc::default(),
             relay_unavailable: Arc::default(),
+            sign_in_read: Arc::default(),
+            relay_read: Arc::default(),
         }
     }
 
@@ -426,6 +479,10 @@ impl Compat {
         {
             return Ok(launch(None));
         }
+        let source = self.facts.get().and_then(std::sync::Weak::upgrade);
+        if let Some(source) = source.as_ref().filter(|_| self.model_paths().is_some()) {
+            source.finish_first_read().await;
+        }
         let current = || {
             self.model_paths()
                 .filter(|paths| state.check(&Held::Data(paths.trust_id.clone())).is_ok())
@@ -437,11 +494,7 @@ impl Compat {
             // No facts were ever saved here, as on a first start.
             return Ok(launch(None));
         }
-        let source = self
-            .facts
-            .get()
-            .and_then(std::sync::Weak::upgrade)
-            .ok_or(TrustRefusal::RefreshFailed)?;
+        let source = source.ok_or(TrustRefusal::RefreshFailed)?;
         if source.install_saved().await.is_none() {
             source.read_for_launch().await;
         }
@@ -563,19 +616,22 @@ impl Compat {
     }
 
     fn measure(&self, source: Source, paths: Option<crate::model_facts::Paths>) {
-        let applied = match &paths {
-            Some(paths) => source.with_model_paths(paths),
-            None => source.clone(),
-        };
-        let opencode2_launch =
-            crate::opencode2::auth_plugins::expectation(&applied.root, &applied.config);
-        let digests = super::digest::expectations(&applied);
-        *self.latest.write().unwrap() = Some(Arc::new(Latest {
-            paths,
-            source,
-            digests,
-            opencode2_launch,
-        }));
+        *self.latest.write().unwrap() = Some(Arc::new(Latest::measured(source, paths)));
+    }
+
+    /// The [`Self::verdict`] on `record` if `program` were the OpenCode installed now. `None`
+    /// for a configuration that has none. It hashes files, so call it from a blocking thread.
+    pub(crate) fn verdict_with(
+        &self,
+        record: &HolderRecord,
+        program: crate::harness_install::Installed,
+    ) -> Option<Verdict> {
+        let mut source = self.source_now()?;
+        let mut config = (*source.config).clone();
+        config.opencode2 = Some(config.opencode2.take()?.with_program(program).ok()?);
+        source.config = Arc::new(config);
+        let latest = Latest::measured(source, self.model_paths());
+        self.compare_with(Some(Arc::new(latest)), record, None).ok()
     }
 
     /// This start's vault relay didn't open, so a host launched now gets no relay
@@ -629,6 +685,33 @@ impl Compat {
         {
             missing.insert(SilentHolders::key(record));
         }
+    }
+
+    pub(crate) fn check_relay_read(
+        &self,
+        record: &HolderRecord,
+        restored: Result<Option<bool>, String>,
+    ) -> Result<(), String> {
+        if crate::opencode2::held::is_server(&record.host_id)
+            && self.expects_relay(record)
+            && self.relay_read.pending(record, restored.is_err())
+        {
+            return Err(format!(
+                "the saved relay grant can't be read: {}",
+                restored.unwrap_err()
+            ));
+        }
+        match restored {
+            Ok(Some(false)) | Err(_) => self.note_missing_relay(record),
+            Ok(Some(true)) => {
+                self.relay_missing
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&SilentHolders::key(record));
+            }
+            Ok(None) => {}
+        }
+        Ok(())
     }
 
     fn relay_drain(&self, record: &HolderRecord) -> Option<Verdict> {
@@ -686,8 +769,26 @@ impl Compat {
         record: &HolderRecord,
         holders: Option<&std::path::Path>,
     ) -> Verdict {
+        self.compare(record, holders).unwrap_or_else(Verdict::Leave)
+    }
+
+    /// An unreadable sidecar needs another attachment attempt, even if the holder's
+    /// earlier compatibility check got an answer and admitted the attachment.
+    pub(crate) fn compare(
+        &self,
+        record: &HolderRecord,
+        holders: Option<&std::path::Path>,
+    ) -> Result<Verdict, String> {
+        self.compare_with(self.latest(), record, holders)
+    }
+
+    fn compare_with(
+        &self,
+        latest: Option<Arc<Latest>>,
+        record: &HolderRecord,
+        holders: Option<&std::path::Path>,
+    ) -> Result<Verdict, String> {
         let host = &record.host_id;
-        let latest = self.latest();
         let digests = latest
             .as_ref()
             .map_or(&self.digests, |launch| &launch.digests);
@@ -706,29 +807,29 @@ impl Compat {
                 )
             });
         let Some(expected) = digests.get(host) else {
-            return self
+            return Ok(self
                 .relay_drain(record)
                 .or_else(|| self.untrusted_at(record, holders).map(Verdict::Drain))
-                .unwrap_or(Verdict::NotConfigured);
+                .unwrap_or(Verdict::NotConfigured));
         };
         let algorithm = record.digest_algorithm.clone().unwrap_or_default();
         if algorithm != expected.algorithm {
-            return Verdict::Replace(format!(
+            return Ok(Verdict::Replace(format!(
                 "{host}: digest algorithm {algorithm:?} differs from this build's {:?}",
                 expected.algorithm
-            ));
+            )));
         }
         match &expected.plugin {
             Err(reason) => {
-                return Verdict::Leave(format!(
+                return Ok(Verdict::Leave(format!(
                     "{host}: this build's plugin digest can't be computed ({reason})"
-                ))
+                )))
             }
             Ok(plugin) if *plugin != record.plugin.digest => {
-                return Verdict::Replace(format!(
+                return Ok(Verdict::Replace(format!(
                     "{host}: plugin digest {} differs from this build's {plugin}",
                     record.plugin.digest
-                ))
+                )))
             }
             Ok(_) => {}
         }
@@ -736,14 +837,26 @@ impl Compat {
             .relay_drain(record)
             .or_else(|| self.untrusted_at(record, holders).map(Verdict::Drain))
         {
-            return drain;
+            return Ok(drain);
         }
-        let sidecar = opencode2_launch
-            .and_then(|(root, _)| crate::opencode2::auth_plugins::read(root, record));
+        let sidecar = if let Some((root, _)) =
+            opencode2_launch.filter(|_| record.host_id == crate::opencode2::held::HOST_ID)
+        {
+            let read = crate::opencode2::auth_plugins::read(root, record);
+            if self.sign_in_read.pending(record, read.is_err()) {
+                return Err(format!(
+                    "the OpenCode 2 sign-in record can't be read: {}",
+                    read.unwrap_err()
+                ));
+            }
+            read.ok().flatten()
+        } else {
+            None
+        };
         let held_launch = sidecar
             .as_ref()
             .map_or(record.launch_digest.as_str(), |s| s.held_digest());
-        match &expected.launch {
+        Ok(match &expected.launch {
             Ok(launch) if launch == held_launch && sidecar.as_ref().is_none_or(|s| s.state == crate::opencode2::auth_plugins::State::Applied) => Verdict::Adopt,
             Ok(_) if sidecar.as_ref().zip(opencode2_launch).is_some_and(|(s, (_, facts))| {
                 // A sign-in update does not change the running server's model paths.
@@ -762,7 +875,7 @@ impl Compat {
                     if let Some(flagged) = latest.as_ref().and_then(|latest| {
                         latest.flag_if_only_paths_changed(record, holders, held_launch)
                     }) {
-                        return flagged;
+                        return Ok(flagged);
                     }
                 }
                 Verdict::Drain(format!(
@@ -779,7 +892,7 @@ impl Compat {
             Err(reason) => Verdict::AdoptFlagged(format!(
                 "{host}: this build's launch digest can't be computed ({reason}); the host keeps its settings until its next launch"
             )),
-        }
+        })
     }
 
     /// Whether this instance may attach to the host `record` names and serve it: every
@@ -813,7 +926,7 @@ impl Compat {
                 None => launch.source.clone(),
             })
             .or_else(|| self.source.clone())?;
-        if !matches!(self.verdict(record), Verdict::Leave(_)) {
+        if !matches!(self.compare(record, None), Ok(Verdict::Leave(_))) {
             return None;
         }
         let host = record.host_id.clone();

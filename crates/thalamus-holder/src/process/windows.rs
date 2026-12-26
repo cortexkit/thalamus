@@ -102,7 +102,9 @@ pub(super) fn launch_host(
     }
     let mut token_handle = None;
     if let (Some(link), Some((url, token))) = (&spec.plugin_link, &plugin) {
-        env.insert(link.url_variable.clone(), url.clone());
+        for (name, address) in link.addresses(url) {
+            env.insert(name.to_owned(), address);
+        }
         if !link.withhold_token {
             if let Some(variable) = &link.token_fd_variable {
                 token_handle = Some((variable.clone(), pipes::token_pipe(token)?));

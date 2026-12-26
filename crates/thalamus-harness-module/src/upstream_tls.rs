@@ -152,6 +152,23 @@ pub(crate) fn connection_fault(error: &(dyn std::error::Error + 'static)) -> Opt
     }
 }
 
+/// What kept the connection of `error` from coming to stand, as a sentence for people. `None`
+/// when it was neither the server's certificate nor the proxy.
+pub(crate) fn fault_words(error: &(dyn std::error::Error + 'static)) -> Option<String> {
+    if let Some(words) = proxy_words(error) {
+        return Some(words);
+    }
+    Some(
+        match connection_fault(error)? {
+            Fault::Untrusted => "this computer doesn't trust the server's certificate",
+            Fault::Expired => "the server's certificate has expired or isn't valid yet",
+            Fault::WrongHost => "the server's certificate belongs to another address",
+            Fault::ProxyUnreachable | Fault::ProxyRefused | Fault::ProxyWantsSignIn => return None,
+        }
+        .into(),
+    )
+}
+
 /// What the proxy did wrong, as a sentence for people: it names the proxy's host and port, never
 /// its name or password. `None` when no proxy had a part in `error`.
 pub(crate) fn proxy_words(error: &(dyn std::error::Error + 'static)) -> Option<String> {

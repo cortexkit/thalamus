@@ -89,7 +89,10 @@ fn test_image() -> std::io::Result<std::path::PathBuf> {
             // Cargo run would build it all a third time.
             for (name, _) in std::env::vars_os() {
                 if let Some(name) = name.to_str() {
-                    if name.starts_with("CARGO_PKG_") || name.starts_with("CARGO_MANIFEST_") {
+                    if name == "OUT_DIR"
+                        || name.starts_with("CARGO_PKG_")
+                        || name.starts_with("CARGO_MANIFEST_")
+                    {
                         build.env_remove(name);
                     }
                 }

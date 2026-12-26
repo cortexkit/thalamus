@@ -54,8 +54,8 @@ pub enum HostLane {
     V2,
 }
 
-/// The versions this module was checked with. It installs only these; a person's own OpenCode
-/// may also be another one that [`runs`].
+/// The versions this module was checked with. The signed version list can offer a later one, and
+/// a person's own OpenCode can be another one, too ([`runs`]).
 pub const ACCEPTED: &[&str] = &[
     "2.0.26", "2.3.2", "2.4.1", "2.4.2", "2.4.3", "2.4.4", "2.4.5", "2.4.6", "2.5.0", "2.5.1",
     "2.6.0", "2.6.1", "2.6.2", "2.6.3", "2.6.4", "2.6.5", "2.6.6", "2.6.7",
@@ -87,9 +87,16 @@ fn since(version: &str, first: Release) -> bool {
     release(version).is_some_and(|release| release >= first)
 }
 
-/// Whether this module starts `version`: any OpenCode 2 from [`OLDEST`] on.
+/// Whether a running `version` takes over a changed model list from the address it was given
+/// (`OPENCODE_MODELS_URL`) when it was started with a list in a file, too.
+pub fn follows_a_model_list(version: &str) -> bool {
+    since(version, (2, 6, 7))
+}
+
+/// Whether this module starts `version`: any OpenCode from [`OLDEST`] on, also one of a later
+/// main version. One that turned out not to work is refused by the signed version list.
 pub fn runs(version: &str) -> bool {
-    accepted(version) || since(version, OLDEST) && !since(version, (3, 0, 0))
+    accepted(version) || since(version, OLDEST)
 }
 
 /// Whether `version` is an OpenCode 1.
@@ -103,9 +110,6 @@ pub fn unsupported(version: &str) -> Option<String> {
         return None;
     }
     Some(match release(version) {
-        Some((major, ..)) if major > 2 => {
-            format!("OpenCode {version} is too new for this CortexKit. Run `ck upgrade`.")
-        }
         Some((2, ..)) => format!(
             "OpenCode {version} is too old for CortexKit. It needs OpenCode 2.3.2 or later."
         ),

@@ -165,14 +165,7 @@ fn the_module_has_one_identity() {
             .to_string();
         assert!(error.contains("--pi-heads"), "{error}");
     }
-    assert_eq!(
-        thalamus_harness_module::runner_module("pi"),
-        "thalamus-harness"
-    );
-    assert_eq!(
-        thalamus_harness_module::runner_module("opencode2"),
-        "thalamus-harness"
-    );
+    assert_eq!(thalamus_harness_module::MODULE_ID, "thalamus-harness");
 }
 
 #[test]
@@ -181,7 +174,13 @@ fn version_and_migration_chains_are_offline() {
     let output = Command::new(&binary).arg("--version").output().unwrap();
     assert!(output.status.success());
     let version = String::from_utf8(output.stdout).unwrap();
-    assert!(version.starts_with("ck-thalamus-harness 0.1.0 (") && version.ends_with(")\n"));
+    assert!(
+        version.starts_with(concat!(
+            "ck-thalamus-harness ",
+            env!("CARGO_PKG_VERSION"),
+            " ("
+        )) && version.ends_with(")\n")
+    );
     let output = Command::new(&binary)
         .arg("--migration-chains")
         .output()
@@ -210,6 +209,7 @@ fn version_and_migration_chains_are_offline() {
                 ("thalamus_stopped_steps", 1_u32),
                 ("thalamus_submit_call_index", 1_u32),
                 ("thalamus_import_prepare", 1_u32),
+                ("thalamus_import_deletion", 1_u32),
                 ("thalamus_tool_result", 1_u32),
                 ("thalamus_call_recovery", 1_u32),
                 ("thalamus_idle_checks", 1_u32),
@@ -220,6 +220,8 @@ fn version_and_migration_chains_are_offline() {
                 ("thalamus_step_pictures", 1_u32),
                 ("thalamus_journal_position", 1_u32),
                 ("thalamus_bring_back", 1_u32),
+                ("thalamus_bring_back_chosen_folder", 1_u32),
+                ("thalamus_bring_back_held_files", 1_u32),
                 ("thalamus_open_turn_notes", 1_u32),
                 ("thalamus_ride_refs", 1_u32),
             ]
@@ -228,6 +230,67 @@ fn version_and_migration_chains_are_offline() {
             .collect()
         )
     );
+}
+
+/// The answers that the backup service reads: one object on the last line, and the exit code.
+#[test]
+fn restore_answers_in_json_and_goes_back() {
+    let binary = staged_harness();
+    let root = tempfile::tempdir().unwrap();
+    let (folder, data) = (root.path().join("backup"), root.path().join("data"));
+    let run = |args: &[&std::ffi::OsStr]| {
+        let output = Command::new(&binary)
+            .arg("restore")
+            .args(args)
+            .args(["--json".as_ref(), "--into".as_ref(), data.as_os_str()])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let last = stdout.lines().last().unwrap_or_default();
+        let answer: serde_json::Value = serde_json::from_str(last).unwrap();
+        assert!(!answer["sentence"].as_str().unwrap().is_empty());
+        (output.status.code().unwrap(), answer)
+    };
+    let (code, answer) = run(&[]);
+    assert_eq!((code, &answer["code"]), (2, &"usage".into()));
+    std::fs::create_dir(&folder).unwrap();
+    let (code, answer) = run(&[folder.as_ref()]);
+    assert_eq!(code, 1);
+    assert_eq!(answer["result"], "refused");
+    assert_eq!(answer["code"], "backup-without-store");
+    assert_eq!(answer["comes_back"], serde_json::json!([]));
+    assert!(answer.get("undo").is_none());
+
+    let store = folder.join("thalamus-harness_store/store.db");
+    std::fs::create_dir(store.parent().unwrap()).unwrap();
+    rusqlite::Connection::open(&store)
+        .unwrap()
+        .execute_batch(include_str!("../test-vectors/store-schema-baseline.sql"))
+        .unwrap();
+    let none = serde_json::json!([{"what": "chats", "count": 0}]);
+    let (code, answer) = run(&[folder.as_ref(), "--check".as_ref()]);
+    assert_eq!((code, &answer["result"]), (0, &"would_place".into()));
+    assert_eq!((&answer["comes_back"], &answer["here_now"]), (&none, &none));
+    assert_eq!(answer["code"], "would_place_waiting_not_sent");
+    let size = std::fs::metadata(&store).unwrap().len();
+    assert_eq!(answer["needs_bytes"], size);
+    assert!(answer.get("undo").is_none());
+    assert!(!data.join("store.db").exists());
+
+    let (code, answer) = run(&[folder.as_ref()]);
+    assert_eq!((code, &answer["result"]), (0, &"placed".into()));
+    assert_eq!(answer["code"], "placed_waiting_not_sent");
+    assert!(data.join("store.db").exists());
+    let undo = std::path::PathBuf::from(answer["undo"].as_str().unwrap());
+    let (code, answer) = run(&["--undo".as_ref(), undo.as_ref()]);
+    assert_eq!((code, &answer["result"]), (0, &"placed".into()));
+    assert_eq!(
+        (&answer["code"], &answer["needs_bytes"]),
+        (&"undone".into(), &0.into())
+    );
+    assert!(!data.join("store.db").exists());
+    let (code, answer) = run(&["--undo".as_ref(), undo.as_ref()]);
+    assert_eq!((code, &answer["code"]), (1, &"undo-folder-used".into()));
 }
 
 #[test]
@@ -297,6 +360,8 @@ fn restore_install_accepts_the_squash_point_but_refuses_an_older_backup() {
             ("thalamus_agent_data".into(), 1),
             ("thalamus_block_order".into(), 1),
             ("thalamus_bring_back".into(), 1),
+            ("thalamus_bring_back_chosen_folder".into(), 1),
+            ("thalamus_bring_back_held_files".into(), 1),
             ("thalamus_budget_release".into(), 1),
             ("thalamus_call_recovery".into(), 1),
             ("thalamus_client_messages".into(), 1),
@@ -306,6 +371,7 @@ fn restore_install_accepts_the_squash_point_but_refuses_an_older_backup() {
             ("thalamus_high_water".into(), 1),
             ("thalamus_idle_checks".into(), 1),
             ("thalamus_import".into(), 1),
+            ("thalamus_import_deletion".into(), 1),
             ("thalamus_import_prepare".into(), 1),
             ("thalamus_journal_position".into(), 1),
             ("thalamus_ledger".into(), 1),

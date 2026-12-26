@@ -477,13 +477,39 @@ impl Runner {
         if !delivered {
             self.observe_locked(&session_ref, &mut guard).await;
         }
-        let session = self
-            .session(&session_ref)?
-            .ok_or_else(|| Refusal::transient("session record missing"))?;
-        let found = match self.existing_send(binding, Some(&session), &request.send_id)? {
-            None => Found::Answer(PromoteReply::NotQueued),
-            Some(send) => self.promotion_of(&session_ref, &session, send)?,
+        let find = || {
+            let session = self
+                .session(&session_ref)?
+                .ok_or_else(|| Refusal::transient("session record missing"))?;
+            let found = match self.existing_send(binding, Some(&session), &request.send_id)? {
+                None => Found::Answer(PromoteReply::NotQueued),
+                Some(send) => self.promotion_of(&session_ref, &session, send)?,
+            };
+            Ok::<_, Refusal>((session, found))
         };
+        let (mut session, mut found) = find()?;
+        if let Found::Promote(send, run_id) = &found {
+            let mimes = self.store.delivery_upload_types(&send.delivery_id)?;
+            if !mimes.is_empty() {
+                let run_id = run_id.clone();
+                let run: Option<RunRecord> =
+                    self.store.read(&session_ref, |tx| tx.run_state(&run_id))?;
+                let model = run.and_then(|run| run.model);
+                let taken = self
+                    .model_takes(&session_ref, &session, model.as_ref(), &mimes, &mut guard)
+                    .await?;
+                // The lock was given up to ask the host, so what is true of the send is read
+                // again.
+                (session, found) = find()?;
+                let same = matches!(&found, Found::Promote(_, now) if *now == run_id);
+                if !taken && same {
+                    // It keeps its place, and starts a turn on its own model.
+                    found = Found::Answer(PromoteReply::NotPromoted {
+                        reason: PromoteReason::Unknown(errors::MEDIA_UNSUPPORTED.into()),
+                    });
+                }
+            }
+        }
         let now = self.now();
         let kept = |reply: &PromoteReply| {
             json!({"send_id": request.send_id,
@@ -532,7 +558,8 @@ impl Runner {
                 };
                 // Hand the steer to the host now, as the next observation would, so it
                 // reaches the running turn's next step.
-                self.observe_locked(&session_ref, &mut guard).await;
+                self.observe_locked_to_hand_over(&session_ref, &mut guard)
+                    .await;
                 stored
             }
         };

@@ -77,17 +77,11 @@ pub(crate) fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()
     // otherwise numbers handed out before the restore could be handed out again once it
     // thaws. The move's write fences would refuse that and fail the whole open, so they
     // are dropped for this transaction only and put back before it commits.
-    let fenced = exists(tx, "runner_move_freeze")?;
-    if fenced {
-        crate::agent_data::fences::lift_all(tx)?;
-    }
-    repair_counters(tx, scrub)?;
-    // In the same transaction, so that a stop right after it can't lose the order.
-    crate::agent_streams::bring_back::owe(tx)?;
-    if fenced {
-        crate::agent_data::fences::restore(tx)?;
-    }
-    Ok(())
+    crate::agent_data::fences::lifted(tx, || {
+        repair_counters(tx, scrub)?;
+        // In the same transaction, so that a stop right after it can't lose the order.
+        crate::agent_streams::bring_back::owe(tx)
+    })
 }
 
 fn repair_counters(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {

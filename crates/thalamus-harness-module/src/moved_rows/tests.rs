@@ -191,34 +191,6 @@ fn a_sample_spreads_evenly_with_the_first_and_last_lines() {
     assert!(spread.windows(2).all(|pair| pair[0] < pair[1]));
 }
 
-#[test]
-fn arguments_are_checked_before_anything_is_read() {
-    let parse = |args: &[&str]| parse(args.iter().map(OsString::from).collect());
-    assert_eq!(
-        parse(&["--data", "d", "--session", "ses_1", "--from", "r.jsonl"]).unwrap(),
-        Args {
-            data: "d".into(),
-            session: "ses_1".into(),
-            from: "r.jsonl".into(),
-        }
-    );
-    assert!(parse(&["--data", "d", "--session", "ses_1"]).is_err());
-    assert!(parse(&[
-        "--data",
-        "d",
-        "--data",
-        "e",
-        "--session",
-        "s",
-        "--from",
-        "f"
-    ])
-    .is_err());
-    assert!(parse(&["--data", "d", "--session", "s", "--from", "f", "--bad"]).is_err());
-    assert!(parse(&["--bad", "--data", "d", "--session", "s", "--from", "f"]).is_err());
-    assert!(parse(&["--data", "", "--session", "s", "--from", "f"]).is_err());
-}
-
 /// The command is reached from the module's command line, and an unknown flag is refused
 /// before anything is read or written.
 #[test]
