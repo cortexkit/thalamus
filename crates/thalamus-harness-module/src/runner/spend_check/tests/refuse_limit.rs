@@ -373,3 +373,59 @@ async fn wait_and_absence_keep_the_same_pause_even_after_a_refusing_steer() {
         assert!(question.get("card").is_none());
     }
 }
+
+const VECTORS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/test-vectors/thalamus-refused-spend-limit-v1"
+);
+
+/// What the sender of a message with `on_spend_limit: "refuse"` reads, compared with the
+/// published set, or written into the folder that `THALAMUS_REFUSED_SPEND_LIMIT_SAMPLES` names.
+#[tokio::test(start_paused = true)]
+async fn the_published_samples_are_what_a_refused_limit_answers() {
+    let mut samples = std::collections::BTreeMap::new();
+    let mut add = |name: &str, body: Value| {
+        let text = serde_json::to_string_pretty(&body).unwrap() + "\n";
+        samples.insert(format!("{name}.json"), text);
+    };
+    let mut refuses = send("first");
+    refuses["on_spend_limit"] = json!("refuse");
+    {
+        let f = stand_in::fixture();
+        let owner = stand_in::owner();
+        f.runner.set_spend_limit_refusals(true);
+        let mut other = refuses.clone();
+        other["on_spend_limit"] = json!("later");
+        let refused = f.call(&owner, "session.send", other).await.unwrap_err();
+        add("another-value.refusal", json!(refused));
+
+        let fake = Fake::new();
+        declares_card(&fake);
+        deny(&fake);
+        f.runner.set_routing(Relay::new(fake));
+        let reply = f.call(&owner, "session.send", refuses).await.unwrap();
+        add(
+            "before-the-start.run-status.reply",
+            run_status(&f, &owner, &reply["run_id"]).await,
+        );
+        add("before-the-start.send.reply", reply);
+        let head = f.call(&owner, "session.head", json!({})).await.unwrap();
+        add("before-the-start.head.reply", head);
+    }
+    let rig =
+        Rig::start_with_spend_policy(stand_in::owner(), false, false, Some("refuse"), |fake| {
+            declares_card(fake);
+            fake.answer.lock().unwrap().as_mut().unwrap()["account"]["method"] = json!("apikey");
+        })
+        .await;
+    *rig.fake.verdict_reply.lock().unwrap() = Ok(refused());
+    assert_eq!(rig.main("first-step").await, ended());
+    add(
+        "during-the-turn.run-status.reply",
+        run_status(&rig.f, &rig.owner, &json!(rig.run)).await,
+    );
+    let asked = json!({"send_id":"first"});
+    let status = rig.f.call(&rig.owner, "session.send_status", asked).await;
+    add("during-the-turn.send-status.reply", status.unwrap());
+    crate::runner::tests::check_samples(VECTORS, "THALAMUS_REFUSED_SPEND_LIMIT_SAMPLES", samples);
+}

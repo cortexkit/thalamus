@@ -482,3 +482,52 @@ async fn held_plugin_cache_answers_turn_warming_off() {
         assert!(answer["cache"].is_null());
     }
 }
+
+const VECTORS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../thalamus-harness-module/test-vectors/thalamus-session-hold-v1"
+);
+
+/// What a chat that its owner put to sleep answers, compared with the published set, or written
+/// into the folder that `THALAMUS_SESSION_HOLD_SAMPLES` names.
+#[tokio::test]
+async fn the_published_samples_are_what_a_chat_on_hold_answers() {
+    let mut samples = BTreeMap::new();
+    let mut add = |name: &str, body: Value| {
+        let text = serde_json::to_string_pretty(&body).unwrap() + "\n";
+        samples.insert(format!("{name}.json"), text);
+    };
+    let chat = Chat::new(host::OPENCODE2).await;
+    chat.f.runner.set_session_holds(true);
+    add("hold-on.reply", chat.hold(true, 1).await);
+    chat.f.clock.fetch_add(50, SeqCst);
+    let sent = chat.send("second").await;
+    chat.f.handover_finished(&chat.key).await;
+    let run = json!({"run_id": sent["run_id"]});
+    add("send.reply", sent);
+    add("send-status.reply", chat.status("second").await);
+    add("run-status.reply", chat.call("run.status", run).await);
+    add("head.reply", chat.call("session.head", json!({})).await);
+    add(
+        "hold-again-with-an-older-rev.reply",
+        chat.hold(false, 0).await,
+    );
+    add("hold-off.reply", chat.hold(false, 2).await);
+    chat.f.observe(&chat.key).await;
+    add("send-status-after.reply", chat.status("second").await);
+    add(
+        "head-after.reply",
+        chat.call("session.head", json!({})).await,
+    );
+
+    let request = json!({"on": true, "rev": 3});
+    let mut other = binding_as("other");
+    other.identity = chat.owner.identity.clone();
+    let refused = chat.f.call(&other, OP, request.clone()).await.unwrap_err();
+    add("not-the-owner.refusal", json!(refused));
+    let mut unknown = chat.owner.clone();
+    unknown.identity = subc_protocol::BindIdentity::new(host::OPENCODE2, "unknown");
+    let refused = chat.f.call(&unknown, OP, request).await.unwrap_err();
+    add("unknown-chat.refusal", json!(refused));
+    crate::runner::tests::check_samples(VECTORS, "THALAMUS_SESSION_HOLD_SAMPLES", samples);
+}

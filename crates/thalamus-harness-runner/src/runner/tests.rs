@@ -129,6 +129,36 @@ pub fn record_host_parity_sample(name: &str, body: &Value) {
     std::fs::write(directory.join(name), encoded).unwrap();
 }
 
+/// Compare `samples` with the published set in the folder `published`, its README and its sums
+/// included, or write them into the folder that the environment variable `record` names.
+pub fn check_samples(published: &str, record: &str, mut samples: BTreeMap<String, String>) {
+    use std::path::Path;
+
+    for (name, text) in &samples {
+        assert!(private(text).is_none(), "personal data in {name}");
+    }
+    if let Some(folder) = std::env::var_os(record) {
+        let folder = Path::new(&folder);
+        std::fs::create_dir_all(folder).unwrap();
+        for (name, text) in samples {
+            std::fs::write(folder.join(name), text).unwrap();
+        }
+        return;
+    }
+    let read = |name: &str| std::fs::read_to_string(Path::new(published).join(name)).unwrap();
+    samples.insert("README.md".into(), read("README.md"));
+    let mut sums = String::new();
+    for (name, text) in &samples {
+        assert_eq!(
+            &read(name),
+            text,
+            "{name}: publish a new version of the set"
+        );
+        sums += &format!("{:x}  {name}\n", Sha256::digest(text));
+    }
+    assert_eq!(read("SHA256SUMS"), sums);
+}
+
 pub fn record_runner_entry_sample(name: &str, body: &Value) {
     let Some(directory) = std::env::var_os("THALAMUS_RUNNER_ENTRY_SAMPLES") else {
         return;

@@ -3,8 +3,7 @@
 use super::host::ModelUnavailable::{self, NotSignedIn, Unknown};
 use super::*;
 use cortexkit_role_llm_runner::send::REASON_START_REFUSED;
-use sha2::{Digest, Sha256};
-use std::{path::Path, sync::atomic::Ordering::SeqCst};
+use std::sync::atomic::Ordering::SeqCst;
 
 const PROVIDER: &str = "anthropic";
 const MODEL: &str = "claude-opus-5";
@@ -403,24 +402,5 @@ async fn the_published_samples_are_what_the_runner_answers() {
     let refused = say(&rig, planned).await.unwrap_err();
     add("plan-unsupported-model", json!(refused));
 
-    if let Some(folder) = std::env::var_os("THALAMUS_MODEL_UNAVAILABLE_SAMPLES") {
-        let folder = Path::new(&folder);
-        std::fs::create_dir_all(folder).unwrap();
-        for (name, text) in samples {
-            std::fs::write(folder.join(name), text).unwrap();
-        }
-        return;
-    }
-    let read = |name: &str| std::fs::read_to_string(Path::new(VECTORS).join(name)).unwrap();
-    samples.insert("README.md".into(), read("README.md"));
-    let mut sums = String::new();
-    for (name, text) in &samples {
-        assert_eq!(
-            &read(name),
-            text,
-            "{name}: publish a new version of the set"
-        );
-        sums += &format!("{:x}  {name}\n", Sha256::digest(text));
-    }
-    assert_eq!(read("SHA256SUMS"), sums);
+    tests::check_samples(VECTORS, "THALAMUS_MODEL_UNAVAILABLE_SAMPLES", samples);
 }
