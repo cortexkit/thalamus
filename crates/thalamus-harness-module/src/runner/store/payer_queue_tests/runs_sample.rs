@@ -67,11 +67,7 @@ async fn payer_runs_sample_records_head_and_worker_rows_with_their_turn_events()
         let host = session.host.as_mut().unwrap();
         host.host.harness = identity;
         host.native_id.0 = native.into();
-        let reference = SessionRef::of(
-            crate::runner_module(harness),
-            event_harness,
-            &session.session,
-        );
+        let reference = SessionRef::of(crate::MODULE_ID, event_harness, &session.session);
         let reference = reference.as_str();
         let run = format!("run_sample_{role}");
         let mid = format!("entry_sample_{role}");

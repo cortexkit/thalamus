@@ -29,6 +29,11 @@ impl Profile {
         self.reads.values().map(|(calls, _)| calls).sum()
     }
 
+    /// How many times a value of the type or kind `name` was decoded.
+    pub(in crate::runner) fn decode_calls(&self, name: &str) -> usize {
+        self.decodes.get(name).map_or(0, |(calls, _)| *calls)
+    }
+
     pub(super) fn work_calls(&self, name: &str) -> usize {
         self.work.get(name).map_or(0, |(calls, _)| *calls)
     }

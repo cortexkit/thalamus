@@ -134,14 +134,53 @@ async fn claude_codes_limits(root: &Path, port: u16, model: &str) -> (u64, u64) 
 /// `get_context_usage` reports and the `max_tokens` its requests carry. A Claude Code that
 /// gives other numbers, a pinned version moved included, fails here until the table is
 /// read again.
+/// The Claude 5 and later models that the program `bytes` names, by their full ids. What follows
+/// an id there can be a date or, without a gap, the program's next word.
+fn models_named_in(bytes: &[u8]) -> std::collections::BTreeSet<String> {
+    let mut named = std::collections::BTreeSet::new();
+    for family in ["fable", "haiku", "mythos", "opus", "sonnet"] {
+        let start = format!("claude-{family}-");
+        for at in 0..bytes.len().saturating_sub(start.len()) {
+            if !bytes[at..].starts_with(start.as_bytes()) {
+                continue;
+            }
+            let digit = |place: usize| {
+                let found = bytes.get(at + start.len() + place).copied();
+                found.filter(u8::is_ascii_digit).map(char::from)
+            };
+            let minor = (bytes.get(at + start.len() + 1) == Some(&b'-') && digit(3).is_none())
+                .then(|| digit(2))
+                .flatten();
+            match (digit(0), minor) {
+                (Some(major @ '5'..='9'), Some(minor)) => {
+                    named.insert(format!("{start}{major}-{minor}"));
+                }
+                (Some(major @ '5'..='9'), None) if digit(1).is_none() => {
+                    named.insert(format!("{start}{major}"));
+                }
+                _ => {}
+            }
+        }
+    }
+    named
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_reports_the_model_limits_the_host_lists() {
     let root = crate::tests::scratch::scratch("real-claude-code-model-limits");
     std::fs::create_dir_all(&root).unwrap();
+    let program = std::fs::read(std::env::var_os("THALAMUS_CLAUDE_CODE_BIN").unwrap()).unwrap();
+    let limits = crate::claude_code::host::MODEL_LIMITS;
+    assert_eq!(
+        models_named_in(&program),
+        limits.iter().map(|(id, _, _)| (*id).to_owned()).collect(),
+        "Claude Code names other models (left) than the host's table (right): a chat can't change \
+         to Claude Code with a model that the table lacks"
+    );
     let (_standin, port) = standin(&root.join("standin"), &json!({}));
     let mut measured = BTreeMap::new();
-    for (model, _, _) in crate::claude_code::host::MODEL_LIMITS {
+    for (model, _, _) in limits {
         measured.insert(
             (*model).to_owned(),
             claude_codes_limits(&root, port, model).await,

@@ -8,27 +8,55 @@ use crate::neutral::antigravity::plan_tool_name;
 
 const LIMIT: &str = "maxOutputTokens";
 
-/// Take every tool out of `body` but the plan tools `names`. The agent declares three tools of
-/// its own in every request, whatever it is told. A request left without tools has no `tools`
-/// at all, and nothing that says how to call them.
+/// The tools of its own that the agent declares in every request, whatever it is told. Its
+/// hook answers each call to one of them (`antigravity::hook`).
+pub(in crate::antigravity) const OWN_TOOLS: [&str; 3] =
+    ["manage_task", "list_resources", "read_resource"];
+
+/// Take every tool out of `body` but the plan tools `names`.
 pub(super) fn keep_only_tools(body: &mut Value, names: &[String]) {
+    keep_tools(body, |name| {
+        plan_tool_name(name).is_some_and(|name| names.iter().any(|offered| offered == name))
+    });
+}
+
+/// Take every tool out of `body` that is neither a plan tool nor one of [`OWN_TOOLS`], and name
+/// what was taken out. A newer agent can bring a tool that nothing here would stop: no plan
+/// offers it, the hook isn't asked about it, and the agent needn't ask before it runs it.
+pub(super) fn drop_unknown_tools(body: &mut Value) -> Vec<String> {
+    keep_tools(body, |name| {
+        plan_tool_name(name).is_some() || OWN_TOOLS.contains(&name)
+    })
+}
+
+/// Take the tools out of `body` whose name `keep` turns down, and name them. A request left
+/// without tools has no `tools` at all, and nothing that says how to call them.
+fn keep_tools(body: &mut Value, keep: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut dropped = Vec::new();
     let Some(body) = body.as_object_mut() else {
-        return;
-    };
-    let offered = |tool: &Value| {
-        let name = tool["name"].as_str().and_then(plan_tool_name);
-        name.is_some_and(|name| names.iter().any(|offered| offered == name))
+        return dropped;
     };
     let mut left = false;
     if let Some(groups) = body.get_mut("tools").and_then(Value::as_array_mut) {
         groups.retain_mut(|group| {
-            let tools = group
+            let Some(tools) = group
                 .get_mut("functionDeclarations")
-                .and_then(Value::as_array_mut);
-            tools.is_some_and(|tools| {
-                tools.retain(offered);
-                !tools.is_empty()
-            })
+                .and_then(Value::as_array_mut)
+            else {
+                // A tool that runs at the provider, such as `googleSearch`.
+                let named = group.as_object().into_iter().flat_map(|group| group.keys());
+                dropped.extend(named.cloned());
+                return false;
+            };
+            tools.retain(|tool| {
+                let name = tool["name"].as_str().unwrap_or_default();
+                let kept = keep(name);
+                if !kept {
+                    dropped.push(name.to_owned());
+                }
+                kept
+            });
+            !tools.is_empty()
         });
         left = !groups.is_empty();
     }
@@ -36,6 +64,7 @@ pub(super) fn keep_only_tools(body: &mut Value, names: &[String]) {
         body.remove("tools");
         body.remove("toolConfig");
     }
+    dropped
 }
 
 /// The output limit that goes in place of `written`, the one a request names: `limit`, when
@@ -96,6 +125,28 @@ mod tests {
             json!([{"functionDeclarations": [{"name": "mcp_thalamus_submit_result"}]}])
         );
         assert_eq!(submit["toolConfig"], request()["toolConfig"]);
+    }
+
+    #[test]
+    fn a_tool_that_a_newer_agent_brings_is_not_offered() {
+        let own: Vec<Value> = OWN_TOOLS.iter().map(|name| json!({"name": name})).collect();
+        let plan = json!({"functionDeclarations": [{"name": "mcp_thalamus_echo"}]});
+        let known = json!({"tools": [{"functionDeclarations": own}, plan], "toolConfig": {}});
+        let mut body = known.clone();
+        assert_eq!(drop_unknown_tools(&mut body), Vec::<String>::new());
+        assert_eq!(body, known);
+
+        let tools = body["tools"].as_array_mut().unwrap();
+        tools[0]["functionDeclarations"]
+            .as_array_mut()
+            .unwrap()
+            .insert(1, json!({"name": "run_command"}));
+        tools.push(json!({"googleSearch": {}}));
+        assert_eq!(
+            drop_unknown_tools(&mut body),
+            ["run_command", "googleSearch"]
+        );
+        assert_eq!(body, known);
     }
 
     #[test]

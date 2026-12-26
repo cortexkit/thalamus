@@ -103,6 +103,19 @@ pub(super) fn live_opencode_servers(data: &Path) -> usize {
     pids.len()
 }
 
+pub(super) fn release_model(mock: &Mock) {
+    let released = Command::new("/usr/bin/curl")
+        .args([
+            "-fsS",
+            "-X",
+            "POST",
+            &format!("http://127.0.0.1:{}/release", mock.1),
+        ])
+        .status()
+        .unwrap();
+    assert!(released.success());
+}
+
 /// The run's status once it has ended.
 #[cfg(any(target_os = "macos", feature = "real-engram"))]
 pub(super) async fn settled(rig: &Rig, harness: &str, session: &str, run: &str) -> Value {
