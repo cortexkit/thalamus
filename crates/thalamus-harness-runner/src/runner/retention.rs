@@ -538,6 +538,7 @@ impl Runner {
                 if !harness_release
                     && !session.parked
                     && !self.names_nothing_here(&session)
+                    && !self.harness_is_off(&session)
                     && self
                         .host_for(&session)?
                         .parks_before_retirement(&session.launch)
@@ -550,9 +551,12 @@ impl Runner {
                     };
                     session = parked;
                 }
-                if !self
-                    .retirement_reader_ready(session_ref, &session, guard)
-                    .await?
+                // Of a harness that is switched off, only the runner's own part goes now. The
+                // reader reads the harness's copy, which stays until the harness is back.
+                if !self.harness_is_off(&session)
+                    && !self
+                        .retirement_reader_ready(session_ref, &session, guard)
+                        .await?
                 {
                     return Ok(());
                 }
@@ -854,6 +858,31 @@ impl Runner {
             .is_some_and(|host| host.names_nothing_here(session))
     }
 
+    /// Whether the person switched the chat's harness off, so that nothing here can stop it,
+    /// read it or delete its copy of the chat.
+    fn harness_is_off(&self, session: &SessionRecord) -> bool {
+        !self.hosts.contains_key(&session.harness)
+    }
+
+    /// Whether everything of a retired chat is erased that can be now. The copy of a harness
+    /// that is switched off goes once it is switched on again.
+    pub(crate) fn erased_as_far_as_possible(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+    ) -> Result<bool, Error> {
+        if !self.harness_is_off(session) {
+            return self.cleanup_complete(session_ref, &session.lineage);
+        }
+        self.store.read(session_ref, |tx| {
+            let [compaction, shim, _] = tx.cleanup_pending(&session.lineage)?;
+            Ok(tx.cleanup_started(&session.lineage)?
+                && !tx.content_erase_pending()?
+                && !compaction
+                && !shim)
+        })
+    }
+
     pub fn cleanup_complete(&self, session_ref: &str, lineage: &str) -> Result<bool, Error> {
         self.store.read(session_ref, |tx| {
             Ok(tx.cleanup_started(lineage)?
@@ -972,7 +1001,8 @@ impl Runner {
         // Stop native writers before removing external copies. A failed stop leaves
         // those cleanup receipts pending; the watcher will try again.
         let elsewhere = self.names_nothing_here(session);
-        if pending[2] && !exempt && !elsewhere {
+        let off = !elsewhere && self.harness_is_off(session);
+        if pending[2] && !exempt && !elsewhere && !off {
             if let Some(host) = &session.host {
                 self.session_io(
                     session_ref,
@@ -999,6 +1029,11 @@ impl Runner {
             } else if let Err(error) = erased {
                 tracing::warn!(target: "runner", %error, "shim journal erasure will retry");
             }
+        }
+        if off && !exempt {
+            // The backup's copy doesn't wait for a harness that may never be switched on again.
+            self.stream_discard_wake.notify_one();
+            return Ok(());
         }
         if pending[2] {
             // Keep the native history of an agent's long-lived head only while its
@@ -1278,7 +1313,7 @@ fn replay_removal_with_scope(
         );
     // The copy can hold the same lifetime on an earlier line, from before a restore or a rewrite
     // moved it, or a lifetime that ended before it. Only a later one stays.
-    if exact && !super::lineage::is_or_precedes(session_ref, &session.lineage, lineage) {
+    if exact && !super::lineage::is_or_precedes(session_ref, &session, lineage) {
         return Ok(());
     }
     if handle.cleanup_started(&session.lineage)? {

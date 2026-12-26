@@ -400,6 +400,44 @@ async fn a_backup_that_was_asked_for_ends_with_its_session() {
     assert_eq!(rig.worker(&producer).one().await.unwrap(), None);
 }
 
+/// The person switched the harness off and then deletes a chat of it. The records and the backup
+/// go at once. The harness's own copy goes when it is switched on again.
+#[tokio::test(start_paused = true)]
+async fn a_chat_is_deleted_although_its_harness_is_switched_off() {
+    let mut rig = Rig::asking(false, true, [], false).await;
+    let naming = crate::agent_data::STREAM_NAMING;
+    let producer = rig.producer(naming, Some(rig.head()));
+    streamed(&rig, &producer, FIRST_CHAT).await;
+    drop(producer);
+    let hosts = rig.runner.runner.hosts.clone();
+    rig.runner.restart_with(Default::default());
+    let producer = rig.producer(naming, None);
+    let worker = rig.worker(&producer);
+
+    let released = rig.runner.call(&rig.binding, "session.release", json!({}));
+    assert_eq!(released.await.unwrap(), json!({"state":"deleted"}));
+    let record = rig.runner.runner.session(&rig.session).unwrap().unwrap();
+    let runner = &rig.runner.runner;
+    assert!(runner
+        .erased_as_far_as_possible(&rig.session, &record)
+        .unwrap());
+    assert!(!runner
+        .cleanup_complete(&rig.session, &record.lineage)
+        .unwrap());
+    assert_eq!(worker.one().await.unwrap(), Some(0));
+    assert_eq!(rig.discards(), [rig.container()]);
+    assert!(!rig.runner.host.session(|session| session.deleted));
+
+    rig.runner.restart_with(hosts);
+    rig.runner.runner.sweep().await;
+    assert!(rig.runner.host.session(|session| session.deleted));
+    assert!(rig
+        .runner
+        .runner
+        .cleanup_complete(&rig.session, &record.lineage)
+        .unwrap());
+}
+
 /// A refusal that passes only after hours doesn't end the attempts: nobody else would
 /// remove what the person deleted.
 #[tokio::test(start_paused = true)]

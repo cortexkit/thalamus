@@ -545,15 +545,15 @@ impl Worker {
         Ok(Some(0))
     }
 
-    /// Whether nothing of the retired session is left on this computer. A record that isn't
-    /// expired is a later session of the same name.
+    /// Whether nothing of the retired session is left on this computer that can be deleted now.
+    /// A record that isn't expired is a later session of the same name.
     fn erased(&self, session: &str) -> Result<bool, crate::Error> {
         let Some(runner) = self.runner.as_ref().and_then(std::sync::Weak::upgrade) else {
             return Ok(true);
         };
         match runner.session(session).map_err(|why| why.message)? {
             Some(record) if record.expired_at.is_some() => {
-                runner.cleanup_complete(session, &record.lineage)
+                runner.erased_as_far_as_possible(session, &record)
             }
             _ => Ok(true),
         }

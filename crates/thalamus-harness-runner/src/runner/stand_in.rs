@@ -1595,13 +1595,17 @@ fn runner_on(
 impl Fixture {
     /// The same store, ledger and host under a new runner, as after a module restart.
     pub fn restart(&mut self) {
+        self.restart_with(self.runner.hosts.clone());
+    }
+    /// A restart after which only `hosts` are switched on.
+    pub fn restart_with(&mut self, hosts: BTreeMap<String, Arc<dyn super::host::Host>>) {
         self.runner = runner_on(
             &self.store,
             &self.ledger,
             &self.host,
             &self.provider,
             &self.clock,
-            self.runner.hosts.clone(),
+            hosts,
         );
     }
     pub async fn call(
