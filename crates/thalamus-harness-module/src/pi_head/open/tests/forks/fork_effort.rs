@@ -150,6 +150,7 @@ async fn fork_effort_rollback_reader_opens_store_and_serves_additive_ask_json() 
         policy: Default::default(),
         attempts: 1,
         answer: Some(reply),
+        written: None,
         run_id: Some("fork-run".into()),
         flight: None,
     };

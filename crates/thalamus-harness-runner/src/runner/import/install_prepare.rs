@@ -8,9 +8,9 @@
 //! cleanup of expired preparations, holds that source's [`Gate`].
 
 use super::{
-    blocking, busy, clean, cleanup, exactly_one, internal, key_reply, opencode1, opencode2,
-    preflight, prepare, running, store_reply, stored_reply, Claim, Destination, Digests, Gate,
-    Prepared, Reply,
+    blocking, busy, clean, cleanup, deleted, exactly_one, internal, key_reply, opencode1,
+    opencode2, preflight, prepare, running, store_reply, stored_reply, Claim, Destination, Digests,
+    Gate, Prepared, Reply,
 };
 use crate::{
     runner::{
@@ -240,17 +240,36 @@ pub async fn serve_from(
     if let Some(reply) = running::ask(runner, &request.request_key, &digest).await {
         return reply;
     }
-    let dest = Destination::preparing(root, &request.source, &id);
     let native = &request.source.session;
-    let gate = Gate::take(runner, dest.harness, native)?;
-    if let Err(missing) = runner.check_import_program(dest.harness).await {
+    let harness = request.source.harness.name();
+    let gate = Gate::for_request(runner, &request.source)?;
+    if let Some(reply) = runner
+        .store
+        .read("", |tx| replayed(tx.tx, &request.request_key, &digest))
+        .map_err(internal)?
+    {
+        return reply;
+    }
+    if let Err(missing) = runner.check_import_program(harness).await {
         // A repeat of a request that was answered before the program went gets its answer.
         let answered = runner
             .store
-            .read("", |tx| replayed(tx.tx, &request.request_key, &digest))
+            .read("", |tx| {
+                if let Some(reply) = replayed(tx.tx, &request.request_key, &digest)? {
+                    return Ok(Some(reply));
+                }
+                Ok(store::source_deleted(tx.tx, harness, native)?
+                    .then(|| Err(super::deleted::busy())))
+            })
             .map_err(internal)?;
         return answered.unwrap_or(Err(missing));
     }
+    let dest = Destination::preparing(
+        root,
+        &request.source,
+        &id,
+        super::deletions(runner, &request.source)?,
+    );
     let now = runner.now();
     let begun = runner
         .store
@@ -267,9 +286,17 @@ pub async fn serve_from(
         if let Err(refusal) = opencode2::resolve(location, root) {
             return fail(runner, &request, &dest, &digest, &id, refusal);
         }
-        let store = location.to_owned();
-        (gate, opencode1_store) =
-            blocking(gate, move || opencode1::is_source(&store).then_some(store)).await?;
+        let (store, chat) = (location.to_owned(), native.clone());
+        let is_source;
+        (gate, is_source) = blocking(gate, move || opencode1::is_source(&store, &chat)).await?;
+        match is_source {
+            Ok(true) => opencode1_store = Some(location.to_owned()),
+            Ok(false) => {}
+            Err(refusal) => return fail(runner, &request, &dest, &digest, &id, refusal),
+        }
+    }
+    if let Err(refusal) = preflight(runner, hosts.as_ref(), root, &dest).await {
+        return fail(runner, &request, &dest, &digest, &id, refusal);
     }
     if let Some(store) = opencode1_store {
         let work = opencode1::Work {
@@ -287,8 +314,7 @@ pub async fn serve_from(
             digest.clone(),
         );
         running::start(runner, &key, &repeat, move |job, stop| async move {
-            let (_gate, outcome) =
-                opencode1::run(this.clone(), gate, work, job, stop, before_check).await?;
+            let (_gate, outcome) = opencode1::run(gate, work, job, stop, before_check).await?;
             match this.upgrade() {
                 Some(runner) => finish(&runner, &request, &dest, &digest, &id, outcome),
                 None => running::stopped(),
@@ -296,9 +322,6 @@ pub async fn serve_from(
         });
         let reply = running::ask(runner, &key, &repeat).await;
         return reply.unwrap_or_else(running::stopped);
-    }
-    if let Err(refusal) = preflight(runner, hosts.as_ref(), root, &dest, native).await {
-        return fail(runner, &request, &dest, &digest, &id, refusal);
     }
     let (stage, root, hosts, native, floor) = (
         dest.clone(),
@@ -308,15 +331,23 @@ pub async fn serve_from(
         request.tag_floor,
     );
     let (_gate, outcome) = blocking(gate, move || {
-        prepare(
+        let location = location.as_deref();
+        let sealed = prepare(
             hosts.as_ref(),
             &stage,
             &root,
-            location.as_deref(),
+            location,
             &native,
             floor,
             before_check,
-        )
+        )?;
+        // The chat can go on in OpenCode 1 meanwhile, which OpenCode 2's tables don't show.
+        if let Some(store) = location.filter(|_| stage.harness == "opencode2") {
+            if opencode1::is_source(store, &native)? {
+                return Err(super::source_changed());
+            }
+        }
+        Ok(sealed)
     })
     .await?;
     finish(runner, &request, &dest, &digest, &id, outcome)
@@ -384,6 +415,9 @@ fn begin(
         return Ok(Begin::Answer(reply));
     }
     let native = &request.source.session;
+    if store::source_deleted(conn, dest.harness, native)? {
+        return Ok(Begin::Answer(Err(super::deleted::busy())));
+    }
     // A claim of either install flow already owns the source.
     let claim: Option<(String, String)> = conn
         .query_row(
@@ -465,6 +499,17 @@ fn end(conn: &Connection, id: &str, why: &str) -> rusqlite::Result<usize> {
          WHERE prepare_id=?1 AND state IN ('preparing', 'ready')",
         params![id, why],
     )
+}
+
+/// A preparation made before deletion still names the deleted copy's destination.
+/// Keep its receipt and let the usual cleanup remove the unusable staging.
+pub(super) fn invalidate(conn: &Connection, harness: &str, session: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE thalamus_import_preparation SET state='gone', ended='abandoned'
+         WHERE harness=?1 AND session=?2 AND state IN ('preparing', 'ready')",
+        params![harness, session],
+    )?;
+    Ok(())
 }
 
 /// Stop a preparation that didn't seal: remove its staging, then its row. A refusal that
@@ -697,10 +742,10 @@ pub(in crate::runner::import) async fn discard(runner: &Runner, id: &str) -> Rep
 
 impl Runner {
     /// One bounded cleanup pass: end the preparations that expired or were abandoned,
-    /// remove the staging of ended or released preparations, and retry removal of
-    /// committed direct-install staging. Each queue is limited to [`CLEANUP_BATCH`]
-    /// per pass; a source whose gate is held is skipped. Returns how many staging
-    /// folders were cleaned.
+    /// remove the staging of ended or released preparations, retry removal of committed
+    /// direct-install staging, and remove what deleted chats' imports left. Each staging
+    /// queue is limited to [`CLEANUP_BATCH`] per pass; a source whose gate is held is
+    /// skipped. Returns how many staging folders were cleaned.
     pub async fn clean_import_preparations(&self) -> usize {
         let Some(root) = self.harness_move_root.get() else {
             return 0;
@@ -731,6 +776,7 @@ impl Runner {
                 cleaned += removed;
             }
         }
+        deleted::sweep(self).await;
         cleaned + cleanup::sweep(self, root, now).await
     }
 

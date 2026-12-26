@@ -613,6 +613,20 @@ async fn real_claude_code_two_steers_waiting_at_a_turns_end_land_on_their_one_ro
         .call(&binding, "run.status", json!({"run_id": run}))
         .await;
     assert_eq!(status["state"], "active", "{status}");
+    // Claude Code writes a request's rows a moment after the request. A model takes longer to
+    // answer than that, so the stand-in waits until the steers' row is there.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while rig
+        .call(&phone, "session.send_status", json!({"send_id": "two"}))
+        .await["state"]
+        == "pending"
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the steers' row was never written"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     rig.release("release-second");
     let ended = settle(&rig.runner, &binding, &run, 120).await;
     assert_eq!(ended["state"], "completed", "{ended}");
