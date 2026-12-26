@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 fn copy_reference(native: &str) -> String {
     cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
-        runner: crate::runner_module(OPENCODE2),
+        runner: crate::MODULE_ID,
         harness: OPENCODE2,
         session: native,
     })

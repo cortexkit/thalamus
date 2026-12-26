@@ -7,18 +7,14 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import catalog from "../catalog.ts";
 import type { VaultAccessor } from "../head/vault.ts";
-import { createVaultClient } from "../head/vault.ts";
 import thalamus from "../index.ts";
-import { conditionCases } from "../../../opencode2-plugin/thalamus/test/vault-conditions.ts";
-import { outageCases } from "../../../opencode2-plugin/thalamus/test/vault-outage.ts";
 import { fakePi } from "./helpers.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const ACCESSOR = Symbol.for("cortexkit.vault");
 
 // The OpenCode 2 plugin's test suite (opencode2-plugin/thalamus/test/vault.test.ts) covers
-// the accessor; it covers this one because the two files are the same. The condition and
-// relay outage cases also run directly against this copy, at the end of this file.
+// the accessor; it covers this one because the two files are the same.
 test("the Pi extension's vault accessor is the OpenCode 2 plugin's, byte for byte", () => {
   assert.equal(
     readFileSync(join(here, "../head/vault.ts"), "utf8"),
@@ -70,7 +66,8 @@ test("the extension installs the vault accessor and removes the relay's address 
   try {
     const served = await client.getScoped({ credentialId: "oauth:anthropic", minTtlMs: 300_000 });
     assert.deepEqual(served, { material: "fixture-not-a-secret", recordVersion: 1, expiresAtMs: 4102444800000,
-      credentialId: "oauth:anthropic", projectId: undefined, accountId: undefined, email: undefined, orgName: undefined });
+      credentialId: "oauth:anthropic", projectId: undefined, accountId: undefined, email: undefined, orgName: undefined,
+      auth: undefined, hosts: undefined, invalidKey: undefined, baseUrl: undefined, headers: undefined });
     assert.deepEqual(seen.map((line) => JSON.parse(line)), [
       { token, plugin: "anthropic-auth" },
       { id: 1, op: "credential.get_scoped", params: { credential_id: "oauth:anthropic", min_ttl_ms: 300000 } },
@@ -95,10 +92,7 @@ test("the Pi catalog entry installs vault access without leaving relay secrets i
     THALAMUS_VAULT_RELAY: "/unused/catalog-relay.sock",
     THALAMUS_VAULT_RELAY_TOKEN: "fixture-not-a-secret",
   };
-  catalog();
+  catalog(fakePi().api);
   assert.equal(typeof shared[ACCESSOR], "function");
   assert.deepEqual(process.env, { CORTEXKIT_VAULT_HOST: "thalamus" });
 });
-
-conditionCases(createVaultClient);
-outageCases(createVaultClient);
