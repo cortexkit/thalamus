@@ -47,8 +47,17 @@ async fn real_antigravity_plan_pause_resumes_the_request_after_a_tool() {
         .to_string()
         .contains("functionResponse"));
     *routes.pool_block.lock().unwrap() = Ok(json!({"blocked":false}));
-    module.runner.advance_clock_for_test(61_000);
-    module.runner.sweep().await;
+    // The first look can still be on its way to the store, which would then count a minute
+    // from the later clock. So the clock goes on until the runner has looked again.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while planners_from(&rig, 0).len() < 3 {
+            module.runner.advance_clock_for_test(61_000);
+            module.runner.sweep().await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("the turn didn't go on after the reset");
     let status = settle(&module.runner, &binding, &run, 60).await;
     assert_eq!(status["state"], "completed", "{status}");
     let after = planners_from(&rig, 0);
