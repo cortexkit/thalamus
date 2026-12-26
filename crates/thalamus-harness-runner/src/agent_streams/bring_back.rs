@@ -502,6 +502,24 @@ async fn may_return(
     Answer::NotBackedUp
 }
 
+/// [`may_return`] for a waiting chat that the operator wants back now: the refusal if it may
+/// not. A chat of which the backup holds nothing goes on to the restore, which says so.
+pub(super) async fn check_may_return(
+    restorer: &Restorer,
+    session: &str,
+    record: &SessionRecord,
+) -> Result<(), (String, String)> {
+    let residence = restorer.residence.get().map(|residence| residence.as_ref());
+    match may_return(&restorer.door, residence, restorer, session, record).await {
+        Answer::Yes(_) | Answer::NotBackedUp => Ok(()),
+        Answer::Later { code, reason, .. } => Err((code, reason)),
+        Answer::Elsewhere { name, .. } => {
+            let elsewhere = Frozen::Returning(Returning::Elsewhere(name));
+            Err((elsewhere.code().to_owned(), elsewhere.to_string()))
+        }
+    }
+}
+
 /// The same question to an Engram without `session.status` ([`Door::probe`]). An agent's chat
 /// follows its agent when Engram can't tell; any other waits for a newer Engram, so that it
 /// never goes on in two places.
@@ -609,6 +627,8 @@ impl Worker {
         restorer: Arc<Restorer>,
         runner: &Arc<Runner>,
     ) -> Self {
+        // The operator's restore of a waiting chat asks the same.
+        let _ = restorer.residence.set(residence.clone());
         Self {
             store,
             door: Door::new(door),

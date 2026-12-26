@@ -432,6 +432,7 @@ impl Rig {
             heads: self.heads.clone(),
             opencode2: None,
             journals: Some(Arc::new(Shared(self.agent.clone()))),
+            residence: Default::default(),
         }
         .with_move_cursors(self.store.clone())
         .unwrap();

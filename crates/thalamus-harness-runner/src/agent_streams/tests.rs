@@ -352,6 +352,7 @@ async fn restore_prefers_the_new_backup_only_after_the_first_fill() {
         heads: rig.heads.clone(),
         journals: None,
         opencode2: None,
+        residence: Default::default(),
     }
     .with_move_cursors(rig.store.clone())
     .unwrap();
@@ -1529,6 +1530,7 @@ async fn restore_rebuilds_a_missing_file_and_leaves_present_data_alone() {
         heads: Arc::new(Known(rig.heads.0.lock().unwrap().clone())),
         journals: None,
         opencode2: None,
+        residence: Default::default(),
     };
     let plan = restorer
         .run(RestoreRequest {
@@ -2449,6 +2451,7 @@ fn server(rig: &Rig, version: &str) -> (Arc<Server>, Restorer) {
         heads: server.clone(),
         journals: None,
         opencode2: Some(server.clone()),
+        residence: Default::default(),
     }
     .with_move_cursors(rig.store.clone())
     .unwrap();

@@ -1156,6 +1156,7 @@ impl Streaming {
             heads: self.heads.clone(),
             opencode2,
             journals,
+            residence: Default::default(),
         }
         .with_move_cursors(self.store.clone())
         .unwrap();

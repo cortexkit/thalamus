@@ -526,6 +526,66 @@ async fn a_chat_that_is_used_elsewhere_is_not_brought_back() {
     assert!(rig.whole("a"));
 }
 
+/// The backup can be read all the same, so the operator's restore must ask the same question.
+#[tokio::test]
+async fn the_operators_restore_leaves_a_chat_that_is_used_elsewhere_closed() {
+    for agents in [false, true] {
+        let mut rig = Rig::streaming(&["a"]).await;
+        if agents {
+            rig.change("a", |record| {
+                record.launch.agent = Some(AGENT.into());
+                record.retention_policy = None;
+            });
+        }
+        rig.lose(&["a"]);
+        if agents {
+            // Its stream is free: only its agent says that it goes on elsewhere.
+            let there = json!({"state":"elsewhere", "agent_id":AGENT, "holder_name":"Example"});
+            rig.residence("a", Ok(there));
+        } else {
+            rig.door.set_status(
+                &reference("a"),
+                json!({"place":"another_computer", "inUse":false, "computerName":"Example"}),
+            );
+        }
+        let worker = rig.worker();
+        assert_eq!(rig.work(&worker).await, Some(REST));
+        let row = rig.row("a");
+        let restore = async || {
+            let request = crate::agent_streams::restore::RestoreRequest {
+                dry_run: false,
+                sessions: Some(vec![reference("a")]),
+            };
+            let answer = worker.restorer.run(request).await.unwrap();
+            answer["sessions"][0].clone()
+        };
+        let refused = restore().await;
+        assert_eq!(
+            refused["refused"],
+            json!({"code":"session_held_elsewhere", "message":"This chat is in use on Example."}),
+            "{refused}"
+        );
+        assert_eq!(rig.row("a"), row);
+        assert!(!rig.file("a").exists());
+        assert_eq!(rig.door.calls("session.read"), 0);
+        assert_eq!(
+            rig.send("a").await.unwrap_err().code,
+            "session_held_elsewhere"
+        );
+
+        // Once it may come back, the operator needn't wait for the next look.
+        rig.residence(
+            "a",
+            Ok(json!({"state":"here", "epoch":4, "agent_id":AGENT})),
+        );
+        rig.door.set_status(&reference("a"), Value::Null);
+        let rebuilt = restore().await;
+        assert_eq!(rebuilt["action"], "rebuilt", "{rebuilt}");
+        assert!(rig.whole("a"));
+        assert!(!rig.f.runner.is_returning(&reference("a")));
+    }
+}
+
 /// Deleting such a chat here must leave the stream to the computer that writes it. The
 /// stream of a chat that only waits is discarded.
 #[tokio::test]

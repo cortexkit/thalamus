@@ -11,7 +11,7 @@ use crate::runner::returning::Placed;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Seek, SeekFrom};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use tokio::time::Instant;
 
 /// A stream read back and verified against Engram's digest.
@@ -949,6 +949,8 @@ pub struct Restorer {
     pub opencode2: Option<Arc<dyn ImportHost>>,
     /// The host that keeps each chat in a database of its own.
     pub journals: Option<Arc<dyn super::journal::ChatFolders>>,
+    /// Who says where an agent's chat lives, once the task that brings chats back has started.
+    pub residence: OnceLock<Arc<dyn super::bring_back::Residence>>,
 }
 
 /// Where each streamed session's harness data belongs, from the runner's records.
@@ -960,6 +962,14 @@ pub trait RestoreHeads: Send + Sync {
         &self,
         _session_ref: &str,
     ) -> Result<Option<crate::agent_data::freeze::Activity>, (String, String)> {
+        Ok(None)
+    }
+
+    /// The record of a session that waits for its data after a restore of the store.
+    fn waiting(
+        &self,
+        _session_ref: &str,
+    ) -> Result<Option<crate::runner::SessionRecord>, (String, String)> {
         Ok(None)
     }
 
@@ -1015,6 +1025,18 @@ impl RestoreHeads for RunnerRecords {
                 runner.place_returning(session_ref).await
             }
             _ => Ok(Placed::Here),
+        }
+    }
+
+    fn waiting(
+        &self,
+        session_ref: &str,
+    ) -> Result<Option<crate::runner::SessionRecord>, (String, String)> {
+        match self.0.upgrade() {
+            Some(runner) if runner.is_returning(session_ref) => runner
+                .session(session_ref)
+                .map_err(|refusal| (refusal.code, refusal.message)),
+            _ => Ok(None),
         }
     }
 
@@ -1155,6 +1177,7 @@ impl Restorer {
             heads: Arc::new(RunnerRecords(Arc::downgrade(runner))),
             opencode2,
             journals: None,
+            residence: OnceLock::new(),
         })
     }
 
@@ -1239,9 +1262,12 @@ impl Restorer {
     }
 
     /// Rebuild the data of the cursor's session as an operator asked for it, also if it waits
-    /// for its data anyway.
+    /// for its data anyway. One that waits because its chat goes on elsewhere stays closed.
     async fn bring_one(&self, cursor: &Cursor) -> Result<&'static str, (String, String)> {
         let session = &cursor.session_ref;
+        if let Some(record) = self.heads.waiting(session)? {
+            super::bring_back::check_may_return(self, session, &record).await?;
+        }
         if let Placed::NoFolder(folder) = self.heads.place(session).await? {
             return Err((
                 NEEDS_FOLDER.to_owned(),

@@ -931,7 +931,10 @@ The module declares `events_get` (query), described in
 [session events](harness-session-events.md#events_get), and `diagnostics.findings`
 (query), described [below](#diagnosticsfindings). It also declares
 `agent_streams.restore` (mutate), which `restore-agents` calls. An unscoped operator
-can rebuild missing harness data from agent streams. An Antigravity chat counts as missing
+can rebuild missing harness data from agent streams. A chat that waits after a restore of
+the store ([above](#chats-that-come-back-after-a-restore)) comes back only if the two
+questions there are answered so: one in use elsewhere is refused `session_held_elsewhere`
+and stays closed. An Antigravity chat counts as missing
 when its database is gone, damaged, or holds fewer steps than the backup. It comes back in
 the folder it had. A folder that is still there is never written into or deleted: it is
 renamed to `<folder>.set-aside-<time>`, and only while no agent runs for the chat
