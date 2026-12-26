@@ -3805,10 +3805,14 @@ impl Runner {
         params: &Value,
     ) -> Result<Value, Refusal> {
         let request: RunStatusRequest = decode_strict(params, &["run_id"])?;
-        let Some(session) = self.readable(binding).await? else {
-            return Ok(json!({"state": "unknown"}));
-        };
         let session_ref = binding.session_ref()?;
+        let Some(session) = self.readable(binding).await? else {
+            // An installed import that nobody has started has no records of a session yet, so
+            // no turn of it can be running.
+            let never_started =
+                request.run_id.is_none() && self.unadopted_import(&session_ref)?.is_some();
+            return Ok(json!({"state": if never_started { "idle" } else { "unknown" }}));
+        };
         let Some(run_id) = request.run_id else {
             // The optional session-level form, in this runner's own schema.
             let state = match &session.host {
