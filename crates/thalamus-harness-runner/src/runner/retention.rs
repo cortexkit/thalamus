@@ -659,7 +659,7 @@ impl Runner {
                 tx.put_session(&session, now)
             };
             if harness_release {
-                self.store.write_past_gate(&session_ref, write)?;
+                self.store.write_harness_release(&session_ref, write)?;
             } else {
                 self.store.write(&session_ref, write)?;
             }
@@ -923,7 +923,7 @@ impl Runner {
         } else if self.store.cuts.gate.check(key).is_err()
             && self.is_releasable_harness_source(key)?
         {
-            self.store.write_past_gate(key, |tx| write(tx))
+            self.store.write_harness_release(key, |tx| write(tx))
         } else {
             self.store.write(key, |tx| write(tx))
         }

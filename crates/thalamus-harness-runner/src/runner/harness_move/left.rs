@@ -259,7 +259,7 @@ impl Runner {
             let now = self.now();
             session.released = Some(Released::new(now, now.max(session.last_activity)));
             self.store
-                .write_past_gate(reference, |tx| tx.put_session(&session, now))?;
+                .write_harness_release(reference, |tx| tx.put_session(&session, now))?;
             self.wake.notify_one();
         }
         if self.expiry(reference, &session).is_some() {

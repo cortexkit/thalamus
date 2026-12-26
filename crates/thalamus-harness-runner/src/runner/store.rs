@@ -1823,6 +1823,14 @@ impl Tx<'_> {
     }
 }
 
+/// What a write passes on a session that a move has frozen or taken away.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Passes {
+    Nothing,
+    Gate,
+    GateAndFences,
+}
+
 impl Store {
     pub(super) fn with_discovery_runner(mut self, runner: std::sync::Weak<super::Runner>) -> Self {
         self.discovery_runner = runner;
@@ -2089,7 +2097,7 @@ impl Store {
         after_commit: impl FnOnce(T) -> U,
     ) -> Result<U, Error> {
         self.count_write_site();
-        self.transact(session_ref, false, f, after_commit)
+        self.transact(session_ref, Passes::Nothing, f, after_commit)
     }
 
     #[track_caller]
@@ -2113,13 +2121,25 @@ impl Store {
         session_ref: &str,
         f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, Error> {
-        self.transact(session_ref, true, f, |value| value)
+        self.transact(session_ref, Passes::Gate, f, |value| value)
     }
+
+    /// [`Self::write_past_gate`] for the release of a chat that has moved to another harness,
+    /// which the fences let through, too.
+    #[track_caller]
+    pub(super) fn write_harness_release<T>(
+        &self,
+        session_ref: &str,
+        f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
+    ) -> Result<T, Error> {
+        self.transact(session_ref, Passes::GateAndFences, f, |value| value)
+    }
+
     #[track_caller]
     fn transact<T, U>(
         &self,
         session_ref: &str,
-        past_gate: bool,
+        passes: Passes,
         f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
         after_commit: impl FnOnce(T) -> U,
     ) -> Result<U, Error> {
@@ -2153,10 +2173,9 @@ impl Store {
                 super::tests_window_writer_cost::start_callback(timing.caller.file());
                 // Prepare takes the same writer. Check after it is acquired so a queued
                 // write cannot use an admission check made before the freeze committed.
-                let admission = if past_gate {
-                    Ok(())
-                } else {
-                    self.cuts.gate.check(session_ref)
+                let admission = match passes {
+                    Passes::Nothing => self.cuts.gate.check(session_ref),
+                    Passes::Gate | Passes::GateAndFences => Ok(()),
                 };
                 if let Err(refusal) = admission {
                     frozen = Some(refusal);
@@ -2206,7 +2225,7 @@ impl Store {
                     payer: payer.as_deref(),
                     payer_observed: Default::default(),
                 };
-                let result = if harness_release {
+                let result = if passes == Passes::GateAndFences {
                     super::harness_move::retiring_source(tx, session_ref, || f(&mut handle))
                 } else {
                     f(&mut handle)
