@@ -374,7 +374,8 @@ it: `$SHELL`, else zsh, else bash, started as a login shell and interactive, bec
 files differ, and ended after 3 seconds. It gets the usual names of the environment, none of
 the module's own. The folders are kept in `login-path.json` and searched last, so an answer
 changes nothing that is found without it. The module asks once per start, and again, at
-most every five minutes, when somebody reads `harness.status` while a harness is missing. On
+most every five minutes, when somebody reads `harness.status` while a harness is missing or
+calls `harness.install` for a Pi that isn't found or can't be used. On
 Windows nothing is asked: there a service has the person's `PATH` as it was when they signed
 in.
 

@@ -2,7 +2,7 @@ use std::{cmp::Ordering, path::Path, time::Duration};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-use super::{CurrentList, State, StatusReader, StatusRow, StatusRows, PERSON};
+use super::{Ask, CurrentList, State, StatusReader, StatusRow, StatusRows, PERSON};
 use crate::{
     config::HarnessPaths,
     harness_discovery::{DiscoverableHarness, SearchPaths, SelectionMode, Unusable},
@@ -65,8 +65,20 @@ impl StatusReader {
 
     /// Handle `harness.install` after admission and confirmation.
     pub async fn install(&self, params: &[u8]) -> Result<Reply<StatusRow>, Refusal> {
-        self.install_with(params, &self.search_environment().paths())
-            .await
+        use cortexkit_role_llm_runner::errors::{HARNESS_BROKEN, HARNESS_NOT_INSTALLED};
+
+        let mut search = self.search_environment();
+        let reply = self.install_with(params, &search.paths()).await;
+        // CortexKit installs no Pi of its own, so one that the person has just installed has to
+        // be found: perhaps only the PATH of their terminal leads to it.
+        let no_pi = decode_mutation(params)? == DiscoverableHarness::Pi
+            && reply.as_ref().is_err_and(|why| {
+                matches!(why.code.as_str(), HARNESS_BROKEN | HARNESS_NOT_INSTALLED)
+            });
+        if no_pi && self.ask_shell(&mut search, Ask::Again).await {
+            return self.install_with(params, &search.paths()).await;
+        }
+        reply
     }
 
     pub(super) async fn install_with(
