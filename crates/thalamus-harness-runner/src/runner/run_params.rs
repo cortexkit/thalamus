@@ -462,6 +462,9 @@ impl Runner {
         if let Some(temperature) = own.temperature {
             answer["temperature"] = json!(temperature);
         }
+        if own.fast_claude {
+            answer["service_tier"] = json!(super::service_tier::ServiceTier::Fast);
+        }
         if own.persistent {
             answer["reasoning_mode"] = json!(super::persistent::PERSISTENT);
         }

@@ -30,7 +30,6 @@ export type HostContext = {
 export type RequestMessage = SessionContext["messages"][number];
 export type ContentPart = RequestMessage["content"][number];
 export type TextPart = Extract<ContentPart, { type: "text" }>;
-export type MediaPart = Extract<ContentPart, { type: "media" }>;
 export type ToolCallPart = Extract<ContentPart, { type: "tool-call" }>;
 export type ToolResultPart = Extract<ContentPart, { type: "tool-result" }>;
 export type ToolResultValue = ToolResultPart["result"];

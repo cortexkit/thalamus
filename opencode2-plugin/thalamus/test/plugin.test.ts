@@ -87,7 +87,8 @@ function context(): TestContext {
         callback({
           get: (name) => registered.get(name),
           remove: (name) => registered.delete(name),
-          add: (tool) => registered.set(tool.name, tool),
+          // OpenCode keeps a tool under this form of its name (`normalizedName`).
+          add: (tool) => registered.set(tool.name.replace(/[^a-zA-Z0-9_-]/g, "_"), tool),
         });
         return { dispose: async () => {} };
       },
@@ -251,6 +252,26 @@ test("each request carries exactly the plan's system text and its own tool defin
   // OpenCode offers and dispatches a hook's tool by its copy's identity: a new object
   // under the plan's name would match no registration and be dropped.
   assert.equal(event.tools.board, copy);
+});
+
+test("tools whose names OpenCode keeps in another form reach the model under the plan's names", async () => {
+  const names = ["board", "github.search_code", "github_search_code", "github/search_code", "github.search.code", "a_2e_b.c", "a.b.c", "suche.größe"];
+  const tools = names.map((name) => ({ name, description: `The tool ${name}.`, input_schema: schema }));
+  const ctx = context();
+  const thalamus = createThalamus({ call: module({ "/oc2/surface": { ...plan, tools } }).call });
+  await thalamus.prompt(ctx, prompted({ sessionID: "ses_1", prompt: { text: "hi" }, metadata: { [DELIVERY_KEY]: { mode: "idle_start" } } }));
+  assert.equal(ctx.registered.size, names.length);
+  const copies = [...ctx.registered].map(([key, { description }]): [string, { description: string; input: object }] =>
+    [key, { description, input: {} }]);
+  const event = fake<SessionContext>({ sessionID: "ses_1", system: [], tools: Object.fromEntries(copies) });
+  await thalamus.context(ctx, event);
+  assert.deepEqual(Object.entries(event.tools).map(([name, tool]) => [name, tool.description]),
+    names.map((name) => [name, `The tool ${name}.`]));
+
+  const [key] = [...ctx.registered].find(([, tool]) => tool.description === "The tool github.search_code.")!;
+  const error = new Error(`Invalid arguments for tool "${key}":\n- path: Missing key`);
+  thalamus.namePlanTool(fake({ sessionID: "ses_1", tool: key, status: "error", error }));
+  assert.equal(error.message, 'Invalid arguments for tool "github.search_code":\n- path: Missing key');
 });
 
 test("the direct after hook renames only the heading of a plan tool's argument error", async () => {
@@ -1089,6 +1110,14 @@ test("rows kept below a marker read in pages build the same request as one answe
   });
   assert.equal(again.sent, whole.sent);
   assert.deepEqual(again.pages, [{ from: 0 }, { from: 1, set: "s1" }, { from: 0 }, { from: 1, set: "s2" }]);
+  // A module that can't read them at this moment is asked twice more.
+  let busy = 2;
+  const later = await render(() => busy-- > 0
+    ? { accepted: false, reason: "shim_unavailable" }
+    : { row_texts: [keptRowText, failedRowText] });
+  assert.equal(later.sent, whole.sent);
+  assert.equal(later.pages.length, 3);
+  await assert.rejects(render({ accepted: false, reason: "shim_unavailable" }), { code: "thalamus_rows_unavailable" });
   // A page that doesn't move on refuses the request.
   await assert.rejects(render({ row_texts: [], set: "s1", next: 0 }), { code: "thalamus_rows_unavailable" });
 });

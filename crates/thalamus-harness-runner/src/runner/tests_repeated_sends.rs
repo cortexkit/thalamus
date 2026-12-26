@@ -211,6 +211,10 @@ async fn a_send_repeated_on_another_computer_is_answered_with_its_message() {
     there
         .assert_delivered(steer, &sent[0].0, "as a steer")
         .await;
+    // It was delivered, also when the chat's folder isn't there.
+    there.f.runner.look_for_folders(|_| true);
+    let again = typed("Look at the build", "once more", Some(APP_ID));
+    there.assert_delivered(again, &sent[0].0, "no folder").await;
 }
 
 /// The words are compared as the first runner handed them to its host, which is what the
