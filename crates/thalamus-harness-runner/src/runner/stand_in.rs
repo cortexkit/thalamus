@@ -178,6 +178,9 @@ pub struct StandInHost {
     /// module restart, and its runs and deliveries settle from its own evidence. Off by
     /// default.
     pub held: std::sync::atomic::AtomicBool,
+    /// While set, the host's programs stop at every stop of the module
+    /// (`Host::ends_with_module`). Off by default.
+    pub ends_with_module: AtomicBool,
     pub held_classification: Mutex<host::HeldClassification>,
     pub keyed_interrupts: Mutex<BTreeSet<String>>,
     pub pause_next_interrupt: Mutex<
@@ -272,6 +275,18 @@ pub struct StandInHost {
     /// Why the catalog can't be made ready for a launch (`Host::prepare_catalog`), which
     /// is asked only while the saved data is stale or a turn is refused.
     pub catalog_prepare: Mutex<Option<crate::runner::catalog_trust::TrustRefusal>>,
+    /// The folder this computer keeps chats' files in. A chat from a backup is placed there
+    /// (`Host::place_here`); unset, it stays where its record says.
+    pub chat_files: Mutex<Option<std::path::PathBuf>>,
+    /// What the file of a chat that came back holds, by the chat's reference
+    /// (`Host::take_in_stored`).
+    pub stored_history: Mutex<BTreeMap<String, Vec<Value>>>,
+    /// While set, that history can't be read.
+    pub fail_stored_history: AtomicBool,
+    /// The chats that came back and were declared for billing.
+    pub declared: Mutex<Vec<String>>,
+    /// Called while the store writes a chat's new places, or its first launch.
+    pub on_owner_asked: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 impl StandInHost {
@@ -330,6 +345,7 @@ impl StandInHost {
             next: Mutex::new(0),
             compaction: std::sync::atomic::AtomicBool::new(false),
             held: std::sync::atomic::AtomicBool::new(false),
+            ends_with_module: AtomicBool::new(false),
             held_classification: Mutex::default(),
             keyed_interrupts: Mutex::new(BTreeSet::new()),
             history_unreadable: Mutex::default(),
@@ -361,6 +377,11 @@ impl StandInHost {
             catalog_turn: Mutex::default(),
             catalog_period: Mutex::default(),
             catalog_prepare: Mutex::default(),
+            chat_files: Mutex::default(),
+            stored_history: Mutex::default(),
+            fail_stored_history: AtomicBool::new(false),
+            declared: Mutex::default(),
+            on_owner_asked: Mutex::default(),
         })
     }
     /// The runner whose sessions this host reports to.
@@ -412,6 +433,42 @@ impl StandInHost {
             .unwrap()
             .rows
             .push(row);
+    }
+    /// Hand the runner the finished ones of `rows` that it doesn't hold.
+    async fn report(
+        &self,
+        runner: &Runner,
+        reference: &str,
+        rows: Vec<Value>,
+        read_at: super::dispatched_calls::DispatchMark,
+    ) -> Result<(), crate::Error> {
+        let mut fresh = Vec::new();
+        for row in rows.into_iter().take_while(finished) {
+            let mid = row["id"].as_str().unwrap_or_default().to_owned();
+            if !runner.message_stored(reference, &mid)? {
+                fresh.push(
+                    json!({"mid": mid, "digest": super::store::transcript::digest(&row),
+                    "message": row, "tags": []}),
+                );
+            }
+        }
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        let lineage = runner
+            .session(reference)
+            .map_err(|refusal| refusal.message)?
+            .ok_or("session_missing")?
+            .lineage;
+        let batch: crate::bridge::shim_v4::Batch = serde_json::from_value(
+            json!({"lineage": lineage, "messages": fresh, "steps": [], "base": null}),
+        )?;
+        let during = self.during_next_report.lock().unwrap().take();
+        if let Some(during) = during {
+            during();
+        }
+        runner.batch_read_at(reference, batch, read_at).await?;
+        Ok(())
     }
     /// Forget every live host session, as a module restart does: the next operation
     /// finds no host for its key and relaunches the same native session.
@@ -593,6 +650,9 @@ impl host::Host for StandInHost {
     ) -> bool {
         self.held.load(Ordering::SeqCst)
     }
+    fn ends_with_module(&self) -> bool {
+        self.ends_with_module.load(Ordering::SeqCst)
+    }
     fn may_be_held(
         &self,
         _content: Option<&crate::runner::store::harness_content::ContentLocator>,
@@ -716,32 +776,56 @@ impl host::Host for StandInHost {
             .get(&session.0)
             .map(|s| s.rows.clone())
             .unwrap_or_default();
-        let mut fresh = Vec::new();
-        for row in rows.into_iter().take_while(finished) {
-            let mid = row["id"].as_str().unwrap_or_default().to_owned();
-            if !runner.message_stored(&reference, &mid)? {
-                fresh.push(
-                    json!({"mid": mid, "digest": super::store::transcript::digest(&row),
-                    "message": row, "tags": []}),
-                );
+        self.report(&runner, &reference, rows, read_at).await
+    }
+
+    async fn place_here(
+        &self,
+        _reference: &str,
+        session: &super::SessionRecord,
+        _project: &std::path::Path,
+    ) -> Result<host::ChatPlace, (String, String)> {
+        let mut content = session.content.clone().unwrap();
+        if let Some(root) = &*self.chat_files.lock().unwrap() {
+            if let store::harness_content::ContentLocator::Pi { file, session } = &mut content {
+                *file = root.join(format!("{session}.jsonl"));
             }
         }
-        if fresh.is_empty() {
-            return Ok(());
+        Ok(host::ChatPlace {
+            content,
+            private_host_paths: session.launch.private_host_paths.clone(),
+        })
+    }
+
+    fn records_billing_owner(&self) -> bool {
+        if let Some(asked) = &*self.on_owner_asked.lock().unwrap() {
+            asked();
         }
-        let lineage = runner
-            .session(&reference)
-            .map_err(|refusal| refusal.message)?
-            .ok_or("session_missing")?
-            .lineage;
-        let batch: crate::bridge::shim_v4::Batch = serde_json::from_value(
-            json!({"lineage": lineage, "messages": fresh, "steps": [], "base": null}),
-        )?;
-        let during = self.during_next_report.lock().unwrap().take();
-        if let Some(during) = during {
-            during();
+        false
+    }
+
+    async fn take_in_stored(
+        &self,
+        runner: &Runner,
+        reference: &str,
+        _session: &super::SessionRecord,
+    ) -> Result<(), crate::Error> {
+        if self.fail_stored_history.load(Ordering::SeqCst) {
+            return Err("the chat's file can't be read".into());
         }
-        runner.batch_read_at(&reference, batch, read_at).await?;
+        let rows = self.stored_history.lock().unwrap().get(reference).cloned();
+        let read_at = runner.dispatch_mark();
+        self.report(runner, reference, rows.unwrap_or_default(), read_at)
+            .await
+    }
+
+    async fn declare_returned(
+        &self,
+        _runner: &Runner,
+        reference: &str,
+        _session: &super::SessionRecord,
+    ) -> Result<(), crate::Error> {
+        self.declared.lock().unwrap().push(reference.to_owned());
         Ok(())
     }
     fn program_refusal<'a>(
@@ -1438,6 +1522,17 @@ pub fn fixture_for_harness_move(harness: &'static str, target: &'static str) -> 
 fn fixture_with_hosts(harness: &'static str, hosts: &[&str]) -> Fixture {
     let dir = crate::tests::module_data_dir();
     let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
+    fixture_over(dir, harness, hosts, store, ledger)
+}
+
+/// A new host and runner over the store and ledger that a start opened in `dir`.
+pub fn fixture_over(
+    dir: tempfile::TempDir,
+    harness: &'static str,
+    hosts: &[&str],
+    store: Arc<cortexkit_store::SqliteStore>,
+    ledger: SharedLedger,
+) -> Fixture {
     let provider = FakeProvider::with_modules(&["aft", "prefrontal-core", "magic-context"]);
     let host = StandInHost::new(ledger.clone(), Some(provider.clone()));
     host.structured_on_send
@@ -1492,19 +1587,25 @@ fn runner_on(
         &Arc::new(super::test_providers::Mc::default()),
     );
     host.serve(&runner);
+    // Many of the chats here have a made-up folder.
+    runner.look_for_folders(|_| false);
     runner
 }
 
 impl Fixture {
     /// The same store, ledger and host under a new runner, as after a module restart.
     pub fn restart(&mut self) {
+        self.restart_with(self.runner.hosts.clone());
+    }
+    /// A restart after which only `hosts` are switched on.
+    pub fn restart_with(&mut self, hosts: BTreeMap<String, Arc<dyn super::host::Host>>) {
         self.runner = runner_on(
             &self.store,
             &self.ledger,
             &self.host,
             &self.provider,
             &self.clock,
-            self.runner.hosts.clone(),
+            hosts,
         );
     }
     pub async fn call(

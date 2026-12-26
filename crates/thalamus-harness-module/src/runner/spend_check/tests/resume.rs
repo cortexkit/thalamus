@@ -52,7 +52,7 @@ fn trigger_id(rig: &Rig) -> String {
         .into()
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn spend_reask_routing_body_after_restart_and_confirmed_grant() {
     let mut owner = stand_in::owner();
     owner.stamp.as_mut().unwrap().kind = subc_protocol::scope::ScopeKind::Head;
@@ -114,7 +114,7 @@ async fn spend_reask_routing_body_after_restart_and_confirmed_grant() {
     assert!(rig.calls("budget.verdict").is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn spend_reask_verdict_is_single_flight_and_grant_keeps_the_ordinal() {
     let rig = Rig::start(stand_in::owner(), false, true).await;
     rig.f.host.restart_waits_for_step.store(true, SeqCst);
@@ -150,7 +150,7 @@ async fn spend_reask_verdict_is_single_flight_and_grant_keeps_the_ordinal() {
     assert!(rig.f.runner.store.next_budget_release().unwrap().is_none());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn spend_reask_changed_denial_fires_each_past_reset_once() {
     let rig = Rig::start(stand_in::owner(), false, true).await;
     rig.first_step().await;
@@ -190,7 +190,7 @@ async fn spend_reask_changed_denial_fires_each_past_reset_once() {
     assert_eq!(wake(&rig), Some(1_030_000));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn spend_reask_continuation_keeps_its_form_and_only_skips_routing() {
     use cortexkit_role_routing::capabilities::ACCOUNT_CONTINUE;
     let mut rig = Rig::start(stand_in::owner(), true, true).await;
@@ -274,7 +274,7 @@ async fn spend_reask_continuation_keeps_its_form_and_only_skips_routing() {
     assert!(rig.stored().is_spend_paused());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn spend_reask_claude_digest_can_claim_before_restart_returns() {
     use crate::claude_code::spend_gate::{spend_gate, Answer};
     use crate::runner::{RestartOfferGate, RESTART_OFFER_GATES};
@@ -338,7 +338,7 @@ async fn spend_reask_claude_digest_can_claim_before_restart_returns() {
     RESTART_OFFER_GATES.lock().unwrap().remove(&rig.session);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn spend_reask_late_cancelled_selection_replays_cleanup_after_restart() {
     let mut rig = Rig::start(stand_in::owner(), false, true).await;
     let relay = durable_relay(&rig, false);
@@ -396,7 +396,7 @@ async fn spend_reask_late_cancelled_selection_replays_cleanup_after_restart() {
     assert_eq!(rig.f.host.restart_offers.load(SeqCst), 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn spend_reask_late_retired_selection_finishes_unscoped_but_releases_scoped() {
     let rig = Rig::start(stand_in::owner(), false, false).await;
     let relay = durable_relay(&rig, false);
@@ -447,7 +447,7 @@ async fn spend_reask_late_retired_selection_finishes_unscoped_but_releases_scope
     )));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn spend_reask_verdict_grant_never_approves_a_new_credential() {
     let rig = Rig::start(stand_in::owner(), false, true).await;
     rig.pause().await;

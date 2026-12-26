@@ -1,0 +1,149 @@
+{
+  "head": {
+    "session": "b4a23d79216825fd",
+    "sub_index": 0,
+    "wal_seq": 7
+  },
+  "history_version": 0,
+  "incarnation": "inc_23c0f862fbbc4c47822844d7a2f31851",
+  "messages": [
+    {
+      "delivered_as": {
+        "mode": "idle_start"
+      },
+      "message": {
+        "createdAt": 1798247499183,
+        "finishedAt": null,
+        "id": "step-0",
+        "kind": "prompt",
+        "parts": [
+          {
+            "text": "ANTIGRAVITY_HOLD zero"
+          }
+        ],
+        "role": "user",
+        "status": 3,
+        "stepDigest": "36ca9e0e03d028fe69d75499768a0dc7e1e13a2e23dc07f71677dac6b0541c06",
+        "stopReason": null,
+        "toolCallId": "",
+        "toolName": "",
+        "trajectoryId": ""
+      },
+      "mid": "step-0",
+      "ordinal": 1,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": true,
+        "run_id": "run_94e62e80d3ddcfaac61f6ed8"
+      },
+      "time": {
+        "completed": null,
+        "created": 1798247499183
+      },
+      "tool_calls": [],
+      "written_at": 1798247499183
+    },
+    {
+      "delivered_as": {
+        "mode": "idle_start"
+      },
+      "message": {
+        "createdAt": 1798247500468,
+        "finishedAt": null,
+        "id": "step-2",
+        "kind": "prompt",
+        "parts": [
+          {
+            "text": "ANTIGRAVITY_another way 0"
+          }
+        ],
+        "role": "user",
+        "status": 3,
+        "stepDigest": "fa133819a002a9cae84ee4db3acbbceca90f44f0057ad99f15817b90161a56fe",
+        "stopReason": null,
+        "toolCallId": "",
+        "toolName": "",
+        "trajectoryId": ""
+      },
+      "mid": "step-2",
+      "ordinal": 2,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_84bc844463791c9a2b4dd054"
+      },
+      "time": {
+        "completed": null,
+        "created": 1798247500468
+      },
+      "tool_calls": [],
+      "written_at": 1798247500468
+    },
+    {
+      "message": {
+        "createdAt": 1798247500483,
+        "finishedAt": 1798247500484,
+        "id": "step-3",
+        "kind": "other",
+        "parts": [],
+        "role": "system",
+        "status": 3,
+        "stepDigest": "5246398c230111c810644559fe3795972e5d19145c48e2c4610d8a8423e57e89",
+        "stopReason": null,
+        "toolCallId": "",
+        "toolName": "",
+        "trajectoryId": ""
+      },
+      "mid": "step-3",
+      "ordinal": 3,
+      "role": "system",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_84bc844463791c9a2b4dd054"
+      },
+      "time": {
+        "completed": 1798247500484,
+        "created": 1798247500483
+      },
+      "tool_calls": [],
+      "written_at": 1798247500483
+    },
+    {
+      "message": {
+        "createdAt": 1798247500486,
+        "finishedAt": 1798247500513,
+        "id": "step-4",
+        "kind": "model",
+        "parts": [
+          {
+            "text": "Stand-in final response."
+          }
+        ],
+        "role": "model",
+        "status": 3,
+        "stepDigest": "036ea89e504eff0bd24e641ba280dfbf07021900da3c1ba95c9eda42209ebc19",
+        "stopReason": 2,
+        "toolCallId": "",
+        "toolName": "",
+        "trajectoryId": ""
+      },
+      "mid": "step-4",
+      "ordinal": 4,
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": true,
+        "run_id": "run_84bc844463791c9a2b4dd054"
+      },
+      "time": {
+        "completed": 1798247500513,
+        "created": 1798247500486
+      },
+      "tool_calls": [],
+      "written_at": 1798247500486
+    }
+  ]
+}

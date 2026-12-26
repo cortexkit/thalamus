@@ -63,6 +63,10 @@ const NOT_READY: &str = "routing_not_ready";
 pub(crate) const SELECTION_RETRY_FIRST_MS: u64 = 1_000;
 const SELECTION_RETRY_MAX_MS: u64 = 30_000;
 
+/// The longest single sleep towards a time by the wall clock. A sleep stands still while the
+/// computer sleeps, so a long wait goes in pieces and looks at the clock after each.
+pub(crate) const WALL_CLOCK_LOOK_MS: u64 = 60_000;
+
 /// How much sooner than the auth plugin's own deadline the relay stops waiting for
 /// routing, so its answer (a refusal to wait on) reaches the plugin before the plugin
 /// gives up on the ask and reads it as no answer.
@@ -359,6 +363,10 @@ impl Choice {
 /// id is never listed in that limit.
 pub const GATEWAY_METHOD: &str = "gateway";
 
+/// The sign-ins that are paid by use. A subscription's requests don't count toward a spending
+/// limit.
+const PAID_METHODS: &[&str] = &["apikey", GATEWAY_METHOD];
+
 pub fn usable_provider_code(code: &str) -> bool {
     (1..=64).contains(&code.len())
         && code
@@ -604,14 +612,21 @@ impl RunEnd {
         if self.state != "error" {
             return false;
         }
-        let Some(error) = self.error.clone().and_then(|error| {
-            serde_json::from_value::<cortexkit_role_llm_runner::run::RunError>(error).ok()
-        }) else {
-            return false;
-        };
+        self.error.as_ref().is_some_and(refuses_credential)
+    }
+}
+
+/// The `cause` of a run error when the provider or a company's gateway refused a saved key, for
+/// good as far as anybody can tell. Without it `auth_required` is about a sign-in.
+pub(crate) const KEY_REFUSED: &str = "key_refused";
+
+/// Whether a run error says that the provider refused the credential.
+pub(crate) fn refuses_credential(error: &Value) -> bool {
+    let error = serde_json::from_value::<cortexkit_role_llm_runner::run::RunError>(error.clone());
+    error.is_ok_and(|error| {
         error.class == "auth_required"
             && (matches!(error.status, Some(401 | 403)) || error.provider_code == "provider.auth")
-    }
+    })
 }
 
 /// Whether a run error is the provider's rate limit: an HTTP 429, or OpenCode 2's own
@@ -1441,7 +1456,16 @@ impl Relay {
         store: Arc<cortexkit_store::SqliteStore>,
         parked: Option<ParkedSink>,
     ) -> Result<Arc<Self>, crate::Error> {
-        let outbox = Arc::new(outbox::Outbox::open(store.clone(), parked)?);
+        let outbox = outbox::Outbox::open(store.clone(), parked)?;
+        Self::with_outbox(provider, store, outbox)
+    }
+
+    fn with_outbox(
+        provider: Arc<dyn Provider>,
+        store: Arc<cortexkit_store::SqliteStore>,
+        outbox: outbox::Outbox,
+    ) -> Result<Arc<Self>, crate::Error> {
+        let outbox = Arc::new(outbox);
         let open = admissions::OpenAdmissions::load(&store)?;
         let (stopping, deadline) = tokio::sync::watch::channel(None);
         let counters = Arc::new(Counters::default());
@@ -1635,12 +1659,17 @@ impl Relay {
                 return selection;
             };
             paused = true;
-            let sleep = tokio::time::sleep(Duration::from_millis(delay));
-            tokio::select! {
-                biased;
-                _ = &mut abort => return ended(paused),
-                _ = &mut stopped => return ended(paused),
-                _ = sleep => {}
+            let due = now().saturating_add(delay);
+            let mut left = delay;
+            while left > 0 {
+                let piece = left.min(WALL_CLOCK_LOOK_MS);
+                tokio::select! {
+                    biased;
+                    _ = &mut abort => return ended(paused),
+                    _ = &mut stopped => return ended(paused),
+                    _ = tokio::time::sleep(Duration::from_millis(piece)) => {}
+                }
+                left = if now() >= due { 0 } else { left - piece };
             }
         }
     }
@@ -1676,6 +1705,38 @@ impl Relay {
                 !admitted.side && admitted.provider == provider && admitted.model == model
             })
             .map(|admitted| (admitted.account.clone(), admitted.id.clone()))
+    }
+
+    /// Whether the run's newest request of its own went out on a key.
+    pub(crate) fn pays_by_use(&self, session: &str, run: &str) -> bool {
+        let admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
+        admissions
+            .get(&(session.to_owned(), run.to_owned()))
+            .and_then(|run| run.held.iter().rev().find(|admitted| !admitted.side))
+            .and_then(|admitted| admitted.account.method.as_deref())
+            .is_some_and(|method| PAID_METHODS.contains(&method))
+    }
+
+    /// The run's newest admission on `credential_id`, when that sign-in is paid by use.
+    pub(crate) fn paid_admission(
+        &self,
+        session: &str,
+        run: &str,
+        credential_id: &str,
+    ) -> Option<String> {
+        self.admissions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(session.to_owned(), run.to_owned()))?
+            .held
+            .iter()
+            .rev()
+            .find(|admitted| !admitted.side && admitted.account.credential_id == credential_id)
+            .filter(|admitted| {
+                let method = admitted.account.method.as_deref();
+                method.is_some_and(|method| PAID_METHODS.contains(&method))
+            })
+            .map(|admitted| admitted.id.clone())
     }
 
     /// A later request in this run can use the admission already handed to the host,
@@ -2869,7 +2930,9 @@ impl Relay {
         owned_gateway: bool,
         proof_run: Option<&str>,
     ) {
-        let now = self.outbox.now_ms();
+        // The times in a report are wall-clock times of whoever sent it. The outbox's clock
+        // stands still while the computer sleeps, so it can't judge them.
+        let now = crate::now().0;
         let _order = self.order();
         let id = request_reports::request_id(&report["request_id"]);
         let counters = &self.counters.reports;
@@ -3318,7 +3381,8 @@ impl Relay {
         started: Option<u64>,
         observed: Option<u64>,
     ) {
-        let now = self.outbox.now_ms();
+        // The wall clock, as for a plugin's report.
+        let now = crate::now().0;
         let _order = self.order();
         let counters = &self.counters.reports;
         counters.total.fetch_add(1, Ordering::Relaxed);

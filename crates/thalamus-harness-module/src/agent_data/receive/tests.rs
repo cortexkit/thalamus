@@ -822,33 +822,46 @@ async fn crash_after_native_write_rolls_forward_to_one_clean_pending_import() {
 }
 
 #[tokio::test]
-async fn changed_staging_refuses_activate_and_abort_before_touching_native_data() {
-    let rig = Fixture::new(VERSION, false).await;
-    rig.call("import").await.unwrap();
-    fs::write(
-        rig.local
+async fn changed_or_missing_staging_refuses_activate_but_not_abort() {
+    for missing in [false, true] {
+        let rig = Fixture::new(VERSION, false).await;
+        rig.call("import").await.unwrap();
+        let staged = rig
+            .local
             ._dir
             .path()
             .join("agent-move-staging")
             .join(CUT)
-            .join(&rig.reference),
-        b"corrupt",
-    )
-    .unwrap();
-    assert_eq!(
-        rig.call("activate").await.unwrap_err().code,
-        RefusalCode::DigestMismatch
-    );
-    assert_eq!(
-        rig.call("abort").await.unwrap_err().code,
-        RefusalCode::DigestMismatch
-    );
-    assert_eq!(
-        rig.call("status").await.unwrap(),
-        json!({"step":"imported"})
-    );
-    assert_eq!(rig.writes(), (false, false));
-    assert_eq!(rig.server.imports.load(Ordering::SeqCst), 0);
+            .join(&rig.reference);
+        if missing {
+            fs::remove_file(staged).unwrap();
+        } else {
+            fs::write(staged, b"corrupt").unwrap();
+        }
+        let refused = rig.call("activate").await.unwrap_err();
+        if !missing {
+            assert_eq!(refused.code, RefusalCode::DigestMismatch);
+        }
+        assert_eq!(
+            rig.call("status").await.unwrap(),
+            json!({"step":"imported"})
+        );
+        assert_eq!(rig.call("abort").await.unwrap(), json!({}));
+        assert_eq!(rig.call("status").await.unwrap(), json!({"step":"aborted"}));
+        assert!(!rig.stage_exists());
+        assert_eq!(rig.writes(), (false, false));
+        assert_eq!(rig.server.imports.load(Ordering::SeqCst), 0);
+
+        // Nothing of the aborted cut stands in the way of the chat's next move.
+        const NEXT: &str = "00000000000000000000000000000043";
+        rig.door.seal_for_move(NEXT, &rig.reference, rig.end);
+        let next = Request::decode(
+            "agent_data.import",
+            &json!({"cutId":NEXT,"refs":[{"ref_kind":"opencode2-session","ref":rig.reference}]}),
+        )
+        .unwrap();
+        rig.local.runner.agent_data(next).await.unwrap();
+    }
 }
 
 #[tokio::test]

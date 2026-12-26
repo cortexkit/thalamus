@@ -17,6 +17,8 @@ impl Runner {
     /// session goes too.
     pub(super) fn forget_unlisted_sessions(&self, listed: &BTreeSet<&String>) {
         let unlisted = |session: &String| !listed.contains(session);
+        // First, because it takes the sessions' locks, which go below.
+        self.forget_retired_sessions(&unlisted);
         self.locks
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -39,6 +41,38 @@ impl Runner {
             self.forget_committed_submissions(&session);
         }
         self.message_numbers.forget(|session| unlisted(session));
+    }
+
+    /// Drop `answered_output_caps` and `pi_move_versions` of each session that is gone for
+    /// good. `unlisted` is also true for a session that is moving to another computer, and
+    /// that one still needs both, so the stored record decides.
+    fn forget_retired_sessions(&self, unlisted: &dyn Fn(&String) -> bool) {
+        let caps = self
+            .answered_output_caps
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut kept: BTreeSet<String> = caps.keys().filter(|s| unlisted(s)).cloned().collect();
+        drop(caps);
+        let versions = self.pi_move_versions.lock().unwrap();
+        kept.extend(versions.keys().filter(|s| unlisted(s)).cloned());
+        drop(versions);
+        for session in kept {
+            // A new chat can begin under the same name, and what is kept is then its own. It is
+            // admitted under this lock. A busy one is looked at again at the next visit.
+            let Some(_lock) = self.try_lock_quiet(&session) else {
+                continue;
+            };
+            let retired = self
+                .session(&session)
+                .is_ok_and(|record| record.is_none_or(|record| record.expired_at.is_some()));
+            if retired {
+                self.answered_output_caps
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&session);
+                self.pi_move_versions.lock().unwrap().remove(&session);
+            }
+        }
     }
 }
 

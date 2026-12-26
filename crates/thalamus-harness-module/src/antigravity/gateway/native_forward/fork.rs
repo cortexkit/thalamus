@@ -38,6 +38,7 @@ impl<C: Connect + Clone + Send + Sync + 'static> NativeForward<C> {
                 &token,
                 &Bytes::from(body),
                 Some(&call.catalog),
+                fork.progress,
             )
             .await?;
         Ok(decoded(response))

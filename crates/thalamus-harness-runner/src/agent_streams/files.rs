@@ -14,14 +14,19 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 /// Files up to this size have their whole prefix checked on every pass; a larger one
-/// only its last [`WINDOW`] bytes, and its whole prefix once per producer start.
+/// only its last [`WINDOW`] bytes, and its whole prefix as [`Input::full_check`] asks.
 const CHECK_WHOLE_BELOW: u64 = 8 * 1024 * 1024;
 
 pub(crate) struct Input<'a> {
     pub path: &'a Path,
     pub position: &'a Position,
-    /// Check the whole prefix below the offset, not only its last bytes.
+    /// Check the whole prefix below the offset, not only its last bytes, before the stream
+    /// is said to be caught up. The passes before that one leave it out: each would read
+    /// everything the earlier ones sent, and the last check finds the same changes.
     pub full_check: bool,
+    /// Once a pass sends this many bytes, the stream may be covered before it is caught up.
+    /// Such a pass makes the full check too.
+    pub cover_at: u64,
     pub missing_file: MissingFile,
     pub budget: u64,
     pub partial: Option<&'a Partial>,
@@ -65,14 +70,15 @@ pub(crate) fn produce(input: Input<'_>) -> Result<Produced, SourceError> {
         Err(error) => return Err(busy(error)),
     };
     let len = file.metadata().map_err(busy)?.len();
-    let rewritten = len < *offset || {
+    let prefix_changed = |file: &mut std::fs::File| -> Result<bool, SourceError> {
+        let saved = hash::load(prefix).map_err(|error| SourceError::Busy(error.to_string()))?;
+        Ok(whole_digest(file, *offset).map_err(busy)? != saved.hex())
+    };
+    let mut rewritten = len < *offset || {
         let tail = offset.saturating_sub(WINDOW);
         hash::digest_hex(&read_range(&mut file, tail, *offset).map_err(busy)?) != *window
-            || ((input.full_check || len <= CHECK_WHOLE_BELOW)
-                && whole_digest(&mut file, *offset).map_err(busy)?
-                    != hash::load(prefix)
-                        .map_err(|error| SourceError::Busy(error.to_string()))?
-                        .hex())
+            || ((len <= CHECK_WHOLE_BELOW || (input.full_check && input.partial.is_some()))
+                && prefix_changed(&mut file)?)
     };
     if let Some(partial) = input.partial {
         let payload_len = partial.len.checked_sub(frame::HEADER_LEN as u64);
@@ -119,12 +125,34 @@ pub(crate) fn produce(input: Input<'_>) -> Result<Produced, SourceError> {
         }
         return Err(partial_changed(partial.start));
     }
+    let (mut bytes, mut caught_up) = (Vec::new(), false);
+    if !rewritten {
+        // Up to the budget, to the last newline in it; a line longer than the budget is read
+        // whole.
+        let mut upto = (*offset + input.budget).min(len);
+        bytes = read_range(&mut file, *offset, upto).map_err(busy)?;
+        let mut end = complete(&bytes);
+        while end == 0 && upto < len {
+            let more = (upto + input.budget).min(len);
+            bytes.extend(read_range(&mut file, upto, more).map_err(busy)?);
+            upto = more;
+            end = complete(&bytes);
+        }
+        bytes.truncate(end);
+        // Read through the file's end: what follows the last newline is a line still being
+        // written.
+        caught_up = upto == len;
+        let covers = (frame::HEADER_LEN + bytes.len()) as u64 >= input.cover_at;
+        rewritten = input.full_check
+            && len > CHECK_WHOLE_BELOW
+            && (caught_up || covers)
+            && prefix_changed(&mut file)?;
+    }
     if rewritten {
         tracing::warn!(target: "agent_streams", path = %input.path.display(), offset, len,
             "a session file changed below what its stream holds; sending it whole");
-        let whole = read_range(&mut file, 0, len).map_err(busy)?;
-        let end = complete(&whole);
-        let bytes = whole[..end].to_vec();
+        let mut bytes = read_range(&mut file, 0, len).map_err(busy)?;
+        bytes.truncate(complete(&bytes));
         let after = position_after(&hash::State::default(), &bytes, &bytes);
         return Ok(Produced {
             frames: vec![Out {
@@ -138,35 +166,13 @@ pub(crate) fn produce(input: Input<'_>) -> Result<Produced, SourceError> {
             ..Produced::default()
         });
     }
-    if len == *offset {
+    if bytes.is_empty() {
         return Ok(Produced {
             frames: Vec::new(),
             caught_up: true,
             ..Produced::default()
         });
     }
-    // Up to the budget, to the last newline in it; a line longer than the budget is read
-    // whole.
-    let mut upto = (*offset + input.budget).min(len);
-    let mut bytes = read_range(&mut file, *offset, upto).map_err(busy)?;
-    let mut end = complete(&bytes);
-    while end == 0 && upto < len {
-        let more = (upto + input.budget).min(len);
-        bytes.extend(read_range(&mut file, upto, more).map_err(busy)?);
-        upto = more;
-        end = complete(&bytes);
-    }
-    if end == 0 {
-        return Ok(Produced {
-            frames: Vec::new(),
-            caught_up: true,
-            ..Produced::default()
-        });
-    }
-    bytes.truncate(end);
-    // Read through the file's end: what follows the last newline is a line still being
-    // written.
-    let caught_up = upto == len;
     let state = hash::load(prefix).map_err(|error| SourceError::Busy(error.to_string()))?;
     let after = append_position(&mut file, &state, *offset, &bytes).map_err(busy)?;
     Ok(Produced {
@@ -334,15 +340,59 @@ mod tests {
     use super::*;
 
     fn pass(path: &Path, position: &Position, budget: u64) -> Produced {
+        pass_checking(path, position, budget, false, u64::MAX)
+    }
+
+    fn pass_checking(
+        path: &Path,
+        position: &Position,
+        budget: u64,
+        full_check: bool,
+        cover_at: u64,
+    ) -> Produced {
         produce(Input {
             path,
             position,
-            full_check: false,
+            full_check,
+            cover_at,
             missing_file: MissingFile::Allow,
             budget,
             partial: None,
         })
         .unwrap()
+    }
+
+    /// While a large file is filled, a pass doesn't read again what the earlier ones sent. The
+    /// pass that catches up does, and so does one after which the stream can be covered: they
+    /// find a change below the offset and send the file whole.
+    #[test]
+    fn a_fill_checks_what_it_sent_once_before_it_is_covered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let budget = CHECK_WHOLE_BELOW / 2;
+        let line = format!("{}\n", "a".repeat(1024 * 1024 - 1));
+        let mut lines = line.repeat(12).into_bytes();
+        std::fs::write(&path, &lines).unwrap();
+        let first = pass_checking(&path, &Position::file(), budget, true, u64::MAX);
+        let at = first.frames[0].after.clone();
+        lines[0] = b'b';
+        std::fs::write(&path, &lines).unwrap();
+
+        let covering = pass_checking(&path, &at, budget, true, budget);
+        assert_eq!(covering.frames[0].kind, Kind::FileSnapshot);
+
+        let second = pass_checking(&path, &at, budget, true, u64::MAX);
+        assert_eq!(
+            second.frames[0].kind,
+            Kind::FileAppend,
+            "a pass amid the fill read the whole prefix"
+        );
+        assert!(!second.caught_up);
+        let at = second.frames[0].after.clone();
+        let last = pass_checking(&path, &at, budget, true, u64::MAX);
+        assert_eq!(last.frames[0].kind, Kind::FileSnapshot);
+        assert!(!last.caught_up);
+        assert!(last.frames[0].payload == lines);
     }
 
     /// Appends stop at the last newline, continue from where the stream ended, and a file

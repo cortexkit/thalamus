@@ -2,7 +2,8 @@
 
 use std::{
     collections::BTreeSet,
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
@@ -17,7 +18,7 @@ use crate::{private_fs, publish_new::publish_new};
 const NOTE: &str = "pi-files";
 /// Folders that aren't finished, or are being deleted. No Pi uses them.
 const UNFINISHED: &str = ".unfinished-";
-/// In a copy: how many files it has, and their size.
+/// In a copy or a set of plugins: how many files it has, and their size.
 const COUNT: &str = "copied.json";
 
 /// The folders a Pi runs from, by their names in `hosts/pi`.
@@ -170,14 +171,31 @@ struct Count {
     bytes: u64,
 }
 
-/// Record in the copy `folder` how many files it has. Its files aren't flushed one by one,
-/// so a computer that loses power can leave some of them empty.
+/// Record in `folder` how many files it has. Its files aren't flushed one by one, so a
+/// computer that loses power can leave some of them empty. The record itself is flushed.
 pub(super) fn count(folder: &Path) -> io::Result<()> {
     let count = counted(folder)?;
-    fs::write(folder.join(COUNT), serde_json::to_vec(&count)?)
+    let mut file = fs::File::create(folder.join(COUNT))?;
+    file.write_all(&serde_json::to_vec(&count)?)?;
+    file.sync_all()
 }
 
-/// Whether the copy `folder` still has the files it was made with.
+/// Whether the set of sign-in plugins in `folder` still has the files it was made with. Earlier
+/// versions of CortexKit recorded no count. Such a set is used while each of `plugins`, the
+/// plugins' folders in it, has a readable `package.json`, because fetching it again needs the
+/// network.
+pub(super) fn is_complete_set(folder: &Path, plugins: &[PathBuf]) -> bool {
+    if folder.join(COUNT).exists() {
+        return is_complete(folder);
+    }
+    folder.is_dir()
+        && plugins.iter().all(|plugin| {
+            fs::read(folder.join(plugin).join("package.json"))
+                .is_ok_and(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).is_ok())
+        })
+}
+
+/// Whether `folder` still has the files it was made with.
 pub(super) fn is_complete(folder: &Path) -> bool {
     fs::read(folder.join(COUNT))
         .ok()
@@ -192,7 +210,9 @@ fn counted(folder: &Path) -> io::Result<Count> {
     while let Some(dir) = waiting.pop() {
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
-            if dir == folder && entry.file_name() == COUNT {
+            let name = entry.file_name();
+            // Finder adds its own file to a folder that somebody looks at.
+            if dir == folder && name == COUNT || name == ".DS_Store" {
                 continue;
             }
             let kind = entry.file_type()?;
