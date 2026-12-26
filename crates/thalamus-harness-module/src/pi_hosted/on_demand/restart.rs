@@ -162,7 +162,7 @@ impl Supervisor {
         } else {
             false
         };
-        let (send, events) = tokio::sync::mpsc::unbounded_channel();
+        let (send, events) = supervise::held_events();
         let reason = if record::absence(&found) != record::Absence::Gone
             && crate::holder_launch::compat::to_replace(&settings.compat, &found).is_some()
         {

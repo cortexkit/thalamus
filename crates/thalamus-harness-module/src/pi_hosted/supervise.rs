@@ -26,7 +26,7 @@ use serde_json::Value;
 use thalamus_harness_pi::host::{self, HeadLaunch};
 use tokio::sync::watch;
 
-use super::held_rpc::{held_rpc, stdin_broken_at_handover};
+use super::held_rpc::{held_events, held_rpc, stdin_broken_at_handover};
 use super::rpc::PiRpc;
 use super::{
     build_commit, folder, inventory, read_records, report_reserved, reserved_records, HeadRecord,
@@ -1375,7 +1375,7 @@ async fn adopt(found: &HolderRecord, settings: &Settings) -> Result<HeldHead, St
         .ok_or("the holder record names no Pi head")?;
     let hash = pi.launch_token_hash.clone();
     settings.host.recovering_pi(&hash, pi.session_file.clone());
-    let (sender, events) = tokio::sync::mpsc::unbounded_channel();
+    let (sender, events) = held_events();
     let attached = Attached::attach(
         &settings.secrets,
         found,
@@ -1978,7 +1978,7 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                         .host
                         .recovering_pi(&pi.launch_token_hash, pi.session_file.clone());
                 }
-                let (sender, events) = tokio::sync::mpsc::unbounded_channel();
+                let (sender, events) = held_events();
                 let hash = found
                     .pi
                     .as_ref()

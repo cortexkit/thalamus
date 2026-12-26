@@ -1714,7 +1714,7 @@ impl Supervisor {
         super::note_files(settings, hold.as_ref(), &spec.host_id)?;
         let found = super::spawn_holder(settings, &hosted, &spec, catalog.paths).await?;
         let found = generation.holder.get_or_init(|| found);
-        let (send, events) = tokio::sync::mpsc::unbounded_channel();
+        let (send, events) = super::held_events();
         let answer = super::plugin_answerer(settings, generation.id(), &request.key);
         let hash = generation.hash.clone();
         let plugin: thalamus_holder::attached::PluginAnswerer =

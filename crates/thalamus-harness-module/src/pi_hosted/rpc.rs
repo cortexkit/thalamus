@@ -1279,6 +1279,17 @@ pub(crate) fn retry_event(line: &[u8]) -> Option<RetryEvent> {
     }
 }
 
+/// Whether `line` is one of the records Pi writes for every piece of a reply or of a tool's
+/// output. The module does nothing with them: Pi's extension reports each piece as it comes,
+/// and the whole message and result come in records of their own.
+pub(super) fn is_progress(line: &str) -> bool {
+    let (record, _) = Head::read(line.as_bytes());
+    matches!(
+        record.kind.as_deref(),
+        Some("message_update" | "tool_execution_update")
+    )
+}
+
 /// The fields of one of Pi's records that the module acts on. They are read in place,
 /// in whatever order the record holds them, and reading stops once the fields its type
 /// needs are found ([`Head::complete`]), so a record costs only its first fields: Pi

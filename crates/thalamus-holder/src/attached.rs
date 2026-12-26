@@ -40,6 +40,13 @@ pub enum HeldEvent {
 pub enum EventSink {
     OpenCode(super::events::Sender<HeldEvent>),
     Lines(tokio::sync::mpsc::UnboundedSender<HeldEvent>),
+    /// [`Self::Lines`] without the events whose data `unused` answers `true` for. They are
+    /// dropped as they arrive: the queue has no limit, and a slow reader would let it fill
+    /// with them.
+    LinesExcept {
+        sender: tokio::sync::mpsc::UnboundedSender<HeldEvent>,
+        unused: fn(&str) -> bool,
+    },
 }
 
 impl From<tokio::sync::mpsc::UnboundedSender<HeldEvent>> for EventSink {
@@ -53,6 +60,11 @@ impl EventSink {
         match self {
             Self::Lines(sender) => {
                 let _ = sender.send(event);
+            }
+            Self::LinesExcept { sender, unused } => {
+                if !matches!(&event, HeldEvent::Event(data) if unused(data)) {
+                    let _ = sender.send(event);
+                }
             }
             Self::OpenCode(sender) => {
                 let bytes = match &event {

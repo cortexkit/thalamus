@@ -2382,6 +2382,45 @@ fn held_command_lines_are_sent_once_under_ids_no_other_pipe_takes() {
     assert!(line_mutation(3, 0, 2, "not json").is_none());
 }
 
+/// Pi writes a progress record for every piece of a reply and of a tool's output, and the
+/// module uses none. They never enter the queue behind the holder's connection, which has no
+/// limit. Every other record does, in order: one the module doesn't know, one that only
+/// mentions progress, and a line that isn't a record.
+#[test]
+fn a_held_pis_progress_records_never_enter_its_queue() {
+    use super::held_rpc::held_events;
+    use thalamus_holder::attached::HeldEvent;
+    let progress = [
+        r#"{"type":"message_update","message":{"role":"assistant","content":[]},"assistantMessageEvent":{"type":"text_delta","delta":"a"}}"#,
+        r#"{"message":{"role":"assistant","content":[]},"type":"message_update"}"#,
+        r#"{"type":"tool_execution_update","toolCallId":"call-0","partialResult":{}}"#,
+    ];
+    let used = [
+        r#"{"type":"agent_start"}"#,
+        r#"{"type":"message_end","message":{"role":"user","content":"message_update"}}"#,
+        r#"{"id":"thalamus-1","type":"response","success":true,"data":{"type":"message_update"}}"#,
+        r#"{"type":"not_known_yet"}"#,
+        "not a record",
+    ];
+    let (sink, mut events) = held_events();
+    for line in used {
+        for update in progress {
+            sink.send(HeldEvent::Event(update.into()));
+        }
+        sink.send(HeldEvent::Event(line.into()));
+    }
+    sink.send(HeldEvent::CatchUp { session_id: None });
+    for line in used {
+        let event = events.try_recv().unwrap();
+        assert!(
+            matches!(&event, HeldEvent::Event(data) if data == line),
+            "{event:?} instead of {line}"
+        );
+    }
+    assert!(matches!(events.try_recv(), Ok(HeldEvent::CatchUp { .. })));
+    assert!(events.try_recv().is_err());
+}
+
 /// The delivery subject belongs to the holder operation, never to Pi's command.
 #[test]
 fn a_prompt_lines_delivery_subject_is_private_to_its_holder_operation() {
