@@ -14,8 +14,9 @@ check against a copy proves nothing about the placed file.
 The [Release workflow](../.github/workflows/release.yml) uses
 [`scripts/release/release-build.sh`](../scripts/release/release-build.sh) to build
 `ck-thalamus-harness` from a clean commit. The build excludes code that lets test
-rigs stop the runner or its host supervisor. Each supported target must pass its
-native tests before packaging. On Linux, x86-64 and arm64 each build on their own
+rigs stop the runner or its host supervisor. Each supported target runs its native
+tests in a job beside its build, and the version's files count only when both are
+green. On Linux, x86-64 and arm64 each build on their own
 architecture with pinned cargo-zigbuild and Zig, targeting glibc 2.28. Before
 packaging, the workflow rejects binaries that require a newer glibc. On macOS,
 the shared `macos-module-app` action signs `Code Tools.app` (`io.cortexkit.code-tools`)
