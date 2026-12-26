@@ -6,7 +6,7 @@ use cortexkit_claustrum_client::{
 };
 use cortexkit_role_llm_runner::{
     capabilities::SERVES,
-    serves::{Serves, ServesEntry, ServesModels},
+    serves::{absent_reasons, Serves, ServesEntry, ServesModels},
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -39,8 +39,7 @@ pub fn explicit_models(provider: String, models: BTreeSet<String>) -> ServesEntr
 
 /// Why no program can run for a harness, as `serves.absent` names it. Its list is empty then,
 /// and an empty list without a reason says that the program runs and no login fits it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Absent {
     NotInstalled,
     /// The settings switch the harness off, or the deployment file does.
@@ -50,6 +49,17 @@ pub enum Absent {
     Broken,
     /// A company's settings on this computer keep CortexKit from running the program.
     NotAllowed,
+}
+
+impl Absent {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::NotInstalled => absent_reasons::NOT_INSTALLED,
+            Self::SwitchedOff => absent_reasons::SWITCHED_OFF,
+            Self::Broken => "broken",
+            Self::NotAllowed => "not_allowed",
+        }
+    }
 }
 
 /// What stands in a harness's place while it has no list.
@@ -72,7 +82,7 @@ impl From<&NoProgram> for NoList {
     }
 }
 
-type Reasons = BTreeMap<String, Absent>;
+type Reasons = BTreeMap<String, String>;
 
 pub fn generation(harnesses: &Harnesses, absent: &Reasons) -> String {
     let mut canonical = serde_json::json!({"harnesses": harnesses, "absent": absent});
@@ -81,18 +91,9 @@ pub fn generation(harnesses: &Harnesses, absent: &Reasons) -> String {
     format!("{:x}", Sha256::digest(canonical.to_string()))
 }
 
-/// The answer's `serves`. The published contract library doesn't have `absent` yet, so it
-/// stands beside the library's type.
-#[derive(serde::Serialize)]
-pub struct Published {
-    #[serde(flatten)]
-    pub serves: Serves,
-    pub absent: Reasons,
-}
-
 /// Published harness lists, and the company gateways, which come from the same listing of the
 /// vault as Claude Code's list. The host readers never hold the lock while doing I/O.
-pub struct State(pub Mutex<Published>, pub Gateways);
+pub struct State(pub Mutex<Serves>, pub Gateways);
 
 impl State {
     pub fn new(configured: impl Fn(&str) -> bool) -> Self {
@@ -106,16 +107,15 @@ impl State {
         ] {
             if !configured(harness) {
                 harnesses.insert(harness.to_owned(), vec![]);
-                absent.insert(harness.to_owned(), Absent::SwitchedOff);
+                absent.insert(harness.to_owned(), Absent::SwitchedOff.as_str().to_owned());
             }
         }
         // An omitted harness lets routing keep a previous process's list until this one
         // knows its own.
-        let serves = Serves::new(generation(&harnesses, &absent)).with_harnesses(harnesses);
-        Self(
-            Mutex::new(Published { serves, absent }),
-            Gateways::default(),
-        )
+        let serves = Serves::new(generation(&harnesses, &absent))
+            .with_harnesses(harnesses)
+            .with_absent(absent);
+        Self(Mutex::new(serves), Gateways::default())
     }
 
     pub fn describe(&self, params: &Value, description: &mut Value) {
@@ -132,11 +132,7 @@ impl State {
     pub fn lacks(&self, harness: &str, provider: &str, model: &str) -> bool {
         let provider = super::provider_names::fleet_provider(provider);
         let snapshot = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        let mut list = snapshot
-            .serves
-            .list_for(Some(harness))
-            .into_iter()
-            .flatten();
+        let mut list = snapshot.list_for(Some(harness)).into_iter().flatten();
         let Some(entry) = list.find(|entry| entry.provider == provider) else {
             return false;
         };
@@ -159,12 +155,14 @@ impl State {
     }
 
     fn publish(&self, harness: &str, list: Option<Vec<ServesEntry>>, why: Option<Absent>) {
-        let mut snapshot = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        let Published { serves, absent } = &mut *snapshot;
+        let mut serves = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let serves = &mut *serves;
         let harnesses = serves
             .harnesses
             .as_mut()
             .expect("runner has named harnesses");
+        // Named with every list, also when it is empty: then a reader knows that a program runs.
+        let absent = serves.absent.get_or_insert_default();
         let providers = list.as_ref().map(Vec::len);
         if let Some(list) = list {
             harnesses.insert(harness.to_owned(), list);
@@ -172,7 +170,7 @@ impl State {
             harnesses.remove(harness);
         }
         match why {
-            Some(why) => absent.insert(harness.to_owned(), why),
+            Some(why) => absent.insert(harness.to_owned(), why.as_str().to_owned()),
             None => absent.remove(harness),
         };
         let next = generation(harnesses, absent);

@@ -40,9 +40,10 @@ fn serves_generation_hashes_the_canonical_lists_and_reasons() {
                 .with_login(ServesLogin::None)],
             ),
         ]);
-        let absent = BTreeMap::from([("claude-code".into(), Absent::NotInstalled)]);
-        let serves = Serves::new(generation(&harnesses, &absent)).with_harnesses(harnesses);
-        Published { serves, absent }
+        let absent = BTreeMap::from([("claude-code".into(), "not_installed".into())]);
+        Serves::new(generation(&harnesses, &absent))
+            .with_harnesses(harnesses)
+            .with_absent(absent)
     };
     let first = build(&["beta-free", "alpha-free"]);
     assert_eq!(
@@ -58,17 +59,14 @@ fn serves_generation_hashes_the_canonical_lists_and_reasons() {
         })
     );
     assert_eq!(
-        first.serves.generation,
-        build(&["alpha-free", "beta-free"]).serves.generation
+        first.generation,
+        build(&["alpha-free", "beta-free"]).generation
     );
-    assert_ne!(
-        first.serves.generation,
-        build(&["alpha-free"]).serves.generation
-    );
+    assert_ne!(first.generation, build(&["alpha-free"]).generation);
 }
 
 #[test]
-fn published_contracts_accept_the_serves_capture_with_the_reasons_beside_it() {
+fn published_contracts_accept_the_serves_capture_with_the_reasons() {
     const HELLO: &str =
         include_str!("../../../../thalamus-harness-module/test-vectors/routing-runner-serves-v1/all-harnesses.json");
     const DESCRIBE: &str =
@@ -83,9 +81,8 @@ fn published_contracts_accept_the_serves_capture_with_the_reasons_beside_it() {
     let mut reply: Value = serde_json::from_str(DESCRIBE).unwrap();
     let raw = reply.as_object_mut().unwrap().remove(SERVES).unwrap();
     let serves = decode_serves(&raw, runner.harnesses.as_deref()).unwrap();
-    let absent = BTreeMap::new();
-    State(Mutex::new(Published { serves, absent }), Default::default())
-        .describe(&json!({"serves": true}), &mut reply);
+    let serves = serves.with_absent(BTreeMap::new());
+    State(Mutex::new(serves), Default::default()).describe(&json!({"serves": true}), &mut reply);
     let served = reply[SERVES].as_object_mut().unwrap();
     // It says so when nothing is absent, too: a reader knows by it that the words are used.
     assert_eq!(served.remove("absent"), Some(json!({})));
@@ -104,6 +101,7 @@ fn the_reasons_for_an_absent_harness_are_pinned() {
     state.replace("claude-code", claude_code_list(vec![]));
     state.replace("antigravity", Some(vec![all_models("google-antigravity")]));
     let mut generations = BTreeSet::new();
+    let declared = ["antigravity", "claude-code", "opencode2", "pi"].map(str::to_owned);
     for (name, why) in [
         ("empty-without-a-reason", NoList::Empty),
         ("not-installed", NoList::Absent(Absent::NotInstalled)),
@@ -116,8 +114,10 @@ fn the_reasons_for_an_absent_harness_are_pinned() {
         state.describe(&json!({"serves": true}), &mut reply);
         let raw = &reply[SERVES];
         assert!(generations.insert(raw["generation"].to_string()), "{name}");
-        // The published contract takes the member it doesn't know yet.
-        decode_serves(raw, None).unwrap();
+        let served = decode_serves(raw, Some(&declared)).unwrap();
+        let word = (name != "empty-without-a-reason" && name != "not-known-yet")
+            .then(|| name.replace('-', "_"));
+        assert_eq!(served.absent_reason("pi"), word.as_deref(), "{name}");
         let file = format!("{name}.json");
         if let Some(output) = &output {
             std::fs::create_dir_all(output).unwrap();
@@ -518,7 +518,6 @@ async fn serves_catalog_is_absent_when_unreadable_but_an_empty_read_is_known() {
             .0
             .lock()
             .unwrap()
-            .serves
             .harnesses
             .as_ref()
             .unwrap()

@@ -2,7 +2,9 @@
 //! can run. It is given at admission, before anything is recorded, so the same request can
 //! be made again once the program is installed.
 use super::{host, session_lock::SessionGuard, Refusal, Runner, SessionRecord};
-use cortexkit_role_llm_runner::errors::{HARNESS_BROKEN, HARNESS_NOT_INSTALLED, TRANSIENT};
+use cortexkit_role_llm_runner::errors::{
+    CAUSE_SWITCHED_OFF, HARNESS_BROKEN, HARNESS_NOT_INSTALLED, TRANSIENT,
+};
 use cortexkit_role_llm_runner::ops;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -87,9 +89,6 @@ impl NoProgram {
 /// in the apps. The module's assembly fills it in ([`Runner::set_switched_off`]).
 pub type SwitchedOff = BTreeMap<String, String>;
 
-/// `detail.cause` of a refusal because the harness is switched off.
-pub const SWITCHED_OFF: &str = "switched_off";
-
 /// What the person was about to do, which the refusal's last words name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Wanted {
@@ -130,7 +129,7 @@ fn switched_off(harness: &str, name: &str, wanted: Wanted) -> Refusal {
         &format!(
             "{name} is switched off. Switch it on in Alfonso's settings, under Third-Party Harnesses{then}."
         ),
-        Some(json!({"subject": {"harness": harness}, "cause": SWITCHED_OFF})),
+        Some(json!({"subject": {"harness": harness}, "cause": CAUSE_SWITCHED_OFF})),
     )
 }
 
