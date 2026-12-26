@@ -21,7 +21,7 @@ fn denied() -> Value {
         "routing_code": "spend_limit", "spend_limit": detail()}})
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn spend_pause_admission_keeps_the_exact_sent_question() {
     use cortexkit_role_routing::capabilities::ACCOUNT_HEAD_TURN;
     let mut binding = stand_in::owner();
@@ -62,7 +62,7 @@ async fn spend_pause_admission_keeps_the_exact_sent_question() {
     assert_eq!(previous.since_ms, rig.f.runner.now());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn spend_pause_continuation_keeps_the_exact_question_and_previous_account() {
     use cortexkit_role_routing::capabilities::ACCOUNT_CONTINUE;
     let rig = Rig::start(stand_in::owner(), false, true).await;
@@ -97,7 +97,7 @@ async fn spend_pause_continuation_keeps_the_exact_question_and_previous_account(
     assert!(rig.calls("budget.verdict").is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn spend_pause_side_and_legacy_denials_do_not_pause_the_run() {
     let rig = Rig::start(stand_in::owner(), false, false).await;
     deny_admission(&rig.fake);
@@ -112,7 +112,7 @@ async fn spend_pause_side_and_legacy_denials_do_not_pause_the_run() {
     assert!(rig.f.runner.store.next_budget_release().unwrap().is_none());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn spend_pause_late_routing_denial_does_not_replace_a_cancelled_run() {
     let rig = Rig::start(stand_in::owner(), false, false).await;
     deny_admission(&rig.fake);
@@ -130,7 +130,7 @@ async fn spend_pause_late_routing_denial_does_not_replace_a_cancelled_run() {
     assert!(rig.stored().restart.is_none());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn spend_pause_stop_all_cancels_the_run_and_owes_release() {
     let rig = Rig::start(stand_in::owner(), false, true).await;
     rig.pause().await;
@@ -162,7 +162,7 @@ async fn spend_pause_stop_all_cancels_the_run_and_owes_release() {
     assert!(status.get("spend_limit").is_none());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn spend_pause_retirement_preserves_the_release_after_erasure() {
     let rig = Rig::start(stand_in::owner(), false, true).await;
     rig.pause().await;

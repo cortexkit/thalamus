@@ -1,13 +1,15 @@
 use super::*;
 use crate::runner::daemon_upgrade::{Budget, Upgrade};
 use std::path::PathBuf;
-use subc_client_rs::{CallError, CallOptions, ConsumerOptions, SubcConsumer};
+use subc_client_rs::{
+    CallError, CallOptions, CatalogEntry, CatalogState, ConsumerOptions, SubcConsumer,
+};
 use subc_protocol::{BindIdentity, RouteTarget};
 
 #[derive(Debug)]
 enum Failure {
     Transport,
-    /// No module provides the capability asked for.
+    /// No installed module provides the capability asked for ([`offering`]).
     Unprovided,
     /// The target module's own refusal of the call: an error it answered on the route.
     Refusal(Value),
@@ -46,6 +48,35 @@ fn failure(error: CallError) -> Failure {
     }
 }
 
+/// The one running module among `modules` that offers `role`. Without one,
+/// [`Failure::Unprovided`] says that nobody here offers it, and that is only true when no
+/// installed module does. One that restarts, or that has stopped by itself, offers it still and
+/// can't be asked now. A module that somebody switched off counts as not there. `complete` is
+/// `false` while the daemon still adds or removes modules, so that one can be missing for a
+/// moment.
+fn offering(modules: &[CatalogEntry], complete: bool, role: &str) -> Result<String, Failure> {
+    let offers = |entry: &&CatalogEntry| {
+        let capabilities = entry.capabilities.as_ref();
+        capabilities.is_some_and(|list| list.provides.iter().any(|claim| claim == role))
+    };
+    let mut running = modules
+        .iter()
+        .filter(offers)
+        .filter(|entry| entry.is_running());
+    match (running.next(), running.next()) {
+        (Some(module), None) => Ok(module.module_id.clone()),
+        (Some(_), Some(_)) => Err(Failure::Refusal(Value::Null)),
+        (None, _) => {
+            let away = |entry: &CatalogEntry| entry.state != Some(CatalogState::Disabled);
+            Err(if !complete || modules.iter().filter(offers).any(away) {
+                Failure::Daemon(json!({"code": "target_unavailable"}))
+            } else {
+                Failure::Unprovided
+            })
+        }
+    }
+}
+
 // Tests replace the consumer API boundary, including the route arguments, rather
 // than maintaining another implementation of the daemon's framing protocol.
 #[async_trait]
@@ -63,12 +94,52 @@ trait Connection: Send + Sync {
 #[async_trait]
 impl Connection for DaemonConnection {
     async fn resolve_provider(&self, role: &str) -> Result<String, Failure> {
-        self.upgrade
+        let known = {
+            let offered = self.offered.lock().unwrap_or_else(|p| p.into_inner());
+            offered.get(role).cloned()
+        };
+        // The complete list is half a megabyte, and this is asked before every paid step. The
+        // module that offered the role last is asked for alone; it counts only while its own
+        // row still says so. When that question fails, the complete list answers: a daemon can
+        // be too old to be asked for one module.
+        if let Some(module) = known {
+            let row = self
+                .upgrade
+                .replay(Budget::Attempt(TIMEOUT), true, |_| {
+                    self.consumer.catalog_snapshot(Some(&module))
+                })
+                .await;
+            let rows = row.map(|row| row.modules).unwrap_or_default();
+            let offers = rows.iter().any(|entry| {
+                entry.module_id == module
+                    && entry.is_running()
+                    && entry
+                        .capabilities
+                        .as_ref()
+                        .is_some_and(|list| list.provides.iter().any(|claim| claim == role))
+            });
+            if offers {
+                return Ok(module);
+            }
+        }
+        let found = self
+            .upgrade
             .replay(Budget::Attempt(TIMEOUT), true, |_| {
-                self.consumer.resolve_provider(role)
+                self.consumer.catalog_snapshot(None)
             })
             .await
             .map_err(failure)
+            .and_then(|list| {
+                // Without a word on it, nobody can say whether a module is missing.
+                let complete = list.catalog_complete == Some(true);
+                offering(&list.modules, complete, role)
+            });
+        let mut offered = self.offered.lock().unwrap_or_else(|p| p.into_inner());
+        match &found {
+            Ok(module) => offered.insert(role.to_owned(), module.clone()),
+            Err(_) => offered.remove(role),
+        };
+        found
     }
     async fn call(
         &self,
@@ -99,6 +170,8 @@ trait Connect: Send + Sync {
 struct DaemonConnection {
     consumer: SubcConsumer,
     upgrade: Arc<Upgrade>,
+    /// The module that offered each role when the complete list was read last.
+    offered: Mutex<BTreeMap<String, String>>,
 }
 
 struct DaemonConnector(PathBuf, Arc<Upgrade>);
@@ -121,6 +194,7 @@ impl Connect for DaemonConnector {
         Ok(Arc::new(DaemonConnection {
             consumer,
             upgrade: self.1.clone(),
+            offered: Mutex::default(),
         }))
     }
 }
@@ -270,8 +344,8 @@ impl Live {
         };
         let result = connection.resolve_provider("routing/v1").await;
         flight.armed = matches!(&result, Err(Failure::Transport));
-        // Only a daemon that says no module provides routing means there is no router;
-        // any other failure leaves routing unanswered, not absent.
+        // Only a computer without a module that provides routing has no router; any other
+        // failure, also a router that is just restarting, leaves routing unanswered.
         let module = result.map_err(|failure| match failure {
             Failure::Unprovided => Undiscovered::NoRouter,
             Failure::Transport | Failure::Refusal(_) | Failure::Daemon(_) => {
@@ -307,7 +381,7 @@ impl Provider for Live {
     async fn lists_capability(&self, module: &str, capability: &str) -> Result<bool, CallFailure> {
         match self.resolve(capability).await {
             Ok(provider) => Ok(provider == module),
-            // No running module lists it, or several do: not `module` alone either way.
+            // No module lists it, or several do: not `module` alone either way.
             Err(Failure::Unprovided | Failure::Refusal(_)) => Ok(false),
             Err(Failure::Transport | Failure::Daemon(_)) => Err(CallFailure::Unreachable),
         }

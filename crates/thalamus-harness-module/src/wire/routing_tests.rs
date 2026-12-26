@@ -1,7 +1,8 @@
+use super::routing_declaration::routing_capabilities;
 use super::*;
 use crate::runner::host::Host;
 use cortexkit_role_llm_runner::capabilities as groups;
-use cortexkit_role_routing::ROLE_DECLARATIONS_KEY;
+use cortexkit_role_routing::{placement::HarnessCapability, ROLE_DECLARATIONS_KEY};
 use serde_json::{json, Value};
 
 #[test]

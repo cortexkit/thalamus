@@ -9,6 +9,7 @@
 use super::read::outcome;
 use super::send::delivered_for;
 use super::*;
+use std::{future::Future, pin::Pin};
 use thalamus_harness::{
     contract::DeliveryId,
     ledger::{NotSentReason, Receipt, ReceiptState, Timestamp},
@@ -83,11 +84,16 @@ pub(super) fn not_delivered(
     changed_runs: &mut BTreeSet<String>,
 ) {
     mark_not_delivered(send, reason);
-    let Some(run) = runs.iter_mut().find(|run| {
-        run.run_id == send.run_id && run.send_id == send.send_id && run.state == "pending"
-    }) else {
+    let Some(run) = runs.iter_mut().find(|run| starts(run, send)) else {
         return;
     };
+    if run.cancel_requested {
+        run.state = cortexkit_role_llm_runner::run::states::CANCELLED.to_owned();
+        run.ended_at = Some(now);
+        changed_runs.insert(run.run_id.clone());
+        events.push(json!({"event": "run_ended", "run_id": run.run_id, "state": run.state}));
+        return;
+    }
     let class = if reason == cortexkit_role_llm_runner::send::REASON_HOST_UNAVAILABLE {
         cortexkit_role_llm_runner::errors::run_error_classes::HOST_UNAVAILABLE
     } else {
@@ -107,6 +113,18 @@ pub(super) fn not_delivered(
     run.ended_at = Some(now);
     changed_runs.insert(run.run_id.clone());
     events.push(json!({"event": "run_ended", "run_id": run.run_id, "state": run.state}));
+}
+
+/// Whether `run` is the one that `send` starts, and hasn't begun.
+fn starts(run: &RunRecord, send: &SendRecord) -> bool {
+    run.run_id == send.run_id && run.send_id == send.send_id && run.state == "pending"
+}
+
+/// Whether a caller has stopped the turn that `send` starts. Its host provably never took the
+/// message, so it isn't handed over a second time: it ends with [`not_delivered`].
+pub(super) fn stopped_before_start(send: &SendRecord, runs: &[RunRecord]) -> bool {
+    runs.iter()
+        .any(|run| starts(run, send) && run.cancel_requested)
 }
 
 pub(super) fn mark_not_delivered(send: &mut SendRecord, reason: &str) {
@@ -525,22 +543,25 @@ impl Runner {
     }
 
     /// Bring `session_ref`'s records up to date. Callers hold its lock.
-    pub(super) async fn observe_locked(
-        &self,
-        session_ref: &str,
-        guard: &mut Option<super::session_lock::SessionGuard>,
-    ) {
-        self.observe_locked_inner(session_ref, guard, false).await;
+    ///
+    /// Boxed here, in a frame of its own: the future takes 16 KiB, and a debug build would set
+    /// room aside for it in every caller's frame at each place that awaits it.
+    pub(super) fn observe_locked<'a>(
+        &'a self,
+        session_ref: &'a str,
+        guard: &'a mut Option<super::session_lock::SessionGuard>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(self.observe_locked_inner(session_ref, guard, false))
     }
 
     /// The accepted hand-over task already holds the send gate, including for ordered
     /// sends whose delivery the observation chooses.
-    pub(super) async fn observe_locked_at_send(
-        &self,
-        session_ref: &str,
-        guard: &mut Option<super::session_lock::SessionGuard>,
-    ) {
-        self.observe_locked_inner(session_ref, guard, true).await;
+    pub(super) fn observe_locked_at_send<'a>(
+        &'a self,
+        session_ref: &'a str,
+        guard: &'a mut Option<super::session_lock::SessionGuard>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(self.observe_locked_inner(session_ref, guard, true))
     }
 
     async fn observe_locked_inner(
@@ -615,7 +636,7 @@ impl Runner {
     /// data are still being brought back.
     fn has_moving_index(&self, session_ref: &str) -> bool {
         matches!(
-            self.store.cuts.gate.check(session_ref),
+            self.store.cuts.gate.check_served(session_ref),
             Err(crate::agent_data::freeze::Frozen::Moving(_)
                 | crate::agent_data::freeze::Frozen::Returning(_))
         )
@@ -928,7 +949,7 @@ impl Runner {
         guard: &mut Option<super::session_lock::SessionGuard>,
         holds_send_gate: bool,
     ) -> Result<host::HostState, Error> {
-        self.store.cuts.gate.check(session_ref)?;
+        self.store.cuts.gate.check_served(session_ref)?;
         #[cfg(any(test, feature = "test-seams"))]
         let load = super::tests_sweep_cost::work("observe initial full record load");
         let resume = self.resume_after_restart();
@@ -1079,7 +1100,7 @@ impl Runner {
             .host_for(&session)?
             .unavailable_cause(&session.key, &host.id)
         {
-            self.host_waiting(session_ref, Some(cause))?;
+            self.host_failed_before(session_ref, cause)?;
         }
         // No step runs on an ended host, so no call of it is out. An idle host has none
         // running either, but only as of the read: a call handed out since then belongs
@@ -1482,6 +1503,9 @@ impl Runner {
                 if mode == cortexkit_role_llm_runner::delivery_order::Mode::IdleStart
                     && super::test_queue::held(session_ref)
                 {
+                    continue;
+                }
+                if self.stops_everything(session_ref) {
                     continue;
                 }
                 if mode == cortexkit_role_llm_runner::delivery_order::Mode::IdleStart
@@ -2425,12 +2449,9 @@ impl Runner {
                 if permanent_refusal.is_none()
                     && session.ended_reason.is_none()
                     && send.delivered.is_none()
-                    && runs.iter().any(|run| {
-                        run.run_id == send.run_id
-                            && run.send_id == send.send_id
-                            && run.state == "pending"
-                    })
+                    && runs.iter().any(|run| starts(run, send))
                 {
+                    let stopped = stopped_before_start(send, &runs);
                     // An earlier input held this one back. It is handed over again once that
                     // input's outcome is known. When nobody tells it (the input names nothing
                     // that can be read, or an earlier version recorded this receipt without a
@@ -2439,7 +2460,8 @@ impl Runner {
                     let held_back = proof.cause
                         == thalamus_harness::ledger::not_forwarded_causes::BLOCKED
                         && (proof.blocked_by.is_none() || !receipt.blocker_resolved);
-                    if held_back && now < receipt.updated_at.0.saturating_add(HELD_BACK_RETRY_MS) {
+                    let waits = now < receipt.updated_at.0.saturating_add(HELD_BACK_RETRY_MS);
+                    if held_back && waits && !stopped {
                         continue;
                     }
                     // A full holder says nothing about this prompt or its host, so it
@@ -2448,7 +2470,7 @@ impl Runner {
                     let full =
                         proof.cause == thalamus_harness::ledger::not_forwarded_causes::HOLDER_FULL;
                     holder_full |= full;
-                    if full || held_back || !send.redelivered {
+                    if !stopped && (full || held_back || !send.redelivered) {
                         let earlier =
                             super::send::hand_over_again(send, receipt.request.text.clone());
                         send.redelivered |= !full && !held_back;
@@ -2457,7 +2479,11 @@ impl Runner {
                         not_delivered(
                             send,
                             &mut runs,
-                            cortexkit_role_llm_runner::send::REASON_HANDOVER_FAILED,
+                            if stopped {
+                                cortexkit_role_llm_runner::send::REASON_WITHDRAWN
+                            } else {
+                                cortexkit_role_llm_runner::send::REASON_HANDOVER_FAILED
+                            },
                             Some(&proof.cause),
                             now,
                             &mut events,
@@ -2485,12 +2511,22 @@ impl Runner {
                 }
             ) && session.ended_reason.is_none()
                 && send.delivered.is_none()
-                && runs.iter().any(|run| {
-                    run.run_id == send.run_id
-                        && run.send_id == send.send_id
-                        && run.state == "pending"
-                })
+                && runs.iter().any(|run| starts(run, send))
             {
+                if stopped_before_start(send, &runs) {
+                    not_delivered(
+                        send,
+                        &mut runs,
+                        cortexkit_role_llm_runner::send::REASON_WITHDRAWN,
+                        None,
+                        now,
+                        &mut events,
+                        &mut changed_runs,
+                    );
+                    retire.push(send.delivery_id.clone());
+                    changed_sends.push(index);
+                    continue;
+                }
                 let earlier = super::send::hand_over_again(send, receipt.request.text.clone());
                 moved_uploads.push((earlier, send.delivery_id.clone()));
                 if !changed_sends.contains(&index) {
@@ -2821,6 +2857,9 @@ impl Runner {
                     if let Some(entry) =
                         tx.last_assistant_index_of_run(&session.lineage, &run.run_id)?
                     {
+                        if session.excluded_message_ids.contains(&entry.mid) {
+                            continue;
+                        }
                         // The runner can store a new prompt before it records the previous
                         // turn's ending. Only attributed host output proves the host moved on.
                         if let Some(start) = facts.start.filter(|_| seals_superseded && entry.origin == "host") {
@@ -2935,7 +2974,14 @@ impl Runner {
         // runner made itself (a refused step, a failed relaunch): only such an error can
         // be the host's account of a request that failed for want of an account, which is
         // rebuilt from routing's answer below.
-        let mut host_failed = BTreeSet::new();
+        let mut host_errors = BTreeMap::new();
+        let mut paused_runs = BTreeMap::new();
+        let relay = self
+            .store
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
         if state == host::HostState::Idle {
             for run in runs
                 .iter()
@@ -3014,9 +3060,14 @@ impl Runner {
             let Some(error) = refused_runs.remove(&run.run_id) else {
                 continue;
             };
-            host_failed.insert(run.run_id.clone());
             run.state = "error".to_owned();
             run.error = Some(crate::neutral::media_refusal::run_error_wire(error));
+            if let Some(original) = relay
+                .as_deref()
+                .and_then(|relay| self.routing_ending(relay, session_ref, run))
+            {
+                host_errors.insert(run.run_id.clone(), original);
+            }
             run.ended_at = Some(now);
             changed_runs.insert(run.run_id.clone());
             session.last_activity = now;
@@ -3035,6 +3086,9 @@ impl Runner {
                     *run_id == run.run_id && super::steps::never_sent(&error.provider_code)
                 })
                 .map(|(_, error)| error.clone());
+            let host_failed = proof.is_none()
+                && matches!(ending, host::TurnEnding::Failed(_))
+                && never_sent.is_none();
             if let Some((index, delivery)) = proof {
                 mark_not_delivered(
                     &mut sends[index],
@@ -3042,8 +3096,6 @@ impl Runner {
                 );
                 changed_sends.push(index);
                 retire_refused.push(delivery);
-            } else if matches!(ending, host::TurnEnding::Failed(_)) && never_sent.is_none() {
-                host_failed.insert(run.run_id.clone());
             }
             let interruption = if matches!(ending, host::TurnEnding::HostExited) {
                 HOST_EXITED
@@ -3066,6 +3118,13 @@ impl Runner {
             run.error = error
                 .filter(|_| !run.cancel_requested)
                 .map(crate::neutral::media_refusal::run_error_wire);
+            if let Some(original) = relay
+                .as_deref()
+                .filter(|_| host_failed)
+                .and_then(|relay| self.routing_ending(relay, session_ref, run))
+            {
+                host_errors.insert(run.run_id.clone(), original);
+            }
             if run.state == cortexkit_role_llm_runner::run::states::INTERRUPTED {
                 run.reason = Some(interrupted_reason(
                     recovering,
@@ -3481,8 +3540,49 @@ impl Runner {
                 run.error = self
                     .cut_native_error(session_ref, &session.lineage, run, error)?
                     .map(crate::neutral::media_refusal::run_error_wire);
-                if run.state == "error" && run.error.is_some() && !runner_made {
-                    host_failed.insert(run.run_id.clone());
+                if run.state == "error" {
+                    if let Some(original) = relay
+                        .as_deref()
+                        .filter(|_| !runner_made)
+                        .and_then(|relay| self.routing_ending(relay, session_ref, run))
+                    {
+                        host_errors.insert(run.run_id.clone(), original);
+                    }
+                    if successor.is_none()
+                        && session.head_scope
+                        && self.takes_plan_pauses()
+                        && self.resume_after_restart()
+                        && run
+                            .error
+                            .as_ref()
+                            .is_some_and(super::plan_pause::usage_limit)
+                    {
+                        let reply = super::plan_pause::failed_reply(
+                            &self.store,
+                            session_ref,
+                            run,
+                            rows.as_deref().unwrap_or_default(),
+                            attribution.as_deref().unwrap_or_default(),
+                        )?;
+                        let (mut restart, reply) =
+                            self.plan_pause_at_failure(session_ref, &session, run, now, reply)?;
+                        let pause = restart.plan_pause().expect("created a plan pause");
+                        if now < pause.expiry() {
+                            events.push(pause.event(&run.run_id));
+                            run.state = "active".into();
+                            let error =
+                                host_errors.remove(&run.run_id).or_else(|| run.error.take());
+                            restart.plan_mut().expect("created a plan pause").host_error =
+                                error.clone();
+                            run.restart = Some(restart);
+                            run.error = None;
+                            paused_runs.insert(run.run_id.clone(), (reply, error));
+                            changed_runs.insert(run.run_id.clone());
+                            session.last_activity = now;
+                            continue;
+                        }
+                        run.error = Some(pause.error.clone());
+                    }
                 }
                 run.ended_at = Some(now);
                 if run.has_journal_submits() {
@@ -3541,54 +3641,6 @@ impl Runner {
         // stopping. Leave the affected runs for the holder's proven exit to settle.
         if self.host_drain_phase(&session) == Some(super::host_drain::Phase::Stopping) {
             return Ok(host::HostState::Unknown);
-        }
-        // A run that ended on its host's error after routing kept its request from being
-        // sent, or after its account reached its usage limit, with nothing of the run
-        // answered since: callers branch on the error's code, and the host's error only
-        // says that a request failed (a gateway's 400, a plugin's own text), which reads
-        // as a failed piece of work. The llm-runner contract has a runner that chooses an
-        // account per model request say instead what routing answered, so the caller
-        // holds the work for the account and continues it later, or knows that waiting
-        // won't help. Routing still hears the run's end read from the host's error
-        // (`Tx::end_for_routing`), so what it is told doesn't change.
-        let mut host_errors = BTreeMap::new();
-        let relay = self
-            .store
-            .routing
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        if let Some(relay) = relay.filter(|_| !host_failed.is_empty()) {
-            for run in runs
-                .iter_mut()
-                .filter(|run| run.state == "error" && host_failed.contains(&run.run_id))
-            {
-                let Some(event) = relay.account_wait(session_ref, &run.run_id) else {
-                    continue;
-                };
-                // A provider-classified account limit already has the caller's wait
-                // code and the provider's reset, which can differ from routing's report.
-                if run.error.as_ref().is_some_and(|error| {
-                    read::is_chatgpt_usage_limit(error)
-                        || (matches!(event, crate::routing::AccountEvent::Limit { .. })
-                            && error["class"] == "provider_unavailable"
-                            && error["provider_code"] == "account_limit_exhausted"
-                            && error["routing_code"].is_null())
-                }) {
-                    continue;
-                }
-                let Some(host_error) = run.error.take() else {
-                    continue;
-                };
-                let built = event.run_error();
-                run.error = Some(serde_json::to_value(&built).expect("run error is JSON"));
-                tracing::info!(target: "runner", session = session_ref, run = %run.run_id,
-                    provider_code = %built.provider_code, routing_code = ?built.routing_code,
-                    host_error_code = host_error["provider_code"].as_str().unwrap_or("unknown"),
-                    host_error_class = host_error["class"].as_str().unwrap_or("unknown"),
-                    "the run ended for want of an account; its error says so by routing's answer in place of the host's");
-                host_errors.insert(run.run_id.clone(), host_error);
-            }
         }
         // An abort aimed at a run that is no longer starting or running (it ended some
         // other way, its prompt never sent, say) has no run left to stop.
@@ -3899,6 +3951,7 @@ impl Runner {
                     declared_before = Some(billing::declared_part(&stored));
                     carry_concurrent_writes(&original, &stored, &mut session);
                 }
+                session.excluded_message_ids.extend(paused_runs.values().filter_map(|(reply, _)| reply.clone()));
                 if events.iter().any(|event| event["event"] == "run_started") {
                     super::rich_ui::promote(&mut session);
                     for event in events
@@ -3924,6 +3977,9 @@ impl Runner {
                     tx.put_run_state(&run.run_id, run)?;
                     if let Some(error) = host_errors.get(&run.run_id) {
                         tx.end_for_routing(&run.run_id, error.clone());
+                    }
+                    if let Some((_, error)) = paused_runs.get(&run.run_id) {
+                        tx.plan_pause_for_routing(&run.run_id, now, error.clone());
                     }
                 }
                 // Consume only the refusal this pass read, atomically with the run's
@@ -3976,6 +4032,11 @@ impl Runner {
                     self.schedule_pi_promotion_follow_up(session_ref);
                 }
                 return Err(runs_changed(session_ref));
+            }
+            if !paused_runs.is_empty() {
+                self.host_for(&session)?.plan_paused(&session.key, &host.id);
+                self.plan_looks.now(session_ref);
+                self.wake.notify_one();
             }
             for (earlier, successor, state) in superseded {
                 if state == "completed" {
@@ -4129,6 +4190,14 @@ impl Runner {
                 .entry(session_ref.to_owned())
                 .or_default() += 1;
         }
+        if self.store.cuts.gate.closed(session_ref) {
+            let next = match Box::pin(self.visit_held_copy(session_ref)).await {
+                None => Next::Gone,
+                Some(true) => Next::At(None),
+                Some(false) => Next::At(Some(self.now().saturating_add(UNTIMED_MS))),
+            };
+            return (next, false);
+        }
         let Some(guard) = self.try_lock_quiet(session_ref) else {
             let mut skips = self.sweep_skips.lock().unwrap_or_else(|p| p.into_inner());
             let skipped = skips
@@ -4269,6 +4338,21 @@ impl Runner {
             return (Next::Now, false);
         }
         let mut state = self.sweep_work(session_ref, &session);
+        if state.as_ref().is_ok_and(|work| work.plan_paused) {
+            match self.look_at_plan_pause(session_ref, &mut _guard).await {
+                Ok(Some(due)) => {
+                    let _ = self
+                        .park_if_idle_from(session_ref, &session, &mut _guard)
+                        .await;
+                    return (Next::At(Some(due)).and(display), false);
+                }
+                Ok(None) => state = self.sweep_work(session_ref, &session),
+                Err(error) => {
+                    tracing::warn!(target: "runner", session_ref, %error, "checking the account wait will retry");
+                    return (Next::Now, false);
+                }
+            }
+        }
         let spend_paused = state.as_ref().is_ok_and(|work| work.spend_paused);
         let probe_restart = spend_paused
             || self.resume_after_restart()
@@ -4310,6 +4394,7 @@ impl Runner {
         let work = state.as_ref().copied().unwrap_or_default();
         let (outstanding, commands) = (work.outstanding, work.commands);
         let unquiet = session.parked()
+            && work.plan_look.is_none()
             && !work
                 .quiescent
                 .unwrap_or_else(|| self.quiescent(session_ref));
@@ -4402,7 +4487,8 @@ impl Runner {
             .and(display)
             .and(reseal)
             .and(change)
-            .and(Next::At(work.send_expiry));
+            .and(Next::At(work.send_expiry))
+            .and(Next::At(work.plan_look));
         for (reason, need) in [
             ("now/media", backfill),
             ("now/reseal", reseal),
@@ -4418,7 +4504,9 @@ impl Runner {
         // `park_if_idle` stops an idle private host once the session has been quiet for
         // the idle wait; a host event since moves that time on, and an early visit only
         // finds it again. Past it, the host wasn't idle yet: ask again each tick.
-        let stop = (!session.parked() && live && session.host.is_some())
+        // While a message waits for the plan, its unstarted run keeps the host.
+        let may_stop = !session.parked() && live && session.host.is_some();
+        let stop = (may_stop && work.plan_look.is_none())
             .then(|| self.idle_stop(session_ref, &session.harness, session.head()))
             .flatten();
         if let Some(stop) = stop {
@@ -4499,6 +4587,12 @@ impl Runner {
                     }
                 }
             }
+            let plan_look = if outstanding && tx.deferred_interrupts()?.is_empty() {
+                self.next_plan_look(tx, &runs)?
+            } else {
+                None
+            };
+            outstanding &= plan_look.is_none();
             let commands = tx.commands_pending()?;
             let quiescent = if session.parked() {
                 self.cut_work_pending(session_ref).ok().and_then(|cut| {
@@ -4518,6 +4612,8 @@ impl Runner {
                 quiescent,
                 waiting_for_restart: runs.iter().any(RunRecord::is_waiting_for_restart),
                 spend_paused: runs.iter().any(RunRecord::is_spend_paused),
+                plan_paused: runs.iter().any(RunRecord::is_plan_paused),
+                plan_look,
             })
         })
     }
@@ -4770,6 +4866,9 @@ struct SweepWork {
     quiescent: Option<bool>,
     waiting_for_restart: bool,
     spend_paused: bool,
+    plan_paused: bool,
+    /// The session has nothing to do but to wait for its plan, until this time.
+    plan_look: Option<u64>,
 }
 
 #[derive(Default)]

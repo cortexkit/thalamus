@@ -1,4 +1,5 @@
 use super::*;
+use crate::runner::store::dead_lines;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cortexkit_role_compaction::view::AppliedView;
 use cortexkit_role_llm_runner::{
@@ -155,9 +156,17 @@ pub(super) fn read(tx: &Transaction<'_>, reference: &str, table: &str) -> Result
     } else {
         ""
     };
+    // A line that the session has left is deleted in several writes. Between two of them its
+    // entries are there without its window, and nothing serves them any more.
+    let only_current = if dead_lines::holds_lines(table) {
+        " AND lineage=(SELECT json_extract(record,'$.lineage')
+              FROM harness_runner_session WHERE session_ref=?1)"
+    } else {
+        ""
+    };
     let rows = tx
         .prepare(&format!(
-            "SELECT {list} FROM {} WHERE {}=?1{only_addressed}{order}",
+            "SELECT {list} FROM {} WHERE {}=?1{only_addressed}{only_current}{order}",
             quote(table),
             quote(key(table))
         ))?
