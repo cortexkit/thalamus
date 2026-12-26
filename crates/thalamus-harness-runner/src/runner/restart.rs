@@ -854,7 +854,7 @@ impl Runner {
                 }
                 return Ok(!taken || self.waits_for_restart(reference)?);
             }
-            Ok(true) => {
+            Ok(_) => {
                 let stopped = self.store.write(reference, |tx| {
                     let Some(mut run): Option<RunRecord> = tx.run_state(&run_id)? else {
                         return Ok(false);
