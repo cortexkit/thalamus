@@ -1,0 +1,30 @@
+name: Two tests on Windows, again and again
+# Not for main.
+on:
+  push:
+    branches: ['win-two-*']
+permissions:
+  contents: read
+jobs:
+  two:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      RUST_MIN_STACK: '16777216'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - run: cargo test --locked -p thalamus-harness-module --lib --features test-support --no-run
+      - run: |
+          bad=0
+          for i in $(seq 1 25); do
+            cargo test --locked -p thalamus-harness-module --lib --features test-support -- adopted_handoffs spend_check 2>&1 | grep -aE "test result|FAILED|panicked|left:|right:" | sort | uniq -c || true
+          done
