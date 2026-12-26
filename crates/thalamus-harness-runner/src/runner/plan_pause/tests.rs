@@ -253,6 +253,27 @@ async fn sends_queue_behind_the_same_account_paused_run_with_or_without_opt_in()
         rig.f.observe(&rig.session).await;
         assert_eq!(rig.status().await, before);
         assert_eq!(rig.offers(), 0);
+        let run_id = reply["run_id"].as_str().expect("the queued send has a run");
+        let _guard = rig.f.runner.lock(&rig.session).await;
+        let (session, queued) = rig
+            .f
+            .runner
+            .store
+            .snapshot(&rig.session, |tx| {
+                let run = tx.run_state::<RunRecord>(run_id)?.unwrap();
+                Ok((
+                    tx.session::<SessionRecord>()?.unwrap(),
+                    tx.send::<crate::runner::SendRecord>(&run.send_id)?.unwrap(),
+                ))
+            })
+            .unwrap();
+        // An observation can defer the send for other reasons too. The immediate send path
+        // must independently keep the send queued while the run is paused.
+        assert!(!rig
+            .f
+            .runner
+            .starter_has_turn(&rig.session, &session, &queued)
+            .unwrap());
         let native = rig.f.host.only();
         let hosts = rig.f.host.sessions.lock().unwrap();
         assert!(hosts[&native].rows.iter().all(|row| row["text"] != "after"));
