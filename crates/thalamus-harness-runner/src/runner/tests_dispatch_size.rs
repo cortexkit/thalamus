@@ -35,7 +35,9 @@ fn a_requests_future_is_smaller_than_its_largest_operations() {
 // the stack tripwire (`STACK_TRIPWIRE_OUT` on this thread) before changing the bound;
 // a bigger number without a measurement beside it is never the remedy. The debug
 // tripwire peak is 792 KiB; adding a quarter and rounding up to 64 KiB gives 1,024 KiB.
-const DISPATCH_STACK_BYTES: usize = 1024 * 1024;
+// Windows puts more on the stack: there the debug build overflows 1,024 KiB and fits
+// 1,280 KiB, on x64 and Arm alike. The release build fits 384 KiB.
+const DISPATCH_STACK_BYTES: usize = if cfg!(windows) { 1536 } else { 1024 } * 1024;
 
 #[test]
 fn session_send_dispatch_stays_within_its_stack_budget() {
