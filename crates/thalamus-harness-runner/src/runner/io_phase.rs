@@ -242,6 +242,33 @@ pub fn io_waits(reference: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// For tests: how many of a runner's next looks at its hosts are thrown away, as if the session
+/// had changed meanwhile, by the runner's address.
+#[cfg(any(test, feature = "test-seams"))]
+static THROWN_AWAY: std::sync::Mutex<std::collections::BTreeMap<usize, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(any(test, feature = "test-seams"))]
+impl Runner {
+    /// Throw away the next `looks` looks, and answer how many of an earlier call are left.
+    pub fn throw_away_looks(&self, looks: usize) -> usize {
+        let key = std::ptr::from_ref(self) as usize;
+        let left = THROWN_AWAY.lock().unwrap().insert(key, looks);
+        left.unwrap_or(0)
+    }
+
+    fn throws_away(&self) -> bool {
+        let key = std::ptr::from_ref(self) as usize;
+        match THROWN_AWAY.lock().unwrap().get_mut(&key) {
+            Some(left) if *left > 0 => {
+                *left -= 1;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 impl Runner {
     fn io_version(&self, reference: &str) -> Result<Version, crate::Error> {
         let (session, transport, entries, _) = self.store.io_facts(reference, |tx, row| {
@@ -377,6 +404,8 @@ impl Runner {
             Scope::Setup => after.session != before.session,
             Scope::Host => after.session != before.session,
         };
+        #[cfg(any(test, feature = "test-seams"))]
+        let changed = changed || self.throws_away();
         if changed {
             // Info, not a warning: most of these come from the runner's own background
             // reads of the host (`observe_locked`), which drop their result and read

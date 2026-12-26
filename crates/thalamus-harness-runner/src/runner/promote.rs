@@ -558,7 +558,8 @@ impl Runner {
                 };
                 // Hand the steer to the host now, as the next observation would, so it
                 // reaches the running turn's next step.
-                self.observe_locked(&session_ref, &mut guard).await;
+                self.observe_locked_to_hand_over(&session_ref, &mut guard)
+                    .await;
                 stored
             }
         };

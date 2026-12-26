@@ -551,7 +551,18 @@ impl Runner {
         session_ref: &'a str,
         guard: &'a mut Option<super::session_lock::SessionGuard>,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
-        Box::pin(self.observe_locked_inner(session_ref, guard, false))
+        Box::pin(async move {
+            self.observe_locked_inner(session_ref, guard, false).await;
+        })
+    }
+
+    /// As [`Self::observe_locked`], for a caller whose message this look is to hand over.
+    pub(super) fn observe_locked_to_hand_over<'a>(
+        &'a self,
+        session_ref: &'a str,
+        guard: &'a mut Option<super::session_lock::SessionGuard>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(self.hand_over_at_a_look(session_ref, guard, false))
     }
 
     /// The accepted hand-over task already holds the send gate, including for ordered
@@ -561,17 +572,36 @@ impl Runner {
         session_ref: &'a str,
         guard: &'a mut Option<super::session_lock::SessionGuard>,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
-        Box::pin(self.observe_locked_inner(session_ref, guard, true))
+        Box::pin(self.hand_over_at_a_look(session_ref, guard, true))
     }
 
-    async fn observe_locked_inner(
+    /// When the session changed while the host was asked, the look's answer is thrown away, and
+    /// the message would wait for the next pass, up to a second. A running turn could take its
+    /// next step without it, so the host is asked again.
+    async fn hand_over_at_a_look(
         &self,
         session_ref: &str,
         guard: &mut Option<super::session_lock::SessionGuard>,
         holds_send_gate: bool,
     ) {
+        const TRIES: usize = 5;
+        for _ in 0..TRIES {
+            let look = self.observe_locked_inner(session_ref, guard, holds_send_gate);
+            if !look.await {
+                break;
+            }
+        }
+    }
+
+    /// Answers whether the look was thrown away because the session changed meanwhile.
+    async fn observe_locked_inner(
+        &self,
+        session_ref: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+        holds_send_gate: bool,
+    ) -> bool {
         if super::recovery_reads::local_only() || self.has_moving_index(session_ref) {
-            return;
+            return false;
         }
         match self
             .observe_inner(session_ref, false, guard, holds_send_gate)
@@ -587,7 +617,7 @@ impl Runner {
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .insert(session_ref.into(), error);
-                    return;
+                    return false;
                 }
                 self.observation_errors
                     .lock()
@@ -596,7 +626,7 @@ impl Runner {
             }
             Err(error) => {
                 if super::io_phase::stale(&error) || self.has_moving_index(session_ref) {
-                    return;
+                    return super::io_phase::stale(&error);
                 }
                 self.observation_errors
                     .lock()
@@ -605,6 +635,7 @@ impl Runner {
                 tracing::warn!(target: "runner", reason = "observe_failed", error = %error, "runner state was not refreshed");
             }
         }
+        false
     }
 
     pub(super) fn observed(&self, session_ref: &str) -> Result<(), Refusal> {
