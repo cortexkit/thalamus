@@ -816,7 +816,9 @@ impl Runner {
         if !self.waits_for_restart(reference)? {
             return Ok(false);
         }
-        if self.held(reference) {
+        // A held chat stays quiet. And a provider that is still being asked to stop would stop
+        // this turn's commands, too.
+        if self.held(reference) || self.stops_everything(reference) {
             return Ok(true);
         }
         let offered = self.waiting_trigger(reference)?;
@@ -909,7 +911,10 @@ impl Runner {
         else {
             return Ok(self.held(reference));
         };
-        if self.restart_shutdown.load(Ordering::Acquire) || self.held(reference) {
+        if self.restart_shutdown.load(Ordering::Acquire)
+            || self.held(reference)
+            || self.stops_everything(reference)
+        {
             return Ok(true);
         }
         drop(guard.take());
