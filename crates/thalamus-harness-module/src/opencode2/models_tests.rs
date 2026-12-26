@@ -87,8 +87,6 @@ async fn paid_platform_model_route_matches_catalog_provider_and_id_without_switc
             {"providerID":"anthropic-platform", "id":"shared", "limit":{"context":1000,"output":100}},
             {"providerID":"anthropic", "id":"shared", "limit":{"context":1000,"output":100}}
         ]})),
-        // Which Claude models the subscription's plugin knows.
-        (200, settled_plugins()),
         (200, settled_plugins()),
         (200, catalog("openai-platform", "shared")),
     ])
@@ -111,10 +109,7 @@ async fn paid_platform_model_route_matches_catalog_provider_and_id_without_switc
             wire
         );
     }
-    assert_eq!(
-        requests(&server),
-        ["plugin", "model", "plugin", "plugin", "model"]
-    );
+    assert_eq!(requests(&server), ["plugin", "model", "plugin", "model"]);
 }
 
 /// The server lists a model as soon as its catalog does, before its sign-in plugin can
@@ -139,14 +134,8 @@ async fn a_model_the_loaded_sign_in_plugin_cannot_honor_is_refused_until_the_ser
         {"providerID":"anthropic","id":"claude-opus-5-6","limit":limit},
         {"providerID":"anthropic-platform","id":"claude-opus-5-6","limit":limit},
     ]});
-    // Settle, list, check the plugin: once for each of three reads.
-    let answers = std::iter::repeat_with(|| {
-        [
-            (200, plugins.clone()),
-            (200, models.clone()),
-            (200, plugins.clone()),
-        ]
-    });
+    // Each of three reads takes the plugins once, so nothing after the model list can fail.
+    let answers = std::iter::repeat_with(|| [(200, plugins.clone()), (200, models.clone())]);
     let server = server(answers.take(3).flatten().collect()).await;
     let host = host_for_catalog(root.path(), &server);
     std::fs::write(
@@ -176,55 +165,7 @@ async fn a_model_the_loaded_sign_in_plugin_cannot_honor_is_refused_until_the_ser
     install("2.26.1");
     host.publish_catalog(None);
     assert_eq!(route("anthropic", "claude-opus-5-6").await, None);
-    assert_eq!(requests(&server), ["plugin", "model", "plugin"].repeat(3));
-}
-
-/// The server listed its models and was then too busy to list its plugins. That says nothing
-/// about the models that only a newer sign-in plugin knows.
-#[tokio::test]
-async fn a_plugin_list_that_cannot_be_read_leaves_only_the_newest_models_unknown() {
-    let root = tempfile::tempdir().unwrap();
-    let auth = root.path().canonicalize().unwrap().join("anthropic-auth");
-    std::fs::create_dir(&auth).unwrap();
-    let manifest = json!({"name":"@cortexkit/opencode-anthropic-auth","version":"2.31.1"});
-    std::fs::write(auth.join("package.json"), manifest.to_string()).unwrap();
-    let plugins = json!({"data":[{"source":{"type":"local","path":auth},
-        "state":{"status":"active"}}]});
-    let limit = json!({"context":1000000,"output":128000});
-    let models = json!({"data":[
-        {"providerID":"anthropic","id":"claude-opus-5-5","limit":limit},
-        {"providerID":"anthropic","id":"claude-opus-5-6","limit":limit},
-    ]});
-    let server = server(vec![
-        (200, plugins.clone()),
-        (200, models.clone()),
-        (503, Value::Null),
-        (200, plugins.clone()),
-        (200, models),
-        (200, plugins),
-    ])
-    .await;
-    let host = host_for_catalog(root.path(), &server);
-    let settings = json!({"plugin":[launcher::file_uri(&auth).unwrap()]});
-    std::fs::write(host.state_dir.join("opencode.json"), settings.to_string()).unwrap();
-    let model = OpenModel {
-        provider: "anthropic".into(),
-        id: "claude-opus-5-6".into(),
-    };
-    let unknown = host.model_route(&model, FOLDER).await;
-    assert!(
-        matches!(unknown, Err(ModelsUnknown::Unavailable)),
-        "{unknown:?}"
-    );
-    // Every plugin asks this one as before, so it needs no plugin list.
-    let earlier = OpenModel {
-        id: "claude-opus-5-5".into(),
-        ..model.clone()
-    };
-    assert!(host.model_route(&earlier, FOLDER).await.unwrap().is_some());
-    assert_eq!(requests(&server), ["plugin", "model", "plugin"]);
-    let known = host.model_route(&model, FOLDER).await.unwrap();
-    assert!(known.is_some());
+    assert_eq!(requests(&server), ["plugin", "model"].repeat(3));
 }
 
 /// A failed catalog read is tried once more, so a transient error does not hide a model.

@@ -5,10 +5,10 @@
 //! into another project on the import page. Nobody has worked in the chat before its first start,
 //! and only prefrontal can start it, so the folder that the start's scope names is the right one.
 //! The host puts the chat there first, and then the runner records it. A start that was cut off
-//! in between does both again.
+//! in between leaves the two at odds, so the host is asked at each first start, also when the
+//! record names the right folder already: it leaves a chat that is there as it is.
 
 use crate::runner::{
-    host::same_folder,
     send::{folder::chat_folder_missing, launch_refusal},
     session_lock::SessionGuard,
     Binding, Refusal, Runner,
@@ -20,10 +20,8 @@ use super::admission::NewPlace;
 mod tests;
 
 impl Runner {
-    /// Put the imported chat `reference`, if it waits for its first start in another folder than
-    /// `binding` names, into that one. The host isn't asked when both name the same folder, one
-    /// of them through a symbolic link; the runner then records only the new name. The folders
-    /// are looked at, and the host asked, without the session's lock.
+    /// Put the imported chat `reference`, if it waits for its first start, into the folder that
+    /// `binding` names. The folder is looked at, and the host asked, without the session's lock.
     pub(in crate::runner) async fn put_import_in_place(
         &self,
         binding: &Binding,
@@ -41,14 +39,14 @@ impl Runner {
             if self.folder_is_gone(&to).await {
                 return Err(chat_folder_missing(&to));
             }
-            if same_folder(&from, &to).await {
-                return Ok(());
-            }
             host.move_unstarted(reference, &native, &to)
                 .await
                 .map_err(|reply| launch_refusal(reply, &[]))
         })
         .await??;
+        if from == to {
+            return Ok(());
+        }
         // The chat can have been deleted while the lock was released.
         let recorded = self.store.write(reference, |tx| {
             tx.tx.execute(

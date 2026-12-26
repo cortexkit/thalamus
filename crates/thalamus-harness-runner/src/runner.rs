@@ -2850,7 +2850,6 @@ pub struct Runner {
     answered_output_caps: Mutex<BTreeMap<String, Option<u64>>>,
     delivery_offers: Mutex<std::collections::BTreeSet<String>>,
     stopping_everything: Mutex<stop_all::InProgress>,
-    stops_unfinished: Mutex<stop_all::Unfinished>,
     /// The parts each session's signed floor leaves out of a request rendered without a
     /// compaction view, kept while nothing they were read from can change
     /// ([`signed_floor::FloorDrops`]).
@@ -3313,7 +3312,6 @@ impl Runner {
             answered_output_caps: Mutex::default(),
             delivery_offers: Mutex::new(std::collections::BTreeSet::new()),
             stopping_everything: Mutex::default(),
-            stops_unfinished: Mutex::default(),
             floor_drops: Default::default(),
             message_numbers: Default::default(),
             hook_times: Default::default(),

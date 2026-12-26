@@ -734,8 +734,8 @@ impl Runner {
         // plugin's own business and keeps the plugin's name.
         let requested_provider = provider;
         // An auth stream can ask for the run's model without identifying its request as
-        // a main step for budget checks. Recognize its OpenAI account question either way.
-        let requested_tier = if provider == "openai"
+        // a main step for budget checks. Recognize its account question either way.
+        let requested_tier = if super::service_tier::has_levels(provider)
             && run.model.as_ref().is_none_or(|route| route.model == model)
         {
             run.requested_tier
@@ -854,6 +854,7 @@ impl Runner {
                             run.scope.as_ref(),
                             Some(fence),
                             requested_tier,
+                            None,
                             deadline,
                             || self.now(),
                         )
@@ -1091,15 +1092,13 @@ impl Runner {
                 plan.as_deref(),
             )
         });
-        let hint = match kept {
-            Ok(Some(_)) => None,
+        let (hint, extras) = match kept {
+            Ok(Some(_)) => (None, None),
             Ok(None) => {
-                relay
-                    .warm_hint_until(
-                        crate::routing::warm_credential(session, warm_credential),
-                        deadline,
-                    )
-                    .await
+                let warm = crate::routing::warm_credential(session, warm_credential);
+                let hint = relay.warm_hint_until(warm, deadline).await;
+                let extras = relay.extras_until(head_scope, requested_tier, deadline);
+                (hint, Some(extras.await))
             }
             Err(_) => return crate::routing::Selection::of(Admission::Unavailable("store")),
         };
@@ -1113,19 +1112,21 @@ impl Runner {
                 return Ok((
                     kept["attempt"].as_u64().unwrap_or(0) as u32,
                     kept["warm_credential"].as_str().map(str::to_owned),
+                    // None in a record of a build that didn't keep them.
+                    serde_json::from_value(kept["extras"].clone()).ok(),
                 ));
             }
             tx.keep_request_answer(
                 ADMISSION_ATTEMPT,
                 request_id,
-                &json!({"attempt": 0, "warm_credential": hint}),
+                &json!({"attempt": 0, "warm_credential": hint, "extras": extras}),
                 epoch.as_deref(),
                 plan.as_deref(),
                 crate::now().0,
             )?;
-            Ok((0, hint))
+            Ok((0, hint, extras))
         });
-        let Ok((mut attempt, hint)) = question else {
+        let Ok((mut attempt, hint, extras)) = question else {
             return crate::routing::Selection::of(Admission::Unavailable("store"));
         };
         let mut asked = 0;
@@ -1145,6 +1146,7 @@ impl Runner {
                     run.scope.as_ref(),
                     Some(fence),
                     requested_tier,
+                    extras,
                     deadline,
                     || self.now(),
                 )
@@ -1156,25 +1158,20 @@ impl Runner {
                 return selection;
             }
             attempt += 1;
-            if !self.keep_admission_attempt(session, request_id, attempt, hint.as_deref()) {
+            let kept = json!({"attempt": attempt, "warm_credential": hint, "extras": extras});
+            if !self.keep_admission_attempt(session, request_id, &kept) {
                 return crate::routing::Selection::of(Admission::Unavailable("store"));
             }
         }
     }
 
-    fn keep_admission_attempt(
-        &self,
-        session: &str,
-        request_id: &str,
-        attempt: u32,
-        hint: Option<&str>,
-    ) -> bool {
+    fn keep_admission_attempt(&self, session: &str, request_id: &str, question: &Value) -> bool {
         let (epoch, plan) = self.answer_scope(session);
         if let Err(error) = self.store.write(session, |tx| {
             tx.keep_request_answer(
                 ADMISSION_ATTEMPT,
                 request_id,
-                &json!({"attempt": attempt, "warm_credential": hint}),
+                question,
                 epoch.as_deref(),
                 plan.as_deref(),
                 crate::now().0,

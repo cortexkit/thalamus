@@ -32,7 +32,7 @@ pub(crate) fn check(path: &Path) -> Result<(), String> {
 
 /// [`check`], naming only what is wrong: the doctor has its own sentence around it.
 pub(crate) fn blocking(path: &Path) -> Result<(), String> {
-    settings(path).map_err(|what| format!("the settings in {} {what}.", path.display()))
+    settings(path).map_err(|what| format!("the settings {what} ({})", path.display()))
 }
 
 fn settings(path: &Path) -> Result<(), &'static str> {

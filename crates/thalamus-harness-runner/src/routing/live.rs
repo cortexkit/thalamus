@@ -100,16 +100,17 @@ impl Connection for DaemonConnection {
         };
         // The complete list is half a megabyte, and this is asked before every paid step. The
         // module that offered the role last is asked for alone; it counts only while its own
-        // row still says so.
+        // row still says so. When that question fails, the complete list answers: a daemon can
+        // be too old to be asked for one module.
         if let Some(module) = known {
             let row = self
                 .upgrade
                 .replay(Budget::Attempt(TIMEOUT), true, |_| {
                     self.consumer.catalog_snapshot(Some(&module))
                 })
-                .await
-                .map_err(failure)?;
-            let offers = row.modules.iter().any(|entry| {
+                .await;
+            let rows = row.map(|row| row.modules).unwrap_or_default();
+            let offers = rows.iter().any(|entry| {
                 entry.module_id == module
                     && entry.is_running()
                     && entry

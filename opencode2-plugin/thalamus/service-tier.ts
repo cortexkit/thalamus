@@ -37,6 +37,10 @@ const ANTHROPIC = "anthropic-platform";
 const BETAS = "anthropic-beta";
 const FAST_BETA = "fast-mode-2026-02-01";
 
+/** Whether an account of `provider` can take a chosen level. */
+export const hasTiers = (provider: unknown) =>
+  provider === ANTHROPIC || OPENAI.some((name) => name === provider);
+
 export async function tierHttp(event: SessionHttpRequest) {
   const tier = chosen(event);
   if (!tier || event.request.method !== "POST") return;

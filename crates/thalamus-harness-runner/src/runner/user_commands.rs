@@ -127,8 +127,14 @@ impl Invocation {
         self.first.get_or_insert_with(|| reply.clone());
         self.finish(reply, now);
     }
-    fn cutoff(&mut self, now: u64) {
-        self.uncertain("No result arrived within one hour. The command may have run; the job may still be running.",now);
+    /// End the wait for a result. `looked` says whether the results could be read.
+    fn cutoff(&mut self, looked: bool, now: u64) {
+        let message = if looked {
+            "No result arrived within one hour. The command may have run; the job may still be running."
+        } else {
+            "The command ran for longer than one hour, and its result can't be read. It may have finished; the job may still be running."
+        };
+        self.uncertain(message, now);
     }
     fn active(&self) -> bool {
         self.first.is_some() && self.terminal_ms.is_none()
@@ -468,7 +474,7 @@ impl Runner {
             && began.saturating_sub(latest.started_ms) >= HOUR_MS
             && (looked || self.command_tasks.missed(session_ref, key))
         {
-            latest.cutoff(received);
+            latest.cutoff(looked, received);
         }
         if latest != before {
             self.store

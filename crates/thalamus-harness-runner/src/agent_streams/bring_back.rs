@@ -360,7 +360,8 @@ pub(crate) fn begin_import(runner: &Runner, session: &str) -> Result<(), crate::
 }
 
 /// Take the chat from the list, and let its callers in. A chat that a move brings here stays
-/// on it: the move ends its wait.
+/// on it: the move ends its wait. So does one that was deleted here meanwhile ([`park`]): its
+/// row is what holds the name.
 pub(crate) fn finish(
     store: &SqliteStore,
     runner: &Runner,
@@ -371,10 +372,12 @@ pub(crate) fn finish(
             return Ok(false);
         }
         tx.execute(
-            "DELETE FROM harness_runner_bring_back WHERE session_ref=?1",
+            &format!(
+                "DELETE FROM harness_runner_bring_back WHERE session_ref=?1 AND NOT ({PARKED_ROW})"
+            ),
             [session],
         )?;
-        Ok(true)
+        Ok(!is_parked(tx, session)?)
     })?;
     if done {
         runner.returned(session);
@@ -538,7 +541,11 @@ async fn may_return(
         let status = match door.place(&stream.container).await {
             Ok(status) => status,
             Err(error) if error.is_unknown_operation() => {
-                return probe(door, streams, super::is_agent_head(record)).await
+                return later(
+                    "backup_outdated",
+                    "Backup and Restore is too old to say whether the chat goes on elsewhere",
+                    REST,
+                )
             }
             Err(error) => return later("unavailable", error.to_string(), AWAY),
         };
@@ -579,33 +586,6 @@ pub(super) async fn check_may_return(
             Err((elsewhere.code().to_owned(), elsewhere.to_string()))
         }
     }
-}
-
-/// The same question to an Engram without `session.status` ([`Door::probe`]). An agent's chat
-/// follows its agent when Engram can't tell; any other waits for an Engram that has
-/// `session.status`, so that it never goes on in two places.
-async fn probe(door: &Door<dyn Transport>, streams: Vec<Cursor>, follows_agent: bool) -> Answer {
-    for stream in &streams {
-        match door.probe(&stream.container).await {
-            Ok(Place::ThisComputer) => {}
-            Ok(Place::Unavailable) if follows_agent => {}
-            Ok(Place::Unavailable) => {
-                return later(
-                    "backup_outdated",
-                    "Backup and Restore is too old to say whether the chat goes on elsewhere",
-                    REST,
-                )
-            }
-            Ok(_) => {
-                return Answer::Elsewhere {
-                    code: "stream_elsewhere",
-                    name: None,
-                }
-            }
-            Err(error) => return later("unavailable", error.to_string(), AWAY),
-        }
-    }
-    Answer::Yes(streams)
 }
 
 /// Whether the try only has to wait until something is there again.
@@ -998,16 +978,19 @@ impl Worker {
         self.save(runner, &Row { due, ..row.clone() }).map(drop)
     }
 
-    /// Answers whether the row was written. The row of a chat that a move brings here isn't:
-    /// what was read or asked about the chat before the move began no longer counts.
+    /// Answers whether the row was written. The row of a chat that a move brings here isn't, and
+    /// neither is that of one that was deleted here: what was read or asked about the chat
+    /// before no longer counts.
     fn save(&self, runner: &Runner, row: &Row) -> Result<bool, crate::Error> {
         Ok(self.store.with_conn_fenced(|tx| {
             if runner.is_arriving(&row.session) {
                 return Ok(false);
             }
-            tx.execute(
-                "UPDATE harness_runner_bring_back SET state=?2, attempts=?3, due_at_ms=?4,
-                 code=?5, reason=?6 WHERE session_ref=?1",
+            let written = tx.execute(
+                &format!(
+                    "UPDATE harness_runner_bring_back SET state=?2, attempts=?3, due_at_ms=?4,
+                     code=?5, reason=?6 WHERE session_ref=?1 AND NOT ({PARKED_ROW})"
+                ),
                 params![
                     row.session,
                     row.state,
@@ -1017,7 +1000,7 @@ impl Worker {
                     row.reason
                 ],
             )?;
-            Ok(true)
+            Ok(written == 1)
         })?)
     }
 

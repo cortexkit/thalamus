@@ -46,6 +46,11 @@ fn by_provider() -> ProviderServiceTiers {
     .collect()
 }
 
+/// Whether a plugin that asks for an account of `provider` can put a speed in its request.
+pub(super) fn has_levels(provider: &str) -> bool {
+    ["openai", OPENAI_PLATFORM, ANTHROPIC_PLATFORM].contains(&provider)
+}
+
 /// `tier` for a run on `model` of the account provider `provider` over `wire`, when the
 /// harness's description offers it there.
 pub(super) fn check(

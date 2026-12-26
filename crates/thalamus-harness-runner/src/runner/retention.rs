@@ -624,6 +624,13 @@ impl Runner {
         // A chat that lives elsewhere keeps its name held after its copy here is deleted.
         let held = self.store.cuts.gate.closed(&session_ref);
         if session.released.is_none() {
+            // What the owner expects is about the chat, and this computer knows only an old copy
+            // of one that lives elsewhere. Without `expect` that copy is deleted.
+            if let Some(elsewhere) = self.store.cuts.gate.elsewhere(&session_ref) {
+                if request.expect.is_some() {
+                    return Err(elsewhere.into());
+                }
+            }
             if held {
                 self.check_not_staged(&session_ref)?;
             }

@@ -496,20 +496,21 @@ impl Publisher {
         true
     }
     /// Drop the events whose time is over, also from the queue: one that is published without
-    /// its body would be stored again, as new.
-    async fn prune(&self, now: u64) {
+    /// its body would be stored again, as new. False when the store refused it.
+    async fn prune(&self, now: u64) -> bool {
         let bodies = self.bodies.clone();
         let Ok(Ok(expired)) = tokio::task::spawn_blocking(move || bodies.prune(now)).await else {
             self.failure_reporter.report("body_prune_failed");
-            return;
+            return false;
         };
         if expired.is_empty() {
-            return;
+            return true;
         }
         let mut buffer = self.buffer.lock().unwrap_or_else(|p| p.into_inner());
         let notices = &mut buffer.notices;
         notices.retain(|notice| !expired.contains(&notice.event_key));
         self.snapshot.queued.store(notices.len(), Ordering::Relaxed);
+        true
     }
     pub(crate) async fn flush_one(&self, bus: &dyn Bus) {
         if !self.refill().await {
@@ -567,6 +568,9 @@ impl Publisher {
                 .await
                 .map_err(|_| "body_store_failed")?
                 .map_err(|_| "body_store_failed")?;
+            let Some(notice) = notice else {
+                return Ok(false);
+            };
             match tokio::time::timeout(BUS_TIMEOUT, bus.publish(&notice)).await {
                 Ok(result) => result?,
                 Err(_) => return Err("publish_timeout"),
@@ -589,12 +593,19 @@ impl Publisher {
             .await
             .map_err(|_| "body_store_failed")?
             .map_err(|_| "body_store_failed")?;
-            Ok(())
+            Ok(true)
         }
         .await;
+        if result == Ok(false) {
+            // It waited for more than a day since the last maintenance pass, which drops it.
+            if self.prune(crate::now().0).await {
+                self.notify.notify_one();
+            }
+            return;
+        }
         let mut buffer = self.buffer.lock().unwrap_or_else(|p| p.into_inner());
         match result {
-            Ok(()) => {
+            Ok(_) => {
                 if buffer
                     .notices
                     .front()

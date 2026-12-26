@@ -281,7 +281,11 @@ fn a_stored_body_is_published_without_another_write() {
         .unwrap();
     assert!(publisher.bodies.save(&idle(2), crate::now().0).is_err());
     assert_eq!(
-        publisher.bodies.save(&stored, crate::now().0).unwrap(),
+        publisher
+            .bodies
+            .save(&stored, crate::now().0)
+            .unwrap()
+            .unwrap(),
         stored
     );
 }
@@ -778,7 +782,7 @@ async fn flushing_leaves_age_pruning_to_maintenance_and_keeps_unpublished_bodies
         keys().contains(&expired.event_key),
         "flush pruned an old body"
     );
-    publisher.prune(crate::now().0).await;
+    assert!(publisher.prune(crate::now().0).await);
     assert!(!keys().contains(&expired.event_key));
     assert!(
         keys().contains(&unpublished.event_key),
@@ -823,13 +827,41 @@ async fn an_event_that_waited_longer_than_a_day_never_goes_out() {
             .map(|record| record.1["Nats-Msg-Id"].to_string())
             .collect::<Vec<_>>()
     };
-    publisher.prune(now).await;
+    assert!(publisher.prune(now).await);
     assert_eq!(sent(&publisher).await, [fresh.event_key.as_str()]);
     let waited = now - store::SEND_WITHIN_MS - 60_000;
     publisher.bodies.insert(&late, waited).unwrap();
     let restarted = Publisher::open(store, &crate::session_events::Unreported).unwrap();
     let queue = restarted.buffer.lock().unwrap().notices.len();
     assert_eq!(queue, 0, "a restart queued the old event again");
+}
+
+/// The day is over between two maintenance passes.
+#[tokio::test]
+async fn an_event_whose_day_ends_before_the_next_maintenance_does_not_go_out() {
+    let (_root, store, publisher) = fixture();
+    let late = notice();
+    publisher.enqueue(late.clone());
+    let mut fresh = notice();
+    fresh.event_key.push_str("-fresh");
+    publisher.enqueue(fresh.clone());
+    let waited = crate::now().0 - store::SEND_WITHIN_MS - 1;
+    store
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE harness_event_body SET retained_at = ?1 WHERE event_key = ?2",
+                rusqlite::params![waited as i64, late.event_key],
+            )
+        })
+        .unwrap();
+    let bus = FakeBus::default();
+    for _ in 0..2 {
+        publisher.flush_one(&bus).await;
+    }
+    let records = bus.records.lock().unwrap();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].1["Nats-Msg-Id"], fresh.event_key);
+    assert_eq!(publisher.snapshot()["queued"], 0);
 }
 
 #[test]

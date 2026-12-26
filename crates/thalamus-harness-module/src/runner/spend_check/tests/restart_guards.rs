@@ -129,7 +129,7 @@ while_paused!(
 );
 
 while_paused!(budget_check_spend_pause_does_not_expire, rig, {
-    assert!(!rig.stored().restart.unwrap().expired(9_000_000));
+    assert!(!rig.stored().restart.unwrap().expired(9_000_000, false));
 });
 
 while_paused!(

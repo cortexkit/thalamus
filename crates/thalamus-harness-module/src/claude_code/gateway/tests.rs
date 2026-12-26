@@ -2643,7 +2643,7 @@ async fn a_refused_token_while_the_vault_is_away_is_asked_for_again() {
     assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(rig.received(), 1);
     // The refused attempt reached the provider, so it has its billing row.
-    let billed = rig.sessions.billed.lock().unwrap().clone();
+    let billed = rig.sessions.billing_reports();
     assert_eq!(billed.len(), 1, "{billed:?}");
 }
 

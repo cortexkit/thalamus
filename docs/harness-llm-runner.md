@@ -917,7 +917,7 @@ there is one, and otherwise places the note according to the provider's message-
   repeated call the message is “The same tool call returned the same result 19 times
   in a row; the next call was not run.” For a longer cycle it is “The same {k} tool
   calls returned the same results 19 times in a row, in the same order; the next call
-  was not run.” A host step ID tells which calls belong to one round. Without one, calls that
+  was not run.” For the calls of one step it leaves out the order. A host step ID tells which calls belong to one round. Without one, calls that
   run at the same time do, and a call that runs alone is a round of its own. A call of another
   step that starts while calls still run resets the streak.
 
@@ -2285,8 +2285,10 @@ active or paused or a send is queued, it returns `run_active` with `detail.state
 set to `active`, `paused` or `queued`. Neither refusal records a release or
 schedules cleanup. Read the head and decide again instead of retrying the same
 request. Conditional release is still owner-only; pending and absent sessions
-answer as they do for unconditional release. Omit `expect` to keep the existing
-behavior, including release while a run is active.
+answer as they do for unconditional release. For a chat that lives on another
+computer or in an archive it is refused as held elsewhere, because only an old copy
+is here to compare with; without `expect` that copy is deleted. Omit `expect` to keep
+the existing behavior, including release while a run is active.
 
 Releasing a streamed head also schedules a separate check of the agent's identity.
 The runner asks Entorhinal `agent.resolve` for the agent from the head's own scope

@@ -1595,12 +1595,8 @@ impl Opencode2Host {
         if let Some(limits) = self.limits.lock().unwrap().get(&wanted) {
             return Ok(Some(*limits));
         }
-        let whole = self.learn_models(directory, &[&model.provider]).await?;
-        let limits = self.limits.lock().unwrap().get(&wanted).copied();
-        if limits.is_none() && !whole && catalog_compat::needs_plugin(&model.provider, &model.id) {
-            return Err(crate::runner::host::ModelsUnknown::Unavailable);
-        }
-        Ok(limits)
+        self.learn_models(directory, &[&model.provider]).await?;
+        Ok(self.limits.lock().unwrap().get(&wanted).copied())
     }
 
     /// The input kinds the server says `model` takes in `directory`, when it says.
@@ -3431,18 +3427,19 @@ impl ModelInFolder {
 
 pub(crate) const MODEL_POLL: std::time::Duration = std::time::Duration::from_millis(200);
 
-async fn plugins_settled(
+/// The server's list of its plugins, once each of the `configured` ones has loaded or failed.
+async fn settled_plugins(
     client: &Client,
     directory: &str,
     configured: &[Value],
-) -> Result<bool, thalamus_harness_opencode::http::ClientError> {
+) -> Result<Option<Value>, thalamus_harness_opencode::http::ClientError> {
     let listing = client.plugins(directory).await?;
     let plugins = listing["data"]
         .as_array()
         .ok_or(thalamus_harness_opencode::http::ClientError::InvalidResponse)?;
     // Configured entries are canonical file URIs. Match the inventory by source path:
     // a plugin that failed to load may not have declared its id.
-    Ok(configured.iter().all(|uri| {
+    let settled = configured.iter().all(|uri| {
         plugins.iter().any(|plugin| {
             matches!(
                 plugin["state"]["status"].as_str(),
@@ -3451,7 +3448,8 @@ async fn plugins_settled(
                 launcher::file_uri(std::path::Path::new(path)).is_ok_and(|path| *uri == path)
             })
         })
-    }))
+    });
+    Ok(settled.then_some(listing))
 }
 
 /// Whether a server started with the launch file `settings` can ever list models of one of
@@ -3467,20 +3465,21 @@ fn can_offer_one_of(settings: &Value, providers: &[&str]) -> bool {
         .any(|enabled| providers.contains(&enabled))
 }
 
+/// The server's models, with the list of the plugins that answered for them.
 async fn read_models(
     client: &Client,
     directory: &str,
     configured: &[Value],
     providers: &[&str],
     budget: std::time::Duration,
-) -> Result<Vec<Value>, String> {
+) -> Result<(Vec<Value>, Value), String> {
     let poll = async {
         let mut first_error = None;
         loop {
             let read = async {
-                if !plugins_settled(client, directory, configured).await? {
+                let Some(plugins) = settled_plugins(client, directory, configured).await? else {
                     return Ok::<_, thalamus_harness_opencode::http::ClientError>(None);
-                }
+                };
                 let models = client.models(directory).await?;
                 // A plugin can finish setup before it registers its provider. Absence
                 // is definitive only once one of the providers has models in the catalog.
@@ -3491,7 +3490,7 @@ async fn read_models(
                             .as_str()
                             .is_some_and(|provider| providers.contains(&provider))
                     })
-                    .then_some(models))
+                    .then_some((models, plugins)))
             };
             match read.await {
                 Ok(Some(models)) => return Ok(models),

@@ -12,14 +12,14 @@ pub(super) async fn read_catalog(
     host: &Opencode2Host,
     client: &Client,
 ) -> Result<Vec<ServesEntry>, String> {
-    let (directory, settings) = host.settle_served_models(client).await?;
+    let (directory, settings, plugins) = host.settle_served_models(client).await?;
     let enabled = settings["enabled_providers"]
         .as_array()
         .ok_or("no launch enabled provider list")?
         .iter()
         .map(|id| id.as_str().ok_or("invalid launch provider id"))
         .collect::<Result<BTreeSet<_>, _>>()?;
-    let keys = signed_providers(client, directory, &settings).await?;
+    let keys = signed_providers(&settings, &plugins);
     let mut list = serves::wait_for_providers(
         &enabled,
         &keys,
@@ -32,23 +32,15 @@ pub(super) async fn read_catalog(
         },
     )
     .await?;
-    catalog_compat::check(&mut list, client, directory, &settings)
-        .await
-        .map_err(|error| error.to_string())?;
+    catalog_compat::check(&mut list, &settings, &plugins);
     Ok(list)
 }
 
 /// The API-key providers that the running server's own key plugin serves. The plugin can be
-/// replaced in a running server, so its folder is asked of the server.
-async fn signed_providers(
-    client: &Client,
-    directory: &str,
-    settings: &Value,
-) -> Result<KeyProviders, String> {
-    let listing = client.plugins(directory).await;
-    let listing = listing.map_err(|error| error.to_string())?;
+/// replaced in a running server, so its folder comes from the server's list `plugins`.
+fn signed_providers(settings: &Value, plugins: &Value) -> KeyProviders {
     let configured = settings["plugin"].as_array().map_or(&[][..], Vec::as_slice);
-    let folder = listing["data"]
+    let folder = plugins["data"]
         .as_array()
         .into_iter()
         .flatten()
@@ -56,7 +48,7 @@ async fn signed_providers(
         .map(Path::new)
         .filter(|path| Plugin::from_path(path) == Some(Plugin::Claustrum))
         .find(|path| launcher::file_uri(path).is_ok_and(|uri| configured.contains(&json!(uri))));
-    Ok(folder.map_or_else(KeyProviders::built_in, installed::key_providers))
+    folder.map_or_else(KeyProviders::built_in, installed::key_providers)
 }
 
 impl Opencode2Host {

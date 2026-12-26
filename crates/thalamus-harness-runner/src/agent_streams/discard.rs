@@ -593,7 +593,6 @@ impl Worker {
                 Ok(Place::AnotherComputer)
             }
             Ok(status) => Ok(status.place),
-            Err(error) if error.is_unknown_operation() => self.door.probe(container).await,
             Err(error) => Err(error),
         };
         let error = match place {

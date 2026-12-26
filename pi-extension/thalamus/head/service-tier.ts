@@ -11,6 +11,13 @@ export function clearChosenTier(session: string) {
   choices.delete(session);
 }
 
+const OPENAI_KEY = "openai-platform";
+const CLAUDE_KEY = "anthropic-platform";
+
+/** Whether an account of `provider` can take a chosen level: a ChatGPT sign-in or one of the two API keys. */
+export const hasTiers = (provider: unknown) =>
+  provider === "openai" || provider === OPENAI_KEY || provider === CLAUDE_KEY;
+
 type Model = { api: string; id: string; provider?: string } | undefined;
 
 const BETAS = "anthropic-beta";
@@ -27,11 +34,11 @@ function level(session: string, model: Model) {
   const tier = chosen(session, model);
   if (!tier || !model) return undefined;
   if (model.api === "openai-codex-responses") return { service_tier: tier };
-  if (model.provider === "openai-platform" && model.api === "openai-responses") return { service_tier: tier };
+  if (model.provider === OPENAI_KEY && model.api === "openai-responses") return { service_tier: tier };
   return isClaudeKey(model) && tier === "priority" ? { speed: "fast" } : undefined;
 }
 
-const isClaudeKey = (model: Model) => model?.provider === "anthropic-platform" && model.api === "anthropic-messages";
+const isClaudeKey = (model: Model) => model?.provider === CLAUDE_KEY && model.api === "anthropic-messages";
 
 // The auth stream asks routing before handing its payload to Pi. Modify only a request whose
 // level was chosen; an unmodified hook result lets Pi send its original object unchanged.

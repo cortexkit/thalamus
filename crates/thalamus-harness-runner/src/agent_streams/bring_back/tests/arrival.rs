@@ -713,6 +713,60 @@ async fn an_answer_from_before_the_import_no_longer_counts() {
     }
 }
 
+/// The chat is deleted while the answer about it is on its way. Its row is what holds the name
+/// then, and no late answer takes it off or lets the row be due again, also over a restart.
+#[tokio::test]
+async fn a_late_answer_does_not_free_the_name_of_a_chat_that_was_deleted_meanwhile() {
+    for answer in [
+        json!({"state":"not_an_agent"}),
+        json!({"state":"here"}),
+        json!({"state":"unknown"}),
+        json!({"state":"elsewhere", "holder_name":"Another"}),
+    ] {
+        let mut this = Arrival::elsewhere().await;
+        let key = reference("pattern");
+        this.rig
+            .door
+            .set_status(&key, json!({"place":"this_computer", "inUse":true}));
+        let mut worker = this.rig.worker();
+        let runner = this.rig.f.runner.clone();
+        let late = answer.clone();
+        worker.residence = Arc::new(Slow(move || {
+            let (runner, late) = (runner.clone(), late.clone());
+            async move {
+                let release = br#"{"method":"session.release","params":{}}"#;
+                let deleted = runner.dispatch(&binding("pattern"), release).await.unwrap();
+                let deleted: Value = serde_json::from_str(&deleted).unwrap();
+                assert_eq!(deleted, json!({"state":"deleted"}));
+                late
+            }
+        }));
+        this.look(&worker).await;
+        assert_eq!(this.code().await, ELSEWHERE_CODE, "{answer}");
+        assert_eq!(this.row().unwrap().due, PARKED as u64, "{answer}");
+        assert!(!this.rig.file("pattern").exists(), "{answer}");
+        this.restart();
+        assert_eq!(
+            this.code().await,
+            ELSEWHERE_CODE,
+            "after a restart: {answer}"
+        );
+    }
+}
+
+/// The owner says which state of the chat it wants deleted. Only an old copy is here, which
+/// can't tell whether the chat is still in that state.
+#[tokio::test]
+async fn a_deletion_that_expects_a_state_is_refused_for_a_chat_elsewhere() {
+    let this = Arrival::elsewhere().await;
+    let owner = binding("pattern");
+    let expect = json!({"expect":{"incarnation":"another", "history_version":1}});
+    let refused = this.rig.f.call(&owner, "session.release", expect);
+    assert_eq!(refused.await.unwrap_err().code, ELSEWHERE_CODE);
+    assert_eq!(this.row().unwrap().state, ELSEWHERE);
+    assert_eq!(this.delete().await, json!({"state":"deleted"}));
+}
+
 /// The move begins with Agents and Projects, which says so at once. The chat is as much
 /// elsewhere as before, so the steps that follow find what they need. A chat of which nobody
 /// said yet that it is elsewhere stays one that waits.

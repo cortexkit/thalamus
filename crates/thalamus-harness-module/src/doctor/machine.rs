@@ -59,12 +59,17 @@ pub(super) fn check_at(
     }
 }
 
-/// Whoever manages the computer has to know which rule it is. `why` names it and its place.
-/// `None` when that is longer than the text of a finding may be.
+/// Whoever manages the computer has to know which rule it is. `why` names it first and then its
+/// place, whose end is left out when the text is longer than that of a finding may be.
 pub(super) fn blocked(program: &str, why: &str) -> Option<String> {
     let said = format!(
         "{program} chats can't start. Ask whoever manages this computer to change this: {why}"
     );
-    let fits = said.chars().count() <= 200 && !said.chars().any(char::is_control);
-    fits.then_some(said)
+    if said.chars().any(char::is_control) {
+        return None;
+    }
+    Some(match said.char_indices().nth(199) {
+        Some((end, _)) if said.chars().count() > 200 => format!("{}…", &said[..end]),
+        _ => said,
+    })
 }

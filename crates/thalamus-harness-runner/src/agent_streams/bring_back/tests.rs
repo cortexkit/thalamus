@@ -719,39 +719,31 @@ async fn deleting_a_waiting_chat_never_confirms_the_discard_of_its_stream() {
     assert_eq!(rig.door.calls("session.discard"), 0);
 }
 
-/// An Engram without `session.status` is asked by an empty write. It can't say who has a stream
-/// that isn't on this computer, so only an agent's chat comes back then.
+/// An Engram that can't say who has a chat: none comes back, so that none goes on in two places.
 #[tokio::test]
-async fn an_older_engram_brings_back_only_what_cannot_go_on_elsewhere() {
-    let names = ["agent", "here", "unknown", "theirs"];
+async fn an_engram_that_cannot_say_who_has_a_chat_brings_none_back() {
+    let names = ["agent", "a"];
     let mut rig = Rig::streaming(&names).await;
     rig.change("agent", |record| {
         record.launch.agent = Some(AGENT.into());
         record.retention_policy = None;
     });
-    rig.lose(&["agent", "unknown", "theirs"]);
-    // This computer still holds the stream of a chat whose own file is gone.
-    std::fs::remove_file(rig.file("here")).unwrap();
-    assert!(rig.start(true));
+    rig.lose(&names);
     let before = rig.streams(&names);
-    let here = json!({"state":"here", "epoch":4, "agent_id":AGENT});
-    rig.residence("agent", Ok(here));
+    rig.residence(
+        "agent",
+        Ok(json!({"state":"here", "epoch":4, "agent_id":AGENT})),
+    );
     rig.door.forget_status_operation();
-    // The first question is about the newest chat.
-    rig.door
-        .refuse_next("session.admit", "container_handed_off", Value::Null);
     let worker = rig.worker();
     assert_eq!(rig.work(&worker).await, Some(REST));
-    for (name, code) in [
-        ("theirs", "session_held_elsewhere"),
-        ("unknown", "session_restoring"),
-    ] {
+    for name in names {
         assert!(!rig.file(name).exists(), "{name}");
-        assert_eq!(rig.send(name).await.unwrap_err().code, code, "{name}");
+        let code = rig.send(name).await.unwrap_err().code;
+        assert_eq!(code, "session_restoring", "{name}");
     }
     let failed = rig.health(&worker).failed.unwrap();
     assert!(failed.contains("backup_outdated"), "{failed}");
-    assert!(rig.whole("here") && rig.whole("agent"));
     assert_eq!(rig.streams(&names), before);
 }
 

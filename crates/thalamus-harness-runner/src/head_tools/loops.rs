@@ -6,6 +6,7 @@
 //! starts while calls run clears the history, because its place in the order isn't known.
 use super::{durable, HeadTools};
 use crate::native_tools::result_intake::answer_digest;
+use crate::runner::cut_steps::ToolCycle;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -49,8 +50,8 @@ struct Streak {
     /// Tells the current round from the ones before it that a late answer may belong to.
     round: u64,
     in_flight: usize,
-    /// The number of calls in the cycle that ended the run.
-    blocked: Option<usize>,
+    /// The cycle that ended the run.
+    blocked: Option<ToolCycle>,
 }
 
 impl Streak {
@@ -97,12 +98,14 @@ impl Streak {
         Some((period, calls))
     }
 
-    /// The number of calls in the cycle that has run [`STOP_AT`] times, if `call` begins it again.
+    /// The cycle that has run [`STOP_AT`] times, if `call` begins it again.
     ///
     /// Calls are let in one by one, so nobody knows yet what else its step asks for. A round of
     /// several calls could be the known ones and a new one, so it is let run once more: only
-    /// when that was the same again, and the next step begins like it, does the run end.
-    fn stops(&self, call: &Call) -> Option<usize> {
+    /// when that was the same again, and the next step begins like it, does the run end. That
+    /// step could still have asked for something new after its first call, but somewhere this
+    /// has to end.
+    fn stops(&self, call: &Call) -> Option<ToolCycle> {
         if !self.asked.is_empty() {
             return None;
         }
@@ -111,7 +114,11 @@ impl Streak {
             let (period, calls) = Self::cycle(&rounds, repeats)?;
             let next = rounds[rounds.len() - period];
             let enough = next.len() == 1 || repeats > STOP_AT;
-            (enough && next.iter().any(|entry| entry.call == *call)).then_some(calls)
+            (enough && next.iter().any(|entry| entry.call == *call)).then_some(ToolCycle {
+                rounds: period,
+                calls,
+                repeats,
+            })
         })
     }
 
@@ -240,7 +247,7 @@ impl ToolLoops {
         run: Option<&str>,
         step: Option<&str>,
         call: Call,
-    ) -> Result<Option<Ticket>, (String, usize)> {
+    ) -> Result<Option<Ticket>, (String, ToolCycle)> {
         let (run, state) = {
             let mut sessions = self.0.lock().unwrap();
             let known = sessions.get(reference);
@@ -253,7 +260,7 @@ impl ToolLoops {
                 }
                 (None, Some((known, state))) => {
                     return match state.lock().unwrap().blocked {
-                        Some(calls) => Err((known.clone(), calls)),
+                        Some(cycle) => Err((known.clone(), cycle)),
                         None => Ok(None),
                     };
                 }
@@ -261,8 +268,8 @@ impl ToolLoops {
             }
         };
         let mut streak = state.lock().unwrap();
-        if let Some(calls) = streak.blocked {
-            return Err((run, calls));
+        if let Some(cycle) = streak.blocked {
+            return Err((run, cycle));
         }
         if !streak.joins(step) {
             if streak.in_flight == 0 {
@@ -278,9 +285,9 @@ impl ToolLoops {
                 }));
             }
         }
-        if let Some(calls) = streak.stops(&call) {
-            streak.blocked = Some(calls);
-            return Err((run, calls));
+        if let Some(cycle) = streak.stops(&call) {
+            streak.blocked = Some(cycle);
+            return Err((run, cycle));
         }
         streak.asked.push(call.clone());
         streak.in_flight += 1;
@@ -311,10 +318,10 @@ impl HeadTools {
             },
         ) {
             Ok(ticket) => Ok(ticket),
-            Err((run, calls)) => {
+            Err((run, cycle)) => {
                 let code = cortexkit_role_llm_runner::errors::provider_codes::TOOL_LOOP;
                 self.runner
-                    .end_tool_loop_run(reference, &run, calls)
+                    .end_tool_loop_run(reference, &run, cycle)
                     .map_err(|_| json!({"accepted":false,"reason":"shim_unavailable"}))?;
                 Err(
                     json!({"accepted":false,"reason":NEVER_EXECUTED,"step_asks":code,"run_over":true}),
@@ -339,7 +346,7 @@ mod tests {
         loops: &ToolLoops,
         step: &str,
         args: Value,
-    ) -> Result<Option<Ticket>, (String, usize)> {
+    ) -> Result<Option<Ticket>, (String, ToolCycle)> {
         loops.admit("session", Some("run"), Some(step), call(args))
     }
 
@@ -532,11 +539,14 @@ mod tests {
                 "call {n}: {answer}"
             );
         }
-        assert!(matches!(start(&loops, "75", json!(1)), Err((_, 2))));
+        assert!(matches!(
+            start(&loops, "75", json!(1)),
+            Err((_, ToolCycle { calls: 2, .. }))
+        ));
         // A follow-up without an active run still reports the original period.
         assert!(matches!(
             loops.admit("session", None, None, call(json!(0))),
-            Err((_, 2))
+            Err((_, ToolCycle { calls: 2, .. }))
         ));
     }
 
@@ -555,7 +565,10 @@ mod tests {
                 "call {n}"
             );
         }
-        assert!(matches!(start(&loops, "20", json!({})), Err((_, 1))));
+        assert!(matches!(
+            start(&loops, "20", json!({})),
+            Err((_, ToolCycle { calls: 1, .. }))
+        ));
     }
 
     /// A step whose calls run at once, and in another order each time, is one round.
@@ -586,7 +599,10 @@ mod tests {
                 running.into_iter().rev().for_each(&mut answered);
                 assert_eq!(noted, usize::from(n >= 3), "step {n}, at once: {at_once}");
             }
-            assert!(matches!(start(&loops, "21", json!("C")), Err((_, 3))));
+            assert!(matches!(
+                start(&loops, "21", json!("C")),
+                Err((_, ToolCycle { calls: 3, .. }))
+            ));
         }
         // After 19 rounds a step asks for the known files first, and then for something new.
         let loops = ToolLoops::default();
@@ -676,7 +692,10 @@ mod tests {
                 }
             }
             if stable {
-                assert!(matches!(start(&loops, "115", json!("A")), Err((_, 6))));
+                assert!(matches!(
+                    start(&loops, "115", json!("A")),
+                    Err((_, ToolCycle { calls: 6, .. }))
+                ));
             }
         }
     }
@@ -700,6 +719,9 @@ mod tests {
                 .len(),
             160
         );
-        assert!(matches!(start(&loops, "161", json!(1)), Err((_, 8))));
+        assert!(matches!(
+            start(&loops, "161", json!(1)),
+            Err((_, ToolCycle { calls: 8, .. }))
+        ));
     }
 }

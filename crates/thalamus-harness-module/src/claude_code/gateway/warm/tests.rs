@@ -583,7 +583,7 @@ async fn a_warm_whose_answer_stalls_ends_and_is_billed() {
     let generation = warmer.targets.lock().unwrap()[SESSION].generation;
     let due = warmer.targets.lock().unwrap()[SESSION].clock.due();
     rig.clock.store(due, Ordering::SeqCst);
-    let fired = warmer.fire(SESSION.to_owned(), generation);
+    let fired = warmer.clone().fire(SESSION.to_owned(), generation);
     let limit = Duration::from_secs(20);
     tokio::time::timeout(limit, fired).await.unwrap();
     tokio::time::timeout(limit, provider)
@@ -604,7 +604,7 @@ async fn a_store_that_cannot_be_read_ends_no_warming() {
     for unread in 0..3 {
         let rig = rig_with(KeepWarm::ToolWaits).await;
         rig.sessions.running.store(true, Ordering::SeqCst);
-        *rig.provider.reply.lock().unwrap() = answer(10);
+        rig.provider.replies.lock().unwrap().push_back(answer(10));
         *rig.sessions.unread.lock().unwrap() = Some(unread);
         rig.fire().await;
         assert!(rig.provider.received.lock().unwrap().is_empty());

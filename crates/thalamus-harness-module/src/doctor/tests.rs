@@ -347,7 +347,9 @@ fn machine_checks_reuse_launch_refusals_and_respect_enablement() {
         value(&findings[0], "path"),
         &path_value(&opencode, PathCategory::Other)
     );
-    // Whoever manages the computer reads which rule it is, unless the text would be too long.
+    // Whoever manages the computer reads which rule it is, also in a finding with a long path.
+    assert!(findings[1].summary().contains("disableAllHooks"));
+    assert!(findings[2].summary().contains("through a proxy"));
     let said = |program: &str, why: &str| machine::blocked(program, why);
     assert_eq!(
         said(
@@ -358,7 +360,12 @@ fn machine_checks_reuse_launch_refusals_and_respect_enablement() {
         "Claude Code chats can't start. Ask whoever manages this computer to change this: \
          managed setting disableAllHooks in /etc/c.json"
     );
-    assert_eq!(said("Claude Code", &"x".repeat(200)), None);
+    let long = said(
+        "Claude Code",
+        &format!("managed setting x in {}", "/é".repeat(200)),
+    )
+    .unwrap();
+    assert!(long.chars().count() == 200 && long.contains("managed setting x in /é"));
     let disabled = crate::settings::parse(
         r#"{"opencode2":{"enabled":false},"claude_code":{"enabled":false},"antigravity":{"enabled":false}}"#,
     )

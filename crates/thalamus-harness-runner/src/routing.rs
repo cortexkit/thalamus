@@ -89,6 +89,14 @@ pub(crate) fn plugin_reply_wait(plugin_deadline_ms: Option<u64>) -> Duration {
     }
 }
 const WARM_HINT_WAIT: Duration = Duration::from_millis(300);
+
+/// Members of an account question that an older router refuses. A question that is asked again
+/// under the same admission id has the same ones: routing refuses another question under it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Extras {
+    head_turn: bool,
+    service_tier: bool,
+}
 const PRIOR_OBSERVATION_WAIT: Duration = Duration::from_millis(200);
 
 /// How many of the outbox's oldest observations the relay holds in memory
@@ -2193,10 +2201,55 @@ impl Relay {
             scope,
             None,
             Default::default(),
+            None,
             deadline,
             now,
         )
         .await
+    }
+
+    /// The members that a question about an account takes only from a router that lists them.
+    pub(crate) async fn extras_until(
+        &self,
+        head_scope: bool,
+        requested_tier: cortexkit_role_llm_runner::service_tier::ServiceTier,
+        deadline: tokio::time::Instant,
+    ) -> Extras {
+        if !head_scope && requested_tier.is_standard() {
+            return Extras::default();
+        }
+        let bound = deadline.min(tokio::time::Instant::now() + WARM_HINT_WAIT);
+        match tokio::time::timeout_at(bound, self.provider.target()).await {
+            Ok(Ok((module, listed))) => {
+                self.extras(&module, listed, head_scope, requested_tier, bound)
+                    .await
+            }
+            _ => Extras::default(),
+        }
+    }
+
+    async fn extras(
+        &self,
+        module: &str,
+        mut listed: Option<BTreeSet<String>>,
+        head_scope: bool,
+        requested_tier: cortexkit_role_llm_runner::service_tier::ServiceTier,
+        bound: tokio::time::Instant,
+    ) -> Extras {
+        if !head_scope && requested_tier.is_standard() {
+            return Extras::default();
+        }
+        if listed.is_none() {
+            listed = tokio::time::timeout_at(bound, self.provider.wait_capabilities(module))
+                .await
+                .ok()
+                .flatten();
+        }
+        let lists = |name: &str| listed.as_ref().is_some_and(|names| names.contains(name));
+        Extras {
+            head_turn: head_scope && lists(cortexkit_role_routing::capabilities::ACCOUNT_HEAD_TURN),
+            service_tier: !requested_tier.is_standard() && lists("service_tier"),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2215,6 +2268,7 @@ impl Relay {
         scope: Option<&SessionScope>,
         fence: Option<SelectionFence>,
         requested_tier: cortexkit_role_llm_runner::service_tier::ServiceTier,
+        extras: Option<Extras>,
         deadline: tokio::time::Instant,
         now: impl Fn() -> u64,
     ) -> Selection {
@@ -2243,40 +2297,29 @@ impl Relay {
         let mut spend_denial = None;
         let mut tier_sent = false;
         let result = tokio::time::timeout_at(deadline, async {
-            let (module, mut capabilities) =
-                self.provider.target().await.map_err(|why| match why {
-                    Undiscovered::NoRouter => AccountForError::NoRouter,
-                    Undiscovered::Unavailable => AccountForError::Unavailable,
-                })?;
+            let (module, capabilities) = self.provider.target().await.map_err(|why| match why {
+                Undiscovered::NoRouter => AccountForError::NoRouter,
+                Undiscovered::Unavailable => AccountForError::Unavailable,
+            })?;
             let mut params = json!({
                 "provider":provider,"model":model,"conversation_key":session,"admission_id":id
             });
             // The runner learned head status from the session's daemon-stamped scope.
             // Readers come first: an older router refuses unknown request members.
-            if head_scope || !requested_tier.is_standard() {
-                if capabilities.is_none() {
+            let extras = match extras {
+                Some(extras) => extras,
+                None => {
                     let bound = deadline.min(tokio::time::Instant::now() + WARM_HINT_WAIT);
-                    capabilities =
-                        tokio::time::timeout_at(bound, self.provider.wait_capabilities(&module))
-                            .await
-                            .ok()
-                            .flatten();
+                    self.extras(&module, capabilities, head_scope, requested_tier, bound)
+                        .await
                 }
-                if head_scope
-                    && capabilities.as_ref().is_some_and(|names| {
-                        names.contains(cortexkit_role_routing::capabilities::ACCOUNT_HEAD_TURN)
-                    })
-                {
-                    params["head_turn"] = json!(true);
-                }
-                if !requested_tier.is_standard()
-                    && capabilities
-                        .as_ref()
-                        .is_some_and(|names| names.contains("service_tier"))
-                {
-                    params["service_tier"] = json!(requested_tier);
-                    tier_sent = true;
-                }
+            };
+            if extras.head_turn {
+                params["head_turn"] = json!(true);
+            }
+            if extras.service_tier {
+                params["service_tier"] = json!(requested_tier);
+                tier_sent = true;
             }
             // How long routing may hold this conversation on a blocked account. The auth
             // plugin computes it (its own wait setting, capped by when the account's

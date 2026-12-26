@@ -1,10 +1,9 @@
 //! OpenCode can learn new model IDs from a catalog before its sign-in plugin
 //! understands how to ask them. The Anthropic subscription uses this plugin, while
 //! API-key requests use a separate provider.
-use super::{launcher, Client, Value};
+use super::{launcher, Value};
 use cortexkit_role_llm_runner::serves::{ServesEntry, ServesModels};
 use std::{collections::BTreeSet, path::Path};
-use thalamus_harness_opencode::http::ClientError;
 
 /// Which Claude models the sign-in plugin of the running server can ask.
 #[derive(Debug, PartialEq)]
@@ -101,73 +100,26 @@ fn omit_unknown(list: &mut Vec<ServesEntry>, knows: &Knows) {
     });
 }
 
-/// Whether only the loaded sign-in plugin can tell that the subscription's model `id` can be
-/// asked. Every version of it knows the numbered models up to 5.5.
-pub(super) fn needs_plugin(provider: &str, id: &str) -> bool {
-    let numbered = undated(id).ends_with(|last: char| last.is_ascii_digit());
-    provider == "anthropic" && !(numbered && Knows::Before56.model(id))
+/// Leave out the subscription's models that the sign-in plugin of the running server can't ask
+/// yet. `plugins` is the server's own list, and `settings` the file it was started with: a
+/// configured replacement can still be in its trial.
+pub(super) fn check(list: &mut Vec<ServesEntry>, settings: &Value, plugins: &Value) {
+    omit_unknown(list, &loaded(settings, plugins));
 }
 
-/// Leave out what the plugin can't ask yet. The plugin is asked for only when `list` has a
-/// model of which that isn't clear without it.
-pub(super) async fn check(
-    list: &mut Vec<ServesEntry>,
-    client: &Client,
-    directory: &str,
-    settings: &Value,
-) -> Result<(), ClientError> {
-    let unclear = list.iter().any(|entry| match &entry.models {
-        ServesModels::List(ids) => ids.iter().any(|id| needs_plugin(&entry.provider, id)),
-        _ => false,
-    });
-    if unclear {
-        omit_unknown(list, &running(client, directory, settings).await?);
-    }
-    Ok(())
-}
-
-/// A configured replacement can still be in its trial. Use the actual
-/// server's plugin listing and launch file, not the next deployment.
-async fn running(client: &Client, directory: &str, settings: &Value) -> Result<Knows, ClientError> {
-    Ok(loaded(settings, &client.plugins(directory).await?))
-}
-
-/// [`check`] for the server's own model rows, which decide whether a plan is accepted. While
-/// the plugin can't be asked, the rows that depend on it are left out and the answer is `false`:
-/// nothing is known of those models, and all others can be used.
-pub(super) async fn check_rows(
-    rows: &mut Vec<Value>,
-    client: &Client,
-    directory: &str,
-    settings: &Value,
-) -> bool {
-    let provider = |row: &Value| row["providerID"].as_str().unwrap_or_default().to_owned();
-    let unclear = |row: &Value| ids_of(row).any(|id| needs_plugin(&provider(row), id));
-    if !rows.iter().any(unclear) {
-        return true;
-    }
-    match running(client, directory, settings).await {
-        Ok(knows) => {
-            omit_unknown_rows(rows, &knows);
-            true
-        }
-        Err(error) => {
-            tracing::warn!(target: "opencode2", %directory, %error,
-                "the server's plugins couldn't be listed, so the newest Claude models are unknown for now");
-            rows.retain(|row| !unclear(row));
-            false
-        }
-    }
-}
-
-fn ids_of(row: &Value) -> impl Iterator<Item = &str> {
-    [&row["id"], &row["modelID"]]
-        .into_iter()
-        .filter_map(Value::as_str)
+/// [`check`] for the server's own model rows, which decide whether a plan is accepted.
+pub(super) fn check_rows(rows: &mut Vec<Value>, settings: &Value, plugins: &Value) {
+    omit_unknown_rows(rows, &loaded(settings, plugins));
 }
 
 fn omit_unknown_rows(rows: &mut Vec<Value>, knows: &Knows) {
-    rows.retain(|row| row["providerID"] != "anthropic" || ids_of(row).all(|id| knows.model(id)));
+    rows.retain(|row| {
+        row["providerID"] != "anthropic"
+            || [&row["id"], &row["modelID"]]
+                .into_iter()
+                .filter_map(Value::as_str)
+                .all(|id| knows.model(id))
+    });
 }
 
 #[cfg(test)]

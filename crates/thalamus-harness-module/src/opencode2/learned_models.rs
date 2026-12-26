@@ -7,13 +7,12 @@ impl Opencode2Host {
     /// launch file describes the server we reached, including when a failed sign-in plugin
     /// update left the earlier configuration in place. The read waits until one of
     /// `providers` has models in the catalog, unless the server was started with none of
-    /// them: then none can ever appear, and nothing is learned. Answers whether everything in
-    /// the list could be judged ([`catalog_compat::check_rows`]).
+    /// them: then none can ever appear, and nothing is learned.
     pub(super) async fn learn_models(
         &self,
         directory: &str,
         providers: &[&str],
-    ) -> Result<bool, crate::runner::host::ModelsUnknown> {
+    ) -> Result<(), crate::runner::host::ModelsUnknown> {
         use crate::runner::host::ModelsUnknown;
 
         let client = self.client().await.map_err(|error| {
@@ -28,12 +27,12 @@ impl Opencode2Host {
         let read = async {
             let settings = self.catalog_settings()?;
             if !can_offer_one_of(&settings, providers) {
-                return Ok((Vec::new(), true));
+                return Ok(Vec::new());
             }
             let plugins = settings["plugin"]
                 .as_array()
                 .ok_or("no launch plugin list")?;
-            let mut models = read_models(
+            let (mut models, plugins) = read_models(
                 &client,
                 directory,
                 plugins,
@@ -42,11 +41,10 @@ impl Opencode2Host {
             )
             .await?;
             // A saved plan can name a model the published list leaves out.
-            let whole =
-                catalog_compat::check_rows(&mut models, &client, directory, &settings).await;
-            Ok::<_, String>((models, whole))
+            catalog_compat::check_rows(&mut models, &settings, &plugins);
+            Ok::<_, String>(models)
         };
-        let (models, whole) = read.await.map_err(|error| {
+        let models = read.await.map_err(|error| {
             tracing::warn!(target: "opencode2", %directory, ?providers, %error,
                 "the server's model list couldn't be read");
             ModelsUnknown::Unavailable
@@ -77,7 +75,7 @@ impl Opencode2Host {
                 }
             }
         }
-        Ok(whole)
+        Ok(())
     }
 
     pub(super) fn catalog_settings(&self) -> Result<Value, String> {
@@ -87,11 +85,12 @@ impl Opencode2Host {
     }
 
     /// Wait for this server's plugins in a module-owned directory. The launcher disables
-    /// project config, so the catalog doesn't depend on the session's working directory.
+    /// project config, so the catalog doesn't depend on the session's working directory. Answers
+    /// the directory, the launch settings and the server's list of its plugins.
     pub(crate) async fn settle_served_models<'a>(
         &'a self,
         client: &Client,
-    ) -> Result<(&'a str, Value), String> {
+    ) -> Result<(&'a str, Value, Value), String> {
         let settings = self.catalog_settings()?;
         let plugins = settings["plugin"]
             .as_array()
@@ -101,15 +100,18 @@ impl Opencode2Host {
             .to_str()
             .ok_or("server directory is not UTF-8")?;
         let settle = async {
-            while !plugins_settled(client, directory, plugins).await? {
+            loop {
+                if let Some(listing) = settled_plugins(client, directory, plugins).await? {
+                    return Ok::<_, thalamus_harness_opencode::http::ClientError>(listing);
+                }
                 tokio::time::sleep(MODEL_POLL).await;
             }
-            Ok::<_, thalamus_harness_opencode::http::ClientError>(())
         };
-        tokio::time::timeout(thalamus_harness_opencode::v2::MODEL_READ_BUDGET, settle)
-            .await
-            .map_err(|_| "the server's plugins didn't settle within the model read budget")?
-            .map_err(|error| error.to_string())?;
-        Ok((directory, settings))
+        let listing =
+            tokio::time::timeout(thalamus_harness_opencode::v2::MODEL_READ_BUDGET, settle)
+                .await
+                .map_err(|_| "the server's plugins didn't settle within the model read budget")?
+                .map_err(|error| error.to_string())?;
+        Ok((directory, settings, listing))
     }
 }

@@ -4629,6 +4629,7 @@ impl Runner {
                     // This prompt is still pending, but its speed is already known.
                     None,
                     run.requested_tier,
+                    None,
                     tokio::time::Instant::now() + crate::routing::TIMEOUT,
                     || self.now(),
                 ),

@@ -54,10 +54,17 @@ impl Bodies {
     }
     /// The body stored under `notice`'s key, storing `notice` first when there is none. The
     /// write that raised a notice usually stored it already, so reading first keeps each
-    /// publish from waiting for the store's single writer.
-    pub fn save(&self, notice: &Notice, now: u64) -> Result<Notice, Error> {
+    /// publish from waiting for the store's single writer. `None` when it has waited too long
+    /// to go out.
+    pub fn save(&self, notice: &Notice, now: u64) -> Result<Option<Notice>, Error> {
+        let since = now.saturating_sub(SEND_WITHIN_MS);
         let mut stored = match self.load(&notice.event_key, 0)? {
-            Some((stored, _)) => stored,
+            Some((stored, _)) => {
+                if self.load(&notice.event_key, since)?.is_none() {
+                    return Ok(None);
+                }
+                stored
+            }
             None => {
                 self.insert(notice, now)?;
                 self.load(&notice.event_key, 0)?
@@ -70,7 +77,7 @@ impl Bodies {
         if notice.run_id.is_some() && notice.digest == stored.digest {
             stored.run_id.clone_from(&notice.run_id);
         }
-        Ok(stored)
+        Ok(Some(stored))
     }
     /// Remove an unpublished body that will never be published (a step hint older than
     /// one already sent), so a later read of the unpublished bodies doesn't queue it again.

@@ -23,14 +23,6 @@ const TURN_END_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 /// repeats of the same request take one after the other.
 pub(super) type InProgress = BTreeMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
 
-/// The runs that `session.stop_all` requests were refused for, because the turn didn't end in
-/// time: by the session and the request's id. A repeat asks for the same run, not for the one
-/// that the session has by then.
-pub(super) type Unfinished = BTreeMap<(String, String), String>;
-
-/// A request is repeated within minutes, so nothing is lost by forgetting them all at this many.
-const MAX_UNFINISHED: usize = 256;
-
 /// A `session.stop_all` in progress. While one is there, no prompt of its session goes out.
 struct Stopping<'a> {
     runner: &'a Runner,
@@ -166,14 +158,24 @@ impl Runner {
         // The addressed run, or without one the session's current run, ends as `run.cancel`
         // with `at: "now"` ends it; a run that already ended needs nothing. The current run
         // can still be stored as `pending`: the host has its prompt but hasn't reported it.
-        let key = (session_ref.clone(), request.request_id.clone());
-        let unfinished = self.stops_unfinished.lock().unwrap().get(&key).cloned();
+        //
+        // A request that was refused because the run didn't end in time, or that a restart cut
+        // off, is for the same run when it is repeated, not for the one the session has by then.
+        let unfinished = self
+            .store
+            .read(&session_ref, |tx| tx.stopping_run(&request.request_id))?;
         let ending = match (&addressed, &unfinished) {
             (Some(run), _) => (!run.terminal()).then(|| run.run_id.clone()),
             (None, Some(run_id)) => Some(run_id.clone()),
             (None, None) => self.current_run_to_cancel(&session_ref)?,
         };
         ended_run.clone_from(&ending);
+        if let Some(run_id) = ending.as_ref().filter(|_| unfinished.is_none()) {
+            let now = crate::now().0;
+            self.store.write(&session_ref, |tx| {
+                tx.note_stopping_run(&request.request_id, run_id, now)
+            })?;
+        }
         if let Some(run_id) = &ending {
             let params = json!({"run_id": run_id, "at": "now"});
             match self.self_ref.upgrade() {
@@ -211,19 +213,19 @@ impl Runner {
             // Nothing is stored, so the same request asks the providers when it is repeated.
             tracing::warn!(target: "runner", session = %session_ref,
                 "stop_all: the cancelled turn's end was not stored within the budget");
-            if let Some(run_id) = ending {
-                let mut stops = self.stops_unfinished.lock().unwrap();
-                if stops.len() >= MAX_UNFINISHED {
-                    stops.clear();
-                }
-                stops.insert(key, run_id);
-            }
             return Err(Refusal::transient("the turn hasn't ended yet"));
         }
         let providers = stop_providers(&session, addressed.as_ref());
-        // The next message may have its turn already: the stop was refused, and nothing held it
-        // back since. The providers stop everything of the session, that turn's work too.
-        let handed_on = unfinished.is_some() && self.current_run_to_cancel(&session_ref)?.is_some();
+        // The next message may have had its turn already: the stop was refused, and nothing held
+        // it back since. The providers stop everything of the session, that turn's work too, also
+        // what goes on after the turn.
+        let handed_on = match &unfinished {
+            Some(run_id) => {
+                self.current_run_to_cancel(&session_ref)?.is_some()
+                    || self.store.read(&session_ref, |tx| tx.turn_since(run_id))?
+            }
+            None => false,
+        };
         let replies = if handed_on {
             let unasked = |provider| ProviderStop::new(provider, outcomes::NO_ANSWER);
             providers.iter().map(unasked).collect()
@@ -238,15 +240,14 @@ impl Runner {
         let reply = serde_json::to_value(StopAllReply::new(replies, RunnerStop::new(Vec::new())))
             .expect("a stop reply is JSON");
         // The first complete reply is stored before anyone is answered.
-        let reply = self.store.write(&session_ref, |tx| {
+        Ok(self.store.write(&session_ref, |tx| {
             tx.keep_stop_all_reply(&request.request_id, &reply, crate::now().0)
-        })?;
-        self.stops_unfinished.lock().unwrap().remove(&key);
-        Ok(reply)
+        })?)
     }
 
-    /// Poll for a terminal `run_id` within `deadline`, catching up and observing the host
-    /// between reads. An absent run or a failed store read also ends polling successfully.
+    /// Poll until the store says that `run_id` has ended, within `deadline`, catching up and
+    /// observing the host between reads. A run that isn't there has ended, too. A read that fails
+    /// says nothing, so the next one decides.
     async fn turn_end_stored(
         &self,
         session_ref: &str,
@@ -254,12 +255,9 @@ impl Runner {
         deadline: tokio::time::Instant,
     ) -> bool {
         let ended = || {
-            let run: Option<RunRecord> = self
-                .store
-                .read(session_ref, |tx| tx.run_state(run_id))
-                .ok()
-                .flatten();
-            run.is_none_or(|run| run.terminal())
+            self.store
+                .read(session_ref, |tx| tx.run_state::<RunRecord>(run_id))
+                .is_ok_and(|run| run.is_none_or(|run| run.terminal()))
         };
         loop {
             if ended() {
@@ -400,4 +398,45 @@ fn stop_providers(session: &SessionRecord, run: Option<&RunRecord>) -> Vec<Strin
     // The runner's own tools (`submit_result`) run in no provider.
     providers.remove(crate::native_tools::RUNNER_TOOL_MODULE);
     providers.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The providers are asked once the turn has ended. A record that can't be read doesn't say
+    /// that it has.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_that_cannot_be_read_has_not_ended() {
+        let f = crate::runner::stand_in::fixture();
+        let binding = crate::runner::stand_in::owner();
+        let session = binding.session_ref().unwrap();
+        let send = json!({"send_id": "a", "prompt": "answer"});
+        let sent = f.call(&binding, "session.send", send).await.unwrap();
+        f.handover_finished(&session).await;
+        let run = sent["run_id"].as_str().unwrap();
+        let ended = || {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1);
+            f.runner.turn_end_stored(&session, run, deadline)
+        };
+        assert!(!ended().await);
+        let write = |record: &str| {
+            let sql = "UPDATE harness_runner_run SET record=?1 WHERE run_id=?2";
+            let changed = f
+                .store
+                .with_conn(|conn| Ok(conn.execute(sql, [record, run])?));
+            assert_eq!(changed.unwrap(), 1);
+        };
+        let read = "SELECT record FROM harness_runner_run WHERE run_id=?1";
+        let record: String = f
+            .store
+            .with_conn(|conn| Ok(conn.query_row(read, [run], |row| row.get(0))?))
+            .unwrap();
+        write("{");
+        assert!(!ended().await);
+        write(&record);
+        f.host.answer(&f.host.only(), "answer");
+        f.observe(&session).await;
+        assert!(ended().await);
+    }
 }

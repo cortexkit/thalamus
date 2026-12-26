@@ -200,11 +200,10 @@ impl Installed {
         Ok(NativeSessionId(self.native.clone()))
     }
 
-    /// Where the chat goes with its first start from `binding`, when it waits for that start and
-    /// its record names the folder differently.
+    /// Where the chat goes with its first start from `binding`, when it waits for that start.
     pub(super) fn new_place(&self, binding: &Binding) -> Option<NewPlace> {
         let folder = binding.project_root()?.to_string_lossy();
-        (self.pending && folder != self.folder.as_str()).then(|| NewPlace {
+        self.pending.then(|| NewPlace {
             native: NativeSessionId(self.native.clone()),
             from: self.folder.clone(),
             to: folder.into_owned(),

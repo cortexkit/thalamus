@@ -561,24 +561,19 @@ async fn a_discard_that_the_version_before_gave_up_is_taken_up_again() {
     assert_eq!(worker.one().await.unwrap(), None);
 }
 
-/// An Engram without `session.status` can still tell a stream that this computer holds.
+/// An Engram that can't say who has the chat: nothing is discarded, also when the stream is here.
 #[tokio::test(start_paused = true)]
-async fn an_older_engram_is_asked_by_an_empty_write_whether_the_stream_is_here() {
-    for held in [true, false] {
-        let rig = Rig::asking(false, true, [], false).await;
-        rig.door.door.forget_status_operation();
-        let door = Door::new(rig.door.clone() as Arc<dyn Transport>);
-        door.admit(&rig.container(), 0, b"chat").await.unwrap();
-        if !held {
-            rig.door.door.keep_only_in_cloud(&rig.container());
-        }
-        let producer = rig.producer(crate::agent_data::STREAM_NAMING, None);
-        let worker = rig.worker(&producer);
-        rig.release().await;
-        assert_eq!(worker.one().await.unwrap(), Some(0));
-        assert_eq!(worker.one().await.unwrap(), (!held).then_some(5_000));
-        assert_eq!(rig.discards().len(), usize::from(held));
-    }
+async fn an_engram_that_cannot_say_who_has_the_chat_keeps_its_stream() {
+    let rig = Rig::asking(false, true, [], false).await;
+    rig.door.door.forget_status_operation();
+    let door = Door::new(rig.door.clone() as Arc<dyn Transport>);
+    door.admit(&rig.container(), 0, b"chat").await.unwrap();
+    let producer = rig.producer(crate::agent_data::STREAM_NAMING, None);
+    let worker = rig.worker(&producer);
+    rig.release().await;
+    assert_eq!(worker.one().await.unwrap(), Some(0));
+    assert_eq!(worker.one().await.unwrap(), Some(5_000));
+    assert!(rig.discards().is_empty());
 }
 
 async fn confirm(rig: &Rig, worker: &Worker) {

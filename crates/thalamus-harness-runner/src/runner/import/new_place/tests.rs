@@ -116,7 +116,7 @@ async fn an_imported_chat_from_a_subfolder_or_a_worktree_starts_in_the_main_fold
 
 #[cfg(unix)]
 #[tokio::test]
-async fn another_name_for_the_same_folder_is_recorded_without_asking_the_host() {
+async fn another_name_for_the_same_folder_is_recorded() {
     let dir = tempfile::tempdir().unwrap();
     let real = dir.path().canonicalize().unwrap().join("shop");
     let link = dir.path().join("link");
@@ -127,7 +127,7 @@ async fn another_name_for_the_same_folder_is_recorded_without_asking_the_host() 
         let chat = waiting().await;
         install_in(&chat, installed);
         begin(&chat, &from(&chat, named)).await.unwrap();
-        assert!(asked(&chat).is_empty());
+        assert_eq!(asked(&chat), [named]);
         assert_eq!(installed_in(&chat), named);
     }
 }
@@ -179,6 +179,26 @@ async fn a_start_cut_off_after_the_host_moved_the_chat_goes_on() {
     assert_eq!(asked(&chat), [NEW, NEW]);
     assert_eq!(installed_in(&chat), NEW);
     assert!(!chat.pending());
+}
+
+/// The chat's scope names its old folder again after such a start. The runner's record still
+/// names it, too, but the host has the chat in the other one.
+#[tokio::test]
+async fn a_start_cut_off_after_the_host_moved_the_chat_can_go_back_to_the_old_folder() {
+    let mut chat = waiting().await;
+    let old = installed_in(&chat);
+    let store = chat.f.store.clone();
+    let sql = |sql: &'static str| store.with_conn_fenced(|tx| tx.execute_batch(sql)).unwrap();
+    sql(
+        "CREATE TRIGGER cut_off BEFORE UPDATE OF folder ON thalamus_import_installed
+         BEGIN SELECT RAISE(ABORT, 'the module stopped here'); END;",
+    );
+    begin(&chat, &from(&chat, NEW)).await.unwrap_err();
+    sql("DROP TRIGGER cut_off;");
+    chat.f.restart();
+    begin(&chat, &from(&chat, &old)).await.unwrap();
+    assert_eq!(asked(&chat), [NEW, &old]);
+    assert_eq!(installed_in(&chat), old);
 }
 
 #[tokio::test]
