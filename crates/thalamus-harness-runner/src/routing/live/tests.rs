@@ -1229,3 +1229,45 @@ async fn a_budget_owner_capability_is_read_anew_from_the_catalog_and_must_be_the
     );
     assert_eq!(connections.load(Ordering::SeqCst), 1);
 }
+
+/// A chat goes out on a sign-in of the host's own choice when there is no router, so a router
+/// that only restarts must not count as none.
+#[test]
+fn a_router_that_restarts_or_has_stopped_is_away_and_not_absent() {
+    let listed = |modules: Value| -> Vec<CatalogEntry> { serde_json::from_value(modules).unwrap() };
+    let entry = |id: &str, state: &str, role: &str| {
+        json!({"module_id": id, "state": state, "roles": [], "version": "1",
+            "capabilities": {"provides": [role]}})
+    };
+    let router = "routing/v1";
+    for state in [
+        "starting",
+        "restarting",
+        "stopped",
+        "failed",
+        "something-new",
+    ] {
+        let modules = listed(json!([entry("striatum", state, router)]));
+        assert!(
+            matches!(offering(&modules, router), Err(Failure::Daemon(_))),
+            "{state}"
+        );
+    }
+    let off = listed(json!([
+        entry("striatum", "disabled", router),
+        entry("other", "running", "budget/v1")
+    ]));
+    assert!(matches!(offering(&off, router), Err(Failure::Unprovided)));
+    assert!(matches!(offering(&[], router), Err(Failure::Unprovided)));
+
+    let renamed = listed(json!([
+        entry("old", "stopped", router),
+        entry("new", "running", router)
+    ]));
+    assert_eq!(offering(&renamed, router).unwrap(), "new");
+    let two = listed(json!([
+        entry("a", "running", router),
+        entry("b", "running", router)
+    ]));
+    assert!(matches!(offering(&two, router), Err(Failure::Refusal(_))));
+}

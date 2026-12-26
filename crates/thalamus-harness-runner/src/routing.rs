@@ -28,6 +28,7 @@ mod model_retirement;
 pub(crate) use model_retirement::OPENCODE_GO;
 pub(crate) mod outbox;
 pub(crate) mod request_reports;
+mod runless;
 mod spend_reask;
 pub(crate) use spend_reask::{Reasked, ReaskedChoice};
 #[cfg(any(test, feature = "test-seams"))]
@@ -363,9 +364,15 @@ impl Choice {
 /// id is never listed in that limit.
 pub const GATEWAY_METHOD: &str = "gateway";
 
-/// The sign-ins that are paid by use. A subscription's requests don't count toward a spending
-/// limit.
-const PAID_METHODS: &[&str] = &["apikey", GATEWAY_METHOD];
+/// The sign-ins to a subscription, whose requests don't count toward a spending limit.
+const SUBSCRIPTIONS: &[&str] = &["oauth", "chatgpt", "antigravity"];
+
+/// Whether a request on a sign-in of the kind `method` is paid by use. A kind that routing
+/// couldn't tell, or that this version doesn't know, counts as paid: a limit that is asked
+/// about in vain costs nothing, and one that isn't asked about can be passed unseen.
+fn is_paid_by_use(method: Option<&str>) -> bool {
+    !method.is_some_and(|method| SUBSCRIPTIONS.contains(&method))
+}
 
 pub fn usable_provider_code(code: &str) -> bool {
     (1..=64).contains(&code.len())
@@ -1362,6 +1369,8 @@ pub struct Relay {
     pub(crate) stop_after_hold_commit: AtomicBool,
     runner: std::sync::OnceLock<std::sync::Weak<crate::runner::Runner>>,
     latest: Mutex<BTreeMap<String, Admitted>>,
+    /// Since when a session's host asks for a step whose run the module doesn't know.
+    runless: Mutex<BTreeMap<String, u64>>,
     admissions: Mutex<admissions::ByRun>,
     request_reports: Mutex<request_reports::RequestReports>,
     account_reuse: AtomicBool,
@@ -1489,6 +1498,7 @@ impl Relay {
             stop_after_hold_commit: AtomicBool::new(false),
             runner: Default::default(),
             latest: Mutex::new(open.latest),
+            runless: Default::default(),
             admissions: Mutex::new(open.by_run),
             request_reports: Default::default(),
             account_reuse: AtomicBool::new(ACCOUNT_REUSE),
@@ -1592,9 +1602,8 @@ impl Relay {
     /// the silence back, as before.
     ///
     /// A wait that ends without an account after routing paused it answers
-    /// [`CAPACITY_WAIT_ENDED`], never `NoRun`: the gateway sends a `NoRun` request on an
-    /// account of its own choosing, and this request was held because routing had no
-    /// account for it.
+    /// [`CAPACITY_WAIT_ENDED`], never `NoRun`, which can leave the account to the host: this
+    /// request was held because routing had no account for it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn wait_for_capacity<F: Future<Output = Selection>>(
         &self,
@@ -1713,8 +1722,7 @@ impl Relay {
         admissions
             .get(&(session.to_owned(), run.to_owned()))
             .and_then(|run| run.held.iter().rev().find(|admitted| !admitted.side))
-            .and_then(|admitted| admitted.account.method.as_deref())
-            .is_some_and(|method| PAID_METHODS.contains(&method))
+            .is_some_and(|admitted| is_paid_by_use(admitted.account.method.as_deref()))
     }
 
     /// The run's newest admission on `credential_id`, when that sign-in is paid by use.
@@ -1732,10 +1740,7 @@ impl Relay {
             .iter()
             .rev()
             .find(|admitted| !admitted.side && admitted.account.credential_id == credential_id)
-            .filter(|admitted| {
-                let method = admitted.account.method.as_deref();
-                method.is_some_and(|method| PAID_METHODS.contains(&method))
-            })
+            .filter(|admitted| is_paid_by_use(admitted.account.method.as_deref()))
             .map(|admitted| admitted.id.clone())
     }
 
@@ -4138,7 +4143,9 @@ pub(crate) struct ForkAccountRequest<'a> {
     pub model: &'a str,
     pub conversation_key: &'a str,
     pub admission_id: &'a str,
-    pub requested: &'a Choice,
+    /// The head's account. `None` when the module doesn't know it, as after its own restart
+    /// for a head that hasn't run since: routing then chooses.
+    pub requested: Option<&'a Choice>,
 }
 
 impl Relay {
@@ -4423,15 +4430,18 @@ fn fork_admission(module: &str, admission_id: &str, run_id: &str) -> Admitted {
 
 /// The `route.account_for` parameters of a fork attempt's account request.
 fn fork_account_params(request: &ForkAccountRequest<'_>) -> Value {
-    json!({
+    let mut params = json!({
         "provider": request.provider,
         "model": request.model,
         "conversation_key": request.conversation_key,
         "admission_id": request.admission_id,
         "hold_wait_max_s": 0,
-        "requested_account": {
-            "account_id": request.requested.account_id,
-            "credential_id": request.requested.credential_id,
-        },
-    })
+    });
+    if let Some(requested) = request.requested {
+        params["requested_account"] = json!({
+            "account_id": requested.account_id,
+            "credential_id": requested.credential_id,
+        });
+    }
+    params
 }

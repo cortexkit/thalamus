@@ -853,3 +853,44 @@ async fn a_forks_files_are_erased_only_in_the_modules_folder() {
         }
     }
 }
+
+/// After a restart of the module, the account of a head that hasn't run since isn't known.
+/// Routing is asked all the same: without an answer the plugin would take a sign-in of its own.
+#[tokio::test]
+async fn a_fork_without_a_known_account_goes_out_on_the_one_routing_names() {
+    let f = crate::runner::stand_in::fixture();
+    let forks = Arc::new(super::stand_in::StandInForks::default());
+    assert!(f.host.forks.set(forks).is_ok());
+    let (f, _owner, reference) = forkable_with(f, json!(["prefrontal-core"])).await;
+    let fake = crate::routing::tests::Fake::new();
+    *fake.answer.lock().unwrap() =
+        Ok(json!({"account": {"account_id": "a", "credential_id": "c"}}));
+    f.runner
+        .set_routing(crate::routing::Relay::new(fake.clone()));
+    let flight = |model: Value| {
+        Flight::new(
+            "fork_1".into(),
+            "ask".into(),
+            1,
+            "fork-run".into(),
+            reference.clone(),
+            "ses_child".into(),
+            json!({}),
+            None,
+            json!({}),
+        )
+        .with_model(&model)
+    };
+    let known = flight(json!({"providerID": "anthropic", "id": "opus"}));
+    f.runner.fork_admit(&known).await.unwrap();
+    assert_eq!(known.routing_reply()["choice"]["account_id"], "a");
+    let asked = fake.account_requests().pop().unwrap();
+    assert_eq!(asked["provider"], "anthropic");
+    assert_eq!(asked["model"], "opus");
+    assert!(asked.get("requested_account").is_none(), "{asked}");
+
+    *fake.answer.lock().unwrap() = Err(json!({"code": "account_pool_exhausted"}));
+    let refused = flight(json!({"providerID": "anthropic", "id": "opus"}));
+    f.runner.fork_admit(&refused).await.unwrap_err();
+    assert_eq!(refused.routing_reply(), json!({"choice": null}));
+}

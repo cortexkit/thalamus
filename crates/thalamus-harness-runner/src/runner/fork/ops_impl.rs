@@ -856,7 +856,8 @@ impl Runner {
                 fork.account.clone(),
                 tools,
             )
-            .with_effort(record.effort_change.clone()),
+            .with_effort(record.effort_change.clone())
+            .with_model(&fork.model),
         )
     }
 
@@ -1055,12 +1056,11 @@ impl Runner {
 
     /// The fork attempt's own routing admission (llm-runner `fork_answer.routing_admission`
     /// and `fork_answer.account_pin`): routing must answer the head's frozen account,
-    /// credential and standard tier, or the attempt is refused before any model call. A
-    /// head whose account routing didn't choose has nothing to pin.
+    /// credential and standard tier, or the attempt is refused before any model call. When
+    /// the module doesn't know the head's account, because it has restarted since the head's
+    /// last request, there is nothing to pin, and routing's own choice is taken: a fork never
+    /// goes out on an account of the plugin's choice while there is a router.
     pub(super) async fn fork_admit(&self, flight: &Flight) -> Result<(), Refusal> {
-        let Some(account) = &flight.account else {
-            return Ok(());
-        };
         let relay = self
             .store
             .routing
@@ -1070,32 +1070,41 @@ impl Runner {
         let Some(relay) = relay else {
             return Ok(());
         };
-        let conversation_key = keys::conversation_key(&flight.fork_id, &account.head_key);
+        let Some((provider, model)) = flight.route() else {
+            return Err(held(None, None));
+        };
+        let account = flight.account.as_ref();
+        let head_key = account.map_or(&flight.session_ref, |account| &account.head_key);
+        let conversation_key = keys::conversation_key(&flight.fork_id, head_key);
         let admission_id = keys::admission_id(&flight.fork_id, &flight.ask_id, flight.attempt);
-        let requested = crate::routing::Choice {
+        let requested = account.map(|account| crate::routing::Choice {
             account_id: account.account_id.clone(),
             credential_id: account.credential_id.clone(),
             method: None,
             provider: None,
-        };
+        });
+        let account_id = account.map_or("unknown", |account| account.account_id.as_str());
         let answer = relay
             .fork_account_for(crate::routing::ForkAccountRequest {
                 fork_id: &flight.fork_id,
                 head_session: &flight.session_ref,
-                provider: &account.provider,
-                model: &account.model,
+                provider: &provider,
+                model: &model,
                 conversation_key: &conversation_key,
                 admission_id: &admission_id,
-                requested: &requested,
+                requested: requested.as_ref(),
             })
             .await;
         match answer {
             crate::routing::ForkAdmission::Admitted(admitted) => {
                 // OpenCode 2 heads take only the standard tier, which routing names by
                 // leaving its choice out.
-                let mismatch = if admitted.account.account_id != account.account_id {
+                let differs = |own: fn(&FrozenAccount) -> &str, given: &str| {
+                    account.is_some_and(|account| own(account) != given)
+                };
+                let mismatch = if differs(|own| &own.account_id, &admitted.account.account_id) {
                     Some("account")
-                } else if admitted.account.credential_id != account.credential_id {
+                } else if differs(|own| &own.credential_id, &admitted.account.credential_id) {
                     Some("credential")
                 } else if admitted
                     .service_tier
@@ -1145,12 +1154,12 @@ impl Runner {
             }
             crate::routing::ForkAdmission::Refused(code) if HELD_CODES.contains(&code.as_str()) => {
                 tracing::warn!(target: "runner", fork = %flight.fork_id, routing_code = %code,
-                    account = %account.account_id, "routing held the head's account from a fork");
+                    account = %account_id, "routing held the head's account from a fork");
                 Err(held(Some(&code), None))
             }
             crate::routing::ForkAdmission::Refused(code) => {
                 tracing::warn!(target: "runner", fork = %flight.fork_id, routing_code = %code,
-                    account = %account.account_id, "routing refused the head's account to a fork");
+                    account = %account_id, "routing refused the head's account to a fork");
                 Err(blocked(&code))
             }
             crate::routing::ForkAdmission::ParentRefused(error) => {

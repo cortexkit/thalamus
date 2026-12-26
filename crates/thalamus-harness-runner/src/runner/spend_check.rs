@@ -308,6 +308,14 @@ impl RunRecord {
 }
 
 impl Runner {
+    /// Whether the session's run waits at a spending limit, so that nothing more may be spent
+    /// for it. Records that can't be read count as such a wait.
+    pub fn stopped_at_spending_limit(&self, session: &str) -> bool {
+        self.store
+            .read(session, |tx| tx.live_runs::<RunRecord>())
+            .map_or(true, |runs| runs.iter().any(RunRecord::is_spend_paused))
+    }
+
     pub(super) fn record_spend_pause_in(
         &self,
         tx: &mut store::Tx<'_>,
