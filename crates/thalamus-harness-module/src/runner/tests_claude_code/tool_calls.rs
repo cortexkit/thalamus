@@ -144,6 +144,17 @@ const FAILED: &str = r#"{"outcome":"provider_error","code":"boom","message":"the
 impl Rig {
     /// The gate wrote call `key`'s record before sending it to `aft`, under `pin`.
     fn dispatched(&self, key: &str, pin: &str) {
+        self.recorded(key, pin, Value::Null);
+    }
+
+    /// The gate wrote call `key`'s record, which names the `pin` the tool was offered
+    /// under, when a check of the plan refused the call: it was sent to no provider.
+    fn denied_by_a_check(&self, key: &str, pin: &str) {
+        self.recorded(key, pin, json!({"refused": "pre_tool_denied"}));
+    }
+
+    /// `pre_tool` is what the plan's checks did to the call, as the store holds it.
+    fn recorded(&self, key: &str, pin: &str, pre_tool: Value) {
         let (_, id) = key.split_once('/').unwrap();
         let record = ToolCallRecord {
             tool_route: None,
@@ -163,7 +174,7 @@ impl Rig {
             provider_key: key.into(),
             dispatches: 1,
             withdrawal: None,
-            pre_tool: None,
+            pre_tool: serde_json::from_value(pre_tool).unwrap(),
         };
         assert!(self
             .runner
@@ -1324,6 +1335,56 @@ async fn each_call_shows_its_runs_key_and_only_a_dispatched_call_its_pin() {
             _ => assert_eq!(shown_pin, pin, "{id}"),
         }
     }
+}
+
+/// A call that a check of the plan refused is told on `session.subscribe` without a schema
+/// pin, as reads and display rows show it: its record names only the definition it was
+/// offered under. A call of the same reply that was sent is told with its pin on all of
+/// them. A later subscription's replay says the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_a_check_refused_is_told_live_without_a_pin() {
+    let rig = live::played("cc-live-refused-call").await;
+    let start = json!({"from": "start"});
+    let mut subscription = rig.runner.subscribe(&rig.binding, &start).await.unwrap();
+    let prompt = says("user", "check both calls");
+    let uuid = rig.send("check both calls", "checked-1").await;
+    rig.took(&uuid, &prompt, "checked-1");
+    rig.denied_by_a_check("msg_checked/refused", "pin-offered");
+    rig.settled(
+        "msg_checked/refused",
+        r#"{"outcome":"provider_error","code":"pre_tool_denied","message":"Ask first."}"#,
+    );
+    rig.dispatched("msg_checked/sent", "pin-sent");
+    rig.settled("msg_checked/sent", SUCCEEDED);
+    let calls = [call("refused", json!({})), call("sent", json!({}))];
+    let answer = json!({"role": "assistant", "content": calls});
+    let results = json!({"role": "user", "content": [
+        result("refused", "Ask first.", true), result("sent", "echoed", false)]});
+    rig.append(&[
+        facts_row("msg_checked", json!([calls[0]]), 1, "tool_use", 10, 2),
+        facts_row("msg_checked", json!([calls[1]]), 2, "tool_use", 10, 2),
+        json!({"type":"user","timestamp":"2026-01-01T00:00:03.000Z","message":results}).to_string(),
+        request("checked-2", Some("checked-1"), 1, &[&answer, &results]),
+    ]);
+    rig.catch_up().await;
+    let both_ended = |seen: &[Value]| {
+        let ends = seen.iter().filter(|event| event["type"] == "tool_finished");
+        ends.count() == 2
+    };
+    let mut replay = rig.runner.subscribe(&rig.binding, &start).await.unwrap();
+    for subscription in [&mut subscription, &mut replay] {
+        let mut seen = Vec::new();
+        live::until(&rig, subscription, &mut seen, "both ends", both_ended).await;
+        let end = |id: &str| &seen[live::at(&seen, "tool_finished", None, Some(id))];
+        let refused = end("refused");
+        assert_eq!(refused["outcome"], "denied", "{refused}");
+        assert_eq!(refused["reason"], "pre_tool_denied", "{refused}");
+        assert!(refused.get("schema_pin").is_none(), "{refused}");
+        assert_eq!(end("sent")["schema_pin"], "pin-sent", "{seen:#?}");
+    }
+    let expected = [("refused", Value::Null), ("sent", json!("pin-sent"))]
+        .map(|(id, pin)| (id.to_owned(), json!(format!("msg_checked/{id}")), pin));
+    assert_eq!(shown(&rig).await, expected);
 }
 
 /// Each `tool_result` row Claude Code stores shows its call's cut counts on its display

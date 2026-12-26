@@ -32,7 +32,7 @@ fn direct_request() -> Install {
 fn commit_direct(f: &Fixture) -> (String, Destination) {
     let request = direct_request();
     let digest = request_digest(&request).unwrap();
-    let dest = Destination::new(f._dir.path(), &request, &digest);
+    let dest = Destination::new(f._dir.path(), &request, &digest, 0);
     let _gate = Gate::take(&f.runner, dest.harness, FIRST).unwrap();
     let state = f
         .store
@@ -81,7 +81,7 @@ fn retry_at(f: &Fixture, digest: &str) -> Option<i64> {
 
 fn prepare_direct(f: &Fixture, request: &Install) -> (String, Destination) {
     let digest = request_digest(request).unwrap();
-    let dest = Destination::new(f._dir.path(), request, &digest);
+    let dest = Destination::new(f._dir.path(), request, &digest, 0);
     let state = f
         .store
         .with_conn_fenced(|tx| claim(tx, request, &dest, &digest, f.runner.now()))

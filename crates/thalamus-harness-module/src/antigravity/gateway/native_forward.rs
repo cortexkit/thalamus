@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -32,8 +32,9 @@ use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 use super::native::{self, Conversation, Step};
-use super::upload::{self, Patience, Upload};
+use super::upload::{self, Patience, Progress};
 use super::{Account, Body, BoxError, ForkCall, Forward, ForwardCall, Refusal};
+use crate::upload::Awake;
 
 mod fork;
 
@@ -90,7 +91,7 @@ type ModelLists = HashMap<String, (Instant, HashMap<String, String>)>;
 pub struct NativeForward<C = crate::upstream_tls::Connector> {
     tokens: std::sync::Arc<dyn TokenVault>,
     hosts: Vec<Uri>,
-    client: Client<C, Upload>,
+    client: Awake<C>,
     patience: Patience,
     models: Mutex<ModelLists>,
     /// Per session: the step its last request took.
@@ -132,15 +133,17 @@ impl NativeForward<HttpConnector> {
 
 impl<C: Connect + Clone + Send + Sync + 'static> NativeForward<C> {
     fn with(tokens: std::sync::Arc<dyn TokenVault>, hosts: Vec<Uri>, connector: C) -> Self {
-        let client = Client::builder(TokioExecutor::new())
-            .retry_canceled_requests(false)
-            .http1_title_case_headers(true)
-            .build(connector);
+        let client = Awake::new(move || {
+            Client::builder(TokioExecutor::new())
+                .retry_canceled_requests(false)
+                .http1_title_case_headers(true)
+                .build(connector.clone())
+        });
         Self {
             tokens,
             hosts,
             client,
-            patience: Patience::default(),
+            patience: upload::PATIENCE,
             models: Mutex::default(),
             steps: Mutex::default(),
         }
@@ -175,7 +178,7 @@ impl<C: Connect + Clone + Send + Sync + 'static> NativeForward<C> {
     /// One request, to the first host a connection can be made to. Nothing goes to a second
     /// host once some of it was sent: Google may be working on it, and may bill it. `catalog`
     /// is asked before each host when the request is one to the model; a read of the login's
-    /// model list has none.
+    /// model list has none. `progress` tells how far the request came.
     async fn post(
         &self,
         path: &str,
@@ -183,6 +186,7 @@ impl<C: Connect + Clone + Send + Sync + 'static> NativeForward<C> {
         token: &HeaderValue,
         body: &Bytes,
         catalog: Option<&super::CatalogGate<'_>>,
+        progress: &Arc<Progress>,
     ) -> Result<Response<Incoming>, Refusal> {
         let mut unreached = upload::unreachable_host();
         for host in &self.hosts {
@@ -205,7 +209,15 @@ impl<C: Connect + Clone + Send + Sync + 'static> NativeForward<C> {
             if let Some(catalog) = catalog {
                 catalog.clear().await?;
             }
-            match upload::send(&self.client, request, body.clone(), &self.patience).await {
+            match upload::send(
+                &self.client.client(),
+                request,
+                body.clone(),
+                &self.patience,
+                progress,
+            )
+            .await
+            {
                 Err(refusal) if upload::is_about_this_host(&refusal) => unreached = refusal,
                 answer => return answer,
             }
@@ -242,6 +254,7 @@ impl<C: Connect + Clone + Send + Sync + 'static> NativeForward<C> {
                 token,
                 &Bytes::from(with_project),
                 None,
+                &Arc::default(),
             )
             .await
             .map_err(upload::before_the_request)?;
@@ -255,6 +268,7 @@ impl<C: Connect + Clone + Send + Sync + 'static> NativeForward<C> {
                     token,
                     &Bytes::from_static(b"{}"),
                     None,
+                    &Arc::default(),
                 )
                 .await
                 .map_err(upload::before_the_request)?;
@@ -320,6 +334,7 @@ impl<C: Connect + Clone + Send + Sync + 'static> Forward for NativeForward<C> {
                 &token,
                 &Bytes::from(body),
                 Some(&call.catalog),
+                &Arc::default(),
             )
             .await?;
         Ok(decoded(response))

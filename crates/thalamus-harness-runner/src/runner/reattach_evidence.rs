@@ -41,7 +41,14 @@ struct Window {
 
 /// Every held session's [`Window`], by runner session reference.
 #[derive(Default)]
-pub(crate) struct Windows(Mutex<BTreeMap<String, Window>>);
+pub(crate) struct Windows {
+    windows: Mutex<BTreeMap<String, Window>>,
+    /// The deliveries a host had been handed, without an outcome yet, as this module
+    /// instance started. While recovery waits for a held Pi to come back, another pass can
+    /// hand it a message that waited. That one isn't among them, and its landing is awaited
+    /// like any other's.
+    before_start: BTreeSet<String>,
+}
 
 /// Where one delivery stands in its session's window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +62,15 @@ pub(super) enum Due {
 }
 
 impl Windows {
+    /// The windows of a module instance that starts while the deliveries `before_start` are
+    /// with a host.
+    pub(super) fn starting(before_start: BTreeSet<String>) -> Self {
+        Self {
+            windows: Default::default(),
+            before_start,
+        }
+    }
+
     /// Opens `session`'s window over `deliveries`, the ones handed to its host before the
     /// restart and not yet settled, reattached at `reattached_at` (none while the host
     /// doesn't know the session yet). A window already open stays as it is: the bound runs
@@ -68,7 +84,7 @@ impl Windows {
         if deliveries.is_empty() {
             return;
         }
-        self.0
+        self.windows
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .entry(session.to_owned())
@@ -85,7 +101,7 @@ impl Windows {
     /// wasn't yet.
     pub(super) fn attached(&self, session: &str, now: u64) {
         if let Some(window) = self
-            .0
+            .windows
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get_mut(session)
@@ -97,7 +113,7 @@ impl Windows {
     /// Whether `delivery` of `session` is still to settle, and when, at `now`. None as
     /// well while the module isn't attached to the host again.
     pub(super) fn due(&self, session: &str, delivery: &str, now: u64) -> Option<Due> {
-        let windows = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let windows = self.windows.lock().unwrap_or_else(|p| p.into_inner());
         let window = windows.get(session)?;
         if *window.deliveries.get(delivery)? {
             return Some(Due::CommitUnknown);
@@ -113,7 +129,7 @@ impl Windows {
     }
 
     pub(super) fn keep_unknown(&self, session: &str, delivery: &str) {
-        let mut windows = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut windows = self.windows.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(waiting_to_commit) = windows
             .get_mut(session)
             .and_then(|window| window.deliveries.get_mut(delivery))
@@ -124,7 +140,7 @@ impl Windows {
 
     /// `delivery` of `session` needs no more settling: it settled, or the host showed it.
     pub(super) fn close(&self, session: &str, delivery: &str) {
-        let mut windows = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut windows = self.windows.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(window) = windows.get_mut(session) {
             window.deliveries.remove(delivery);
             if window.deliveries.is_empty() {
@@ -148,7 +164,13 @@ impl Runner {
             .read(session_ref, |tx| tx.live_sends_on(&session.lineage))?;
         let mut unproven = BTreeSet::new();
         for send in sends {
-            if send.state != SendState::Accepted || send.delivered.is_some() {
+            if send.state != SendState::Accepted
+                || send.delivered.is_some()
+                || !self
+                    .reattach_evidence
+                    .before_start
+                    .contains(&send.delivery_id)
+            {
                 continue;
             }
             let handed = self
