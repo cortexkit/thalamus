@@ -85,8 +85,8 @@ struct Queue {
     refused: HashMap<String, (&'static str, String)>,
     /// How many tries in a row failed for a reason that can pass.
     failed: HashMap<String, u32>,
-    /// Chats whose part was given up and started again since the start, so that a chat whose
-    /// files break each time isn't written forever.
+    /// Chats whose part broke and was started again since the start, so that a chat whose files
+    /// break each time isn't written forever. A part started again for an undo isn't counted.
     restarted: HashSet<String>,
 }
 
@@ -218,10 +218,23 @@ enum Stop {
     Held,
     /// Something that can pass: the harness or the disk.
     Later(String),
+    /// Messages were undone after they were sealed. The files are sound, but have to be written
+    /// again.
+    Undone(String),
     /// The files don't hold what the harness holds, or can't be read.
     Broken(String),
     /// A message that can't be sealed.
     Never(String),
+}
+
+/// What became of a try to start a chat's part again.
+enum Restart {
+    /// The part and its files are gone: the chat is sealed from its first message.
+    Done,
+    /// A move needs the part's files as they are. It can end without taking the chat away.
+    Held,
+    /// Something else relies on the part, it was started again before, or its files can't go.
+    Refused,
 }
 
 impl From<Refusal> for Stop {
@@ -422,6 +435,7 @@ impl Runner {
                 }
                 Err(stop) => stop,
             };
+            let undone = matches!(stop, Stop::Undone(_));
             match stop {
                 Stop::Locked => return true,
                 Stop::Changed => {}
@@ -446,10 +460,17 @@ impl Runner {
                     self.seal_later(reference);
                     return false;
                 }
-                Stop::Broken(why) => {
-                    if !self.restart_part(reference, &why).await {
-                        self.stop_sealing(reference, reasons::DAMAGED, why);
-                        return false;
+                Stop::Undone(why) | Stop::Broken(why) => {
+                    match self.restart_part(reference, &why, undone).await {
+                        Restart::Done => {}
+                        Restart::Held => {
+                            self.seal_later(reference);
+                            return false;
+                        }
+                        Restart::Refused => {
+                            self.stop_sealing(reference, reasons::DAMAGED, why);
+                            return false;
+                        }
                     }
                 }
                 Stop::Never(why) => {
@@ -483,18 +504,18 @@ impl Runner {
     }
 
     /// Delete the chat's part and forget it, so that the next try starts at the first message.
-    /// `false` when something else relies on the part, or when it was done already.
-    async fn restart_part(&self, reference: &str, why: &str) -> bool {
+    /// After an undo (`undone`) it can be done as often as needed, after broken files only once.
+    async fn restart_part(&self, reference: &str, why: &str, undone: bool) -> Restart {
         let Some(files) = self.closed_files.get() else {
-            return false;
+            return Restart::Refused;
         };
         let closed = match self.store.read(reference, |tx| tx.closed_session()) {
             Ok(Some(closed)) => closed,
-            _ => return false,
+            _ => return Restart::Refused,
         };
         let name = closed.part.part.clone();
-        let first_time = self.seals.queue().restarted.insert(reference.to_owned());
-        if !first_time || closed.spans() || closed.undo_floor > 0 {
+        let again = !undone && self.seals.queue().restarted.contains(reference);
+        if again || closed.spans() || closed.undo_floor > 0 {
             let now = crate::now().0;
             let marked = self
                 .store
@@ -502,20 +523,24 @@ impl Runner {
             if let Err(error) = marked {
                 tracing::warn!(target: "closed", session = reference, %error, "a damaged part couldn't be marked");
             }
-            return false;
+            return Restart::Refused;
+        }
+        let Some(_turn) = self.part_turn(&name) else {
+            return Restart::Held;
+        };
+        if !undone {
+            self.seals.queue().restarted.insert(reference.to_owned());
         }
         tracing::warn!(target: "closed", session = reference, part = name, %why,
             "a chat's sealed files are written again from the start");
-        let Some(_turn) = self.part_turn(&name) else {
-            return false;
-        };
         if let Err(error) = files.remove(&name).await {
             tracing::warn!(target: "closed", session = reference, %error, "a part's files couldn't be deleted");
-            return false;
+            return Restart::Refused;
         }
-        self.store
-            .write(reference, |tx| tx.drop_closed_part(&name))
-            .is_ok()
+        match self.store.write(reference, |tx| tx.drop_closed_part(&name)) {
+            Ok(()) => Restart::Done,
+            Err(_) => Restart::Refused,
+        }
     }
 
     /// Whether this deployment seals the chat. It can name the chats to start with. A chat that
@@ -573,7 +598,7 @@ impl Runner {
         {
             let there = history.mids(self, through.ordinal, through.ordinal)?;
             if there.is_none_or(|mids| mids[0] != through.mid) {
-                return Err(Stop::Broken(format!(
+                return Err(Stop::Undone(format!(
                     "message {} was undone after it was sealed",
                     through.ordinal
                 )));
@@ -835,7 +860,7 @@ impl Runner {
         digests: &mut HashMap<u64, String>,
     ) -> Result<Writer, Stop> {
         let Some(mids) = history.mids(self, first, last)? else {
-            return Err(Stop::Broken(
+            return Err(Stop::Undone(
                 "an interrupted step names undone messages".into(),
             ));
         };

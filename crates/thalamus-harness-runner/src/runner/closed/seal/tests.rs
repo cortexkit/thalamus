@@ -545,22 +545,53 @@ async fn files_that_differ_from_the_harness_are_written_again_once() {
     );
 }
 
+impl Sealed {
+    /// Undo the last sealed message. The record then names a message the chat no longer has.
+    fn undo_sealed(&self) -> ClosedPart {
+        let part = self.part();
+        let mut undone = part.reference.clone().unwrap();
+        undone.through.mid = "undone".into();
+        self.rig
+            .runner
+            .store
+            .write(&self.rig.key, |tx| {
+                tx.move_closed_through(&part.part, part.reference.as_ref(), &undone, 1)
+            })
+            .unwrap()
+            .unwrap();
+        part
+    }
+}
+
+/// However often a chat is undone: its files are sound each time.
 #[tokio::test]
 async fn an_undo_behind_the_seal_writes_the_part_again() {
     let mut chat = Sealed::new(8).await;
     let cut = chat.cut(10).await;
     chat.seal().await;
-    let part = chat.part();
-    let mut undone = part.reference.clone().unwrap();
-    undone.through.mid = "undone".into();
-    chat.rig
-        .runner
-        .store
-        .write(&chat.rig.key, |tx| {
-            tx.move_closed_through(&part.part, part.reference.as_ref(), &undone, 1)
-        })
-        .unwrap()
-        .unwrap();
+    for _ in 0..3 {
+        let part = chat.undo_sealed();
+        chat.seal().await;
+        chat.holds(cut).await;
+        assert_ne!(chat.part().part, part.part);
+    }
+}
+
+#[tokio::test]
+async fn a_part_held_for_a_move_is_written_again_once_it_is_free() {
+    let mut chat = Sealed::new(8).await;
+    let cut = chat.cut(10).await;
+    chat.seal().await;
+    let part = chat.undo_sealed();
+    let locator = part.reference.as_ref().unwrap().locator.clone();
+    let parts = &chat.rig.runner.store.cuts.parts;
+    let held = parts.hold("the-move", [locator.as_str()]);
+    chat.seal().await;
+    assert_eq!(chat.part().part, part.part, "a move needs the files");
+    assert_eq!(chat.part().damaged, None);
+    assert_eq!(chat.rig.runner.seals.refused(&chat.rig.key), None);
+
+    drop(held);
     chat.seal().await;
     chat.holds(cut).await;
     assert_ne!(chat.part().part, part.part);
