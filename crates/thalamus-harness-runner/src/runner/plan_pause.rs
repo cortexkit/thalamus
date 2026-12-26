@@ -265,6 +265,9 @@ impl Runner {
             && relay.runs_on_key(reference, &run.run_id)
         {
             error["cause"] = json!(crate::routing::KEY_REFUSED);
+            // The ending's wait goes by this code alone: only under it does a person hear that
+            // it is theirs to end, by saving another key.
+            error["provider_code"] = json!(crate::routing::AUTH_REQUIRED);
         }
         let event = relay.account_wait(reference, &run.run_id)?;
         // A limit that the provider itself named already has its code and the provider's reset,

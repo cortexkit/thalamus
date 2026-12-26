@@ -1024,6 +1024,7 @@ async fn an_api_key_the_provider_refused_is_reported_as_credential_refused_once(
         error["cause"], "key_refused",
         "there is no sign-in to renew"
     );
+    assert_eq!(error["provider_code"], "auth_required", "{error}");
     let ended: crate::runner::read::RunMeta = f
         .runner
         .store

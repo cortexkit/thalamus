@@ -643,7 +643,9 @@ pub(crate) fn refuses_credential(error: &Value) -> bool {
     let error = serde_json::from_value::<cortexkit_role_llm_runner::run::RunError>(error.clone());
     error.is_ok_and(|error| {
         error.class == "auth_required"
-            && (matches!(error.status, Some(401 | 403)) || error.provider_code == "provider.auth")
+            && (matches!(error.status, Some(401 | 403))
+                || error.provider_code == "provider.auth"
+                || error.cause.as_deref() == Some(KEY_REFUSED))
     })
 }
 
