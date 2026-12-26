@@ -445,13 +445,7 @@ pub(crate) fn io_error(error: impl std::fmt::Display) -> ErrorBody {
 }
 
 pub(crate) fn sync_directory(path: &Path) -> Result<(), ErrorBody> {
-    #[cfg(unix)]
-    fs::File::open(path)
-        .and_then(|dir| dir.sync_all())
-        .map_err(io_error)?;
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
+    thalamus_harness::files::sync_dir(path).map_err(io_error)
 }
 
 pub(crate) fn mkdir(path: &Path) -> Result<(), ErrorBody> {

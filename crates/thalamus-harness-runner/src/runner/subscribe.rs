@@ -13,6 +13,7 @@ mod ordered;
 mod ordered_tests;
 #[cfg(test)]
 mod run_start_tests;
+mod untold_calls;
 mod withdrawn;
 pub(super) use ordered::WindowRows;
 use ordered::{Ordered, PartKey};
@@ -1287,19 +1288,55 @@ impl DisplayState {
                     return;
                 };
                 let kind = kind.strip_suffix("_delta").expect("delta type");
-                let raw = format!(
-                    "{}{delta}",
-                    self.raw
-                        .get(&(key.to_owned(), PartKey::new(part)))
-                        .map_or("", String::as_str)
-                );
                 let key = key.to_owned();
                 self.active.insert(key.clone());
-                self.show_as(&key, event["mid"].is_null(), part, kind, raw, Some(order));
+                let slot = (key, PartKey::new(part));
+                if self.lengthen(&slot, kind, delta, order) {
+                    return;
+                }
+                let mut raw = self.raw.remove(&slot).unwrap_or_default();
+                raw.push_str(delta);
+                self.show_as(
+                    &slot.0,
+                    event["mid"].is_null(),
+                    part,
+                    kind,
+                    raw,
+                    Some(order),
+                );
             }
             "tool_input_delta" => self.tool_input(event, order),
             _ => {}
         }
+    }
+
+    /// Put `delta` at the end of a part that readers see as it was written, and send it to
+    /// them. A long reply comes in thousands of pieces, so its text isn't copied for each.
+    /// `false`, with nothing changed, for a part that isn't shown like that.
+    fn lengthen(&mut self, slot: &(String, PartKey), kind: &str, delta: &str, order: u64) -> bool {
+        if self.clean_text && kind == "text" {
+            return false;
+        }
+        let (Some(whole), Some(raw)) = (self.parts.get_mut(slot), self.raw.get_mut(slot)) else {
+            return false;
+        };
+        let same_kind = whole["type"]
+            .as_str()
+            .and_then(|t| t.strip_suffix("_delta"))
+            == Some(kind);
+        if !same_kind || whole["delta"].as_str().map(str::len) != Some(raw.len()) {
+            return false;
+        }
+        if let Value::String(shown) = &mut whole["delta"] {
+            shown.push_str(delta);
+        }
+        raw.push_str(delta);
+        if !delta.is_empty() {
+            let mut chunk = with_delta(whole, delta, None);
+            chunk["_order"] = json!(order);
+            self.send_delta(chunk);
+        }
+        true
     }
 
     /// Take a chunk of a tool call's arguments as the model writes them. Readers can parse
@@ -1325,13 +1362,10 @@ impl DisplayState {
         let slot = (key.to_owned(), PartKey::new(part));
         let mut chunk = match self.parts.get_mut(&slot) {
             Some(whole) if whole["tool_call_id"] == call && whole["tool_name"].is_string() => {
-                let joined = format!("{}{delta}", whole["delta"].as_str().unwrap_or(""));
-                whole["delta"] = json!(joined);
-                let mut chunk = whole.clone();
-                if let Some(object) = chunk.as_object_mut() {
-                    object.remove("tool_name");
+                if let Value::String(written) = &mut whole["delta"] {
+                    written.push_str(delta);
                 }
-                chunk
+                with_delta(whole, delta, Some("tool_name"))
             }
             Some(_) => return,
             None => {
@@ -1355,7 +1389,6 @@ impl DisplayState {
         if delta.is_empty() {
             return;
         }
-        chunk["delta"] = json!(delta);
         chunk["_order"] = json!(order);
         self.send_delta(chunk);
     }
@@ -1507,19 +1540,16 @@ impl DisplayState {
         fields.insert("part".into(), json!(id));
         fields.insert("delta".into(), json!(shown));
         let whole = Value::Object(fields);
-        self.parts.insert(key.clone(), whole.clone());
+        let mut chunk = with_delta(&whole, &delta, None);
+        self.parts.insert(key.clone(), whole);
         self.raw.insert(key, raw);
         if !delta.is_empty() && !rewrite {
-            let mut chunk = whole;
-            chunk["delta"] = json!(delta);
             if let Some(order) = order {
                 chunk["_order"] = json!(order);
             }
             self.send_delta(chunk);
         } else if rewrite {
             if !delta.is_empty() {
-                let mut chunk = whole;
-                chunk["delta"] = json!(delta);
                 if let Some(order) = order {
                     chunk["_order"] = json!(order);
                 }
@@ -1538,6 +1568,18 @@ impl DisplayState {
             }
         }
     }
+}
+
+/// The live part `whole` with `delta` in place of its text, without its member `left_out`.
+fn with_delta(whole: &Value, delta: &str, left_out: Option<&str>) -> Value {
+    let members = whole.as_object().into_iter().flatten();
+    members
+        .filter(|(name, _)| Some(name.as_str()) != left_out)
+        .map(|(name, value)| match name.as_str() {
+            "delta" => (name.clone(), json!(delta)),
+            _ => (name.clone(), value.clone()),
+        })
+        .collect()
 }
 
 /// Whether a session's live model text is cleaned of tag markers: the same rule that
@@ -2019,6 +2061,11 @@ fn record_canonical(
     if !recorded.is_object() {
         *recorded = json!({"tools": {}});
     }
+    if untold_calls::holds(recorded, event) && tx.message_assignment(mid)?.is_none() {
+        untold_calls::hold(recorded, event, order);
+        tx.put_transport(&state)?;
+        return Ok(());
+    }
     match kind {
         "message_started" if recorded["started"] != true => {
             // The message's live text went out under this `live_id` before Pi stored it:
@@ -2322,8 +2369,9 @@ pub(super) fn release_held_starts(tx: &mut store::Tx<'_>) -> rusqlite::Result<bo
                 .collect()
         })
         .unwrap_or_default();
+    let untold = untold_calls::stored(tx, &state)?;
     if held.is_empty() {
-        return Ok(false);
+        return untold_calls::release(tx, untold);
     }
     let mut state = std::rc::Rc::unwrap_or_clone(state);
     let mut changed = false;
@@ -2358,7 +2406,7 @@ pub(super) fn release_held_starts(tx: &mut store::Tx<'_>) -> rusqlite::Result<bo
     if changed {
         tx.put_transport(&state)?;
     }
-    Ok(changed)
+    Ok(untold_calls::release(tx, untold)? || changed)
 }
 
 /// Send `mid`'s held start, and its finish if that arrived meanwhile, and forget it.
@@ -3490,12 +3538,24 @@ impl Runner {
                     } else {
                         Default::default()
                     };
+                    // A run holds many pieces of few messages.
+                    let mut placed = std::collections::BTreeMap::<&str, (bool, bool)>::new();
                     for frame in run.iter().filter(|frame| {
                         matches!(frame["kind"].as_str(), Some("display" | "block_started"))
                     }) {
                         let event = canonical_event(frame);
                         if let Some(mid) = event["mid"].as_str() {
-                            let in_history = tx.message_assignment(mid)?.is_some();
+                            let (in_history, retired) = match placed.get(mid) {
+                                Some(known) => *known,
+                                None => {
+                                    let known = (
+                                        tx.message_assignment(mid)?.is_some(),
+                                        tx.source_retired(mid)?,
+                                    );
+                                    placed.insert(mid, known);
+                                    known
+                                }
+                            };
                             if in_history {
                                 if !block_order || !pending.contains_key(mid) {
                                     *late_text.entry(mid.to_owned()).or_default() += 1;
@@ -3503,7 +3563,7 @@ impl Runner {
                                 }
                                 stored_pending.insert(mid.to_owned());
                             }
-                            if tx.source_retired(mid)? {
+                            if retired {
                                 continue;
                             }
                         }

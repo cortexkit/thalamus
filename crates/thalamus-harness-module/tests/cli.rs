@@ -165,14 +165,7 @@ fn the_module_has_one_identity() {
             .to_string();
         assert!(error.contains("--pi-heads"), "{error}");
     }
-    assert_eq!(
-        thalamus_harness_module::runner_module("pi"),
-        "thalamus-harness"
-    );
-    assert_eq!(
-        thalamus_harness_module::runner_module("opencode2"),
-        "thalamus-harness"
-    );
+    assert_eq!(thalamus_harness_module::MODULE_ID, "thalamus-harness");
 }
 
 #[test]

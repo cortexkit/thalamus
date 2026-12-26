@@ -13,9 +13,7 @@ fn folder_of(module: &Module, owner: &Binding) -> PathBuf {
 /// The billing rows of every Antigravity session.
 fn billed(module: &Module) -> i64 {
     module
-        .runner
         .payer()
-        .unwrap()
         .store()
         .with_read(|db| {
             db.query_row(

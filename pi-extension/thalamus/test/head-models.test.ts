@@ -134,6 +134,20 @@ test("the session's end stops a running refresh and every later one", async (t) 
   assert.equal(r.ui.notify, r.own);
 });
 
+// An updated extension starts its own before the old one ends, on the same Pi.
+test("a second start on the same Pi leaves no trace of the first", async (t) => {
+  const r = rig();
+  const first = keep(t, r);
+  const wrapped = r.ui.notify;
+  const second = keep(t, r);
+  assert.equal(r.ui.notify, wrapped, "each update wraps Pi's notices once more");
+  first();
+  r.ui.notify("hello", "info");
+  assert.deepEqual(r.notices, ["info: hello"]);
+  second();
+  assert.equal(r.ui.notify, r.own);
+});
+
 test("the pause between two refreshes doesn't keep the process running", () => {
   const models = new URL("../head/models.ts", import.meta.url).href;
   const script = `import { keepModelsFresh } from ${JSON.stringify(models)};

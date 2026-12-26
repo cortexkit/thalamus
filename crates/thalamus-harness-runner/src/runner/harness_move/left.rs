@@ -66,6 +66,11 @@ impl Runner {
         }
     }
 
+    /// Whether the chat is frozen for a move, or has gone on to another computer or session.
+    pub fn is_held(&self, reference: &str) -> bool {
+        self.store.cuts.gate.check(reference).is_err()
+    }
+
     /// Whether the chat has moved from `reference` to another session. The runner does nothing
     /// more for such a session: its provider hears nothing, its cache isn't kept warm, and it
     /// seals nothing, because the sealed part belongs to the chat's new session.
@@ -254,7 +259,7 @@ impl Runner {
             let now = self.now();
             session.released = Some(Released::new(now, now.max(session.last_activity)));
             self.store
-                .write_harness_release(reference, |tx| tx.put_session(&session, now))?;
+                .write_past_gate(reference, |tx| tx.put_session(&session, now))?;
             self.wake.notify_one();
         }
         if self.expiry(reference, &session).is_some() {

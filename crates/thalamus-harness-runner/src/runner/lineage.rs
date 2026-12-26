@@ -15,6 +15,20 @@ pub fn lineage_id(session_ref: &str, generation: u64) -> String {
     format!("lin_g{generation}_{hex}")
 }
 
+/// Whether `lineage` is `other` or a line that `session_ref` had before it. A store never uses a
+/// generation twice, so all of a session's lines have an order, also over its lifetimes. A line
+/// under another name than [`lineage_id`] gives is only the same as itself.
+pub(super) fn is_or_precedes(session_ref: &str, lineage: &str, other: &str) -> bool {
+    let generation = |id: &str| {
+        let n = id.strip_prefix("lin_g")?.split('_').next()?.parse().ok()?;
+        (lineage_id(session_ref, n) == id).then_some(n)
+    };
+    lineage == other
+        || generation(lineage)
+            .zip(generation(other))
+            .is_some_and(|(this, other)| this < other)
+}
+
 /// Why a session moves to a new history line ([`Runner::move_lineage`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LineMove {

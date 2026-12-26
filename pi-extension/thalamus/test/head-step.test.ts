@@ -4,7 +4,6 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import type { TestContext } from "node:test";
 import { join } from "node:path";
-import { SUPPORTED_VERSIONS } from "../head/bootstrap.ts";
 import type { HeadConnection } from "../head/connect.ts";
 import { activeRows, createStep, loadPiHelpers, resumeTrigger, servedEntry } from "../head/step.ts";
 import type { EntryReader, StepOptions } from "../head/step.ts";
@@ -17,6 +16,7 @@ import type { HostPlan, TurnNote } from "../wire.ts";
 import type { TestEntry } from "./fake-pi.ts";
 import { fake } from "./fakes.ts";
 import type { Observed } from "./fakes.ts";
+import { TESTED_VERSIONS } from "./pi-versions.ts";
 
 // A session manager over a list of entries, each naming its parent.
 function manager(entries: readonly TestEntry[], leaf: string | null = entries.at(-1)?.id ?? null) {
@@ -527,7 +527,7 @@ async function fakePiPackage(t: TestContext, version: string) {
 // attaches from but the helpers refuse leaves every session unmanaged, with Pi's own
 // prompt and tools.
 test("pi_helpers_load_on_every_version_a_head_attaches_from", async (t) => {
-  for (const version of [...SUPPORTED_VERSIONS, "1.12.1"]) {
+  for (const version of [...TESTED_VERSIONS, "1.12.1"]) {
     const helpers = await loadPiHelpers({ entry: await fakePiPackage(t, version) });
     assert.equal(typeof helpers.toMessages, "function", version);
   }

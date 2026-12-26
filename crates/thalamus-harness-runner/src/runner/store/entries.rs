@@ -2026,12 +2026,13 @@ impl Tx<'_> {
         lineage: &str,
         ordinal: u64,
     ) -> rusqlite::Result<Option<(String, String)>> {
-        self.tx.query_row("SELECT mid,entry_digest FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
-            params![self.session_ref, lineage, sql_i64(ordinal)?], |r| Ok((r.get(0)?, r.get(1)?))).optional()
+        self.tx.prepare_cached("SELECT mid,entry_digest FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3")?
+            .query_row(params![self.session_ref, lineage, sql_i64(ordinal)?], |r| Ok((r.get(0)?, r.get(1)?))).optional()
     }
 
     pub fn entry_size(&self, lineage: &str, ordinal: u64) -> rusqlite::Result<Option<usize>> {
-        self.tx.query_row("SELECT raw_bytes FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3", params![self.session_ref,lineage,sql_i64(ordinal)?], |r| read_usize(r, 0)).optional()
+        self.tx.prepare_cached("SELECT raw_bytes FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3")?
+            .query_row(params![self.session_ref,lineage,sql_i64(ordinal)?], |r| read_usize(r, 0)).optional()
     }
 
     pub(crate) fn media_entry_size(

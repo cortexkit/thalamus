@@ -122,9 +122,8 @@ pub(crate) fn produce(input: Input<'_>) -> Result<Produced, SourceError> {
     if rewritten {
         tracing::warn!(target: "agent_streams", path = %input.path.display(), offset, len,
             "a session file changed below what its stream holds; sending it whole");
-        let whole = read_range(&mut file, 0, len).map_err(busy)?;
-        let end = complete(&whole);
-        let bytes = whole[..end].to_vec();
+        let mut bytes = read_range(&mut file, 0, len).map_err(busy)?;
+        bytes.truncate(complete(&bytes));
         let after = position_after(&hash::State::default(), &bytes, &bytes);
         return Ok(Produced {
             frames: vec![Out {

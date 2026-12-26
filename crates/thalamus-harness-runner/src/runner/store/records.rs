@@ -899,7 +899,7 @@ impl Tx<'_> {
     }
 
     pub(crate) fn source_retired(&self, mid: &str) -> rusqlite::Result<bool> {
-        self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_retired_source WHERE session_ref=?1 AND mid=?2)",params![self.session_ref,mid],|row|row.get(0))
+        self.tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM harness_runner_retired_source WHERE session_ref=?1 AND mid=?2)")?.query_row(params![self.session_ref,mid],|row|row.get(0))
     }
 
     pub fn live_tool_ids(&self, run: &str) -> rusqlite::Result<Vec<(String, String)>> {
@@ -1673,10 +1673,9 @@ impl Tx<'_> {
         kind: &str,
         id: &str,
     ) -> rusqlite::Result<Option<T>> {
-        let raw: Option<String> = self.tx.query_row(
+        let raw: Option<String> = self.tx.prepare_cached(
             "SELECT facts FROM harness_runner_imported_display WHERE session_ref=?1 AND kind=?2 AND id=?3",
-            params![self.session_ref, kind, id], |row| row.get(0),
-        ).optional()?;
+        )?.query_row(params![self.session_ref, kind, id], |row| row.get(0)).optional()?;
         raw.as_deref().map(decode).transpose()
     }
 

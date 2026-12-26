@@ -248,40 +248,27 @@ impl<'a> Rows<'a> {
 
     /// The harness's own messages `mids`. A step that Antigravity has emptied comes from its
     /// saved copy; the index proves that the copy is the original.
-    ///
-    /// Claude Code's host answers only for a chat whose program runs, and an idle chat's doesn't.
-    /// Its messages are then read from the session file. The host is still asked first: while a
-    /// turn runs, only the host knows whether every row of the newest reply is written.
     async fn originals(&self, mids: Vec<String>) -> Result<HashMap<String, Value>, Unread> {
         let (runner, reference, session) = (self.runner, &self.history.reference, self.session);
         if session.harness == ANTIGRAVITY || session.host.is_none() {
             return self.saved(mids).await.map_err(Unread::Broken);
         }
-        match runner.held_host_messages(reference, session, &mids).await {
-            Err(why) if session.harness == CLAUDE_CODE => self.saved(mids).await.map_err(|error| {
-                Unread::Now(format!(
-                    "{why}, and the session file can't be read: {error}"
-                ))
-            }),
-            held => held.map_err(|why| Unread::Now(why.to_owned())),
-        }
+        runner
+            .held_host_messages(reference, session, &mids)
+            .await
+            .map_err(|why| Unread::Now(why.to_owned()))
     }
 
     /// The messages `mids` as the files say that the harness, or its saved copy, keeps.
     async fn saved(&self, mids: Vec<String>) -> Result<HashMap<String, Value>, String> {
         let (runner, reference, session) = (self.runner, &self.history.reference, self.session);
+        if session.harness == CLAUDE_CODE {
+            return runner.session_file_rows(reference, mids).await;
+        }
         let reader = runner
             .store
             .read(reference, |tx| tx.content_reader())
             .map_err(|error| error.to_string())?;
-        if session.harness == CLAUDE_CODE {
-            return tokio::task::spawn_blocking(move || {
-                let mids: Vec<&str> = mids.iter().map(String::as_str).collect();
-                reader.transcript_rows(&mids, super::super::store::entries::MAX_ENTRY_BYTES)
-            })
-            .await
-            .map_err(|error| error.to_string())?;
-        }
         if session.harness == ANTIGRAVITY {
             return tokio::task::spawn_blocking(move || {
                 let mids: Vec<&str> = mids.iter().map(String::as_str).collect();

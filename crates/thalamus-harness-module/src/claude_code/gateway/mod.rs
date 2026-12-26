@@ -635,7 +635,7 @@ pub trait GatewaySessions: Send + Sync {
     }
 
     /// Whether the session can still be warmed: the runner holds it, it hasn't ended, and
-    /// it isn't frozen for a move.
+    /// it is neither frozen for a move nor gone from this computer.
     fn warmable(&self, _session_ref: &str) -> bool {
         false
     }
@@ -1904,21 +1904,21 @@ async fn serve(
     let limit_reported = limited.is_some();
     // Kept once the provider has answered it, as sent: a fork of the session may be based
     // on it, with the reply that comes back for it.
-    let kept = sending
-        .expect("the provider answered a registered send")
-        .keep(
-            kept::KeptRequest::new(
-                outbound.clone(),
-                &parts.headers,
-                path,
-                model,
-                sent_at_ms,
-                chosen.lease.account.clone(),
-            )
-            .with_generation(handed)
-            .with_catalog(held)
-            .with_upstream(&parts.headers, &chosen.lease.upstream),
-        );
+    let sending = sending.expect("the provider answered a registered send");
+    let answering = sending.answering();
+    let kept = sending.keep(
+        kept::KeptRequest::new(
+            outbound.clone(),
+            &parts.headers,
+            path,
+            model,
+            sent_at_ms,
+            chosen.lease.account.clone(),
+        )
+        .with_generation(handed)
+        .with_catalog(held)
+        .with_upstream(&parts.headers, &chosen.lease.upstream),
+    );
 
     let status = response.status();
     let attempt = limited.unwrap_or_else(|| {
@@ -2001,7 +2001,7 @@ async fn serve(
         response,
         request.offered,
         Some(attempt),
-        Some(kept),
+        Some((kept, answering)),
         model,
         started_at_ms,
     )
@@ -2208,7 +2208,7 @@ fn respond<B>(
     response: Response<B>,
     offered: std::collections::BTreeSet<String>,
     attempt: Option<Arc<payer::Attempt>>,
-    kept: Option<Arc<kept::KeptRequest>>,
+    kept: Option<(Arc<kept::KeptRequest>, crate::kept_requests::Answering)>,
     model: &str,
     started_at_ms: u64,
 ) -> Result<Response<GatewayBody>, Refusal>
@@ -2242,6 +2242,7 @@ where
     let (finished_model, completed_model) = (model.to_owned(), model.to_owned());
     // A finished answer to a kept request is the session's newest cache touch: warming
     // resends that request until the session's next one.
+    let (kept, answering) = kept.unzip();
     let (warm, warm_from) = (state.warm.clone(), kept.clone());
     let tee = stream::Tee::new(
         response.into_body(),
@@ -2251,6 +2252,7 @@ where
         payer::on_finish(
             attempt.clone(),
             Box::new(move |outcome| {
+                let _answering = answering;
                 if !outcome.complete {
                     sessions.model_step(
                         &session_ref,

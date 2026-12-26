@@ -95,7 +95,8 @@ Antigravity sessions declare less. Their ops are `role.describe`,
 `session.promote`, `session.stop_all`, `session.release`, `run.tool_calls`,
 `session.fork_prepare`, `session.fork_ask`, `session.fork_end`, `session.upload_begin`,
 `session.upload_append`, `session.upload_status`, `session.upload_commit`,
-`session.media_read`, `session.user_command` and `session.user_command_status`. Their
+`session.media_read`, `session.output_refs`, `session.output_ref_read`,
+`session.user_command` and `session.user_command_status`. Their
 capabilities are `tool_routes`, `plans`, `adopt`, `structured_output`,
 `submit_streamed_siblings`, `queue`, `steer`, `send_status`, `run_status`,
 `run_awaits`, `held_calls`, `run_ops`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`,
@@ -111,8 +112,10 @@ capabilities are `tool_routes`, `plans`, `adopt`, `structured_output`,
 `run_tool_calls`, `finish_reason`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`,
 `turn_directives`, `user_commands`, `tag_read`, `tag_read_history`,
 `admission_reports`, `retention`, `session_retention`, `fork_answer`, `attachments`,
-`media_refs`, `tool_media_refs`, `saved_output`, `reply_method`, `stopped_reply`,
-`serves`, `agent-data/v1` and `harness_move`. With `app_readers`, the modules a plan
+`media_only_send`, `media_refs`, `tool_media_refs`, `output_refs`, `saved_output`,
+`reply_method`, `stopped_reply`, `block_order`, `hooks_at_acceptance`, `hook_plan_id`,
+`hook_structured`, `pre_user_replace`, `ordered_hook_phases`, `serves`, `agent-data/v1` and
+`harness_move`. With `app_readers`, the modules a plan
 names in `readers` (Chat Views, say) may read the session's head, its raw and display pages, a
 run's status, result and tool calls, and its subscription; any other module is refused
 `scope_owner_mismatch`, and a reader may not send. The delivery modes are `tool_result`,
@@ -467,7 +470,11 @@ Reader samples: [`thalamus-tag-read-history-v1`](../crates/thalamus-harness-modu
   the plan, and again before creating the native session. A missing folder does not
   prevent attaching to an existing OpenCode 2 native session. Claude Code requires the
   folder to resolve when registering the session with the host. A folder refusal is
-  `invalid_params {field: "scope", problem: "workdir_missing"}`.
+  `invalid_params {field: "scope", problem: "workdir_missing", path}`, where `path` is the folder.
+  A message to a chat that this runner already has gets the same refusal, on every host, while
+  the chat's folder isn't there. Nothing of the message is kept, and it can be sent again once
+  the folder is back. A message that joins a running turn goes out, and a send that was
+  recorded before is answered from its record.
 - **A scope that ends** (`scope_end_wait`, every host). A scope can end and be registered
   again under a later epoch, and the daemon opens no route under the earlier one. The
   session and its live runs take the later epoch from any call of the owner. They also take
@@ -1221,12 +1228,12 @@ neither. On every harness:
 - **Its usage counts as before.** The provider bills what it wrote before the stop, so the
   run's and the session's usage, `run.status`, the `step.finished` event and the payer
   record all include the stopped step.
-- **Live readers** hear `run_finished` with `cancelled`, and no `message_finished` for the
-  reply. They may keep showing the words they had, and get no more of them. One that
-  attaches later gets none.
+- **Live readers** hear `display_reset`, then `run_finished` with `cancelled`, and no
+  `message_finished` for the reply. A reader that shows the part it had seen keeps
+  what the reset withdrew until the run's next event. One that attaches later gets none.
 
-`crates/thalamus-harness-module/test-vectors/thalamus-stopped-reply-v1/` holds one recorded
-stopped answer each for OpenCode 2, Pi and Antigravity.
+`crates/thalamus-harness-module/test-vectors/thalamus-stopped-reply-v2/` holds recorded
+stopped answers for all four harnesses.
 
 A reply stays an ordinary message, stored whole, when it ended by itself in the moment of
 the stop, or when one of its calls was already handed to a tool: the model has to know what

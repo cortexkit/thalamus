@@ -450,7 +450,7 @@ impl SessionRig {
     async fn open(&self, generation: &Generation, token: &str, id: &str) -> (u16, Value) {
         self.exchange(generation, id, PI_OPEN, json!({
             "launch":token, "session_file":generation.request.paths.session_file, "cwd":generation.working_dir,
-            "pi_version":crate::pi_head::open::SUPPORTED_PI_VERSIONS[0], "outbox":1,
+            "pi_version":crate::harness_versions::OLDEST_PI, "outbox":1,
             "model":{"provider":"mock", "id":"stand-in", "context_window":10000,"max_output_tokens":1000},
         })).await
     }

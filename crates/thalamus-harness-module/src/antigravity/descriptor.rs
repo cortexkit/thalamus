@@ -397,6 +397,47 @@ impl Decoder {
         Some((attribute.number, attribute.message.as_deref()))
     }
 
+    /// The message `bytes` of type `kind` without the members that `paths` name. A path goes
+    /// down by dots, as in `chat_model.tools`. Everything else keeps its order and its bytes.
+    /// `None` when the executable doesn't describe `kind`, or `bytes` isn't a message.
+    pub(super) fn without(&self, kind: &str, mut bytes: &[u8], paths: &[&str]) -> Option<Vec<u8>> {
+        let definition = self.0.get(kind)?;
+        let mut kept = Vec::new();
+        while !bytes.is_empty() {
+            let from = bytes;
+            let (number, _, value) = next(&mut bytes)?;
+            let whole = &from[..from.len() - bytes.len()];
+            let mut left_out = false;
+            let mut below = Vec::new();
+            let mut child = None;
+            for path in paths {
+                let (name, rest) = match path.split_once('.') {
+                    Some((name, rest)) => (name, Some(rest)),
+                    None => (*path, None),
+                };
+                let Some(attribute) = definition.get(name).filter(|a| a.number == number) else {
+                    continue;
+                };
+                match rest {
+                    Some(rest) => below.push(rest),
+                    None => left_out = true,
+                }
+                child = attribute.message.as_deref();
+            }
+            match (child, value) {
+                _ if left_out => (),
+                (Some(child), Field::Bytes(inner)) if !below.is_empty() => {
+                    let inner = self.without(child, inner, &below)?;
+                    super::steps::key(&mut kept, number, 2);
+                    super::steps::varint(&mut kept, inner.len() as u64);
+                    kept.extend(inner);
+                }
+                _ => kept.extend_from_slice(whole),
+            }
+        }
+        Some(kept)
+    }
+
     /// Whether the executable describes the message `kind`.
     pub(super) fn describes(&self, kind: &str) -> bool {
         self.0.contains_key(kind)

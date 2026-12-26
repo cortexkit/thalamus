@@ -816,6 +816,8 @@ impl Runner {
                 // session can run again. Only what the lost host had taken is cut off.
                 let sends: Vec<SendRecord> = tx.sends()?;
                 let runs: Vec<RunRecord> = tx.runs()?;
+                let by_id: std::collections::HashMap<&str, &RunRecord> =
+                    runs.iter().map(|run| (run.run_id.as_str(), run)).collect();
                 let mut queued = std::collections::BTreeSet::new();
                 for send in &sends {
                     let unhanded = match tx.delivery_receipt(&send.delivery_id)? {
@@ -824,9 +826,8 @@ impl Runner {
                             receipt.state == thalamus_harness::ledger::ReceiptState::Accepted
                         }
                     };
-                    let not_started = runs
-                        .iter()
-                        .find(|run| run.run_id == send.run_id)
+                    let not_started = by_id
+                        .get(send.run_id.as_str())
                         .map_or(send.ordered.is_some(), |run| {
                             run.send_id == send.send_id && run.state == "pending"
                         });

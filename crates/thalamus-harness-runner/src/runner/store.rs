@@ -1701,6 +1701,13 @@ impl Tx<'_> {
             )
             .optional()
     }
+    /// The session's history lines whose lifetimes ended.
+    pub fn tombstoned_lineages(&self) -> rusqlite::Result<std::collections::BTreeSet<String>> {
+        self.tx
+            .prepare_cached("SELECT lineage FROM harness_runner_tombstone WHERE session_ref=?1")?
+            .query_map([self.session_ref], |row| row.get(0))?
+            .collect()
+    }
     /// Whether `lineage`'s tombstone already records the host's copy as deleted.
     pub fn tombstone_host_deleted(&self, lineage: &str) -> rusqlite::Result<bool> {
         Ok(self
@@ -2091,7 +2098,9 @@ impl Store {
         }
     }
 
-    pub(super) fn write_harness_release<T>(
+    /// [`Self::write`] on a session that may be frozen or have moved away. The fences still
+    /// refuse a change of what moves with it ([`crate::agent_data::fences`]).
+    pub(super) fn write_past_gate<T>(
         &self,
         session_ref: &str,
         f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
@@ -2102,7 +2111,7 @@ impl Store {
     fn transact<T, U>(
         &self,
         session_ref: &str,
-        harness_release: bool,
+        past_gate: bool,
         f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
         after_commit: impl FnOnce(T) -> U,
     ) -> Result<U, Error> {
@@ -2136,7 +2145,7 @@ impl Store {
                 super::tests_window_writer_cost::start_callback(timing.caller.file());
                 // Prepare takes the same writer. Check after it is acquired so a queued
                 // write cannot use an admission check made before the freeze committed.
-                let admission = if harness_release {
+                let admission = if past_gate {
                     Ok(())
                 } else {
                     self.cuts.gate.check(session_ref)

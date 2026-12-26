@@ -577,6 +577,8 @@ fn fixture_with_clock(
         clock,
     )
     .unwrap();
+    // The Pis that these tests attach name folders that aren't there.
+    runner.look_for_folders(|_| false);
     let source = source();
     let health = Arc::new(crate::health::Health::default());
     let endpoint = Endpoint::new(
@@ -803,7 +805,7 @@ pub(crate) fn attached_to(endpoint: &Endpoint, session: &str) -> bool {
 }
 fn payload(session: &str) -> Value {
     json!({"protocol_version":4,"request_id":uuid::Uuid::new_v4(),"session_id":session,
-        "session_file":TEST_SESSION_FILE,"cwd":crate::tests::absolute_path("/project"),"pi_version":super::SUPPORTED_PI_VERSIONS[0],
+        "session_file":TEST_SESSION_FILE,"cwd":crate::tests::absolute_path("/project"),"pi_version":crate::harness_versions::OLDEST_PI,
         "launch":TEST_LAUNCH,
         "model":{"provider":"test","id":"pi-model","context_window":1000,"max_output_tokens":200}})
 }
@@ -4031,6 +4033,74 @@ async fn a_pi_runs_tool_calls_are_listed_from_its_replies_and_results() {
         whole
     );
     assert_eq!(list(restarted.runner.clone(), rest).await, second);
+}
+
+/// Pi's extension leaves out the arguments of a call that is too large for one of its events.
+/// Nothing is told of that call until the reply that holds it is stored, and then its start
+/// has the whole arguments, ahead of its finish. A later call of the reply waits too, or its
+/// place among the calls would change.
+#[tokio::test]
+async fn a_pi_call_too_large_for_an_event_starts_once_its_reply_is_stored() {
+    use crate::bridge::shim_v4::{EventBatch, WindowIngest};
+    let f = fixture();
+    let handed = handed_send(&f).await;
+    let runner = f.endpoint.runner.clone();
+    let key = &handed.key;
+    store_entries(&f, key, &[pi_user("entry-user", 10, "hello")]).await;
+    runner
+        .record_call_dispatch(key, "pi-one/entry-a/call_1", "aft", "pin-1")
+        .unwrap();
+    let mut follow = runner
+        .subscribe(&handed.core, &json!({"from": "live"}))
+        .await
+        .unwrap_or_else(|refusal| panic!("session.subscribe refused: {refusal:?}"));
+    let mut told = || {
+        let frames = runner.poll(&mut follow).unwrap();
+        let events = frames.into_iter().map(|frame| frame["event"].clone());
+        events
+            .filter(|event| event["tool_call_id"].is_string() || event["type"] == "display_gap")
+            .collect::<Vec<_>>()
+    };
+    let event = |event: Value| EventBatch {
+        batch: vec![json!({"kind": "control", "event": event})],
+        gap: false,
+    };
+    let start = json!({"type": "tool_started", "mid": "entry-a", "tool_call_id": "call_1",
+        "name": "bash", "arguments": "", "arguments_truncated": true});
+    let finish = json!({"type": "tool_finished", "mid": "entry-a", "tool_call_id": "call_1",
+        "outcome": "ok", "output_bytes": 3});
+    let next = json!({"type": "tool_started", "mid": "entry-a", "tool_call_id": "call_2",
+        "name": "bash", "arguments": "{}", "arguments_truncated": false});
+    for sent in [start, next, finish] {
+        runner.events(key, event(sent)).await.unwrap();
+    }
+    assert_eq!(told(), Vec::<Value>::new());
+    let run = json!({"run_id": handed.run});
+    let calls = call_as(&runner, &handed.core, "run.tool_calls", run)
+        .await
+        .unwrap_or_else(|refusal| panic!("run.tool_calls refused: {refusal:?}"));
+    assert!(calls.to_string().find("\"args\":\"\"").is_none(), "{calls}");
+
+    let reply = json!([
+        pi_call("call_1", "a very long one"),
+        pi_call("call_2", "ls")
+    ]);
+    store_entries(&f, key, &[pi_step("entry-a", 20, "toolUse", reply)]).await;
+    let told = told();
+    let kinds = told
+        .iter()
+        .map(|event| (&event["type"], &event["tool_call_id"]));
+    let expected = [
+        (&json!("tool_started"), &json!("call_1")),
+        (&json!("tool_started"), &json!("call_2")),
+        (&json!("tool_finished"), &json!("call_1")),
+    ];
+    assert_eq!(kinds.collect::<Vec<_>>(), expected, "{told:?}");
+    assert_eq!(
+        told[0]["arguments"], r#"{"command":"a very long one"}"#,
+        "{told:?}"
+    );
+    assert_eq!(told[0]["arguments_truncated"], false, "{told:?}");
 }
 
 /// The batch that brings core's delivery's entry lands the delivery before the runner
@@ -9424,24 +9494,6 @@ async fn batches_before_setup_send_no_notice() {
     assert_eq!(mc.calls_to("compaction.setup").len(), 1);
 }
 
-/// The module and the extension were tested on the same Pi versions. Which others attach is
-/// one rule on both sides (`harness_versions::pi_refusal`).
-#[test]
-fn the_module_and_the_extension_name_the_same_tested_pi_versions() {
-    let source = include_str!("../../../../../pi-extension/thalamus/head/bootstrap.ts");
-    let line = source
-        .lines()
-        .find(|line| line.contains("const SUPPORTED_VERSIONS = new Set(["))
-        .expect("the extension's version list");
-    let listed: Vec<&str> = line
-        .split('"')
-        .enumerate()
-        .filter(|(index, _)| index % 2 == 1)
-        .map(|(_, version)| version)
-        .collect();
-    assert_eq!(listed, super::SUPPORTED_PI_VERSIONS);
-}
-
 #[test]
 fn the_module_default_matches_the_extension_pi_pin() {
     let manifest: Value = serde_json::from_str(include_str!(
@@ -9450,7 +9502,6 @@ fn the_module_default_matches_the_extension_pi_pin() {
     .unwrap();
     let pin = &manifest["devDependencies"]["@earendil-works/pi-coding-agent"];
     assert_eq!(pin.as_str(), Some(super::DEFAULT_PI_VERSION));
-    assert!(super::SUPPORTED_PI_VERSIONS.contains(&super::DEFAULT_PI_VERSION));
 }
 
 /// A send may name its run's model, and Pi runs that model for the run. The run's steps

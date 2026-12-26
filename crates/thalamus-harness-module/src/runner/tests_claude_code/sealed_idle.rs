@@ -143,6 +143,20 @@ async fn closed_chat(name: &str) -> Rig {
         through: cut.clone(),
     };
     let view = View::seal(1, vec![Edit::new(1, summary), Edit::new(1, through)]);
+    let applied = rig
+        .runner
+        .compaction_serve(&provider(&rig), "session.apply_view", json!({"view": view}))
+        .await
+        .unwrap();
+    assert_eq!(applied["answer"], "accepted", "{applied}");
+    step(2_001_000).await.unwrap();
+    assert_eq!(rig.runner.compaction_cut(&reference).unwrap(), Some(cut));
+    rig.runner.fill_numbers_now(&reference).await;
+    rig
+}
+
+/// Magic Context's route on the chat.
+fn provider(rig: &Rig) -> crate::runner::Binding {
     let mut provider = rig.binding.clone();
     provider.role_versions = Some(BTreeMap::from([(
         "compaction-runner".to_owned(),
@@ -151,16 +165,20 @@ async fn closed_chat(name: &str) -> Rig {
     provider.principal = Some(Principal::Reserved {
         module_id: "magic-context".into(),
     });
-    let applied = rig
+    provider
+}
+
+/// One of the chat's messages, as the runner itself reads it.
+async fn entry(rig: &Rig) -> Value {
+    let select = json!({"by": "mids", "mids": [mid("look", 1)]});
+    let asked = json!({"select": select, "detail": "full"});
+    let answer = rig
         .runner
-        .compaction_serve(&provider, "session.apply_view", json!({"view": view}))
+        .compaction_serve(&provider(rig), "session.entries", asked)
         .await
         .unwrap();
-    assert_eq!(applied["answer"], "accepted", "{applied}");
-    step(2_001_000).await.unwrap();
-    assert_eq!(rig.runner.compaction_cut(&reference).unwrap(), Some(cut));
-    rig.runner.fill_numbers_now(&reference).await;
-    rig
+    assert_eq!(answer["entries"].as_array().unwrap().len(), 1, "{answer}");
+    answer["entries"].clone()
 }
 
 /// What the host answers for one of the chat's messages.
@@ -195,6 +213,7 @@ async fn sealed(rig: &Rig) -> Vec<ClosedMessage> {
 async fn a_chat_without_its_program_is_sealed_as_one_with_it() {
     let running = closed_chat("sealed-idle").await;
     assert_eq!(asked(&running).await.unwrap().len(), 1);
+    let expected_entry = entry(&running).await;
     let expected = sealed(&running).await;
     assert_eq!(expected.len() as u64, BORDER);
     let text = format!("{expected:?}");
@@ -207,6 +226,8 @@ async fn a_chat_without_its_program_is_sealed_as_one_with_it() {
     attach_to_runner(&idle.runner, &idle._f.store, &Arc::new(Mc::default()));
     let answer = asked(&idle).await;
     assert!(matches!(answer, Err(ReadError::SessionGone)), "{answer:?}");
+    // What an answer refers to is looked up in the same way, also before a move.
+    assert_eq!(entry(&idle).await, expected_entry);
     assert_eq!(sealed(&idle).await, expected);
 }
 

@@ -65,6 +65,35 @@ function limited(registry: ModelRegistry) {
   return [...ids].filter((id) => registry.getProvider(id)?.refreshModelsAuth === "configured");
 }
 
+// What hears the notices of one `ui`. It is kept on `ui` itself: an updated extension starts
+// before the old one ends, and each has its own copy of this file. With one wrapper for both,
+// no update leaves another one behind.
+type Notices = {
+  notify: ExtensionContext["ui"]["notify"];
+  heard: Set<(text: string) => void>;
+  // Gives `ui` its own `notify` back once nobody hears any more.
+  leave(): void;
+};
+const NOTICES = Symbol.for("cortexkit.thalamus.notices/v1");
+
+function noticesOf(ui: ExtensionContext["ui"]): Notices {
+  const holder = ui as typeof ui & { [NOTICES]?: Notices };
+  const kept = holder[NOTICES];
+  if (kept) return kept;
+  const notify = ui.notify;
+  const heard: Notices["heard"] = new Set();
+  const passOn: typeof notify = (text, kind) => {
+    notify.call(ui, text, kind);
+    for (const hear of [...heard]) hear(text);
+  };
+  ui.notify = passOn;
+  return holder[NOTICES] = { notify, heard, leave() {
+    if (heard.size > 0 || ui.notify !== passOn) return;
+    ui.notify = notify;
+    delete holder[NOTICES];
+  } };
+}
+
 const offered = (registry: ModelRegistry) =>
   registry.getAvailable().map((model) => JSON.stringify([model.provider, model.id])).sort().join("\n");
 
@@ -96,17 +125,16 @@ export function keepModelsFresh(ctx: Pick<ExtensionContext, "ui"> & { modelRegis
 
   // claustrum-auth says to Pi's RPC pipe when its models are complete, and nowhere else. Pi
   // gives every extension the same `ui`, so its notices are heard by passing them on.
-  const notify = ui.notify;
-  const passOn: typeof notify = (text, kind) => {
-    notify.call(ui, text, kind);
-    if (stopped.signal.aborted) return;
+  const notices = noticesOf(ui);
+  const { notify } = notices;
+  const hear = (text: string) => {
     if (text === MODELS_PENDING) pending = true;
     if (text !== MODELS_READY) return;
     pending = false;
     known = offered(registry);
     settle();
   };
-  ui.notify = passOn;
+  notices.heard.add(hear);
 
   async function run() {
     if (!await attached || stopped.signal.aborted) return;
@@ -140,6 +168,7 @@ export function keepModelsFresh(ctx: Pick<ExtensionContext, "ui"> & { modelRegis
   return () => {
     stopped.abort();
     settle();
-    if (ui.notify === passOn) ui.notify = notify;
+    notices.heard.delete(hear);
+    notices.leave();
   };
 }

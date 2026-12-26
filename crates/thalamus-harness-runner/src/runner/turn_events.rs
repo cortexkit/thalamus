@@ -42,7 +42,7 @@ fn notices_with_references(
     // holds. A worker session the runner created from a send has a host id of its own
     // that no reader is ever told, so a reference over that id couldn't be matched.
     let Some(binding) = SessionBinding::new(
-        crate::runner_module(&session.harness),
+        crate::MODULE_ID,
         host.host.harness,
         &session.session,
         scope(session),
@@ -97,6 +97,7 @@ fn notices_with_references(
                     session.launch.agent.clone(),
                     session.launch.scope.clone(),
                 )
+                .of_run(run_id)
             })
         })
         .collect()
@@ -116,6 +117,42 @@ pub fn notices_without_run_records(
 /// Positions reserved for one transaction's events in a notice's sequence: a write
 /// queues a handful of events, far fewer than this.
 const EVENTS_PER_WRITE: u64 = 4096;
+
+/// The run whose start or end the turn event `body` tells, from the session's event log. For a
+/// notice that was stored and is read back, because its row names no run.
+pub(crate) fn run_of(
+    conn: &rusqlite::Connection,
+    session_ref: &str,
+    body: &str,
+) -> rusqlite::Result<Option<String>> {
+    let Ok(body) = serde_json::from_str::<Value>(body) else {
+        return Ok(None);
+    };
+    let (Some(seq), Some(turn_id), Ok(session)) = (
+        body["seq"].as_u64(),
+        body["turn_id"].as_str(),
+        contract::SessionRef::try_from(session_ref),
+    ) else {
+        return Ok(None);
+    };
+    // Any event of that write can name the run. Its own place isn't the one that `seq` gives
+    // when the write added others, such as the end of a call that a stop cut off.
+    let mut events = conn.prepare_cached(
+        "SELECT json_extract(event,'$.run_id') FROM harness_runner_event WHERE session_ref=?1 AND wal_seq=?2",
+    )?;
+    let write = (seq / EVENTS_PER_WRITE) as i64;
+    let mut named = events.query_map(rusqlite::params![session_ref, write], |row| row.get(0))?;
+    named
+        .find_map(|run_id: rusqlite::Result<Option<String>>| match run_id {
+            Ok(Some(run_id)) => {
+                let token = contract::TurnToken::derive(&session, &run_id);
+                (token.as_str() == turn_id).then_some(Ok(run_id))
+            }
+            Ok(None) => None,
+            Err(error) => Some(Err(error)),
+        })
+        .transpose()
+}
 
 /// The session's scope as v1 names it: owner, reference and epoch. When v1 can't
 /// represent the session's scope (its owner isn't a module), the event is unscoped.
@@ -374,7 +411,7 @@ mod tests {
         let seqs: Vec<u64> = bodies.iter().map(|b| b["seq"].as_u64().unwrap()).collect();
         assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]), "{seqs:?}");
         assert!(notices[1]
-            .subject_for("acme", crate::runner_module("pi"))
+            .subject_for("acme", crate::MODULE_ID)
             .unwrap()
             .contains("thalamus-harness"));
         assert_eq!(notices[0].agent, pi.launch.agent);

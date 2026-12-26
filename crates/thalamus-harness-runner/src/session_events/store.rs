@@ -1,4 +1,4 @@
-use super::{not_visible, Get, Notice, Refusal, Viewer};
+use super::{not_visible, Get, Notice, Refusal, Viewer, TURN_EVENTS};
 use crate::sqlite_integer::{read_optional_u64, sql_i64};
 use crate::{management::SessionScope, Error};
 use cortexkit_bus_naming::may_fetch_event_body;
@@ -18,22 +18,9 @@ impl Bodies {
     }
     pub(super) fn prune(&self, now: u64) -> Result<(), Error> {
         self.0.with_conn_fenced(|conn| {
-            // A session frozen for a move refuses every delete of its rows (the move's SQL
-            // backstop triggers), and one refused row would abort the whole prune. Leave a
-            // frozen session's bodies until its move ends; they still count toward the bound.
-            let frozen = conn
-                .query_row(
-                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='runner_move_freeze'",
-                    [],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .map_or("", |()| {
-                    " AND session_ref NOT IN (SELECT session_ref FROM runner_move_freeze)"
-                });
             // Both bounds leave the publisher's only copy of unsent notices intact.
-            conn.execute(&format!("DELETE FROM harness_event_body WHERE published_at IS NOT NULL AND retained_at < ?1{frozen}"), [sql_i64(now.saturating_sub(MAX_AGE_MS))?])?;
-            conn.execute(&format!("DELETE FROM harness_event_body WHERE published_at IS NOT NULL{frozen} AND event_key IN (SELECT event_key FROM harness_event_body ORDER BY retained_at DESC,rowid DESC LIMIT -1 OFFSET ?1)"), [sql_i64(MAX_BODIES)?])?;
+            conn.execute("DELETE FROM harness_event_body WHERE published_at IS NOT NULL AND retained_at < ?1", [sql_i64(now.saturating_sub(MAX_AGE_MS))?])?;
+            conn.execute("DELETE FROM harness_event_body WHERE published_at IS NOT NULL AND event_key IN (SELECT event_key FROM harness_event_body ORDER BY retained_at DESC,rowid DESC LIMIT -1 OFFSET ?1)", [sql_i64(MAX_BODIES)?])?;
             Ok(())
         })?;
         Ok(())
@@ -55,9 +42,15 @@ impl Bodies {
     }
     pub fn save(&self, notice: &Notice, now: u64) -> Result<Notice, Error> {
         self.insert(notice, now)?;
-        self.load(&notice.event_key, 0)?
-            .map(|(notice, _)| notice)
-            .ok_or_else(|| "body_not_retained".into())
+        let (mut stored, _) = self
+            .load(&notice.event_key, 0)?
+            .ok_or("body_not_retained")?;
+        // The event log, which a stored body's run is read from, can be erased meanwhile. After
+        // that a key can come again, so only the same event names the run.
+        if notice.run_id.is_some() && notice.digest == stored.digest {
+            stored.run_id.clone_from(&notice.run_id);
+        }
+        Ok(stored)
     }
     /// Remove an unpublished body that will never be published (a step hint older than
     /// one already sent), so a later read of the unpublished bodies doesn't queue it again.
@@ -75,6 +68,12 @@ impl Bodies {
         let row = self.0.with_read(|conn| conn.query_row("SELECT event_name,body,digest,session_ref,agent,scope,published_at FROM harness_event_body WHERE event_key=?1 AND retained_at>=?2", params![key, sql_i64(retained_since)?], |r| Ok((
             r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?, read_optional_u64(r, 6)?
         ))).optional())?;
+        let run_id = match &row {
+            Some((name, body, _, session_ref, ..)) if TURN_EVENTS.contains(&name.as_str()) => self
+                .0
+                .with_read(|conn| crate::runner::turn_events::run_of(conn, session_ref, body))?,
+            _ => None,
+        };
         row.map(
             |(event_name, body, digest, session_ref, agent, scope, published_at)| {
                 Ok((
@@ -86,6 +85,7 @@ impl Bodies {
                         session_ref,
                         agent,
                         scope: scope.map(|s| serde_json::from_str(&s)).transpose()?,
+                        run_id,
                     },
                     published_at,
                 ))

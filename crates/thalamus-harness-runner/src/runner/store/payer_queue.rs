@@ -939,7 +939,8 @@ impl Tx<'_> {
     /// When the oldest run of this session that hasn't ended began, if one is under way.
     fn payer_run_under_way_since(&self) -> rusqlite::Result<Option<u64>> {
         let since: Option<i64> = self.tx.query_row(
-            "SELECT MIN(json_extract(summary,'$.started_at')) FROM harness_runner_run
+            "SELECT MIN(json_extract(summary,'$.started_at'))
+             FROM harness_runner_run INDEXED BY harness_runner_live_run
              WHERE session_ref=?1 AND json_extract(summary,'$.state') IN ('active','pending')",
             [self.session_ref],
             |r| r.get(0),
@@ -951,12 +952,14 @@ impl Tx<'_> {
     /// those with a report or a waiting row older than `cutoff`, and those that are done
     /// or no longer recorded. A report whose run is still under way is not due for its
     /// age ([`Tx::payer_flush`]), so a session waiting only on such reports costs no
-    /// write at each round.
+    /// write at each round. Every report wakes a round, and an old chat has thousands of runs,
+    /// so only the runs that go on are looked at.
     pub fn payer_due(&self, cutoff: u64) -> rusqlite::Result<Vec<String>> {
-        let mut query = self.tx.prepare(
+        let mut query = self.tx.prepare_cached(
             "SELECT DISTINCT q.session_ref FROM (
                 SELECT p.session_ref, p.received_at_ms AS at, EXISTS(
-                    SELECT 1 FROM harness_runner_run r WHERE r.session_ref=p.session_ref
+                    SELECT 1 FROM harness_runner_run r INDEXED BY harness_runner_live_run
+                    WHERE r.session_ref=p.session_ref
                       AND json_extract(r.summary,'$.state') IN ('active','pending')
                       AND json_extract(r.summary,'$.started_at')<=p.received_at_ms) AS row_may_come
                 FROM harness_runner_payer_report p
@@ -1098,6 +1101,21 @@ impl Runner {
             .clone()
     }
 
+    /// Queue the payer row of a request that the module itself sent and read the answer of. It
+    /// waits in the runner store until the payer store has it.
+    pub fn queue_payer_row(&self, row: &Row) {
+        if self.payer().is_none() {
+            return;
+        }
+        if let Err(error) = self
+            .store
+            .write("", |tx| tx.payer_out(std::slice::from_ref(row)))
+        {
+            tracing::warn!(target: "payer", session = %row.session, attempt_id = %row.attempt_id, %error,
+                "a payer row could not be queued; its request goes without one");
+        }
+    }
+
     /// Take a routing report of `session_ref` that is a billing report, and say whether it
     /// was one. A billing report is never handed on to routing, whatever becomes of it.
     pub fn take_billing_report(&self, session_ref: &str, report: &Value) -> bool {
@@ -1138,9 +1156,10 @@ impl Runner {
             return true;
         };
         let now = payer.now();
+        // A request of a chat that is moving, or has moved since, was still made here.
         if let Err(error) = self
             .store
-            .write(session_ref, |tx| tx.take_billing(&report, now, gateway_run))
+            .write_past_gate(session_ref, |tx| tx.take_billing(&report, now, gateway_run))
         {
             tracing::warn!(target: "payer", session = %session_ref, %error,
                 "a billing report could not be queued; its request goes without a payer row");
@@ -1159,17 +1178,29 @@ impl Runner {
             payer.observe_fork(&fork);
         }
         let cutoff = payer.now().saturating_sub(crate::payer::WAIT_MS);
-        for session_ref in self.store.read("", |tx| tx.payer_due(cutoff))? {
-            self.store.write(&session_ref, |tx| {
-                let cutoff = (!tx.payer_session_done()?).then_some(cutoff);
-                tx.payer_flush(cutoff)
-            })?;
-        }
+        self.store.payer_settle_due(cutoff)?;
         self.store.payer_drain(payer)
     }
 }
 
 impl Store {
+    /// Decide the requests of every session that wait for a step no longer to be expected
+    /// ([`Tx::payer_due`]). This computer made them, so it bills them although the session has
+    /// moved away since. A session that can't be written doesn't hold up the others.
+    pub fn payer_settle_due(&self, cutoff: u64) -> Result<(), Error> {
+        for session_ref in self.read("", |tx| tx.payer_due(cutoff))? {
+            let settled = self.write_past_gate(&session_ref, |tx| {
+                let cutoff = (!tx.payer_session_done()?).then_some(cutoff);
+                tx.payer_flush(cutoff)
+            });
+            if let Err(error) = settled {
+                tracing::warn!(target: "payer", session = %session_ref, %error,
+                    "a session's waiting requests can't be billed yet");
+            }
+        }
+        Ok(())
+    }
+
     /// Write the outbox to the payer store in batches, oldest first, deleting each batch
     /// once the payer store has it. Returns how many rows were new there.
     pub fn payer_drain(&self, payer: &Payer) -> Result<usize, Error> {

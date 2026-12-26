@@ -646,6 +646,36 @@ async fn session_retention_restore_replay_never_removes_a_later_lineage_but_lega
     assert_eq!(retained_names(&db).len(), 3);
 }
 
+/// A chat's history can move to a new line, by a restore or an undo. When the chat is released
+/// after that, a backup from before still has it on the earlier line.
+#[tokio::test]
+async fn a_removal_takes_the_chat_out_of_a_copy_that_has_it_on_an_earlier_line() {
+    let rig = session_retention_restore_fixture().await;
+    let descriptor = serde_json::from_value(retention_ack(&rig.live).storage.unwrap()).unwrap();
+    let db = crate::removals::open(&descriptor).unwrap();
+    let read = "SELECT session_ref, json_extract(record,'$.lineage') FROM harness_runner_session";
+    let chats = db
+        .with_read(|conn| {
+            conn.prepare(read)?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<Vec<(String, String)>, _>>()
+        })
+        .unwrap();
+    let count = retained_names(&db).len();
+    let (reference, lineage) = &chats[0];
+    let generation = lineage.strip_prefix("lin_g").unwrap();
+    let generation: u64 = generation.split('_').next().unwrap().parse().unwrap();
+    let release = |generation| {
+        let line = crate::runner::lineage::lineage_id(reference, generation);
+        let ids = crate::runner::retention::removal_ids(reference, &line, 123, "policy_released");
+        db.with_conn_fenced(|tx| crate::runner::replay_removal(tx, &ids, 123))
+            .unwrap();
+        retained_names(&db).len()
+    };
+    assert_eq!(release(generation - 1), count, "a later chat was removed");
+    assert_eq!(release(generation + 1), count - 1);
+}
+
 #[tokio::test]
 async fn session_retention_replays_and_erases_the_incoming_copy_before_placing_it() {
     let rig = session_retention_restore_fixture().await;

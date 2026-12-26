@@ -18,6 +18,7 @@ use crate::agent_streams::journal::{
 use crate::agent_streams::sources::{Program, Source};
 use crate::neutral::antigravity::StepNames;
 use serde_json::{json, Map, Value};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -27,6 +28,22 @@ const PAYLOAD: &str = "step_payload";
 /// Where the agent puts what is too long for a step, below its home.
 const BRAIN: &str = ".gemini/antigravity-cli/brain";
 const STEP_FOLDERS: &str = ".system_generated/steps";
+
+/// The table with one row for each model request.
+const REQUESTS: &str = "gen_metadata";
+const REQUEST: &str = ".exa.cortex_pb.CortexStepGeneratorMetadata";
+/// What only the newest row of [`REQUESTS`] holds: the request itself, whose messages are all
+/// in the steps, too. The agent takes these members out when it writes the next row, and it
+/// goes on from a chat without them. In a chat of a million tokens they are 5 MB.
+const ONLY_IN_THE_NEWEST: [&str; 7] = [
+    "planner_config",
+    "chat_model.system_prompt",
+    "chat_model.message_prompts",
+    "chat_model.message_metadata",
+    "chat_model.tools",
+    "chat_model.prompt_sections",
+    "chat_model.chat_start_metadata.context_window_metadata.token_breakdown",
+];
 
 const VERSION: &str = "version";
 const PROGRAM: &str = "program";
@@ -170,23 +187,52 @@ impl JournalRules for Rules {
         Ok(Stand::Finished)
     }
 
-    fn files(&self, row: &Row) -> Result<Vec<StepFile>, String> {
+    /// A release whose names for a request this build doesn't know has its rows sent whole.
+    fn shorten(&self, table: &str, row: &Row) -> Option<Row> {
+        let data = match row.get("data") {
+            Some(Column::Blob(data)) if table == REQUESTS => data,
+            _ => return None,
+        };
+        let short = self.decoder.without(REQUEST, data, &ONLY_IN_THE_NEWEST)?;
+        if short.len() == data.len() {
+            return None;
+        }
+        let columns = row.columns.iter().map(|(name, value)| {
+            let value = match name.as_str() {
+                "data" => Column::Blob(short.clone()),
+                _ => value.clone(),
+            };
+            (name.clone(), value)
+        });
+        Some(Row {
+            key: row.key.clone(),
+            columns: columns.collect(),
+        })
+    }
+
+    fn files(&self, row: &Row) -> io::Result<Vec<StepFile>> {
         let Some(Column::Blob(payload)) = row.get(PAYLOAD) else {
             return Ok(Vec::new());
         };
-        let step = self.decoder.step(payload)?;
+        let step = self
+            .decoder
+            .step(payload)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let Some(uri) = step.find_text("full_output_uri") else {
             return Ok(Vec::new());
         };
-        Ok(step_files(&self.folder, self.native, uri))
+        step_files(&self.folder, self.native, uri)
     }
 }
 
 /// The pictures that the agent put into the folder of one step. `uri` is the step's
 /// `full_output_uri`: `…/brain/<conversation>/.system_generated/steps/<n>/<file>`. Taken are
-/// the regular files `media_<k>.<type>` of exactly that folder; no link is followed, neither
-/// a file nor a folder on the way from the chat's own.
-fn step_files(folder: &Path, native: Uuid, uri: &str) -> Vec<StepFile> {
+/// the regular files `media_<k>.<type>` of exactly that folder. No link is followed, neither
+/// for a file nor for a folder between the chat's folder and the step's. A step folder that
+/// isn't there has no pictures. One that can't be read is an error, because a step that was
+/// sent without its pictures isn't looked at again.
+fn step_files(folder: &Path, native: Uuid, uri: &str) -> io::Result<Vec<StepFile>> {
+    let gone = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
     let beside = format!("/brain/{native}/{STEP_FOLDERS}/");
     let Some(step) = uri
         .rsplit_once(&beside)
@@ -194,7 +240,7 @@ fn step_files(folder: &Path, native: Uuid, uri: &str) -> Vec<StepFile> {
         .filter(|(step, file)| number(step) && !file.contains('/'))
         .map(|(step, _)| step)
     else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut at = folder.to_owned();
     let below = process::home(Path::new(""))
@@ -204,30 +250,38 @@ fn step_files(folder: &Path, native: Uuid, uri: &str) -> Vec<StepFile> {
         .join(step);
     for part in below.components() {
         at.push(part);
-        if !at.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
-            return Vec::new();
+        match at.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => {}
+            Err(error) if !gone(&error) => return Err(error),
+            _ => return Ok(Vec::new()),
         }
     }
-    let mut found: Vec<StepFile> = std::fs::read_dir(&at)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-        .filter_map(|entry| {
-            let name = entry.file_name().to_str()?.to_owned();
-            let kind = picture(&name)?;
-            Some(StepFile {
-                name: format!("steps/{step}/{name}"),
-                mime: match kind {
-                    "jpg" => "image/jpeg".into(),
-                    kind => format!("image/{kind}"),
-                },
-                path: entry.path(),
-            })
-        })
-        .collect();
+    let entries = match std::fs::read_dir(&at) {
+        Ok(entries) => entries,
+        Err(error) if gone(&error) => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some((name, kind)) = name.to_str().and_then(|name| Some((name, picture(name)?))) else {
+            continue;
+        };
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        found.push(StepFile {
+            name: format!("steps/{step}/{name}"),
+            mime: match kind {
+                "jpg" => "image/jpeg".into(),
+                kind => format!("image/{kind}"),
+            },
+            path: entry.path(),
+        });
+    }
     found.sort_by(|a, b| a.name.cmp(&b.name));
-    found
+    Ok(found)
 }
 
 fn number(text: &str) -> bool {

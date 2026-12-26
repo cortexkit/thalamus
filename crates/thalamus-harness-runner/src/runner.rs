@@ -171,6 +171,8 @@ pub mod test_senders_refresh;
 #[cfg(any(test, feature = "test-seams"))]
 pub mod tests;
 #[cfg(test)]
+mod tests_folder_gone;
+#[cfg(test)]
 mod tests_idle_heads;
 #[cfg(any(test, feature = "test-seams"))]
 pub mod tests_intake_cost;
@@ -185,7 +187,7 @@ pub mod tests_sweep_cost;
 #[cfg(test)]
 mod tests_sweep_sets;
 pub mod thinking;
-mod turn_events;
+pub(crate) mod turn_events;
 #[cfg(any(test, feature = "test-seams"))]
 pub use tests::fakes as test_fakes;
 /// Build the publisher's event bodies for comparison with the payer-runs-v1 rows.
@@ -2063,7 +2065,7 @@ impl Binding {
 }
 
 pub fn route_session_ref(harness: &str, session: &str) -> String {
-    crate::move_sessions::session_ref(crate::runner_module(harness), harness, session)
+    crate::move_sessions::session_ref(crate::MODULE_ID, harness, session)
 }
 
 /// The project root as the daemon spells it on every route bind (`cortexkit-paths`'s
@@ -2706,7 +2708,8 @@ pub struct Runner {
     command_tasks: user_commands::Tasks,
     /// What each running model can take as input, keyed by session, host session and
     /// model (see [`Runner::attachment_input`]).
-    model_inputs: Mutex<BTreeMap<String, cortexkit_role_llm_runner::read::HeadInput>>,
+    /// What a host said about a model's inputs, with the time until it is used.
+    model_inputs: Mutex<BTreeMap<String, (cortexkit_role_llm_runner::read::HeadInput, u64)>>,
     /// Unsupported operations already logged for each session, so a retrying caller
     /// leaves one useful warning rather than filling the log with the same refusal.
     unserved_ops: Mutex<std::collections::HashSet<(String, String)>>,
@@ -2828,6 +2831,7 @@ pub struct Runner {
     pub(crate) moves_sealed_parts: std::sync::atomic::AtomicBool,
     /// Held while the container of a sealed part is discarded.
     pub(crate) part_discards: tokio::sync::Mutex<()>,
+    folder_look: std::sync::RwLock<send::folder::FolderLook>,
     #[cfg(any(test, feature = "test-seams"))]
     pub part_stops: crate::agent_data::parts::stops::Stops,
     /// The provider reads refused because the store or the host couldn't be read, tried
@@ -3274,6 +3278,7 @@ impl Runner {
             closed_files: std::sync::OnceLock::new(),
             moves_sealed_parts: crate::agent_data::parts::MOVES_SEALED_PARTS.into(),
             part_discards: Default::default(),
+            folder_look: std::sync::RwLock::new(send::folder::not_there),
             #[cfg(any(test, feature = "test-seams"))]
             part_stops: Default::default(),
             read_retries: Default::default(),

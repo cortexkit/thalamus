@@ -50,6 +50,10 @@ pub(super) struct Plan {
     /// The undo folder whose files these are, for a way back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub takes_back: Option<String>,
+    /// The id of the store whose sidecar, removals journal and payer store stayed where they
+    /// are, when they did: the exchange was between two states of that store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_for: Option<String>,
 }
 
 impl Plan {
@@ -77,7 +81,13 @@ impl Plan {
             ),
             placed: owned(placed),
             takes_back,
+            kept_for: None,
         }
+    }
+
+    /// Whether some files of the store stayed where they were.
+    pub fn keeps_some(&self) -> bool {
+        exchangeable().any(|name| !self.names.iter().any(|exchanged| exchanged == name))
     }
 
     fn source(&self, undo: &Path) -> PathBuf {

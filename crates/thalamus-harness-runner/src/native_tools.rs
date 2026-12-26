@@ -569,7 +569,6 @@ pub(crate) fn tool_bind(
 /// route opens under that session's scope, which carries its folder.
 pub struct SubcProvider {
     connection_file: PathBuf,
-    catalog: subc_route::CatalogCache,
     upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
 }
 impl SubcProvider {
@@ -579,7 +578,6 @@ impl SubcProvider {
     ) -> Arc<Self> {
         Arc::new(Self {
             connection_file,
-            catalog: Default::default(),
             upgrade,
         })
     }
@@ -618,17 +616,20 @@ impl SubcProvider {
         result
     }
 
-    pub(crate) async fn catalog(&self) -> Result<Value, Outcome> {
+    /// The daemon's list of modules, from the copy that the whole module keeps.
+    pub async fn catalog(&self) -> Result<Value, Outcome> {
         if !self.upgrade.ready().await {
             return Err(Outcome::unavailable());
         }
         let generation = self.upgrade.generation();
         let result = self
+            .upgrade
             .catalog
             .read_generation(&self.connection_file, generation)
             .await;
         if result.is_err() && self.upgrade.cut_off(generation) && self.upgrade.ready().await {
             return self
+                .upgrade
                 .catalog
                 .read_generation(&self.connection_file, self.upgrade.generation())
                 .await;
@@ -737,13 +738,15 @@ impl Provider for SubcProvider {
     }
     fn tool_provider_listed(&self, module_id: &str) -> Option<bool> {
         let generation = self.upgrade.generation();
-        let listed = self.catalog.tool_provider_listed(generation, module_id)?;
+        let catalog = &self.upgrade.catalog;
+        let listed = catalog.tool_provider_listed(generation, module_id)?;
         (!self.upgrade.cut_off(generation)).then_some(listed)
     }
 
     fn late_results_declaration(&self, module_id: &str) -> Option<Arc<LateResultsDeclaration>> {
         let generation = self.upgrade.generation();
         let declaration = self
+            .upgrade
             .catalog
             .late_results_declaration(generation, module_id)?;
         (!self.upgrade.cut_off(generation)).then_some(declaration)

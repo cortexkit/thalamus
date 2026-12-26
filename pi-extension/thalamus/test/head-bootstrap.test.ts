@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import thalamus from "../index.ts";
 import manifest from "../package.json" with { type: "json" };
-import { readPiVersion, registerHead, SUPPORTED_VERSIONS, takeLaunchToken, versionRefusal } from "../head/bootstrap.ts";
+import { readPiVersion, registerHead, takeLaunchToken, versionRefusal } from "../head/bootstrap.ts";
 import type { HeadOptions } from "../head/bootstrap.ts";
 import type { HeadConnection } from "../head/connect.ts";
 import type { ExtensionAPI } from "../host.ts";
@@ -15,6 +15,7 @@ import { fakePi, TOKEN } from "./helpers.ts";
 import { fakePi as multiPi } from "./fake-pi.ts";
 import { fake } from "./fakes.ts";
 import type { Observed } from "./fakes.ts";
+import { TESTED_VERSIONS } from "./pi-versions.ts";
 
 // A notice the extension showed, and a hook handler it registered.
 type Notice = { message: string; level: unknown };
@@ -22,7 +23,6 @@ type Hook = (event: unknown, ctx: unknown) => unknown;
 
 const safe = () => ({ compaction: { enabled: false }, cacheWarming: "off" });
 const testPiVersion = manifest.devDependencies["@earendil-works/pi-coding-agent"];
-const defaultPiVersion = "1.12.0";
 // A launch token as the Pi heads module makes one.
 const LAUNCH = "ab".repeat(32);
 const HOLDER = { link: { origin: "http://127.0.0.1:4555", token: randomBytes(32).toString("hex") } };
@@ -122,9 +122,9 @@ async function refused(f: ReturnType<typeof fixture>, reason: RegExp) {
 }
 
 test("supported_versions_attach_with_project_metadata_and_the_launch_token_without_persona", async () => {
-  assert.deepEqual(SUPPORTED_VERSIONS, new Set(["1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.0", "1.9.1", "1.10.0", "1.11.0", defaultPiVersion]));
+  assert.ok(TESTED_VERSIONS.includes(testPiVersion), testPiVersion);
   // A newer 1.x that nobody has tested yet attaches like the newest tested one.
-  for (const version of [...SUPPORTED_VERSIONS, "1.6.2", "1.12.1", "1.99.3"]) {
+  for (const version of [...TESTED_VERSIONS, "1.6.2", "1.12.1", "1.99.3"]) {
     const f = fixture({ version });
     await Promise.all([f.start(), f.start()]);
     assert.deepEqual(f.opens, [{ session_id: "head-session", session_file: "/project/head-session.jsonl", cwd: "/project",

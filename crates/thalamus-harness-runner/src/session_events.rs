@@ -30,8 +30,11 @@ pub const EVENT_SUMMARIES: [&str; 4] = [
     "The program behind a chat, such as OpenCode, ends",
 ];
 /// The events also sent as live hints (`ck.{acct}.live.{module}.{event}.v1`).
-pub(crate) const TURN_EVENTS: [&str; 2] = ["turn_started", "turn_ended"];
+pub const TURN_EVENTS: [&str; 2] = ["turn_started", "turn_ended"];
 pub const DIGEST_HEADER: &str = "Ck-Content-Digest";
+/// The header that names a turn event's run, so that a reader can ask for that run's result.
+/// Model Runner's run events use the same name.
+pub const RUN_HEADER: &str = "run_id";
 #[derive(Clone, Copy)]
 pub struct Viewer<'a> {
     pub principal: Option<&'a subc_protocol::Principal>,
@@ -51,6 +54,8 @@ pub struct Notice {
     pub session_ref: String,
     pub agent: Option<String>,
     pub scope: Option<crate::management::SessionScope>,
+    /// The run whose start or end a turn event tells.
+    pub run_id: Option<String>,
 }
 impl Notice {
     pub fn fact(event_name: &str, event_key: String, body: String) -> Self {
@@ -65,6 +70,7 @@ impl Notice {
             session_ref: String::new(),
             agent: None,
             scope: None,
+            run_id: None,
         }
     }
 
@@ -112,6 +118,7 @@ impl Notice {
             session_ref,
             agent,
             scope,
+            run_id: None,
         })
     }
     pub fn new(
@@ -138,6 +145,14 @@ impl Notice {
             session_ref,
             agent,
             scope,
+            run_id: None,
+        }
+    }
+    /// The same notice, naming the run it tells of.
+    pub(crate) fn of_run(self, run_id: &str) -> Self {
+        Self {
+            run_id: Some(run_id.to_owned()),
+            ..self
         }
     }
     pub fn subject(&self, account: &str) -> Result<String, Error> {
@@ -186,6 +201,9 @@ impl Notice {
         }
         if let Some(agent) = &self.agent {
             headers.insert("agent".into(), agent.clone());
+        }
+        if let Some(run_id) = &self.run_id {
+            headers.insert(RUN_HEADER.into(), run_id.clone());
         }
         headers
     }

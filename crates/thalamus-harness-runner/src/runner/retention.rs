@@ -15,6 +15,7 @@ pub use store::retention::erase::resume as resume_content_erasure;
 use store::tool_call_records::AwaitedCall;
 
 pub mod apply;
+mod identity;
 #[cfg(test)]
 mod release_expect_tests;
 
@@ -658,7 +659,7 @@ impl Runner {
                 tx.put_session(&session, now)
             };
             if harness_release {
-                self.store.write_harness_release(&session_ref, write)?;
+                self.store.write_past_gate(&session_ref, write)?;
             } else {
                 self.store.write(&session_ref, write)?;
             }
@@ -919,7 +920,7 @@ impl Runner {
         } else if self.store.cuts.gate.check(key).is_err()
             && self.is_releasable_harness_source(key)?
         {
-            self.store.write_harness_release(key, |tx| write(tx))
+            self.store.write_past_gate(key, |tx| write(tx))
         } else {
             self.store.write(key, |tx| write(tx))
         }
@@ -1146,36 +1147,18 @@ pub(crate) fn retire_lifetime(
     // host's copy is gone.
     let host_deleted = tx.tombstone_host_deleted(&session.lineage)?;
     session.expired_at = Some(expired_at);
-    // Configuration is not ID-only: selections, Setup and provider params can all
-    // embed conversation text, just like the primary transcript.
-    session.launch.bootstrap = Default::default();
-    session.launch.selections = Default::default();
-    session.launch.scope = None;
-    session.launch.model = None;
-    session.launch.variant = None;
-    session.registrations.clear();
-    session.compaction = None;
-    session.host_model = None;
-    session.baseline.items.clear();
-    session.baseline.absent_items.clear();
-    session.baseline.tool_names.clear();
-    session.baseline.user_commands.clear();
-    session.baseline.effective = None;
-    session.baseline.pending = None;
-    session.baseline.rungs = None;
-    session.baseline.session_capabilities.clear();
     session.ended_reason = Some(reason.into());
-    session.senders = Default::default();
-    session.frozen = Default::default();
-    *session.change = Default::default();
+    identity::forget_session_content(session);
     tx.put_session(session, now)?;
     let mut sends: Vec<SendRecord> = tx.sends()?;
-    for send in &mut sends {
-        send.prompt = None;
-        if let Some(ordered) = &mut send.ordered {
-            ordered.dedupe_key = None;
-            ordered.tool_result = None;
-        }
+    // A chat can begin again after its deletion. What it sent before that was scrubbed then,
+    // and is fenced.
+    let ended = tx.tombstoned_lineages()?;
+    for send in sends
+        .iter_mut()
+        .filter(|send| !ended.contains(&send.lineage))
+    {
+        identity::forget_send_content(send);
         tx.put_send(&send.send_id.clone(), send)?;
     }
     // Erasure removes the run that owns the hold. Decide before the tombstone while
@@ -1282,7 +1265,9 @@ fn replay_removal_with_scope(
             reason.as_str(),
             POLICY_RELEASE_REASON | POLICY_EXPIRY_REASON
         );
-    if exact && session.lineage != *lineage {
+    // The copy can hold the same lifetime on an earlier line, from before a restore or a rewrite
+    // moved it, or a lifetime that ended before it. Only a later one stays.
+    if exact && !super::lineage::is_or_precedes(session_ref, &session.lineage, lineage) {
         return Ok(());
     }
     if handle.cleanup_started(&session.lineage)? {

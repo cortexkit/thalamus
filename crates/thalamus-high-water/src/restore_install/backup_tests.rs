@@ -492,6 +492,59 @@ fn the_way_back_puts_everything_from_before_in_place_again() {
     assert_eq!(whose(&new).0, ["a", "later"]);
 }
 
+/// A restore of the store's own backup leaves the removals journal and the payer store in
+/// place. Once another store has taken their place, the first way back would join the first
+/// store with the other one's.
+#[test]
+fn a_way_back_past_another_stores_restore_is_refused_until_that_is_undone() {
+    let root = tempfile::tempdir().unwrap();
+    let mine = computer(root.path(), "mine", &["a"]);
+    let own = back_up(&mine);
+    let mut other = back_up(&computer(root.path(), "other", &["x"]));
+    other.backup.replace = true;
+    let before = whose(&mine);
+
+    let first = take_over(&mine, &own, Fault::None).0.unwrap().unwrap();
+    let second = take_over(&mine, &other, Fault::None).0.unwrap().unwrap();
+    let there = exchanged(&mine);
+    let refusal = go_back(&mine, &first.undo, Fault::None).unwrap_err();
+    assert_eq!(refusal.code(), "undo-folder-out-of-order");
+    // The same with an undo folder that doesn't name the store it belongs to.
+    let record = first.undo.join("PLACED");
+    let mut plan: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    assert!(plan.as_object_mut().unwrap().remove("kept_for").is_some());
+    std::fs::write(&record, plan.to_string()).unwrap();
+    let refusal = go_back(&mine, &first.undo, Fault::None).unwrap_err();
+    assert_eq!(refusal.code(), "undo-folder-out-of-order");
+    assert_same(&exchanged(&mine), &there, "a refusal must change nothing");
+
+    // Nor when the store that is here can't say which one it is: it was never started after
+    // it was placed, and its database is damaged.
+    let database = std::fs::read(mine.join("store.db")).unwrap();
+    let sidecar = std::fs::read(mine.join(SIDECAR_FILE)).ok();
+    let _ = std::fs::remove_file(mine.join(SIDECAR_FILE));
+    std::fs::write(mine.join("store.db"), "damaged").unwrap();
+    let refusal = go_back(&mine, &first.undo, Fault::None).unwrap_err();
+    assert_eq!(refusal.code(), "undo-folder-out-of-order");
+    std::fs::write(mine.join("store.db"), database).unwrap();
+    if let Some(sidecar) = sidecar {
+        std::fs::write(mine.join(SIDECAR_FILE), sidecar).unwrap();
+    }
+
+    go_back(&mine, &second.undo, Fault::None).unwrap();
+    let back = go_back(&mine, &first.undo, Fault::None).unwrap();
+    assert_eq!(whose(&mine), before);
+    // The files are the same store's again, so this one can be taken back as well, also when
+    // the store was made under another name than the one a new store gets.
+    let module = Module {
+        default_namespace: "default",
+        ..whole_module(&mine)
+    };
+    let seen = &mut Seen::default();
+    restore_install::undo(&module, &mine, &back.undo, seen, Fault::None).unwrap();
+}
+
 /// Where nothing was before, nothing is afterwards: not the backup's files, and not what the
 /// module wrote beside them.
 #[test]

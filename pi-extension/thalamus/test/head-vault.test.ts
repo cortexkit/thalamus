@@ -7,18 +7,14 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import catalog from "../catalog.ts";
 import type { VaultAccessor } from "../head/vault.ts";
-import { createVaultClient } from "../head/vault.ts";
 import thalamus from "../index.ts";
-import { conditionCases } from "../../../opencode2-plugin/thalamus/test/vault-conditions.ts";
-import { outageCases } from "../../../opencode2-plugin/thalamus/test/vault-outage.ts";
 import { fakePi } from "./helpers.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const ACCESSOR = Symbol.for("cortexkit.vault");
 
 // The OpenCode 2 plugin's test suite (opencode2-plugin/thalamus/test/vault.test.ts) covers
-// the accessor; it covers this one because the two files are the same. The condition and
-// relay outage cases also run directly against this copy, at the end of this file.
+// the accessor; it covers this one because the two files are the same.
 test("the Pi extension's vault accessor is the OpenCode 2 plugin's, byte for byte", () => {
   assert.equal(
     readFileSync(join(here, "../head/vault.ts"), "utf8"),
@@ -100,6 +96,3 @@ test("the Pi catalog entry installs vault access without leaving relay secrets i
   assert.equal(typeof shared[ACCESSOR], "function");
   assert.deepEqual(process.env, { CORTEXKIT_VAULT_HOST: "thalamus" });
 });
-
-conditionCases(createVaultClient);
-outageCases(createVaultClient);

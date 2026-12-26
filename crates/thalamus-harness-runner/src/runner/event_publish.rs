@@ -96,6 +96,26 @@ mod tests {
         )
         .await
         .expect("the turn notices did not reach the publisher");
+        // Each names its run, also when it is read back from the store after a restart.
+        let runs = |notices: &[Notice]| -> std::collections::BTreeMap<String, String> {
+            notices
+                .iter()
+                .filter(|notice| {
+                    crate::session_events::TURN_EVENTS.contains(&notice.event_name.as_str())
+                })
+                .map(|notice| {
+                    let run = &notice.headers()[crate::session_events::RUN_HEADER];
+                    (notice.event_key.clone(), run.clone())
+                })
+                .collect()
+        };
+        let named = runs(&queue);
+        assert_eq!(named.len(), 3, "{named:?}");
+        let next_run = next["run_id"].as_str().unwrap();
+        assert_eq!(named.values().filter(|run| *run == next_run).count(), 1);
+        let restarted =
+            Publisher::open(f.store.clone(), &crate::session_events::Unreported).unwrap();
+        assert_eq!(runs(&restarted.pending_for_test(3).await), named);
         let turns: Vec<(String, Value)> = queue
             .iter()
             .filter(|notice| {
@@ -178,6 +198,7 @@ mod tests {
             session_ref: of.session_ref.clone(),
             agent: None,
             scope: None,
+            run_id: None,
         }
     }
 

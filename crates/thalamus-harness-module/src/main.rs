@@ -1,13 +1,9 @@
 #![forbid(unsafe_code)]
 
 use thalamus_harness_module::{
-    cli::{parse, Command},
+    cli::{parse, top_usage, Command},
     wire, Error,
 };
-
-fn help_text() -> String {
-    thalamus_harness_module::cli::top_usage()
-}
 
 fn main() -> std::process::ExitCode {
     use std::process::Termination;
@@ -36,7 +32,7 @@ fn run(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), Error> {
             println!("{}", thalamus_harness_module::cli::migration_chains())
         }
         Command::Manifest => println!("{}", thalamus_harness_module::cli::printed_manifest()?),
-        Command::Help => println!("{}", help_text()),
+        Command::Help => println!("{}", top_usage()),
         Command::RestoreInstall(args) => {
             std::process::exit(thalamus_harness_module::restore_install::run(args))
         }
@@ -150,7 +146,7 @@ mod tests {
 
     #[test]
     fn move_sessions_help_lists_the_harness_option() {
-        let help = super::help_text();
+        let help = super::top_usage();
         let form = help
             .lines()
             .find(|line| line.starts_with("ck-thalamus-harness move-sessions "))
@@ -160,7 +156,7 @@ mod tests {
 
     #[test]
     fn session_rows_help_lists_only_working_offline_forms() {
-        let help = super::help_text();
+        let help = super::top_usage();
         let forms: Vec<_> = help
             .lines()
             .filter_map(|line| line.strip_prefix("ck-thalamus-harness session-rows "))

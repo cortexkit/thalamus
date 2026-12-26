@@ -126,6 +126,36 @@ async fn an_image_send_switching_to_a_text_only_model_is_refused_without_writing
     }
 }
 
+/// Right after a start the host doesn't know its models yet, and a model list can change later.
+#[tokio::test]
+async fn what_a_model_takes_is_asked_again_once_it_can_have_changed() {
+    let (f, binding) = model_fixture(crate::runner::host::OPENCODE2, "text", true).await;
+    let model = ("test".to_owned(), "text".to_owned());
+    let set = |attachments: &str| {
+        let input = cortexkit_role_llm_runner::read::HeadInput::new(attachments);
+        f.host
+            .model_inputs
+            .lock()
+            .unwrap()
+            .insert(model.clone(), input);
+    };
+    let taken = async || {
+        let head = f.call(&binding, "session.head", json!({})).await.unwrap();
+        head["input"]["attachments"].as_str().unwrap().to_owned()
+    };
+    set("unknown");
+    f.clock
+        .fetch_add(300_000, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(taken().await, "unknown");
+    set("no");
+    assert_eq!(taken().await, "no");
+    set("yes");
+    assert_eq!(taken().await, "no", "a host isn't asked at every read");
+    f.clock
+        .fetch_add(300_000, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(taken().await, "yes");
+}
+
 #[tokio::test]
 async fn an_image_send_switching_from_a_text_only_model_is_accepted() {
     for harness in DISTINCT_INPUT_MODELS {
@@ -175,6 +205,45 @@ async fn an_image_steer_checks_the_frozen_model_after_the_session_model_changes(
             refuses_photo_without_writing(&f, &binding, photo).await;
         }
     }
+}
+
+/// "Send now" on a photo that waits for a turn on a model that can see. The model of the turn
+/// that runs can't, so the message keeps its place in the queue.
+#[tokio::test]
+async fn a_queued_photo_is_not_moved_into_a_turn_whose_model_cannot_see() {
+    let (f, binding) = model_fixture(crate::runner::host::OPENCODE2, "text", false).await;
+    let key = binding.session_ref().unwrap();
+    let mut photo = model_photo(&f, &binding).await;
+    photo["delivery"] = json!(["idle_start"]);
+    photo["model"] = json!({"provider":"test", "model":"vision"});
+    let queued = f.call(&binding, "session.send", photo).await.unwrap();
+    assert!(queued["run_id"].is_null(), "{queued}");
+    let promote = |request: &str, send: &str| {
+        let params = json!({"request_id": request, "send_id": send});
+        f.call(&binding, "session.promote", params)
+    };
+    let refused = promote("now", "photo").await.unwrap();
+    let kept = json!({"outcome":"not_promoted", "reason":"media_unsupported"});
+    assert_eq!(refused, kept);
+    let handed = f
+        .host
+        .session(|session| format!("{:?}{:?}", session.rows, session.inbox));
+    assert!(!handed.contains("\"look\""), "{handed}");
+
+    // Words alone still go into the turn.
+    let words = json!({"send_id":"words", "prompt":"and this", "delivery":["idle_start"]});
+    f.call(&binding, "session.send", words).await.unwrap();
+    let moved = promote("words now", "words").await.unwrap();
+    assert_eq!(moved, json!({"outcome":"promoted"}));
+
+    f.host.answer(&f.host.only(), "done");
+    f.observe(&key).await;
+    f.handover_finished(&key).await;
+    let sent = json!(["prefrontal-core", "photo"]).to_string();
+    let send = f.runner.store.read(&key, |tx| tx.send::<SendRecord>(&sent));
+    let run_id = send.unwrap().unwrap().run_id;
+    let run = f.runner.store.read(&key, |tx| tx.run::<RunRecord>(&run_id));
+    assert_eq!(run.unwrap().unwrap().model.unwrap().model, "vision");
 }
 
 #[tokio::test]

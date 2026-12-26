@@ -1580,6 +1580,8 @@ fn runner_on(
         &Arc::new(super::test_providers::Mc::default()),
     );
     host.serve(&runner);
+    // Many of the chats here have a made-up folder.
+    runner.look_for_folders(|_| false);
     runner
 }
 

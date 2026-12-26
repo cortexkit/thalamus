@@ -83,10 +83,26 @@ impl Supervisor {
                     return false;
                 }
             };
+            // An older copy of the store, put back by an undo or in place of a damaged one,
+            // doesn't know the chats that began after it was made. Only the store can say that a
+            // chat is over, so the folder of one that it doesn't name stays.
+            let unknown = self
+                .billing
+                .begun()
+                .into_iter()
+                .filter(|(folder, reference)| {
+                    let unknown = !matches!(runner.session(reference), Ok(Some(_)));
+                    if unknown {
+                        tracing::warn!(target: "pi_hosted", folder = %folder.display(),
+                            "no record names the chat in this folder; it is kept");
+                    }
+                    unknown
+                });
             let keep = launches
                 .values()
                 .filter_map(|launch| Some(launch.private_host_paths.as_ref()?.session_dir.clone()))
                 .chain(pending)
+                .chain(unknown.map(|(folder, _)| folder))
                 .chain(
                     held.iter()
                         .chain(&heads)

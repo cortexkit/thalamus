@@ -184,7 +184,8 @@ pub struct Launch {
 /// report an invalid scope to the caller.
 pub fn canonicalize_project_root(project_root: &str) -> Result<std::path::PathBuf, Value> {
     std::fs::canonicalize(project_root).map_err(|error| {
-        serde_json::json!({"ok": false, "error": "project_root_missing", "message": error.to_string()})
+        serde_json::json!({"ok": false, "error": "project_root_missing", "folder": project_root,
+            "message": error.to_string()})
     })
 }
 

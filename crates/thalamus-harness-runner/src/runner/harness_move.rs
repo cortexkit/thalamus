@@ -2259,11 +2259,7 @@ impl Runner {
             .preserved_reasoning(&setup.model.provider, &setup.model.model)
             .await;
         let context = move_list::MoveContext {
-            session: read::SessionRef::new(
-                crate::runner_module(target.direction.target()),
-                target.direction.target(),
-                route_name,
-            ),
+            session: read::SessionRef::new(crate::MODULE_ID, target.direction.target(), route_name),
             source_harness: source.harness.to_owned(),
             source_session: source.session.to_owned(),
             // A list without one is only compared, never served.

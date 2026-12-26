@@ -26,11 +26,11 @@ fn session_event_manifest_declares_filter_headers() {
             .iter()
             .find(|event| event.name == name)
             .expect("each session event must be declared");
-        assert_eq!(
-            event.headers,
-            vec!["session_ref".to_owned(), "agent".to_owned()],
-            "{name}"
-        );
+        let headers: &[&str] = match name {
+            "turn_started" | "turn_ended" => &["session_ref", "agent", "run_id"],
+            _ => &["session_ref", "agent"],
+        };
+        assert_eq!(event.headers, headers, "{name}");
         let summary = event.summary.as_deref().expect("a card needs its words");
         assert!(!summary.ends_with('.') && !summary.contains('_'), "{name}");
     }

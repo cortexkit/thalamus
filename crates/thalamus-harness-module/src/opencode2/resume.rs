@@ -118,6 +118,18 @@ impl Opencode2Host {
                 }
             }
         }
+        let place = client.place().await;
+        // A person's stop can have ended the run while this waited. It found no prompt to take
+        // back, so none may come after it.
+        let runner = self.runner.get().and_then(std::sync::Weak::upgrade);
+        if let (Some(runner), Some((_, reference))) = (runner, self.hosted(&session.0)) {
+            if !runner
+                .restart_trigger_pending(&reference, trigger)
+                .unwrap_or(false)
+            {
+                return false;
+            }
+        }
         let posts = self
             .resume_tries
             .posted(&session.0, trigger, Instant::now());
@@ -133,7 +145,7 @@ impl Opencode2Host {
             body["resume"] = json!(false);
         }
         let posted = self
-            .checked_prompt(&client, client.place().await, &session.0, trigger, body)
+            .checked_prompt(&client, place, &session.0, trigger, body)
             .await;
         match &posted {
             Ok(_) if posts == 1 => {}

@@ -9,6 +9,10 @@ use cortexkit_role_llm_runner::read::HeadInput;
 pub(super) mod harness_copy;
 use super::store::uploads::Place;
 
+/// How long a host's answer about which attachments a model accepts is used before the host is
+/// asked again. A model list changes while a chat lives.
+const MODEL_INPUT_MS: u64 = 300_000;
+
 fn input_key(session: &SessionRecord, host: &SessionHandle, model: &OpenModel) -> String {
     format!(
         "{}\n{:?}\n{}\n{}",
@@ -194,22 +198,28 @@ impl Runner {
             .await
         {
             Ok(input) => {
-                self.model_inputs
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(key, input.clone());
+                self.remember_model_input(key, &input);
                 Ok(input)
             }
             Err(_) => Ok(HeadInput::new("unknown")),
         }
     }
 
+    /// Keep what a host says about a model for [`MODEL_INPUT_MS`]. An `unknown` is asked for
+    /// again: the host didn't have its model list yet.
+    fn remember_model_input(&self, key: String, input: &HeadInput) {
+        let now = self.now();
+        let mut kept = self.model_inputs.lock().unwrap_or_else(|p| p.into_inner());
+        kept.retain(|_, (_, until)| now < *until);
+        if input.attachments != "unknown" {
+            kept.insert(key, (input.clone(), now.saturating_add(MODEL_INPUT_MS)));
+        }
+    }
+
     fn lookup_model_input(&self, key: &str) -> Option<HeadInput> {
-        self.model_inputs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(key)
-            .cloned()
+        let kept = self.model_inputs.lock().unwrap_or_else(|p| p.into_inner());
+        let (input, until) = kept.get(key)?;
+        (self.now() < *until).then(|| input.clone())
     }
 
     pub(super) fn local_model_input(&self, session: &SessionRecord) -> HeadInput {

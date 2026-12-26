@@ -506,23 +506,28 @@ fn blobs_of(
     let Position::Records { blobs, .. } = sent else {
         return Ok(Vec::new());
     };
-    let found: Vec<(String, String, Vec<u8>)> = reader
+    reader
         .read(|conn| {
-            Ok(conn
-                .prepare(
-                    "SELECT b.hash, b.mime, b.data FROM blob_ref r JOIN blob b ON b.hash = r.hash
+            let named: Vec<String> = conn
+                .prepare_cached(
+                    "SELECT b.hash FROM blob_ref r JOIN blob b ON b.hash = r.hash
                      WHERE r.session_id = ?1 AND r.message_id = ?2 ORDER BY r.seq",
                 )?
-                .query_map([native, message], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-                })?
+                .query_map([native, message], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            // SQLite reads the bytes of every row that a query with them returns, so they are
+            // asked for only once it is known that the blob wasn't sent.
+            let mut bytes = conn.prepare_cached("SELECT mime, data FROM blob WHERE hash = ?1")?;
+            let new = named.into_iter().filter(|hash| !blobs.contains(hash));
+            Ok(new
+                .map(|hash| {
+                    let (mime, data) =
+                        bytes.query_row([&hash], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                    Ok((hash, mime, data))
+                })
                 .collect::<rusqlite::Result<_>>()?)
         })
-        .map_err(|error| SourceError::Busy(error.to_string()))?;
-    Ok(found
-        .into_iter()
-        .filter(|(hash, _, _)| !blobs.contains(hash))
-        .collect())
+        .map_err(|error| SourceError::Busy(error.to_string()))
 }
 
 /// A message OpenCode keeps partly in `session_part` rows has a public shape this

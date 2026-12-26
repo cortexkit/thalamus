@@ -1124,6 +1124,36 @@ fn overdue_and_retired_reports_go_out_as_leftovers() {
     assert_eq!(rig.queued("oc"), Vec::<String>::new());
 }
 
+/// A chat moves to another computer while a request of it still waits for its step. This
+/// computer made the request and bills it, also after a restart, and nobody else waits for it.
+#[test]
+fn a_chat_that_moved_away_is_still_billed_here_and_holds_up_no_other() {
+    let mut rig = rig();
+    for reference in ["moved", "other"] {
+        rig.session(reference, "opencode2", reference);
+        rig.report(reference, primary(reference, 1, "completed", None));
+    }
+    rig.stored("moved", "waits", opencode2_row(1, 1));
+    let left = |db: &rusqlite::Connection| {
+        db.execute_batch(
+            "INSERT INTO runner_move_cut VALUES ('cut','[]','released');
+             INSERT INTO runner_move_freeze VALUES ('moved','cut','s','moved');",
+        )
+    };
+    rig.store.db().with_conn_fenced(left).unwrap();
+    rig.store = Store::open(rig.store.db().clone()).unwrap();
+    rig.start(ALL);
+    let write = rig.store.write("moved", |tx| tx.payer_flush(None));
+    assert!(write.is_err(), "the chat isn't closed");
+
+    rig.store.payer_settle_due(2_000).unwrap();
+    let billed = kinds_of(&rig.outbox());
+    let kind = |id| (id, "failed_before_row", None);
+    assert_eq!(billed, owned(&[kind("moved"), kind("other")]));
+    assert!(rig.queued("moved").is_empty());
+    assert!(rig.due(2_000).is_empty());
+}
+
 impl Rig {
     /// Record a run of `reference` in `state` that began at `started_at`, or move it to
     /// `state`.

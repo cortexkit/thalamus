@@ -583,10 +583,9 @@ pub(super) fn launch_refusal(reply: Value, offered: &[(String, Vec<String>)]) ->
         }
         // The folder the route's scope names isn't there: the request's to fix, not the
         // host's, and the same request meets the same answer.
-        "project_root_missing" => Refusal::new(
-            errors::INVALID_PARAMS,
+        "project_root_missing" => folder::missing(
             "the folder the route's scope names doesn't exist",
-            Some(json!({"field": "scope", "problem": "workdir_missing"})),
+            reply["folder"].as_str(),
         ),
         "model_required" => Refusal::new(
             errors::INVALID_PARAMS,
@@ -919,12 +918,12 @@ impl Runner {
         // with one: a legacy steer accepted as its own run must use prompt instead,
         // including after recovery. The stored delivery identity distinguishes starts
         // from joins. Ordered steers are not reclassified as legacy run starts.
-        let run_start = self
-            .host_for(session)
-            .is_ok_and(|host| host.steer_joins_only_a_running_turn())
-            && send.ordered.is_none()
-            && send.delivery_id.ends_with(":start");
-        let steer = send.delivery == "steer" && !run_start;
+        let starts = send.ordered.is_none() && send.delivery_id.ends_with(":start");
+        let needs_prompt = starts
+            && self
+                .host_for(session)
+                .is_ok_and(|host| host.steer_joins_only_a_running_turn());
+        let steer = send.delivery == "steer" && !needs_prompt;
         Some(DeliveryRequest {
             delivery_id: DeliveryId(send.delivery_id.clone()),
             session: host.id.clone(),
@@ -948,9 +947,10 @@ impl Runner {
                 .and_then(|order| order.template.clone()),
             caller: DeliveryCaller::Core,
             hold_limit: Some(HoldLimit(QUEUE_HOLD_MS)),
-            // Only a delivery that starts a run switches the host's model; a steer joins
-            // the run in progress under the model it started with.
-            model: (!steer).then(|| send.model.clone()).flatten(),
+            // Only a delivery that starts a run switches the host's model, also when it is
+            // spelled as a steer; one that joins the run in progress stays under the model
+            // that run started with.
+            model: (starts || !steer).then(|| send.model.clone()).flatten(),
         })
     }
 
@@ -997,6 +997,12 @@ impl Runner {
                 return Ok(reply);
             }
         }
+        // A provider's notice belongs to a turn that has run, and waits for the chat's next one.
+        let gone_folder = if provider_notice || super::recovery_reads::local_only() {
+            None
+        } else {
+            self.gone_folder(binding).await?
+        };
         let mut send_gate = Some(self.send_gate(&session_ref).await);
         // The send gate serializes intake even while host I/O releases the session lock.
         self.check_move_intake(&session_ref)?;
@@ -1197,6 +1203,17 @@ impl Runner {
             if let Some(run) = self.structured_run(&session_ref)? {
                 super::structured::check_follow(&object, run.structured_request.as_ref())?;
             }
+        }
+        if let Some(session) = live.filter(|_| gone_folder.is_some()) {
+            let active = self.send_run_boundary(&session_ref, session)?.active;
+            self.check_folder(
+                &session_ref,
+                session,
+                gone_folder.as_deref(),
+                active.is_some(),
+                &preflight.1,
+                preflight.2.as_ref(),
+            )?;
         }
         super::directives::requested(&object)?;
         client_message_id(&object)?;
@@ -1420,6 +1437,7 @@ impl Runner {
                         fields,
                         ordered,
                         policy,
+                        gone_folder.as_deref(),
                         &mut _guard,
                         &mut send_gate,
                     )
@@ -2659,6 +2677,7 @@ impl Runner {
                 super::groups_for_harness(binding.harness()),
                 &object,
             )?,
+            None,
             guard,
             send_gate,
         )
@@ -2680,6 +2699,7 @@ impl Runner {
         fields: BTreeMap<String, String>,
         ordered: Option<delivery::OrderedSend>,
         policy: Box<delivery::PreparedPolicy>,
+        gone_folder: Option<&'a str>,
         guard: &'a mut Option<super::session_lock::SessionGuard>,
         send_gate: &'a mut Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Pin<Box<dyn Future<Output = Result<Value, Refusal>> + Send + 'a>> {
@@ -2695,6 +2715,7 @@ impl Runner {
             fields,
             ordered,
             policy,
+            gone_folder,
             guard,
             send_gate,
         ))
@@ -2784,6 +2805,7 @@ impl Runner {
         fields: BTreeMap<String, String>,
         ordered: Option<delivery::OrderedSend>,
         policy: Box<delivery::PreparedPolicy>,
+        gone_folder: Option<&str>,
         guard: &mut Option<super::session_lock::SessionGuard>,
         send_gate: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<Value, Refusal> {
@@ -2872,6 +2894,7 @@ impl Runner {
                 super::groups_for_harness(binding.harness()),
                 &object,
             )?,
+            gone_folder,
             guard,
             send_gate,
         )
@@ -2903,6 +2926,7 @@ impl Runner {
         plan_catalogs: Option<AdmissionCatalogs>,
         uploads: Vec<String>,
         marks: cortexkit_role_llm_runner::message_marks::MessageMarks,
+        gone_folder: Option<&'a str>,
         guard: &'a mut Option<super::session_lock::SessionGuard>,
         send_gate: &'a mut Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Pin<Box<dyn Future<Output = Result<Value, Refusal>> + Send + 'a>> {
@@ -2928,6 +2952,7 @@ impl Runner {
             plan_catalogs,
             uploads,
             marks,
+            gone_folder,
             guard,
             send_gate,
         ))
@@ -3099,6 +3124,22 @@ impl Runner {
         Ok(checked)
     }
 
+    /// Whether `model`, or the session's own without one, takes files of these types.
+    pub(super) async fn model_takes(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        model: Option<&RunModel>,
+        mimes: &[String],
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<bool, Refusal> {
+        let model = attachment_target(session, None, model).model;
+        let asked = self.model_input_cached(session, model.as_ref());
+        let input = self.session_io_host(session_ref, guard, asked).await??;
+        let check = |mime: &String| super::attachments::check_model(&input, mime, &session.harness);
+        Ok(mimes.iter().all(|mime| check(mime).is_ok()))
+    }
+
     /// Write the send, its run and the session in one transaction, then hand the prompt
     /// to the host. The reply follows the write: a crash after it is recovered by the
     /// watcher, which hands over any accepted send that has no receipt yet.
@@ -3126,6 +3167,7 @@ impl Runner {
         plan_catalogs: Option<AdmissionCatalogs>,
         uploads: Vec<String>,
         marks: cortexkit_role_llm_runner::message_marks::MessageMarks,
+        gone_folder: Option<&str>,
         guard: &mut Option<super::session_lock::SessionGuard>,
         send_gate: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<Value, Refusal> {
@@ -3263,6 +3305,15 @@ impl Runner {
             delivery
         };
         let joins = delivery == "steer" && active.is_some();
+        // The turn that the message was to join can have ended since it was looked at first.
+        self.check_folder(
+            session_ref,
+            &session,
+            gone_folder,
+            active.is_some(),
+            &delivery,
+            ordered.as_ref(),
+        )?;
         let may_join = may_join(active.as_ref(), &delivery, ordered.as_ref());
         if may_join
             && directives
@@ -4314,6 +4365,7 @@ impl Runner {
 
 mod again;
 mod cancel;
+pub(super) mod folder;
 mod repeated;
 
 pub use again::redeliver_aborted;

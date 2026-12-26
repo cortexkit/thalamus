@@ -54,9 +54,14 @@ impl Data {
             };
             for entry in entries {
                 let path = entry.unwrap().path();
-                match path.is_dir() {
-                    true => below(&path, found),
-                    false => found.push((path.clone(), std::fs::read_to_string(path).unwrap())),
+                if path.is_dir() {
+                    below(&path, found);
+                    continue;
+                }
+                match std::fs::read_to_string(&path) {
+                    Ok(text) => found.push((path, text)),
+                    // The runner renamed or removed it since the folder was listed.
+                    Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
                 }
             }
         }

@@ -318,6 +318,8 @@ pub enum Refusal {
     UndoFolderUnknown(PathBuf),
     /// The folder's files went back before.
     UndoFolderUsed(PathBuf),
+    /// Another store was placed after the restore that this folder belongs to.
+    UndoFolderOutOfOrder(PathBuf),
     /// Something took a file out of the undo folder.
     UndoFolderIncomplete {
         folder: PathBuf,
@@ -368,6 +370,7 @@ impl Refusal {
             Self::BackupDescriptionUnreadable(_) => "backup-description-unreadable",
             Self::UndoFolderUnknown(_) => "undo-folder-unknown",
             Self::UndoFolderUsed(_) => "undo-folder-used",
+            Self::UndoFolderOutOfOrder(_) => "undo-folder-out-of-order",
             Self::UndoFolderIncomplete { .. } => "undo-folder-incomplete",
             Self::StoreIdMismatch { .. } => "store-id-mismatch",
             Self::InterruptedInstall(_) => "interrupted-install",
@@ -434,6 +437,12 @@ impl fmt::Display for Refusal {
             Self::UndoFolderUsed(folder) => {
                 write!(f, "the files of {} went back before", folder.display())
             }
+            Self::UndoFolderOutOfOrder(folder) => write!(
+                f,
+                "the store here now isn't known to be the one that {} belongs to. If another \
+                 restore came after that one, undo the later one first",
+                folder.display()
+            ),
             Self::UndoFolderIncomplete { folder, missing } => {
                 write!(f, "{} no longer holds {missing}", folder.display())
             }
@@ -756,7 +765,8 @@ fn run(
                 || (*name != SIDECAR_FILE && placing::present(&incoming.join(name)))
         })
         .collect();
-    let plan = placing::Plan::new(dir, &leaving, &incoming, None);
+    let mut plan = placing::Plan::new(dir, &leaving, &incoming, None);
+    plan.kept_for = found.id.map(|(id, _)| id).filter(|_| !scope.whole);
     placing::place(dir, &undo, &plan, fault)?;
     Ok(Some(placed(dir, undo, plan, found.unreadable)))
 }
@@ -829,7 +839,8 @@ pub fn undo(
         .into_iter()
         .filter(|path| path.is_file())
         .find_map(|path| read_live(path).ok().and_then(|(owner, _)| owner));
-    let _lease = take_lease(&descriptor(module, owner, &live))?;
+    let descriptor = descriptor(module, owner, &live);
+    let _lease = take_lease(&descriptor)?;
     if let Some(check_placement) = module.check_placement {
         check_placement(dir)?;
     }
@@ -850,6 +861,19 @@ pub fn undo(
         return Ok(placed(dir, own, plan, None));
     }
     let earlier = placing::finished(dir, folder)?;
+    let mut kept_for = earlier.kept_for.clone();
+    if earlier.keeps_some() {
+        // Another store can have taken this one's place since. Its companion files would stay
+        // and be used with the store that comes back. So both have to say who they are.
+        kept_for = kept_for.or_else(|| {
+            let saved = read_live(&folder.join(STORE_FILE)).ok();
+            saved.and_then(|(_, id)| id)
+        });
+        let here = look_at_live(module, &descriptor, dir)?.id;
+        if kept_for.is_none() || here.map(|(id, _)| id) != kept_for {
+            return Err(Refusal::UndoFolderOutOfOrder(folder.into()));
+        }
+    }
     seen.comes_back = count(&folder.join(STORE_FILE));
     seen.here_now = count(&live);
     // The way back only moves files.
@@ -857,7 +881,8 @@ pub fn undo(
     let undo = create_undo_dir(dir)?;
     let leaving: Vec<&str> = earlier.names.iter().map(String::as_str).collect();
     let name = folder.file_name().expect("checked above").to_string_lossy();
-    let plan = placing::Plan::new(dir, &leaving, folder, Some(name.into_owned()));
+    let mut plan = placing::Plan::new(dir, &leaving, folder, Some(name.into_owned()));
+    plan.kept_for = kept_for;
     placing::place(dir, &undo, &plan, fault)?;
     Ok(placed(dir, undo, plan, None))
 }

@@ -716,7 +716,7 @@ async fn forward_move(route_name: &str, round_trip: bool, app: Option<AppMove>) 
     assert_eq!(
         list["session"],
         json!({
-            "runner": crate::runner_module(claude_code::HARNESS), "harness": "claude-code", "session": route_name,
+            "runner": crate::MODULE_ID, "harness": "claude-code", "session": route_name,
         })
     );
     let new_native = moved["native_session_id"].as_str().unwrap();

@@ -188,7 +188,7 @@ impl Runner {
         if self.cancel_restart_wait(&session_ref, &mut run)? {
             if let Some(trigger) = run.restart.as_ref().and_then(|r| r.trigger()) {
                 drop(_guard.take());
-                self.take_back_trigger(&session, trigger).await;
+                self.stop_trigger(&session_ref, &session, trigger).await;
             }
             return Ok(json!("ack"));
         }

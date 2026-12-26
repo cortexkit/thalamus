@@ -217,7 +217,8 @@ A Pi head runs the same runner with a different host:
 
 - **Versions.** Pi 1.6.0 and every later 1.x runs, named by `config.json` or found as the
   person's own (`src/harness_versions/pi.rs`, and the same rule in the extension). The
-  tested ones are listed in `src/pi_head/open.rs`; all write version 3 session journals.
+  tested ones are listed in `pi-extension/thalamus/test/pi-versions.ts`; all write version 3
+  session journals.
   Network session moves still require matching Pi releases with proven move support.
 - **Start.** `ck-thalamus-harness pi-head add` lists a head. The module starts each
   listed head headless, as `pi --mode rpc` on its session file with the Thalamus

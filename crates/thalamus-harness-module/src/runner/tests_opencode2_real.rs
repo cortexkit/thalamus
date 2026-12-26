@@ -2836,7 +2836,7 @@ async fn real_opencode2_start_requires_an_existing_project_root() {
     );
     assert_eq!(
         refusal.detail,
-        Some(json!({"field":"scope", "problem":"workdir_missing"}))
+        Some(json!({"field":"scope", "problem":"workdir_missing", "path":project}))
     );
     assert!(rig
         .runner

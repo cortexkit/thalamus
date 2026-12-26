@@ -309,8 +309,12 @@ pub(crate) fn manifest_with_harnesses(
                 .iter()
                 .zip(crate::session_events::EVENT_SUMMARIES)
                 .map(|(name, summary)| {
+                    let mut headers = vec!["session_ref".into(), "agent".into()];
+                    if crate::session_events::TURN_EVENTS.contains(name) {
+                        headers.push(crate::session_events::RUN_HEADER.into());
+                    }
                     EventDeclaration::new(*name, 1)
-                        .with_headers(vec!["session_ref".into(), "agent".into()])
+                        .with_headers(headers)
                         .with_summary(Some(summary.into()))
                 })
                 .collect(),
@@ -1000,6 +1004,7 @@ async fn start_pi(
         Arc::new(crate::pi_head::core_plan::CorePlanSource::new(
             connection_file_path.to_path_buf(),
             nonce,
+            runner.daemon_upgrade.clone(),
         )),
         Arc::new(crate::pi_head::open::HealthLiveness(health.clone())),
     );
@@ -2865,7 +2870,10 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         });
                         continue;
                     }
-                    if let Some(event_name) = event_operation(&frame) {
+                    // Each of the module's own operations below reads the body to find its name.
+                    // A session's call is none of them.
+                    let own = !session_call(&frame.body);
+                    if let Some(event_name) = own.then(|| event_operation(&frame)).flatten() {
                         let principal = binding
                             .as_ref()
                             .and_then(|(principal, _, _, _)| principal.as_ref());
@@ -2903,7 +2911,8 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         });
                         continue;
                     }
-                    if frame.body.len() <= MAX_REQUEST_BYTES
+                    if own
+                        && frame.body.len() <= MAX_REQUEST_BYTES
                         && diagnostics_findings::is_request(&frame.body)
                     {
                         let (principal, stamp) = binding
@@ -2940,7 +2949,8 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         continue;
                     }
                     // The operator's restore from agent streams, a management request.
-                    if frame.body.len() <= MAX_REQUEST_BYTES
+                    if own
+                        && frame.body.len() <= MAX_REQUEST_BYTES
                         && crate::agent_streams::is_restore(&frame.body)
                     {
                         let principal = binding
@@ -2993,7 +3003,8 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         });
                         continue;
                     }
-                    if !frame.header.flags.is_binary()
+                    if own
+                        && !frame.header.flags.is_binary()
                         && frame.body.len() <= MAX_REQUEST_BYTES
                         && retention_apply::is_request(&frame.body)
                     {
@@ -3037,7 +3048,8 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         });
                         continue;
                     }
-                    if !frame.header.flags.is_binary()
+                    if own
+                        && !frame.header.flags.is_binary()
                         && frame.body.len() <= MAX_REQUEST_BYTES
                         && pi_repair::is_request(&frame.body)
                     {
@@ -3085,7 +3097,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         });
                         continue;
                     }
-                    if let Some(op) = (!frame.header.flags.is_binary())
+                    if let Some(op) = (own && !frame.header.flags.is_binary())
                         .then(|| chat_import::operation(&frame.body))
                         .flatten()
                         .filter(|op| frame.body.len() <= MAX_REQUEST_BYTES || *op == chat_import::Op::InstallView)
@@ -3132,7 +3144,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         });
                         continue;
                     }
-                    if let Some(operation) = (!frame.header.flags.is_binary())
+                    if let Some(operation) = (own && !frame.header.flags.is_binary())
                         .then(|| crate::runner::harness_move::operation(&frame.body))
                         .flatten()
                         .filter(|op| frame.body.len() <= MAX_REQUEST_BYTES || *op == crate::runner::harness_move::INSTALL_VIEW)
@@ -3197,7 +3209,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                     // The move calls of a deployment that keeps sealed history. Only the runner
                     // knows whether it does; without it the answer is the one for an operation
                     // that this module doesn't know.
-                    if let Some(operation) = (!frame.header.flags.is_binary())
+                    if let Some(operation) = (own && !frame.header.flags.is_binary())
                         .then(|| crate::runner::harness_move::calls::operation(&frame.body))
                         .flatten()
                     {
@@ -3241,7 +3253,8 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         });
                         continue;
                     }
-                    if frame.body.len() <= MAX_REQUEST_BYTES
+                    if own
+                        && frame.body.len() <= MAX_REQUEST_BYTES
                         && crate::scenario_copy::is_copy(&frame.body)
                     {
                         while event_jobs.try_join_next().is_some() {}
@@ -3285,7 +3298,8 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         });
                         continue;
                     }
-                    if let Some(request) = (!frame.header.flags.is_binary()
+                    if let Some(request) = (own
+                        && !frame.header.flags.is_binary()
                         && frame.body.len() <= MAX_REQUEST_BYTES)
                         .then(|| harness_ops::WireRequest::parse(&frame.body))
                         .flatten()
@@ -3781,6 +3795,18 @@ impl Drop for StreamLog {
             reason = self.reason, frames = self.frames, ?wal_seq, ?sub_index,
             "a session.subscribe stream ended");
     }
+}
+
+/// Whether `body` calls an operation of a session, such as `session.send`.
+fn session_call(body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Method<'a> {
+        #[serde(borrow)]
+        method: std::borrow::Cow<'a, str>,
+    }
+    serde_json::from_slice::<Method<'_>>(body).is_ok_and(|body| {
+        body.method.starts_with("session.") && crate::runner::serves(&body.method, None)
+    })
 }
 
 fn event_operation(frame: &Frame) -> Option<&'static str> {
@@ -4729,10 +4755,11 @@ mod runner_wire_tests {
         let task = tokio::spawn(async move {
             serve_with_runner(&mut server, &tx, Arc::new(Health::default()), None, None).await
         });
-        let hosts: [(&str, &[&str]); 3] = [
+        let hosts: [(&str, &[&str]); 4] = [
             ("opencode2", crate::runner::OPS_OPENCODE2),
             (crate::pi_head::HARNESS, crate::runner::OPS_PI),
             ("claude-code", crate::runner::OPS_CLAUDE_CODE),
+            ("antigravity", crate::runner::OPS_ANTIGRAVITY),
         ];
         for (channel, (harness, ops)) in (7u16..).zip(hosts) {
             assert!(!ops.is_empty(), "{harness}");
@@ -4775,6 +4802,33 @@ mod runner_wire_tests {
         }
         drop(client);
         task.await.unwrap().unwrap();
+    }
+
+    /// A call that the frame loop takes for a session's passes over the module's own operations.
+    #[test]
+    fn no_operation_of_the_modules_own_is_taken_for_a_sessions() {
+        let called = |method: &str| {
+            session_call(&serde_json::to_vec(&json!({"method": method, "params": {}})).unwrap())
+        };
+        assert!(called("session.send") && called("session.entries"));
+        for own in [
+            "events_get",
+            diagnostics_findings::OPERATION,
+            crate::agent_streams::RESTORE_OPERATION,
+            retention_apply::OPERATION,
+            pi_repair::OPERATION,
+            chat_import::LIST_SOURCES,
+            crate::runner::harness_move::LIST_PAGE,
+            // The first view after a change of harness (`harness_move::calls`).
+            "session.install_view",
+            crate::scenario_copy::OPERATION,
+            "harness.status",
+        ] {
+            assert!(!called(own), "{own}");
+        }
+        assert!(!session_call(
+            br#"{"method":"session.send","method":"events_get"}"#
+        ));
     }
 
     /// The member names of a RESPONSE body, which must be a JSON object.

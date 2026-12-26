@@ -885,7 +885,7 @@ running it on the live store.
 Without a `pi` section in the deployment file, Pi runs from the copy a person installed.
 The module looks for `pi` (`pi.cmd` and `pi.exe` on Windows) in the folders of `PATH`, then
 in `~/.local/bin`, `~/.pi/agent/bin`, `~/.bun/bin`, `/opt/homebrew/bin`, `/usr/local/bin`,
-`~/.npm-global/bin`, Volta's folder for Pi's package and, on Windows, `%APPDATA%\npm`, and last
+`/home/linuxbrew/.linuxbrew/bin`, `~/.npm-global/bin`, Volta's folder for Pi's package and, on Windows, `%APPDATA%\npm`, and last
 in those of the [person's terminal](#programs-that-only-the-persons-terminal-finds). It never
 runs the file it finds, but
 the npm package `@earendil-works/pi-coding-agent` behind it: an npm link or `.cmd`, or the

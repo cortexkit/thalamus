@@ -163,7 +163,7 @@ impl Runner {
         let ended = || {
             let run: Option<RunRecord> = self
                 .store
-                .read(session_ref, |tx| tx.run(run_id))
+                .read(session_ref, |tx| tx.run_state(run_id))
                 .ok()
                 .flatten();
             run.is_none_or(|run| run.terminal())

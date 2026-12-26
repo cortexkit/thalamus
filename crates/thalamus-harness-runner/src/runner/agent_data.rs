@@ -1210,8 +1210,8 @@ pub(super) fn durable_reason_beside(
     let beside = serde_json::to_string(beside).expect("send ids are JSON");
     let (reason, run_id): (u8, Option<String>) = conn.query_row(
         &format!("WITH current_run AS (
-            SELECT run_id FROM harness_runner_run WHERE session_ref=?1
-              AND json_extract(summary,'$.state') IN ('active','pending')
+            SELECT run_id FROM harness_runner_run INDEXED BY harness_runner_live_run
+            WHERE session_ref=?1 AND json_extract(summary,'$.state') IN ('active','pending')
             ORDER BY json_extract(summary,'$.state')='active' DESC, seq LIMIT 1
         ), current_fork AS (
             SELECT json_extract(a.record,'$.flight.run_id') AS run_id

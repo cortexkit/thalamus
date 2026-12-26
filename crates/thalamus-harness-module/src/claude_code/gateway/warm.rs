@@ -35,6 +35,7 @@ use super::{
     stream::Usage,
     GatewaySessions,
 };
+use crate::kept_requests::Progress;
 use bytes::Bytes;
 use cortexkit_role_llm_runner::cache::{Cache, Hours, KeepWarm};
 use http_body_util::{BodyExt, Limited};
@@ -71,6 +72,8 @@ const WRITE_LONG: u64 = 200;
 const SHORT_MS: u64 = 300_000;
 /// The most of a warm's response read, for its usage. An answer with no output is small.
 const RESPONSE_LIMIT: usize = 1 << 20;
+/// How long the body of a warm's answer is waited for once its headers are there.
+const RESPONSE_TIME: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 /// A session's saved state is written at most this often.
 const SAVE_EVERY_MS: u64 = 5_000;
 
@@ -131,6 +134,10 @@ enum Outcome {
     Lost,
     /// The account can't be used any more (signed out, replaced, refused by the vault).
     Refused,
+    /// The run that the warm was for ended before it went out.
+    RunEnded,
+    /// What had to be done before the send took too long: the cache can be gone.
+    Late,
     /// Anything that may pass: a refusal of the request, a network failure.
     Failed,
 }
@@ -331,10 +338,24 @@ impl Warmer {
         if let Some(reason) = refusal(policy.as_ref(), &clock, now) {
             return self.stop(&session_ref, Some(generation), reason);
         }
-        if self.kept.in_flight(&session_ref) {
+        match self.kept.progress(&session_ref) {
             // A real request is on its way, and its answer re-arms warming. Look again
             // later, in case it fails before the provider answers it.
-            return self.again(&session_ref, generation, clock, now);
+            Progress::Waiting => return self.again(&session_ref, generation, clock, now),
+            // The provider touched the cache when it took that request. The finished answer
+            // re-arms warming, and one that breaks off leaves this warming to go on.
+            Progress::Answering { sent_at_ms } => {
+                let clock = Clock {
+                    expires_at_ms: sent_at_ms.saturating_add(clock.ttl_ms),
+                    ..clock
+                };
+                let at = clock.due().max(now.saturating_add(RETRY_MS[0]));
+                if at.saturating_add(MARGIN_MS) >= clock.expires_at_ms {
+                    return self.stop(&session_ref, Some(generation), None);
+                }
+                return self.rearm(&session_ref, generation, at, clock);
+            }
+            Progress::Over => {}
         }
         // No real request is on its way: a run in progress waits on a tool call (or on an
         // account for its next request); with none, the run has ended.
@@ -351,9 +372,10 @@ impl Warmer {
         match self
             .send(
                 &session_ref,
+                generation,
                 &request,
                 body.into(),
-                clock.ttl_ms,
+                &clock,
                 run_id.as_deref(),
             )
             .await
@@ -376,6 +398,16 @@ impl Warmer {
             }
             Outcome::Lost | Outcome::Refused => {
                 self.stop(&session_ref, Some(generation), Some(reasons::UNSUPPORTED));
+            }
+            Outcome::RunEnded => {
+                self.stop(&session_ref, Some(generation), Some(reasons::RUN_ENDED));
+            }
+            Outcome::Late => {
+                self.stop(
+                    &session_ref,
+                    Some(generation),
+                    Some(reasons::DEADLINE_MISSED),
+                );
             }
             Outcome::Failed => self.again(&session_ref, generation, clock, (self.now)()),
         }
@@ -412,9 +444,10 @@ impl Warmer {
     async fn send(
         &self,
         session_ref: &str,
+        generation: u64,
         request: &KeptRequest,
         body: Bytes,
-        ttl_ms: u64,
+        clock: &Clock,
         run_id: Option<&str>,
     ) -> Outcome {
         let mut lease = match self.vault.lease(&request.account, false).await {
@@ -430,13 +463,23 @@ impl Warmer {
             };
             // The usage is read from the response, so it must come uncompressed.
             headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-            // Leasing can overlap the run's end. Attribute only if the same run is
-            // still waiting when this attempt goes out, never to its successor.
-            let attempt_run =
-                run_id.filter(|run| self.sessions.warm_run(session_ref).as_deref() == Some(*run));
             let Ok(cleared) = forward::clear(&*self.sessions, &request.catalog).await else {
                 return Outcome::Refused;
             };
+            // Leasing and the check above take time. A warm for a run goes out only while that
+            // run still waits, never after it or for its successor, and never beside a real
+            // request, which warms the cache itself.
+            if run_id.is_some_and(|run| self.sessions.warm_run(session_ref).as_deref() != Some(run))
+            {
+                return Outcome::RunEnded;
+            }
+            let over = matches!(self.kept.progress(session_ref), Progress::Over);
+            if !over || self.current(session_ref, generation).is_none() {
+                return Outcome::Failed;
+            }
+            if (self.now)().saturating_add(MARGIN_MS) >= clock.expires_at_ms {
+                return Outcome::Late;
+            }
             let response = match self
                 .sender
                 .send(
@@ -453,25 +496,23 @@ impl Warmer {
             };
             let status = response.status().as_u16();
             let headers = response.headers().clone();
-            let usage = match Limited::new(response.into_body(), RESPONSE_LIMIT)
-                .collect()
-                .await
-            {
-                Ok(read) => serde_json::from_slice::<Value>(&read.to_bytes())
+            let body = Limited::new(response.into_body(), RESPONSE_LIMIT).collect();
+            let usage = match tokio::time::timeout(RESPONSE_TIME, body).await {
+                Ok(Ok(read)) => serde_json::from_slice::<Value>(&read.to_bytes())
                     .ok()
                     .and_then(|answer| answer.get("usage").cloned()),
-                Err(_) => None,
+                Ok(Err(_)) | Err(_) => None,
             };
             self.bill(
                 session_ref,
-                attempt_run,
+                run_id,
                 payer::warm(
                     &lease,
                     &request.model,
                     status,
                     &headers,
                     usage.as_ref(),
-                    ttl_ms,
+                    clock.ttl_ms,
                 ),
             );
             if status == 401 && !renewed {
@@ -601,10 +642,24 @@ impl Warmer {
         let Some(root) = root else {
             return;
         };
-        let Ok(found) = tokio::task::spawn_blocking(move || record::find(&root)).await else {
-            return;
+        let found = match tokio::task::spawn_blocking(move || record::find(&root)).await {
+            Ok(Ok(found)) => found,
+            Ok(Err(error)) => {
+                tracing::warn!(target: "claude_code", %error,
+                    "the saved warming states could not be listed; no cache is kept warm before its session's next turn");
+                return;
+            }
+            Err(_) => return,
         };
         for path in found {
+            let path = match path {
+                Ok(path) => path,
+                Err(error) => {
+                    tracing::warn!(target: "claude_code", %error,
+                        "a session's folder could not be searched for a saved warming state; its cache is not kept warm before its next turn");
+                    continue;
+                }
+            };
             let loaded = tokio::task::spawn_blocking({
                 let path = path.clone();
                 move || record::load(&path)
@@ -643,11 +698,13 @@ impl Warmer {
 
 /// Delete the warming state that every session under the module's data folder `root` saved, so
 /// that the next start warms nothing before a session's next turn. It was saved by a session
-/// that is newer than the one a restore from the backup brings back.
-pub(crate) fn forget_saved_warming(root: &std::path::Path) {
-    for file in record::find(&root.join("claude-code/sessions")) {
-        record::remove_file(&file);
+/// that is newer than the one a restore from the backup brings back. An error means that one can
+/// still be there.
+pub(crate) fn forget_saved_warming(root: &std::path::Path) -> std::io::Result<()> {
+    for file in record::find(&root.join("claude-code/sessions"))? {
+        record::delete(&file?)?;
     }
+    Ok(())
 }
 
 /// Why the session's cache request `policy` stops a warm due at `now`, with `clock`:

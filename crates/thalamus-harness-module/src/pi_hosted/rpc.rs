@@ -29,6 +29,9 @@ use tokio::sync::{oneshot, watch};
 
 /// Records longer than this are kept only in part (see the module comment).
 pub const MAX_RECORD_BYTES: usize = 1 << 20;
+
+/// What an extension can ask that Pi waits on an answer for.
+const QUESTIONS: [&str; 4] = ["select", "confirm", "input", "editor"];
 /// How long an ordinary command may take to be written and answered.
 pub const COMMAND_DEADLINE: Duration = Duration::from_secs(10);
 const MODELS_PENDING: &str = "cortexkit:claustrum-auth:models-pending:v1";
@@ -1187,10 +1190,9 @@ impl PiRpc {
                     tracing::warn!(target: "pi_hosted", head = %self.name, notice_text = %message, kind = ?record.notify_type.as_deref(), "hosted Pi head notice");
                 }
             }
-            (
-                Some("extension_ui_request"),
-                Some(method @ ("select" | "confirm" | "input" | "editor")),
-            ) => self.question(record, method),
+            (Some("extension_ui_request"), Some(method)) if QUESTIONS.contains(&method) => {
+                self.question(record, method);
+            }
             (Some("extension_error"), _) => {
                 tracing::warn!(
                     target: "pi_hosted",
@@ -1205,17 +1207,24 @@ impl PiRpc {
         }
     }
 
-    /// A record too long to keep in full, by the fields read from the part kept: a stored
-    /// user or extension message is still counted, so a stop never takes a long delivery
-    /// Pi stored for one it cleared, and an answer still settles its call, as
-    /// [`RpcError::Unreadable`] unless Pi refused the command, rather than leaving it to
-    /// time out.
-    fn long_record(&self, record: &Head) {
-        match record.kind.as_deref() {
-            Some("message_end") if matches!(record.role.as_deref(), Some("user" | "custom")) => {
+    /// Handle a record that was too long to keep in full, from the fields in the part that was
+    /// kept:
+    /// - A user or extension message that Pi stored is still counted. Otherwise a stop would
+    ///   take that message for one that Pi had dropped from its queue.
+    /// - A response still settles its call, as [`RpcError::Unreadable`] unless Pi refused the
+    ///   command. Otherwise the call would wait until it times out.
+    /// - An extension's question still gets its answer.
+    fn long_record(self: &Arc<Self>, record: &Head) {
+        match (record.kind.as_deref(), record.method.as_deref()) {
+            (Some("message_end"), _)
+                if matches!(record.role.as_deref(), Some("user" | "custom")) =>
+            {
                 self.observed.lock().unwrap().stored += 1;
             }
-            Some("response") => {
+            (Some("extension_ui_request"), Some(method)) if QUESTIONS.contains(&method) => {
+                self.question(record, method);
+            }
+            (Some("response"), _) => {
                 let Some(id) = record.id.as_ref().and_then(Value::as_str) else {
                     return;
                 };

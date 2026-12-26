@@ -236,7 +236,8 @@ fn hosts(host: &Arc<AntigravityHost>) -> Arc<LiveHosts> {
     })
 }
 
-/// Every row of the chat's database, as SQL literals.
+/// Every row of the chat's database, as SQL literals, but without the data of the newest model
+/// request: the stream leaves out of it what the agent takes out at the next request.
 fn dump(file: &Path) -> Vec<String> {
     let db = rusqlite::Connection::open(file).unwrap();
     let tables: Vec<String> = db
@@ -253,7 +254,13 @@ fn dump(file: &Path) -> Vec<String> {
             .unwrap()
             .query_map([], |row| row.get::<_, String>(0))
             .unwrap()
-            .map(|name| format!("quote(\"{}\")", name.unwrap()))
+            .map(|name| match (table.as_str(), name.unwrap()) {
+                ("gen_metadata", name) if name == "data" => {
+                    "CASE WHEN idx=(SELECT max(idx) FROM gen_metadata) THEN '' ELSE quote(data) END"
+                        .into()
+                }
+                (_, name) => format!("quote(\"{name}\")"),
+            })
             .collect();
         let mut query = db
             .prepare(&format!(
@@ -265,6 +272,70 @@ fn dump(file: &Path) -> Vec<String> {
         all.extend(rows.map(|row| format!("{table}: {}", row.unwrap())));
     }
     all
+}
+
+/// `bytes` with the fields of every message in it sorted, because the agent writes the entries
+/// of a map in another order each time. Bytes that aren't a message stay as they are.
+fn sorted(bytes: &[u8]) -> Vec<u8> {
+    fn varint(bytes: &mut &[u8]) -> Option<u64> {
+        let end = bytes.iter().take(10).position(|byte| byte & 0x80 == 0)?;
+        let (value, rest) = bytes.split_at(end + 1);
+        *bytes = rest;
+        let parts = value.iter().enumerate();
+        Some(parts.fold(0, |sum, (n, byte)| sum | u64::from(byte & 0x7f) << (7 * n)))
+    }
+    fn fields(mut bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
+        let mut found = Vec::new();
+        while !bytes.is_empty() {
+            let from = bytes;
+            let key = varint(&mut bytes)?;
+            let size = match key & 7 {
+                0 => varint(&mut bytes).map(|_| 0)?,
+                1 => 8,
+                2 => usize::try_from(varint(&mut bytes)?).ok()?,
+                5 => 4,
+                _ => return None,
+            };
+            let head = &from[..from.len() - bytes.len()];
+            let (value, rest) = bytes.split_at_checked(size)?;
+            let value = if key & 7 == 2 {
+                sorted(value)
+            } else {
+                value.to_vec()
+            };
+            found.push([head, &value].concat());
+            bytes = rest;
+        }
+        found.sort();
+        Some(found)
+    }
+    fields(bytes).map_or_else(|| bytes.to_vec(), |fields| fields.concat())
+}
+
+/// The number and the data of the newest model request.
+fn newest_request(db: &rusqlite::Connection) -> (i64, Vec<u8>) {
+    db.query_row(
+        "SELECT idx, data FROM gen_metadata ORDER BY idx DESC LIMIT 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .unwrap()
+}
+
+/// What the stream takes of `request`, the data of the chat's newest model request.
+fn shortened(module: &Module, reference: &str, request: &[u8]) -> Vec<u8> {
+    let locator = module.runner.recorded_content_locator(reference).unwrap();
+    let source = Source::of(&locator.unwrap()).unwrap().0;
+    let row = Row {
+        key: crate::agent_streams::journal::Key::Number(0),
+        columns: vec![("data".into(), Column::Blob(request.into()))],
+    };
+    let rules = module.host.rules(&source).unwrap();
+    let short = rules.shorten("gen_metadata", &row).unwrap();
+    let Some(Column::Blob(short)) = short.get("data") else {
+        unreachable!("the row keeps its column");
+    };
+    short.clone()
 }
 
 /// Compare without printing a request, whose text would fill the log.
@@ -309,6 +380,10 @@ async fn real_antigravity_a_restored_chat_sends_the_request_it_would_have_sent()
     let mut streaming = Streaming::start(listed.clone(), hosts(&module.host));
     streaming.settle().await;
     let read = messages(&module, &binding).await;
+    let journal = history::path(&process::home(&folder), native);
+    let newest = newest_request(&rusqlite::Connection::open(&journal).unwrap());
+    let short = shortened(&module, &reference, &newest.1);
+    assert!(short.len() < newest.1.len(), "nothing was left out");
     module.stop().await;
     let layouts: Vec<u64> = std::fs::read_dir(rig.root.join(HARNESS).join("step-layouts"))
         .unwrap()
@@ -316,7 +391,6 @@ async fn real_antigravity_a_restored_chat_sends_the_request_it_would_have_sent()
         .collect();
     eprintln!("the saved step layouts take {layouts:?} bytes");
     let saved = rig.save("before");
-    let journal = history::path(&process::home(&folder), native);
     let before = dump(&journal);
     let pictures = process::home(&folder).join(format!(
         ".gemini/antigravity-cli/brain/{native}/.system_generated/steps"
@@ -345,6 +419,19 @@ async fn real_antigravity_a_restored_chat_sends_the_request_it_would_have_sent()
     let control = planners(&rig, from);
     assert!(control[0].system.contains(CHANGED));
     assert!(!control[0].system.contains(SYSTEM));
+    // The agent itself leaves the same of that request once it has sent the next one.
+    let left: Vec<u8> = rusqlite::Connection::open(&journal)
+        .unwrap()
+        .query_row(
+            "SELECT data FROM gen_metadata WHERE idx=?1",
+            [newest.0],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        sorted(&left) == sorted(&short),
+        "the agent left another request"
+    );
 
     rig.go_back(&saved);
     std::fs::remove_dir_all(&folder).unwrap();
@@ -354,6 +441,8 @@ async fn real_antigravity_a_restored_chat_sends_the_request_it_would_have_sent()
         .restore_with(&reference, None, Some(module.host.clone()))
         .await;
     assert_eq!(dump(&journal), before);
+    let restored = newest_request(&rusqlite::Connection::open(&journal).unwrap());
+    assert!(restored == (newest.0, short));
     assert_eq!(find(), shown);
     for file in shown {
         assert_eq!(std::fs::read(file).unwrap(), picture(300));

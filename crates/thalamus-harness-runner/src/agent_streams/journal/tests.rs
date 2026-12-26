@@ -31,6 +31,8 @@ struct Agent {
     start: Mutex<Option<String>>,
     layouts: Vec<String>,
     runs: Mutex<bool>,
+    /// Send every row whole, as builds before [`JournalRules::shorten`] did.
+    whole: Mutex<bool>,
     /// Called with each step a pass looks at.
     looked: Mutex<Option<Look>>,
     taken: Mutex<Vec<Map<String, Json>>>,
@@ -46,6 +48,7 @@ impl Agent {
             start: Mutex::new(Some("start text".into())),
             layouts: vec!["layout".into()],
             runs: Mutex::default(),
+            whole: Mutex::default(),
             looked: Mutex::default(),
             taken: Mutex::default(),
             home: None,
@@ -151,7 +154,17 @@ impl JournalRules for Rules {
         }
     }
 
-    fn files(&self, row: &Row) -> Result<Vec<StepFile>, String> {
+    fn shorten(&self, table: &str, row: &Row) -> Option<Row> {
+        let whole = *self.0.whole.lock().unwrap();
+        if table != "requests" || whole || row.get("messages") == Some(&Column::Null) {
+            return None;
+        }
+        let mut row = row.clone();
+        row.set("messages", Column::Null);
+        Some(row)
+    }
+
+    fn files(&self, row: &Row) -> std::io::Result<Vec<StepFile>> {
         let path = self.0.place().join(format!("files/{}", row.key));
         Ok(path
             .exists()
@@ -556,6 +569,52 @@ async fn an_emptied_step_goes_out_whole_and_emptying_a_streamed_one_sends_nothin
     assert_eq!(text(&rig.streamed(2).unwrap()), "step 2");
 }
 
+/// An agent that keeps the whole request in its newest row costs the stream one short row for
+/// each request, and nothing when it shortens the row itself.
+#[tokio::test]
+async fn a_request_that_only_the_newest_row_holds_never_goes_out() {
+    let rig = rig();
+    let db = rig.agent.chat(3);
+    db.execute_batch("CREATE TABLE requests(idx INTEGER PRIMARY KEY, messages BLOB, used INTEGER)")
+        .unwrap();
+    let mut driver = rig.driver();
+    driver.settle().await;
+    let before = rig.door.stream(REF).1.len();
+    for idx in 0..5 {
+        db.execute("UPDATE requests SET messages=NULL", []).unwrap();
+        db.execute(
+            "INSERT INTO requests VALUES (?1, zeroblob(1000000), ?1)",
+            [idx],
+        )
+        .unwrap();
+        driver.settle().await;
+    }
+    let sent = rig.frames().len();
+    let bytes = rig.door.stream(REF).1.len() - before;
+    assert!(bytes < 10_000, "five requests took {bytes} bytes");
+    db.execute("UPDATE requests SET messages=NULL", []).unwrap();
+    driver.settle().await;
+    assert_eq!(
+        rig.frames().len(),
+        sent,
+        "the agent's own short row went out"
+    );
+
+    // What the row says beside the request comes back.
+    drop(db);
+    std::fs::remove_dir_all(rig.agent.place()).unwrap();
+    assert_eq!(rig.restore(false).await["action"], "rebuilt");
+    let used: Vec<i64> = Connection::open(rig.agent.db())
+        .unwrap()
+        .prepare("SELECT used FROM requests ORDER BY idx")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(used, [0, 1, 2, 3, 4]);
+}
+
 /// An undo cuts rows at the end; the same numbers written anew replace them.
 #[tokio::test]
 async fn an_undo_removes_its_rows_and_the_same_numbers_written_anew_replace_them() {
@@ -888,6 +947,39 @@ async fn a_frame_cut_by_a_restart_goes_on_with_the_same_bytes() {
     assert_eq!(text(&rig.streamed(0).unwrap()), "changed");
 }
 
+/// An update can come while the build before it sends a request whole. The stream has the start
+/// of that frame, so the new build finishes it. It doesn't send the row again, and a chat that
+/// arrives with such a row is the stream's.
+#[tokio::test]
+async fn a_whole_request_that_an_older_build_began_is_finished() {
+    let rig = rig();
+    let db = rig.agent.chat(2);
+    db.execute_batch("CREATE TABLE requests(idx INTEGER PRIMARY KEY, messages BLOB, used INTEGER)")
+        .unwrap();
+    rig.driver().settle().await;
+    *rig.agent.whole.lock().unwrap() = true;
+    db.execute("INSERT INTO requests VALUES (0, zeroblob(3000000), 7)", [])
+        .unwrap();
+    let cut = Arc::new(OneMoreAdmit(rig.door.clone(), Mutex::new(1)));
+    rig.driver_at(cut, Pacing::default()).round().await;
+    assert!(rig.cursor().partial.is_some(), "the frame wasn't cut");
+
+    *rig.agent.whole.lock().unwrap() = false;
+    let mut driver = rig.driver();
+    driver.settle().await;
+    assert_eq!(driver.stopped(REF), None);
+    assert!(rig.cursor().partial.is_none());
+    let frames = rig.frames();
+    let last: Json = serde_json::from_slice(&frames.last().unwrap().payload).unwrap();
+    assert!(last["row"]["messages"]["b64"].is_string());
+    assert_eq!(last["row"]["used"], 7);
+    let (_, records) = rig.replay();
+    let host = Shared(rig.agent.clone());
+    write::matches(&host, &rig.agent.source(), &records)
+        .map_err(|why| why.message)
+        .unwrap();
+}
+
 /// A door that takes so many more admits and then can't be reached.
 struct OneMoreAdmit(Arc<StandInDoor>, Mutex<usize>);
 
@@ -1155,6 +1247,7 @@ mod moves {
             start: Mutex::new(Some("start text".into())),
             layouts: vec!["layout".into()],
             runs: Mutex::default(),
+            whole: Mutex::default(),
             looked: Mutex::default(),
             taken: Mutex::default(),
             home: Some(NATIVE.into()),
@@ -1361,6 +1454,7 @@ mod moves {
             start: Mutex::new(Some("start text".into())),
             layouts: vec!["layout".into()],
             runs: Mutex::default(),
+            whole: Mutex::default(),
             looked: Mutex::default(),
             taken: Mutex::default(),
             home: None,

@@ -339,17 +339,6 @@ impl Tx<'_> {
                 assigned.push(existing);
                 continue;
             }
-            // The catalog retains the ordinal high-water mark even when the
-            // retained window is empty.
-            let next = self.entry_catalog(lineage)?.end;
-            let catalog = self.entry_catalog(lineage)?;
-            if catalog.end != next {
-                if catalog.end != 0 {
-                    return Err(rusqlite::Error::InvalidQuery);
-                }
-                self.tx.prepare_cached("UPDATE harness_runner_lineage SET entry_count=?3,projection_through=?3 WHERE session_ref=?1 AND lineage=?2")?.execute(params![self.session_ref,lineage,sql_i64(next)?])?;
-                self.tx.prepare_cached("INSERT INTO harness_runner_window(session_ref,lineage,first_ordinal) VALUES (?1,?2,?3) ON CONFLICT(session_ref,lineage) DO UPDATE SET first_ordinal=excluded.first_ordinal")?.execute(params![self.session_ref,lineage,sql_i64(next)?])?;
-            }
             self.insert_entry(session, entry, input.entry)?;
             for tag in input.tags {
                 self.tx.prepare_cached("INSERT INTO harness_runner_window_tag(session_ref,lineage,mid,part_id,n) VALUES (?1,?2,?3,?4,?5)")?.execute(params![self.session_ref,lineage,mid,tag.part_id,sql_i64(tag.n)?])?;

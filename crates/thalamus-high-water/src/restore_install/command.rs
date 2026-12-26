@@ -479,6 +479,7 @@ impl Refusal {
             }
             Self::UndoFolderUnknown(_) => "There is nothing in this folder to go back to.",
             Self::UndoFolderUsed(_) => "What this folder held is in use again already.",
+            Self::UndoFolderOutOfOrder(_) => "A later restore has to be undone first.",
             Self::UndoFolderIncomplete { .. } => {
                 "Some of the files to go back to are missing."
             }

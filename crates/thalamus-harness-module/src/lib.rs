@@ -122,8 +122,6 @@ pub(crate) use thalamus_harness_support::absent;
 pub use thalamus_harness_support::{management, now, Error, MODULE_ID};
 pub(crate) use thalamus_harness_support::{module_identity, private_fs, sqlite_integer};
 
-pub use thalamus_harness_runner::runner_module;
-
 #[cfg(test)]
 pub(crate) use thalamus_harness_runner::step_cost;
 #[cfg(test)]
