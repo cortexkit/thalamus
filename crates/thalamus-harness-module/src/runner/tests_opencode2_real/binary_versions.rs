@@ -49,6 +49,94 @@ async fn version(rig: &Rig) -> String {
         .unwrap()
 }
 
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs the pinned OpenCode 2 executable"]
+async fn real_opencode2_move_formats_follow_the_file_only_when_no_server_runs() {
+    use crate::agent_data::receive::{Receiver, TestInventory};
+    use crate::agent_streams::stand_in::StandInDoor;
+    use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
+
+    let running = Rig::start_configured_host(
+        LABEL,
+        None,
+        Default::default(),
+        false,
+        None,
+        (None, None),
+        |root, config| {
+            let selected = root.join("selected-opencode");
+            std::os::unix::fs::symlink(&config.executable, &selected).unwrap();
+            config.executable = selected;
+        },
+    )
+    .await;
+    let path = &running.config.executable;
+    let a = version(&running).await;
+    let b = "2.99.17";
+    let replace = |script: &str| {
+        let next = path.with_extension("next");
+        fs::write(&next, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&next, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::rename(next, path).unwrap();
+    };
+
+    let idle_root = running.root.join("idle");
+    fs::create_dir(&idle_root).unwrap();
+    let (store, ledger) = crate::tests::open(&idle_root.join("store.db"));
+    let (idle_runner, idle, _) = Rig::open_with_watcher(
+        &store,
+        &ledger,
+        &running.config,
+        &idle_root,
+        &running.provider,
+        None,
+        running.generation,
+        None,
+        None,
+        &running.secrets,
+        false,
+        false,
+    )
+    .await;
+    for (runner, host, root) in [
+        (&idle_runner, idle.host(), &idle_root),
+        (&running.runner, running.running.host(), &running.root),
+    ] {
+        runner.set_move_receiver(Receiver::new(
+            root,
+            Arc::new(StandInDoor::new()),
+            Arc::new(TestInventory {
+                roots: vec![],
+                resolves: "the-project",
+            }),
+            Some(host.clone()),
+        ));
+    }
+    async fn formats(runner: &super::Runner) -> Value {
+        let request =
+            cortexkit_role_agent_data::request::Request::decode("agent_data.describe", &json!({}))
+                .unwrap();
+        runner.agent_data(request).await.unwrap()["formats"].clone()
+    }
+    let expected = |version: &str| {
+        let format = format!("opencode2/{version}/1");
+        json!({"writes": {"opencode2-session": format}, "reads": [format]})
+    };
+    assert_eq!(formats(&idle_runner).await, expected(&a));
+    replace(&format!("echo opencode v{b}"));
+    assert_eq!(formats(&idle_runner).await, expected(b));
+    assert_eq!(formats(&running.runner).await, expected(&a));
+    replace("exit 1");
+    assert_eq!(
+        formats(&idle_runner).await,
+        json!({"writes": {}, "reads": []})
+    );
+    replace(&format!("echo opencode v{b}"));
+    assert_eq!(formats(&idle_runner).await, expected(b));
+    running.running.host().shutdown().await;
+}
+
 /// OpenCode 2.5.1 is the rollback release for 2.6.x.
 fn is_rollback_pair(first: &str, second: &str) -> bool {
     matches!(

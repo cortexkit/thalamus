@@ -212,6 +212,34 @@ async fn a_chat_with_a_replaced_line_is_deleted_after_another_chat() {
     assert_eq!(session.expired_at, Some(2_000));
 }
 
+/// A message to a deleted chat begins it anew under the same name. That one is deleted, too.
+#[tokio::test]
+async fn a_chat_that_began_again_is_deleted_again() {
+    let f = fixture();
+    // The first life has to be gone whole before the second one begins, and without a Spending
+    // Tracker the host's copy waits for no reader.
+    let catalog = f.runner.watch_tracker_catalog_for_test();
+    catalog.send_replace((0, crate::runner::billing::TrackerInstallation::Absent));
+    let reference = owner().session_ref().unwrap();
+    for (words, at) in [("first life", 1_000), ("second life", 2_000)] {
+        f.call(&owner(), "session.send", send(words, words))
+            .await
+            .unwrap();
+        f.handover_finished(&reference).await;
+        let mut session = f.runner.session(&reference).unwrap().unwrap();
+        assert_eq!(session.expired_at, None);
+        f.runner.retire(&reference, &mut session, at).unwrap();
+        assert_eq!(deleted_after_reopening(&f, &reference), (true, true));
+    }
+    let sends = f
+        .runner
+        .store
+        .read(&reference, |tx| tx.sends::<SendRecord>());
+    let sends = sends.unwrap();
+    assert_eq!(sends.len(), 2);
+    assert!(sends.iter().all(|send| send.prompt.is_none()));
+}
+
 #[tokio::test]
 async fn reopening_finishes_the_journaled_deletion_of_a_chat_with_a_replaced_line() {
     let (f, reference, session) = chat_with_a_replaced_line().await;

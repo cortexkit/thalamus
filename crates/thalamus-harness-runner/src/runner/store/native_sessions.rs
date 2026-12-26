@@ -121,7 +121,7 @@ impl Store {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .in_folder(harness, project_root);
-        if self.cuts.gate.has_freezes() {
+        if self.cuts.gate.has_closed() {
             return visible
                 .into_iter()
                 .filter(|reference| !self.cuts.gate.closed(reference))

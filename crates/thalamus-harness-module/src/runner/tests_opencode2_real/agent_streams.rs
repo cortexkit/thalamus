@@ -150,6 +150,38 @@ impl Server for WatchedReturnServer {
 }
 
 async fn opencode_move_and_return(rebuild_reader: Option<RebuildReader>, named: bool) {
+    opencode_move_with_backup(rebuild_reader, named, None).await;
+}
+
+use crate::agent_streams::round_trip::RestoreStory;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_restored_open_copy_allows_the_move_back() {
+    opencode_move_with_backup(
+        Some(RebuildReader::Absent),
+        false,
+        Some(RestoreStory::WasOpen),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_restored_closed_copy_opens_with_its_new_history() {
+    opencode_move_with_backup(
+        Some(RebuildReader::Absent),
+        false,
+        Some(RestoreStory::WasClosed),
+    )
+    .await;
+}
+
+async fn opencode_move_with_backup(
+    rebuild_reader: Option<RebuildReader>,
+    named: bool,
+    story: Option<RestoreStory>,
+) {
     use crate::agent_data::receive::{test_root, Receiver, TestInventory};
     use crate::agent_streams::{
         cursor::Cursors,
@@ -161,7 +193,7 @@ async fn opencode_move_and_return(rebuild_reader: Option<RebuildReader>, named: 
     use cortexkit_role_agent_data::errors::RefusalCode;
 
     let rebuild = rebuild_reader.is_some();
-    let source = rig("opencode-move-source").await;
+    let mut source = rig("opencode-move-source").await;
     let receiver = rig("opencode-move-receiver").await;
     use crate::runner::billing::TrackerInstallation::{Absent, Installed};
     let catalog = source.runner.watch_tracker_catalog_for_test();
@@ -275,6 +307,10 @@ async fn opencode_move_and_return(rebuild_reader: Option<RebuildReader>, named: 
         &source.runner.session(&reference).unwrap().unwrap()
     ));
     let native = native(&source, &reference);
+    let backup = source.root.join("store-backup");
+    if story == Some(RestoreStory::WasOpen) {
+        crate::agent_streams::round_trip::back_up_store(&source.root, &backup);
+    }
     let mut cut = StreamMove::export_with_hosts(
         &source.runner,
         &reference,
@@ -419,6 +455,9 @@ async fn opencode_move_and_return(rebuild_reader: Option<RebuildReader>, named: 
             .await,
         json!({"enforced":true})
     );
+    if story == Some(RestoreStory::WasClosed) {
+        crate::agent_streams::round_trip::back_up_store(&source.root, &backup);
+    }
     let body =
         json!({"method":"session.send","params":{"prompt":"must not run","send_id":"closed"}})
             .to_string();
@@ -499,6 +538,67 @@ async fn opencode_move_and_return(rebuild_reader: Option<RebuildReader>, named: 
     }
     cut.stop_source();
     door.seal_for_move(restored_cut, &reference, end);
+    if let Some(story) = story {
+        use crate::agent_streams::round_trip::{check_restored_chat, whole_chat};
+        let importer = |rig: &Rig| -> Option<Arc<dyn crate::agent_streams::restore::ImportHost>> {
+            Some(rig.running.host().clone())
+        };
+        if story == RestoreStory::WasOpen {
+            use_opencode_backup(&mut source, &backup).await;
+            check_restored_chat(&source.runner, &from, &door, importer(&source), story).await;
+            let inventory = TestInventory {
+                roots: vec![test_root(from.project_root().unwrap(), "bound")],
+                resolves: "the-project",
+            };
+            source.runner.set_move_receiver(Receiver::new(
+                &source.root,
+                door.clone(),
+                Arc::new(inventory),
+                Some(source.running.host().clone()),
+            ));
+        }
+        source
+            .runner
+            .watch_tracker_catalog_for_test()
+            .send_replace((0, Absent));
+        for op in [
+            "agent_data.diverged",
+            "agent_data.import",
+            "agent_data.activate",
+        ] {
+            let reply = source
+                .runner
+                .agent_data(cut.request_at(op, restored_cut))
+                .await
+                .unwrap();
+            if op == "agent_data.diverged" {
+                assert_eq!(reply["refs"][0]["state"], "at_cut");
+            }
+        }
+        let started = source
+            .call(
+                &from,
+                "harness.host_start",
+                json!({"send_id":"start-returned", "plan":surface, "model":model()}),
+            )
+            .await;
+        assert_eq!(started["started"], true, "{started}");
+        source
+            .call(
+                &from,
+                "session.adopt",
+                json!({"send_id":"adopt-returned", "plan":surface}),
+            )
+            .await;
+        let said = whole_chat(&source.runner, &from).await;
+        assert_eq!(said, whole_chat(&receiver.runner, &to).await);
+        if story == RestoreStory::WasClosed {
+            use_opencode_backup(&mut source, &backup).await;
+            check_restored_chat(&source.runner, &from, &door, importer(&source), story).await;
+            assert_eq!(whole_chat(&source.runner, &from).await, said);
+        }
+        return;
+    }
     cut.abort_a_restore(&source.runner, end).await;
     let payload_reads = door.cut_payload_reads();
     let cursors = Cursors::for_naming(
@@ -666,6 +766,13 @@ async fn opencode_move_and_return(rebuild_reader: Option<RebuildReader>, named: 
 
     source.running.shutdown().await;
     receiver.running.shutdown().await;
+}
+
+async fn use_opencode_backup(rig: &mut Rig, backup: &std::path::Path) {
+    (rig.store, rig.ledger) = crate::tests::open(&backup.join("store.db"));
+    assert!(crate::agent_streams::bring_back::prepare(&rig.store, true).unwrap());
+    rig.restart().await;
+    rig.runner.enable_billing(&rig.root, None).unwrap();
 }
 
 fn cut_before_last_ride(source: &Rig, reference: &str) {
@@ -1039,4 +1146,212 @@ async fn real_opencode2_quick_session_comes_back_by_itself() {
     );
     assert_eq!(sent_with(&rig, "Third turn."), sent_before);
     rig.running.shutdown().await;
+}
+
+/// The computer of a quick session is lost, and its store comes back on a computer whose user
+/// has another home folder. The store is older than the session's stream. The session waits for
+/// its folder, comes back whole on this computer's server, and goes on there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_session_comes_back_on_another_computer() {
+    comes_back_elsewhere(false).await;
+}
+
+/// The same for an agent's chat that had come to the lost computer by a move. What was counted
+/// where it came from stays behind the same limit, whatever numbers the server gives now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_moved_session_comes_back_on_another_computer() {
+    comes_back_elsewhere(true).await;
+}
+
+/// The messages of `session` that the billing list of `rig` says were counted elsewhere, `None`
+/// without such a limit.
+fn counted_elsewhere(rig: &Rig, reference: &str, session: &str) -> Option<Vec<String>> {
+    let manifest = rig.root.join("opencode-sessions/roots.json");
+    let entry = crate::agent_streams::round_trip::billed(&manifest, reference);
+    let entry = entry.expect("the session is on the billing list");
+    let limit = entry["imported_through_seq"].as_i64()?;
+    let record = rig.runner.session(reference).unwrap().unwrap();
+    let Some(ContentLocator::Opencode2 { server, .. }) = &record.content else {
+        panic!("no OpenCode locator")
+    };
+    let database = crate::agent_streams::sources::opencode2_database(server);
+    let reader = crate::host_db::open_readonly(&database).unwrap();
+    let find = |conn: &rusqlite::Connection| -> Result<Vec<String>, crate::Error> {
+        let mut query = conn.prepare(
+            "SELECT id FROM session_message WHERE session_id=?1 AND seq<=?2 ORDER BY seq",
+        )?;
+        let ids = query.query_map(rusqlite::params![session, limit], |row| row.get(0))?;
+        Ok(ids.collect::<rusqlite::Result<_>>()?)
+    };
+    Some(reader.read(find).unwrap())
+}
+
+async fn comes_back_elsewhere(moved: bool) {
+    use crate::agent_data::receive::{test_root, Receiver, TestInventory};
+    use crate::agent_streams::round_trip::{
+        back_up_store, backed_up, comes_back_on_another_computer, whole_chat, NewComputer,
+    };
+    use crate::agent_streams::round_trip::{for_agent_move, keep_for_billing, StreamMove};
+    use crate::runner::host::Host as _;
+
+    let homes = crate::tests::scratch::scratch("oc2-other-computer");
+    let old = super::Rig::start_at(homes.join("lost-user")).await;
+    old.runner.enable_billing(&old.root, None).unwrap();
+    let bound = |rig: &Rig| match rig.binding("ses_restored") {
+        chat if moved => for_agent_move(chat),
+        chat => chat,
+    };
+    let there = bound(&old);
+    let reference = there.session_ref().unwrap();
+    let surface = plan(&["aft", "prefrontal-core"]);
+    let mut brought = None;
+    if moved {
+        let origin = super::Rig::start_at(homes.join("first-user")).await;
+        let from = bound(&origin);
+        let start = json!({"prompt": "EDIT_TURN On the first computer.", "send_id": "t0",
+            "model": model(), "plan": surface});
+        let done = origin.turn(&from, start).await;
+        assert_eq!(done["state"], "completed", "{done}");
+        let live = Arc::new(LiveHosts {
+            opencode2: Some(origin.running.host().clone()),
+            claude_code_version: None,
+            journals: None,
+        });
+        let kind = "opencode2-session";
+        let cut =
+            StreamMove::export_with_hosts(&origin.runner, &reference, None, kind, live, true).await;
+        let folder = there.project_root().unwrap();
+        let inventory = TestInventory {
+            roots: vec![test_root(folder, "bound")],
+            resolves: "the-project",
+        };
+        old.runner.set_move_receiver(Receiver::new(
+            &old.root,
+            cut.receiver_door(),
+            Arc::new(inventory),
+            Some(old.running.host().clone()),
+        ));
+        cut.receive_step(&old.runner, "import").await;
+        cut.receive_step(&old.runner, "activate").await;
+        let start = json!({"send_id": "start-moved", "plan": surface, "model": model()});
+        let started = old.call(&there, "harness.host_start", start).await;
+        assert_eq!(started["started"], true, "{started}");
+        let adopt = json!({"send_id": "adopt-moved", "plan": surface});
+        old.call(&there, "session.adopt", adopt).await;
+        origin.running.shutdown().await;
+        origin._watcher.abort();
+        brought = Some(cut);
+    }
+    let new_root = homes.join("new-user/data");
+    let kept = if moved {
+        "opencode2-moved"
+    } else {
+        "opencode2"
+    };
+    for (send, prompt) in [
+        ("t1", "Say hello."),
+        ("t2", "TOOL_TURN Run the probe."),
+        ("t3", "Say goodbye."),
+    ] {
+        let mut params = json!({"prompt": prompt, "send_id": send});
+        if send == "t1" && !moved {
+            params["model"] = model();
+            params["plan"] = surface.clone();
+            params["retention_policy"] = backed_up();
+        }
+        let done = old.turn(&there, params).await;
+        assert_eq!(done["state"], "completed", "{done}");
+        if send == "t1" {
+            back_up_store(&old.root, &new_root);
+            keep_for_billing(&format!("{kept}/1-at-the-backup"), &old.root);
+        }
+    }
+    let record = old.runner.session(&reference).unwrap().unwrap();
+    let old_folder = record.project_root;
+    let session = native(&old, &reference);
+    let host = old.running.host().clone();
+    let live = Arc::new(LiveHosts {
+        opencode2: Some(host.clone()),
+        claude_code_version: None,
+        journals: None,
+    });
+    let client = host.running_client().await.unwrap();
+    let door = match brought {
+        Some(cut) => cut.go_on(&old.runner, live).await,
+        None => {
+            let mut streaming = Streaming::start(Listed::new(&old.runner, &[&reference]), live);
+            streaming.settle().await;
+            settled_export(&client, &session, &reference, &mut streaming).await;
+            streaming.stop();
+            streaming.door.clone()
+        }
+    };
+    let said = whole_chat(&old.runner, &there).await;
+    let counted = counted_elsewhere(&old, &reference, &session);
+    assert_eq!(counted.is_some(), moved, "{counted:?}");
+    old.running.shutdown().await;
+    old._watcher.abort();
+    let old_root = old.root.clone();
+    drop((client, host, old));
+    keep_for_billing(&format!("{kept}/2-when-it-was-lost"), &old_root);
+    std::fs::remove_dir_all(&old_root).unwrap();
+
+    let new = super::Rig::start_at(new_root).await;
+    let here = bound(&new);
+    let host = new.running.host().clone();
+    new.runner.enable_billing(&new.root, None).unwrap();
+    let computer = NewComputer {
+        opencode2: Some(host.clone() as Arc<dyn ImportHost>),
+        journals: None,
+    };
+    comes_back_on_another_computer(&new.runner, &here, &door, &computer, &old_folder).await;
+    let record = new.runner.session(&reference).unwrap().unwrap();
+    let Some(ContentLocator::Opencode2 { server, .. }) = &record.content else {
+        panic!("no OpenCode locator")
+    };
+    let root = new.root.canonicalize().unwrap();
+    assert!(std::path::Path::new(server).starts_with(root), "{server}");
+    // The module that counts usage knows a reply it has counted by the reply's id, so the
+    // import has to keep every id.
+    let client = host.running_client().await.unwrap();
+    let export = client.session_export(&session).await.unwrap().unwrap();
+    let export: Value = serde_json::from_slice(&export).unwrap();
+    let ids = |messages: &[Value]| -> std::collections::BTreeSet<String> {
+        let id = |message: &Value| message["id"].as_str().unwrap().to_owned();
+        messages.iter().map(id).collect()
+    };
+    let streamed = crate::agent_streams::round_trip::replay(&door, &reference);
+    let streamed = streamed.records.into_iter();
+    let streamed: std::collections::BTreeSet<String> = streamed.map(|(id, _)| id).collect();
+    assert_eq!(ids(export["messages"].as_array().unwrap()), streamed);
+    assert_eq!(whole_chat(&new.runner, &here).await, said);
+    assert!(
+        new.raw_captures().is_empty(),
+        "nothing was sent to the model"
+    );
+    assert_eq!(counted_elsewhere(&new, &reference, &session), counted);
+    // A chat that was over when the backup was made keeps the old computer's place, where this
+    // server has nothing of it to erase.
+    let mut over = new.runner.session(&reference).unwrap().unwrap();
+    assert!(!host.names_nothing_here(&over));
+    over.content = Some(ContentLocator::Opencode2 {
+        session: session.clone(),
+        server: old_root.join("opencode2-server").to_str().unwrap().into(),
+    });
+    assert!(host.names_nothing_here(&over));
+
+    let next = json!({"prompt": "Fourth turn.", "send_id": "t4"});
+    let done = new.turn(&here, next).await;
+    assert_eq!(done["state"], "completed", "{done}");
+    let request = sent_with(&new, "Fourth turn.");
+    for earlier in ["Say hello.", "TOOL_TURN Run the probe.", "Say goodbye."] {
+        assert!(request.contains(earlier), "{earlier}: {request}");
+    }
+    let info = client.session(&session).await.unwrap().unwrap();
+    assert_eq!(info["location"]["directory"], record.project_root.as_str());
+    assert!(!old_root.exists());
+    new.running.shutdown().await;
+    keep_for_billing(&format!("{kept}/3-back-and-one-more-turn"), &new.root);
 }
