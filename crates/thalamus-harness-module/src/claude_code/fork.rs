@@ -411,15 +411,17 @@ fn payer_row(fork: &ForkRecord, run_id: &str, sent: &ForkSent) -> Row {
     )
 }
 
-/// The payer row of the attempt's request, when the payer store is open and the
-/// provider answered the request. A request that never reached the provider is not billed.
+/// The payer row of the attempt's request, when the payer store is open and the provider got
+/// at least some of the request.
 fn claude_code_fork_payer(
     runner: &Runner,
     fork: &ForkRecord,
     flight: &Flight,
     sent: &ForkSent,
 ) -> Option<Row> {
-    sent.status?;
+    if !sent.reached {
+        return None;
+    }
     let payer = runner.payer()?;
     // Declared before its first row, should the prepare's declaration have failed.
     payer.observe_fork(fork);

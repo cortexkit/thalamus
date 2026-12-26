@@ -1,5 +1,5 @@
-//! What a paired phone may ask of this module itself: which agent programs its computer has,
-//! and to install a missing one. Removing one stays with the computer.
+//! A paired phone may list or install agent programs, or choose the folder of a chat waiting
+//! after restore. Removing a program stays with the computer.
 //!
 //! Connected Devices (`callosum`) opens the route for the phone. The daemon stamps who opened
 //! it and whether the phone proved, on this connection, that it runs the released app. A phone
@@ -37,5 +37,8 @@ fn is_phone(harness: &str) -> bool {
 /// The operations such a phone gets. The person still confirms an install, as from anywhere
 /// else (`operator_confirm`).
 pub(super) fn may_ask(operation: &str) -> bool {
-    matches!(operation, STATUS | INSTALL)
+    matches!(
+        operation,
+        STATUS | INSTALL | crate::harness_ops::CHOOSE_FOLDER
+    )
 }

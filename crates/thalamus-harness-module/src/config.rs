@@ -822,7 +822,7 @@ fn worker_server_resolves_from_old_and_new_approved_views() {
             view["opencode2"]
                 .get("worker_server")
                 .cloned()
-                .unwrap_or(json!(true)),
+                .unwrap_or(json!(false)),
         );
         LaunchConfig::resolve(deployment, settings)
             .opencode2
@@ -830,7 +830,7 @@ fn worker_server_resolves_from_old_and_new_approved_views() {
             .worker_server
     };
     // A view approved before the setting existed gets its default.
-    assert!(resolve(&view));
+    assert!(!resolve(&view));
     view["opencode2"]["worker_server"] = json!(false);
     assert!(!resolve(&view));
     view["opencode2"]["worker_server"] = json!(true);

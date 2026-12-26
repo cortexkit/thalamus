@@ -29,10 +29,16 @@ use tokio::sync::{oneshot, watch};
 
 /// Records longer than this are kept only in part (see the module comment).
 pub const MAX_RECORD_BYTES: usize = 1 << 20;
+
+/// What an extension can ask that Pi waits on an answer for.
+const QUESTIONS: [&str; 4] = ["select", "confirm", "input", "editor"];
 /// How long an ordinary command may take to be written and answered.
 pub const COMMAND_DEADLINE: Duration = Duration::from_secs(10);
 const MODELS_PENDING: &str = "cortexkit:claustrum-auth:models-pending:v1";
 const MODELS_READY: &str = "cortexkit:claustrum-auth:models-ready:v1";
+/// Sent by the module's own extension when Pi learned other models from its online list
+/// (pi-extension/thalamus/head/models.ts).
+const MODELS_CHANGED: &str = "cortexkit:thalamus:models-changed:v1";
 /// How long `abort` may take: Pi answers it only once the turn it stops has ended, which
 /// includes ending a running tool.
 pub const ABORT_DEADLINE: Duration = Duration::from_secs(60);
@@ -164,12 +170,19 @@ enum Activation {
 pub(crate) struct ModelRevision {
     generation: u64,
     activation: Activation,
+    /// Pi has said that it learned other models since it started.
+    learned: bool,
     closed: bool,
 }
 
 impl ModelRevision {
+    /// The revision Pi last announced a list for. A Pi without claustrum-auth never says that
+    /// its list is complete, so there a change that Pi learned counts. If the plugin does
+    /// start after that, its Pending notice comes before Pi's next answer and takes it back.
     pub(crate) fn ready_generation(self) -> Option<u64> {
-        (self.activation == Activation::Ready).then_some(self.generation)
+        (self.activation == Activation::Ready
+            || (self.learned && self.activation == Activation::Unannounced))
+            .then_some(self.generation)
     }
 }
 
@@ -230,6 +243,7 @@ enum ModelInventory {
 
 type Listener = Arc<dyn Fn() + Send + Sync>;
 type RetryListener = Arc<dyn Fn(RetryEvent) + Send + Sync>;
+type LearnedListener = Arc<dyn Fn() + Send + Sync>;
 
 /// One Pi process's RPC pipe.
 pub struct PiRpc {
@@ -248,6 +262,8 @@ pub struct PiRpc {
     /// Called after each change of [`Self::busy`].
     listener: Mutex<Option<Listener>>,
     retry_listener: Mutex<Option<RetryListener>>,
+    /// Called each time Pi said that it learned other models.
+    learned_listener: Mutex<Option<LearnedListener>>,
     /// Every record Pi writes, for tests that follow Pi's events.
     #[cfg(test)]
     tap: Mutex<Option<std::sync::mpsc::Sender<Value>>>,
@@ -285,6 +301,7 @@ impl PiRpc {
             model_refresh: tokio::sync::Mutex::new(()),
             listener: Mutex::new(None),
             retry_listener: Mutex::new(None),
+            learned_listener: Mutex::new(None),
             #[cfg(test)]
             tap: Mutex::new(None),
             #[cfg(test)]
@@ -394,6 +411,12 @@ impl PiRpc {
 
     pub(crate) fn on_retry(&self, listener: RetryListener) {
         *self.retry_listener.lock().unwrap() = Some(listener);
+    }
+
+    /// Call `listener` each time Pi says that it learned other models, replacing any earlier
+    /// one. It runs on the task reading Pi's stdout, so it must be quick.
+    pub(crate) fn on_learned(&self, listener: LearnedListener) {
+        *self.learned_listener.lock().unwrap() = Some(listener);
     }
 
     #[cfg(test)]
@@ -990,6 +1013,26 @@ impl PiRpc {
         });
     }
 
+    /// Pi learned other models. While claustrum-auth still discovers its own, nothing is
+    /// read: its Ready follows, and the list read then has these models too.
+    fn models_learned(&self) {
+        let mut observed = self.observed.lock().unwrap();
+        let changed = self.model_revision.send_if_modified(|revision| {
+            if revision.activation == Activation::Pending {
+                return false;
+            }
+            observed.models = None;
+            revision.learned = true;
+            revision.generation = revision.generation.wrapping_add(1);
+            true
+        });
+        drop(observed);
+        let listener = self.learned_listener.lock().unwrap().clone();
+        if let Some(listener) = listener.filter(|_| changed) {
+            listener();
+        }
+    }
+
     async fn write(&self, line: &[u8]) -> Result<(), RpcError> {
         let mut writer = self.writer.lock().await;
         let pipe = writer.as_mut().ok_or(RpcError::Closed)?;
@@ -1138,6 +1181,7 @@ impl PiRpc {
                     match message {
                         MODELS_PENDING => self.model_notice(Activation::Pending),
                         MODELS_READY => self.model_notice(Activation::Ready),
+                        MODELS_CHANGED => self.models_learned(),
                         _ => {
                             tracing::info!(target: "pi_hosted", head = %self.name, notice_text = %message, "hosted Pi head notice")
                         }
@@ -1146,10 +1190,9 @@ impl PiRpc {
                     tracing::warn!(target: "pi_hosted", head = %self.name, notice_text = %message, kind = ?record.notify_type.as_deref(), "hosted Pi head notice");
                 }
             }
-            (
-                Some("extension_ui_request"),
-                Some(method @ ("select" | "confirm" | "input" | "editor")),
-            ) => self.question(record, method),
+            (Some("extension_ui_request"), Some(method)) if QUESTIONS.contains(&method) => {
+                self.question(record, method);
+            }
             (Some("extension_error"), _) => {
                 tracing::warn!(
                     target: "pi_hosted",
@@ -1164,17 +1207,24 @@ impl PiRpc {
         }
     }
 
-    /// A record too long to keep in full, by the fields read from the part kept: a stored
-    /// user or extension message is still counted, so a stop never takes a long delivery
-    /// Pi stored for one it cleared, and an answer still settles its call, as
-    /// [`RpcError::Unreadable`] unless Pi refused the command, rather than leaving it to
-    /// time out.
-    fn long_record(&self, record: &Head) {
-        match record.kind.as_deref() {
-            Some("message_end") if matches!(record.role.as_deref(), Some("user" | "custom")) => {
+    /// Handle a record that was too long to keep in full, from the fields in the part that was
+    /// kept:
+    /// - A user or extension message that Pi stored is still counted. Otherwise a stop would
+    ///   take that message for one that Pi had dropped from its queue.
+    /// - A response still settles its call, as [`RpcError::Unreadable`] unless Pi refused the
+    ///   command. Otherwise the call would wait until it times out.
+    /// - An extension's question still gets its answer.
+    fn long_record(self: &Arc<Self>, record: &Head) {
+        match (record.kind.as_deref(), record.method.as_deref()) {
+            (Some("message_end"), _)
+                if matches!(record.role.as_deref(), Some("user" | "custom")) =>
+            {
                 self.observed.lock().unwrap().stored += 1;
             }
-            Some("response") => {
+            (Some("extension_ui_request"), Some(method)) if QUESTIONS.contains(&method) => {
+                self.question(record, method);
+            }
+            (Some("response"), _) => {
                 let Some(id) = record.id.as_ref().and_then(Value::as_str) else {
                     return;
                 };
@@ -1227,6 +1277,17 @@ pub(crate) fn retry_event(line: &[u8]) -> Option<RetryEvent> {
         "auto_retry_end" => Some(RetryEvent::Cleared),
         _ => None,
     }
+}
+
+/// Whether `line` is one of the records Pi writes for every piece of a reply or of a tool's
+/// output. The module does nothing with them: Pi's extension reports each piece as it comes,
+/// and the whole message and result come in records of their own.
+pub(super) fn is_progress(line: &str) -> bool {
+    let (record, _) = Head::read(line.as_bytes());
+    matches!(
+        record.kind.as_deref(),
+        Some("message_update" | "tool_execution_update")
+    )
 }
 
 /// The fields of one of Pi's records that the module acts on. They are read in place,

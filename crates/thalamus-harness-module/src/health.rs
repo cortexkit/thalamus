@@ -34,6 +34,7 @@ struct Readiness {
     settings_warnings: Vec<String>,
     missing_daemon_ops: Vec<&'static str>,
     vault_relay: Option<String>,
+    vault_relay_recovered: bool,
     migration: Option<String>,
     host: Option<String>,
     host_summary: &'static str,
@@ -92,6 +93,7 @@ impl Default for Health {
                 settings_warnings: Vec::new(),
                 missing_daemon_ops: Vec::new(),
                 vault_relay: None,
+                vault_relay_recovered: false,
                 migration: Some("ledger migrations not ready".into()),
                 host: None,
                 host_summary: HOST_NOT_READY,
@@ -360,6 +362,12 @@ impl Health {
             .unwrap_or_else(|p| p.into_inner())
             .vault_relay = Some(reason);
     }
+
+    pub(crate) fn vault_relay_recovered(&self) {
+        let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
+        r.vault_relay = None;
+        r.vault_relay_recovered = true;
+    }
     /// Record the held hosts adopted with settings this build wouldn't launch them with
     /// (`Some` naming each and what differs), or that there is none (`None`).
     pub(crate) fn held_settings(&self, flagged: Option<String>) {
@@ -533,7 +541,11 @@ impl Health {
             "host_readiness":component(&r.host),"bridge_handshake":component(&None),
             "observation_quality":component(&r.observation),
             "routing_outbox":component(&r.routing_outbox),
-            "vault_relay":component(&r.vault_relay),
+            "vault_relay":if r.vault_relay_recovered && r.vault_relay.is_none() {
+                json!({"ready":true, "reason":null, "warning":"Hosts started without the vault relay need another launch for vault access."})
+            } else {
+                component(&r.vault_relay)
+            },
             "held_settings":component(&r.held_settings),
             "opencode_billing":component(&billing),
             "held_runs":component(&held_runs),
