@@ -1944,7 +1944,8 @@ async fn without_sealed_history_a_move_id_is_an_unknown_member() {
 }
 
 /// The two answers as other modules read them. With `THALAMUS_DESCRIBE_SAMPLE_DIR` they are
-/// written there instead of compared.
+/// written there instead of compared. The module's own version, which every release raises, isn't
+/// compared.
 fn record_describes(without: &Value, with: &Value) {
     let samples = [
         (
@@ -1964,7 +1965,9 @@ fn record_describes(without: &Value, with: &Value) {
             std::fs::write(Path::new(&folder).join(name), format!("{text}\n")).unwrap();
             continue;
         }
-        let recorded: Value = serde_json::from_str(recorded).unwrap();
+        let mut recorded: Value = serde_json::from_str(recorded).unwrap();
+        assert_eq!(answer["implementation_version"], env!("CARGO_PKG_VERSION"));
+        recorded["implementation_version"] = answer["implementation_version"].clone();
         assert_eq!(*answer, recorded, "{name}");
     }
 }
