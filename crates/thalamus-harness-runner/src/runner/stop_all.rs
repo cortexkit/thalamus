@@ -19,6 +19,10 @@ use cortexkit_role_tool_provider::{ops::TOOL_STOP_SESSION, STOP_SESSION_V1};
 /// How often the runner looks whether the cancelled turn's end is stored yet.
 const TURN_END_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// The `session.stop_all` requests in progress: the session, the request's id, and the lock that
+/// repeats of the same request take one after the other.
+pub(super) type InProgress = BTreeMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
+
 /// A `session.stop_all` in progress. While one is there, no prompt of its session goes out.
 struct Stopping<'a> {
     runner: &'a Runner,

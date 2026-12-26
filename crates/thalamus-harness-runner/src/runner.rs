@@ -2812,9 +2812,7 @@ pub struct Runner {
     /// The exact output cap last answered to each session's host plugin, if any.
     answered_output_caps: Mutex<BTreeMap<String, Option<u64>>>,
     delivery_offers: Mutex<std::collections::BTreeSet<String>>,
-    /// The `session.stop_all` requests in progress: the session, the request's id, and the lock
-    /// that repeats of the same request take one after the other.
-    stopping_everything: Mutex<BTreeMap<(String, String), Arc<tokio::sync::Mutex<()>>>>,
+    stopping_everything: Mutex<stop_all::InProgress>,
     /// The parts each session's signed floor leaves out of a request rendered without a
     /// compaction view, kept while nothing they were read from can change
     /// ([`signed_floor::FloorDrops`]).
