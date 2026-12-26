@@ -11,7 +11,6 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 const CUT: &str = "00000000000000000000000000000042";
-const EARLIER_CUT: &str = "00000000000000000000000000000041";
 /// The agent and the version that the test registry and the test host know.
 const MOVED_AGENT: &str = "agent-1";
 const PI_VERSION: &str = "1.11.0";
@@ -157,7 +156,7 @@ impl Arrival {
             Ok(json!({"state":"elsewhere", "agent_id":MOVED_AGENT, "holder_name":"Example"})),
         );
         let root = rig.f._dir.path().canonicalize().unwrap();
-        std::fs::create_dir(root.join("project")).unwrap();
+        std::fs::create_dir_all(root.join("project")).unwrap();
         let journals = Arc::new(Journals {
             root,
             cuts: Mutex::default(),
@@ -232,40 +231,8 @@ impl Arrival {
             .unwrap();
     }
 
-    /// Everything the store holds for the chat, as text, by table.
     fn records(&self) -> BTreeMap<String, Vec<String>> {
-        let key = reference("pattern");
-        self.rig
-            .f
-            .store
-            .with_read(|conn| {
-                let mut found = BTreeMap::new();
-                for table in move_sessions::tables_of(conn)? {
-                    let columns = move_sessions::columns_of(conn, &table)?;
-                    let named = ["session_ref", "session_id", "session"];
-                    let Some(column) = named.iter().find(|name| columns.iter().any(|c| c == *name))
-                    else {
-                        continue;
-                    };
-                    let mut query = conn.prepare(&format!(
-                        "SELECT * FROM {} WHERE {column}=?1",
-                        move_sessions::quote(&table)
-                    ))?;
-                    let rows: Vec<String> = query
-                        .query_map([&key], |row| {
-                            let cells: Vec<_> = (0..columns.len())
-                                .map(|at| row.get::<_, rusqlite::types::Value>(at))
-                                .collect::<rusqlite::Result<_>>()?;
-                            Ok(format!("{cells:?}"))
-                        })?
-                        .collect::<rusqlite::Result<_>>()?;
-                    if !rows.is_empty() {
-                        found.insert(table, rows);
-                    }
-                }
-                Ok(found)
-            })
-            .unwrap()
+        self.rig.records("pattern")
     }
 
     /// Give the old record a row in every table that keeps something of a chat, as a busy chat
@@ -543,29 +510,7 @@ async fn only_a_chat_that_is_elsewhere_and_has_no_data_here_makes_way_for_a_move
 #[tokio::test]
 async fn a_move_that_does_not_happen_leaves_the_waiting_chat_as_it_was() {
     let mut this = Arrival::elsewhere().await;
-    this.rig
-        .f
-        .store
-        .with_conn_fenced(|tx| {
-            tx.execute(
-                "INSERT INTO runner_move_cut VALUES (?1,'[]','activated')",
-                [EARLIER_CUT],
-            )?;
-            tx.execute(
-                "INSERT INTO runner_move_receive VALUES (?1,?2,'native-pattern',?3,1)",
-                params![
-                    reference("pattern"),
-                    EARLIER_CUT,
-                    json!({"folder":{"project":"the-project","path":"/here"}, "kind":"pi",
-                        "native":"native-pattern", "agent":MOVED_AGENT, "version":PI_VERSION,
-                        "digest":{"end":1, "digest":"d", "floor":0,
-                            "midstate":{"chaining":"c", "tail":""}},
-                        "billing_cut":{"bytes":9}})
-                    .to_string()
-                ],
-            )
-        })
-        .unwrap();
+    this.rig.arrived_once("pattern");
     let before = this.records();
     let unchanged = async |this: &Arrival, why: &str| {
         assert_eq!(this.records(), before, "{why}");
@@ -707,7 +652,7 @@ async fn a_move_whose_import_failed_still_keeps_the_bring_back_task_away() {
 }
 
 /// Agents and Projects, whose answer is still on its way while something else happens.
-struct Slow<F>(F);
+pub(super) struct Slow<F>(pub(super) F);
 
 #[async_trait::async_trait]
 impl<F, R> Residence for Slow<F>

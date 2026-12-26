@@ -8,6 +8,8 @@ use serde::Deserializer;
 use std::num::NonZeroU64;
 use tokio::time::Instant;
 
+mod unheld;
+
 /// Only `Forward` permits forwarding a request that has a lease.
 #[derive(Debug, PartialEq)]
 pub enum Answer {
@@ -374,12 +376,35 @@ impl Runner {
         deadline: Instant,
         relay: &Relay,
     ) -> Result<(), Stop> {
+        let step = plugin_request_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let mut revision = revision;
+        if let Some(credential_id) = credential_id {
+            let found = self
+                .find_limit(
+                    session,
+                    run_id,
+                    revision,
+                    credential_id,
+                    &step,
+                    plugin_request_id,
+                    deadline,
+                    Some(relay),
+                )
+                .await?;
+            let Some(found) = found else {
+                return Ok(());
+            };
+            revision = found;
+        }
         self.check_spend_until(
             session,
             run_id,
             revision,
             credential_id,
             plugin_request_id,
+            step,
             false,
             deadline,
             Some(relay),
@@ -412,23 +437,37 @@ impl Runner {
                 // a stored spend pause (above) takes precedence.
                 return Ok(Checked::default());
             };
-            if run.budget_hold.is_none() {
-                return Ok(Checked::default());
-            }
             let relay = self
                 .store
                 .routing
                 .read()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
+            let deadline = Instant::now() + VERDICT_WAIT;
+            let found = self
+                .find_limit(
+                    session,
+                    run_id,
+                    run.spend_revision(),
+                    credential_id,
+                    messages_digest,
+                    None,
+                    deadline,
+                    relay.as_deref(),
+                )
+                .await?;
+            let Some(revision) = found else {
+                return Ok(Checked::default());
+            };
             self.check_spend_until(
                 session,
                 run_id,
-                run.spend_revision(),
+                revision,
                 Some(credential_id),
-                Some(messages_digest),
+                None,
+                messages_digest.to_owned(),
                 true,
-                Instant::now() + VERDICT_WAIT,
+                deadline,
                 relay.as_deref(),
             )
             .await
@@ -453,15 +492,13 @@ impl Runner {
         run_id: &str,
         revision: u64,
         credential_id: Option<&str>,
-        request_key: Option<&str>,
+        plugin_request_id: Option<&str>,
+        key: String,
         claude: bool,
         deadline: Instant,
         relay: Option<&Relay>,
     ) -> Result<Checked, Stop> {
         let deadline = deadline.min(Instant::now() + VERDICT_WAIT);
-        let key = request_key
-            .map(str::to_owned)
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let plan = self
             .store
             .snapshot(session, |tx| {
@@ -682,7 +719,7 @@ impl Runner {
                 };
                 let pause = VerdictPause {
                     ordinal,
-                    plugin_request_id: request_key.filter(|_| !claude).map(str::to_owned),
+                    plugin_request_id: plugin_request_id.map(str::to_owned),
                     question,
                     spend_limit,
                     budget_verdict,

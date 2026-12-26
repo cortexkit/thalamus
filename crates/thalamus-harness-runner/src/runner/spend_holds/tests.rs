@@ -322,6 +322,35 @@ async fn budget_hold_terminal_release_commits_rolls_back_and_retries_after_resta
     assert!(f.runner.store.next_budget_release().unwrap().is_none());
 }
 
+/// The next try is due by the wall clock, which goes on while the computer sleeps.
+#[tokio::test]
+async fn budget_hold_release_looks_at_the_clock_again_within_a_minute() {
+    let f = stand_in::fixture();
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    f.runner.set_routing(relay.clone());
+    let session = start(&f, &stand_in::owner()).await;
+    admit_with(&fake, "hold-a");
+    ask(&f.runner, &session, "admit", None).await;
+    let id = run(&f.runner, &session).run_id;
+    end(&f.runner, &session, &id, "cancelled", None);
+    *fake.budget_release_reply.lock().unwrap() = Err(CallFailure::Unreachable);
+    for backoff_ms in [30_000, 60_000, 120_000] {
+        release_once(&f.runner.store, &relay, &f.runner.clock)
+            .await
+            .unwrap();
+        let pending = f.runner.store.next_budget_release().unwrap().unwrap();
+        assert_eq!(pending.due_ms, f.runner.now() + backoff_ms);
+        assert_eq!(
+            release_once(&f.runner.store, &relay, &f.runner.clock)
+                .await
+                .unwrap(),
+            Some(Duration::from_millis(backoff_ms.min(60_000)))
+        );
+        f.clock.store(pending.due_ms, SeqCst);
+    }
+}
+
 #[tokio::test]
 async fn budget_hold_every_terminal_state_owes_release_and_expiry_stops_retries() {
     let f = stand_in::fixture();

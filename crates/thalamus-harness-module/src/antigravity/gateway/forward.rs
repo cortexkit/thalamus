@@ -1,5 +1,6 @@
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use http_body_util::BodyExt;
@@ -9,7 +10,7 @@ use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::TokioExecutor;
 use serde_json::{json, Value};
 
-use super::upload::{self, Patience, Upload};
+use super::upload::{self, Progress, Upload};
 use super::{Account, Body, Refusal};
 use crate::Error;
 
@@ -52,6 +53,8 @@ pub struct ForkCall<'a> {
     pub trajectory: &'a str,
     /// When the request was built; a repeated send keeps it.
     pub at_ms: u64,
+    /// How far the request to the model comes.
+    pub(crate) progress: &'a Arc<Progress>,
 }
 
 /// Send to a synthetic upstream at a loopback socket address without following redirects.
@@ -90,7 +93,14 @@ impl Forward for SyntheticForward {
             .expect("a loopback socket address forms a valid HTTP URI");
         call.catalog.clear().await?;
         let body = Bytes::from(payload.to_string());
-        let response = upload::send(&self.client, upstream, body, &Patience::default()).await?;
+        let response = upload::send(
+            &self.client,
+            upstream,
+            body,
+            &upload::PATIENCE,
+            &Arc::default(),
+        )
+        .await?;
         Ok(response.map(|body| body.map_err(super::BoxError::from).boxed_unsync()))
     }
 }

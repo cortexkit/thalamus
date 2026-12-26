@@ -113,7 +113,7 @@ impl Tx<'_> {
         Ok(())
     }
     pub(crate) fn window_session_is_legacy(&self) -> rusqlite::Result<bool> {
-        self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_session s WHERE s.session_ref=?1 AND json_extract(s.record,'$.expired_at') IS NULL AND NOT EXISTS(SELECT 1 FROM harness_runner_window w WHERE w.session_ref=s.session_ref AND w.lineage=json_extract(s.record,'$.lineage')))", [self.session_ref], |r| r.get(0))
+        self.tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM harness_runner_session s WHERE s.session_ref=?1 AND json_extract(s.record,'$.expired_at') IS NULL AND NOT EXISTS(SELECT 1 FROM harness_runner_window w WHERE w.session_ref=s.session_ref AND w.lineage=json_extract(s.record,'$.lineage')))")?.query_row([self.session_ref], |r| r.get(0))
     }
     pub(crate) fn has_window_on(&self, lineage: &str) -> rusqlite::Result<bool> {
         self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_window WHERE session_ref=?1 AND lineage=?2)",
@@ -131,11 +131,11 @@ impl Tx<'_> {
         })
     }
     pub(crate) fn window_first(&self, lineage: &str) -> rusqlite::Result<u64> {
-        let installed: bool = self.tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_runner_window')", [], |r| r.get(0))?;
+        let installed: bool = self.tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_runner_window')")?.query_row([], |r| r.get(0))?;
         if !installed {
             return Ok(0);
         }
-        Ok(self.tx.query_row("SELECT first_ordinal FROM harness_runner_window WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,lineage], |r| read_u64(r, 0)).optional()?.unwrap_or(1))
+        Ok(self.tx.prepare_cached("SELECT first_ordinal FROM harness_runner_window WHERE session_ref=?1 AND lineage=?2")?.query_row(params![self.session_ref,lineage], |r| read_u64(r, 0)).optional()?.unwrap_or(1))
     }
 
     /// The last message a harness switch left behind in sealed files, when this session was
@@ -179,15 +179,15 @@ impl Tx<'_> {
     }
 
     pub(crate) fn window_len(&self, lineage: &str) -> rusqlite::Result<u64> {
-        self.tx.query_row(
-            "SELECT row_count FROM harness_runner_window WHERE session_ref=?1 AND lineage=?2",
-            params![self.session_ref, lineage],
-            |row| read_u64(row, 0),
-        )
+        self.tx
+            .prepare_cached(
+                "SELECT row_count FROM harness_runner_window WHERE session_ref=?1 AND lineage=?2",
+            )?
+            .query_row(params![self.session_ref, lineage], |row| read_u64(row, 0))
     }
 
     pub fn message_assignment(&self, mid: &str) -> rusqlite::Result<Option<Assigned>> {
-        self.tx.query_row("SELECT ordinal,written_at FROM harness_runner_message_index WHERE session_ref=?1 AND mid=?2", params![self.session_ref,mid], |r| Ok(Assigned { mid: mid.to_owned(), ordinal: read_u64(r, 0)?, written_at: read_u64(r, 1)? })).optional()
+        self.tx.prepare_cached("SELECT ordinal,written_at FROM harness_runner_message_index WHERE session_ref=?1 AND mid=?2")?.query_row(params![self.session_ref,mid], |r| Ok(Assigned { mid: mid.to_owned(), ordinal: read_u64(r, 0)?, written_at: read_u64(r, 1)? })).optional()
     }
 
     /// `mid`'s number when it names an entry of `lineage`: the line holds an entry with
@@ -261,11 +261,10 @@ impl Tx<'_> {
     pub(crate) fn window_cut(&self, lineage: &str) -> rusqlite::Result<Option<WindowCut>> {
         let raw: Option<String> = self
             .tx
-            .query_row(
+            .prepare_cached(
                 "SELECT cut FROM harness_runner_window WHERE session_ref=?1 AND lineage=?2",
-                params![self.session_ref, lineage],
-                |r| r.get(0),
-            )
+            )?
+            .query_row(params![self.session_ref, lineage], |r| r.get(0))
             .optional()?
             .flatten();
         raw.map(|raw| {
@@ -340,20 +339,9 @@ impl Tx<'_> {
                 assigned.push(existing);
                 continue;
             }
-            // The catalog retains the ordinal high-water mark even when the
-            // retained window is empty.
-            let next = self.entry_catalog(lineage)?.end;
-            let catalog = self.entry_catalog(lineage)?;
-            if catalog.end != next {
-                if catalog.end != 0 {
-                    return Err(rusqlite::Error::InvalidQuery);
-                }
-                self.tx.execute("UPDATE harness_runner_lineage SET entry_count=?3,projection_through=?3 WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,lineage,sql_i64(next)?])?;
-                self.tx.execute("INSERT INTO harness_runner_window(session_ref,lineage,first_ordinal) VALUES (?1,?2,?3) ON CONFLICT(session_ref,lineage) DO UPDATE SET first_ordinal=excluded.first_ordinal", params![self.session_ref,lineage,sql_i64(next)?])?;
-            }
             self.insert_entry(session, entry, input.entry)?;
             for tag in input.tags {
-                self.tx.execute("INSERT INTO harness_runner_window_tag(session_ref,lineage,mid,part_id,n) VALUES (?1,?2,?3,?4,?5)", params![self.session_ref,lineage,mid,tag.part_id,sql_i64(tag.n)?])?;
+                self.tx.prepare_cached("INSERT INTO harness_runner_window_tag(session_ref,lineage,mid,part_id,n) VALUES (?1,?2,?3,?4,?5)")?.execute(params![self.session_ref,lineage,mid,tag.part_id,sql_i64(tag.n)?])?;
             }
             assigned.push(
                 self.message_assignment(mid)?
@@ -491,35 +479,66 @@ impl Tx<'_> {
     }
 
     pub fn transport(&self) -> rusqlite::Result<(u64, Value)> {
-        Ok(self
+        let (seq, state) = self.transport_shared()?;
+        Ok((seq, std::rc::Rc::unwrap_or_clone(state)))
+    }
+
+    /// [`Self::transport`] without a copy of the state. The row can hold an entry for each
+    /// reply whose display hasn't ended yet, thousands in a long intake, and a write reads
+    /// it for each message it stores, so a transaction decodes each stored version once.
+    pub(in crate::runner) fn transport_shared(
+        &self,
+    ) -> rusqlite::Result<(u64, std::rc::Rc<Value>)> {
+        // Every write of the row goes through `put_transport`, which raises its sequence
+        // number and forgets the decoded state; a row deleted with its session answers none.
+        let decoded = self.transport.borrow().clone();
+        if let Some((seq, state)) = decoded {
+            if self.transport_seq()? == Some(seq) {
+                return Ok((seq, state));
+            }
+        }
+        let stored = self
             .tx
-            .query_row(
+            .prepare_cached(
                 "SELECT seq,record FROM harness_runner_window_transport WHERE session_ref=?1",
-                [self.session_ref],
-                |row| Ok((read_u64(row, 0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()?
-            .map(|(seq, raw)| {
-                serde_json::from_str(&raw)
-                    .map(|value| (seq, value))
-                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+            )?
+            .query_row([self.session_ref], |row| {
+                Ok((read_u64(row, 0)?, row.get::<_, String>(1)?))
             })
-            .transpose()?
-            .unwrap_or((0, json!({}))))
+            .optional()?;
+        let Some((seq, raw)) = stored else {
+            return Ok((0, json!({}).into()));
+        };
+        #[cfg(any(test, feature = "test-seams"))]
+        crate::runner::tests_sweep_cost::decoded("window transport", raw.len());
+        let state: std::rc::Rc<Value> = serde_json::from_str::<Value>(&raw)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?
+            .into();
+        self.transport.replace(Some((seq, state.clone())));
+        Ok((seq, state))
+    }
+
+    /// The sequence number [`Self::put_transport`] raises with each change of the state, or
+    /// `None` when the session has none stored. It reads nothing of the state.
+    pub(in crate::runner) fn transport_seq(&self) -> rusqlite::Result<Option<u64>> {
+        self.tx
+            .prepare_cached("SELECT seq FROM harness_runner_window_transport WHERE session_ref=?1")?
+            .query_row([self.session_ref], |row| read_u64(row, 0))
+            .optional()
     }
 
     pub fn put_transport(&self, value: &Value) -> rusqlite::Result<u64> {
         if value.get("view").is_some() {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        let (seq, prior) = self.transport()?;
-        if prior == *value {
+        let (seq, prior) = self.transport_shared()?;
+        if *prior == *value {
             return Ok(seq);
         }
+        self.transport.replace(None);
         let seq = seq.checked_add(1).ok_or(rusqlite::Error::InvalidQuery)?;
-        self.tx.execute(
-            "INSERT INTO harness_runner_window_transport(session_ref,seq,record) VALUES (?1,?2,?3) ON CONFLICT(session_ref) DO UPDATE SET seq=excluded.seq,record=excluded.record",
-            params![self.session_ref, sql_i64(seq)?, value.to_string()],
+        self.tx.prepare_cached("INSERT INTO harness_runner_window_transport(session_ref,seq,record) VALUES (?1,?2,?3) ON CONFLICT(session_ref) DO UPDATE SET seq=excluded.seq,record=excluded.record")?
+            .execute(params![self.session_ref, sql_i64(seq)?, value.to_string()],
         )?;
         Ok(seq)
     }

@@ -321,7 +321,7 @@ fn machine_checks_reuse_launch_refusals_and_respect_enablement() {
         machine::check_at(
             &settings,
             || Ok(crate::opencode2::machine_config::Paths::under(machine)),
-            &claude,
+            || crate::claude_code::host::managed_settings::check(&claude),
             &mut findings,
         );
         findings

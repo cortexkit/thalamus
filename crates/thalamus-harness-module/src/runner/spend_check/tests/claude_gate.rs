@@ -69,7 +69,7 @@ impl Rig {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn claude_spend_gate_can_use_the_routing_grant_before_restart_turn_returns() {
     use crate::runner::{RestartOfferGate, RESTART_OFFER_GATES};
 
@@ -152,7 +152,7 @@ async fn claude_spend_gate_can_use_the_routing_grant_before_restart_turn_returns
     assert_eq!(rig.stored().spend_checks.unwrap().ordinal, 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn claude_spend_gate_reuses_the_verdict_id_for_resent_messages_and_stops_while_paused() {
     let rig = claude_rig(true).await;
     let [one, two, three] = ["first", "second", "third"].map(digest);
@@ -226,7 +226,7 @@ async fn claude_spend_gate_reuses_the_verdict_id_for_resent_messages_and_stops_w
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn claude_spend_gate_preserves_holdless_routing_and_does_not_write() {
     let rig = claude_rig(false).await;
     rig.f.runner.set_account_reuse(false);
@@ -270,7 +270,7 @@ async fn claude_spend_gate_preserves_holdless_routing_and_does_not_write() {
     assert!(rig.pricing.calls.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn claude_spend_gate_continuation_checks_the_billed_credential_with_the_same_ordinal() {
     use cortexkit_role_routing::capabilities::ACCOUNT_CONTINUE;
 
@@ -329,7 +329,7 @@ async fn claude_spend_gate_continuation_checks_the_billed_credential_with_the_sa
     ));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn claude_spend_gate_continuation_without_evidence_uses_a_live_ask() {
     let rig = claude_rig(false).await;
     assert_eq!(
@@ -350,7 +350,7 @@ async fn claude_spend_gate_continuation_without_evidence_uses_a_live_ask() {
     assert!(asks[1].get("selection_id").is_none());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn claude_payer_validates_delayed_tokens_against_the_stored_session_and_credential() {
     let mut rig = claude_rig(true).await;
     let digest = digest("first");

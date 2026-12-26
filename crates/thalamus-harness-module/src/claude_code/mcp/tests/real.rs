@@ -159,6 +159,8 @@ impl Run {
             .current_dir(self.path("work"))
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap())
+            // On Windows no program reaches the network without it.
+            .envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)))
             .env("HOME", self.path("home"))
             .env("XDG_CONFIG_HOME", self.path("home/xdg-config"))
             .env("XDG_DATA_HOME", self.path("home/xdg-data"))

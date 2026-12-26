@@ -201,7 +201,7 @@ while_paused!(
     }
 );
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn budget_check_watcher_and_restart_leave_pause_and_pending_send_untouched() {
     let mut rig = Rig::start(stand_in::owner(), false, true).await;
     rig.pause().await;

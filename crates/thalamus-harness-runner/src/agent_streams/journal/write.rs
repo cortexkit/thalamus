@@ -190,13 +190,7 @@ pub(crate) fn make_dirs(folder: &Path) -> Result<(), Refused> {
 }
 
 fn sync(folder: &Path) -> Result<(), Refused> {
-    #[cfg(unix)]
-    std::fs::File::open(folder)
-        .and_then(|folder| folder.sync_all())
-        .map_err(failed)?;
-    #[cfg(not(unix))]
-    let _ = folder;
-    Ok(())
+    thalamus_harness::files::sync_dir(folder).map_err(failed)
 }
 
 fn build(order: &Order<'_>, records: &mut Records, folder: &Path) -> Result<(), Refused> {

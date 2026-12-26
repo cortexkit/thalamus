@@ -5,6 +5,29 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+#[path = "managed_settings/computer.rs"]
+mod computer;
+
+/// Check every place where a policy for Claude Code can stand on this computer. Claude Code
+/// takes the first one that has any; each is checked here, because a lower one counts as soon
+/// as the higher one goes.
+pub(crate) fn check_computer() -> Result<(), String> {
+    check_places(computer::places())?;
+    check(platform_path())
+}
+
+fn check_places(places: Vec<computer::Place>) -> Result<(), String> {
+    for (place, policy) in places {
+        let policy = policy.map_err(|why| format!("{} {why}", place.display()))?;
+        if let Some(settings) = policy {
+            let mut policy = Policy::default();
+            policy.take(&settings, &place)?;
+            policy.check()?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn platform_path() -> &'static Path {
     #[cfg(target_os = "macos")]
     let path = "/Library/Application Support/ClaudeCode/managed-settings.json";
@@ -86,6 +109,10 @@ impl Policy {
         }
         let value: Value = serde_json::from_slice(bytes)
             .map_err(|error| format!("{} malformed: {error}", path.display()))?;
+        self.take(&value, path)
+    }
+
+    fn take(&mut self, value: &Value, path: &Path) -> Result<(), String> {
         let object = value
             .as_object()
             .ok_or_else(|| format!("{} malformed: expected an object", path.display()))?;
@@ -179,6 +206,57 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::path::PathBuf;
+
+    /// A company's policy usually stands in a macOS profile or in the Windows registry.
+    #[test]
+    fn a_policy_that_the_system_keeps_is_refused_like_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = dir.path().join("somebody");
+        std::fs::create_dir(&ours).unwrap();
+        let profile = |folder: &Path, settings: &Value| {
+            let file = folder.join("com.anthropic.claudecode.plist");
+            plist::to_file_binary(file, settings).unwrap();
+        };
+        let look = |user| check_places(computer::profiles(dir.path(), Some(user)));
+        assert_eq!(look("somebody"), Ok(()));
+
+        profile(dir.path(), &json!({"cleanupPeriodDays": 20}));
+        assert_eq!(look("somebody"), Ok(()));
+        profile(
+            &ours,
+            &json!({"env": {"ANTHROPIC_BASE_URL": "https://gateway.example.invalid"}}),
+        );
+        let refused = look("somebody").unwrap_err();
+        assert!(refused.contains("env.ANTHROPIC_BASE_URL"), "{refused}");
+        assert!(refused.contains("somebody"), "{refused}");
+        assert_eq!(look("another"), Ok(()));
+
+        profile(dir.path(), &json!({"disableAllHooks": true}));
+        assert!(look("another").unwrap_err().contains("disableAllHooks"));
+        std::fs::write(dir.path().join("com.anthropic.claudecode.plist"), "<plist").unwrap();
+        assert!(look("another").unwrap_err().contains("malformed"));
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    #[ignore = "needs a policy with a gateway address in this computer's profile or registry"]
+    fn real_policy_that_the_system_keeps_is_found() {
+        let refused = check_computer().unwrap_err();
+        assert!(refused.contains("env.ANTHROPIC_BASE_URL"), "{refused}");
+    }
+
+    #[test]
+    fn a_registry_text_is_read_as_the_policy() {
+        let at = |text: &str| {
+            let place = PathBuf::from(r"HKLM\SOFTWARE\Policies\ClaudeCode\Settings");
+            check_places(vec![(place, computer::from_text(text))])
+        };
+        assert_eq!(at(""), Ok(()));
+        assert_eq!(at(r#"{"model":"opus"}"#), Ok(()));
+        let refused = at(r#"{"forceLoginMethod":"gateway"}"#).unwrap_err();
+        assert!(refused.contains("forceLoginMethod") && refused.contains("HKLM"));
+        assert!(at("{").unwrap_err().contains("malformed"));
+    }
 
     #[test]
     fn managed_settings_refuses_each_interfering_setting() {
