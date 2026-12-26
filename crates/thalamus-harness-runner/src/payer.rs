@@ -47,6 +47,12 @@ const TICK: Duration = Duration::from_secs(30);
 const WATERMARK_REUSE_MS: u64 = 60_000;
 const WATERMARK_BUDGET: Duration = Duration::from_secs(2);
 
+/// Whether what was done at `last` is due again at `now`. A clock that was set back since then
+/// says nothing about the time that passed, so it is due.
+fn due_again(last: u64, now: u64) -> bool {
+    now < last || now - last >= WATERMARK_REUSE_MS
+}
+
 /// How many outbox rows one payer-store transaction writes.
 pub(crate) const BATCH: usize = 256;
 
@@ -566,10 +572,7 @@ impl Payer {
     async fn watermark(&self) -> Option<u64> {
         let now = self.now();
         let mut cached = self.watermark.lock().await;
-        if cached
-            .0
-            .is_some_and(|last| now >= last && now - last < WATERMARK_REUSE_MS)
-        {
+        if cached.0.is_some_and(|last| !due_again(last, now)) {
             return cached.1;
         }
         cached.0 = Some(now);
@@ -669,7 +672,7 @@ pub(crate) async fn run(runner: std::sync::Weak<crate::runner::Runner>, payer: A
                 }
             }
             let now = payer.now();
-            if now.saturating_sub(swept_at) >= WATERMARK_REUSE_MS {
+            if due_again(swept_at, now) {
                 swept_at = now;
                 if let Err(error) = payer.sweep_for_runner(&runner).await {
                     tracing::warn!(target: "payer", %error, "finished sessions' payer rows could not be pruned yet");
@@ -680,5 +683,18 @@ pub(crate) async fn run(runner: std::sync::Weak<crate::runner::Runner>, payer: A
             _ = payer.wake.notified() => {}
             _ = tokio::time::sleep(TICK) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clock_that_was_set_back_puts_no_sweep_off() {
+        let swept_at = 10 * WATERMARK_REUSE_MS;
+        assert!(!due_again(swept_at, swept_at + WATERMARK_REUSE_MS - 1));
+        assert!(due_again(swept_at, swept_at + WATERMARK_REUSE_MS));
+        assert!(due_again(swept_at, swept_at - 1));
     }
 }
