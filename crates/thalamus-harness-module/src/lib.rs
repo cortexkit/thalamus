@@ -78,6 +78,7 @@ pub(crate) use thalamus_harness_runner::host_db;
 mod catalog_trust;
 mod journal_hosts;
 mod kept_requests;
+mod listed_logins;
 pub mod model_facts;
 pub mod module_secrets;
 pub mod move_sessions;
@@ -112,6 +113,7 @@ pub(crate) mod scenario_copy;
 pub use thalamus_harness_runner::session_events;
 pub mod session_rows;
 pub mod staging;
+mod upload;
 mod upstream_tls;
 use thalamus_harness_runner::store_schema;
 pub mod vault_relay;
@@ -121,8 +123,6 @@ pub mod wire;
 pub(crate) use thalamus_harness_support::absent;
 pub use thalamus_harness_support::{management, now, Error, MODULE_ID};
 pub(crate) use thalamus_harness_support::{module_identity, private_fs, sqlite_integer};
-
-pub use thalamus_harness_runner::runner_module;
 
 #[cfg(test)]
 pub(crate) use thalamus_harness_runner::step_cost;

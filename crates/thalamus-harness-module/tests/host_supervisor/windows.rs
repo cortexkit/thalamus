@@ -36,6 +36,7 @@ fn test_process_fixture() {
                     token_variable: "TEST_PLUGIN_TOKEN".into(),
                     token_fd_variable: Some(TOKEN_HANDLE.into()),
                     withhold_token: false,
+                    model_list: None,
                 }),
                 ..Default::default()
             };

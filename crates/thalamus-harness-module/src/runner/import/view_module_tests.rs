@@ -66,11 +66,11 @@ async fn import_view_pi_start_gates_sends_and_applies_the_cut_before_adoption() 
             .code,
         "session_moving"
     );
-    let mut wrong_folder = chat.binding.clone();
-    wrong_folder.set_folder("/tmp/other");
+    let mut no_folder = chat.binding.clone();
+    no_folder.stamp.as_mut().unwrap().workdir = None;
     assert_eq!(
         chat.f
-            .call(&wrong_folder, "harness.host_start", spec.clone())
+            .call(&no_folder, "harness.host_start", spec.clone())
             .await
             .unwrap_err()
             .code,

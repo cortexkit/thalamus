@@ -1,0 +1,9 @@
+{
+  "code": "session_restoring",
+  "detail": {
+    "folder": "/old/work",
+    "reason": "needs_folder",
+    "retry_after_ms": 5000
+  },
+  "message": "Choose a folder for this chat on this computer to bring it back. Its previous folder was /old/work."
+}

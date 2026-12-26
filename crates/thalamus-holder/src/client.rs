@@ -764,7 +764,12 @@ pub trait AttachPolicy: Sync + Send {
     async fn measured_again(&self, record: &HolderRecord) -> Option<Box<dyn AttachPolicy>>;
     fn admit(&self, record: &HolderRecord, replacing: bool) -> Result<(), String>;
     fn take_silent(&self, record: &HolderRecord) -> bool;
-    fn note_missing_relay(&self, record: &HolderRecord);
+    /// Check whether an attachment can go on with this result of restoring the grant.
+    fn check_relay_read(
+        &self,
+        record: &HolderRecord,
+        restored: Result<Option<bool>, String>,
+    ) -> Result<(), String>;
     fn execute_routes(&self) -> &'static [&'static str];
 }
 
@@ -917,6 +922,26 @@ pub(crate) struct AttachmentWriter {
     writer: Writer,
     pub generation: u64,
     next_id: u64,
+}
+
+/// Both halves of an attachment over `stream`, without a holder's greeting.
+#[cfg(test)]
+pub(crate) fn halves_for_test(
+    stream: tokio::net::TcpStream,
+) -> (AttachmentReader, AttachmentWriter) {
+    let (read, writer) = stream.into_split();
+    (
+        AttachmentReader {
+            reader: BufReader::new(read),
+            inbox: VecDeque::new(),
+            exit: None,
+        },
+        AttachmentWriter {
+            writer,
+            generation: 1,
+            next_id: 1,
+        },
+    )
 }
 
 impl AttachmentWriter {

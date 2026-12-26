@@ -1,0 +1,7 @@
+{
+  "method": "agent_streams.choose_folder",
+  "params": {
+    "folder": "/fixture/chosen",
+    "session_ref": "00000000000000000000000000000001"
+  }
+}

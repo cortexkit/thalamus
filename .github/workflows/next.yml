@@ -1,0 +1,51 @@
+name: Record samples
+
+# Not for main.
+on:
+  push:
+    branches: ['record-*']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+concurrency:
+  group: next-changes-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  record:
+    name: Record
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - run: |
+          # record the sample sets of the joined tree into target/rec/out; the caller places them
+          set +e; export CARGO_INCREMENTAL=0
+          F="--features thalamus-harness-module/test-support"; O=$PWD/target/rec/out; rm -rf target/rec; mkdir -p "$O"
+          cargo test -q --locked -p thalamus-harness-module $F --lib --no-run > target/rec/build.txt 2>&1 || { grep -aE -A14 "^error" target/rec/build.txt | head -120; exit 1; }
+          bad=0
+          rec() { # variable, folder, filter
+            env "$1=$O/$2" cargo test -q --locked -p thalamus-harness-module $F --lib "$3" > "target/rec/$2.txt" 2>&1 || { bad=1; tail -30 "target/rec/$2.txt"; }
+            [ -d "$O/$2" ] && (cd "$O/$2" && sha256sum $(ls | grep -v SHA256SUMS) > SHA256SUMS; echo "$2: $(ls | wc -l) files")
+          }
+          rec THALAMUS_HARNESS_NOT_INSTALLED_VECTOR_OUTPUT thalamus-harness-not-installed-v1.2 harness_programs::
+          rec THALAMUS_HARNESS_INSTALL_VECTOR_OUTPUT thalamus-harness-install-v1.6 harness_management_install_vectors
+          rec THALAMUS_HARNESS_SWITCHED_OFF_VECTOR_OUTPUT thalamus-harness-switched-off-v1 switched_off
+          rec THALAMUS_SERVES_ABSENT_VECTOR_OUTPUT routing-runner-serves-v4 the_reasons_for_an_absent
+          mkdir -p "$O/describe"
+          THALAMUS_DESCRIBE_PIN_DIR="$O/describe" cargo test -q --locked -p thalamus-harness-runner --lib every_role_describe_matches 2>&1 | tail -4
+          THALAMUS_BUDGET_BODIES_WRITE=1 cargo test -q --locked -p thalamus-harness-module $F --lib a_limit_set_in_the_middle 2>&1 | tail -4
+          cp -r crates/thalamus-harness-module/test-vectors/thalamus-budget-bodies-v2 "$O/"
+          THALAMUS_RUNNER_ENTRY_SAMPLES="$O/thalamus-folder-gone-v1" cargo test -q --locked -p thalamus-harness-runner --lib a_message_stays_with_its_sender_until 2>&1 | tail -4
+          tar czf target/rec/vectors.tgz -C "$O" .; ls "$O"
+          exit $bad
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with: { name: samples, path: target/rec/vectors.tgz, if-no-files-found: ignore }

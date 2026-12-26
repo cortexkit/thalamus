@@ -259,6 +259,39 @@ async fn host_unavailable_send_handed_at_minute_four_never_times_out() {
     assert_eq!(given_to_host(&f, "held prompt"), 1);
 }
 
+/// The five minutes can pass while the computer sleeps, with no look at the host.
+#[tokio::test]
+async fn host_unavailable_send_goes_out_when_its_host_is_back_after_a_sleep() {
+    let (f, held, keys) = unavailable().await;
+    let reference = owner().session_ref().unwrap();
+    f.clock
+        .store(held.accepted_at + 3_600_000, Ordering::SeqCst);
+    *f.host.keys.lock().unwrap() = keys;
+    f.runner.sweep().await;
+    f.observe(&reference).await;
+    assert_eq!(given_to_host(&f, "held prompt"), 1);
+    assert_ne!(send_status(&f, "held").await["state"], "not_delivered");
+}
+
+/// A wait past its time doesn't stay open when nothing ever tries the host.
+#[tokio::test]
+async fn host_unavailable_ends_without_a_try_after_as_much_time_again() {
+    let (f, held, _) = unavailable().await;
+    let reference = owner().session_ref().unwrap();
+    let past = held.accepted_at + 3_600_000;
+    for (now, ended) in [
+        (past, false),
+        (past + 299_999, false),
+        (past + 300_000, true),
+    ] {
+        f.clock.store(now, Ordering::SeqCst);
+        let guard = f.runner.lock(&reference).await;
+        f.runner.host_waiting(&reference, None).unwrap();
+        drop(guard);
+        assert_eq!(send_record(&f, "held").not_delivered.is_some(), ended);
+    }
+}
+
 #[tokio::test]
 async fn host_unavailable_never_times_out_a_retry_previously_handed_to_any_host() {
     use thalamus_harness::ledger::{NotSentReason, Timestamp};
