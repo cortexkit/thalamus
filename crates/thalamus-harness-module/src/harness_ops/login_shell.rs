@@ -18,7 +18,7 @@ use crate::harness_versions::{read_file, replace_file};
 const FILE: &str = "login-path.json";
 const FILE_LIMIT: usize = 256 * 1024;
 /// A person can install a version manager, or another Node with one, while the module runs.
-const ASK_AGAIN: Duration = Duration::from_secs(5 * 60);
+pub(super) const ASK_AGAIN: Duration = Duration::from_secs(5 * 60);
 
 pub(super) struct LoginShell {
     root: PathBuf,
@@ -34,7 +34,8 @@ pub(super) struct LoginShell {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Ask {
     Once,
-    /// For a person who looks at the status, perhaps after having installed something.
+    /// For a person who looks at the status or sets a program up, perhaps after having installed
+    /// something.
     Again,
 }
 

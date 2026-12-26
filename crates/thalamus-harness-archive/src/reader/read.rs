@@ -163,7 +163,8 @@ fn unframe_described(out: &mut Map<String, Value>) {
     }
     out.insert("host_frames".into(), Value::Array(kept));
     for member in ["host_frames", "host_parts"] {
-        if out[member].as_array().is_some_and(Vec::is_empty) {
+        let list = out.get(member).and_then(Value::as_array);
+        if list.is_some_and(Vec::is_empty) {
             out.remove(member);
         }
     }

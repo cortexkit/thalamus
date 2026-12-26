@@ -139,6 +139,22 @@ impl Tx<'_> {
         )
     }
 
+    /// No late result is owed to the session as a notice any more.
+    pub(in crate::runner) fn drop_late_notices(&self, now: u64) -> rusqlite::Result<()> {
+        let owed = self
+            .tx
+            .prepare(
+                "SELECT call_key FROM harness_runner_yielded_call
+                 WHERE session_ref=?1 AND noticed_at IS NULL",
+            )?
+            .query_map([self.session_ref], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for key in owed {
+            self.yielded_call_noticed(&key, now)?;
+        }
+        Ok(())
+    }
+
     /// The handed-back call `key`'s notice was stored, or can never be: its late result is
     /// no longer owed to the session.
     pub(crate) fn yielded_call_noticed(&self, key: &str, now: u64) -> rusqlite::Result<()> {

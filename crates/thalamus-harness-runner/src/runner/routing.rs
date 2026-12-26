@@ -969,7 +969,7 @@ impl Runner {
         // pinned, or offer it to a host whose run has ended.
         match self
             .store
-            .snapshot(session, |tx| tx.run::<RunRecord>(&run.run_id))
+            .snapshot(session, |tx| tx.run_state::<RunRecord>(&run.run_id))
         {
             Ok(Some(current)) if !current.terminal() => {
                 relay.record_question(session, &run.run_id, report_request_id, &selection);

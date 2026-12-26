@@ -838,11 +838,7 @@ impl Runner {
             .await;
         *guard = Some(self.lock(reference).await);
         match answer {
-            Ok(false) => return Ok(true),
-            Ok(true) if awaiting_step => {
-                if self.waits_for_restart(reference)? {
-                    return Ok(true);
-                }
+            Ok(taken) if awaiting_step || !taken => {
                 let cancelled = self.store.snapshot(reference, |tx| {
                     Ok(tx
                         .run::<RunRecord>(&run_id)?
@@ -850,13 +846,15 @@ impl Runner {
                 })?;
                 if cancelled {
                     // The run was stopped while the host was given its prompt, and the stop
-                    // may have looked for the prompt before the host had it.
+                    // may have looked for the prompt before the host had it. An answer that
+                    // got lost doesn't say that the host didn't take it.
                     drop(guard.take());
-                    self.take_back_trigger(&session, &trigger).await;
+                    self.stop_trigger(reference, &session, &trigger).await;
                     *guard = Some(self.lock(reference).await);
                 }
+                return Ok(!taken || self.waits_for_restart(reference)?);
             }
-            Ok(true) => {
+            Ok(_) => {
                 let stopped = self.store.write(reference, |tx| {
                     let Some(mut run): Option<RunRecord> = tx.run_state(&run_id)? else {
                         return Ok(false);
@@ -904,21 +902,68 @@ impl Runner {
         })
     }
 
-    /// Take back resume prompt `trigger` of a run that no longer waits for it. A host can
-    /// hold the prompt without having run it (OpenCode 2, in the session's inbox), and would
-    /// run it with the session's next message: one more turn that nobody asked for. Called
-    /// without the session's lock.
-    pub(super) async fn take_back_trigger(&self, session: &SessionRecord, trigger: &str) {
-        let (Some(native), Ok(host)) = (&session.host, self.host_for(session)) else {
+    /// See to it that resume prompt `trigger` of a stopped run starts no turn: take it back, or
+    /// end the turn when the host has taken it already. Called without the session's lock.
+    pub(super) async fn stop_trigger(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        trigger: &str,
+    ) {
+        if !self.take_back_trigger(session, trigger).await {
+            self.end_trigger_turn(reference, session).await;
+        }
+    }
+
+    /// For a host whose answer to resume prompt `trigger` got lost, and which finds later that
+    /// it had taken the prompt: when the run no longer waits for it, end the turn that the
+    /// prompt started. The stop came before the host had the prompt, so it found nothing to
+    /// take back or to end. Called without the session's lock.
+    pub async fn stop_late_trigger(&self, reference: &str, trigger: &str) {
+        let pending = self.restart_trigger_pending(reference, trigger);
+        if let (Ok(false), Ok(Some(session))) = (pending, self.session(reference)) {
+            self.end_trigger_turn(reference, &session).await;
+        }
+    }
+
+    /// End the turn that the resume prompt of a stopped run started, unless a message is there
+    /// to be run: its turn must not be ended in the other's place, so the unwanted one runs on
+    /// before it.
+    async fn end_trigger_turn(&self, reference: &str, session: &SessionRecord) {
+        // No message is accepted between the look and the interrupt. One that is being
+        // accepted right now counts as there.
+        let Ok(_sends) = self.send_mutex(reference).try_lock_owned() else {
             return;
         };
-        if let Err(error) = host
+        let another = self
+            .store
+            .snapshot(reference, |tx| Ok(!tx.live_runs::<RunRecord>()?.is_empty()));
+        let (Some(native), Ok(host), Ok(false)) = (&session.host, self.host_for(session), another)
+        else {
+            return;
+        };
+        if let Err(error) = host.interrupt(&session.key, &native.id).await {
+            tracing::warn!(target: "runner", session = %reference, ?error,
+                "the turn that a stopped run's resume prompt started could not be stopped on its host");
+        }
+    }
+
+    /// Take back resume prompt `trigger` of a run that no longer waits for it. A host can
+    /// hold the prompt without having run it (OpenCode 2, in the session's inbox), and would
+    /// run it with the session's next message: one more turn that nobody asked for. `false`
+    /// when the host may have run it already, or still can. Called without the session's lock.
+    pub(super) async fn take_back_trigger(&self, session: &SessionRecord, trigger: &str) -> bool {
+        let (Some(native), Ok(host)) = (&session.host, self.host_for(session)) else {
+            return false;
+        };
+        let taken = host
             .withdraw_unstored(&session.key, &native.id, trigger)
-            .await
-        {
+            .await;
+        if let Err(error) = &taken {
             tracing::warn!(target: "runner", session = %session.session, %error,
                 "the resume prompt of a run that no longer waits could not be taken back; it may run with the next message");
         }
+        taken.is_ok()
     }
 
     /// Before the first resume prompt is offered for a run a restart cut, check whether the
@@ -1305,7 +1350,8 @@ pub(super) fn exclude_unrun_pi_reply(
     exclude_host_messages_in(tx, &[mid.to_owned()], now)
 }
 
-fn end(
+/// Write that `run` ended as `state`. A restart's wait for its resume is over then.
+pub(super) fn end(
     tx: &mut store::Tx<'_>,
     run: &mut RunRecord,
     now: u64,
@@ -2141,6 +2187,61 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status["state"], "paused", "{status}");
+    }
+
+    /// A person's stop can come before the host has the resume prompt, while its answer is on
+    /// the way or lost, or after it. When the host has taken the prompt, its turn is ended. A
+    /// prompt that is taken back starts none. The turn of a message that is being accepted
+    /// isn't ended in its place.
+    #[tokio::test]
+    async fn a_stopped_runs_resume_prompt_starts_no_turn() {
+        for (stop_first, answer, taken) in [
+            (true, None, true),
+            (true, None, false),
+            (true, Some(Ok(false)), true),
+            (false, None, true),
+        ] {
+            let case = format!("stop first {stop_first}, answer {answer:?}, taken {taken}");
+            let f = fixture();
+            let (binding, reference, run) = cut_after_a_tool_step(&f, &[]).await;
+            *f.host.restart_answer.lock().unwrap() = answer;
+            let before = f.host.session(|session| session.interrupts);
+            let stop = async || {
+                let stopped = f.call(&binding, "run.cancel", json!({"run_id": run})).await;
+                assert_eq!(stopped.unwrap(), json!("ack"), "{case}");
+            };
+            if stop_first {
+                let (release, fate) = tokio::sync::watch::channel(false);
+                let gate = std::sync::Arc::new(RestartOfferGate {
+                    arrived: Default::default(),
+                    release: fate,
+                });
+                let gates = || RESTART_OFFER_GATES.lock().unwrap();
+                gates().insert(reference.clone(), gate.clone());
+                let stopped = async {
+                    gate.arrived.notified().await;
+                    stop().await;
+                    *f.host.fail_withdraw.lock().unwrap() = taken;
+                    release.send_replace(true);
+                };
+                tokio::join!(offer_restart(&f, &reference), stopped);
+                gates().remove(&reference);
+            } else {
+                offer_restart(&f, &reference).await;
+                *f.host.fail_withdraw.lock().unwrap() = taken;
+                stop().await;
+            }
+            let interrupts = || f.host.session(|session| session.interrupts) - before;
+            assert_eq!(interrupts(), u32::from(taken), "{case}");
+            let status = f.call(&binding, "run.status", json!({"run_id": run})).await;
+            assert_eq!(status.unwrap()["state"], "cancelled", "{case}");
+            let sends = f.runner.send_gate(&reference).await;
+            f.runner.stop_late_trigger(&reference, "late").await;
+            assert_eq!(interrupts(), u32::from(taken), "{case}");
+            drop(sends);
+            f.runner.stop_late_trigger(&reference, "late").await;
+            assert_eq!(interrupts(), u32::from(taken) + 1, "{case}");
+        }
     }
 
     /// The runner's check before the first offer can come while the host can't be read yet

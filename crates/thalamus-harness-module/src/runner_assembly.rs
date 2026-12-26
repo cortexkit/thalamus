@@ -290,7 +290,7 @@ impl RunnerAssembly for crate::runner::Runner {
         clock: crate::runner::Clock,
     ) -> Result<Arc<Self>, crate::Error> {
         let move_hosts = Box::new(move_hosts::Adapters::from_hosts(&hosts));
-        Self::build(
+        let runner = Self::build(
             store,
             high_water,
             ledger,
@@ -301,7 +301,12 @@ impl RunnerAssembly for crate::runner::Runner {
             &ADAPTERS,
             move_hosts,
             move_fallbacks(),
-        )
+        )?;
+        // The module itself starts with `with_upgrade`. Many chats of the tests, which assemble
+        // their runner here, have a made-up folder.
+        #[cfg(any(test, feature = "test-support"))]
+        runner.look_for_folders(|_| false);
+        Ok(runner)
     }
 
     #[cfg(test)]

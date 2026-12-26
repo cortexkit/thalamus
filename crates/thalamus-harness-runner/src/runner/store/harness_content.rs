@@ -192,7 +192,7 @@ impl crate::runner::Runner {
 }
 
 /// Reads one session's messages from its harness's store.
-pub trait HarnessContent: Send + Sync {
+pub trait HarnessContent: Send + Sync + 'static {
     /// Whether the harness's store holds messages a restart left behind (the session
     /// record's `excluded_message_ids`) that this reader has to leave out itself.
     fn leaves_out(&self) -> bool {
@@ -271,13 +271,28 @@ pub trait HarnessContent: Send + Sync {
     }
     /// [`Self::messages`], awaited instead of blocking the calling thread. A harness read
     /// over HTTP (OpenCode 2's) runs on its own runtime and is awaited here. By default
-    /// the read happens before the answer is returned, which suits a local file read.
+    /// the whole batch is read in one job on a blocking thread: a local journal can have
+    /// megabytes to read and parse, or be locked by another read, and an async worker held
+    /// up by that serves no other session.
     fn messages_later(
-        &self,
+        self: Arc<Self>,
         mids: Vec<String>,
     ) -> futures_util::future::BoxFuture<'static, Result<HashMap<String, Value>, String>> {
-        let mids: Vec<&str> = mids.iter().map(String::as_str).collect();
-        Box::pin(std::future::ready(self.messages(&mids)))
+        #[cfg(any(test, feature = "test-seams"))]
+        let catching_up = CATCHING_UP.try_with(|()| ()).is_ok();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let mids: Vec<&str> = mids.iter().map(String::as_str).collect();
+                // The blocking thread doesn't inherit the caller's task-local mark.
+                #[cfg(any(test, feature = "test-seams"))]
+                if catching_up {
+                    return CATCHING_UP.sync_scope((), || self.messages(&mids));
+                }
+                self.messages(&mids)
+            })
+            .await
+            .map_err(|_| "harness store unreadable: the read stopped".to_owned())?
+        })
     }
     /// Read the indexed messages of a host run, oldest first, starting just after
     /// `previous` (`None` at the host session's start). The host lists every row, but
@@ -287,7 +302,7 @@ pub trait HarnessContent: Send + Sync {
     /// `full_pages` uses the full bounded page for sparse tool selections, where
     /// user and non-tool messages can sit between the requested ids.
     fn messages_run_later(
-        &self,
+        self: Arc<Self>,
         mids: Vec<String>,
         _previous: Option<String>,
         _full_pages: bool,

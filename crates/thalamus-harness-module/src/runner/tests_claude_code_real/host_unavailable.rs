@@ -91,6 +91,9 @@ async fn real_claude_code_host_unavailable_retires_before_a_delayed_start_and_ne
         .await
         .unwrap();
     rig.runner.age_host_wait_for_test(&reference, &id, 300_000);
+    // The first sweep past the deadline offers the prompt once more, the next one finds that
+    // this start failed too.
+    rig.runner.sweep().await;
     rig.runner.sweep().await;
     let ended = rig
         .call(

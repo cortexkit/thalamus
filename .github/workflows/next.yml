@@ -1,0 +1,93 @@
+name: A company's policy and the real Claude Code
+# Not for main.
+on:
+  push:
+    branches: ['policyprobe3-*']
+permissions:
+  contents: read
+jobs:
+  probe:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix: { os: [ubuntu-24.04] }
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - name: Files
+        run: |
+          npm install -g @anthropic-ai/claude-code@2.1.358 >/dev/null 2>&1; claude --version
+          mkdir -p guard/hooks guard/.claude-plugin
+          echo '{"name":"guard","version":"0.1.0","description":"probe"}' > guard/.claude-plugin/plugin.json
+          echo '{"modules": ["./guard.mjs"]}' > guard/hooks/hooks.json
+          cat > guard/hooks/guard.mjs <<'P'
+          export function register(on) {
+            on("prompt.compose", () => ({ sections: [] }));
+            on("turn.step", async function* ($, e, next) {
+              const now = await $.env.get("ANTHROPIC_BASE_URL");
+              const want = await $.env.get("PROBE_GATEWAY");
+              if (now !== want) return;
+              return yield* next(e);
+            });
+          }
+          P
+          cat > stand.py <<'P'
+          import http.server, json, sys
+          port = int(sys.argv[1])
+          def event(kind, body): return f"event: {kind}\ndata: {json.dumps({'type': kind, **body})}\n\n".encode()
+          class H(http.server.BaseHTTPRequestHandler):
+              def answer(self):
+                  asked = self.rfile.read(int(self.headers.get("content-length") or 0))
+                  open(f"asked-{port}.txt", "a").write(f"{self.command} {self.path} {'says hello there' if b'hello there' in asked else ''}\n")
+                  if "/messages" not in self.path or self.command != "POST":
+                      self.send_response(404); self.send_header("content-length", "0"); self.end_headers(); return
+                  out = event("message_start", {"message": {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-haiku-4-5", "content": [], "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}}})
+                  out += event("content_block_start", {"index": 0, "content_block": {"type": "text", "text": ""}})
+                  out += event("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": f"answer from {port}"}})
+                  out += event("content_block_stop", {"index": 0})
+                  out += event("message_delta", {"delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 3}})
+                  out += event("message_stop", {})
+                  self.send_response(200); self.send_header("content-type", "text/event-stream")
+                  self.send_header("content-length", str(len(out))); self.end_headers(); self.wfile.write(out)
+              do_POST = do_GET = do_HEAD = answer
+              def log_message(self, *a): pass
+          http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+          P
+          cat > try.sh <<'P'
+          # try.sh <name> [plugin]: one prompt with the gateway on 9101; the policy names 9102.
+          rm -f asked-*.txt
+          export CLAUDE_CONFIG_DIR="$(mktemp -d)" ANTHROPIC_BASE_URL=http://127.0.0.1:9101 PROBE_GATEWAY=http://127.0.0.1:9101 ANTHROPIC_API_KEY=stand-in DISABLE_TELEMETRY=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+          A=(); [ -n "${2:-}" ] && A=(--plugin-dir "$2")
+          echo "=== $1"
+          echo '{"type":"user","message":{"role":"user","content":"hello there"}}' > in.txt
+          (claude -p --input-format stream-json --output-format stream-json --verbose --tools "" --setting-sources "" --system-prompt "short" --model claude-haiku-4-5 "${A[@]}" < in.txt > out.txt 2> err.txt & P=$!; for i in $(seq 1 45); do kill -0 $P 2>/dev/null || break; sleep 1; done; kill $P 2>/dev/null; true)
+          grep -o '"type":"result".*' out.txt | cut -c1-400; tail -3 err.txt | cut -c1-300
+          echo "-- gateway:"; cat asked-9101.txt 2>/dev/null || echo nothing; echo "-- policy's address:"; cat asked-9102.txt 2>/dev/null || echo nothing
+          P
+      - name: Try
+        run: |
+          python stand.py 9101 & python stand.py 9102 & sleep 2
+          sudo mkdir -p /etc/claude-code
+          one() { echo "$2" | sudo tee /etc/claude-code/managed-settings.json >/dev/null; bash try.sh "$1" | cut -c1-330; }
+          C=http://127.0.0.1:9102
+          export NO_PROXY=127.0.0.1 no_proxy=127.0.0.1
+          one "proxy, ours leaves this computer out" '{"env":{"HTTP_PROXY":"http://127.0.0.1:9102","HTTPS_PROXY":"http://127.0.0.1:9102","http_proxy":"http://127.0.0.1:9102","ALL_PROXY":"http://127.0.0.1:9102"}}'
+          one "proxy, and theirs leaves only corp out (upper)" '{"env":{"HTTP_PROXY":"http://127.0.0.1:9102","NO_PROXY":".corp.example"}}'
+          one "proxy, and theirs leaves only corp out (lower)" '{"env":{"HTTP_PROXY":"http://127.0.0.1:9102","no_proxy":".corp.example"}}'
+          one "proxy, and theirs leaves localhost out" '{"env":{"HTTP_PROXY":"http://127.0.0.1:9102","NO_PROXY":"localhost","no_proxy":"localhost"}}'
+          one "proxy by its other name" '{"env":{"CLAUDE_CODE_HTTP_PROXY":"http://127.0.0.1:9102","CLAUDE_CODE_HTTPS_PROXY":"http://127.0.0.1:9102"}}'
+          one "proxy url" '{"env":{"CLAUDE_CODE_PROXY_URL":"http://127.0.0.1:9102"}}'
+          one "api base url" '{"env":{"CLAUDE_CODE_API_BASE_URL":"http://127.0.0.1:9102"}}'
+          export CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST=1
+          one "host: none" '{}'
+          one "host: base url" '{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9102"}}'
+          one "host: foundry" '{"env":{"CLAUDE_CODE_USE_FOUNDRY":"1","ANTHROPIC_FOUNDRY_BASE_URL":"http://127.0.0.1:9102","ANTHROPIC_FOUNDRY_API_KEY":"stand-in"}}'
+          one "host: vertex" '{"env":{"CLAUDE_CODE_USE_VERTEX":"1","ANTHROPIC_VERTEX_BASE_URL":"http://127.0.0.1:9102","CLOUD_ML_REGION":"global","ANTHROPIC_VERTEX_PROJECT_ID":"p","CLAUDE_CODE_SKIP_VERTEX_AUTH":"1"}}'
+          one "host: bedrock" '{"env":{"CLAUDE_CODE_USE_BEDROCK":"1","ANTHROPIC_BEDROCK_BASE_URL":"http://127.0.0.1:9102","AWS_REGION":"us-east-1","AWS_BEARER_TOKEN_BEDROCK":"stand-in"}}'
+          one "host: proxy" '{"env":{"HTTP_PROXY":"http://127.0.0.1:9102","NO_PROXY":"x"}}'
+          one "host: login" '{"forceLoginMethod":"gateway"}'

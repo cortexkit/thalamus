@@ -39,6 +39,7 @@ const FINDINGS: &[(&str, Severity, &str)] = &[
     ("plugin.folder_altered", Severity::Error, "A plugin folder that Third-Party Harnesses loads into its agents changed after install. Send a doctor report so it can be repaired."),
     ("data.permissions", Severity::Warning, "Other accounts on this computer can read Third-Party Harnesses' data. Run `chmod -R go-rwx` on the folder shown so only you can read it."),
     ("opencode.machine_config", Severity::Error, "A machine-wide OpenCode settings file is present, so Third-Party Harnesses refuses OpenCode chats. Move the file shown out of its folder."),
+    ("antigravity.managed_policy", Severity::Error, "Your company's Antigravity settings on this computer don't allow what Third-Party Harnesses needs, so Antigravity chats can't start. Ask whoever manages this computer to change them."),
     ("claude_code.managed_policy", Severity::Error, "This computer's managed Claude Code policy blocks what Third-Party Harnesses needs, so Claude Code chats can't start. Ask whoever manages this computer to change it."),
 ];
 

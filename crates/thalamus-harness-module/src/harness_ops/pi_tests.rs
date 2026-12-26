@@ -1,7 +1,7 @@
 //! What `harness.status` says of the Pi a person installed.
 
 use super::*;
-use crate::pi_program::find::PACKAGE;
+use crate::{harness_programs::Programs, pi_program::find::PACKAGE};
 
 impl Rig {
     /// Pi's package under npm prefix `prefix`, with its `pi`, and a Node of that prefix that
@@ -48,6 +48,7 @@ impl Rig {
             app_data: None,
             program_files: None,
             data_home: None,
+            shared_dirs: &[],
             login_dirs: &[],
         };
         let config = self.config(json!({"format": 2}));
@@ -117,4 +118,50 @@ async fn a_pi_that_cant_run_is_passed_over_and_its_reason_kept_when_none_can() {
     let row = rig.pi_row(&["lame", "good"]).await;
     assert_eq!(row["path"], json!(rig.path("lame/bin/pi")));
     assert_eq!(row["label"], "not_verified_yet");
+}
+
+/// Nobody has looked at the status since the person installed Pi under another Node.
+#[tokio::test]
+async fn an_install_finds_a_pi_that_only_the_persons_terminal_leads_to_by_now() {
+    const PARAMS: &[u8] = br#"{"harness":"pi"}"#;
+    let mut rig = Rig::searching(decisions::listed("2.1.10", 1, json!({})), &["bin"]);
+    let use_node = |rig: &Rig, node: &str| {
+        let bin = rig.path(&format!("versions/{node}/bin"));
+        fs::create_dir_all(&bin).unwrap();
+        rig.script(
+            "shell",
+            &format!(
+                "echo asked >> '{}'\nexport PATH='{}'\neval \"$4\"",
+                rig.path("shell-asked").display(),
+                bin.display()
+            ),
+        )
+    };
+    let shell = use_node(&rig, "v24");
+    Arc::get_mut(&mut rig.reader).unwrap().login.shells = Some(vec![shell]);
+    let _programs = Programs::new(rig.reader.clone());
+    let asked = || {
+        let lines = fs::read_to_string(rig.path("shell-asked")).unwrap();
+        lines.lines().count()
+    };
+
+    let missed = rig.reader.install(PARAMS).await.unwrap_err();
+    assert_eq!((&*missed.code, asked()), ("harness_not_installed", 1));
+
+    let pi = rig.npm_pi("versions/v26", "1.11.0", "v26.0.0");
+    use_node(&rig, "v26");
+    let soon = rig.reader.install(PARAMS).await.unwrap_err();
+    assert_eq!((&*soon.code, asked()), ("harness_not_installed", 1));
+
+    // Only the wait passes at once. A shell is a real program and needs real time.
+    tokio::time::pause();
+    tokio::time::advance(login_shell::ASK_AGAIN).await;
+    tokio::time::resume();
+    let found = rig.reader.install(PARAMS).await.unwrap().result;
+    let folder = pi.parent().unwrap().canonicalize().unwrap();
+    assert_eq!(
+        (found.state, found.path.as_deref()),
+        (State::Installing, folder.join("pi").to_str())
+    );
+    assert_eq!(asked(), 2);
 }

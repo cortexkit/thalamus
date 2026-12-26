@@ -1,6 +1,6 @@
 //! The first stored `session.stop_all` reply per session and request ID. An admitted
-//! request that finds this reply returns it without asking providers again. Concurrent
-//! requests can both miss the record; insertion preserves the first stored reply.
+//! request that finds this reply returns it without asking providers again. A repeat waits
+//! for the request in progress; insertion preserves the first stored reply all the same.
 //! Older builds can still open the store without reading this table.
 use super::*;
 

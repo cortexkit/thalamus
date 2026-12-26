@@ -82,6 +82,40 @@ async fn a_stopped_reply_is_left_out_and_counted_before_its_run_ends() {
     assert_eq!(names, [STEP_FINISHED, STEP_FINISHED, "turn_ended"]);
 }
 
+/// A reply left out of a read doesn't end its turn, also when the reply before it had: a
+/// prompt after it that no send names joins the stopped run while that run is still open.
+/// It stays so because a run can go on after a left-out reply, as after a restart, and
+/// because it concerns only prompts typed in the host's own app: a send names its own run.
+#[tokio::test]
+async fn a_prompt_no_send_names_joins_the_stopped_run_after_a_left_out_reply() {
+    let (f, key, run) = active().await;
+    let mut session = f.runner.session(&key).unwrap().unwrap();
+    session.head = true;
+    session.hosted_since = None;
+    f.runner
+        .store
+        .write(&key, |tx| tx.put_session(&session, 1))
+        .unwrap();
+    f.runner.request_stop_for_test(&key, &run);
+    let mut ended = reply("m_whole", 3_000);
+    ended["finish"] = json!("stop");
+    let typed =
+        json!({"id": "m_typed", "type": "user", "time": {"created": 5_000}, "text": "Next."});
+    let rows = vec![
+        ended,
+        aborted("m_half", 4_000),
+        typed,
+        reply("m_answer", 6_000),
+    ];
+    take_in(&f, &key, rows, None).await;
+    assert!(!f.runner.message_stored(&key, "m_half").unwrap());
+    let runs = f.runner.entry_runs(&key);
+    for mid in ["m_whole", "m_typed", "m_answer"] {
+        let (_, owner) = runs.iter().find(|(stored, _)| stored == mid).unwrap();
+        assert_eq!(owner.as_deref(), Some(run.as_str()), "{mid}");
+    }
+}
+
 /// Left unfinished by a server that is gone, the stopped reply is left out as well. The
 /// current server is still writing its own, and that one waits.
 #[tokio::test]

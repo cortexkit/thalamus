@@ -177,7 +177,8 @@ async fn release_once(
     };
     let now = clock();
     if work.due_ms > now {
-        return Ok(Some(Duration::from_millis(work.due_ms - now)));
+        let wait = (work.due_ms - now).min(crate::routing::WALL_CLOCK_LOOK_MS);
+        return Ok(Some(Duration::from_millis(wait)));
     }
     let remaining = Duration::from_millis(work.expires_at_ms.saturating_sub(now));
     let answered = !remaining.is_zero()
