@@ -820,15 +820,21 @@ impl Runner {
                     let Some(keyed) = keyed else {
                         return Ok(None);
                     };
-                    let pin = match super::call_identity::dispatch_of(tx, &keyed, &call, pi)? {
+                    let dispatched =
+                        super::call_identity::dispatch_or_refusal_of(tx, &keyed, &call, pi)?;
+                    let pin = match dispatched {
+                        Some(Dispatched::To(_, pin)) => Some(pin),
+                        // A refused call ran under no definition. Its record still names the
+                        // one it was offered under, which must not be told as a dispatch.
+                        Some(Dispatched::Refused(_)) => None,
                         // A Claude Code call's pin is the one its MCP gate dispatched it
                         // under, kept on the gate's record of the call while that is kept,
                         // as its display row serves it.
                         None if claude_code => tx
                             .tool_call_record(&keyed.key)?
-                            .filter(|record| !record.schema_pin.is_empty())
-                            .map(|record| (record.provider, record.schema_pin)),
-                        found => found,
+                            .map(|record| record.schema_pin)
+                            .filter(|pin| !pin.is_empty()),
+                        None => None,
                     };
                     Ok(Some((keyed, pin)))
                 })?;
@@ -842,7 +848,7 @@ impl Runner {
                             }
                         }
                     }
-                    if let Some((_, pin)) = pin {
+                    if let Some(pin) = pin {
                         event["event"]["schema_pin"] = json!(pin);
                     }
                 }
