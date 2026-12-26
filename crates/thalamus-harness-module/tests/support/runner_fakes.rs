@@ -1196,6 +1196,7 @@ impl Provider for ProviderHandle {
         let declared = match capability {
             cortexkit_role_tool_provider::CALL_YIELD_V1 => &self.0.call_yield,
             cortexkit_role_tool_provider::STOP_SESSION_V1 => &self.0.stop_session,
+            cortexkit_role_tool_provider::PROVIDES => &self.0.modules,
             cortexkit_role_tool_provider::HELD_RELEASE_V1 => {
                 return Ok(self
                     .0

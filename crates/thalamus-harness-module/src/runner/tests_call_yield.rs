@@ -770,6 +770,95 @@ async fn stop_all_ends_the_turn_and_answers_each_providers_stop() {
     }
 }
 
+/// The work of a session can run on other computers, too. Each computer that the plan names is
+/// asked under the name it has there, beside this computer's provider of the same name; one that
+/// isn't connected is unreachable, and isn't waited for.
+#[tokio::test]
+async fn stop_all_asks_the_providers_on_the_plans_other_computers() {
+    use cortexkit_role_llm_runner::tool_routes::{RouteValue, ToolRoutes};
+    const WORKSTATION: &str = "fed:0123456789abcdef0123456789abcdef:aft";
+    const LAPTOP: &str = "fed:abcdef0123456789abcdef0123456789:aft";
+    let f = fixture();
+    let mut plan = person_plan();
+    let items = plan["tool_items"].as_array_mut().unwrap();
+    let aft = items
+        .iter_mut()
+        .find(|item| item["provider"] == "aft")
+        .unwrap();
+    aft["routes"] = json!(ToolRoutes::new(
+        "machine",
+        "Computer to run on.",
+        vec![
+            RouteValue::new("here", "aft"),
+            RouteValue::new("Workstation", WORKSTATION),
+            RouteValue::new("Laptop", LAPTOP),
+        ],
+    ));
+    let send = json!({"prompt": "work on it", "send_id": "first", "plan": plan});
+    let sent = f.call(&owner(), "session.send", send).await.unwrap();
+    assert!(!sent["run_id"].is_null(), "{sent}");
+    f.handover_finished(&owner().session_ref().unwrap()).await;
+    answering(&f);
+    f.provider
+        .modules
+        .lock()
+        .unwrap()
+        .insert(WORKSTATION.into());
+    let serves = &f.provider.stop_session;
+    serves.lock().unwrap().insert(WORKSTATION.into());
+    let build = json!({"kind": "shell", "id": "task-9", "label": "Build", "outcome": "stopped"});
+    let replies = &f.provider.stop_replies;
+    replies
+        .lock()
+        .unwrap()
+        .insert(WORKSTATION.into(), json!({"items": [build]}));
+    let begun = std::time::Instant::now();
+    let reply = f
+        .call(
+            &binding_as("app"),
+            "session.stop_all",
+            json!({"request_id": "stop-everywhere"}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        begun.elapsed() < Duration::from_secs(5),
+        "an absent computer was waited for"
+    );
+    let entries: Vec<_> = reply["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            let word = |member: &str| entry[member].as_str().unwrap_or("-").to_owned();
+            (word("provider"), word("peer"), word("outcome"))
+        })
+        .collect();
+    let entry = |provider: &str, peer: &str, outcome: &str| {
+        (provider.to_owned(), peer.to_owned(), outcome.to_owned())
+    };
+    assert_eq!(
+        entries,
+        [
+            entry("aft", "-", "answered"),
+            entry("aft", "Laptop", "unreachable"),
+            entry("aft", "Workstation", "answered"),
+            entry("magic-context", "-", "not_declared"),
+            entry("prefrontal-core", "-", "answered"),
+        ]
+    );
+    assert_eq!(reply["providers"][2]["items"], json!([build]));
+    let asked: Vec<_> = stop_requests(&f)
+        .into_iter()
+        .map(|(module, _)| module)
+        .collect();
+    assert_eq!(
+        asked.iter().filter(|module| *module == WORKSTATION).count(),
+        1
+    );
+    assert!(!asked.iter().any(|module| module == LAPTOP), "{asked:?}");
+}
+
 /// A provider that doesn't answer within the one 15-second budget is reported
 /// `no_answer`, and holds up neither the others nor the reply. The reply is the published
 /// `partial` sample.

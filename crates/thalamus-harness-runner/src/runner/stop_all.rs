@@ -11,10 +11,13 @@
 //! until every provider has answered: a message that waited would otherwise start its turn
 //! in between, and lose that turn's commands.
 use super::*;
+use crate::native_tools::tool_routes;
 use cortexkit_role_llm_runner::stop_all::{
     self as contract, outcomes, ProviderStop, RunnerStop, StopAllReply,
 };
-use cortexkit_role_tool_provider::{ops::TOOL_STOP_SESSION, STOP_SESSION_V1};
+use cortexkit_role_tool_provider::{
+    ops::TOOL_STOP_SESSION, PROVIDES as TOOL_PROVIDER, STOP_SESSION_V1,
+};
 
 /// How often the runner looks whether the cancelled turn's end is stored yet.
 const TURN_END_POLL: std::time::Duration = std::time::Duration::from_millis(50);
@@ -213,9 +216,13 @@ impl Runner {
             // Nothing is stored, so the same request asks the providers when it is repeated.
             tracing::warn!(target: "runner", session = %session_ref,
                 "stop_all: the cancelled turn's end was not stored within the budget");
-            return Err(Refusal::transient("the turn hasn't ended yet"));
+            return Err(Refusal::new(
+                errors::STOP_ALL_TURN_NOT_ENDED,
+                "the turn hasn't ended yet",
+                None,
+            ));
         }
-        let providers = stop_providers(&session, addressed.as_ref());
+        let providers = self.stop_targets(&session_ref, &session, addressed.as_ref())?;
         // The next message may have had its turn already: the stop was refused, and nothing held
         // it back since. The providers stop everything of the session, that turn's work too, also
         // what goes on after the turn.
@@ -227,7 +234,7 @@ impl Runner {
             None => false,
         };
         let replies = if handed_on {
-            let unasked = |provider| ProviderStop::new(provider, outcomes::NO_ANSWER);
+            let unasked = |target: &StopTarget| target.reply(outcomes::NO_ANSWER);
             providers.iter().map(unasked).collect()
         } else {
             let _move_activity =
@@ -284,11 +291,11 @@ impl Runner {
     async fn ask_providers_to_stop(
         &self,
         session: &SessionRecord,
-        providers: &[String],
+        providers: &[StopTarget],
         request_id: &str,
         deadline: tokio::time::Instant,
     ) -> Vec<ProviderStop> {
-        let unreachable = |provider: &String| ProviderStop::new(provider, outcomes::UNREACHABLE);
+        let unreachable = |target: &StopTarget| target.reply(outcomes::UNREACHABLE);
         let (Some(tools), Some(host), Some(scope)) = (
             self.plan_provider(),
             session.host.as_ref(),
@@ -305,20 +312,36 @@ impl Runner {
                 Err(_) => {
                     return providers
                         .iter()
-                        .map(|provider| ProviderStop::new(provider, outcomes::NO_ANSWER))
+                        .map(|target| target.reply(outcomes::NO_ANSWER))
                         .collect()
                 }
             };
+        // The daemon lists another computer's tools only while that computer is connected.
+        let connected = if providers.iter().any(|target| target.peer.is_some()) {
+            tokio::time::timeout_at(deadline, tools.modules_providing(TOOL_PROVIDER))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         // The route binds as the session's tool routes do, so the provider finds the
         // session's work by the bind's attested key, never by anything in the request.
         let bind = crate::native_tools::tool_bind(&host.native_id.0, Some(&session.session_bind()));
-        let asks = providers.iter().map(|provider| {
+        let asks = providers.iter().map(|target| {
             let tools = tools.clone();
             let bind = bind.clone();
+            let provider = &target.module;
             let declared = declared.contains(provider);
+            let away = target.peer.is_some() && !connected.contains(provider);
             async move {
                 if !declared {
-                    return ProviderStop::new(provider, outcomes::NOT_DECLARED);
+                    return target.reply(if away {
+                        outcomes::UNREACHABLE
+                    } else {
+                        outcomes::NOT_DECLARED
+                    });
                 }
                 let asked = tokio::time::timeout_at(deadline, async {
                     let opened = tools.open(provider, Some(&bind), Some(scope)).await?;
@@ -340,31 +363,125 @@ impl Runner {
                 })
                 .await;
                 match asked {
-                    Ok(Ok(reply)) => provider_reply(provider, reply),
+                    Ok(Ok(reply)) => provider_reply(target, reply),
                     Ok(Err(crate::native_tools::Outcome::DeadlineExceeded)) | Err(_) => {
-                        ProviderStop::new(provider, outcomes::NO_ANSWER)
+                        target.reply(outcomes::NO_ANSWER)
                     }
                     Ok(Err(outcome)) => {
                         tracing::warn!(target: "runner", provider, ?outcome,
                             "stop_all: a provider could not be asked to stop");
-                        ProviderStop::new(provider, outcomes::UNREACHABLE)
+                        target.reply(outcomes::UNREACHABLE)
                     }
                 }
             }
         });
         futures_util::future::join_all(asks).await
     }
+
+    /// The providers to ask, each once: those of the session's recorded selections and
+    /// registrations, those that a call of the named `run` went to, and those on the other
+    /// computers that the plan in force or such a call names. A computer is named as the plan
+    /// names it now, or as the call's own route did. The runner's own tools have no provider.
+    fn stop_targets(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        run: Option<&RunRecord>,
+    ) -> Result<Vec<StopTarget>, Refusal> {
+        let selected = session.launch.selections.iter().map(|s| &s.module_id);
+        let registered = session.registrations.iter().map(|r| &r.module_id);
+        let mut modules: BTreeMap<String, Option<String>> = selected
+            .chain(registered)
+            .map(|module| (module.clone(), None))
+            .collect();
+        let routes = tool_routes::frozen(&session.frozen).map_err(|error| {
+            Refusal::transient(&format!("the plan's computers can't be read: {error}"))
+        })?;
+        for offered in routes.values() {
+            for route in &offered.routes.values {
+                if tool_routes::on_another_computer(&route.provider) {
+                    modules.insert(route.provider.clone(), Some(route.value.clone()));
+                }
+            }
+        }
+        if let Some(run) = run {
+            let called = run
+                .calls
+                .iter()
+                .filter_map(|call| call.dispatched_to.clone());
+            for module in called.filter(|module| !tool_routes::on_another_computer(module)) {
+                modules.entry(module).or_insert(None);
+            }
+            let from = run.started_at.unwrap_or_default();
+            let to = run.ended_at.unwrap_or(u64::MAX);
+            let routed = self
+                .store
+                .read(session_ref, |tx| tx.routed_calls_between(from, to))?;
+            for (module, computer) in routed {
+                modules.entry(module).or_insert(Some(computer));
+            }
+        }
+        modules.remove(crate::native_tools::RUNNER_TOOL_MODULE);
+        let mut targets: Vec<_> = modules
+            .into_iter()
+            .map(|(module, computer)| StopTarget::new(module, computer))
+            .collect();
+        targets.sort_unstable();
+        Ok(targets)
+    }
+}
+
+/// A provider that a stop asks.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct StopTarget {
+    /// Its module id on the computer where it runs.
+    provider: String,
+    /// The computer, when it isn't this one.
+    peer: Option<String>,
+    /// The module id that this computer's daemon has it under.
+    module: String,
+}
+
+impl StopTarget {
+    /// `module` on this computer, or `fed:<peer>:<module>` on another one that is called
+    /// `computer`. Without a recorded name, the peer's own id stands for it.
+    fn new(module: String, computer: Option<String>) -> Self {
+        let mut parts = module
+            .strip_prefix("fed:")
+            .unwrap_or_default()
+            .splitn(2, ':');
+        let (provider, peer) = match (parts.next(), parts.next()) {
+            (Some(peer), Some(provider)) => {
+                let peer = computer.unwrap_or_else(|| peer.to_owned());
+                (provider.to_owned(), Some(peer))
+            }
+            _ => (module.clone(), None),
+        };
+        Self {
+            provider,
+            peer,
+            module,
+        }
+    }
+
+    fn reply(&self, outcome: &str) -> ProviderStop {
+        let stop = ProviderStop::new(&self.provider, outcome);
+        match &self.peer {
+            Some(peer) => stop.with_peer(peer),
+            None => stop,
+        }
+    }
 }
 
 /// Copy a provider's `items` array verbatim and its `more` count when present and valid.
 /// Unknown fields inside an item are retained, but other top-level fields are not copied.
-fn provider_reply(provider: &str, reply: Value) -> ProviderStop {
+fn provider_reply(target: &StopTarget, reply: Value) -> ProviderStop {
     // The answer is the reply's body; a relay may wrap it in `result`.
     let body = match reply.get("items") {
         Some(_) => reply,
         None => reply.get("result").cloned().unwrap_or(reply),
     };
-    let mut stop = ProviderStop::new(provider, outcomes::ANSWERED);
+    let mut stop = target.reply(outcomes::ANSWERED);
     if let Some(items) = body.get("items").and_then(Value::as_array) {
         stop = stop.with_items(items.clone());
     }
@@ -372,32 +489,6 @@ fn provider_reply(provider: &str, reply: Value) -> ProviderStop {
         stop = stop.with_more(more);
     }
     stop
-}
-
-/// Candidate providers, deduplicated and sorted by name: the session's recorded
-/// selections and registrations plus dispatch targets from an explicitly named run.
-/// The runner's own tools do not have a provider to contact.
-fn stop_providers(session: &SessionRecord, run: Option<&RunRecord>) -> Vec<String> {
-    let mut providers: std::collections::BTreeSet<String> = session
-        .launch
-        .selections
-        .iter()
-        .map(|selection| selection.module_id.clone())
-        .collect();
-    providers.extend(
-        session
-            .registrations
-            .iter()
-            .map(|registration| registration.module_id.clone()),
-    );
-    providers.extend(
-        run.into_iter()
-            .flat_map(|run| &run.calls)
-            .filter_map(|call| call.dispatched_to.clone()),
-    );
-    // The runner's own tools (`submit_result`) run in no provider.
-    providers.remove(crate::native_tools::RUNNER_TOOL_MODULE);
-    providers.into_iter().collect()
 }
 
 #[cfg(test)]

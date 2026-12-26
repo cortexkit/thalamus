@@ -1132,14 +1132,16 @@ there is one, and otherwise places the note according to the provider's message-
    running one) as an immediate `run.cancel` does. It polls for the run to be terminal or
    absent before asking providers on the session's own route (`tool.stop_session`). A
    failed store read also ends polling. The provider set includes the session plan's
-   tool providers and, when `run_id` is explicit, the providers recorded for that run's
-   calls. The reply copies valid provider items and
-   counts, or reports an outcome such as `not_declared`, `unreachable` or `no_answer`.
+   tool providers, those on the other computers that its `routes` name, and, when `run_id`
+   is explicit, the providers recorded for that run's calls. The reply copies valid
+   provider items and counts, or reports an outcome such as `not_declared`, `unreachable`
+   or `no_answer`. An entry for another computer has that computer's name in the plan as
+   `peer`; one that isn't connected is `unreachable`.
    Cancellation, polling for the run's end and provider calls share a 15-second budget.
    Until every provider has answered or the budget is over, no waiting message starts a
    turn: a provider stops whatever runs for the session when it is asked. If the turn
    hasn't ended within the budget, no provider is asked and nothing is stored, and the
-   refusal is `transient`; the same request can be sent again. The first complete reply is
+   refusal is `stop_all_turn_not_ended` (transient); the same request can be sent again. The first complete reply is
    stored before it is sent, and an authorized repeat gets it, also one that came while the
    first was still at work. The runner lists none of its own work yet (`runner.items` is
    empty).
