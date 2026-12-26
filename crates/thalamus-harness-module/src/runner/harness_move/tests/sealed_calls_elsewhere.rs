@@ -389,7 +389,11 @@ async fn turn_end_stamp_package_writes_only_when_enabled_and_imports_when_off() 
         }
         assert_eq!(
             words,
-            [TurnEndStamp::Word("sent".into()), TurnEndStamp::NoWord]
+            [
+                TurnEndStamp::Word("sent".into()),
+                TurnEndStamp::NoWord,
+                TurnEndStamp::NoWord
+            ]
         );
 
         // The runner recreated by go_there has the switch off. It still takes the facts in.

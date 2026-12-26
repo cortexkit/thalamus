@@ -453,7 +453,8 @@ pub(super) async fn assert_turn_end_stamps(rig: &Rig, from_ordinal: u64) {
         .iter()
         .filter_map(|row| row.get("turn_end_word"))
         .collect();
-    assert_eq!(words, [&json!("sent"), &Value::Null], "{page}");
+    // The turn has three replies, and the word was taken back after the first.
+    assert_eq!(words, [&json!("sent"), &Value::Null, &Value::Null]);
 }
 
 /// The messages in use read alike on the other harness and back on the first, also once they
