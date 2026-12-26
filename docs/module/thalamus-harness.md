@@ -239,7 +239,7 @@ Some company networks let programs reach the internet only through a proxy. The 
 
 **When you uninstall CortexKit or a program.** The chats stay in CortexKit's data folder: `~/.local/share/cortexkit` on macOS and Linux, `%LOCALAPPDATA%\cortexkit` on Windows. `ck harness remove` leaves them, too. If you give the computer away, delete that folder after you have uninstalled CortexKit.
 
-**Old Antigravity copies.** When an Antigravity chat moves away and comes back with more messages, this computer keeps its newest earlier copy. An operator's restore keeps the copy it replaces, too. If you delete the chat, all its copies on this computer go with it.
+**Old Antigravity copies.** When an Antigravity chat moves away and comes back with more messages, this computer keeps its newest earlier copy. A chat that a command brings back from the backup keeps the copy it replaces, too. If you delete the chat, all its copies on this computer go with it.
 
 **What the programs may do.** The tools of a chat run with the rights of your user account. CortexKit gives a chat only the tools meant for it, but it doesn't lock the programs away from the rest of your computer.
 
@@ -265,6 +265,8 @@ It checks CortexKit and says what is wrong and what to do. It also works while C
 **A chat or a download says that the proxy can't be reached, refuses the connection or wants a sign-in.** Your message wasn't sent, or nothing was downloaded. Check the proxy's address where it is set: in CortexKit's own proxy setting, in the variables `HTTPS_PROXY` and `HTTP_PROXY`, or in the network settings of macOS or Windows. If it is right, ask whoever manages the network to let CortexKit reach the provider of the model or download its programs, or to give you a name and password for the proxy. For OpenCode and Pi, a proxy that can't be reached sometimes looks like a provider that can't be reached. See [Behind a proxy](#behind-a-proxy).
 
 **A chat asks you to sign in.** The account's sign-in has ended. Sign in again in the Alfonso app, then send the message again. If you use a key instead of a sign-in, the provider or your company's gateway doesn't accept it any more: save a new one in the Alfonso app.
+
+**A chat says that its folder isn't on this computer.** Your message wasn't sent. The folder was renamed, moved or deleted, or the drive it lies on isn't connected. Put the folder back where it was, or connect the drive, then send the message again.
 
 **An answer waits because your plan's limit is used up.** It goes on by itself after the reset, or earlier if another of your accounts can take it. What it has done so far stays, and messages you send meanwhile wait behind it. If you don't want to wait, stop the answer or choose another model. After two weeks the answer ends.
 
