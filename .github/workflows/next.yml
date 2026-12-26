@@ -1,0 +1,49 @@
+name: The release on macOS 15
+# Not for main.
+on:
+  push:
+    branches: ['mac15-*']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  files:
+    name: The release's own Mac app starts
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: assets
+          run-id: 51886021267
+          github-token: ${{ github.token }}
+      - shell: bash
+        run: |
+          sw_vers
+          cd assets && shasum -a 256 -c ck-thalamus-harness-darwin-arm64.zip.sha256
+          mkdir app && ditto -xk ck-thalamus-harness-darwin-arm64.zip app
+          xattr -w com.apple.quarantine "0083;$(printf %x "$(date +%s)");Safari;" "app/Code Tools.app"
+          codesign --verify --deep --strict --verbose=2 "app/Code Tools.app"
+          spctl -a -vv "app/Code Tools.app"
+          xcrun stapler validate "app/Code Tools.app"
+          P="$PWD/app/Code Tools.app/Contents/MacOS/ck-thalamus-harness"
+          "$P" --version | tee v; grep -q 09e2d8a99122a79e3f8b9e7c05a233d53677b84a v
+          "$P" --migration-chains | head -c 300; echo
+          "$P" --help | head -20
+  suite:
+    name: All tests
+    runs-on: macos-15
+    timeout-minutes: 240
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - run: cargo test --locked --workspace --lib --bins --tests --features thalamus-harness-module/test-support --no-fail-fast
