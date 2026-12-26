@@ -481,6 +481,21 @@ class RollbackFloorCheck(unittest.TestCase):
         self.assertEqual(os.stat(path).st_mtime_ns, before)
         self.assertFalse(Path(path + "-wal").exists())
 
+    def test_the_store_named_is_the_one_that_is_read(self) -> None:
+        # What each name means as a part of a URI, beside the file it names.
+        for name, other in (("copy%20one", "copy one"), ("copy#two", "copy")):
+            for folder, chains in ((name, {"mid": 9}), (other, {"mid": 4})):
+                (self.root / folder).mkdir(exist_ok=True)
+                os.replace(self.store(chains), self.root / folder / "store.db")
+            before = sorted(self.root.rglob("*"))
+            code, out = self.run_probe(
+                "--staged", self.binary("staged", {"mid": 4}),
+                "--store", str(self.root / name / "store.db"),
+            )
+            self.assertEqual(code, 1, out)
+            self.assertEqual(sorted(p for p in self.root.rglob("*") if p.name != "staged"),
+                             [p for p in before if p.name != "staged"])
+
     def wal_copy(self) -> str:
         """A store in WAL journal mode, closed so neither -wal nor -shm remains.
 
@@ -501,7 +516,7 @@ class RollbackFloorCheck(unittest.TestCase):
         # runner. Either way the probe must measure the copy; where the plain open
         # fails, it must have taken the immutable read.
         try:
-            probe.read_versions(f"file:{path}?mode=ro")
+            probe.read_versions(probe.store_uri(path))
             plain_open_fails = False
         except sqlite3.Error:
             plain_open_fails = True

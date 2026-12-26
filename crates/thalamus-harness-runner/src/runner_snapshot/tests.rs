@@ -290,6 +290,43 @@ fn reply_method_snapshot_carries_only_the_source_assistant_fact() {
     assert!(display::validate(&invalid).is_err());
 }
 
+/// A build from before sealed parts takes the snapshot versions 1 to 3 and refuses any other. It
+/// would take in a chat with sealed messages without them, so the version has to stop it.
+#[test]
+fn an_older_build_refuses_a_chat_whose_older_messages_are_sealed() {
+    use crate::runner::store::closed_parts::carried::OwnPart;
+    use thalamus_harness_archive::HARNESSES;
+
+    const OLDER_BUILD_TAKES: std::ops::RangeInclusive<u64> = 1..=3;
+    let earlier = json!([{
+        "store": HARNESSES, "locator": "p1.00000000000000aa.identity",
+        "incarnation": "incarnation", "position": "position", "first": 1, "tag_before": 0,
+        "through": {"ordinal": 1, "mid": "before-cut", "tag_checkpoint": 80},
+    }]);
+    let sealed = SealedHistory {
+        first: 2,
+        undo_floor: 1,
+        earlier: serde_json::from_value(earlier).unwrap(),
+        given: Vec::new(),
+        own: OwnPart {
+            part: "part_own".into(),
+            first: 2,
+            tag_before: 80,
+            reference: None,
+        },
+    };
+    let mut source = store();
+    let source = source.transaction().unwrap();
+    let reference = seed(&source, crate::runner::host::PI);
+    let version = |history: Option<SealedHistory>| {
+        let bytes = snapshot_with_parts(&source, &reference, None, history).unwrap();
+        let written: Value = serde_json::from_slice(&bytes).unwrap();
+        written["version"].as_u64().unwrap()
+    };
+    assert!(OLDER_BUILD_TAKES.contains(&version(None)));
+    assert!(!OLDER_BUILD_TAKES.contains(&version(Some(sealed))));
+}
+
 fn round_trip(harness: &str) {
     let mut source = store();
     let source = source.transaction().unwrap();

@@ -83,7 +83,6 @@ pub(crate) fn use_for_stand_in() {
         thalamus_harness_runner::test_assembly::ModuleAssembly {
             adapters: &ADAPTERS,
             move_hosts: |hosts| Box::new(move_hosts::Adapters::from_hosts(hosts)),
-            fallbacks: move_fallbacks(),
         },
     );
 }
@@ -170,17 +169,28 @@ impl StoreAssembly for Store {
     }
 }
 
-/// The host versions a move refusal suggests: the versions the module's Pi and Claude Code
-/// hosts launch by default.
-fn move_fallbacks() -> crate::agent_data::receive::MoveFallbacks {
-    crate::agent_data::receive::MoveFallbacks {
-        pi: crate::pi_head::open::DEFAULT_PI_VERSION,
-        claude_code: crate::claude_code::process::PINNED_VERSION,
-    }
+/// The harnesses that `settings` switch off, by the name their chats are stored under. One that
+/// `config.json` switches off isn't among them: the person's settings can't bring it back.
+pub(crate) fn switched_off(
+    settings: &crate::settings::Settings,
+) -> crate::runner::program_refusal::SwitchedOff {
+    use crate::harness_versions::Harness;
+    settings
+        .switched_off()
+        .map(|harness| {
+            let id = match harness {
+                Harness::ClaudeCode => crate::claude_code::HARNESS,
+                Harness::Antigravity => crate::antigravity::HARNESS,
+                Harness::OpenCode => crate::opencode2::HARNESS,
+                Harness::Pi => crate::pi_head::HARNESS,
+            };
+            (id.to_owned(), harness.name().to_owned())
+        })
+        .collect()
 }
 
-/// Build a runner on the module's hosts: the module's content adapters, the move adapters
-/// for the registered hosts and the module's move version fallbacks. The runner crate's
+/// Build a runner on the module's hosts: the module's content adapters and the move
+/// adapters for the registered hosts. The runner crate's
 /// `Runner` is assembled here, where the module's hosts are known.
 pub trait RunnerAssembly: Sized {
     /// `plans` is the tool-provider route factory plan items are fetched through; without
@@ -261,7 +271,6 @@ impl UpgradeAssembly for crate::runner::Runner {
             upgrade,
             &ADAPTERS,
             move_hosts,
-            move_fallbacks(),
         )
     }
 }
@@ -290,7 +299,7 @@ impl RunnerAssembly for crate::runner::Runner {
         clock: crate::runner::Clock,
     ) -> Result<Arc<Self>, crate::Error> {
         let move_hosts = Box::new(move_hosts::Adapters::from_hosts(&hosts));
-        Self::build(
+        let runner = Self::build(
             store,
             high_water,
             ledger,
@@ -300,8 +309,12 @@ impl RunnerAssembly for crate::runner::Runner {
             Default::default(),
             &ADAPTERS,
             move_hosts,
-            move_fallbacks(),
-        )
+        )?;
+        // The module itself starts with `with_upgrade`. Many chats of the tests, which assemble
+        // their runner here, have a made-up folder.
+        #[cfg(any(test, feature = "test-support"))]
+        runner.look_for_folders(|_| false);
+        Ok(runner)
     }
 
     #[cfg(test)]

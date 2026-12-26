@@ -1,4 +1,6 @@
-//! Preparing a chat of a store that only OpenCode 1 has opened. The chat alone is copied
+//! Preparing a chat that OpenCode 1 has the newest state of: every chat of a store that only
+//! OpenCode 1 has opened, and in a store that OpenCode 2 has converted, each chat that was
+//! started or went on in OpenCode 1 afterwards ([`opencode1::origin`]). The chat alone is copied
 //! into a database in the preparation's private folder, OpenCode 2 converts that copy, and
 //! what it holds then is read and sealed like a chat of OpenCode 2. The person's own store
 //! is only read. The copy is deleted however the preparation ends.
@@ -8,7 +10,10 @@ use super::{
     source_changed, unsupported, Destination, Gate, Prepared,
 };
 use crate::runner::{
-    import::list::{opencode1, opencode2},
+    import::list::{
+        opencode1::{self, Origin},
+        opencode2,
+    },
     move_hosts::{Conversion, MoveHosts, NotConverted, Stop},
     Refusal, Runner,
 };
@@ -42,12 +47,14 @@ const READS: u32 = 3;
 /// of the chat again for each message.
 const PARTS_OF_MESSAGE: &str = "WHERE message_id=?1 AND +session_id=?2";
 
-/// Whether the store at `location` is one that only OpenCode 1 has opened. A store that
-/// can't be read is not, and the usual way then says what is wrong with it.
-pub(super) fn is_source(location: &Path) -> bool {
-    opencode2::open_store(location)
-        .and_then(|store| store.read(|conn| Ok(opencode1::is_store(conn)?)))
-        .unwrap_or(false)
+/// Whether the chat `native` of the store at `location` is read from OpenCode 1's tables. A
+/// store that is busy or can't be read is an error: taken for a no, a chat that OpenCode 2
+/// doesn't know would be refused as not found, and that answer is kept.
+pub(super) fn is_source(location: &Path, native: &str) -> Result<bool, Refusal> {
+    let origin = opencode2::open_store(location)
+        .and_then(|store| store.read(|conn| Ok(opencode1::origin(conn, native)?)))
+        .map_err(read_error)?;
+    Ok(origin != Origin::OpenCode2)
 }
 
 pub(super) struct Work {
@@ -307,7 +314,7 @@ fn copy(
         _ => failed(native, &format!("the chat's rows can't be read: {error}")),
     };
     let tx = store.unchecked_transaction().map_err(bad)?;
-    if !opencode1::is_store(&tx).map_err(bad)? {
+    if opencode1::origin(&tx, native).map_err(bad)? == Origin::OpenCode2 {
         return Err(source_changed());
     }
     let version: Option<Option<String>> = tx
@@ -393,6 +400,8 @@ impl Copy<'_> {
              PRAGMA cache_size=-8192; BEGIN",
         )?;
         self.create("table")?;
+        // Not `kv`: with the record there that the store is converted, OpenCode 2 would leave
+        // the copy as it is.
         for table in ["migration", "__drizzle_migrations"] {
             if opencode1::has(self.from, "table", table)? {
                 self.rows(table, "*", "", [], |_, _| Ok(()))?;

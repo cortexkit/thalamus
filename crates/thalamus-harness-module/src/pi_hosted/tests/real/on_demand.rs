@@ -521,6 +521,188 @@ pub(super) fn journal(session: &SessionRecord) -> PathBuf {
         .join("session.jsonl")
 }
 
+/// The computer of a chat is lost, and its store comes back on a computer whose user has
+/// another home folder. The store is older than the chat's stream. The chat waits for its
+/// folder, comes back whole in this computer's places, and goes on there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Pi in PI_BIN, Node and python3; loopback stand-in model"]
+async fn real_pi_session_comes_back_on_another_computer() {
+    comes_back_elsewhere(false).await;
+}
+
+/// The same for an agent's chat that had come to the lost computer by a move. What was counted
+/// where it came from stays behind the same limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Pi in PI_BIN, Node and python3; loopback stand-in model"]
+async fn real_pi_moved_session_comes_back_on_another_computer() {
+    comes_back_elsewhere(true).await;
+}
+
+async fn comes_back_elsewhere(moved: bool) {
+    use crate::agent_data::receive::{FileHost, Receiver, TestInventory};
+    use crate::agent_streams::round_trip::{
+        back_up_store, backed_up, billed, comes_back_on_another_computer, whole_chat, FileHosts,
+        Listed, NewComputer, Streaming,
+    };
+    use crate::agent_streams::round_trip::{for_agent_move, keep_for_billing, StreamMove};
+
+    let old = rig_with_capture("012345678".into(), None, true).await;
+    let (hosted, mut there) = start_sessions(&old);
+    let runner = open_tests::runner(&old.f);
+    let reference = there.session_ref().unwrap();
+    let plan = open_tests::head_plan(false, false, false);
+    let model = json!({"provider": "probe", "model": "probe"});
+    // What follows in `file` on the part that was counted where the chat was before.
+    let bytes_after_limit = |rig: &Rig, file: &Path| {
+        let entry = billed(&rig.data.join("pi/roots.json"), &reference);
+        let entry = entry.expect("the chat is on the billing list");
+        let limit = entry["imported_through_bytes"].as_u64();
+        limit.map(|limit| std::fs::read(file).unwrap().split_off(limit as usize))
+    };
+    let mut brought = None;
+    if moved {
+        there = for_agent_move(there);
+        let origin = rig_with_capture("012345678".into(), None, true).await;
+        let (from_hosted, from) = start_sessions(&origin);
+        let from = for_agent_move(from);
+        let source = open_tests::runner(&origin.f);
+        let start = json!({"send_id": "t0", "prompt": "On the first computer.",
+            "plan": plan, "model": model});
+        let sent = open_tests::went_out(&source, &from, &start).await;
+        let end = ended(&source, &from, &sent["run_id"], 30).await;
+        assert_eq!(end["state"], "completed", "{end}");
+        let cut = StreamMove::export(&source, &reference, None, "pi-session", true).await;
+        let supervisor = open_tests::host(&old.f).session_supervisor().unwrap();
+        let paths = crate::pi_hosted::sessions::plan_paths(&old.data, &reference).unwrap();
+        cut.receive(
+            &runner,
+            &old.data,
+            there.project_root().unwrap(),
+            FileHost::Pi(supervisor),
+            &paths.session_file,
+            false,
+        )
+        .await;
+        from_hosted.shutdown().await;
+        brought = Some(cut);
+    }
+    let old_folder = there.project_root().unwrap().to_str().unwrap().to_owned();
+    open_tests::provider(&old.f)
+        .tool_replies
+        .lock()
+        .unwrap()
+        .insert(
+            ("aft".into(), "bash".into()),
+            json!({"content":[{"type":"text","text":"ok"}]}),
+        );
+    let copy = tempfile::tempdir().unwrap();
+    let kept = if moved { "pi-moved" } else { "pi" };
+    for (send, prompt) in [
+        ("t1", "Start the conversation."),
+        ("t2", "TOOL_TURN Run the probe."),
+        ("t3", "Keep this context."),
+    ] {
+        let mut params = json!({"send_id": send, "prompt": prompt});
+        if send == "t1" {
+            // A chat that a move brought starts here with a plan of its own too.
+            params["plan"] = plan.clone();
+            params["model"] = model.clone();
+            if !moved {
+                params["retention_policy"] = backed_up();
+            }
+        }
+        let sent = open_tests::went_out(&runner, &there, &params).await;
+        let end = ended(&runner, &there, &sent["run_id"], 30).await;
+        assert_eq!(end["state"], "completed", "{end}");
+        if send == "t1" {
+            back_up_store(open_tests::store_folder(&old.f), copy.path());
+            keep_for_billing(&format!("{kept}/1-at-the-backup"), &old.data);
+        }
+    }
+    let said = whole_chat(&runner, &there).await;
+    let session = runner.session(&reference).unwrap().unwrap();
+    let old_file = journal(&session);
+    hosted.shutdown().await;
+    let versions = Arc::new(FileHosts("1.6.0".into()));
+    let door = match brought {
+        Some(cut) => cut.go_on(&runner, versions).await,
+        None => {
+            let mut streaming = Streaming::start(Listed::new(&runner, &[&reference]), versions);
+            streaming.settle().await;
+            streaming.stop();
+            streaming.door.clone()
+        }
+    };
+    let original = std::fs::read(&old_file).unwrap();
+    let counted_here = bytes_after_limit(&old, &old_file);
+    assert_eq!(counted_here.is_some(), moved);
+    keep_for_billing(&format!("{kept}/2-when-it-was-lost"), &old.data);
+    drop((session, runner, old));
+    assert!(!old_file.exists());
+
+    let mut new = rig_with_capture("012345678".into(), None, true).await;
+    new.f = open_tests::fixture_on(copy);
+    let (hosted, mut here) = start_sessions(&new);
+    let runner = open_tests::runner(&new.f);
+    if moved {
+        here = for_agent_move(here);
+        // The agent's project has no folder here either.
+        let inventory = TestInventory {
+            roots: Vec::new(),
+            resolves: "the-project",
+        };
+        let supervisor = open_tests::host(&new.f).session_supervisor().unwrap();
+        runner.set_move_receiver(
+            Receiver::new(&new.data, door.clone(), Arc::new(inventory), None)
+                .with_file_hosts(Some(FileHost::Pi(supervisor)), None),
+        );
+    }
+    // A chat that is back is recovered by the watcher, which the module always runs.
+    let watcher = runner.spawn_watcher();
+    let before = open_tests::captures(new.mock.1).len();
+    comes_back_on_another_computer(&runner, &here, &door, &NewComputer::default(), &old_folder)
+        .await;
+    let session = runner.session(&reference).unwrap().unwrap();
+    let file = journal(&session);
+    assert!(file.starts_with(&new.data), "{file:?}");
+    let Some(crate::runner::store::harness_content::ContentLocator::Pi { file: named, .. }) =
+        &session.content
+    else {
+        panic!("no Pi locator")
+    };
+    assert_eq!(*named, file);
+    // Pi works in the folder that the first line names, so that one alone is changed.
+    let written = std::fs::read(&file).unwrap();
+    let after_first = |bytes: &[u8]| {
+        let end = bytes.iter().position(|byte| *byte == b'\n').unwrap();
+        bytes[end..].to_vec()
+    };
+    assert!(after_first(&written) == after_first(&original));
+    let header = thalamus_harness_pi::session_file::read_header(&file).unwrap();
+    assert_eq!(header["cwd"], session.project_root.as_str());
+    assert_eq!(whole_chat(&runner, &here).await, said);
+    assert_eq!(open_tests::captures(new.mock.1).len(), before);
+    assert!(bytes_after_limit(&new, &file) == counted_here);
+
+    let next = json!({"send_id": "t4", "prompt": "Fourth turn."});
+    let sent = open_tests::went_out(&runner, &here, &next).await;
+    let end = ended(&runner, &here, &sent["run_id"], 60).await;
+    assert_eq!(end["state"], "completed", "{end}");
+    let requests = open_tests::captures(new.mock.1);
+    let request = requests.last().unwrap()["raw_body"].as_str().unwrap();
+    for text in [
+        "Start the conversation.",
+        "TOOL_TURN Run the probe.",
+        "Keep this context.",
+        "Fourth turn.",
+    ] {
+        assert!(request.contains(text), "{text}: {request}");
+    }
+    watcher.abort();
+    hosted.shutdown().await;
+    keep_for_billing(&format!("{kept}/3-back-and-one-more-turn"), &new.data);
+}
+
 fn pi_identity(
     rig: &Rig,
     session: &SessionRecord,

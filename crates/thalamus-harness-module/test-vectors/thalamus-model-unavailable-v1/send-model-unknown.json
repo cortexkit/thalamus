@@ -1,0 +1,8 @@
+{
+  "code": "model_unknown",
+  "detail": {
+    "model": "big-model",
+    "provider": "example-provider"
+  },
+  "message": "The model big-model from example-provider isn't available here. Choose another model."
+}
