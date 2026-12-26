@@ -125,7 +125,8 @@ impl Tx<'_> {
             "SELECT run_id, json_extract(summary,'$.state') FROM harness_runner_run
              INDEXED BY harness_runner_live_run
              WHERE session_ref=?1 AND json_extract(summary,'$.lineage')=?2
-               AND json_extract(summary,'$.state') IN ('active','pending')",
+                AND json_extract(summary,'$.state') IN ('active','pending')
+                AND json_extract(summary,'$.restart.plan.going_on') IS NOT 0",
         )?;
         let rows = runs.query_map(params![self.session_ref, lineage], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -714,6 +715,18 @@ impl Tx<'_> {
         if let Some(end) = self.finished_runs.borrow_mut().get_mut(id) {
             end.error = Some(error);
         }
+    }
+
+    /// Release admissions after the pause commits, without recording a run ending.
+    pub(crate) fn plan_pause_for_routing(&self, id: &str, now: u64, error: Option<Value>) {
+        self.finished_runs.borrow_mut().insert(
+            id.to_owned(),
+            crate::routing::RunEnd {
+                state: "error".to_owned(),
+                error,
+                ended_at_ms: Some(now),
+            },
+        );
     }
 
     pub fn put_run_state(&self, id: &str, run: &crate::runner::RunRecord) -> rusqlite::Result<()> {

@@ -1374,6 +1374,7 @@ type DrainDeadline = Option<tokio::time::Instant>;
 
 pub struct Relay {
     provider: Arc<dyn Provider>,
+    plan_blocks: plan_block::Cache,
     routing_outage: crate::remote_outage::Outage,
     budget_outage: crate::remote_outage::Outage,
     #[cfg(any(test, feature = "test-seams"))]
@@ -1503,6 +1504,7 @@ impl Relay {
         });
         let relay = Arc::new(Self {
             provider,
+            plan_blocks: Default::default(),
             routing_outage: Default::default(),
             budget_outage: Default::default(),
             #[cfg(any(test, feature = "test-seams"))]
@@ -1530,6 +1532,9 @@ impl Relay {
         // all of its finishes, or startup may have ended it before routing attached.
         for (session, run) in open.ended {
             relay.run_finished(&session, &run);
+        }
+        for ((session, run), failure) in open.paused {
+            relay.run_ended(&session, &run, &failure);
         }
         Ok(relay)
     }

@@ -361,7 +361,7 @@ impl Runner {
         let Some(run) = self.admitted_run_in(tx)? else {
             return Ok(Err(Stop::RunEnded));
         };
-        if run.run_id != run_id || run.cancel_requested {
+        if run.run_id != run_id || run.cancel_requested || run.is_plan_paused() {
             return Ok(Err(Stop::RunEnded));
         }
         if let Some(stop) = run.spend_stop() {

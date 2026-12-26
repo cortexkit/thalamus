@@ -3004,7 +3004,11 @@ impl Runner {
         if drain == Some(super::host_drain::Phase::Stopping) {
             return Ok(boundary(None));
         }
-        if let Some(active) = live.iter().rev().find(|run| run.state == "active") {
+        if let Some(active) = live
+            .iter()
+            .rev()
+            .find(|run| run.state == "active" && run.plan_pause().is_none())
+        {
             let run = self.store.read(session_ref, |tx| tx.run(&active.run_id))?;
             return Ok(boundary(run));
         }
@@ -3525,6 +3529,9 @@ impl Runner {
         let record_send = |tx: &mut super::store::Tx<'_>,
                            session: &SessionRecord|
          -> rusqlite::Result<()> {
+            if !blocked && can_start_run(send.ordered.as_ref()) {
+                super::plan_pause::finish_for_model(tx, session, send_model.as_ref(), now)?;
+            }
             if first {
                 if let Some(interactive) = interactive {
                     tx.reset_user_commands(interactive)?;

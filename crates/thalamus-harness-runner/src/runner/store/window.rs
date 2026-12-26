@@ -253,9 +253,11 @@ impl Tx<'_> {
         lineage: &str,
         from: Option<u64>,
         limit: usize,
+        excluded: &std::collections::BTreeSet<String>,
     ) -> rusqlite::Result<Vec<u64>> {
         let order = if from.is_some() { "ASC" } else { "DESC" };
-        self.tx.prepare(&format!("SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?3 ORDER BY ordinal {order} LIMIT ?4"))?.query_map(params![self.session_ref,lineage,sql_i64(from.unwrap_or(0))?,sql_i64(limit)?], |row| read_u64(row, 0))?.collect()
+        let excluded = json!(excluded).to_string();
+        self.tx.prepare(&format!("SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?3 AND mid NOT IN (SELECT value FROM json_each(?5)) ORDER BY ordinal {order} LIMIT ?4"))?.query_map(params![self.session_ref,lineage,sql_i64(from.unwrap_or(0))?,sql_i64(limit)?,excluded], |row| read_u64(row, 0))?.collect()
     }
 
     pub(crate) fn window_cut(&self, lineage: &str) -> rusqlite::Result<Option<WindowCut>> {

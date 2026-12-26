@@ -1547,6 +1547,26 @@ impl ClaudeCodeHost {
         }
     }
 
+    /// Stop the process whose turn a limit paused. It wouldn't take that turn up again.
+    fn stop_paused_generation(session: Arc<Session>, reason: &'static str) {
+        let Some(generation) = session
+            .process
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|live| live.generation)
+        else {
+            return;
+        };
+        tracing::info!(target: "claude_code", session = %session.reference, generation, reason,
+            "a limit paused the run; stopping Claude Code until it resumes");
+        // Exiting can drop the handler that asked for the stop. In a separate task,
+        // stop only the generation that failed, not a process started by the resume.
+        tokio::spawn(async move {
+            Self::stop_generation(&session, Some(generation)).await;
+        });
+    }
+
     /// The hosted session the runner names `session_ref`.
     fn by_reference(&self, session_ref: &str) -> Option<Arc<Session>> {
         self.sessions
@@ -2911,23 +2931,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         let Some(session) = self.by_reference(session_ref) else {
             return;
         };
-        let Some(generation) = session
-            .process
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .map(|live| live.generation)
-        else {
-            return;
-        };
-        tracing::info!(target: "claude_code", session = %session_ref, generation,
-            "a spending limit paused the run; stopping Claude Code until it resumes");
-        // Stopped on its own task: Claude Code drops the refused request as it exits, and
-        // the request's handler with it. Only the process that sent the request is
-        // stopped, never one the resume already started.
-        tokio::spawn(async move {
-            Self::stop_generation(&session, Some(generation)).await;
-        });
+        Self::stop_paused_generation(session, "spend_limit");
     }
 
     async fn route_account(&self, session_ref: &str, request: Value) -> Value {
@@ -4589,6 +4593,12 @@ impl Host for ClaudeCodeHost {
             .accept(request, crate::now())
             .map(|admission| admission.receipt)
             .map_err(|_| DeliverError::TransportUnavailable)
+    }
+
+    fn plan_paused(&self, key: &str, native: &SessionId) {
+        if let Some(session) = self.matching(key, native) {
+            Self::stop_paused_generation(session, "account_limit");
+        }
     }
 
     /// Ask Claude Code to resume its interrupted turn from the session file. Keep the

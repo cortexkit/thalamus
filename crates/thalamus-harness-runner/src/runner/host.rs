@@ -1384,6 +1384,9 @@ pub trait Host: std::any::Any + Send + Sync {
         stamp: Option<&subc_protocol::scope::ScopeStamp>,
     ) -> Result<Launched, Value>;
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError>;
+    /// The turn ended at an account limit but the run will resume later. A host whose
+    /// live process cannot continue that turn may stop the current process now.
+    fn plan_paused(&self, _key: &str, _session: &SessionId) {}
     /// Ask an idle replacement host to continue the existing run, not to take a new send.
     /// `Ok(false)` means no replacement is ready; an error is a permanent refusal.
     async fn restart_turn(

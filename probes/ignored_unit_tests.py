@@ -87,6 +87,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module antigravity::host::tests_real::outages::real_antigravity_waits_for_a_late_first_word",
     "thalamus-harness-module antigravity::host::tests_real::account_wait::real_antigravity_waits_for_an_account_before_and_in_the_middle_of_a_turn",
     "thalamus-harness-module antigravity::host::tests_real::account_wait::real_antigravity_a_stop_ends_the_wait_for_an_account_at_once",
+    "thalamus-harness-module antigravity::host::tests_real::account_wait::real_antigravity_plan_pause_resumes_the_request_after_a_tool",
     "thalamus-harness-module antigravity::host::tests_real::plain_feed::real_antigravity_keeps_the_plain_feed_for_a_reader_that_asks_for_no_order",
     # The host looks for its program: refused, installed from a loopback archive of the real
     # program, then replaced by the person's own copy and removed.
@@ -494,6 +495,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_turn_survives_a_restart_and_runs_end_by_holder_evidence",
     "thalamus-harness-module pi_hosted::tests::real::restart_execute::real_hosted_pi_a_cut_execute_does_not_run_before_the_resumed_step",
     "thalamus-harness-module pi_hosted::tests::real::on_demand_restart::real_pi_session_turn_survives_module_restart",
+    "thalamus-harness-module pi_hosted::tests::real::on_demand_restart::real_pi_plan_pause_resumes_the_request_after_a_tool",
     # After a turn that called a plan tool, the old instance lets its store go at once.
     "thalamus-harness-module pi_hosted::tests::real::on_demand_restart::real_pi_session_tool_turn_survives_module_restart",
     "thalamus-harness-module pi_hosted::tests::real::on_demand_restart::real_pi_session_roots_and_payer_rows_survive_reattach",
@@ -957,6 +959,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_refused_request_sent_on_the_plugins_own_account_completes",
     "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_refused_request_that_then_fails_keeps_the_hosts_error",
     "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_run_ending_on_a_reported_limit_ends_as_an_account_wait",
+    "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_plan_pause_resumes_the_request_after_a_tool",
     "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_a_refusal_told_to_the_plugin_sends_nothing_and_ends_as_an_account_wait",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_reports_host_retry_wait",
     "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_routing_capacity_wait_resumes_the_same_run_on_its_account",
@@ -1173,6 +1176,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_runs_a_plan_tool_and_serves_what_the_model_was_sent",
     "thalamus-harness-module runner::tests_claude_code_real::send_answers_early::real_claude_code_first_send_answers_pending_before_cold_start_then_runs_the_turn",
     "thalamus-harness-module runner::tests_claude_code_real::spend_limit::real_claude_code_spend_limit_pauses_then_resumes_or_cancels",
+    "thalamus-harness-module runner::tests_claude_code_real::plan_pause::real_claude_code_plan_pause_resumes_the_request_after_a_tool",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_plan_view_is_what_the_model_was_sent",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_takes_a_steer_into_the_running_turn",
     "thalamus-harness-module runner::tests_claude_code_real::parity::real_claude_code_pre_user_runs_on_first_and_later_sends",

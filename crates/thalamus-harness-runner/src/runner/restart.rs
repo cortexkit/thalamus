@@ -1,3 +1,4 @@
+use super::plan_pause::PlanPause;
 use super::spend_check::{RoutingPause, SpendPause, SpendPauseRef, VerdictPause};
 use super::spend_resume::{ReaskSchedule, ResumeGrant};
 use super::{store, Error, RunRecord, Runner, SendRecord, SessionRecord};
@@ -36,6 +37,9 @@ pub struct Restart {
     cuts: u8,
     #[serde(default, skip_serializing_if = "RestartKind::is_restart")]
     kind: RestartKind,
+    // Keep the restart kind readable by a build that doesn't know about account waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan: Option<Box<PlanPause>>,
     // Boxed like the members below: a run record is held by value in many futures, and
     // an inline pause made those futures overflow a 2 MiB stack.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -100,6 +104,9 @@ impl Restart {
                 })
         };
         Self {
+            plan: previous
+                .filter(|previous| previous.through == through)
+                .and_then(|previous| previous.plan.clone()),
             through,
             cuts,
             kind: RestartKind::Restart,
@@ -134,6 +141,7 @@ impl Restart {
             through,
             cuts,
             kind: RestartKind::Spend,
+            plan: None,
             spend: None,
             routing_spend: None,
             unpriced_spend: None,
@@ -151,6 +159,45 @@ impl Restart {
         };
         restart.update_spend_pause(pause);
         Ok(restart)
+    }
+
+    pub(super) fn for_plan(
+        run: &RunRecord,
+        through: Option<String>,
+        now: u64,
+        error: &Value,
+    ) -> Self {
+        let previous = run
+            .restart
+            .as_ref()
+            .filter(|previous| previous.through == through);
+        let mut restart = Self::cut(previous, through, now);
+        // A provider refusal is not another interruption of the host.
+        restart.cuts = previous.map_or(0, |previous| previous.cuts);
+        restart.plan = Some(Box::new(PlanPause::new(
+            error,
+            now,
+            restart.plan.as_deref(),
+        )));
+        restart.spend_grant = None;
+        restart.unpriced_spend_grant = None;
+        restart
+    }
+
+    pub(super) fn plan(&self) -> Option<&PlanPause> {
+        self.plan.as_deref()
+    }
+
+    pub(super) fn plan_pause(&self) -> Option<&PlanPause> {
+        self.plan().filter(|pause| !pause.going_on)
+    }
+
+    pub(super) fn plan_mut(&mut self) -> Option<&mut PlanPause> {
+        self.plan.as_deref_mut()
+    }
+
+    pub(super) fn allow_plan(&mut self, now: u64) {
+        self.since_ms = Some(now);
     }
 
     pub fn spend_pause(&self) -> Option<SpendPauseRef<'_>> {
@@ -251,6 +298,9 @@ impl Restart {
     }
 
     pub(super) fn awaits(&self) -> Option<RunAwaits> {
+        if let Some(pause) = self.plan_pause() {
+            return Some(pause.awaits());
+        }
         let mut wait = RunAwaits::new(AwaitParty::Runner, self.since_ms?);
         wait.reason = Some(
             if self.is_spend() {
@@ -535,6 +585,17 @@ impl Runner {
                 let Some(restart) = run.restart.as_ref().filter(|r| r.awaits_restart()) else {
                     continue;
                 };
+                if run.is_plan_paused() {
+                    waiting = true;
+                    continue;
+                }
+                if let Some(plan) = restart.plan().filter(|plan| now >= plan.expiry()) {
+                    let error = plan.error.clone();
+                    run = tx.run(&run.run_id)?.ok_or(rusqlite::Error::InvalidQuery)?;
+                    run.error = Some(error);
+                    end(tx, &mut run, now, "error", None)?;
+                    continue;
+                }
                 let session = tx.session::<SessionRecord>()?;
                 let in_chat = session.is_some_and(|session| session.head_scope);
                 if let Some(reason) = permanent_host_failure
@@ -736,7 +797,7 @@ impl Runner {
             Ok(tx
                 .live_runs::<RunRecord>()?
                 .iter()
-                .any(RunRecord::is_spend_paused))
+                .any(|run| run.is_spend_paused() || run.is_plan_paused()))
         })? {
             return Ok(true);
         }
@@ -1393,6 +1454,7 @@ pub(super) fn end(
 fn unoffered(restart: &Restart, offered: Option<&str>) -> bool {
     restart.awaits_restart()
         && restart.spend_grant().is_none()
+        && restart.plan().is_none()
         && (restart.trigger.is_none() || restart.trigger.as_deref() == offered)
 }
 
@@ -1492,7 +1554,20 @@ fn finished_reply_after_cut(
 }
 
 fn cut_through(tx: &store::Tx<'_>, run: &RunRecord) -> rusqlite::Result<Option<String>> {
-    match tx.last_run_ordinal(&run.lineage, &run.run_id)? {
+    let excluded = if run.restart.as_ref().and_then(Restart::plan).is_some() {
+        tx.excluded_message_ids()?
+    } else {
+        Default::default()
+    };
+    kept_through(tx, run, &excluded)
+}
+
+pub(super) fn kept_through(
+    tx: &store::Tx<'_>,
+    run: &RunRecord,
+    excluded: &std::collections::BTreeSet<String>,
+) -> rusqlite::Result<Option<String>> {
+    match tx.last_visible_run_ordinal(&run.lineage, &run.run_id, excluded)? {
         Some(ordinal) => Ok(tx
             .entry_index_at(&run.lineage, ordinal)?
             .map(|entry| entry.mid)),

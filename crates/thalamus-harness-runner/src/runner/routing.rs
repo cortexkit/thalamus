@@ -661,6 +661,9 @@ impl Runner {
             return Selection::of(Admission::NoRouter);
         }
         let run = match self.admitted_run(session) {
+            Ok(Some(run)) if run.is_plan_paused() => {
+                return stopped(super::plan_pause::PlanPause::stop_request())
+            }
             Ok(Some(run)) => run,
             Ok(None) => {
                 let main = spend_ask == SpendAsk::Main && waits_for_selection;
@@ -883,7 +886,7 @@ impl Runner {
                 &run.run_id,
                 || ask(tokio::time::Instant::now() + crate::routing::TIMEOUT),
                 abort,
-                || matches!(self.admitted_run(session), Ok(Some(current)) if current.run_id == run.run_id && !current.cancel_requested),
+                || matches!(self.admitted_run(session), Ok(Some(current)) if current.run_id == run.run_id && !current.cancel_requested && !current.is_plan_paused()),
                 holds_account,
                 || self.now(),
             ).await
@@ -981,6 +984,10 @@ impl Runner {
             .store
             .snapshot(session, |tx| tx.run_state::<RunRecord>(&run.run_id))
         {
+            Ok(Some(current)) if current.is_plan_paused() => {
+                relay.run_finished(session, &run.run_id);
+                stopped(super::plan_pause::PlanPause::stop_request())
+            }
             Ok(Some(current)) if !current.terminal() => {
                 relay.record_question(session, &run.run_id, report_request_id, &selection);
                 selection

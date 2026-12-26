@@ -32,9 +32,9 @@ pub(super) fn requested(send: &Map<String, Value>) -> Result<bool, Refusal> {
 
 /// How long a wait goes without another look. A limit can be over before its time: the person
 /// takes a saved reset, or another account comes free.
-const LOOK_MS: u64 = 60_000;
+pub(super) const LOOK_MS: u64 = 60_000;
 /// The next look when nobody could say whether the limit is over.
-const UNANSWERED_MS: u64 = 15_000;
+pub(super) const UNANSWERED_MS: u64 = 15_000;
 
 /// When each waiting chat is looked at next, with the send that waits in it.
 #[derive(Default)]
@@ -45,10 +45,14 @@ impl Looks {
         self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn due(&self, session: &str, send_id: &str) -> Option<u64> {
+    pub(super) fn due(&self, session: &str, send_id: &str) -> Option<u64> {
         let looks = self.lock();
         let (waiting, due) = looks.get(session)?;
         (waiting == send_id).then_some(*due)
+    }
+
+    pub(super) fn schedule(&self, session: &str, id: &str, due: u64) {
+        self.lock().insert(session.to_owned(), (id.to_owned(), due));
     }
 
     /// Look at the chat at once: another message came, or its plan changed.
@@ -231,10 +235,7 @@ impl Runner {
             Ok(false)
         })?;
         match look {
-            Some(due) => {
-                let mut looks = self.plan_looks.lock();
-                looks.insert(session_ref.to_owned(), (send.send_id.clone(), due));
-            }
+            Some(due) => self.plan_looks.schedule(session_ref, &send.send_id, due),
             None => self.plan_looks.now(session_ref),
         }
         if over {

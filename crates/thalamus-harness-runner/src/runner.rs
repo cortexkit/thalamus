@@ -86,6 +86,7 @@ pub mod pi_model;
 pub mod pi_replay;
 pub mod plan;
 pub mod plan_notes;
+mod plan_pause;
 pub mod plan_view;
 mod plan_wait;
 pub mod program_refusal;
@@ -2721,6 +2722,8 @@ pub struct Runner {
     /// The chats without harness data that somebody asked for ([`returning`]).
     returning: returning::Asked,
     clock: Clock,
+    #[cfg(any(test, feature = "test-seams"))]
+    clock_advance: std::sync::atomic::AtomicU64,
     /// Set by a module start, and empty for an offline command ([`steady_clock`]).
     steady_clock: std::sync::OnceLock<steady_clock::SteadyClock>,
     /// Set by a module start ([`Runner::save_outputs_below`]).
@@ -2851,6 +2854,7 @@ pub struct Runner {
     /// Whether a send may ask for that wait. Off until the contract names the member: a runner
     /// that takes a member which it doesn't declare misleads its callers.
     plan_waits: std::sync::atomic::AtomicBool,
+    plan_pauses: std::sync::atomic::AtomicBool,
     /// The exact output cap last answered to each session's host plugin, if any.
     answered_output_caps: Mutex<BTreeMap<String, Option<u64>>>,
     delivery_offers: Mutex<std::collections::BTreeSet<String>>,
@@ -3244,6 +3248,8 @@ impl Runner {
             returning: Default::default(),
             clock,
             steady_clock: Default::default(),
+            #[cfg(any(test, feature = "test-seams"))]
+            clock_advance: Default::default(),
             saved_outputs: Default::default(),
             compaction: std::sync::RwLock::new(None),
             recovery: Mutex::new(events::Recovery::default()),
@@ -3315,6 +3321,7 @@ impl Runner {
             route_preflights: Mutex::new(std::collections::BTreeSet::new()),
             plan_looks: Default::default(),
             plan_waits: Default::default(),
+            plan_pauses: Default::default(),
             answered_output_caps: Mutex::default(),
             delivery_offers: Mutex::new(std::collections::BTreeSet::new()),
             stopping_everything: Mutex::default(),
@@ -3629,7 +3636,21 @@ impl Runner {
             .clone()
     }
     pub fn now(&self) -> u64 {
-        (self.clock)()
+        let now = (self.clock)();
+        #[cfg(any(test, feature = "test-seams"))]
+        let now = now.saturating_add(
+            self.clock_advance
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        now
+    }
+
+    /// Drive deadline checks in an integration rig that uses the default runner clock.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn advance_clock_for_test(&self, ms: u64) {
+        self.clock_advance
+            .fetch_add(ms, std::sync::atomic::Ordering::Relaxed);
+        self.wake.notify_one();
     }
 
     pub fn host_for_harness(&self, harness: &str) -> Result<&Arc<dyn host::Host>, Refusal> {

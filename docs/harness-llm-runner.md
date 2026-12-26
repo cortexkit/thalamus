@@ -1317,9 +1317,39 @@ asks for the account as always, so the chat keeps the account whose prompt cache
 - After 14 days the message isn't sent any more, and its run ends `error` with
   `account_limit_exhausted`.
 
-A send without the member starts its turn and ends with the limit's error, which suits a caller
-that wants to choose for itself. A limit that routing can't prove, or that is reached during the
-turn, ends the turn the same way.
+A send without `wait_for_account` does not wait in the queue for routing to prove
+the plan is used up. It starts as today. If its turn later receives a usage-limit
+error, it follows the rules below.
+
+### An answer that waits for the plan's reset
+
+If the provider's usage limit stops a turn in a person's chat, the runner can keep
+the same run open and continue it automatically. Worker jobs, a spent balance,
+spending limits, sign-in failures and ordinary rate or concurrency limits do not
+enter this wait. The failed request's account admission is released and the next
+request makes a fresh choice. Tool calls and their results already received stay
+part of the run; the program's failed reply is not an answer to the chat.
+
+- `run.status` and `run.result` say `state: "paused"`, `reason: "account_limit"`,
+  with the structured account error. Both have `awaits` with `party: "runner"`,
+  `reason: "account_limit"`, `since_ms` and, when there is a known time, `next_ms`.
+- `run.status` and the head's `last_run_state` also carry `resume_not_before_ms`
+  when the time is known. The stream records `run_paused` with the same reason,
+  wait and time. If routing changes the time, the stream sends a durable
+  `run_status` control with the updated wait. The time is not a promise that an
+  account will be available then.
+- The run resumes on its own at the reset, or earlier when routing had proved the
+  limit and no longer finds it. A run that meets the limit again waits longer
+  between attempts. Restarting the module does not clear the wait.
+- An ordinary message waits behind the run. A send naming another model ends the
+  wait with the original account error and can start its own turn. The person can
+  cancel the waiting run. After 14 days without progress the run ends with the
+  original error. The pause itself does not emit a turn ending. An attempt to
+  freeze the chat for a move or program change answers `paused: "account_limit"`;
+  the caller can stop the run and request the freeze again.
+
+A run that ends with the account error without resuming has no structured output,
+just like a run whose restart wait ends without resuming.
 
 ### Runs cut by a restart
 

@@ -839,7 +839,7 @@ impl Runner {
                     }
                 }
                 for mut run in runs.into_iter().filter(|run| !run.terminal()) {
-                    if run.is_spend_paused() {
+                    if run.is_spend_paused() || run.is_plan_paused() {
                         continue;
                     }
                     if run.state == "pending" && queued.contains(&run.send_id) {
@@ -912,6 +912,15 @@ impl Runner {
         commands_pending: bool,
         boundary_sends: &BTreeSet<&str>,
     ) -> rusqlite::Result<bool> {
+        Self::host_quiescent_in(tx, commands_pending, boundary_sends, false)
+    }
+
+    fn host_quiescent_in(
+        tx: &store::Tx<'_>,
+        commands_pending: bool,
+        boundary_sends: &BTreeSet<&str>,
+        plan_wait: bool,
+    ) -> rusqlite::Result<bool> {
         if commands_pending {
             return Ok(false);
         }
@@ -921,12 +930,36 @@ impl Runner {
             && transport["refusal"].is_null()
             && tx.window_is_open()?
             && !tx.window_session_is_legacy()?
-            && tx.runs_settled()?
-            && !tx.has_unsettled_sends_except(boundary_sends)?
+            && (plan_wait
+                || (tx.runs_settled()? && !tx.has_unsettled_sends_except(boundary_sends)?))
             && !tx.sources_in_flight()?
             && tx.pending_call_mids()?.is_empty()
             && tx.prepared_cut::<Value>()?.is_none()
             && transport["cut_ready"] != true)
+    }
+
+    fn idle_host_quiescent(&self, reference: &str, lineage: &str) -> bool {
+        self.quiescent(reference)
+            || self
+                .store
+                .snapshot(reference, |tx| {
+                    // Park the program, not the chat. The run and its queued sends still
+                    // prevent moving or changing the chat as if it had finished.
+                    let plan_wait = tx
+                        .live_runs_on::<RunRecord>(lineage)?
+                        .iter()
+                        .any(RunRecord::is_plan_paused);
+                    Ok(plan_wait
+                        && tx.drain_counts(lineage)?.0 == 0
+                        && tx.deferred_interrupts()?.is_empty()
+                        && Self::host_quiescent_in(
+                            tx,
+                            tx.commands_pending()?,
+                            &BTreeSet::new(),
+                            true,
+                        )?)
+                })
+                .unwrap_or(false)
     }
 
     /// When [`Self::park_if_idle_from`] next asks whether the private host may stop:
@@ -1027,7 +1060,7 @@ impl Runner {
             || session.ended_reason.is_some()
             || session.expired_at.is_some()
             || !self.serves_generation(&session, generation)
-            || !self.quiescent(reference)
+            || !self.idle_host_quiescent(reference, &session.lineage)
         {
             return None;
         }
@@ -1157,7 +1190,15 @@ impl Runner {
                 return Ok(false);
             }
         }
-        if !self.quiescent(reference) {
+        let before_move = matches!(parking, Parking::BeforeMove);
+        let quiescent = move |runner: &Self, reference: &str, lineage: &str| {
+            if before_move {
+                runner.quiescent(reference)
+            } else {
+                runner.idle_host_quiescent(reference, lineage)
+            }
+        };
+        if !quiescent(self, reference, &session.lineage) {
             return Ok(false);
         }
         // Nothing of an idle head is left for its next use to recover, and a record that
@@ -1175,7 +1216,7 @@ impl Runner {
             {
                 return Ok(false);
             }
-        } else if !self.quiescent(reference) {
+        } else if !quiescent(self, reference, &session.lineage) {
             return Ok(false);
         }
         let runner = self.self_ref.upgrade().ok_or("runner is shutting down")?;
@@ -1219,7 +1260,7 @@ impl Runner {
                 if runner.block_order_on(&stopping.harness) {
                     runner.abandon_ordered_display(&reference_owned, |_, _| true)?;
                 }
-                if !runner.quiescent(&reference_owned) {
+                if !quiescent(&runner, &reference_owned, &stopping.lineage) {
                     return Err(
                         super::recovery::Failure::transient("host_cleanup_unavailable").into(),
                     );
@@ -1353,7 +1394,7 @@ impl Runner {
                 })
                 || tx.commands_pending()?)
         })?;
-        if pending {
+        if pending && !self.idle_host_quiescent(reference, &session.lineage) {
             return Ok(updated);
         }
         let Some(mut full) = self.session(reference).map_err(|error| error.message)? else {

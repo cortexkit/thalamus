@@ -652,6 +652,9 @@ impl Runner {
             .snapshot(reference, |tx| tx.live_runs_on::<RunMeta>(&session.lineage))?;
         let now = self.now();
         Ok(runs.iter().rev().find_map(|run| {
+            if run.plan_pause().is_some() {
+                return Some("account_limit".to_owned());
+            }
             let waits = run.pause_wait().or_else(|| {
                 let (paused, waits) = self.run_wait(reference, &run.run_id);
                 waits.filter(|_| paused)

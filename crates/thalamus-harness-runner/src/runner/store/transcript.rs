@@ -60,6 +60,19 @@ impl Tx<'_> {
         self.tx.prepare_cached("SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND run_id=?3 ORDER BY ordinal DESC LIMIT 1")?.query_row(params![self.session_ref,lineage,run], |r| read_u64(r, 0)).optional()
     }
 
+    pub(crate) fn last_visible_run_ordinal(
+        &self,
+        lineage: &str,
+        run: &str,
+        excluded: &std::collections::BTreeSet<String>,
+    ) -> rusqlite::Result<Option<u64>> {
+        if excluded.is_empty() {
+            return self.last_run_ordinal(lineage, run);
+        }
+        let excluded = json!(excluded).to_string();
+        self.tx.prepare_cached("SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND run_id=?3 AND mid NOT IN (SELECT value FROM json_each(?4)) ORDER BY ordinal DESC LIMIT 1")?.query_row(params![self.session_ref,lineage,run,excluded], |r| read_u64(r, 0)).optional()
+    }
+
     /// An append writes only the new entries. A replacement moves the session to a new
     /// lineage and keeps the old lineage's rows until the move is recorded as complete:
     /// the kept prefix's tags carry over and the old rows are then reclaimed. The move is

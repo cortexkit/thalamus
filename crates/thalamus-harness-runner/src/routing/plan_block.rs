@@ -43,7 +43,48 @@ impl PlanBlock {
     }
 }
 
+const SHARE_MS: u64 = 30_000;
+type Look = Arc<tokio::sync::Mutex<Option<(u64, PlanBlock)>>>;
+
+#[derive(Default)]
+pub(super) struct Cache(Mutex<BTreeMap<(String, String), Look>>);
+
+impl Cache {
+    fn for_model(&self, provider: &str, model: &str, now: u64) -> Look {
+        let mut looks = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        looks.retain(|_, look| {
+            Arc::strong_count(look) > 1
+                || look
+                    .try_lock()
+                    .is_ok_and(|cached| cached.is_some_and(|(until, _)| now < until))
+        });
+        looks
+            .entry((provider.to_owned(), model.to_owned()))
+            .or_default()
+            .clone()
+    }
+}
+
 impl Relay {
+    /// Waiting runs share both a reply and an in-flight read for the same model.
+    pub(crate) async fn shared_plan_block(
+        &self,
+        provider: &str,
+        model: &str,
+        now: u64,
+    ) -> PlanBlock {
+        let look = self.plan_blocks.for_model(provider, model, now);
+        let mut cached = look.lock().await;
+        if let Some((until, answer)) = *cached {
+            if now < until {
+                return answer;
+            }
+        }
+        let answer = self.plan_block(provider, model).await;
+        *cached = Some((now.saturating_add(SHARE_MS), answer));
+        answer
+    }
+
     pub(crate) async fn plan_block(&self, provider: &str, model: &str) -> PlanBlock {
         let ask = async {
             let (module, mut groups) = match self.provider.target().await {

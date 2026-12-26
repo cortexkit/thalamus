@@ -182,6 +182,15 @@ and erasure of the frozen source. This snapshot version does not change the SQLi
 `harness_outbox` and `harness_callback_refusal` are no longer written or read. They
 stay so a rollback build still opens the store.
 
+A run waiting for a plan reset is still indexed as `active`. Its restart record
+has an optional `plan` member with the first pause's error and start time, the known
+reset, the most recent attempt and its backoff, and whether the run is going on.
+It also keeps the most recent host error so startup can release an admission if
+the previous process stopped after writing the pause. The polling schedule itself
+is not stored: a recovered wait checks routing again. The restart kind is not
+changed, so a build without plan waits reads it as an ordinary restart and can
+continue the turn without honoring the new pause.
+
 ### Adding a migration
 
 Add the next version of the owning crate's chain; never edit a version that shipped.

@@ -1274,7 +1274,17 @@ impl RunMeta {
     }
 
     fn run_error(&self) -> Option<RunError> {
-        serde_json::from_value(self.error.clone()?).ok()
+        let error = self
+            .plan_pause()
+            .map(|plan| &plan.error)
+            .or(self.error.as_ref())?;
+        serde_json::from_value(error.clone()).ok()
+    }
+
+    pub(super) fn plan_pause(&self) -> Option<&super::plan_pause::PlanPause> {
+        (!self.terminal())
+            .then_some(self.restart.as_ref()?)?
+            .plan_pause()
     }
 
     pub(super) fn ending_awaits(
@@ -1981,7 +1991,7 @@ impl Runner {
                 if !ended {
                     return Ok(None);
                 }
-                tx.last_run_ordinal(&session.lineage, run_id)
+                tx.last_visible_run_ordinal(&session.lineage, run_id, &session.excluded_message_ids)
             })?;
             finals
                 .lock()
@@ -2079,6 +2089,7 @@ impl Runner {
                     &session.lineage,
                     start.map(|start| start as u64),
                     limit.saturating_add(1),
+                    &session.excluded_message_ids,
                 )
             })?
         };
@@ -3658,9 +3669,7 @@ impl Runner {
                 run_id: run.run_id.clone(),
                 state: if paused { "paused".to_owned() } else { state },
                 reason,
-                // Only a run paused for an account limit has one, and this runner
-                // never pauses for that: such a run ends with an account wait.
-                resume_not_before_ms: None,
+                resume_not_before_ms: run.plan_pause().and_then(|plan| plan.resume_floor()),
                 awaits: wait,
             });
             if let Some(detail) = run.spend_limit() {
@@ -3860,6 +3869,7 @@ impl Runner {
             if let Some(detail) = run.spend_limit() {
                 status = status.with_spend_limit(detail.clone());
             }
+            status.resume_not_before_ms = run.plan_pause().and_then(|plan| plan.resume_floor());
             status = status.with_held_calls(live.held_calls);
         }
         if let Some(error) = run.run_error() {
@@ -3944,7 +3954,6 @@ impl Runner {
         } else {
             Some(self.live_run(session_ref, run)?)
         };
-        // Only the run's status says what an unfinished run waits for.
         let pause = live.filter(|live| live.paused);
         let state = if pause.is_some() {
             "paused"
@@ -3966,7 +3975,11 @@ impl Runner {
         if let Some(error) = run.run_error() {
             result = result.with_error(error);
         }
-        if let Some(wait) = run.ending_awaits(self.now()) {
+        if let Some(wait) = run
+            .plan_pause()
+            .map(|plan| plan.awaits())
+            .or_else(|| run.ending_awaits(self.now()))
+        {
             result = result.with_awaits(wait);
         }
         let facts = self.run_facts(session_ref, session, &run.run_id)?;
