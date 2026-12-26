@@ -160,7 +160,8 @@ struct State {
     closed: BTreeMap<String, SessionHeldElsewhereDetail>,
     returning: BTreeMap<String, Returning>,
     /// The waiting chats whose records are written now by the work that brings them back
-    /// ([`Gate::write_return`]). Nobody else is let in yet.
+    /// ([`Gate::write_return`]) or by their deletion ([`Gate::stop_returning`]). Nobody else is
+    /// let in yet.
     settling: BTreeMap<String, Stage>,
     /// The waiting chats that a move brings here, with the cuts that do, from the first
     /// `import` of a cut until it is activated or aborted. The bring-back task leaves them alone.
@@ -335,17 +336,31 @@ impl Gate {
             .is_some_and(|state| state.arriving.contains_key(session))
     }
 
-    /// Stop waiting for a chat that is being deleted. `false` while its data are written, or
-    /// a move brings them.
-    pub(crate) fn stop_returning(&self, session: &str) -> bool {
-        let Some(mut state) = self.lock() else {
-            return true;
+    /// Let the store take the deletion of a chat that waits, which for everybody else goes on
+    /// waiting: the deletion can fail. [`ReturnWrites::end_wait`] ends the wait once it is
+    /// stored. `None` for a chat that doesn't wait. Refused while the chat's data are written,
+    /// or a move brings them.
+    pub(crate) fn stop_returning(&self, session: &str) -> Result<Option<ReturnWrites>, Frozen> {
+        let activity = {
+            let Some(mut state) = self.lock() else {
+                return Ok(None);
+            };
+            if state.active.contains_key(session) || state.arriving.contains_key(session) {
+                return Err(Frozen::Returning(Returning::Restoring));
+            }
+            if !state.returning.contains_key(session) {
+                return Ok(None);
+            }
+            let key: Arc<str> = session.into();
+            state.active.entry(key.clone()).or_default()[Work::Write as usize] += 1;
+            state.settling.insert(session.to_owned(), Stage::Deletion);
+            Activity(Some((self.clone(), key, Work::Write)))
         };
-        let idle = !state.active.contains_key(session) && !state.arriving.contains_key(session);
-        if idle {
-            state.returning.remove(session);
-        }
-        idle
+        Ok(Some(ReturnWrites {
+            gate: self.clone(),
+            session: session.to_owned(),
+            _activity: activity,
+        }))
     }
 
     /// The chat's harness data are there again, or it isn't waited for any more.
@@ -536,6 +551,8 @@ pub(crate) enum Stage {
     /// Its data are here, and the messages in them that the runner's store doesn't hold yet
     /// are taken in.
     Intake,
+    /// It is deleted, so nobody waits for its data any more.
+    Deletion,
 }
 
 /// The records of a waiting chat may be written ([`Gate::write_return`]).
@@ -543,6 +560,13 @@ pub(crate) struct ReturnWrites {
     gate: Gate,
     session: String,
     _activity: Activity,
+}
+
+impl ReturnWrites {
+    /// The chat's deletion is stored: it isn't waited for any more.
+    pub(crate) fn end_wait(self) {
+        self.gate.returned(&self.session);
+    }
 }
 
 impl Drop for ReturnWrites {

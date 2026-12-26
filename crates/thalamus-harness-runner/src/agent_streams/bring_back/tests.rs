@@ -617,6 +617,42 @@ async fn a_waiting_chat_can_be_deleted_and_only_our_own_stream_goes() {
     assert_eq!(owed(), [reference("ours")].into());
 }
 
+/// The disk is full when the chat is deleted. It isn't deleted then, so it still waits, and
+/// comes back whole without a restart.
+#[tokio::test]
+async fn a_waiting_chat_whose_deletion_cannot_be_stored_goes_on_waiting() {
+    let mut rig = Rig::streaming(&["a"]).await;
+    let before = rig.streams(&["a"]);
+    rig.lose(&["a"]);
+    let sql = |sql: &str| {
+        let ran = rig.f.store.with_conn_fenced(|tx| tx.execute_batch(sql));
+        ran.unwrap();
+    };
+    sql("CREATE TRIGGER full BEFORE UPDATE ON harness_runner_session
+         BEGIN SELECT RAISE(FAIL, 'full'); END;");
+    let chat = binding("a");
+    let released = rig.f.call(&chat, "session.release", json!({})).await;
+    released.unwrap_err();
+    sql("DROP TRIGGER full");
+
+    let record = rig.f.runner.session(&reference("a")).unwrap().unwrap();
+    assert!(record.released.is_none());
+    assert!(rig.f.runner.is_returning(&reference("a")));
+    assert_eq!(rig.send("a").await.unwrap_err().code, "session_restoring");
+    // An empty file, as a host leaves it, isn't the chat.
+    std::fs::write(rig.file("a"), "").unwrap();
+    let admits = rig.door.calls("session.admit");
+    rig.producer(true).settle().await;
+    assert_eq!(rig.streams(&["a"]), before);
+    assert_eq!(rig.door.calls("session.admit"), admits);
+    std::fs::remove_file(rig.file("a")).unwrap();
+
+    assert_eq!(rig.work(&rig.worker()).await, None);
+    assert!(rig.whole("a"));
+    let declared = rig.f.host.declared.lock().unwrap().clone();
+    assert_eq!(declared, [reference("a")], "it was taken in");
+}
+
 /// Nobody has said yet who has the first chat, and that the other one is elsewhere was known
 /// only until a look that got no answer. Neither may pass for a chat of this computer when it is
 /// deleted.

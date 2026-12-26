@@ -637,7 +637,7 @@ impl Runner {
                     ));
                 }
             }
-            self.stop_returning(&session_ref)?;
+            let waits = self.stop_returning(&session_ref)?;
             let now = self.now();
             session.released = Some(Released::new(now, now.max(session.last_activity)));
             let harness_release = self.is_releasable_harness_source(&session_ref)?;
@@ -662,6 +662,9 @@ impl Runner {
                 self.store.write_past_gate(&session_ref, write)?;
             } else {
                 self.store.write(&session_ref, write)?;
+            }
+            if let Some(waits) = waits {
+                waits.end_wait();
             }
             if agent.is_some() {
                 self.stream_discard_wake.notify_one();

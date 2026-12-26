@@ -5,7 +5,7 @@
 
 use super::SessionRecord;
 use super::{ops, Binding, Refusal, Runner};
-use crate::agent_data::freeze::{Activity, Frozen, Returning, Stage};
+use crate::agent_data::freeze::{Activity, Frozen, ReturnWrites, Returning, Stage};
 use crate::agent_data::receive::named;
 use crate::agent_streams::sources::Source;
 use cortexkit_role_agent_data::errors::RefusalCode;
@@ -368,7 +368,7 @@ impl Runner {
         self.close_returning_for_test();
     }
 
-    /// Whether a deletion may end the chat's wait now. It does so if it may.
+    /// Whether a deletion may end the chat's wait now.
     #[cfg(test)]
     pub(crate) fn may_delete_for_test(&self, reference: &str) -> bool {
         self.stop_returning(reference).is_ok()
@@ -380,12 +380,11 @@ impl Runner {
         (!matches!(refused, Frozen::Returning(_))).then_some(refused)
     }
 
-    /// The chat is deleted, so nobody waits for its data.
-    pub(super) fn stop_returning(&self, reference: &str) -> Result<(), Refusal> {
-        if self.store.cuts.gate.stop_returning(reference) {
-            return Ok(());
-        }
-        Err(Frozen::Returning(Returning::Restoring).into())
+    /// The chat is being deleted. If it waits for its data, the answer lets the deletion be
+    /// stored, and ends the wait after that ([`ReturnWrites::end_wait`]).
+    pub(super) fn stop_returning(&self, reference: &str) -> Result<Option<ReturnWrites>, Refusal> {
+        let stopped = self.store.cuts.gate.stop_returning(reference);
+        stopped.map_err(Into::into)
     }
 
     /// The chat isn't waited for any more. It is recovered now, as after a restart: what its
