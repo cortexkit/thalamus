@@ -21,17 +21,26 @@ async fn seal(root: &Path, messages: RangeInclusive<u64>) -> SealedPart {
     writer.seal(5_000).await.unwrap()
 }
 
+/// As the module copies them, for the owner alone: on Windows a plain copy is readable by
+/// administrators, and the archive then refuses to write there.
 fn copy(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
+    owner_only(to);
     for item in fs::read_dir(from).unwrap() {
         let item = item.unwrap();
         let to = to.join(item.file_name());
         if item.file_type().unwrap().is_dir() {
             copy(&item.path(), &to);
         } else {
-            fs::copy(item.path(), to).unwrap();
+            fs::copy(item.path(), &to).unwrap();
+            owner_only(&to);
         }
     }
+}
+
+fn owner_only(_copy: &Path) {
+    #[cfg(windows)]
+    broca_owner_only::repair(_copy).unwrap();
 }
 
 /// Copies of one archive at different times. The folder goes when this does.
@@ -85,7 +94,8 @@ async fn a_part_that_went_on_here_is_not_replaced_when_only_its_kept_head_says_s
 
     // Opening the part for writing commits the next head before anything else.
     let later = copies.copy("here", "later");
-    drop(store(&later).open_writer(name("carried"), 1, 0).await);
+    let writer = store(&later).open_writer(name("carried"), 1, 0).await;
+    drop(writer.expect("the part opens for writing"));
     let versions = |root: &Path| LocalBackend::new(root).head_versions(&address()).unwrap();
     let kept = versions(&here);
     let next = versions(&later).into_iter().find(|at| !kept.contains(at));
