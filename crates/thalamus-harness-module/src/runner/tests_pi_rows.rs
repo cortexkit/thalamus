@@ -692,7 +692,7 @@ impl store::harness_content::HarnessContent for SlowJournal {
     }
 
     fn messages_later(
-        &self,
+        self: Arc<Self>,
         mids: Vec<String>,
     ) -> futures_util::future::BoxFuture<
         'static,

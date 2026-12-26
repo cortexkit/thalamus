@@ -535,6 +535,7 @@ async fn fill_bodies_with_run(
                 if !run.is_empty() {
                     found.extend(
                         read.reader
+                            .clone()
                             .messages_run_later(std::mem::take(&mut run), previous, read.full_pages)
                             .await
                             .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?,
@@ -546,6 +547,7 @@ async fn fill_bodies_with_run(
         if !run.is_empty() {
             found.extend(
                 read.reader
+                    .clone()
                     .messages_run_later(run, previous, read.full_pages)
                     .await
                     .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?,
@@ -620,7 +622,7 @@ async fn messages_later(
         .await
         .map_err(|error| error.to_string())?
     } else {
-        read.reader.messages_later(mids).await
+        read.reader.clone().messages_later(mids).await
     }
 }
 
