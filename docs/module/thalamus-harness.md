@@ -250,7 +250,7 @@ It checks CortexKit and says what is wrong and what to do. It also works while C
 
 **Installing a program doesn't work.** The command says why. For a failed download, check the internet connection and run it again. For a full disk, free some space first.
 
-**Claude Code or OpenCode is refused on a computer that a company manages.** The company's own rules for these programs can prevent what CortexKit needs, or send your chats to the company's own address instead of the account you chose. `ck doctor` says so, and whoever manages the computer can change it.
+**Claude Code, OpenCode or Antigravity is refused on a computer that a company manages.** The company's own rules for these programs can prevent what CortexKit needs, or send your chats to the company's own address or proxy instead of the account you chose. `ck doctor` says so, and whoever manages the computer can change it. If your company only watches how Claude Code is used, your chats work, and the company can see them as well.
 
 **A Fonso can't move to another computer because of its program.** Both computers need the same version of the program that the Fonso works in. Your own copy may have updated itself on one of them. Update it on the other, then move the Fonso again.
 

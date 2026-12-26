@@ -113,6 +113,7 @@ paths if you invoke the module's `doctor check` command directly.
 | `data.permissions` | Other accounts can read or write one or more module data paths. Not checked on Windows. |
 | `opencode.machine_config` | Machine-wide settings prevent OpenCode chats. |
 | `claude_code.managed_policy` | Machine-managed policy prevents Claude Code chats. |
+| `antigravity.managed_policy` | A company's `admin_settings.json` prevents Antigravity chats. |
 
 This release reports problems but does not apply fixes automatically.
 
@@ -1411,6 +1412,14 @@ The detail contains `reason: "machine_opencode_config"` and the `path` to the no
 system directory or macOS managed preferences file. A send to an existing session is
 still recorded. If its run cannot start for this reason, the run error also names the
 path. Already-running servers are unaffected.
+
+Before Antigravity starts, the module reads the settings a company can put on the computer
+for it: `/etc/antigravity/admin_settings.json` on Linux,
+`/Library/Application Support/Antigravity/admin_settings.json` on macOS and
+`%ProgramData%\Antigravity\admin_settings.json` on Windows. A proxy, a gateway or a rule
+against the plan's tools there comes before everything the module sets, and the chat's
+requests would go to the company. The module then refuses with `host_policy_refused` and names
+the file. It refuses settings it can't read as well.
 
 ## 5. Health
 

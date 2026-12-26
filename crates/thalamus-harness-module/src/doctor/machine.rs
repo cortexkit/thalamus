@@ -1,4 +1,5 @@
 use super::{count, evidence, finding, path_value};
+use crate::antigravity::company;
 use crate::claude_code::host::managed_settings;
 use crate::opencode2::machine_config::Paths;
 use crate::settings::Settings;
@@ -10,6 +11,7 @@ pub(super) fn check(settings: &Settings, out: &mut Vec<Finding>) {
         settings,
         Paths::system,
         managed_settings::check_computer,
+        || company::check(&company::platform_path()),
         out,
     );
 }
@@ -18,6 +20,7 @@ pub(super) fn check_at(
     settings: &Settings,
     opencode: impl FnOnce() -> io::Result<Paths>,
     claude: impl FnOnce() -> Result<(), String>,
+    antigravity: impl FnOnce() -> Result<(), String>,
     out: &mut Vec<Finding>,
 ) {
     if let Some(path) = settings
@@ -40,6 +43,13 @@ pub(super) fn check_at(
         finding(
             out,
             "claude_code.managed_policy",
+            evidence([("count", count(1))]),
+        );
+    }
+    if settings.antigravity.enabled && antigravity().is_err() {
+        finding(
+            out,
+            "antigravity.managed_policy",
             evidence([("count", count(1))]),
         );
     }

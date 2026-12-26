@@ -402,13 +402,16 @@ impl AntigravityHost {
             tracing::warn!(target:"antigravity", %error, "Antigravity refused the delivery model");
             DeliverError::NotAdmitted
         })?;
-        let live = self
-            .ensure_live(&session, &model, route_id)
-            .await
-            .map_err(|error| {
+        let live = match self.ensure_live(&session, &model, route_id).await {
+            Ok(live) => live,
+            Err(error) => {
                 tracing::warn!(target:"antigravity", %error, "Antigravity could not start a delivery");
-                DeliverError::TransportUnavailable
-            })?;
+                return match policy(&error) {
+                    Some(why) => self.refuse_for_good(request, why),
+                    None => Err(DeliverError::TransportUnavailable),
+                };
+            }
+        };
         let floor = session
             .journal
             .newest(1)
@@ -464,6 +467,31 @@ impl AntigravityHost {
             },
         );
         Ok(receipt)
+    }
+
+    /// End a delivery that a company's settings on this computer don't let through, instead of
+    /// trying it again. Nothing of it reached the agent.
+    fn refuse_for_good(
+        &self,
+        request: DeliveryRequest,
+        why: &str,
+    ) -> Result<Receipt, DeliverError> {
+        let mut ledger = self
+            .ledger
+            .lock()
+            .map_err(|_| DeliverError::TransportUnavailable)?;
+        let id = request.delivery_id.clone();
+        let receipt = ledger
+            .accept(request, crate::now())
+            .map_err(|_| DeliverError::DeliveryIdReuse)?
+            .receipt;
+        if receipt.state != ReceiptState::Accepted {
+            return Ok(receipt);
+        }
+        let refusal = DeliverError::NotAdmitted;
+        ledger
+            .refuse_for_good(&id, refusal, HOST_POLICY_REFUSED, Some(why), crate::now())
+            .map_err(|_| DeliverError::TransportUnavailable)
     }
 
     /// Make a turn the session's running one and drive it to its end.

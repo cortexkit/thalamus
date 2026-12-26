@@ -40,6 +40,7 @@ use crate::runner::{
     store::harness_content::ContentLocator,
     Runner, SessionRecord,
 };
+use cortexkit_role_llm_runner::errors::causes::HOST_POLICY_REFUSED;
 use cortexkit_role_llm_runner::run::RunError;
 use cortexkit_role_llm_runner::tool_result_limit::{HostErrorLimit, HostUnit};
 use serde_json::{json, value::RawValue, Value};
@@ -92,6 +93,9 @@ pub(crate) struct AntigravityHost {
     /// prompt ([`steers::Gate`]).
     #[cfg(test)]
     steer_gate: Mutex<Option<Arc<steers::Gate>>>,
+    /// The company's settings file, instead of the computer's own.
+    #[cfg(test)]
+    company_settings: Mutex<Option<PathBuf>>,
 }
 
 struct Session {
@@ -282,7 +286,20 @@ impl AntigravityHost {
             steers_with_agent: Mutex::default(),
             #[cfg(test)]
             steer_gate: Mutex::default(),
+            #[cfg(test)]
+            company_settings: Mutex::default(),
         })
+    }
+
+    /// Whether a company's settings on this computer leave the agent's requests and tools to
+    /// the module ([`super::company`]).
+    fn check_company_settings(&self) -> Result<(), String> {
+        #[cfg(test)]
+        let path = self.company_settings.lock().unwrap().clone();
+        #[cfg(not(test))]
+        let path: Option<PathBuf> = None;
+        super::company::check(&path.unwrap_or_else(super::company::platform_path))
+            .map_err(|why| format!("{HOST_POLICY_REFUSED}: {why}"))
     }
 
     pub fn attach_runner(&self, runner: &Arc<Runner>) {
@@ -479,6 +496,7 @@ impl AntigravityHost {
         model: &RunModel,
         route_id: &'static str,
     ) -> Result<(Uuid, Arc<history::Journal>, Arc<Live>), String> {
+        self.check_company_settings()?;
         let services = self
             .services
             .lock()
@@ -1018,10 +1036,19 @@ impl Drop for Lease {
     }
 }
 
+/// What a company's settings say against a start, when they are why it failed.
+fn policy(error: &str) -> Option<&str> {
+    error.strip_prefix(HOST_POLICY_REFUSED)?.strip_prefix(": ")
+}
+
 fn refused(error: impl std::fmt::Display) -> Value {
     // A caller keeps only the code in its own log line.
+    let error = error.to_string();
     tracing::warn!(target: "antigravity", reason = %error, "a session's agent was not started");
-    json!({"ok":false,"error":"antigravity_launch_refused","message":error.to_string()})
+    match policy(&error) {
+        Some(why) => json!({"ok":false,"error":HOST_POLICY_REFUSED,"message":why}),
+        None => json!({"ok":false,"error":"antigravity_launch_refused","message":error}),
+    }
 }
 
 /// Whether this release of the agent reads a chat's newest stored steps exactly as the
