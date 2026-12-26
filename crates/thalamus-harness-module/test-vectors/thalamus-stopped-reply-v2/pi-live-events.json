@@ -1,0 +1,77 @@
+[
+  {
+    "run_id": "run_1ce393181dc1808a63d87ee0",
+    "type": "run_started"
+  },
+  {
+    "mid": "c9a4819f",
+    "type": "message_started"
+  },
+  {
+    "mid": "c9a4819f",
+    "type": "message_finished"
+  },
+  {
+    "mid": "1708e0e4",
+    "type": "message_started"
+  },
+  {
+    "mid": "1708e0e4",
+    "type": "message_finished"
+  },
+  {
+    "delta": "Half of",
+    "live_id": "live-7c9de798-83f5-499f-8ec7-b194f70fed0f",
+    "message_id": "",
+    "part": "0",
+    "type": "text_delta"
+  },
+  {
+    "delta": " an answer",
+    "live_id": "live-7c9de798-83f5-499f-8ec7-b194f70fed0f",
+    "message_id": "",
+    "part": "0",
+    "type": "text_delta"
+  },
+  {
+    "type": "display_reset"
+  },
+  {
+    "reason": "cancelled",
+    "run_id": "run_1ce393181dc1808a63d87ee0",
+    "type": "run_finished"
+  },
+  {
+    "run_id": "run_cc7b7d97bd45a7ecbe931fb1",
+    "type": "run_started"
+  },
+  {
+    "mid": "a802f3e2",
+    "type": "message_started"
+  },
+  {
+    "mid": "a802f3e2",
+    "type": "message_finished"
+  },
+  {
+    "delta": "PROBE_DONE",
+    "live_id": "live-80dde8db-43a0-4790-b47a-413807fb735d",
+    "message_id": "",
+    "part": "0",
+    "type": "text_delta"
+  },
+  {
+    "live_id": "live-80dde8db-43a0-4790-b47a-413807fb735d",
+    "mid": "8052618d",
+    "type": "message_started"
+  },
+  {
+    "mid": "8052618d",
+    "type": "message_finished"
+  },
+  {
+    "reason": "completed",
+    "run_id": "run_cc7b7d97bd45a7ecbe931fb1",
+    "type": "run_finished"
+  }
+]
