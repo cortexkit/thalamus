@@ -196,6 +196,17 @@ async fn real_opencode2_a_call_let_in_after_its_step_was_cut_never_runs() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_call_let_in_before_the_resumed_step_never_runs() {
+    // On a slow machine the runner can have read the reply before it offers to go on.
+    for _ in 0..3 {
+        if let_in_before_the_resumed_step().await {
+            return;
+        }
+    }
+    panic!("the runner always knew the cut reply's id before it offered to go on");
+}
+
+/// `false` when the runner already knew the reply, so that this showed nothing.
+async fn let_in_before_the_resumed_step() -> bool {
     use crate::runner::{RestartOfferGate, RESTART_OFFER_GATES};
     let rig = Rig::start("real-opencode2-call-before-resumed-step").await;
     let binding = rig.binding("ses_callbeforeresume");
@@ -214,13 +225,18 @@ async fn real_opencode2_a_call_let_in_before_the_resumed_step_never_runs() {
         .await
         .expect("the restart offer never reached the host boundary");
     assert!(rig.runner.waits_for_restart(&reference).unwrap());
-    assert!(!rig.runner.message_stored(&reference, &cut.mid).unwrap());
-    assert!(
-        !rig.runner
+    let known = rig.runner.message_stored(&reference, &cut.mid).unwrap()
+        || rig
+            .runner
             .excluded_host_message(&reference, &cut.mid)
-            .unwrap(),
-        "the runner already knew the cut reply's id"
-    );
+            .unwrap();
+    if known {
+        RESTART_OFFER_GATES.lock().unwrap().remove(&reference);
+        release.send_replace(true);
+        cut.release.send_replace(Some(true));
+        rig.running.shutdown().await;
+        return false;
+    }
 
     cut.release.send_replace(Some(true));
     tokio::time::timeout(Duration::from_secs(60), cut.answered.notified())
@@ -241,4 +257,5 @@ async fn real_opencode2_a_call_let_in_before_the_resumed_step_never_runs() {
     assert_resumed(&rig, &binding, &cut.run, &status, PROMPT);
     assert_ran_once_after_the_cut(&rig, &cut);
     rig.running.shutdown().await;
+    true
 }

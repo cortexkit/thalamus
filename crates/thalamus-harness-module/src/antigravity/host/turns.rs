@@ -18,6 +18,10 @@ const RUN_START_WAIT: Duration = Duration::from_secs(5);
 /// How long a stored step waits for the last of its live words. The agent can store a reply
 /// that calls a tool a moment before it sends the reply's last piece.
 const LAST_WORDS_WAIT: Duration = Duration::from_secs(1);
+/// How many of the agent's waiting updates are taken in one go. The runner's checks cost about
+/// the same for one live piece as for many. Between two goes the turn looks at whatever else
+/// has happened, such as a stop.
+const UPDATES_AT_ONCE: usize = 64;
 /// How long an agent that ended its turn without an answer may take to be gone. One that was
 /// asked to end goes well within a second of its last reply.
 const LEAVES_WAIT: Duration = Duration::from_secs(2);
@@ -138,6 +142,9 @@ pub(super) struct Turn {
     reporting: AtomicBool,
     /// Woken when the runner has been told.
     reported: Notify,
+    /// How often words that came after the run's start were handed to the runner.
+    #[cfg(test)]
+    handed_over: std::sync::atomic::AtomicUsize,
 }
 
 /// What a turn starts from.
@@ -395,13 +402,16 @@ impl AntigravityHost {
             tracing::warn!(target:"antigravity", %error, "Antigravity refused the delivery model");
             DeliverError::NotAdmitted
         })?;
-        let live = self
-            .ensure_live(&session, &model, route_id)
-            .await
-            .map_err(|error| {
+        let live = match self.ensure_live(&session, &model, route_id).await {
+            Ok(live) => live,
+            Err(error) => {
                 tracing::warn!(target:"antigravity", %error, "Antigravity could not start a delivery");
-                DeliverError::TransportUnavailable
-            })?;
+                return match policy(&error) {
+                    Some(why) => self.refuse_for_good(request, why),
+                    None => Err(DeliverError::TransportUnavailable),
+                };
+            }
+        };
         let floor = session
             .journal
             .newest(1)
@@ -431,9 +441,12 @@ impl AntigravityHost {
                 return Ok(proposed);
             }
             ledger
-                .transition(&id, ReceiptState::HandedToHost, crate::now())
+                .hand_to_host(&id, crate::now())
                 .map_err(|_| DeliverError::TransportUnavailable)?
         };
+        if receipt.state == ReceiptState::Accepted {
+            return Ok(receipt);
+        }
         // A pending run is visible to admission only after its receipt reaches the host.
         let run = runner.admitted_run(&session.reference).ok().flatten();
         if let Some(run) = &run {
@@ -457,6 +470,31 @@ impl AntigravityHost {
             },
         );
         Ok(receipt)
+    }
+
+    /// End a delivery that a company's settings on this computer don't let through, instead of
+    /// trying it again. Nothing of it reached the agent.
+    fn refuse_for_good(
+        &self,
+        request: DeliveryRequest,
+        why: &str,
+    ) -> Result<Receipt, DeliverError> {
+        let mut ledger = self
+            .ledger
+            .lock()
+            .map_err(|_| DeliverError::TransportUnavailable)?;
+        let id = request.delivery_id.clone();
+        let receipt = ledger
+            .accept(request, crate::now())
+            .map_err(|_| DeliverError::DeliveryIdReuse)?
+            .receipt;
+        if receipt.state != ReceiptState::Accepted {
+            return Ok(receipt);
+        }
+        let refusal = DeliverError::NotAdmitted;
+        ledger
+            .refuse_for_good(&id, refusal, HOST_POLICY_REFUSED, Some(why), crate::now())
+            .map_err(|_| DeliverError::TransportUnavailable)
     }
 
     /// Make a turn the session's running one and drive it to its end.
@@ -510,6 +548,8 @@ impl AntigravityHost {
             shown: Mutex::new(Shown::new(session.journal.names().clone())),
             reporting: AtomicBool::new(false),
             reported: Notify::new(),
+            #[cfg(test)]
+            handed_over: Default::default(),
         });
         for steer in steers {
             turn.steers.keep(steer);
@@ -846,7 +886,7 @@ impl AntigravityHost {
                 result = &mut prompt => break result?,
                 Some(update) = updates.recv() => {
                     pace.heard();
-                    self.take_update(session, turn, update).await;
+                    self.take_updates(session, turn, update, &mut updates).await;
                 }
                 _ = turn.reported.notified(), if turn.before_start() => {
                     self.release_words(session, turn).await;
@@ -876,7 +916,7 @@ impl AntigravityHost {
             }
         };
         while let Ok(update) = updates.try_recv() {
-            self.take_update(session, turn, update).await;
+            self.take_updates(session, turn, update, &mut updates).await;
         }
         turn.steers.part_ended(reply_usage(&reply));
         Ok((reply, steered_by.is_some()))
@@ -1256,27 +1296,48 @@ impl AntigravityHost {
         Ok(())
     }
 
-    /// Publish an update of the turn, or hold it until the run has started.
-    async fn take_update(&self, session: &Arc<Session>, turn: &Arc<Turn>, update: Value) {
+    /// Publish `update` and the updates that already wait behind it, at most
+    /// [`UPDATES_AT_ONCE`], or hold them until the run has started. Nothing is waited for, so
+    /// a piece that comes alone goes out at once.
+    async fn take_updates(
+        &self,
+        session: &Arc<Session>,
+        turn: &Arc<Turn>,
+        update: Value,
+        waiting: &mut mpsc::UnboundedReceiver<Value>,
+    ) {
         let thinking = self.runner().is_some_and(|runner| runner.serves_thinking());
-        let Some(event) = live_event(session.journal.names(), &update, thinking) else {
+        let events: Vec<Value> = std::iter::once(update)
+            .chain(std::iter::from_fn(|| waiting.try_recv().ok()))
+            .take(UPDATES_AT_ONCE)
+            .filter_map(|update| live_event(session.journal.names(), &update, thinking))
+            .collect();
+        if events.is_empty() {
             return;
-        };
+        }
         let first = match &mut *turn.words.lock().unwrap() {
             Words::Flow => None,
             Words::Dropped(count) => {
-                *count += 1;
+                *count += events.len();
                 return;
             }
             Words::Held(held) => {
-                held.push(event.clone());
-                Some(held.len() == 1)
+                let first = held.is_empty();
+                held.extend(events.iter().cloned());
+                Some(first)
             }
         };
         match first {
             None => {
-                self.publish(session, vec![event.clone()]).await;
-                turn.shown.lock().unwrap().add(&event);
+                // One step at a time. The first words of the next step have the stored steps
+                // read, and a step is indexed there only if `shown` has all its words.
+                for step in events.chunk_by(|a, b| a["mid"] == b["mid"]) {
+                    self.publish(session, step.to_vec()).await;
+                    #[cfg(test)]
+                    turn.handed_over.fetch_add(1, Ordering::Relaxed);
+                    let mut shown = turn.shown.lock().unwrap();
+                    step.iter().for_each(|event| shown.add(event));
+                }
             }
             // The journal tells of the prompt by now. Don't wait for the next poll.
             Some(true) => {
@@ -1805,6 +1866,120 @@ mod tests {
             let mut shown = Shown::new(names);
             shown.add(&event);
             assert!(!shown.missing(3, "Hello", "", Instant::now()));
+        }
+    }
+
+    /// Live pieces that wait together go to the runner together, and readers still get every
+    /// one of them in order. Those of two replies are handed over apart, and each step's words
+    /// count as shown once they are out.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_waiting_live_words_are_handed_over_together() {
+        use crate::runner::stand_in::{fixture_for, owner};
+        use crate::runner::tests::{send, worker_plan};
+
+        let f = fixture_for(HARNESS);
+        f.host.in_place.store(true, Ordering::SeqCst);
+        let mut binding = owner();
+        binding.identity = subc_protocol::BindIdentity::new(HARNESS, "s1");
+        binding.set_folder("/tmp/project");
+        let reference = binding.session_ref().unwrap();
+        let mut first = send("hello", "first");
+        first["plan"] = worker_plan();
+        f.call(&binding, "session.send", first).await.unwrap();
+        f.handover_finished(&reference).await;
+
+        let config = Config {
+            executable: Default::default(),
+            version: crate::antigravity::PINNED_VERSION.into(),
+            gateway: true,
+        };
+        let host = AntigravityHost::new(f.ledger.clone(), config, f._dir.path());
+        host.attach_runner(&f.runner);
+        let mut session = super::super::starts::tests::open_chat(f._dir.path());
+        Arc::get_mut(&mut session).unwrap().reference = reference.clone();
+        let mut agent = tokio::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let gate = Arc::new(tools::Gate::new(Vec::new()));
+        let server = mcp::Server::new();
+        let token = server.admit(&reference, gate.clone());
+        let live = Arc::new(Live {
+            acp: acp::Connection::new(agent.stdin.take().unwrap(), agent.stdout.take().unwrap()),
+            stopping: AtomicBool::new(false),
+            process: AsyncMutex::new(None),
+            gateway: Mutex::new(None),
+            gate,
+            mcp: tools::Registration {
+                reference: reference.clone(),
+                server,
+                token,
+            },
+            listed: AtomicBool::new(true),
+            start_text: String::new(),
+            folder: session.folder.clone(),
+            mcp_url: String::new(),
+            module: PathBuf::new(),
+            no_tools: false,
+            model: RunModel {
+                provider: "google".into(),
+                model: "model".into(),
+                variant: None,
+            },
+        });
+        let turn = Arc::new(Turn {
+            id: DeliveryId("delivery".into()),
+            run_id: None,
+            native: session.native,
+            text: "hello".into(),
+            trigger: None,
+            cut: AtomicBool::new(false),
+            shows_half_reply: AtomicBool::new(false),
+            agent_gone: AtomicBool::new(false),
+            floor: -1,
+            counts_from: -1,
+            live,
+            sent: Notify::new(),
+            interrupting: AtomicBool::new(false),
+            landed: AtomicBool::new(true),
+            hold_final_row: AtomicBool::new(true),
+            tool_mids: Mutex::default(),
+            unsent: Mutex::default(),
+            unanswered: Mutex::default(),
+            outcome: Mutex::new(None),
+            steers: Default::default(),
+            landed_rows: Mutex::default(),
+            words: Mutex::new(Words::Flow),
+            shown: Mutex::new(Shown::new(session.journal.names().clone())),
+            reporting: AtomicBool::new(false),
+            reported: Notify::new(),
+            handed_over: Default::default(),
+        });
+
+        // Ten goes take them all, and the last one holds pieces of both replies.
+        let replies = [(3, 0..600), (4, 600..10 * UPDATES_AT_ONCE)];
+        let (queue, mut updates) = mpsc::unbounded_channel();
+        for (step, pieces) in replies.clone() {
+            for piece in pieces {
+                let update = json!({"sessionUpdate":"agent_message_chunk",
+                    "messageId":format!("step-{step}"),"content":{"text":format!("{piece} ")}});
+                queue.send(update).unwrap();
+            }
+        }
+        while let Ok(update) = updates.try_recv() {
+            host.take_updates(&session, &turn, update, &mut updates)
+                .await;
+        }
+        assert_eq!(turn.handed_over.load(Ordering::Relaxed), 11);
+        for (step, pieces) in replies {
+            let words: String = pieces.map(|piece| format!("{piece} ")).collect();
+            let live = f.runner.live_parts(&reference, &format!("step-{step}"));
+            let live = live[0]["delta"].as_str().unwrap();
+            assert_eq!(live.trim_end(), words.trim_end());
+            assert_eq!(turn.shown.lock().unwrap().steps[&step].0, words);
         }
     }
 

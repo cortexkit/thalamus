@@ -14,10 +14,11 @@ use crate::{
     runner::{
         export::ExportFile,
         host::{
-            ExportCount, ExportError, Host, HostExport, HostState, Launch, Launched, ModelsUnknown,
-            TurnEnding,
+            ChatPlace, ExportCount, ExportError, Host, HostExport, HostState, Launch, Launched,
+            ModelUnavailable, ModelsUnknown, TurnEnding,
         },
         store::{harness_content::ContentLocator, Store},
+        SessionRecord,
     },
 };
 use async_trait::async_trait;
@@ -307,10 +308,15 @@ mod export;
 mod fork;
 mod moved;
 #[cfg(any(unix, windows))]
+pub(crate) use moved::ModelNames;
+#[cfg(any(unix, windows))]
 mod on_demand;
 pub mod open;
+mod sign_ins;
 pub(crate) mod structured;
 pub(crate) mod turn_end;
+#[cfg(any(unix, windows))]
+mod unstarted;
 
 /// How far the extension inside a Pi the module started has got with attaching it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -490,11 +496,11 @@ pub struct PiHeadHost {
     /// again: a run starts, ends or is cancelled from what it sees.
     listener: std::sync::RwLock<Option<StateListener>>,
     retry_runner: std::sync::RwLock<std::sync::Weak<crate::runner::Runner>>,
-    interrupt_tools: std::sync::OnceLock<std::sync::Weak<crate::head_tools::HeadTools>>,
     /// The models the Pi of a head in each folder last listed, by folder: a send's model
     /// is checked against them while that Pi is starting again.
     models: Arc<Mutex<BTreeMap<String, ModelRoster>>>,
     catalog: moved::Catalog,
+    sign_ins: sign_ins::SignIns,
     replays_closed: Arc<std::sync::atomic::AtomicBool>,
     /// The questions forks of this host's heads are asking now (`runner::fork::pi`).
     forks: Arc<crate::runner::fork::Forks>,
@@ -648,9 +654,9 @@ impl PiHeadHost {
             liveness: std::sync::RwLock::new(None),
             listener: std::sync::RwLock::new(None),
             retry_runner: Default::default(),
-            interrupt_tools: std::sync::OnceLock::new(),
             models: Arc::new(Mutex::new(BTreeMap::new())),
             catalog: Default::default(),
+            sign_ins: Default::default(),
             replays_closed: Arc::default(),
             forks: Arc::default(),
             releases: Default::default(),
@@ -721,10 +727,6 @@ impl PiHeadHost {
 
     pub fn set_liveness(&self, liveness: Arc<dyn open::Liveness>) {
         *self.liveness.write().unwrap() = Some(liveness);
-    }
-
-    pub(crate) fn set_interrupt_tools(&self, tools: &Arc<crate::head_tools::HeadTools>) {
-        let _ = self.interrupt_tools.set(Arc::downgrade(tools));
     }
 
     /// Let Pi's context hook unwind once the holder has written the abort. Pi 1.6.0's
@@ -1371,6 +1373,7 @@ impl PiHeadHost {
                 runner.observe_retry(&retry_reference, event);
             }
         }));
+        self.follow_models(&rpc, &reference, cwd);
         attach.send_replace(AttachState::Attached);
         // Pi reads its stdin only once its extensions have started, and the attach is
         // part of that start, so the answers are awaited apart from the attach. The
@@ -1381,17 +1384,7 @@ impl PiHeadHost {
             if let Err(error) = rpc.get_state().await {
                 tracing::warn!(target: "pi_head", session = %reference, %error, "the attached Pi head's state could not be read");
             }
-            match rpc.model_roster().await {
-                Ok(listed) => {
-                    let mut models = models.lock().unwrap();
-                    if listed.while_current(|_| ()).is_some() {
-                        models.insert(folder, listed);
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(target: "pi_head", session = %reference, %error, "the attached Pi head's models could not be read");
-                }
-            }
+            moved::read_models(&models, &rpc, &reference, folder).await;
         });
         Ok(())
     }
@@ -1506,13 +1499,12 @@ impl PiHeadHost {
                 _ => return Err(DeliverError::TransportUnavailable),
             }
             ledger
-                .transition(
-                    &request.delivery_id,
-                    ReceiptState::HandedToHost,
-                    crate::now(),
-                )
+                .hand_to_host(&request.delivery_id, crate::now())
                 .map_err(delivery_error)?
         };
+        if handed.state == ReceiptState::Accepted {
+            return Ok(handed);
+        }
         let id = request.delivery_id.0.clone();
         // What Pi is given, stores and lists from its queue.
         let text = to_pi(&request.text).into_owned();
@@ -2535,13 +2527,12 @@ impl PiHeadHost {
                 )
                 .map_err(delivery_error)?;
             ledger
-                .transition(
-                    &request.delivery_id,
-                    ReceiptState::HandedToHost,
-                    crate::now(),
-                )
+                .hand_to_host(&request.delivery_id, crate::now())
                 .map_err(delivery_error)?
         };
+        if receipt.state == ReceiptState::Accepted {
+            return Ok(ModelStep::Wait);
+        }
         if let Some(current) = self.attached.lock().unwrap().get_mut(key) {
             current.refused.insert(
                 message,
@@ -2664,6 +2655,19 @@ fn pi_model_route(models: &[Value], model: &OpenModel) -> Option<String> {
 
 #[async_trait]
 impl Host for PiHeadHost {
+    #[cfg(any(unix, windows))]
+    async fn installed_move_version(
+        &self,
+    ) -> Result<Option<String>, crate::runner::program_refusal::NoProgram> {
+        if let Some(programs) = self.programs.get() {
+            return programs.available(crate::pi_program::PI).await.map(Some);
+        }
+        match self.session_supervisor() {
+            Some(supervisor) => supervisor.move_version().await.map(Some),
+            None => Ok(None),
+        }
+    }
+
     fn plan_view_tool_order(
         &self,
         runner: &crate::runner::Runner,
@@ -2857,7 +2861,7 @@ impl Host for PiHeadHost {
         self.holder_managed(content) && self.held_identity(content).is_some()
     }
 
-    fn interrupt_waits_for_calls(&self) -> bool {
+    fn fences_interrupted_turn(&self) -> bool {
         true
     }
 
@@ -2910,15 +2914,6 @@ impl Host for PiHeadHost {
         let stops = self
             .stops_of(key, &rpc)
             .ok_or(InterruptError::TransportUnavailable)?;
-        if op_id.starts_with("interrupt-send:") {
-            if let Some(tools) = self
-                .interrupt_tools
-                .get()
-                .and_then(std::sync::Weak::upgrade)
-            {
-                tools.wait_before_interrupt(&reference, &session.0).await;
-            }
-        }
         let mut handled = stops.lock().await;
         rpc.stop_turn_keyed(op_id, &session.0, || {
             abort_written.send_replace(Some(op_id.to_owned()));
@@ -3087,6 +3082,16 @@ impl Host for PiHeadHost {
             .map_err(|error| error.to_string())?;
         self.offer(&reference);
         Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    async fn move_unstarted(
+        &self,
+        reference: &str,
+        _native: &NativeSessionId,
+        folder: &str,
+    ) -> Result<(), Value> {
+        self.put_journal_in_folder(reference, folder).await
     }
 
     /// A Pi head's Pi is started by the hosted-heads supervisor from the list of heads,
@@ -3264,6 +3269,122 @@ impl Host for PiHeadHost {
         true
     }
 
+    /// Every chat gets a folder of the module's own, also one that ran on a session file of
+    /// the person's: that file was on the other computer.
+    #[cfg(any(unix, windows))]
+    async fn place_here(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        project: &Path,
+    ) -> Result<ChatPlace, (String, String)> {
+        use crate::agent_data::receive::{journal, named, JournalHost, Kind};
+        let Some(ContentLocator::Pi {
+            file,
+            session: native,
+        }) = &session.content
+        else {
+            return Err((
+                "agent_stream_no_session_record".into(),
+                "the record names no Pi session file".into(),
+            ));
+        };
+        let supervisor = self.session_supervisor().ok_or_else(|| {
+            (
+                "agent_stream_host_unavailable".to_owned(),
+                "Pi can't be started on this computer".to_owned(),
+            )
+        })?;
+        let place = journal::returned(
+            supervisor.as_ref(),
+            Kind::Pi,
+            (reference, native),
+            file,
+            (&session.project_root, project),
+        )
+        .map_err(named)?;
+        let private_host_paths = if place == *file {
+            session.launch.private_host_paths.clone()
+        } else {
+            Some(JournalHost::pi_paths(supervisor.as_ref(), reference).map_err(named)?)
+        };
+        Ok(ChatPlace {
+            content: ContentLocator::Pi {
+                file: place,
+                session: native.clone(),
+            },
+            private_host_paths,
+        })
+    }
+
+    /// Pi works in the folder that the first line of its session file names.
+    fn fit_to_folder(&self, data: &mut Vec<u8>, folder: &str) {
+        let Some(end) = data.iter().position(|byte| *byte == b'\n') else {
+            return;
+        };
+        let mut header = data[..=end].to_vec();
+        match crate::agent_data::receive::journal::pi_header(&header, folder) {
+            Ok(edit) => {
+                edit.apply(&mut header);
+                data.splice(..=end, header);
+            }
+            Err(error) => {
+                tracing::warn!(target: "pi_head", why = %error.message, "a Pi session file's folder stays as it is");
+            }
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    fn before_restored_file_replacement(
+        &self,
+        path: &std::path::Path,
+        reference: &str,
+        native: &str,
+        bytes: u64,
+    ) -> Result<(), String> {
+        self.session_supervisor()
+            .ok_or_else(|| "the session's supervisor is not running".to_owned())?
+            .advance_return_billing_cut(path, reference, native, bytes)
+    }
+
+    /// The endpoint reads the journal that the record names, whether a Pi is attached or not.
+    #[cfg(any(unix, windows))]
+    async fn take_in_stored(
+        &self,
+        _runner: &crate::runner::Runner,
+        reference: &str,
+        _session: &SessionRecord,
+    ) -> Result<(), crate::Error> {
+        let endpoint = self
+            .session_supervisor()
+            .and_then(|supervisor| supervisor.endpoint()?.upgrade())
+            .ok_or("the Pi attach endpoint doesn't run")?;
+        Ok(endpoint.take_in(reference, false).await?)
+    }
+
+    #[cfg(any(unix, windows))]
+    async fn declare_returned(
+        &self,
+        _runner: &crate::runner::Runner,
+        _reference: &str,
+        session: &SessionRecord,
+    ) -> Result<(), crate::Error> {
+        let supervisor = self
+            .session_supervisor()
+            .ok_or("no Pi supervisor runs to declare the chat's session folder")?;
+        Ok(supervisor.declare_returned(&session.launch)?)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn names_nothing_here(&self, session: &SessionRecord) -> bool {
+        session
+            .launch
+            .private_host_paths
+            .as_ref()
+            .zip(self.session_supervisor())
+            .is_some_and(|(paths, supervisor)| !supervisor.keeps(&paths.session_dir))
+    }
+
     async fn prepare_ids(
         &self,
         key: &str,
@@ -3319,6 +3440,8 @@ impl Host for PiHeadHost {
     /// Select the run's model before handing a new prompt to Pi ([`Self::run_model`],
     /// [`Self::hand`]). A steer uses the model of the running turn it joins.
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
+        #[cfg(test)]
+        crate::runner::host::pause_admission(&request.delivery_id.0).await;
         let (reference, _) = self
             .bound(key, &request.session)
             .ok_or(DeliverError::SessionGone)?;
@@ -3385,12 +3508,23 @@ impl Host for PiHeadHost {
             .cloned()
     }
 
+    async fn model_unavailable(&self, model: &OpenModel) -> Option<ModelUnavailable> {
+        self.signed_out(model).await
+    }
+
+    /// Each Pi learns models of its own, and the published list is one Pi's.
+    fn offers_model(&self, model: &OpenModel) -> bool {
+        self.has_learned(model)
+    }
+
     /// Pi can select `model` for a session in `directory` when the Pi of a head attached
     /// there lists it among its available models; while that Pi is starting again, its
     /// last list answers if Pi did not invalidate it, so a send isn't refused for the
     /// moments no Pi is attached. If an attached Pi can't give a valid list, the module
     /// reports [`ModelsUnknown`] rather than reviving a detached Pi's list or permanently
-    /// refusing a model it can't check yet. Each head has its own list, and this check
+    /// refusing a model it can't check yet. Where no Pi has listed its models since the module
+    /// started, a model in the list that the module publishes for Pi can be selected, so that a
+    /// chat whose Pi has stopped can change its model. Each head has its own list, and this check
     /// names only a folder. If two heads in one folder differ, Pi can still refuse a
     /// model the other head listed when the run starts.
     async fn model_route(
@@ -3441,12 +3575,17 @@ impl Host for PiHeadHost {
             .filter(runs_there)
             .filter_map(Attached::rpc)
             .peekable();
-        self.models
-            .lock()
-            .unwrap()
-            .get(directory)
-            .filter(|roster| sources.peek().is_none() || sources.any(|rpc| roster.belongs_to(&rpc)))
-            .and_then(|roster| roster.while_current(named))
+        let rosters = self.models.lock().unwrap();
+        let Some(roster) = rosters.get(directory) else {
+            let published = sources.peek().is_none().then(|| self.catalog_route(model));
+            return published
+                .flatten()
+                .map(Some)
+                .ok_or(ModelsUnknown::Unavailable);
+        };
+        (sources.peek().is_none() || sources.any(|rpc| roster.belongs_to(&rpc)))
+            .then(|| roster.while_current(named))
+            .flatten()
             .ok_or(ModelsUnknown::Unavailable)
     }
 

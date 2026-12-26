@@ -6,7 +6,7 @@
 //! Each request goes to the attached module instance as `plugin_request`, tagged with that
 //! instance's generation, and its answer comes back as `plugin_response`. With no instance
 //! attached the plugin is answered `503` with `{"error": "recovering"}`, and it tries again
-//! later.
+//! later. The one thing the holder answers itself is the host's [`ModelList`].
 
 use super::{limits, process::Holder, protocol::code};
 use bytes::Bytes;
@@ -15,6 +15,7 @@ use hyper::{
     body::{Body, Incoming},
     header, Request, Response,
 };
+use sha2::Digest;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -47,6 +48,32 @@ pub struct PluginLink {
     /// inherit a token nothing would close.
     #[serde(default)]
     pub withhold_token: bool,
+    /// A model list that the host asks for again and again, and the variable that tells it
+    /// where.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_list: Option<ModelList>,
+}
+
+/// A file that the holder serves to the host under `/models/api.json` of the plugin listener,
+/// as it is at each request. It holds no secret, and the host sends no token for it. The
+/// holder serves it rather than the module, so the host gets it during a module restart too.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ModelList {
+    pub file: std::path::PathBuf,
+    /// Set on the host to the address that `/api.json` is appended to.
+    pub url_variable: String,
+}
+
+const MODELS: &str = "/models";
+
+impl PluginLink {
+    /// The host's variables that name the listener, which is at `url`.
+    pub(crate) fn addresses(&self, url: &str) -> Vec<(&str, String)> {
+        let list = self.model_list.as_ref();
+        std::iter::once((self.url_variable.as_str(), url.to_owned()))
+            .chain(list.map(|list| (list.url_variable.as_str(), format!("{url}{MODELS}"))))
+            .collect()
+    }
 }
 
 /// The response headers that tell the plugin how long its request spent in the holder, in
@@ -100,12 +127,52 @@ impl PluginAnswer {
     }
 }
 
+/// The answer to a request for `path`, below [`MODELS`], when the host has `known`, the tag of
+/// an earlier answer.
+fn model_list(file: Option<&std::path::Path>, path: &str, known: Option<&[u8]>) -> PluginAnswer {
+    let list = file
+        .filter(|_| path == "/api.json")
+        .and_then(|file| std::fs::read(file).ok());
+    let Some(list) = list else {
+        return PluginAnswer::json(404, serde_json::json!({"error": "not_found"}));
+    };
+    let digest = sha2::Sha256::digest(&list);
+    let tag: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    let tag = format!("\"{tag}\"");
+    let (status, body) = match known {
+        Some(known) if known == tag.as_bytes() => (304, Vec::new()),
+        _ => (200, list),
+    };
+    let headers = vec![
+        ("etag".into(), tag),
+        ("content-type".into(), "application/json".into()),
+    ];
+    PluginAnswer {
+        status,
+        headers,
+        body,
+    }
+}
+
 async fn handle(
     request: Request<Incoming>,
     token: Arc<String>,
     holder: Arc<Holder>,
     budget: Arc<limits::Budget>,
+    list: Arc<Option<ModelList>>,
 ) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+    if let Some(path) = request.uri().path().strip_prefix(MODELS) {
+        let (path, known) = (
+            path.to_owned(),
+            request.headers().get(header::IF_NONE_MATCH).cloned(),
+        );
+        let answer = tokio::task::spawn_blocking(move || {
+            let file = list.as_ref().as_ref().map(|list| list.file.as_path());
+            model_list(file, &path, known.as_ref().map(|tag| tag.as_bytes()))
+        });
+        let answer = answer.await.unwrap_or_else(|_| PluginAnswer::recovering());
+        return Ok(answer.into_response());
+    }
     let authorized = request
         .headers()
         .get(header::AUTHORIZATION)
@@ -234,7 +301,13 @@ async fn read_body(mut source: Incoming, limit: usize) -> Result<Vec<u8>, &'stat
 }
 
 /// Serve the plugin on `listener` for as long as the holder runs.
-pub(super) async fn serve(listener: tokio::net::TcpListener, token: String, holder: Arc<Holder>) {
+pub(super) async fn serve(
+    listener: tokio::net::TcpListener,
+    token: String,
+    holder: Arc<Holder>,
+    list: Option<ModelList>,
+) {
+    let list = Arc::new(list);
     let token = Arc::new(token);
     let slots = Arc::new(tokio::sync::Semaphore::new(CONNECTIONS));
     let budget = Arc::new(limits::Budget::new(REQUESTS, REQUEST_BYTES));
@@ -247,14 +320,61 @@ pub(super) async fn serve(listener: tokio::net::TcpListener, token: String, hold
             continue;
         };
         let (token, holder, budget) = (token.clone(), holder.clone(), budget.clone());
+        let list = list.clone();
         tokio::spawn(async move {
             let _slot = slot;
             let service = hyper::service::service_fn(move |request| {
-                handle(request, token.clone(), holder.clone(), budget.clone())
+                let (token, holder, budget) = (token.clone(), holder.clone(), budget.clone());
+                handle(request, token, holder, budget, list.clone())
             });
             let _ = limits::http()
                 .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
                 .await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_host_gets_the_model_list_as_it_is_now_and_only_when_it_changed() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("models.json");
+        let ask = |path: &str, known: Option<&str>| {
+            let answer = model_list(Some(&file), path, known.map(str::as_bytes));
+            let tag = answer.headers.iter().find(|(name, _)| name == "etag");
+            (answer.status, tag.map(|(_, tag)| tag.clone()), answer.body)
+        };
+        assert_eq!(ask("/api.json", None).0, 404, "no list yet");
+        std::fs::write(&file, "one").unwrap();
+        let (status, tag, body) = ask("/api.json", None);
+        assert_eq!((status, body.as_slice()), (200, &b"one"[..]));
+        let same = ask("/api.json", tag.as_deref());
+        assert_eq!(same, (304, tag.clone(), Vec::new()));
+        std::fs::write(&file, "two").unwrap();
+        let (status, newer, body) = ask("/api.json", tag.as_deref());
+        assert_eq!((status, body.as_slice()), (200, &b"two"[..]));
+        assert_ne!(newer, tag);
+        // OpenCode asks for its own newer form first, and takes the older one after a 404.
+        assert_eq!(ask("/experimental/v2.0/api.json", None).0, 404);
+        assert_eq!(model_list(None, "/api.json", None).status, 404);
+    }
+
+    #[test]
+    fn the_host_is_told_the_list_s_address_only_when_there_is_one() {
+        let mut link = PluginLink {
+            url_variable: "LINK".into(),
+            ..PluginLink::default()
+        };
+        let url = "http://127.0.0.1:9";
+        assert_eq!(link.addresses(url), [("LINK", url.to_owned())]);
+        link.model_list = Some(ModelList {
+            file: "models.json".into(),
+            url_variable: "MODELS".into(),
+        });
+        let list = ("MODELS", format!("{url}/models"));
+        assert_eq!(link.addresses(url), [("LINK", url.to_owned()), list]);
     }
 }

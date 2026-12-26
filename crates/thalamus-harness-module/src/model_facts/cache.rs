@@ -280,6 +280,7 @@ pub(super) fn prune(root: &Path, current: &Paths, now: SystemTime) -> io::Result
 
 fn remove(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
+    #[allow(clippy::permissions_set_readonly_false)] // Its warning is about Unix.
     {
         let mut permissions = fs::symlink_metadata(path)?.permissions();
         permissions.set_readonly(false);

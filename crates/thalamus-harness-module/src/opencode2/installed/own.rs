@@ -8,7 +8,7 @@
 use super::running::Kept;
 use crate::{
     harness_discovery::{DiscoverableHarness, PrivateCandidate, SelectionMode},
-    harness_install::{self, Installed, JobState, SignInPlugin, VersionPin},
+    harness_install::{self, ErrorCode, Installed, JobState, SignInPlugin, VersionPin},
     harness_programs::{OwnProgram, Program, Programs},
     harness_versions::Harness,
     private_fs,
@@ -109,14 +109,29 @@ fn home(root: &Path) -> PathBuf {
     root.join("hosts").join("opencode")
 }
 
-fn state(root: &Path) -> State {
+/// The record in data folder `root`. An error is a record that is there and can't be read:
+/// nothing may be deleted then, because it could name what is in use.
+fn read_state(root: &Path) -> io::Result<State> {
     match fs::read(home(root).join(STATE_FILE)) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
-            tracing::warn!(target: "opencode2", %error, "the record of the person's own OpenCode is damaged");
-            State::default()
-        }),
-        Err(_) => State::default(),
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(State::default()),
+        Err(error) => Err(error),
     }
+}
+
+/// Whether a record was read and isn't one.
+fn damaged(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+    )
+}
+
+fn state(root: &Path) -> State {
+    read_state(root).unwrap_or_else(|error| {
+        tracing::warn!(target: "opencode2", %error, "the record of the person's own OpenCode can't be read");
+        State::default()
+    })
 }
 
 /// The copy recorded in data folder `root`, and its program.
@@ -243,6 +258,7 @@ impl Programs {
     async fn own_sign_ins(&self, version: &str) -> Result<(Vec<SignInPlugin>, VersionPin), String> {
         let store = self.store();
         let failed = |why: &str| {
+            let why = why.trim_end_matches('.');
             format!(
                 "OpenCode's sign-in plugins couldn't be downloaded: {why}. CortexKit tries again."
             )
@@ -250,9 +266,13 @@ impl Programs {
         let deadline = tokio::time::Instant::now() + SIGN_INS_WAIT;
         let mut asked = false;
         loop {
-            let present = store
-                .selected(SIGN_INS, SelectionMode::Launch)
-                .map_err(|error| format!("OpenCode's sign-in plugins: {error}"))?;
+            let present = match store.selected(SIGN_INS, SelectionMode::Launch) {
+                // Damaged ones are downloaded again, like missing ones.
+                Err(error) if error.kind == ErrorCode::Conflict => None,
+                present => {
+                    present.map_err(|error| format!("OpenCode's sign-in plugins: {error}"))?
+                }
+            };
             if let Some(PrivateCandidate {
                 sign_ins,
                 guard: Some(pin),
@@ -301,7 +321,13 @@ impl Own {
     /// Change the record. Answers whether it changed.
     fn update(&self, change: impl FnOnce(&mut State)) -> io::Result<bool> {
         let _one = self.memory();
-        let mut state = state(&self.root);
+        let mut state = match read_state(&self.root) {
+            Ok(state) => state,
+            // A damaged record is written anew, and the copy it named is made anew from the
+            // person's program.
+            Err(error) if damaged(&error) => State::default(),
+            Err(error) => return Err(error),
+        };
         let before = serde_json::to_vec(&state)?;
         change(&mut state);
         let after = serde_json::to_vec(&state)?;
@@ -458,7 +484,7 @@ impl Own {
             .map_err(failed)?;
         let scratch = staged.path().join("scratch");
         private_fs::create_dir(&scratch).map_err(failed)?;
-        let reported = harness_install::reported(
+        let reported = harness_install::copy_reported(
             Harness::OpenCode,
             &staged.path().join(PROGRAM),
             &scratch,
@@ -600,7 +626,13 @@ impl Own {
         if !memory.all_held {
             return;
         }
-        let kept = state(&self.root).taken.map(|taken| taken.folder());
+        let kept = match read_state(&self.root) {
+            Ok(state) => state.taken.map(|taken| taken.folder()),
+            Err(error) => {
+                tracing::warn!(target: "opencode2", %error, "kept every copy of OpenCode, because the record of the one in use can't be read");
+                return;
+            }
+        };
         let Ok(entries) = fs::read_dir(home(&self.root)) else {
             return;
         };

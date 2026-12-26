@@ -362,6 +362,30 @@ async fn real_antigravity_shows_the_pictures_of_people_and_tools() {
     module.stop().await;
 }
 
+/// A tool's lossless WebP reaches the model as the tool gave it, though the agent keeps pictures
+/// in files of its own in between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_hands_on_the_webp_of_a_tool_as_it_is() {
+    use crate::tests::tool_media_refs::{check_webp_reached, WEBP};
+    let rig = Rig::new();
+    let tools = hold_tools(&rig);
+    tools.add_permits(10);
+    let module = rig.start().await;
+    let owner = rig.binding();
+    let picture = json!({"type": "image", "mimeType": "image/webp", "data": STANDARD.encode(WEBP)});
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("prefrontal-core".into(), "echo".into()),
+        json!({"content": [{"type": "text", "text": "SEEN"}, picture]}),
+    );
+    let run = module
+        .start_run_planned(&owner, "look", PROMPT, plan())
+        .await;
+    let ended = settle(&module.runner, &owner, &run, 45).await;
+    assert_eq!(ended["state"], "completed", "{ended}");
+    check_webp_reached(&planners_from(&rig, 0));
+}
+
 /// In a chat whose history a compaction provider renders, the model gets the same pictures and
 /// the provider reads them as attachments.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1,0 +1,45 @@
+name: Record samples
+
+# Not for main.
+on:
+  push:
+    branches: ['record-*']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+concurrency:
+  group: next-changes-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  record:
+    name: Record
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - run: |
+          # record the sample sets of the joined tree into target/rec/out; the caller places them
+          set +e; export CARGO_INCREMENTAL=0
+          F="--features thalamus-harness-module/test-support"; O=$PWD/target/rec/out; rm -rf target/rec; mkdir -p "$O"
+          cargo test -q --locked -p thalamus-harness-module $F --lib --no-run > target/rec/build.txt 2>&1 || { grep -aE -A14 "^error" target/rec/build.txt | head -120; exit 1; }
+          bad=0
+          rec() { # variable, folder, filter
+            env "$1=$O/$2" cargo test -q --locked -p thalamus-harness-module $F --lib "$3" > "target/rec/$2.txt" 2>&1 || { bad=1; tail -30 "target/rec/$2.txt"; }
+            [ -d "$O/$2" ] && (cd "$O/$2" && sha256sum $(ls | grep -v SHA256SUMS) > SHA256SUMS; echo "$2: $(ls | wc -l) files")
+          }
+          rec THALAMUS_REFUSED_SPEND_LIMIT_SAMPLES thalamus-refused-spend-limit-v1 the_published_samples_are_what_a_refused_limit
+          THALAMUS_SESSION_HOLD_SAMPLES="$O/thalamus-session-hold-v1" cargo test -q --locked -p thalamus-harness-runner --lib the_published_samples_are_what_a_chat_on_hold 2>&1 | tail -30
+          cargo test -q --locked -p thalamus-harness-runner --lib hold:: 2>&1 | tail -20
+          tar czf target/rec/vectors.tgz -C "$O" .; ls "$O"
+          exit $bad
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with: { name: samples, path: target/rec/vectors.tgz, if-no-files-found: ignore }

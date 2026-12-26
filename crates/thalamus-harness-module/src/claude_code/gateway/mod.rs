@@ -87,6 +87,7 @@ pub use render::{
 };
 pub(crate) use request::PLACEHOLDER_TOOL;
 pub use stream::{LiveFrame, ResponseOutcome, Usage};
+pub(crate) use warm::forget_saved_warming;
 
 use crate::catalog_trust::{Held, TrustRefusal};
 use crate::claude_code::spend_gate;
@@ -368,6 +369,10 @@ pub struct StepAnswer {
     pub cache_expired: bool,
 }
 
+/// The module's records couldn't be read now, so nothing is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotRead;
+
 /// What the gateway asks the module about the sessions it serves.
 #[async_trait]
 pub trait GatewaySessions: Send + Sync {
@@ -629,21 +634,29 @@ pub trait GatewaySessions: Send + Sync {
     /// The cache request the session's requests go out under (llm-runner §9.3.5): its
     /// active run's, or the session's own between runs. `None` when it made none, which
     /// asks for no warming.
-    fn warm_policy(&self, _session_ref: &str) -> Option<cortexkit_role_llm_runner::cache::Cache> {
-        None
+    fn warm_policy(
+        &self,
+        _session_ref: &str,
+    ) -> Result<Option<cortexkit_role_llm_runner::cache::Cache>, NotRead> {
+        Ok(None)
     }
 
     /// Whether the session can still be warmed: the runner holds it, it hasn't ended, and
-    /// it isn't frozen for a move.
-    fn warmable(&self, _session_ref: &str) -> bool {
+    /// it is neither frozen for a move nor gone from this computer.
+    fn warmable(&self, _session_ref: &str) -> Result<bool, NotRead> {
+        Ok(false)
+    }
+
+    /// A hold defers warms but keeps their saved request until the cache expires.
+    fn warm_held(&self, _session_ref: &str) -> bool {
         false
     }
 
     /// The session's run in progress: it hasn't ended, so between its model
     /// requests it waits on a tool call (or on an account for its next request). A run
     /// asking `keep_warm: "tool_waits"` is warmed only then.
-    fn warm_run(&self, _session_ref: &str) -> Option<String> {
-        None
+    fn warm_run(&self, _session_ref: &str) -> Result<Option<String>, NotRead> {
+        Ok(None)
     }
 
     /// A cache report about the session (`cache_touch` from a warm, `cache_warm_stopped`),
@@ -1797,7 +1810,15 @@ async fn serve(
             ));
         }
         let model_started_at_ms = step_now_ms();
-        let mut response = state
+        let waiting = payer::Waiting::new(
+            &state.sessions,
+            hosted,
+            &chosen,
+            model,
+            main_step.map(|step| step.run_id),
+            step_token.as_deref(),
+        );
+        let sent = state
             .sender
             .send(
                 cleared,
@@ -1808,9 +1829,16 @@ async fn serve(
                     Some(temperature) => with_temperature(&outbound, temperature)?,
                     None => outbound.clone(),
                 },
+                forward::Wait {
+                    since: begun.into(),
+                    streamed: value["stream"] == true,
+                    progress: waiting.progress(),
+                },
             )
-            .await?
-            .map(|body| body.map_err(|e| -> BoxError { e.into() }).boxed_unsync());
+            .await;
+        let mut response =
+            sent?.map(|body| body.map_err(|e| -> BoxError { e.into() }).boxed_unsync());
+        waiting.answered();
         let received_at = std::time::SystemTime::now();
         vault_upstream::remove_reflected_headers(response.headers_mut(), &chosen.lease);
         let status = response.status().as_u16();
@@ -1827,21 +1855,26 @@ async fn serve(
         // request is sent once more with a newer token, never again with the same one.
         if status == 401 && !renewed && !chosen.lease.upstream.gateway() {
             renewed = true;
-            if let Ok(fresh) = state.vault.lease(&chosen.lease.account, true).await {
-                if fresh.record_version > chosen.lease.record_version {
-                    payer::answered(
-                        &state.sessions,
-                        hosted,
-                        &chosen,
-                        model,
-                        &response,
-                        main_step.map(|step| step.run_id),
-                        step_token.as_deref(),
-                    )
-                    .refused();
-                    chosen.lease = fresh;
-                    continue;
-                }
+            let fresh = state.vault.lease(&chosen.lease.account, true).await;
+            // A vault that can't be asked now says nothing about the sign-in, so Claude Code is
+            // told to ask again, not that the account was refused.
+            let newer = match &fresh {
+                Ok(lease) => lease.record_version > chosen.lease.record_version,
+                Err(refusal) => refusal.retry,
+            };
+            if newer {
+                payer::answered(
+                    &state.sessions,
+                    hosted,
+                    &chosen,
+                    model,
+                    &response,
+                    main_step.map(|step| step.run_id),
+                    step_token.as_deref(),
+                )
+                .refused();
+                chosen.lease = fresh?;
+                continue;
             }
         }
         let limit = (status == 429 && chosen.by.routed())
@@ -1903,21 +1936,21 @@ async fn serve(
     let limit_reported = limited.is_some();
     // Kept once the provider has answered it, as sent: a fork of the session may be based
     // on it, with the reply that comes back for it.
-    let kept = sending
-        .expect("the provider answered a registered send")
-        .keep(
-            kept::KeptRequest::new(
-                outbound.clone(),
-                &parts.headers,
-                path,
-                model,
-                sent_at_ms,
-                chosen.lease.account.clone(),
-            )
-            .with_generation(handed)
-            .with_catalog(held)
-            .with_upstream(&parts.headers, &chosen.lease.upstream),
-        );
+    let sending = sending.expect("the provider answered a registered send");
+    let answering = sending.answering();
+    let kept = sending.keep(
+        kept::KeptRequest::new(
+            outbound.clone(),
+            &parts.headers,
+            path,
+            model,
+            sent_at_ms,
+            chosen.lease.account.clone(),
+        )
+        .with_generation(handed)
+        .with_catalog(held)
+        .with_upstream(&parts.headers, &chosen.lease.upstream),
+    );
 
     let status = response.status();
     let attempt = limited.unwrap_or_else(|| {
@@ -2000,7 +2033,7 @@ async fn serve(
         response,
         request.offered,
         Some(attempt),
-        Some(kept),
+        Some((kept, answering)),
         model,
         started_at_ms,
     )
@@ -2207,7 +2240,7 @@ fn respond<B>(
     response: Response<B>,
     offered: std::collections::BTreeSet<String>,
     attempt: Option<Arc<payer::Attempt>>,
-    kept: Option<Arc<kept::KeptRequest>>,
+    kept: Option<(Arc<kept::KeptRequest>, crate::kept_requests::Answering)>,
     model: &str,
     started_at_ms: u64,
 ) -> Result<Response<GatewayBody>, Refusal>
@@ -2241,6 +2274,7 @@ where
     let (finished_model, completed_model) = (model.to_owned(), model.to_owned());
     // A finished answer to a kept request is the session's newest cache touch: warming
     // resends that request until the session's next one.
+    let (kept, answering) = kept.unzip();
     let (warm, warm_from) = (state.warm.clone(), kept.clone());
     let tee = stream::Tee::new(
         response.into_body(),
@@ -2250,6 +2284,7 @@ where
         payer::on_finish(
             attempt.clone(),
             Box::new(move |outcome| {
+                let _answering = answering;
                 if !outcome.complete {
                     sessions.model_step(
                         &session_ref,
@@ -2617,6 +2652,8 @@ struct Refusal {
     /// Claude Code 2.1.332 can still resend some requests, including refused HTTP 400s.
     retry: bool,
     unreached: Option<Unreached>,
+    /// The provider got some of the request, or all of it, and may have worked on it.
+    sent: bool,
 }
 
 /// Why a request found no connection to the provider.
@@ -2635,6 +2672,7 @@ impl Refusal {
             message: message.to_owned(),
             retry,
             unreached: None,
+            sent: false,
         }
     }
 

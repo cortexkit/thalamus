@@ -828,6 +828,50 @@ fn append_pi_promotion_row(f: &Fixture, row: Value) {
 }
 
 #[tokio::test]
+async fn a_pi_promotion_waits_through_a_session_hold_then_resumes_once() {
+    let (f, binding, _, mid) = pi_with_a_stored_promoted_send(None, true).await;
+    let reference = binding.session_ref().unwrap();
+    observe_pi_receipt(&f, &reference).await;
+    let (successor, resume) = f.runner.pending_pi_promotion(&reference).unwrap().unwrap();
+    let deadline = stored_pi_promotion(&f, &reference)
+        .reconcile_deadline_ms
+        .unwrap();
+    f.runner.set_session_holds(true);
+    f.call(&binding, "session.hold", json!({"on":true,"rev":1}))
+        .await
+        .unwrap();
+    f.clock.store(deadline + 1, Ordering::SeqCst);
+    observe_pi_receipt(&f, &reference).await;
+    assert_eq!(f.host.restart_offers.load(Ordering::SeqCst), 0);
+    assert!(stored_pi_promotion(&f, &reference)
+        .reconcile_deadline_ms
+        .is_none());
+    assert!(f.runner.pending_pi_promotion(&reference).unwrap().is_some());
+
+    f.call(&binding, "session.hold", json!({"on":false,"rev":2}))
+        .await
+        .unwrap();
+    observe_pi_receipt(&f, &reference).await;
+    assert_eq!(f.host.restart_offers.load(Ordering::SeqCst), 1);
+    append_pi_promotion_row(
+        &f,
+        json!({"type":"custom_message", "id":"wake", "parentId":mid,
+        "customType":"thalamus_resume", "details":{"trigger":resume.trigger}}),
+    );
+    append_pi_promotion_row(
+        &f,
+        json!({"type":"message", "id":"answered", "parentId":"wake",
+        "message":{"role":"assistant", "stopReason":"stop", "content":[{"type":"text", "text":"It ran"}]}}),
+    );
+    f.host.stop_turn(&f.host.only());
+    observe_pi_receipt(&f, &reference).await;
+    let stored = stored_pi_promotion(&f, &reference);
+    assert_eq!(stored.run_id, successor);
+    assert_eq!(stored.delivered.unwrap().r#as, "turn");
+    assert_eq!(f.host.restart_offers.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn pi_promotion_reconciles_a_lost_ack_from_the_journal_without_reoffering() {
     let (f, binding, _, mid) = pi_with_a_stored_promoted_send(None, true).await;
     let reference = binding.session_ref().unwrap();
