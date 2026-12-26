@@ -78,10 +78,23 @@ impl ListClient {
         self.shared.accepted.subscribe()
     }
 
-    /// Wake [`Self::accepted`]'s listeners as a refresh does.
+    /// How many checks of the list have ended, whatever they brought.
+    pub(crate) fn checks(&self) -> watch::Receiver<u64> {
+        self.shared.attempts.subscribe()
+    }
+
+    /// Take `bytes` as a refresh takes what it fetched.
     #[cfg(test)]
-    pub(crate) fn announce(&self) {
-        self.shared.accepted.send_replace(());
+    pub(crate) fn take(&self, bytes: &[u8]) {
+        self.shared
+            .apply(Reply::Envelope(bytes.to_vec().into()), self.held_seq())
+            .unwrap();
+        self.shared.attempts.send_modify(|ended| *ended += 1);
+    }
+
+    #[cfg(test)]
+    fn held_seq(&self) -> Option<u64> {
+        self.read(|state, _, _| state.held_seq())
     }
 
     /// On a Tokio runtime with I/O and timers enabled, start an immediate refresh followed by
@@ -161,6 +174,7 @@ async fn refresh_once(
     let started = time::Instant::now();
     let held = shared.clone();
     let seq = task::spawn_blocking(move || {
+        held.read_unread();
         held.state
             .read()
             .expect("list state lock poisoned")
@@ -192,6 +206,26 @@ async fn refresh_once(
 }
 
 impl Shared {
+    /// Read the files of the list if that failed so far.
+    fn read_unread(&self) {
+        if !self
+            .state
+            .read()
+            .expect("list state lock poisoned")
+            .unread()
+        {
+            return;
+        }
+        let mut state = self.state.write().expect("list state lock poisoned");
+        let (trust, now) = (self.context)();
+        state.read_files(trust.as_deref(), now);
+        let read = state.held_seq().is_some();
+        drop(state);
+        if read {
+            self.accepted.send_replace(());
+        }
+    }
+
     fn apply(&self, reply: Reply, seq: Option<u64>) -> Result<(), String> {
         match reply {
             Reply::Envelope(bytes) => {
@@ -205,9 +239,9 @@ impl Shared {
             }
             Reply::NotModified => {
                 let state = self.state.read().expect("list state lock poisoned");
-                let (trust, now) = (self.context)();
+                let (trust, _) = (self.context)();
                 let current = state
-                    .revalidate(trust.as_deref(), now)
+                    .revalidate(trust.as_deref())
                     .map_err(|why| why.to_string())?;
                 if current.is_none() || current != seq {
                     return Err("HTTP 304 does not match a held verified list".into());

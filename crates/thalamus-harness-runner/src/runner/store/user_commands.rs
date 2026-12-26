@@ -60,6 +60,14 @@ impl Tx<'_> {
         })?;
         rows.map(|row| decode(&row?)).collect()
     }
+    /// Every invocation without a terminal reply, oldest first.
+    pub(in crate::runner) fn open_user_commands<T: DeserializeOwned>(
+        &self,
+    ) -> rusqlite::Result<Vec<T>> {
+        let mut statement = self.tx.prepare("SELECT record FROM harness_runner_user_command INDEXED BY harness_runner_command_due WHERE session_ref=?1 AND invocation_id<>'' AND terminal_ms IS NULL ORDER BY rowid")?;
+        let rows = statement.query_map([self.session_ref], |row| row.get::<_, String>(0))?;
+        rows.map(|row| decode(&row?)).collect()
+    }
     pub fn put_user_command(
         &self,
         record: &super::super::user_commands::Invocation,

@@ -11,7 +11,7 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-// Pi 1.8.0 through 1.11.0 write these entry types under the version 3 header.
+// Pi 1.8.0 through 1.12.0 write these entry types under the version 3 header.
 // The header doesn't name the Pi release; don't infer a writer from its version.
 const ENTRY_TYPES: [&str; 11] = [
     "message",
@@ -39,7 +39,12 @@ pub fn list(hosts: &dyn MoveHosts, location: &Path, after: Cursor<'_>, limit: us
         }
         Err(_) => return Page::empty(location, State::Unreadable),
     };
-    let Ok((candidates, skipped)) = discover(hosts, folders) else {
+    let Ok(Found {
+        candidates,
+        skipped,
+        ..
+    }) = discover(folders, |path| hosts.pi_header(path))
+    else {
         return Page::empty(location, State::Unreadable);
     };
     let mut candidates: Vec<_> = candidates
@@ -58,26 +63,64 @@ pub fn list(hosts: &dyn MoveHosts, location: &Path, after: Cursor<'_>, limit: us
     Page::new(location, skipped, rows, has_more)
 }
 
+/// The chats below the folders, each by its id.
+struct Found {
+    candidates: HashMap<String, Candidate>,
+    /// The folders and journals that gave no chat.
+    skipped: usize,
+    /// The ones among them that couldn't be read, so any chat can be in them.
+    unread: usize,
+}
+
 fn discover(
-    hosts: &dyn MoveHosts,
     folders: fs::ReadDir,
-) -> io::Result<(HashMap<String, Candidate>, usize)> {
+    header: impl Fn(&Path) -> io::Result<Option<Value>>,
+) -> io::Result<Found> {
     let mut candidates = HashMap::<_, Candidate>::new();
-    let mut skipped = 0;
+    let mut unread = 0;
+    let mut without_header = 0;
     for folder in folders {
         let folder = folder?;
-        if !folder.file_type()?.is_dir() {
-            continue;
-        }
-        for file in fs::read_dir(folder.path())? {
-            let file = file?;
-            let path = file.path();
-            if !path.extension().is_some_and(|ext| ext == "jsonl") || !file.file_type()?.is_file() {
+        match folder.file_type() {
+            Ok(kind) if kind.is_dir() => {}
+            Ok(_) => continue,
+            Err(_) => {
+                unread += 1;
                 continue;
             }
-            let Some(mut candidate) = Candidate::read(hosts, path) else {
-                skipped += 1;
+        }
+        // One that can't be read, or that has just gone, hides its own chats and no others.
+        let Ok(files) = fs::read_dir(folder.path()) else {
+            unread += 1;
+            continue;
+        };
+        for file in files {
+            let Ok(file) = file else {
+                unread += 1;
                 continue;
+            };
+            let path = file.path();
+            if !path.extension().is_some_and(|ext| ext == "jsonl") {
+                continue;
+            }
+            match file.file_type() {
+                Ok(kind) if kind.is_file() => {}
+                Ok(_) => continue,
+                Err(_) => {
+                    unread += 1;
+                    continue;
+                }
+            }
+            let mut candidate = match Candidate::read(&header, path) {
+                Ok(Some(candidate)) => candidate,
+                Ok(None) => {
+                    without_header += 1;
+                    continue;
+                }
+                Err(_) => {
+                    unread += 1;
+                    continue;
+                }
             };
             match candidates.entry(candidate.row.session.clone()) {
                 Entry::Vacant(slot) => {
@@ -94,23 +137,38 @@ fn discover(
             }
         }
     }
-    Ok((candidates, skipped))
+    Ok(Found {
+        candidates,
+        skipped: unread + without_header,
+        unread,
+    })
 }
 
 pub(in crate::runner::import) fn install_candidate(
-    hosts: &dyn MoveHosts,
     folders: fs::ReadDir,
     id: &str,
+    header: impl Fn(&Path) -> io::Result<Option<Value>>,
 ) -> io::Result<Option<Result<PathBuf, Unsupported>>> {
-    let (mut candidates, _) = discover(hosts, folders)?;
-    Ok(candidates.remove(id).map(|candidate| {
-        if let Some(unsupported) = candidate.row.unsupported {
-            Err(unsupported)
-        } else if candidate.version == Some(3) && candidate.size.is_none() {
-            Err(Unsupported::whole_session(Code::Unreadable))
+    let mut found = discover(folders, header)?;
+    let Some(candidate) = found.candidates.remove(id) else {
+        return if found.unread == 0 {
+            Ok(None)
         } else {
-            Ok(candidate.path)
-        }
+            Err(io::Error::other(
+                "the Pi session search could not read every journal",
+            ))
+        };
+    };
+    if candidate.row.unsupported.is_none()
+        && candidate.version == Some(3)
+        && candidate.size.is_none()
+    {
+        return Err(io::Error::other("the Pi session journal could not be read"));
+    }
+    Ok(Some(if let Some(unsupported) = candidate.row.unsupported {
+        Err(unsupported)
+    } else {
+        Ok(candidate.path)
     }))
 }
 
@@ -123,9 +181,18 @@ struct Candidate {
 }
 
 impl Candidate {
-    fn read(hosts: &dyn MoveHosts, path: PathBuf) -> Option<Self> {
+    /// The chat in the journal at `path`; `None` when it was read and has no header.
+    fn read(
+        header: impl Fn(&Path) -> io::Result<Option<Value>>,
+        path: PathBuf,
+    ) -> io::Result<Option<Self>> {
         let metadata = path.metadata().ok();
-        let header = hosts.pi_header(&path)?;
+        let Some(header) = header(&path)? else {
+            return Ok(None);
+        };
+        let Some(session) = header["id"].as_str().map(str::to_owned) else {
+            return Ok(None);
+        };
         let created_at_ms = timestamp(&header).unwrap_or_default();
         let tail = metadata
             .as_ref()
@@ -134,9 +201,9 @@ impl Candidate {
             .as_ref()
             .and_then(|_| metadata.as_ref().map(fs::Metadata::len));
         let updated_at_ms = tail.flatten().unwrap_or(created_at_ms);
-        Some(Self {
+        Ok(Some(Self {
             row: Session {
-                session: header["id"].as_str()?.to_owned(),
+                session,
                 title: header["name"].as_str().unwrap_or_default().to_owned(),
                 folder: header["cwd"].as_str().unwrap_or_default().to_owned(),
                 created_at_ms,
@@ -154,12 +221,13 @@ impl Candidate {
                 supported: true,
                 unsupported: None,
                 installed: None,
+                origin: Default::default(),
             },
             path,
             modified: metadata.and_then(|m| m.modified().ok()),
             version: header["version"].as_u64(),
             size,
-        })
+        }))
     }
 
     fn finish(mut self) -> Session {
@@ -187,6 +255,29 @@ impl Candidate {
         }
         self.row
     }
+}
+
+#[cfg(test)]
+#[test]
+fn pi_import_cannot_report_absence_after_skipping_a_project_journal() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    fs::create_dir(&project).unwrap();
+    let check = |header: fn(&Path) -> io::Result<Option<Value>>| {
+        install_candidate(fs::read_dir(root.path()).unwrap(), "the-id", header)
+    };
+    let unreadable = |_: &Path| Err(io::Error::other("the disk doesn't answer"));
+    assert!(check(unreadable).unwrap().is_none());
+    let journal = project.join("chat.jsonl");
+    fs::write(&journal, "no header").unwrap();
+    // One that was read isn't the chat, whatever else it is.
+    assert!(check(|_| Ok(None)).unwrap().is_none());
+    assert!(check(unreadable)
+        .unwrap_err()
+        .to_string()
+        .contains("could not read every journal"));
+    fs::remove_file(journal).unwrap();
+    assert!(check(unreadable).unwrap().is_none());
 }
 
 fn timestamp(value: &Value) -> Option<u64> {
@@ -255,8 +346,11 @@ pub(crate) fn classify(
     header_id: &str,
     header_version: Option<u64>,
     size: u64,
-) -> JournalCheck {
-    classify_journal(path, header_id, header_version, size, None)
+) -> io::Result<JournalCheck> {
+    if header_version != Some(3) {
+        return Ok(JournalCheck::refused(Code::UnprovenVersion));
+    }
+    scan(path, header_id, size, None)
 }
 
 fn classify_journal(
