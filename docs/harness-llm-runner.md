@@ -1149,7 +1149,9 @@ there is one, and otherwise places the note according to the provider's message-
    Until every provider has answered or the budget is over, no waiting message starts a
    turn: a provider stops whatever runs for the session when it is asked. If the turn
    hasn't ended within the budget, no provider is asked and nothing is stored, and the
-   refusal is `stop_all_turn_not_ended` (transient); the same request can be sent again. The first complete reply is
+   refusal is `stop_all_turn_not_ended` (transient); the same request can be sent again. Once the
+   session has begun a later turn, that repeat is refused for good (`stop_all_superseded`),
+   because the providers would stop the later turn's work, too. The first complete reply is
    stored before it is sent, and an authorized repeat gets it, also one that came while the
    first was still at work. The runner lists none of its own work yet (`runner.items` is
    empty).

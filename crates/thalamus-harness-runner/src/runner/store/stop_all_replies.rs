@@ -5,44 +5,88 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
-/// The key of the row that names the run which stop request `request_id` is for, from before that
-/// run is stopped until the request has its reply. It is a digest because the column takes no
-/// more than 128 characters. An older build never asks for it.
+/// The key of the row that says what stop request `request_id` is for, from before anything is
+/// stopped until the request has its reply. It is a digest because the column takes no more than
+/// 128 characters. An older build never asks for it.
 fn stopping(request_id: &str) -> String {
     format!("stopping:{:x}", Sha256::digest(request_id))
 }
 
+/// What a stop request acts on, as it was when it acted for the first time.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct StopStart {
+    /// The run that it ends.
+    #[serde(default)]
+    pub run_id: Option<String>,
+    /// The place of the session's newest turn, 0 before its first one. A row of an earlier build
+    /// lacks it.
+    #[serde(default)]
+    pub newest: Option<i64>,
+}
+
 impl Tx<'_> {
-    /// The run that stop request `request_id` was refused for, because it didn't end in time.
-    pub(crate) fn stopping_run(&self, request_id: &str) -> rusqlite::Result<Option<String>> {
+    /// What stop request `request_id` was for, if it acted before and has no reply.
+    pub(crate) fn stop_start(&self, request_id: &str) -> rusqlite::Result<Option<StopStart>> {
         let row = self.stop_all_reply(&stopping(request_id))?;
-        Ok(row.and_then(|row| Some(row["run_id"].as_str()?.to_owned())))
+        // A row that can't be read can't tell which turn was the newest.
+        let unknown = StopStart {
+            run_id: None,
+            newest: None,
+        };
+        Ok(row.map(|row| serde_json::from_value(row).unwrap_or(unknown)))
     }
 
-    pub(crate) fn note_stopping_run(
+    /// Say what stop request `request_id` is for, before it acts for the first time: it ends
+    /// `run_id`, and the session's newest turn is the one that is there now.
+    pub(crate) fn note_stop_start(
         &self,
         request_id: &str,
-        run_id: &str,
+        run_id: Option<&str>,
         now: u64,
     ) -> rusqlite::Result<()> {
-        self.keep_stop_all_reply(
-            &stopping(request_id),
-            &serde_json::json!({"run_id": run_id}),
-            now,
+        // The run to end can still read as pending although its host has the prompt.
+        let newest = self.tx.query_row(
+            "SELECT coalesce(max(seq),0) FROM harness_runner_run WHERE session_ref=?1
+               AND (run_id=?2 OR json_extract(summary,'$.state') NOT IN ('pending','retracted'))",
+            params![self.session_ref, run_id],
+            |row| row.get(0),
         )?;
+        let start = StopStart {
+            run_id: run_id.map(str::to_owned),
+            newest: Some(newest),
+        };
+        let start = serde_json::to_value(start).expect("a stop's start is JSON");
+        self.keep_stop_all_reply(&stopping(request_id), &start, now)?;
         Ok(())
     }
 
-    /// Whether the harness was given another turn after `run_id`, also one that has ended since.
-    /// A run that isn't there any more can't tell.
-    pub(crate) fn turn_since(&self, run_id: &str) -> rusqlite::Result<bool> {
+    /// Whether the session has begun a turn since the stop that `start` tells of acted for the
+    /// first time, also one that has ended since. `current` is the run that a stop would end now.
+    /// Without the place of the newest turn nobody can tell, which counts as one.
+    pub(crate) fn turn_since(
+        &self,
+        start: &StopStart,
+        current: Option<&str>,
+    ) -> rusqlite::Result<bool> {
+        let newest = match (start.newest, &start.run_id) {
+            (Some(newest), _) => Some(newest),
+            (None, Some(run_id)) => self
+                .tx
+                .query_row(
+                    "SELECT seq FROM harness_runner_run WHERE session_ref=?1 AND run_id=?2",
+                    params![self.session_ref, run_id],
+                    |row| row.get(0),
+                )
+                .optional()?,
+            (None, None) => None,
+        };
+        let Some(newest) = newest else {
+            return Ok(true);
+        };
         self.tx.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM harness_runner_run WHERE session_ref=?1 AND run_id=?2)
-                 OR EXISTS(SELECT 1 FROM harness_runner_run
-                   WHERE session_ref=?1
-                     AND seq > (SELECT seq FROM harness_runner_run WHERE session_ref=?1 AND run_id=?2)
-                     AND json_extract(summary,'$.state') NOT IN ('pending','retracted'))",
-            params![self.session_ref, run_id],
+            "SELECT EXISTS(SELECT 1 FROM harness_runner_run WHERE session_ref=?1 AND seq>?2
+               AND (run_id=?3 OR json_extract(summary,'$.state') NOT IN ('pending','retracted')))",
+            params![self.session_ref, newest, current],
             |row| row.get(0),
         )
     }

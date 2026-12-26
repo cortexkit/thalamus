@@ -169,20 +169,36 @@ impl Runner {
         // can still be stored as `pending`: the host has its prompt but hasn't reported it.
         //
         // A request that was refused because the run didn't end in time, or that a restart cut
-        // off, is for the same run when it is repeated, not for the one the session has by then.
+        // off, is for the same run when it is repeated. Once the session has begun a later turn
+        // it does nothing at all: the providers stop everything of the session, that turn's work
+        // too, and the person meant the turn before it.
+        let current = self.current_run_to_cancel(&session_ref)?;
         let unfinished = self
             .store
-            .read(&session_ref, |tx| tx.stopping_run(&request.request_id))?;
+            .read(&session_ref, |tx| tx.stop_start(&request.request_id))?;
+        if let Some(start) = &unfinished {
+            let current = current.as_deref();
+            if self
+                .store
+                .read(&session_ref, |tx| tx.turn_since(start, current))?
+            {
+                return Err(Refusal::new(
+                    errors::STOP_ALL_SUPERSEDED,
+                    "the session has begun another turn since this stop was asked for",
+                    None,
+                ));
+            }
+        }
         let ending = match (&addressed, &unfinished) {
             (Some(run), _) => (!run.terminal()).then(|| run.run_id.clone()),
-            (None, Some(run_id)) => Some(run_id.clone()),
-            (None, None) => self.current_run_to_cancel(&session_ref)?,
+            (None, Some(start)) => start.run_id.clone(),
+            (None, None) => current,
         };
         ended_run.clone_from(&ending);
-        if let Some(run_id) = ending.as_ref().filter(|_| unfinished.is_none()) {
+        if unfinished.is_none() {
             let now = crate::now().0;
             self.store.write(&session_ref, |tx| {
-                tx.note_stopping_run(&request.request_id, run_id, now)
+                tx.note_stop_start(&request.request_id, ending.as_deref(), now)
             })?;
         }
         if let Some(run_id) = &ending {
@@ -219,7 +235,7 @@ impl Runner {
             None => true,
         };
         if !ended {
-            // Nothing is stored, so the same request asks the providers when it is repeated.
+            // No reply is stored, so the same request asks the providers when it is repeated.
             tracing::warn!(target: "runner", session = %session_ref,
                 "stop_all: the cancelled turn's end was not stored within the budget");
             return Err(Refusal::new(
@@ -229,20 +245,7 @@ impl Runner {
             ));
         }
         let providers = self.stop_targets(&session_ref, &session, addressed.as_ref())?;
-        // The next message may have had its turn already: the stop was refused, and nothing held
-        // it back since. The providers stop everything of the session, that turn's work too, also
-        // what goes on after the turn.
-        let handed_on = match &unfinished {
-            Some(run_id) => {
-                self.current_run_to_cancel(&session_ref)?.is_some()
-                    || self.store.read(&session_ref, |tx| tx.turn_since(run_id))?
-            }
-            None => false,
-        };
-        let replies = if handed_on {
-            let unasked = |target: &StopTarget| target.reply(outcomes::NO_ANSWER);
-            providers.iter().map(unasked).collect()
-        } else {
+        let replies = {
             let _move_activity =
                 self.move_activity(&session_ref, crate::agent_data::freeze::Work::Write)?;
             self.ask_providers_to_stop(&session, &providers, &request.request_id, deadline)

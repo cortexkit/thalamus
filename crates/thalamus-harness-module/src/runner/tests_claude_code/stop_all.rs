@@ -398,7 +398,8 @@ async fn a_stop_whose_turn_doesnt_end_in_time_can_be_repeated() {
 
 /// The turn ended after the refusal, and the next message has its own by the time the request is
 /// repeated. The person stopped the first one: the second goes on, and so does its work, also
-/// what still runs after that turn has ended.
+/// what still runs after that turn has ended. The refusal is final; a new request stops the
+/// second turn.
 #[tokio::test]
 async fn a_repeated_stop_leaves_the_turn_that_began_after_it_alone() {
     for over in [false, true] {
@@ -438,22 +439,25 @@ async fn repeated_stop_after_the_next_turn(over: bool) {
     let state = stopping.state(&stopping.owner, &next).await;
     assert_eq!(state == "active", !over, "{state}");
 
+    for _ in 0..2 {
+        let refused = stopping.stop_all(&stopping.app, request.clone()).await;
+        assert_eq!(refused.unwrap_err().code, errors::STOP_ALL_SUPERSEDED);
+        assert!(stopping.stop_requests().is_empty());
+        let now = stopping.reporting.interrupts.load(Ordering::SeqCst);
+        assert_eq!(now, interrupts, "the next turn was interrupted");
+        assert_eq!(stopping.state(&stopping.owner, &next).await, state);
+        assert_eq!(rows(), 1, "nothing more is kept");
+    }
+    *stopping.reporting.ended.lock().unwrap() = Some(host::TurnEnding::Interrupted);
+    stopping.reporting.busy.store(false, Ordering::SeqCst);
     let reply = stopping
-        .stop_all(&stopping.app, request.clone())
+        .stop_all(&stopping.app, json!({"request_id": "cc-stop-next-2"}))
         .await
         .unwrap();
     assert_eq!(
         reply["providers"],
-        json!([{"provider": "aft", "outcome": "no_answer"},
-            {"provider": "prefrontal-core", "outcome": "no_answer"}])
+        json!([answered("aft"), answered("prefrontal-core")])
     );
-    assert!(stopping.stop_requests().is_empty());
-    let now = stopping.reporting.interrupts.load(Ordering::SeqCst);
-    assert_eq!(now, interrupts, "the next turn was interrupted");
-    assert_eq!(stopping.state(&stopping.owner, &next).await, state);
-    let again = stopping.stop_all(&stopping.app, request).await.unwrap();
-    assert_eq!(again, reply);
-    assert_eq!(rows(), 1, "only the reply is kept");
 }
 
 /// Kit case `stop_all_interrupt_grant_required`: a sender the plan names without the
