@@ -5,6 +5,66 @@ use std::time::{Duration, Instant};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_hold_wins_a_delayed_handover_then_wakes_one_turn() {
+    let rig = Rig::start("real-claude-code-hold-handover").await;
+    let binding = rig.binding("hold-handover");
+    let reference = binding.session_ref().unwrap();
+    rig.runner.set_session_holds(true);
+    let id = json!(["prefrontal-core", "hold-race"]).to_string();
+    let delivery_id = format!(
+        "{}{}:1:{}:start",
+        crate::runner::DELIVERY_PREFIX,
+        reference,
+        crate::runner::send::short(&id)
+    );
+    let pause = Arc::new(AdmissionPause::default());
+    ADMISSION_PAUSES
+        .lock()
+        .unwrap()
+        .insert(delivery_id, pause.clone());
+    let marker = "HOLD_RACE_CLAUDE";
+    let send = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"send_id":"hold-race","prompt":marker,"model":model(),"plan":plan()}),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(30), pause.reached.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        rig.call(&binding, "session.hold", json!({"on":true,"rev":1}))
+            .await["waiting"],
+        1
+    );
+    pause.go.notify_one();
+    rig.runner.handover_finished_for_test(&reference).await;
+    let count = || {
+        rig.requests()
+            .iter()
+            .filter(|request| request.to_string().contains(marker))
+            .count()
+    };
+    assert_eq!(count(), 0);
+    let status = rig
+        .call(
+            &binding,
+            "session.send_status",
+            json!({"send_id":"hold-race"}),
+        )
+        .await;
+    assert_eq!(status["send_awaits"]["reason"], "session_hold", "{status}");
+    rig.call(&binding, "session.hold", json!({"on":false,"rev":2}))
+        .await;
+    let status = settle(&rig.runner, &binding, &send["run_id"], 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(count(), 1);
+    rig.host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_first_send_answers_pending_before_cold_start_then_runs_the_turn() {
     let rig = Rig::start("real-claude-code-send-early").await;
     rig.watcher.abort();

@@ -6,14 +6,20 @@ use serde_json::Value;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, Weak},
+    time::Duration,
 };
-use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+use tokio::{
+    sync::{watch, OwnedSemaphorePermit, Semaphore},
+    time::Instant,
+};
 
 pub(super) type Key = (String, String);
 type Answer = Result<Value, Refusal>;
 type Flights = Arc<Mutex<BTreeMap<Key, Arc<Flight>>>>;
 type Pulls = Arc<Mutex<BTreeMap<Key, Pull>>>;
 pub(super) const MAX_PULLS: usize = 4;
+/// How long a command whose time is over is still looked for while its feed can't be read.
+const LOOK_ON: Duration = Duration::from_secs(10 * 60);
 
 pub(in crate::runner) struct Tasks {
     pub(super) runner: Weak<Runner>,
@@ -39,6 +45,8 @@ pub(super) struct FlightGuard {
 struct Pull {
     next_ms: u64,
     running: bool,
+    /// When the first look at the feed failed after the command's time was over.
+    missed_since: Option<Instant>,
 }
 
 pub(super) struct PullGuard {
@@ -98,6 +106,16 @@ impl Tasks {
         (flight, guard)
     }
 
+    /// Note that a look at the feed failed after the command's time was over, and answer
+    /// whether that has gone on for long enough to give up.
+    pub(super) fn missed(&self, session: &str, call_key: &str) -> bool {
+        let mut pulls = self.pulls.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(pull) = pulls.get_mut(&(session.into(), call_key.into())) else {
+            return true;
+        };
+        pull.missed_since.get_or_insert_with(Instant::now).elapsed() >= LOOK_ON
+    }
+
     pub(super) fn pull(
         &self,
         session: &str,
@@ -114,11 +132,13 @@ impl Tasks {
             return None;
         }
         let permit = self.slots.clone().try_acquire_owned().ok()?;
+        let missed_since = pulls.get(&key).and_then(|pull| pull.missed_since);
         pulls.insert(
             key.clone(),
             Pull {
                 next_ms: now.saturating_add(interval),
                 running: true,
+                missed_since,
             },
         );
         Some(PullGuard {
@@ -134,12 +154,6 @@ impl Tasks {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .retain(|key, _| key.0 != session);
-    }
-    pub(super) fn forget_call(&self, session: &str, key: &str) {
-        self.pulls
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&(session.into(), key.into()));
     }
 }
 
@@ -220,6 +234,34 @@ impl Drop for PullGuard {
             }
         } else {
             pulls.remove(&self.key);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// However long each look takes: the provider can answer nothing for the whole time that a
+    /// look may last.
+    #[tokio::test(start_paused = true)]
+    async fn a_feed_that_stays_unreadable_ends_a_command_after_ten_minutes() {
+        for pause in [5, 10, 120] {
+            let tasks = Tasks::new(Weak::new(), 0);
+            let began = Instant::now();
+            let mut at = 0;
+            loop {
+                let guard = tasks.pull("session", "command", at, 5_000).unwrap();
+                let over = tasks.missed("session", "command");
+                assert_eq!(over, began.elapsed() >= LOOK_ON);
+                drop(guard);
+                if over {
+                    break;
+                }
+                tokio::time::advance(Duration::from_secs(pause)).await;
+                at += pause * 1_000;
+            }
+            assert_eq!(began.elapsed(), LOOK_ON);
         }
     }
 }

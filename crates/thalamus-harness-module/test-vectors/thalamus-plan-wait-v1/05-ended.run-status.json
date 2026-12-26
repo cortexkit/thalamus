@@ -1,0 +1,1 @@
+{"final_step_finish_reason":"stop","finish":"stop","state":"completed","undelivered_steers":[],"usage":{"by_model":[{"estimated":["output_tokens"],"model":"","output_tokens":14,"provider":"","steps":1,"stopped_steps":2,"unreported_steps":1}],"estimated":["output_tokens"],"output_tokens":14,"steps":1,"stopped_steps":2,"unreported_steps":1}}

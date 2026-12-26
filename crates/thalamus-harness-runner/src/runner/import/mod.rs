@@ -5,6 +5,7 @@ pub mod app;
 pub mod install;
 pub mod list;
 mod marked_message;
+mod new_place;
 #[cfg(test)]
 mod opencode1_store;
 pub mod store;

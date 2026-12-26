@@ -21,6 +21,7 @@ use cortexkit_role_llm_runner::{
 use serde_json::value::RawValue;
 use thalamus_harness::contract::DeliveryId;
 
+pub(super) mod kept;
 mod moved;
 pub(super) mod sealed;
 
@@ -858,6 +859,7 @@ pub(super) fn loop_finished(last: &Row, latest_user: Option<&str>) -> bool {
 pub struct ReadOptions {
     pub rich_ui: bool,
     pub reply_method: bool,
+    pub turn_end_word: bool,
     pub display_facts: bool,
     pub senders: bool,
     pub marks: bool,
@@ -866,6 +868,8 @@ pub struct ReadOptions {
 }
 
 type ReadReplyMethods = std::sync::Mutex<BTreeMap<String, Option<super::reply_method::Recorded>>>;
+type ReadTurnEndStamps =
+    std::sync::Mutex<BTreeMap<String, Option<super::turn_end_stamp::RunStamp>>>;
 
 /// Each tool call's stored times, in call order (llm-runner `read_display_facts`). An
 /// OpenCode tool part keeps its call's start and end in `state.time`, keyed by the
@@ -1088,6 +1092,8 @@ pub(super) struct Entry<'a> {
     pub rich_ui: Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_method: Option<super::reply_method::ReplyMethod>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_end_word: Option<super::turn_end_stamp::TurnEndStamp>,
     /// The client id a sent user message carried, as on its display row, served only
     /// when the read asks for display facts.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1273,19 +1279,36 @@ impl RunMeta {
     }
 
     fn run_error(&self) -> Option<RunError> {
-        serde_json::from_value(self.error.clone()?).ok()
+        let error = self
+            .plan_pause()
+            .map(|plan| &plan.error)
+            .or(self.error.as_ref())?;
+        serde_json::from_value(error.clone()).ok()
+    }
+
+    pub(super) fn plan_pause(&self) -> Option<&super::plan_pause::PlanPause> {
+        (!self.terminal())
+            .then_some(self.restart.as_ref()?)?
+            .plan_pause()
     }
 
     pub(super) fn ending_awaits(
         &self,
         now: u64,
     ) -> Option<cortexkit_role_llm_runner::awaits::RunAwaits> {
+        use cortexkit_role_llm_runner::awaits::AwaitCause;
         if self.state != "error" {
             return None;
         }
         // Anchor relative delays to the stored end, so polling and replay agree.
-        let mut wait = errors::ending_awaits(&self.run_error()?, self.ended_at?);
+        let error = self.run_error()?;
+        let mut wait = errors::ending_awaits(&error, self.ended_at?);
         wait.next_ms = wait.next_ms.filter(|&next| next > now);
+        if error.cause.as_deref() == Some(crate::routing::KEY_REFUSED) {
+            wait.person = wait
+                .person
+                .map(|person| person.with_cause(AwaitCause::KeyRefused));
+        }
         Some(wait)
     }
 
@@ -1598,8 +1621,9 @@ impl Runner {
         .map(Some)
     }
 
-    /// The page of closed rows of `span`, with what `finish` adds to it, small enough for one
-    /// transport frame. A single row that isn't is refused.
+    /// The page of closed rows of `span`, with what `finish` adds to it, within the bytes asked
+    /// for and small enough for one transport frame. A single row is served over the first
+    /// bound and refused over the second.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn closed_page_of(
         &self,
@@ -1611,10 +1635,7 @@ impl Runner {
         form: Form<'_>,
         finish: impl Fn(&ClosedRows, &mut Value) -> Result<(), Refusal>,
     ) -> Result<String, Refusal> {
-        loop {
-            let mut page = self
-                .closed_rows(session_ref, border, span, (limit, cap), form)
-                .await?;
+        let envelope = |page: &ClosedRows| -> Result<Value, Refusal> {
             let mut answer = json!({
                 "history_version": session.history_version,
                 "incarnation": session.incarnation(),
@@ -1622,11 +1643,32 @@ impl Runner {
             if matches!(form, Form::Rows(_)) {
                 answer["row_shape"] = json!("broca");
             }
-            finish(&page, &mut answer)?;
+            finish(page, &mut answer)?;
+            answer["messages"] = json!([]);
+            Ok(answer)
+        };
+        // The bytes asked for hold the rows and what is around them. A page in the middle of
+        // the closed rows has about the most of that; the numbers in it can still be longer.
+        let asked = cap;
+        let middle = ClosedRows {
+            rows: Vec::new(),
+            first: border.ordinal,
+            next: border.ordinal,
+        };
+        cap = cap.saturating_sub(envelope(&middle)?.to_string().len());
+        loop {
+            let mut page = self
+                .closed_rows(session_ref, border, span, (limit, cap), form)
+                .await?;
+            let mut answer = envelope(&page)?;
             let rows = page.rows.len();
             let ordinal = page.rows.first().map(|row| row["ordinal"].clone());
             answer["messages"] = Value::Array(std::mem::take(&mut page.rows));
             let answer = answer.to_string();
+            if rows > 1 && answer.len() > asked {
+                cap = cap.saturating_sub(answer.len() - asked);
+                continue;
+            }
             let framed = crate::runner::runner_reply_body(&answer)
                 .map_err(|_| Refusal::transient("a page of closed messages cannot be encoded"))?
                 .len() as u64
@@ -1691,6 +1733,7 @@ impl Runner {
                 "tool_media",
                 "include_rich_ui",
                 "include_reply_method",
+                "include_turn_end_word",
                 "include_display_facts",
             ],
         )?;
@@ -1700,6 +1743,13 @@ impl Runner {
             .map_err(Refusal::invalid)?;
         request
             .check_reply_method(&super::declared_host_groups(binding.harness()))
+            .map_err(Refusal::invalid)?;
+        request
+            .check_turn_end_word(if self.serves_turn_end_stamps() {
+                &[cortexkit_role_llm_runner::capabilities::TURN_END_STAMP][..]
+            } else {
+                &[]
+            })
             .map_err(Refusal::invalid)?;
         let tool_media_refs = request.tool_media.is_some();
         if tool_media_refs {
@@ -1766,6 +1816,7 @@ impl Runner {
                         display_facts: request.include_display_facts,
                         rich_ui: request.include_rich_ui,
                         reply_method: request.include_reply_method,
+                        turn_end_word: request.include_turn_end_word,
                         media: request.media.unwrap_or_default(),
                         tool_media: tool_media_refs,
                     },
@@ -1789,6 +1840,7 @@ impl Runner {
                         ReadOptions {
                             rich_ui: request.include_rich_ui,
                             reply_method: request.include_reply_method,
+                            turn_end_word: request.include_turn_end_word,
                             display_facts: request.include_display_facts,
                             tool_media_refs,
                             ..ReadOptions::default()
@@ -1865,6 +1917,7 @@ impl Runner {
         session_ref: &str,
         session: &SessionRecord,
         stored: &super::store::entries::Entry,
+        turn_end_word: bool,
     ) -> Result<String, Refusal> {
         self.project_page(
             session_ref,
@@ -1880,6 +1933,7 @@ impl Runner {
                 // A harness that records none answers none, except for a message that came from
                 // another one.
                 reply_method: true,
+                turn_end_word,
                 display_facts: true,
                 // These switches change session.history or the body, not the read facts.
                 senders: false,
@@ -1961,7 +2015,7 @@ impl Runner {
                 if !ended {
                     return Ok(None);
                 }
-                tx.last_run_ordinal(&session.lineage, run_id)
+                tx.last_visible_run_ordinal(&session.lineage, run_id, &session.excluded_message_ids)
             })?;
             finals
                 .lock()
@@ -1976,6 +2030,7 @@ impl Runner {
         );
         let stamps: std::sync::Mutex<BTreeMap<String, RunStamps>> = Default::default();
         let reply_methods = ReadReplyMethods::default();
+        let turn_end_stamps = ReadTurnEndStamps::default();
         let stamp_of = |run_id: &str,
                         ordinal: u64|
          -> Result<
@@ -2059,6 +2114,7 @@ impl Runner {
                     &session.lineage,
                     start.map(|start| start as u64),
                     limit.saturating_add(1),
+                    &session.excluded_message_ids,
                 )
             })?
         };
@@ -2240,6 +2296,13 @@ impl Runner {
                     && super::reply_method::enabled(&session.harness)
                     && beside.role.unwrap_or(&row.role) == "assistant",
             )?;
+            let turn_end_word = self.read_turn_end_stamp(
+                session_ref,
+                stored,
+                &turn_end_stamps,
+                options.turn_end_word && beside.role.unwrap_or(&row.role) == "assistant",
+                moved.is_some(),
+            )?;
             let completed_at = options
                 .display_facts
                 .then(|| completed_at(&session.harness, &message, &row.role, &row.time))
@@ -2283,6 +2346,7 @@ impl Runner {
                 run,
                 rich_ui,
                 reply_method,
+                turn_end_word,
                 client_message_id: beside.client_message_id,
                 sender: beside.sender,
                 send_id: beside.send_id,
@@ -2395,6 +2459,7 @@ impl Runner {
                             &final_of,
                             &entry_stamp,
                             &reply_methods,
+                            &turn_end_stamps,
                             options,
                             block_orders.as_ref(),
                             moved.get(&stored.mid).and_then(|row| row.beside.as_ref()),
@@ -2861,11 +2926,76 @@ impl Runner {
         Ok(found)
     }
 
+    fn read_turn_end_stamp(
+        &self,
+        reference: &str,
+        entry: &super::store::entries::Entry,
+        stamps: &ReadTurnEndStamps,
+        requested: bool,
+        moved: bool,
+    ) -> Result<Option<super::turn_end_stamp::TurnEndStamp>, Refusal> {
+        if !requested || entry.origin != "host" || entry.role != "assistant" {
+            return Ok(None);
+        }
+        if let Some(value) = self.store.snapshot(reference, |tx| {
+            tx.imported_display::<Value>("turn_end_word", &entry.mid)
+        })? {
+            return Ok(super::turn_end_stamp::decode(value));
+        }
+        if moved {
+            return Ok(None);
+        }
+        let Some(run_id) = &entry.run_id else {
+            return Ok(None);
+        };
+        let mut stamps = stamps.lock().unwrap_or_else(|p| p.into_inner());
+        if !stamps.contains_key(run_id) {
+            let run = self
+                .store
+                .snapshot(reference, |tx| tx.run_summary(run_id))?;
+            stamps.insert(run_id.clone(), run);
+        }
+        Ok(stamps[run_id]
+            .as_ref()
+            .and_then(|run| run.at(entry.ordinal))
+            .cloned())
+    }
+
     /// The facts a read serves beside the entry at `ordinal` (message `mid`, of `role`,
     /// written by run `run_id`), never inside it, as `options` asks. These come from the
-    /// stored message and runner records such as send, call dispatch and timing records.
+    /// stored message and runner records such as send, call dispatch and timing records, and
+    /// for a call that a change of harness brought here from what was kept of it.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn beside(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        ordinal: u64,
+        mid: &str,
+        role: &str,
+        message: &Value,
+        run_id: Option<&str>,
+        options: ReadOptions,
+    ) -> Result<Beside, Refusal> {
+        let mut beside = self.own_beside(
+            session_ref,
+            session,
+            ordinal,
+            mid,
+            role,
+            message,
+            run_id,
+            options,
+        )?;
+        if options.display_facts && beside.role.unwrap_or(role) == "assistant" {
+            beside.keep_times(self.store.snapshot(session_ref, |tx| tx.kept_calls(mid))?);
+        }
+        Ok(beside)
+    }
+
+    /// [`Self::beside`] from the stored message and this session's own records alone.
+    #[allow(clippy::too_many_arguments)]
+    fn own_beside(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -3216,6 +3346,7 @@ impl Runner {
         final_of: &dyn Fn(&str) -> Result<Option<u64>, Refusal>,
         entry_stamp: &EntryStamp<'_>,
         reply_methods: &ReadReplyMethods,
+        turn_end_stamps: &ReadTurnEndStamps,
         options: ReadOptions,
         block_orders: Option<&super::block_order::ReadOrders>,
         moved: Option<&store::moved_messages::Beside>,
@@ -3293,6 +3424,13 @@ impl Runner {
                 && super::reply_method::enabled(&session.harness)
                 && beside.role.unwrap_or(role) == "assistant",
         )?;
+        let turn_end_word = self.read_turn_end_stamp(
+            session_ref,
+            stored,
+            turn_end_stamps,
+            options.turn_end_word && beside.role.unwrap_or(role) == "assistant",
+            moved.is_some(),
+        )?;
         // OpenCode 2 keeps a message's time at the top level; a Pi entry's is the time Pi
         // wrote it, from its own `timestamp`. A Messages API message has none.
         let pi_time = (session.harness == "pi").then(|| {
@@ -3330,6 +3468,7 @@ impl Runner {
             run,
             rich_ui,
             reply_method,
+            turn_end_word,
             client_message_id: beside.client_message_id,
             sender: beside.sender,
             send_id: beside.send_id,
@@ -3523,6 +3662,11 @@ impl Runner {
             first_ordinal,
             session.last_activity,
         );
+        if self.serves_turn_end_stamps() {
+            if let Some(reply) = super::turn_end_stamp::plan_reply(session) {
+                meta = meta.with_plan_reply(reply);
+            }
+        }
         if let Some(policy) = session.reported_policy() {
             meta = policy.report(meta);
         }
@@ -3608,9 +3752,7 @@ impl Runner {
                 run_id: run.run_id.clone(),
                 state: if paused { "paused".to_owned() } else { state },
                 reason,
-                // Only a run paused for an account limit has one, and this runner
-                // never pauses for that: such a run ends with an account wait.
-                resume_not_before_ms: None,
+                resume_not_before_ms: run.plan_pause().and_then(|plan| plan.resume_floor()),
                 awaits: wait,
             });
             if let Some(detail) = run.spend_limit() {
@@ -3746,10 +3888,14 @@ impl Runner {
         params: &Value,
     ) -> Result<Value, Refusal> {
         let request: RunStatusRequest = decode_strict(params, &["run_id"])?;
-        let Some(session) = self.readable(binding).await? else {
-            return Ok(json!({"state": "unknown"}));
-        };
         let session_ref = binding.session_ref()?;
+        let Some(session) = self.readable(binding).await? else {
+            // An installed import that nobody has started has no records of a session yet, so
+            // no turn of it can be running.
+            let never_started =
+                request.run_id.is_none() && self.unadopted_import(&session_ref)?.is_some();
+            return Ok(json!({"state": if never_started { "idle" } else { "unknown" }}));
+        };
         let Some(run_id) = request.run_id else {
             // The optional session-level form, in this runner's own schema.
             let state = match &session.host {
@@ -3810,6 +3956,7 @@ impl Runner {
             if let Some(detail) = run.spend_limit() {
                 status = status.with_spend_limit(detail.clone());
             }
+            status.resume_not_before_ms = run.plan_pause().and_then(|plan| plan.resume_floor());
             status = status.with_held_calls(live.held_calls);
         }
         if let Some(error) = run.run_error() {
@@ -3850,6 +3997,30 @@ impl Runner {
             }
         }
         let mut value = serde_json::to_value(status).expect("run status is JSON");
+        if let Some(hold) = session
+            .hold
+            .as_ref()
+            .filter(|hold| hold.on && !run.terminal())
+        {
+            if let Some(since) = self.store.snapshot(session_ref, |tx| {
+                let send = tx.send::<SendRecord>(&run.send_id)?;
+                Ok(match send {
+                    Some(send)
+                        if super::hold::paused_in(tx, &run.run_id)?
+                            || super::hold::waiting_send(
+                                &send,
+                                Some(run),
+                                super::hold::handed_in(tx, &send)?,
+                            ) =>
+                    {
+                        Some(send.accepted_at)
+                    }
+                    _ => None,
+                })
+            })? {
+                value["awaits"] = hold.awaits(since);
+            }
+        }
         run.include_indeterminate_calls(&mut value);
         if run.terminal() {
             if let Some(finish) = &facts.final_finish {
@@ -3894,7 +4065,6 @@ impl Runner {
         } else {
             Some(self.live_run(session_ref, run)?)
         };
-        // Only the run's status says what an unfinished run waits for.
         let pause = live.filter(|live| live.paused);
         let state = if pause.is_some() {
             "paused"
@@ -3916,7 +4086,11 @@ impl Runner {
         if let Some(error) = run.run_error() {
             result = result.with_error(error);
         }
-        if let Some(wait) = run.ending_awaits(self.now()) {
+        if let Some(wait) = run
+            .plan_pause()
+            .map(|plan| plan.awaits())
+            .or_else(|| run.ending_awaits(self.now()))
+        {
             result = result.with_awaits(wait);
         }
         let facts = self.run_facts(session_ref, session, &run.run_id)?;
