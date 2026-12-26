@@ -56,6 +56,9 @@ mod repeated_sends;
 #[path = "tests_run_reads.rs"]
 mod run_reads;
 
+#[cfg(test)]
+#[path = "tests_plan_wait.rs"]
+mod plan_wait;
 #[path = "tests_retract.rs"]
 mod retract_tests;
 #[cfg(test)]
@@ -67,7 +70,6 @@ mod send_answers_early;
 #[cfg(test)]
 #[path = "tests_send_host_reads.rs"]
 mod send_host_reads;
-#[cfg(test)]
 #[path = "tests_send_model_required.rs"]
 mod send_model_required;
 #[cfg(test)]

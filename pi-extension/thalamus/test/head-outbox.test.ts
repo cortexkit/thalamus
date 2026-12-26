@@ -1,7 +1,7 @@
 import test from "node:test";
 import type { TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { outboxDir } from "../head/bootstrap.ts";
@@ -55,6 +55,28 @@ async function holder(t: TestContext) {
   return { url: module.url, received, state, drains };
 }
 
+// The queue takes the rest of the outage's time, and the module then takes requests without an
+// answer. The request was sent before, so its last try doesn't wait its whole time again.
+test("a request that waited an outage out looks only briefly once more", async (t) => {
+  const began = performance.now(), outageMs = 600;
+  let sent = 0;
+  const fetchImpl: typeof fetch = async (url, init) => {
+    const body = JSON.parse(String(init?.body));
+    if (String(url).endsWith("/pi/open")) return Response.json(opened(body));
+    if (String(url).endsWith("/pi/surface") && ++sent === 1) return Response.json({ error: "recovering" }, { status: 503 });
+    if (sent === 0) return Response.json(answered(body, { acks: [] }));
+    return new Promise((_, reject) => init!.signal!.addEventListener("abort", () => reject(new Error("aborted")), { once: true }));
+  };
+  const connector = createHeadConnector({ link: { origin: "http://127.0.0.1:1", token: HOLDER_TOKEN },
+    fetchImpl, outageMs, deadlineMs: 30_000, outboxDir: folder(t), ...fast });
+  t.after(() => connector.close());
+  await connector.open(payload());
+  await assert.rejects(connector.surface({}), { code: "thalamus_unavailable" });
+  const took = performance.now() - began;
+  assert.equal(sent, 2);
+  assert.ok(took >= outageMs && took < outageMs + 5_000, `the request took ${took} ms`);
+});
+
 async function until(what: string, done: () => boolean) {
   const deadline = Date.now() + 5_000;
   while (!done()) {
@@ -69,8 +91,10 @@ test("a report queue keeps its entries on disk, owner-only, and takes its file w
   const entry = (step: number): QueuedReport => ({ kind: "rendered", key: { run_id: "run-1", step, attempt: 0 }, made_at_ms: step });
   queue.add(entry(1));
   queue.add(entry(2));
-  assert.equal(statSync(file).mode & 0o777, 0o600);
-  assert.equal(statSync(join(file, "..")).mode & 0o777, 0o700);
+  if (process.platform !== "win32") {
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    assert.equal(statSync(join(file, "..")).mode & 0o777, 0o700);
+  }
   // Another reader (the extension loaded again) finds what was kept.
   assert.deepEqual(fileQueue(file).entries(), [entry(1), entry(2)]);
   // Only what the module answered goes; an entry left unanswered stays.
@@ -90,7 +114,9 @@ test("a report queue keeps its entries on disk, owner-only, and takes its file w
 });
 
 test("a hosted head keeps its queues beside Pi's agent folder, and none without one", () => {
-  assert.equal(outboxDir({ PI_CODING_AGENT_DIR: "/data/pi-heads/demo/agent" }), "/data/pi-heads/demo/outbox");
+  // On Windows this path starts with a drive.
+  const head = join(tmpdir(), "pi-heads", "demo");
+  assert.equal(outboxDir({ PI_CODING_AGENT_DIR: join(head, "agent") }), join(head, "outbox"));
   assert.equal(outboxDir({}), undefined);
   assert.equal(outboxDir({ PI_CODING_AGENT_DIR: "relative/agent" }), undefined);
 });
@@ -163,6 +189,55 @@ test("a head with no place for a queue sends its reports to their routes and say
   assert.deepEqual(module.received.map((seen) => seen.path), ["/pi/open", "/pi/step/refused"]);
 });
 
+// The module's answer to one report arrives while another one was added, and the file can't be
+// read in that moment (no file descriptor is left, say).
+test("a queue that can't be read keeps its reports", { skip: process.getuid?.() === 0 || process.platform === "win32" }, (t) => {
+  const file = join(folder(t), "reports.jsonl");
+  const entry = (step: number): QueuedReport => ({ kind: "rendered", key: { run_id: "run-1", step, attempt: 0 }, made_at_ms: step });
+  const queue = fileQueue(file);
+  queue.add(entry(1));
+  // Another part of the plugin adds the second one.
+  fileQueue(file).add(entry(2));
+  chmodSync(file, 0);
+  assert.throws(() => queue.settle([entry(1)], [{ acked: true }]), { code: "EACCES" });
+  assert.throws(() => queue.entries(), { code: "EACCES" });
+  chmodSync(file, 0o600);
+  assert.deepEqual(queue.entries(), [entry(1), entry(2)]);
+  queue.settle([entry(1)], [{ acked: true }]);
+  assert.deepEqual(fileQueue(file).entries(), [entry(2)]);
+});
+
+test("a queue that can't be looked at isn't an empty one", { skip: process.getuid?.() === 0 || process.platform === "win32" }, (t) => {
+  const dir = join(folder(t), "queues"), file = join(dir, "reports.jsonl");
+  const entry: QueuedReport = { kind: "rendered", key: { run_id: "run-1", step: 1, attempt: 0 }, made_at_ms: 1 };
+  fileQueue(file).add(entry);
+  const queue = fileQueue(file);
+  chmodSync(dir, 0);
+  try {
+    assert.throws(() => queue.entries(), { code: "EACCES" });
+  } finally {
+    chmodSync(dir, 0o700);
+  }
+  assert.deepEqual(queue.entries(), [entry]);
+});
+
+test("a queue that couldn't be read once is sent as soon as it can be", { skip: process.getuid?.() === 0 || process.platform === "win32" }, async (t) => {
+  const module = await holder(t);
+  const dir = folder(t), file = join(dir, "pi-session.jsonl");
+  const entry: QueuedReport = { kind: "rendered", key: { run_id: "run-1", step: 1, attempt: 0 }, made_at_ms: 1 };
+  fileQueue(file).add(entry);
+  chmodSync(file, 0);
+  const connector = createHeadConnector({ link: { origin: module.url, token: HOLDER_TOKEN }, outageMs: 2_000, outboxDir: dir, ...fast });
+  t.after(() => connector.close());
+  await connector.open(payload());
+  await connector.marker({});
+  assert.deepEqual(module.drains(), []);
+  chmodSync(file, 0o600);
+  // Pi is idle now: nothing else asks for the queue to be sent.
+  await until("the report", () => !existsSync(file));
+  assert.deepEqual(module.drains(), [[entry]]);
+});
+
 // A transient store refusal leaves the plugin responsible for the report.
 test("a report whose acknowledgement could not be stored remains queued", (t) => {
   const file = join(folder(t), "reports.jsonl");
@@ -201,4 +276,40 @@ test("successful queue drains do not renew a recovering step request's outage de
   assert.equal(new Set(steps).size, 1, "retries changed the logical request bytes");
   assert(connector.inOutage(), "the failed step must still suspend the local step deadline");
   assert(connector.outageMs() >= OUTAGE_MS, "tool deadlines must still exclude the outage time");
+});
+
+// The queue goes first, and its own wait for the module counts for the request behind it.
+test("a request behind a queue that can't be sent gives up at the outage deadline", async (t) => {
+  let clock = 0;
+  const fetchImpl: typeof fetch = async (url, init) => {
+    const body = JSON.parse(String(init?.body));
+    if (String(url).endsWith("/pi/open")) return Response.json(opened(body));
+    return Response.json({ error: "recovering" }, { status: 503 });
+  };
+  const connector = createHeadConnector({ link: { origin: "http://127.0.0.1:1", token: HOLDER_TOKEN },
+    fetchImpl, outboxDir: folder(t), now: () => clock,
+    sleep: async (ms) => { clock += ms; assert(clock <= OUTAGE_MS * 3, "the wait has no end"); },
+  });
+  t.after(() => connector.close());
+  await connector.open(payload());
+  await assert.rejects(connector.surface({}), { code: "thalamus_unavailable" });
+  assert.equal(clock, OUTAGE_MS);
+});
+
+// Its queue answers for a while, so the queue's own outage begins later than the request's.
+test("a queue that stops late doesn't hold a request past its outage deadline", async (t) => {
+  const began = performance.now(), outageMs = 1_000;
+  const fetchImpl: typeof fetch = async (url, init) => {
+    const body = JSON.parse(String(init?.body));
+    if (String(url).endsWith("/pi/open")) return Response.json(opened(body));
+    if (String(url).endsWith("/pi/outbox") && performance.now() - began < outageMs * 0.8) return Response.json(answered(body, { acks: [] }));
+    return Response.json({ error: "recovering" }, { status: 503 });
+  };
+  const connector = createHeadConnector({ link: { origin: "http://127.0.0.1:1", token: HOLDER_TOKEN },
+    fetchImpl, outageMs, outboxDir: folder(t), ...fast });
+  t.after(() => connector.close());
+  await connector.open(payload());
+  await assert.rejects(connector.surface({}), { code: "thalamus_unavailable" });
+  const took = performance.now() - began;
+  assert.ok(took >= outageMs && took < outageMs * 1.5, `the request took ${took} ms`);
 });

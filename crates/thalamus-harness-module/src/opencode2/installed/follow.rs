@@ -5,15 +5,16 @@
 use super::{own::SIGN_INS, recorded, OPENCODE};
 use crate::{
     harness_discovery::DiscoverableHarness,
+    harness_install,
+    harness_ops::updates,
     harness_programs::{Following, Programs, LOOK_AGAIN},
+    holder_launch::compat::Verdict,
     opencode2::{refusal, Opencode2Host, ServerRole},
-    runner::program_refusal::NoProgram,
+    runner::{program_refusal::NoProgram, serves::NoList},
 };
 use serde_json::Value;
-use std::sync::{
-    atomic::{AtomicBool, Ordering::SeqCst},
-    Arc, Mutex, Weak,
-};
+use std::sync::{atomic::Ordering::SeqCst, Arc, Mutex, Weak};
+use thalamus_holder::record::HolderRecord;
 
 /// What a removal of OpenCode deletes: Thalamus's own copy, and the sign-in plugins for the
 /// person's.
@@ -24,8 +25,9 @@ pub(crate) const STORES: [DiscoverableHarness; 2] = [OPENCODE, SIGN_INS];
 pub(in crate::opencode2) struct State {
     /// The folder name of the version a server started now runs, while it can run.
     selected: Mutex<Option<String>>,
-    /// Whether no server can start now: the last look found no program, or nobody needs it.
-    missing: AtomicBool,
+    /// What to serve in place of the models while no server runs: the last look found no
+    /// program, or nobody needs it. `None` while a server can start.
+    no_list: Mutex<Option<NoList>>,
     removal: Mutex<Removal>,
     /// Woken when a removal let the servers start again.
     removal_ended: tokio::sync::Notify,
@@ -51,8 +53,9 @@ impl State {
         *self.removal.lock().unwrap_or_else(|p| p.into_inner()) = removal;
     }
 
-    pub(in crate::opencode2) fn program_missing(&self) -> bool {
-        self.missing.load(SeqCst)
+    pub(in crate::opencode2) fn no_list(&self) -> NoList {
+        let why = self.no_list.lock().unwrap_or_else(|p| p.into_inner());
+        why.unwrap_or(NoList::NotReady)
     }
 
     /// The refusal of a call to a server that is stopped for a removal.
@@ -65,6 +68,14 @@ impl State {
     pub(in crate::opencode2) fn being_removed(&self) -> bool {
         self.removal() != Removal::None
     }
+}
+
+/// A server runs another version than the one that would start now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::opencode2) struct Superseded {
+    pub why: String,
+    /// Nobody asked for the change, so it waits for a moment when no turn runs.
+    pub quietly: bool,
 }
 
 /// Why a removal can't have the servers.
@@ -113,7 +124,12 @@ impl Opencode2Host {
         };
         let found = source.available().await;
         let own = source.programs.own_opencode();
-        let can_run = found.is_ok() && !own.waits();
+        // One that waits until it is needed has no login that would run on it.
+        let no_list = match &found {
+            Ok(_) => own.waits().then_some(NoList::Empty),
+            Err(why) => Some(why.into()),
+        };
+        let can_run = no_list.is_none();
         let (compat, root) = (self.compat(), source.programs.root().to_owned());
         let selected = tokio::task::spawn_blocking(move || {
             compat.installed_changed();
@@ -124,7 +140,7 @@ impl Opencode2Host {
         .flatten();
         let state = self.installed_state();
         *state.selected.lock().unwrap_or_else(|p| p.into_inner()) = selected.filter(|_| can_run);
-        state.missing.store(!can_run, SeqCst);
+        *state.no_list.lock().unwrap_or_else(|p| p.into_inner()) = no_list;
         // Without a server the served models follow from whether one can start.
         self.catalog_client
             .send_if_modified(|client| client.is_none());
@@ -137,17 +153,60 @@ impl Opencode2Host {
         }
     }
 
+    /// The version this server runs, when the one that would start now was installed without
+    /// anybody having asked for it. The server then changes over at a moment when no turn runs.
+    fn before_a_quiet_update(&self) -> Option<String> {
+        let programs = &self.installed.as_ref()?.programs;
+        let running = programs.opencode.version(self.role.holder_id())?;
+        // Not one that the person installed: with theirs gone, this isn't an update.
+        let own = harness_install::recorded_version(programs.root(), OPENCODE, &running);
+        own.as_ref()?;
+        let selected = recorded(programs.root())?.version;
+        (selected != running && updates::by_itself(programs.root(), OPENCODE, &selected))
+            .then_some(running)
+    }
+
+    /// Whether a server still runs the version before an update that came by itself.
+    pub(crate) fn waits_for_idle(&self) -> bool {
+        self.servers()
+            .any(|server| server.superseded().is_some_and(|change| change.quietly))
+    }
+
+    /// Whether `record`'s server differs from one started now only by an update that came by
+    /// itself, which then is no reason to hold anything back.
+    pub(in crate::opencode2) async fn only_updated_quietly(&self, record: &HolderRecord) -> bool {
+        let Some(running) = self.before_a_quiet_update() else {
+            return false;
+        };
+        let root = self.data_root.clone();
+        let (compat, record) = (self.compat(), record.clone());
+        tokio::task::spawn_blocking(move || {
+            harness_install::recorded_version(&root, OPENCODE, &running)
+                .and_then(|program| compat.verdict_with(&record, program))
+                .is_some_and(|verdict| !matches!(verdict, Verdict::Drain(_)))
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     /// Why this server is to be replaced by the version installed since it started.
-    pub(in crate::opencode2) fn superseded(&self) -> Option<String> {
+    pub(in crate::opencode2) fn superseded(&self) -> Option<Superseded> {
+        #[cfg(test)]
+        if let Some(change) = self.seams.superseded.lock().unwrap().clone() {
+            return Some(change);
+        }
         let programs = &self.installed.as_ref()?.programs;
         let running = programs.opencode.version(self.role.holder_id())?;
         let state = self.installed_state();
         let selected = state.selected.lock().unwrap_or_else(|p| p.into_inner());
         let selected = selected.as_ref().filter(|selected| **selected != running)?;
-        Some(format!(
-            "{}: it runs OpenCode {running}, and {selected} is installed now",
-            self.role.holder_id()
-        ))
+        Some(Superseded {
+            why: format!(
+                "{}: it runs OpenCode {running}, and {selected} is installed now",
+                self.role.holder_id()
+            ),
+            quietly: self.before_a_quiet_update().is_some(),
+        })
     }
 
     /// Let go of the installed version once the server started from it is proven gone.

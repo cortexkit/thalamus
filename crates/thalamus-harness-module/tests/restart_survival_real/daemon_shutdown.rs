@@ -1,11 +1,11 @@
 //! A daemon shutdown must not leave a server for the next start to launch a second one beside.
 //! linux-kit.sh's restart-survival step and run-restart-survival.sh's macos list select these cases.
-use super::held_hosts::{active, hosted_pi, live_opencode_servers};
+use super::held_hosts::{active, hosted_pi, live_opencode_servers, release_model};
 use super::staging_cases::config;
 use super::*;
 
 impl Rig {
-    async fn stop_daemon(&mut self) {
+    pub(super) async fn stop_daemon(&mut self) {
         let daemon = self.daemon.as_mut().expect("the daemon runs");
         assert!(signal_child(daemon, TERM).unwrap());
         let deadline = Instant::now() + DAEMON_STOP;
@@ -20,7 +20,7 @@ impl Rig {
         self.daemon.take();
     }
 
-    async fn restart_daemon(&mut self) {
+    pub(super) async fn restart_daemon(&mut self) {
         assert!(
             self.daemon.is_none(),
             "stop the daemon before restarting it"
@@ -107,19 +107,6 @@ fn model_requests(mock: &Mock, prompt: &str) -> usize {
         .iter()
         .filter(|capture| capture["body"].to_string().contains(prompt))
         .count()
-}
-
-fn release_model(mock: &Mock) {
-    let released = Command::new("/usr/bin/curl")
-        .args([
-            "-fsS",
-            "-X",
-            "POST",
-            &format!("http://127.0.0.1:{}/release", mock.1),
-        ])
-        .status()
-        .unwrap();
-    assert!(released.success());
 }
 
 async fn daemon_shutdown(declared_restart: bool) {

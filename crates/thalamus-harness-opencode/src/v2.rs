@@ -209,6 +209,23 @@ impl Client {
             .map(drop)
     }
 
+    /// Move the session to `directory`, which must exist. The server applies the move to an
+    /// idle session before it answers, also when the session's old directory is gone, and
+    /// stores one `location-switched` message, also when the session is in `directory`
+    /// already. It opens the project there first, which can take longer than other calls.
+    pub async fn move_session(&self, session: &str, directory: &str) -> Result<(), ClientError> {
+        self.http
+            .json(
+                "POST",
+                &format!("/api/session/{}/move", segment(session)),
+                Some(json!({"directory": directory})),
+                crate::http::Mutation::Other.budget(),
+            )
+            .await?
+            .ok_or(ClientError::Gone)
+            .map(drop)
+    }
+
     /// Stop the session's running execution. `false` when it was already idle.
     pub async fn interrupt(&self, session: &str) -> Result<bool, ClientError> {
         let reply = self

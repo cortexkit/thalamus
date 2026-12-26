@@ -565,6 +565,16 @@ pub enum MarkerWrite {
 /// What [`Compaction::on_provider_reads`] tells: a session's ref.
 pub type ProviderReads = Arc<dyn Fn(&str) + Send + Sync>;
 
+type DeclarationProbe = Arc<tokio::sync::Mutex<Option<(tokio::time::Instant, Option<bool>)>>>;
+
+#[derive(Clone, Default)]
+struct UnknownDeclarations {
+    media: bool,
+    attribution: bool,
+    render_failed: bool,
+    refreshing: Arc<tokio::sync::Mutex<()>>,
+}
+
 pub struct Compaction {
     pub store: CompactionStore,
     away: crate::absent::AwayClock,
@@ -597,6 +607,8 @@ pub struct Compaction {
     /// catalog between Setups, by provider and capability, and when the catalog said so
     /// ([`Self::declares`]).
     declared: Mutex<HashMap<(String, &'static str), Declared>>,
+    declaration_probes: Mutex<HashMap<(String, &'static str), DeclarationProbe>>,
+    unknown_declarations: Mutex<HashMap<String, UnknownDeclarations>>,
     /// Each session's statement stamps reserved and not used yet
     /// ([`Self::next_statement_seq`]). Absent for a session this process hasn't stamped a
     /// statement for: its range then starts above what the store reserved.
@@ -670,6 +682,8 @@ impl Compaction {
             unasked: prompt_view::UnaskedRequests::default(),
             plan_note_previews: Default::default(),
             declared: Mutex::new(HashMap::new()),
+            declaration_probes: Mutex::new(HashMap::new()),
+            unknown_declarations: Mutex::new(HashMap::new()),
             statement_seqs: Mutex::new(HashMap::new()),
             setups: Mutex::new(HashMap::new()),
             host_parts: Mutex::new(HashMap::new()),
@@ -926,6 +940,10 @@ impl Compaction {
             .expect("statement stamps")
             .remove(session_ref);
         self.setups.lock().expect("setups").remove(session_ref);
+        self.unknown_declarations
+            .lock()
+            .unwrap()
+            .remove(session_ref);
         self.omitted.forget(session_ref);
     }
 
@@ -976,11 +994,8 @@ impl Compaction {
 
     /// Call Setup now. `entries` are the session's numbered entries, the ones a notice
     /// would be built from: Setup names the newest, and the notice after it carries only
-    /// what is newer or changed since ([`Named`]). Each Setup also reads, from the daemon's catalog, whether the provider
-    /// declares `compaction-entry-speaks-for/v1` (compaction contract W1.4), and every
-    /// entry served to it until the next Setup follows that answer. A catalog that can't
-    /// be read counts as no declaration: an entry then goes without its agent, as it went
-    /// before the member existed, rather than with a member the provider may not read.
+    /// what is newer or changed since ([`Named`]). Unknown capabilities are omitted
+    /// until a later catalog read confirms the provider can use them.
     ///
     /// The catalog is read the same way for `compaction-signed-floor/v1` before Setup is
     /// sent, since Setup itself carries the session's signed floor only to a provider that
@@ -1003,6 +1018,19 @@ impl Compaction {
         route: &dyn Route,
         entries: &[Entry],
         now_ms: u64,
+    ) -> Result<SetupOutcome, String> {
+        self.setup_with_media(session_ref, facts, route, entries, now_ms, false)
+            .await
+    }
+
+    async fn setup_with_media(
+        &self,
+        session_ref: &str,
+        facts: &Facts,
+        route: &dyn Route,
+        entries: &[Entry],
+        now_ms: u64,
+        refresh_media: bool,
     ) -> Result<SetupOutcome, String> {
         // The provider reads the session's history while it answers.
         self.provider_reads(session_ref);
@@ -1064,13 +1092,16 @@ impl Compaction {
                     "the catalog couldn't say whether the compaction provider takes the signed floor; it isn't sent until the next Setup");
                 false
             });
-        let media_declared = route
-            .provides(cortexkit_role_compaction::COMPACTION_MEDIA_LIMITS_PROVIDES)
-            .await
-            .unwrap_or(false);
+        use cortexkit_role_compaction as role;
+        let media_declared = if refresh_media {
+            Some(true)
+        } else {
+            self.setup_declaration(facts, route, role::COMPACTION_MEDIA_LIMITS_PROVIDES, true)
+                .await
+        };
         let mut request =
             super::setup::request(&facts.setup_session(signed_floor), applied, newest, now_ms);
-        request = request.with_media_limits(facts.media.clone(), media_declared);
+        request = request.with_media_limits(facts.media.clone(), media_declared == Some(true));
         if let Some(through) = sealed_through {
             request = request.with_sealed_through(through);
         }
@@ -1086,23 +1117,28 @@ impl Compaction {
         // they answer is stored under the lock below.
         let (outcome, declared, notes_declared, render_failed_declared) = tokio::join!(
             provider::setup(route, &request),
-            route.provides(cortexkit_role_compaction::COMPACTION_ENTRY_SPEAKS_FOR_PROVIDES),
+            self.setup_declaration(
+                facts,
+                route,
+                role::COMPACTION_ENTRY_SPEAKS_FOR_PROVIDES,
+                !refresh_media
+            ),
             route.provides(cortexkit_role_compaction::COMPACTION_NOTES_TOKENS_PROVIDES),
-            route.provides(cortexkit_role_compaction::COMPACTION_RENDER_FAILED_PROVIDES)
+            self.setup_declaration(
+                facts,
+                route,
+                role::COMPACTION_RENDER_FAILED_PROVIDES,
+                !refresh_media
+            ),
         );
         if outcome == SetupOutcome::Away {
             self.away.waits(session_ref, &facts.provider);
         } else {
             self.away.answered(session_ref, &facts.provider);
         }
-        let entry_speaks_for = declared.unwrap_or_else(|error| {
-            tracing::info!(target: "runner", session_ref, provider = %facts.provider, %error,
-                "the catalog couldn't say whether the compaction provider takes entry attribution; its entries go without it until the next Setup");
-            false
-        });
         let _guard = self.lock(session_ref).lock_owned().await;
         let mut stored = self.load(session_ref)?;
-        stored.setup.entry_speaks_for = entry_speaks_for;
+        stored.setup.entry_speaks_for = declared == Some(true);
         self.host_parts
             .lock()
             .expect("host parts")
@@ -1122,15 +1158,12 @@ impl Compaction {
                 "the catalog couldn't say whether the provider takes separate note counts; they stay in the system count until the next Setup");
             false
         });
-        stored.setup.render_failed = render_failed_declared.unwrap_or_else(|error| {
-            tracing::info!(target: "runner", session_ref, provider = %facts.provider, %error,
-                "the catalog couldn't say whether the provider takes render_failed reports; none is sent until the next Setup");
-            false
-        });
+        stored.setup.render_failed = render_failed_declared == Some(true);
         match &outcome {
             SetupOutcome::Ready => {
                 stored.setup.ready = true;
-                stored.setup.media_route = media_declared.then(|| facts.serving_route());
+                stored.setup.media_route =
+                    (media_declared == Some(true)).then(|| facts.serving_route());
                 stored.setup.failed_at_ms = None;
                 stored.outbox.set_up(named);
                 self.setups
@@ -1158,11 +1191,152 @@ impl Compaction {
             }
         }
         self.save(session_ref, &mut stored)?;
+        let mut unknown = self.unknown_declarations.lock().unwrap();
+        let pending = UnknownDeclarations {
+            media: media_declared.is_none(),
+            attribution: declared.is_none(),
+            render_failed: render_failed_declared.is_none(),
+            ..Default::default()
+        };
+        if outcome == SetupOutcome::Ready
+            && (pending.media || pending.attribution || pending.render_failed)
+        {
+            unknown.insert(session_ref.to_owned(), pending);
+        } else {
+            unknown.remove(session_ref);
+        }
         if let Some(token) = omission_setup {
             self.omitted
                 .complete(session_ref, token, outcome == SetupOutcome::Ready);
         }
         Ok(outcome)
+    }
+
+    /// An unanswered catalog probe is shared by sessions of this provider. Reserve the
+    /// retry before reading so concurrent triggers (or a cancelled read) cannot stampede it.
+    async fn setup_declaration(
+        &self,
+        facts: &Facts,
+        route: &dyn Route,
+        capability: &'static str,
+        new_setup: bool,
+    ) -> Option<bool> {
+        let probe = self
+            .declaration_probes
+            .lock()
+            .unwrap()
+            .entry((facts.provider.clone(), capability))
+            .or_default()
+            .clone();
+        let mut last = probe.lock().await;
+        if let Some((at, answer)) = *last {
+            if answer.is_some() && !new_setup
+                || answer.is_none() && at.elapsed() < std::time::Duration::from_secs(60)
+            {
+                return answer;
+            }
+        }
+        *last = Some((tokio::time::Instant::now(), None));
+        match route.provides(capability).await {
+            Ok(answer) => {
+                *last = Some((tokio::time::Instant::now(), Some(answer)));
+                Some(answer)
+            }
+            Err(error) => {
+                tracing::debug!(target: "compaction", provider = %facts.provider, capability, %error,
+                    "the catalog couldn't be read; the capability is still unknown");
+                None
+            }
+        }
+    }
+
+    async fn refresh_declarations(
+        &self,
+        session_ref: &str,
+        facts: &Facts,
+        route: &dyn Route,
+        entries: &[Entry],
+        now_ms: u64,
+        needs_media: bool,
+    ) -> Result<Option<SetupOutcome>, String> {
+        use cortexkit_role_compaction as role;
+        let pending = self
+            .unknown_declarations
+            .lock()
+            .unwrap()
+            .get(session_ref)
+            .cloned();
+        let Some(mut pending) = pending else {
+            return Ok(None);
+        };
+        let Ok(_refreshing) = pending.refreshing.clone().try_lock_owned() else {
+            return Ok(None);
+        };
+        let generation = {
+            let _guard = self.lock(session_ref).lock_owned().await;
+            if !self.load(session_ref)?.setup.ready {
+                return Ok(None);
+            }
+            self.setup_generation(session_ref)
+        };
+        let read = |needed, capability| async move {
+            if needed {
+                self.setup_declaration(facts, route, capability, false)
+                    .await
+            } else {
+                None
+            }
+        };
+        let (media, attribution, render_failed) = tokio::join!(
+            read(
+                pending.media && needs_media,
+                role::COMPACTION_MEDIA_LIMITS_PROVIDES
+            ),
+            read(
+                pending.attribution,
+                role::COMPACTION_ENTRY_SPEAKS_FOR_PROVIDES
+            ),
+            read(
+                pending.render_failed,
+                role::COMPACTION_RENDER_FAILED_PROVIDES
+            ),
+        );
+        if media.is_none() && attribution.is_none() && render_failed.is_none() {
+            return Ok(None);
+        }
+        let guard = self.lock(session_ref).lock_owned().await;
+        let mut stored = self.load(session_ref)?;
+        if !stored.setup.ready || self.setup_generation(session_ref) != generation {
+            return Ok(None);
+        }
+        if media == Some(true) {
+            // Media limits belong in Setup as well as ride/notice conditions. A provider
+            // that was set up without them needs the new Setup before those statements.
+            drop(guard);
+            return self
+                .setup_with_media(session_ref, facts, route, entries, now_ms, true)
+                .await
+                .map(Some);
+        }
+        if media == Some(false) {
+            pending.media = false;
+        }
+        if let Some(declared) = attribution {
+            stored.setup.entry_speaks_for = declared;
+            pending.attribution = false;
+        }
+        if let Some(declared) = render_failed {
+            stored.setup.render_failed = declared;
+            pending.render_failed = false;
+        }
+        self.save(session_ref, &mut stored)?;
+        let mut unknown = self.unknown_declarations.lock().unwrap();
+        if pending.media || pending.attribution || pending.render_failed {
+            unknown.insert(session_ref.to_owned(), pending);
+        } else {
+            unknown.remove(session_ref);
+        }
+        Ok(None)
     }
 
     /// The host compaction marker for the applied view's cut. `markers` are the ids
@@ -1630,13 +1804,20 @@ impl Compaction {
         .await
     }
 
-    pub(crate) fn media_ride_ready(
+    pub(crate) fn may_ride_for_media(
         &self,
         session_ref: &str,
         facts: &Facts,
     ) -> Result<bool, String> {
         let setup = self.read(session_ref)?.setup;
-        Ok(setup.ready && facts.media_for(&setup))
+        Ok(setup.ready
+            && (facts.media_for(&setup)
+                || self
+                    .unknown_declarations
+                    .lock()
+                    .unwrap()
+                    .get(session_ref)
+                    .is_some_and(|pending| pending.media)))
     }
 
     /// Apply the view the provider handed over last, without a model request: for a chat
@@ -1779,6 +1960,10 @@ impl Compaction {
         request_tokens: Option<u64>,
         media: Option<(Vec<cortexkit_role_compaction::media::MediaOver>, u64)>,
     ) -> Result<Option<provider::RideOutcome>, String> {
+        if media.is_some() {
+            self.refresh_declarations(session_ref, facts, route, entries, crate::now().0, true)
+                .await?;
+        }
         // The provider may read the session's history to answer.
         self.provider_reads(session_ref);
         // Read in one locked section with the ride's stamp, as a step's ride reads them.
@@ -1954,7 +2139,7 @@ impl Compaction {
     /// but a session already set up keeps its Setup until it loses its provider, and a
     /// provider starts declaring with a new build, not a new Setup. Note counts are a
     /// notice member only, never part of an entry, so the provider gets them from its
-    /// next notice on. (Entry attribution changes entry bytes, so it stays fixed at Setup.)
+    /// next notice on.
     /// `None` when the catalog can't say now; the caller then keeps the Setup's answer.
     async fn notes_declared(&self, provider: &str, route: &dyn Route) -> Option<bool> {
         let declared = self
@@ -2129,6 +2314,8 @@ impl Compaction {
         route: &dyn Route,
         entries: &[Entry],
     ) -> Result<After, String> {
+        self.refresh_declarations(session_ref, facts, route, entries, crate::now().0, true)
+            .await?;
         let notes_declared = self.notes_declared(&facts.provider, route).await;
         let notice = {
             let _guard = self.lock(session_ref).lock_owned().await;
@@ -2303,6 +2490,16 @@ impl Compaction {
         notes: &(dyn Fn(&HostPlan) -> super::plan::NoteSize + Sync),
         recover_away: bool,
     ) -> Result<StepPlan, String> {
+        let refreshed = self
+            .refresh_declarations(
+                session_ref,
+                facts,
+                route,
+                entries,
+                before.now_ms,
+                facts.media.is_some(),
+            )
+            .await?;
         let rules = facts.rules();
         // A pending view that still fits applies first: the request renders from it, so
         // whether the request fits is judged under it.
@@ -2397,7 +2594,9 @@ impl Compaction {
             )
         };
         // A failed Setup is called again at the next step, never twice in one.
-        let setup = if !ready && failed_at.is_none_or(|at| at < before.now_ms) {
+        let setup = if refreshed.is_some() {
+            refreshed
+        } else if !ready && failed_at.is_none_or(|at| at < before.now_ms) {
             Some(
                 self.setup(session_ref, facts, route, entries, before.now_ms)
                     .await?,
@@ -2570,11 +2769,11 @@ impl Compaction {
         // This request rode on the kept length refusal: no later request rides on it
         // again, whatever the ride brought (one retry; a provider that answered `nothing`
         // twice has judged the request, and its next length refusal is the next signal).
-        // A ride that never reached the provider (its route wasn't opened) leaves it owed.
+        // A ride that never went out leaves it owed.
         if refused.is_some()
             && ridden
                 .as_ref()
-                .is_some_and(|(outcome, _)| outcome.absence.is_none())
+                .is_some_and(|(outcome, _)| outcome.dispatched)
         {
             if let Some(kept) = stored.setup.length_refusal.as_mut() {
                 kept.ride_owed = false;

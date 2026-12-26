@@ -48,12 +48,20 @@ async fn spend_reask_losing_choices_only_finish_and_release_unheld_resources() {
     f.observe(&session).await;
     *fake.answer.lock().unwrap() = Err(json!({"code":"spend_limit_reached", "detail":{"limit":{
         "scope":"overall", "period":"month", "limit_nanos":80_000,
-        "spent_nanos":80_000, "resets_at_ms":2_000_000
+        "spent_nanos":80_000, "held_nanos":30_000, "resets_at_ms":2_000_000,
+        "later_member":1
     }}}));
     let refused = f.runner.route_account_reply(&session, &json!({"op":"account_for",
         "provider":"anthropic","model":"opus","request_id":"first-denied","step":"main","refusals":true})).await;
     assert_eq!(refused["refused"]["routing_code"], "spend_limit");
     let run = f.runner.admitted_run(&session).unwrap().unwrap();
+    // The person is told how much of the limit is only held for runs that are under way.
+    let status = f.call(&owner, "run.status", json!({"run_id": run.run_id}));
+    let status = status.await.unwrap();
+    assert_eq!(
+        status["spend_limit"]["limit"]["held_nanos"], 30_000,
+        "{status}"
+    );
     let restart = run.restart.as_ref().unwrap();
     let id = &restart.reask.as_ref().unwrap().id;
     let original = restart.spend_pause().unwrap().owned();
