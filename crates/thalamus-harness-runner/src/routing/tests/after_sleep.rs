@@ -61,3 +61,50 @@ async fn a_usage_limit_after_a_sleep_reaches_routing() {
         assert_eq!(limits, 1, "gateway={gateway}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_capacity_wait_asks_again_within_a_minute_of_waking() {
+    use std::{
+        cell::Cell,
+        future::{pending, ready},
+    };
+    let (start, reset) = (10_000, 10_000 + 5 * 3_600_000);
+    let relay = Relay::new(Fake::new());
+    let clock = Cell::new(start);
+    let asked = Cell::new(0);
+    let mut wait = std::pin::pin!(relay.wait_for_capacity(
+        "s",
+        "r",
+        || {
+            asked.set(asked.get() + 1);
+            let mut answer = Selection::of(Admission::Refused("no_route".into()));
+            if asked.get() == 1 {
+                answer.refused = Some("no_route".into());
+                answer.capacity = Some(CapacityRefusal::Full(CapacityPause {
+                    since_ms: start,
+                    resets_at_ms: reset,
+                }));
+            }
+            ready(answer)
+        },
+        pending(),
+        || true,
+        || false,
+        || clock.get(),
+    ));
+    assert!(futures_util::poll!(&mut wait).is_pending());
+
+    clock.set(start + 60_000);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    assert_eq!(asked.get(), 1, "the reset isn't due yet");
+
+    // The computer sleeps past the reset.
+    clock.set(reset);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let answer = tokio::time::timeout(Duration::ZERO, wait)
+        .await
+        .expect("the wait is over");
+    assert!(answer.waited);
+    assert_eq!(asked.get(), 2);
+}

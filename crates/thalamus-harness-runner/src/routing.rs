@@ -63,6 +63,10 @@ const NOT_READY: &str = "routing_not_ready";
 pub(crate) const SELECTION_RETRY_FIRST_MS: u64 = 1_000;
 const SELECTION_RETRY_MAX_MS: u64 = 30_000;
 
+/// The longest single sleep towards a time by the wall clock. A sleep stands still while the
+/// computer sleeps, so a long wait goes in pieces and looks at the clock after each.
+pub(crate) const WALL_CLOCK_LOOK_MS: u64 = 60_000;
+
 /// How much sooner than the auth plugin's own deadline the relay stops waiting for
 /// routing, so its answer (a refusal to wait on) reaches the plugin before the plugin
 /// gives up on the ask and reads it as no answer.
@@ -1644,12 +1648,17 @@ impl Relay {
                 return selection;
             };
             paused = true;
-            let sleep = tokio::time::sleep(Duration::from_millis(delay));
-            tokio::select! {
-                biased;
-                _ = &mut abort => return ended(paused),
-                _ = &mut stopped => return ended(paused),
-                _ = sleep => {}
+            let due = now().saturating_add(delay);
+            let mut left = delay;
+            while left > 0 {
+                let piece = left.min(WALL_CLOCK_LOOK_MS);
+                tokio::select! {
+                    biased;
+                    _ = &mut abort => return ended(paused),
+                    _ = &mut stopped => return ended(paused),
+                    _ = tokio::time::sleep(Duration::from_millis(piece)) => {}
+                }
+                left = if now() >= due { 0 } else { left - piece };
             }
         }
     }
