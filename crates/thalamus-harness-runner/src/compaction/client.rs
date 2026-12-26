@@ -173,15 +173,16 @@ fn failure(provider: &str, error: subc_client_rs::CallError, code: Option<&str>)
         let handled = code == Some(body.code.as_str());
         if handled || body.code == "invalid_params" {
             if !handled {
-                tracing::warn!(target: "compaction", reason = "provider_refused", %provider, code = %body.code, refusal_message = %body.message, "compaction provider refused the request");
+                tracing::warn!(target: "compaction", reason = "provider_refused", %provider, code = %body.code, refusal_message = %body.message, "a module refused the request");
             }
             return refused(body);
         }
     }
+    // The model catalog and the billing reader are asked over these routes, too.
     if provider == "astrocyte" {
         tracing::info!(target: "runner", reason = "provider_call_failed", %provider, %error, "billing watermark provider call failed");
     } else {
-        tracing::warn!(target: "compaction", reason = "provider_call_failed", %provider, %error, "compaction provider call failed");
+        tracing::warn!(target: "compaction", reason = "provider_call_failed", %provider, %error, "a call to a module failed");
     }
     Error::Unavailable
 }
