@@ -431,7 +431,8 @@ impl Runner {
             .ledger
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .late_entries(&record.provider, &record.call_key)?
+            .late_entries(&record.provider, &record.call_key)
+            .map_err(crate::Error::from)?
             .iter()
             .filter_map(|entry| serde_json::from_str(entry).ok())
             .collect();
