@@ -1,0 +1,33 @@
+name: Lint on Windows
+# Not for main.
+on:
+  push:
+    branches: ['winlint-*']
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_TERM_COLOR: never
+  RUST_MIN_STACK: '16777216'
+concurrency:
+  group: winlint-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  lint:
+    name: Lint on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: { os: [windows-2025] }
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy, rustfmt" }
+      - run: cargo clippy --locked --workspace --keep-going -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: cargo clippy --locked --workspace --all-targets --features thalamus-harness-module/test-support --keep-going -- -D warnings -A dead_code

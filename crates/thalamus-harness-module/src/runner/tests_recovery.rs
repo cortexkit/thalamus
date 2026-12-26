@@ -671,10 +671,10 @@ async fn finish_after_restart(f: &mut Fixture, session: &str, run_id: &Value) {
     assert_eq!(ended[0]["state"], "completed", "{ended:?}");
 }
 
-/// A stop that keeps every host but Claude Code leaves a run on another harness active.
-/// When the stop is for the run's own harness, that run pauses for restart instead.
+/// A stop that keeps the held hosts leaves a run active while its host goes on. When the
+/// host stops with the module all the same, that run pauses for restart instead.
 #[tokio::test]
-async fn a_harness_seal_pauses_only_that_harness_runs() {
+async fn a_restart_that_keeps_hosts_seals_only_the_runs_of_hosts_that_end() {
     let mut f = fixture();
     let sent = f
         .call(&owner(), "session.send", send("hello", "a"))
@@ -689,20 +689,17 @@ async fn a_harness_seal_pauses_only_that_harness_runs() {
         .await
         .unwrap();
     assert_eq!(active["state"], "active", "{active}");
-    f.runner
-        .shutdown_harness(crate::runner::host::CLAUDE_CODE)
-        .await
-        .unwrap();
+    f.runner.shutdown_ending_hosts().await.unwrap();
     assert_eq!(
         f.call(&owner(), "run.status", params.clone())
             .await
             .unwrap(),
         active
     );
-    f.runner
-        .shutdown_harness(crate::runner::host::OPENCODE2)
-        .await
-        .unwrap();
+    f.host
+        .ends_with_module
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    f.runner.shutdown_ending_hosts().await.unwrap();
     let paused = f.call(&owner(), "run.status", params).await.unwrap();
     assert_eq!(paused["state"], "paused", "{paused}");
     assert_eq!(paused["awaits"]["party"], "runner", "{paused}");
@@ -711,10 +708,10 @@ async fn a_harness_seal_pauses_only_that_harness_runs() {
 }
 
 /// The stop a live module makes, by row. Keeping the hosts seals no held session's run
-/// and stops no held host: only Claude Code is stopped, and the held hosts are let go to
-/// their holders for the next instance. A terminal stop closes the Pi heads first, while
-/// the run is still active, then seals it, and stops the held hosts and Claude Code only
-/// once it is sealed; it lets nothing go.
+/// and stops no held host: only Claude Code and Antigravity are stopped, and the held hosts
+/// are let go to their holders for the next instance. A terminal stop closes the Pi heads
+/// first, while the run is still active, then seals it, and stops every host only once it is
+/// sealed; it lets nothing go.
 #[tokio::test]
 async fn a_stop_keeps_held_runs_or_seals_them_before_any_host_stops() {
     use crate::drain::Row;
@@ -748,11 +745,16 @@ async fn a_stop_keeps_held_runs_or_seals_them_before_any_host_stops() {
         async { step("stop_held") },
         async { step("release_held") },
         async { step("stop_claude_code") },
+        async { step("stop_antigravity") },
     )
     .await;
     assert_eq!(
         *steps.lock().unwrap(),
-        ["stop_claude_code:active", "release_held:active"]
+        [
+            "stop_claude_code:active",
+            "stop_antigravity:active",
+            "release_held:active"
+        ]
     );
     assert_eq!(state(), "active");
     steps.lock().unwrap().clear();
@@ -763,6 +765,7 @@ async fn a_stop_keeps_held_runs_or_seals_them_before_any_host_stops() {
         async { step("stop_held") },
         async { step("release_held") },
         async { step("stop_claude_code") },
+        async { step("stop_antigravity") },
     )
     .await;
     assert_eq!(
@@ -770,7 +773,8 @@ async fn a_stop_keeps_held_runs_or_seals_them_before_any_host_stops() {
         [
             "close_pi:active",
             "stop_held:paused",
-            "stop_claude_code:paused"
+            "stop_claude_code:paused",
+            "stop_antigravity:paused"
         ]
     );
     finish_after_restart(&mut f, &key, &sent["run_id"]).await;
@@ -786,6 +790,7 @@ async fn a_pending_claude_stop_does_not_delay_releasing_held_hosts() {
         async { panic!("a carry restart stopped its held hosts") },
         async { released.send(()).unwrap() },
         std::future::pending(),
+        async {},
     );
     tokio::pin!(stop);
     assert!(futures_util::poll!(stop.as_mut()).is_pending());
@@ -793,6 +798,99 @@ async fn a_pending_claude_stop_does_not_delay_releasing_held_hosts() {
         matches!(observed.try_recv(), Ok(())),
         "held hosts must be released while the Claude stop is still pending"
     );
+}
+
+/// A restart that keeps the held hosts still ends Antigravity's agent. Its run is recorded
+/// as cut before the agent is asked to stop, and neither waits for the `claude` processes,
+/// whose stop can take most of the module's time.
+#[tokio::test]
+async fn a_pending_claude_stop_does_not_delay_antigravitys_cut_or_its_stop() {
+    let f = crate::runner::stand_in::fixture_for(host::ANTIGRAVITY);
+    f.host
+        .ends_with_module
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut chat = owner();
+    chat.identity = subc_protocol::BindIdentity::new(host::ANTIGRAVITY, "s1");
+    chat.set_folder("/tmp/project");
+    let key = chat.session_ref().unwrap();
+    let sent = f
+        .call(&chat, "session.send", send("hello", "a"))
+        .await
+        .unwrap();
+    f.handover_finished(&key).await;
+    f.observe(&key).await;
+    let (stopping, stop_started) = tokio::sync::oneshot::channel();
+    let stop = crate::wire::stop_for(
+        crate::drain::Row::KeepHosts,
+        Some(&f.runner),
+        || panic!("a carry restart closed Pi"),
+        async { panic!("a carry restart stopped its held hosts") },
+        async {},
+        std::future::pending(),
+        async {
+            let runs: Vec<RunRecord> = f.runner.store.read(&key, |tx| tx.runs()).unwrap();
+            let run = runs
+                .into_iter()
+                .find(|run| run.run_id == sent["run_id"])
+                .unwrap();
+            stopping.send(run.restart_wait().is_some()).unwrap();
+        },
+    );
+    tokio::pin!(stop);
+    let cut = tokio::select! {
+        () = &mut stop => panic!("the pending Claude stop completed"),
+        cut = stop_started => cut.unwrap(),
+        () = tokio::time::sleep(std::time::Duration::from_secs(10)) =>
+            panic!("the pending Claude stop kept the agent from being asked to stop"),
+    };
+    assert!(
+        cut,
+        "the agent was stopped before its run was recorded as cut"
+    );
+}
+
+/// Every active run is recorded as cut before the stop ends any idle session's process:
+/// that process may take as long to go as the seal has.
+#[tokio::test]
+async fn a_slow_idle_process_does_not_keep_a_later_run_from_being_sealed() {
+    let f = fixture();
+    // The seal takes the sessions in the order of their references.
+    let mut chats = ["s1", "s2"].map(|name| {
+        let mut chat = owner();
+        chat.identity.session = name.into();
+        (chat.session_ref().unwrap(), chat)
+    });
+    chats.sort_by(|a, b| a.0.cmp(&b.0));
+    let [(idle, idle_chat), (busy, busy_chat)] = chats;
+    f.call(&idle_chat, "session.send", send("hello", "a"))
+        .await
+        .unwrap();
+    f.handover_finished(&idle).await;
+    f.host.answer(&f.host.only(), "done");
+    f.observe(&idle).await;
+    let sent = f
+        .call(&busy_chat, "session.send", send("hello", "b"))
+        .await
+        .unwrap();
+    f.handover_finished(&busy).await;
+    f.observe(&busy).await;
+    let (reached, stopping) = tokio::sync::oneshot::channel();
+    let (resume, paused) = tokio::sync::oneshot::channel();
+    *f.host.pause_next_stop.lock().unwrap() = Some((reached, paused));
+    let seal = f.runner.shutdown();
+    tokio::pin!(seal);
+    tokio::select! {
+        ended = &mut seal => panic!("no idle process was asked to stop: {ended:?}"),
+        reached = stopping => reached.unwrap(),
+    }
+    let runs: Vec<RunRecord> = f.runner.store.read(&busy, |tx| tx.runs()).unwrap();
+    let run = runs
+        .iter()
+        .find(|run| run.run_id == sent["run_id"])
+        .unwrap();
+    assert!(run.restart_wait().is_some(), "{run:?}");
+    resume.send(()).unwrap();
+    seal.await.unwrap();
 }
 
 #[tokio::test]
@@ -826,6 +924,7 @@ async fn a_pending_pi_stop_does_not_keep_the_server_from_stopping_after_sealing(
             started.send(()).unwrap();
         }),
         async { panic!("a terminal stop released its hosts") },
+        async {},
         async {},
     );
     tokio::pin!(stopped);
@@ -872,13 +971,19 @@ async fn a_seal_past_its_budget_still_stops_the_hosts_within_the_stop_bound() {
             async { step("stop_held") },
             async { step("release_held") },
             async { step("stop_claude_code") },
+            async { step("stop_antigravity") },
         ),
     )
     .await;
     assert!(stopped.is_ok(), "the stop didn't end within its bound");
     assert_eq!(
         *steps.lock().unwrap(),
-        ["close_pi", "stop_held", "stop_claude_code"]
+        [
+            "close_pi",
+            "stop_held",
+            "stop_claude_code",
+            "stop_antigravity"
+        ]
     );
     assert_eq!(
         state(),

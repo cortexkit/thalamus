@@ -340,7 +340,7 @@ async fn file_move_refuses_mismatched_and_unproven_pairs() {
             // module would launch instead.
             let required = match (kind, receiver == old) {
                 (crate::agent_data::receive::Kind::ClaudeCode, true) => "2.1.358",
-                (crate::agent_data::receive::Kind::Pi, true) => "1.11.0",
+                (crate::agent_data::receive::Kind::Pi, true) => "1.12.0",
                 _ => pin,
             };
             assert_eq!(
@@ -354,7 +354,7 @@ async fn file_move_refuses_mismatched_and_unproven_pairs() {
 
 #[tokio::test]
 async fn file_move_activates_a_pi_cut_on_a_matching_pi_host() {
-    for version in ["1.8.0", "1.9.0", "1.9.1", "1.10.0", "1.11.0"] {
+    for version in ["1.8.0", "1.9.0", "1.9.1", "1.10.0", "1.11.0", "1.12.0"] {
         let rig = FileCut::new(
             crate::agent_data::receive::Kind::Pi,
             version,
@@ -381,6 +381,8 @@ async fn file_move_rejects_a_pi_cut_against_a_different_pi_receiver_format() {
         ("1.10.0", "1.9.1"),
         ("1.10.0", "1.11.0"),
         ("1.11.0", "1.10.0"),
+        ("1.11.0", "1.12.0"),
+        ("1.12.0", "1.11.0"),
     ] {
         let rig = FileCut::new(
             crate::agent_data::receive::Kind::Pi,

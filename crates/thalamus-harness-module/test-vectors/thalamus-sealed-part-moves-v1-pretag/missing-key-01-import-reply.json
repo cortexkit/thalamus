@@ -1,0 +1,8 @@
+{
+  "code": "unavailable",
+  "detail": {
+    "key_id": 1,
+    "reason": "deployment_key_missing"
+  },
+  "message": "This computer doesn't have storage key 1, which the chat's older messages are locked with."
+}

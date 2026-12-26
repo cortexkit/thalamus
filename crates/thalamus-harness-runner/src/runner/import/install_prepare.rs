@@ -8,9 +8,9 @@
 //! cleanup of expired preparations, holds that source's [`Gate`].
 
 use super::{
-    blocking, busy, clean, cleanup, exactly_one, internal, key_reply, opencode1, opencode2,
-    preflight, prepare, running, store_reply, stored_reply, Claim, Destination, Digests, Gate,
-    Prepared, Reply,
+    blocking, busy, clean, cleanup, deleted, exactly_one, internal, key_reply, opencode1,
+    opencode2, preflight, prepare, running, store_reply, stored_reply, Claim, Destination, Digests,
+    Gate, Prepared, Reply,
 };
 use crate::{
     runner::{
@@ -697,10 +697,10 @@ pub(in crate::runner::import) async fn discard(runner: &Runner, id: &str) -> Rep
 
 impl Runner {
     /// One bounded cleanup pass: end the preparations that expired or were abandoned,
-    /// remove the staging of ended or released preparations, and retry removal of
-    /// committed direct-install staging. Each queue is limited to [`CLEANUP_BATCH`]
-    /// per pass; a source whose gate is held is skipped. Returns how many staging
-    /// folders were cleaned.
+    /// remove the staging of ended or released preparations, retry removal of committed
+    /// direct-install staging, and remove what deleted chats' imports left. Each staging
+    /// queue is limited to [`CLEANUP_BATCH`] per pass; a source whose gate is held is
+    /// skipped. Returns how many staging folders were cleaned.
     pub async fn clean_import_preparations(&self) -> usize {
         let Some(root) = self.harness_move_root.get() else {
             return 0;
@@ -731,6 +731,7 @@ impl Runner {
                 cleaned += removed;
             }
         }
+        deleted::sweep(self).await;
         cleaned + cleanup::sweep(self, root, now).await
     }
 

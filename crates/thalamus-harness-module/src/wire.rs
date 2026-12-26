@@ -304,13 +304,18 @@ pub(crate) fn manifest_with_harnesses(
             },
         }))
         .role_declarations(routing_declarations(harnesses))
+        .provider_declarations(Some(vault_declaration()))
         .events(Some(
             crate::session_events::EVENT_NAMES
                 .iter()
                 .zip(crate::session_events::EVENT_SUMMARIES)
                 .map(|(name, summary)| {
+                    let mut headers = vec!["session_ref".into(), "agent".into()];
+                    if crate::session_events::TURN_EVENTS.contains(name) {
+                        headers.push(crate::session_events::RUN_HEADER.into());
+                    }
                     EventDeclaration::new(*name, 1)
-                        .with_headers(vec!["session_ref".into(), "agent".into()])
+                        .with_headers(headers)
                         .with_summary(Some(summary.into()))
                 })
                 .collect(),
@@ -329,6 +334,20 @@ pub(crate) fn manifest_with_harnesses(
         .module_name(Some(MODULE_NAME.to_owned()))
         .expect("the module's own name is valid plain text")
         .build()
+}
+
+/// What this module reads from the Credential Vault: people's model logins, company gateways,
+/// and the key of the encrypted chat files, which it shares with Model Runner. The vault takes
+/// the declaration from a module that the daemon marks as CortexKit's own. Without it the module
+/// would depend on rows that Setup writes, and a person can remove those on the Permissions page.
+fn vault_declaration() -> subc_protocol::provider_declarations::ProviderDeclarations {
+    let grants = ["llm-provider", "llm-gateway", "llm-runner"]
+        .map(|category| serde_json::json!({"category": category, "operation": "read"}));
+    let entry = [
+        ("v".to_owned(), 1.into()),
+        ("grants".to_owned(), grants.to_vec().into()),
+    ];
+    [("claustrum".to_owned(), entry.into_iter().collect())].into()
 }
 
 /// The module's name as people see it in the CortexKit apps and `ck`: what it does, since
@@ -619,6 +638,23 @@ impl ModuleStorage {
         // root used to find the module's private files, once for this start.
         let root = module_data_root(&descriptor)?;
         Ok(Self { descriptor, root })
+    }
+
+    /// The CortexKit data folder, which holds each module's own folder. Taken from the path
+    /// that the daemon gave, because this module's folder can be a link to another place.
+    fn data_folder(&self) -> Option<PathBuf> {
+        let cortexkit_store_types::StorageBackend::Sqlite { path } = &self.descriptor.backend
+        else {
+            return None;
+        };
+        // Models and other programs read paths below this folder, so they get the spelling
+        // that every Windows program understands, with one kind of separator.
+        #[cfg(windows)]
+        let path = crate::claude_code::process::ordinary_windows_path(path);
+        #[cfg(windows)]
+        let path: &str = &path;
+        let folder = Path::new(path).parent()?.parent()?;
+        Some(folder.components().collect())
     }
 }
 
@@ -983,6 +1019,7 @@ async fn start_pi(
         Arc::new(crate::pi_head::core_plan::CorePlanSource::new(
             connection_file_path.to_path_buf(),
             nonce,
+            runner.daemon_upgrade.clone(),
         )),
         Arc::new(crate::pi_head::open::HealthLiveness(health.clone())),
     );
@@ -1698,6 +1735,9 @@ async fn run_inner(
             hold.over();
             runner.set_carry_containment(carry_containment);
             runner.wait_for_steady_clock();
+            if let Some(folder) = storage.data_folder() {
+                runner.save_outputs_below(folder);
+            }
             if config.closed_history.enabled {
                 let keys = crate::archive_key::ArchiveKeys::new(resolver.clone());
                 let files = crate::runner::closed::files::ClosedFiles::new(&root, Arc::new(keys));
@@ -2167,10 +2207,9 @@ async fn run_inner(
             if let Some(claude_code) = &claude_code {
                 claude_code.host.shutdown().await;
             }
+        },
+        async {
             if let Some(antigravity) = &antigravity {
-                if let Some(runner) = &runner {
-                    let _ = runner.shutdown_harness(crate::antigravity::HARNESS).await;
-                }
                 antigravity.host.shutdown().await;
             }
         },
@@ -2239,8 +2278,9 @@ async fn run_inner(
 /// `close_pi` closes the Pi heads' routes, `stop_held` stops the hosts the daemon can
 /// carry to the next instance (the hosted Pi heads and the OpenCode 2 server),
 /// `release_held` lets those hosts go to their holders for the next instance to adopt,
-/// and `stop_claude_code` stops every `claude`. Only one of `stop_held` and
-/// `release_held` runs.
+/// `stop_claude_code` stops every `claude`, and `stop_antigravity` stops Antigravity's
+/// agent. Only one of `stop_held` and `release_held` runs. This seals the runs that the
+/// row ends, once and before any of the stops starts, so none of them seals anything.
 pub(crate) async fn stop_for(
     row: crate::drain::Row,
     runner: Option<&crate::runner::Runner>,
@@ -2248,20 +2288,21 @@ pub(crate) async fn stop_for(
     stop_held: impl std::future::Future<Output = ()>,
     release_held: impl std::future::Future<Output = ()>,
     stop_claude_code: impl std::future::Future<Output = ()>,
+    stop_antigravity: impl std::future::Future<Output = ()>,
 ) {
     match row {
         // The daemon keeps this module's containment for the next instance, so the module
         // neither seals the held hosts' runs nor stops those hosts: it lets each go to its
-        // holder, which keeps it running for the next instance. Claude Code never survives
-        // a restart: its sessions' active runs are sealed, and only then is each `claude`
-        // stopped.
+        // holder, which keeps it running for the next instance. Claude Code and Antigravity
+        // never survive a restart: their sessions' active runs are sealed, and only then are
+        // their programs stopped, together, so that neither waits for the other.
         crate::drain::Row::KeepHosts => {
             if let Some(runner) = runner {
-                if let Err(error) = runner.shutdown_harness(crate::claude_code::HARNESS).await {
-                    tracing::warn!(%error, "runner shutdown did not close every Claude Code run");
+                if let Err(error) = runner.shutdown_ending_hosts().await {
+                    tracing::warn!(%error, "runner shutdown did not close every run of the hosts this restart stops");
                 }
             }
-            tokio::join!(biased; stop_claude_code, release_held);
+            tokio::join!(biased; stop_claude_code, stop_antigravity, release_held);
         }
         // The Pi heads are closed to new runs and dispatch first, so a head that sends
         // while the runner seals starts nothing. Then every active run is sealed, and only
@@ -2269,7 +2310,7 @@ pub(crate) async fn stop_for(
         crate::drain::Row::StopHosts => {
             close_pi();
             shutdown_with_hosts(runner, async {
-                tokio::join!(biased; stop_held, stop_claude_code);
+                tokio::join!(biased; stop_held, stop_claude_code, stop_antigravity);
             })
             .await;
         }
@@ -2845,7 +2886,10 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         });
                         continue;
                     }
-                    if let Some(event_name) = event_operation(&frame) {
+                    // Each of the module's own operations below reads the body to find its name.
+                    // A session's call is none of them.
+                    let own = !session_call(&frame.body);
+                    if let Some(event_name) = own.then(|| event_operation(&frame)).flatten() {
                         let principal = binding
                             .as_ref()
                             .and_then(|(principal, _, _, _)| principal.as_ref());
@@ -2883,7 +2927,8 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         });
                         continue;
                     }
-                    if frame.body.len() <= MAX_REQUEST_BYTES
+                    if own
+                        && frame.body.len() <= MAX_REQUEST_BYTES
                         && diagnostics_findings::is_request(&frame.body)
                     {
                         let (principal, stamp) = binding
@@ -2920,7 +2965,8 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         continue;
                     }
                     // The operator's restore from agent streams, a management request.
-                    if frame.body.len() <= MAX_REQUEST_BYTES
+                    if own
+                        && frame.body.len() <= MAX_REQUEST_BYTES
                         && crate::agent_streams::is_restore(&frame.body)
                     {
                         let principal = binding
@@ -2973,7 +3019,8 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         });
                         continue;
                     }
-                    if !frame.header.flags.is_binary()
+                    if own
+                        && !frame.header.flags.is_binary()
                         && frame.body.len() <= MAX_REQUEST_BYTES
                         && retention_apply::is_request(&frame.body)
                     {
@@ -3017,7 +3064,8 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         });
                         continue;
                     }
-                    if !frame.header.flags.is_binary()
+                    if own
+                        && !frame.header.flags.is_binary()
                         && frame.body.len() <= MAX_REQUEST_BYTES
                         && pi_repair::is_request(&frame.body)
                     {
@@ -3065,7 +3113,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         });
                         continue;
                     }
-                    if let Some(op) = (!frame.header.flags.is_binary())
+                    if let Some(op) = (own && !frame.header.flags.is_binary())
                         .then(|| chat_import::operation(&frame.body))
                         .flatten()
                         .filter(|op| frame.body.len() <= MAX_REQUEST_BYTES || *op == chat_import::Op::InstallView)
@@ -3112,7 +3160,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         });
                         continue;
                     }
-                    if let Some(operation) = (!frame.header.flags.is_binary())
+                    if let Some(operation) = (own && !frame.header.flags.is_binary())
                         .then(|| crate::runner::harness_move::operation(&frame.body))
                         .flatten()
                         .filter(|op| frame.body.len() <= MAX_REQUEST_BYTES || *op == crate::runner::harness_move::INSTALL_VIEW)
@@ -3177,7 +3225,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                     // The move calls of a deployment that keeps sealed history. Only the runner
                     // knows whether it does; without it the answer is the one for an operation
                     // that this module doesn't know.
-                    if let Some(operation) = (!frame.header.flags.is_binary())
+                    if let Some(operation) = (own && !frame.header.flags.is_binary())
                         .then(|| crate::runner::harness_move::calls::operation(&frame.body))
                         .flatten()
                     {
@@ -3221,7 +3269,8 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         });
                         continue;
                     }
-                    if frame.body.len() <= MAX_REQUEST_BYTES
+                    if own
+                        && frame.body.len() <= MAX_REQUEST_BYTES
                         && crate::scenario_copy::is_copy(&frame.body)
                     {
                         while event_jobs.try_join_next().is_some() {}
@@ -3265,7 +3314,8 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         });
                         continue;
                     }
-                    if let Some(request) = (!frame.header.flags.is_binary()
+                    if let Some(request) = (own
+                        && !frame.header.flags.is_binary()
                         && frame.body.len() <= MAX_REQUEST_BYTES)
                         .then(|| harness_ops::WireRequest::parse(&frame.body))
                         .flatten()
@@ -3761,6 +3811,18 @@ impl Drop for StreamLog {
             reason = self.reason, frames = self.frames, ?wal_seq, ?sub_index,
             "a session.subscribe stream ended");
     }
+}
+
+/// Whether `body` calls an operation of a session, such as `session.send`.
+fn session_call(body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Method<'a> {
+        #[serde(borrow)]
+        method: std::borrow::Cow<'a, str>,
+    }
+    serde_json::from_slice::<Method<'_>>(body).is_ok_and(|body| {
+        body.method.starts_with("session.") && crate::runner::serves(&body.method, None)
+    })
 }
 
 fn event_operation(frame: &Frame) -> Option<&'static str> {
@@ -4709,10 +4771,11 @@ mod runner_wire_tests {
         let task = tokio::spawn(async move {
             serve_with_runner(&mut server, &tx, Arc::new(Health::default()), None, None).await
         });
-        let hosts: [(&str, &[&str]); 3] = [
+        let hosts: [(&str, &[&str]); 4] = [
             ("opencode2", crate::runner::OPS_OPENCODE2),
             (crate::pi_head::HARNESS, crate::runner::OPS_PI),
             ("claude-code", crate::runner::OPS_CLAUDE_CODE),
+            ("antigravity", crate::runner::OPS_ANTIGRAVITY),
         ];
         for (channel, (harness, ops)) in (7u16..).zip(hosts) {
             assert!(!ops.is_empty(), "{harness}");
@@ -4755,6 +4818,33 @@ mod runner_wire_tests {
         }
         drop(client);
         task.await.unwrap().unwrap();
+    }
+
+    /// A call that the frame loop takes for a session's passes over the module's own operations.
+    #[test]
+    fn no_operation_of_the_modules_own_is_taken_for_a_sessions() {
+        let called = |method: &str| {
+            session_call(&serde_json::to_vec(&json!({"method": method, "params": {}})).unwrap())
+        };
+        assert!(called("session.send") && called("session.entries"));
+        for own in [
+            "events_get",
+            diagnostics_findings::OPERATION,
+            crate::agent_streams::RESTORE_OPERATION,
+            retention_apply::OPERATION,
+            pi_repair::OPERATION,
+            chat_import::LIST_SOURCES,
+            crate::runner::harness_move::LIST_PAGE,
+            // The first view after a change of harness (`harness_move::calls`).
+            "session.install_view",
+            crate::scenario_copy::OPERATION,
+            "harness.status",
+        ] {
+            assert!(!called(own), "{own}");
+        }
+        assert!(!session_call(
+            br#"{"method":"session.send","method":"events_get"}"#
+        ));
     }
 
     /// The member names of a RESPONSE body, which must be a JSON object.
