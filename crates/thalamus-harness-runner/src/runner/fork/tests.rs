@@ -951,7 +951,7 @@ async fn a_fork_without_a_known_account_goes_out_on_the_one_routing_names() {
         .write(&reference, |tx| {
             let mut session = tx.session::<SessionRecord>()?.unwrap();
             session.head_selection = Default::default();
-            session.launch.model = Some(OpenModel {
+            session.launch.model = Some(crate::management::OpenModel {
                 provider: "acme".into(),
                 id: "opus".into(),
             });

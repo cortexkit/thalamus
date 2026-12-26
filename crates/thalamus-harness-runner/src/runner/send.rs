@@ -4716,7 +4716,7 @@ impl Runner {
         run_id: &str,
         reason: &str,
         error: cortexkit_role_llm_runner::run::RunError,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), crate::Error> {
         let error = serde_json::to_value(error).expect("run error is JSON");
         let now = self.now();
         let ledger = self.ledger.lock().map_err(|_| "ledger mutex poisoned")?;
