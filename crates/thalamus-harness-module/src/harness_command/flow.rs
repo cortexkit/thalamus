@@ -211,6 +211,9 @@ async fn follow(
             "installing" => progress.show(&row, screen),
             "failed" => return Ok(row),
             "ready" | "needs_update" if row.version != first.version => return Ok(row),
+            // Newer sign-in plugins come with the same version of the program. That copy lies in
+            // a folder of its own.
+            "ready" if row.path != first.path => return Ok(row),
             // Setting up a person's own copy doesn't change its version, and it wasn't ready
             // before.
             "ready" if row.source.as_deref() == Some("person") => return Ok(row),

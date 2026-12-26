@@ -466,6 +466,31 @@ async fn an_install_that_fails_says_why_and_what_to_do() {
     assert!(ended.err.starts_with("The install stopped before"));
 }
 
+/// The signed list named newer sign-in plugins for the OpenCode that CortexKit installed. The
+/// program is the same version, so only the copy's folder tells that the install is done.
+#[tokio::test(start_paused = true)]
+async fn new_sign_in_plugins_for_the_same_opencode_end_the_install() {
+    let row = |state: &str, revision: &str| {
+        json!({"harness": "opencode", "sign_ins": [], "can_install": true, "state": state,
+            "source": "thalamus", "version": "2.6.7", "label": "verified",
+            "path": format!("/data/harnesses/opencode/2.6.7+{revision}/package/bin/opencode"),
+            "update_available": revision == "20261224-1"})
+    };
+    for how in [How::Plain, How::Json] {
+        let mut started = row("installing", "20261224-1");
+        started["received_bytes"] = json!(0);
+        started["total_bytes"] = json!(12_000_000);
+        let new = json!({"result": {"harnesses": [row("ready", "20261225-1")]}});
+        let steps = [Ok(json!({"result": started})), Ok(new)];
+        let updated = ran(Action::Install("opencode"), how, steps, None).await;
+        assert_eq!((updated.code, &*updated.err), (0, ""));
+        assert_eq!(updated.methods(), [INSTALL, STATUS]);
+        if how == How::Plain {
+            assert!(updated.out.ends_with("\nOpenCode 2.6.7 is installed.\n"));
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn ctrl_c_ends_only_the_command() {
     for how in [How::Terminal, How::Plain, How::Json] {
