@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { installRouting } from "../routing.ts";
+import type { RoutingAccessor } from "../routing.ts";
 import { clearChosenTier, rememberChosenTier, tierFrame, tierHandshake, tierHttp } from "../service-tier.ts";
+import type { ModuleCall } from "../wire.ts";
+import { fake } from "./fakes.ts";
 
 const main = { sessionID: "tier-test", kind: "primary", model: { id: "gpt-5.5", providerID: "openai" } } as const;
 const makeRequest = () => new Request("http://localhost/codex/responses", {
@@ -20,6 +24,53 @@ test("OpenCode transport uses the chosen tier on HTTP and WebSocket requests", a
     const frame = { ...main, frame: '{"type":"response.create","input":[]}' } as Parameters<typeof tierFrame>[0];
     tierFrame(frame);
     assert.deepEqual(JSON.parse(frame.frame), { type: "response.create", input: [], service_tier: tier });
+  }
+  clearChosenTier(main.sessionID);
+});
+
+test("an API key's request takes the level as its provider names it", async () => {
+  const sent = async (providerID: string, level: string, headers: Record<string, string> = {}) => {
+    const model = { id: "a-model", providerID };
+    rememberChosenTier(main.sessionID, model.id, level);
+    const request = new Request("http://localhost/v1", { method: "POST", body: '{"model":"a-model"}', headers });
+    const event = { ...main, model, request } as unknown as Parameters<typeof tierHttp>[0];
+    await tierHttp(event);
+    const { request: { headers: out } } = event;
+    return { body: await event.request.json(), hint: out.get("x-codex-routing-hint"), betas: out.get("anthropic-beta"), same: event.request === request };
+  };
+  for (const [level, tier] of [["fast", "priority"], ["ultrafast", "ultrafast"]] as const) {
+    const openai = await sent("openai-platform", level);
+    assert.deepEqual(openai, { body: { model: "a-model", service_tier: tier }, hint: null, betas: null, same: false });
+  }
+  const body = { model: "a-model", speed: "fast" };
+  const beta = "fast-mode-2026-02-01";
+  assert.deepEqual(await sent("anthropic-platform", "fast"), { body, hint: null, betas: beta, same: false });
+  const other = await sent("anthropic-platform", "fast", { "anthropic-beta": "one, two" });
+  assert.equal(other.betas, `one,two,${beta}`);
+  assert.equal((await sent("anthropic-platform", "fast", { "anthropic-beta": beta })).betas, beta);
+  // No request has bytes for these, so they stay as they are.
+  for (const [provider, level] of [["anthropic-platform", "ultrafast"], ["anthropic", "fast"], ["google", "fast"]]) {
+    assert.equal((await sent(provider!, level!)).same, true, `${provider} ${level}`);
+  }
+  clearChosenTier(main.sessionID);
+});
+
+test("the level routing chose with the account reaches the request of each provider that has one", async () => {
+  const choice = { account_id: "acct_1", credential_id: "cred_1" };
+  installRouting(fake<ModuleCall>(async () => ({ choice, service_tier_chosen: "fast" })));
+  const handles = (globalThis as { [key: symbol]: unknown })[Symbol.for("cortexkit.routing")] as RoutingAccessor;
+  for (const [providerID, level] of [
+    ["openai", { service_tier: "priority" }],
+    ["openai-platform", { service_tier: "priority" }],
+    ["anthropic-platform", { speed: "fast" }],
+    ["anthropic", {}],
+  ] as const) {
+    clearChosenTier(main.sessionID);
+    const model = { id: "a-model", providerID };
+    assert.deepEqual(await handles(main.sessionID)!.accountFor({ provider: providerID, modelId: model.id }), choice);
+    const event = { ...main, model, request: new Request("http://localhost/v1", { method: "POST", body: "{}" }) };
+    await tierHttp(event as unknown as Parameters<typeof tierHttp>[0]);
+    assert.deepEqual(await event.request.json(), level, providerID);
   }
   clearChosenTier(main.sessionID);
 });

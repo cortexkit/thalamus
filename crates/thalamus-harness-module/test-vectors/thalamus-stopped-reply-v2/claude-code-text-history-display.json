@@ -1,0 +1,79 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_9feb4aacd76b4f8788402f1628057605",
+  "messages": [
+    {
+      "mid": "20ca8e4c1edfe4f875ad169c5851002eebe37d1187caea794ba546b05d40902b",
+      "ordinal": 1,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "first question",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": "first question"
+      },
+      "written_at": 1798247505550
+    },
+    {
+      "mid": "d43ab0e0b8ec9db790a6459cb2f4bc4ffce02825ca05063162023be60912ced9",
+      "ordinal": 2,
+      "row": {
+        "parts": [],
+        "role": "system",
+        "text": ""
+      },
+      "written_at": 1798247505550
+    },
+    {
+      "mid": "msg_text_1",
+      "ordinal": 3,
+      "row": {
+        "model": "claude-haiku-5-5",
+        "output_refs": {
+          "count": 0,
+          "dialect": "rich-ui/1",
+          "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "mid": "msg_text_1",
+          "set_id": "empty-reply:msg_text_1"
+        },
+        "parts": [
+          {
+            "part": "0",
+            "text": "thinking it over",
+            "type": "reasoning"
+          },
+          {
+            "part": "1",
+            "text": "Before the stop.",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "Before the stop."
+      },
+      "written_at": 1798247505603
+    },
+    {
+      "mid": "8d3f2c546c49034bdf38aab2db2d6f825548f2104fbbca9e48dba7c58def8fb9",
+      "ordinal": 4,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "second question",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": "second question"
+      },
+      "written_at": 1798247505977
+    }
+  ]
+}

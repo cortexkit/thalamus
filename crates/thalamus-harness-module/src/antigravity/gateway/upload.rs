@@ -1,26 +1,16 @@
-//! One request to Google and the wait for the first byte of its answer.
-//!
-//! A long chat is many megabytes, and a model can think for minutes before it says anything.
-//! So the time Google has starts when the request is on its way in full, and the upload itself
-//! only has to go on moving.
+//! One request to Google and the ways it ends without an answer.
 
-use std::convert::Infallible;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
+use hyper::body::Incoming;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::client::legacy::{connect::Connect, Client};
-use tokio::sync::Notify;
 
 use super::Refusal;
-
-/// How much of the request is handed to the connection at a time.
-const PIECE: usize = 64 * 1024;
+use crate::upload::{Ended, Reached};
+pub(super) use crate::upload::{Patience, Progress, Upload};
 
 /// The codes of the four ways a request ends without an answer.
 ///
@@ -38,72 +28,12 @@ pub(super) const SILENT: &str = "NO_ANSWER";
 /// OpenCode 2 is set to give it.
 pub(super) const ANSWER: Duration = Duration::from_secs(660);
 
-#[derive(Clone, Copy)]
-pub(super) struct Patience {
-    pub connect: Duration,
-    /// How long an upload may go without a byte leaving.
-    pub stall: Duration,
-    /// From the end of the upload to the first byte of the answer.
-    pub answer: Duration,
-}
-
-impl Default for Patience {
-    fn default() -> Self {
-        Self {
-            connect: Duration::from_secs(30),
-            stall: Duration::from_secs(60),
-            answer: ANSWER,
-        }
-    }
-}
-
-const CONNECTING: u8 = 0;
-const UPLOADING: u8 = 1;
-const UPLOADED: u8 = 2;
-
-#[derive(Default)]
-struct Progress {
-    at: AtomicU8,
-    moved: Notify,
-}
-
-/// The request's body, which tells how much of it the connection has taken.
-pub(super) struct Upload {
-    left: Bytes,
-    progress: Arc<Progress>,
-}
-
-impl HttpBody for Upload {
-    type Data = Bytes;
-    type Error = Infallible;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        _: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-        if self.left.is_empty() {
-            return Poll::Ready(None);
-        }
-        let length = self.left.len().min(PIECE);
-        let piece = self.left.split_to(length);
-        let at = if self.left.is_empty() {
-            UPLOADED
-        } else {
-            UPLOADING
-        };
-        self.progress.at.store(at, Ordering::Release);
-        self.progress.moved.notify_one();
-        Poll::Ready(Some(Ok(Frame::data(piece))))
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.left.is_empty()
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        SizeHint::with_exact(self.left.len() as u64)
-    }
-}
+pub(super) const PATIENCE: Patience = Patience {
+    connect: Duration::from_secs(30),
+    stall: Duration::from_secs(60),
+    answer: ANSWER,
+    until: None,
+};
 
 /// Send `request` with `body` and wait for the head of its answer. A refusal's code says how
 /// far it came: [`UNREACHABLE`], [`BROKEN`] or [`SILENT`]. Whatever isn't answered in time is
@@ -113,49 +43,31 @@ pub(super) async fn send<C: Connect + Clone + Send + Sync + 'static>(
     request: Request<()>,
     body: Bytes,
     patience: &Patience,
+    progress: &Arc<Progress>,
 ) -> Result<Response<Incoming>, Refusal> {
-    let progress = Arc::new(Progress::default());
-    let request = request.map(|()| Upload {
-        left: body,
-        progress: progress.clone(),
-    });
-    let answer = client.request(request);
-    tokio::pin!(answer);
-    loop {
-        let at = progress.at.load(Ordering::Acquire);
-        let limit = match at {
-            CONNECTING => patience.connect,
-            UPLOADING => patience.stall,
-            _ => patience.answer,
-        };
-        let error = tokio::select! {
-            biased;
-            answer = &mut answer => match answer {
-                Ok(response) => return Ok(response),
-                Err(error) => Some(error),
-            },
-            () = progress.moved.notified() => continue,
-            () = tokio::time::sleep(limit) => None,
-        };
-        if let Some(error) = &error {
-            tracing::warn!(target: "antigravity", %error, "a request to Google got no answer");
-        }
-        return Err(match (progress.at.load(Ordering::Acquire), error) {
-            (CONNECTING, error) => {
-                let fault = error.as_ref().and_then(|error| {
-                    let fault = crate::upstream_tls::connection_fault(error)?;
-                    Some((fault, crate::upstream_tls::proxy_words(error)))
-                });
-                fault.map_or_else(unreachable_host, |(fault, why)| faulty(fault, why))
-            }
-            (UPLOADED, None) => silent(),
-            _ => Refusal::new(
-                StatusCode::BAD_GATEWAY,
-                BROKEN,
-                "The connection to Google broke before it answered.",
-            ),
-        });
+    let sent = crate::upload::send(client, request, body, patience, progress).await;
+    let Ended { reached, error } = match sent {
+        Ok(response) => return Ok(response),
+        Err(ended) => ended,
+    };
+    if let Some(error) = &error {
+        tracing::warn!(target: "antigravity", %error, "a request to Google got no answer");
     }
+    Err(match (reached, error) {
+        (Reached::Nothing, error) => {
+            let fault = error.as_ref().and_then(|error| {
+                let fault = crate::upstream_tls::connection_fault(error)?;
+                Some((fault, crate::upstream_tls::proxy_words(error)))
+            });
+            fault.map_or_else(unreachable_host, |(fault, why)| faulty(fault, why))
+        }
+        (Reached::All, None) => silent(),
+        _ => Refusal::new(
+            StatusCode::BAD_GATEWAY,
+            BROKEN,
+            "The connection to Google broke before it answered.",
+        ),
+    })
 }
 
 pub(super) fn silent() -> Refusal {
@@ -244,6 +156,7 @@ mod tests {
         connect: Duration::from_secs(2),
         stall: Duration::from_secs(2),
         answer: Duration::from_secs(5),
+        until: None,
     };
 
     /// Send `size` bytes to a server that does with its connection what `serve` does.
@@ -257,7 +170,9 @@ mod tests {
         let request = Request::post(format!("http://{address}/"))
             .body(())
             .unwrap();
-        let sent = send(&client, request, vec![b'x'; size].into(), &PATIENCE);
+        let progress = Arc::default();
+        let body = vec![b'x'; size].into();
+        let sent = send(&client, request, body, &PATIENCE, &progress);
         let accepted = async {
             let (socket, _) = listener.accept().await.unwrap();
             tokio::spawn(serve(socket));
@@ -275,7 +190,8 @@ mod tests {
         let request = Request::post(format!("https://localhost:{}/", address.port()))
             .body(())
             .unwrap();
-        let sent = send(&client, request, Bytes::from_static(b"{}"), &PATIENCE).await;
+        let body = Bytes::from_static(b"{}");
+        let sent = send(&client, request, body, &PATIENCE, &Arc::default()).await;
         let refusal = sent.expect_err("the certificate must not pass");
         assert_eq!(refusal.code, NO_WAY);
         assert!(!was_sent(&refusal));
@@ -340,9 +256,9 @@ mod tests {
         let request = Request::post(format!("http://{address}/"))
             .body(())
             .unwrap();
-        let refusal = send(&client, request, Bytes::from_static(b"x"), &PATIENCE)
-            .await
-            .unwrap_err();
+        let body = Bytes::from_static(b"x");
+        let sent = send(&client, request, body, &PATIENCE, &Arc::default()).await;
+        let refusal = sent.unwrap_err();
         assert_eq!(refusal.code, UNREACHABLE);
         assert!(!was_sent(&refusal));
     }

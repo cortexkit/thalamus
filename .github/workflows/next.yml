@@ -1,0 +1,65 @@
+name: One case of the kit
+# Not for main.
+on:
+  push:
+    branches: ['kitone-*']
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+jobs:
+  kit:
+    name: ${{ matrix.host }} ${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [pi]
+        shard: [1]
+    defaults:
+      run:
+        working-directory: thalamus
+        shell: bash -o pipefail {0}
+    steps:
+      - uses: actions/checkout@v5
+        with: { path: thalamus, persist-credentials: false }
+      - uses: actions/checkout@v5
+        with: { repository: cortexkit/subconscious, ref: 3ac7d34727c8ecb3a665d8b923a2c8b8dbbadf4b, path: subconscious, persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - run: mkdir -p "$HOME/.local/share" && chmod go-w "$HOME" "$HOME/.local" "$HOME/.local/share"
+      - run: cargo fetch --locked --manifest-path probes/harness-llm-runner-conformance/Cargo.toml && cargo fetch --locked
+      # The watchdog keeps 16 GiB free for other jobs on a shared build server. This machine
+      # has 16 GB in all and runs nothing else.
+      - name: A memory floor for a machine of its own
+        run: |
+          sed -i 's/^MIN_AVAILABLE_MEMORY_BYTES = 16 \* 1024\*\*3$/MIN_AVAILABLE_MEMORY_BYTES = 1 * 1024**3/' probes/linux_resource_watchdog.py
+          grep -qx 'MIN_AVAILABLE_MEMORY_BYTES = 1 \* 1024\*\*3' probes/linux_resource_watchdog.py
+          # Pi's extension is only taken from a clean checkout.
+          git -c user.name=ci -c user.email=ci@example.invalid commit -qam "A memory floor for a machine of its own" && git status --short
+      - name: A message server for the event cases
+        working-directory: ${{ runner.temp }}
+        run: |
+          V=2.12.3
+          curl -fsSL --retry 5 -o n.tgz https://github.com/nats-io/nats-server/releases/download/v$V/nats-server-v$V-linux-amd64.tar.gz
+          tar xzf n.tgz && echo "CK_NATS_SERVER_BIN=$PWD/nats-server-v$V-linux-amd64/nats-server" >> $GITHUB_ENV
+          ./nats-server-v$V-linux-amd64/nats-server --version
+      - name: Run them
+        env:
+          KIT_HOST: ${{ matrix.host }}
+          KIT_OPENCODE_VERSION: '2.6.7'
+          KIT_CASES_MAX: '1000'
+          KIT_LOADER: '1'
+          KIT_KEEP_LOGS: '1'
+        run: |
+          export KIT_SUBCONSCIOUS_SOURCE=$GITHUB_WORKSPACE/subconscious LINUX_FILTERED_EVIDENCE=$RUNNER_TEMP/kit/evidence
+          mkdir -p $LINUX_FILTERED_EVIDENCE
+          KIT_CASES=crash_at_SendRecorded bash probes/harness-llm-runner-conformance/filtered-kit.sh 2>&1 | cut -c1-1500
+      - name: The logs
+        if: ${{ !cancelled() }}
+        run: |
+          cd $RUNNER_TEMP/kit/evidence; find . -type f | head -60; cat restart-observations.log || true
+          find . -type f -name '*thalamus*' | while read f; do echo "=== $f"; cut -c1-900 "$f" | tail -400; done
