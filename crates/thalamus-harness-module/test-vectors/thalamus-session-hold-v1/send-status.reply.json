@@ -1,0 +1,10 @@
+{
+  "run_id": "run_1e0cf4770ac6c74f13c8f365",
+  "send_awaits": {
+    "party": "person",
+    "reason": "agent_asleep",
+    "since_ms": 1000050
+  },
+  "state": "pending",
+  "submission_id": "[\"prefrontal-core\",\"second\"]"
+}

@@ -1,0 +1,4 @@
+{
+  "code": "not_session_owner",
+  "message": "only the session's owner may set a hold"
+}
