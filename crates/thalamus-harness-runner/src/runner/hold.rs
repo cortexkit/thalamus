@@ -3,9 +3,8 @@ use super::*;
 use rusqlite::OptionalExtension;
 use thalamus_harness::ledger::Receipt;
 
-// The operation and hold reason come from cortexkit-role-llm-runner 0.10.82.
-// `role.describe` does not list the group until its readers support it.
-pub const OP: &str = "session.hold";
+// `role.describe` doesn't list the group until its readers take it.
+pub use cortexkit_role_llm_runner::ops::SESSION_HOLD as OP;
 const NOT_OWNER: &str = "not_session_owner";
 const NOT_FOUND: &str = "session_not_found";
 const REASON: &str = "session_hold";
@@ -17,13 +16,6 @@ pub(crate) struct State {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
     since_ms: u64,
-}
-
-#[derive(Deserialize)]
-struct Request {
-    on: bool,
-    rev: u64,
-    reason: Option<String>,
 }
 
 impl State {
@@ -176,7 +168,11 @@ impl Runner {
         binding: &Binding,
         params: &Value,
     ) -> Result<Value, Refusal> {
-        let request: Request = decode_strict(params, &["on", "rev", "reason"])?;
+        let request = params
+            .as_object()
+            .ok_or_else(|| "params".to_owned())
+            .and_then(cortexkit_role_llm_runner::session_hold::check_request)
+            .map_err(|field| Refusal::invalid(&field))?;
         let session_ref = binding.session_ref()?;
         let guard = self.lock(&session_ref).await;
         let _move_activity =

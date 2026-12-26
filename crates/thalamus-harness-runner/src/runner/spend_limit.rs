@@ -4,9 +4,10 @@ use super::*;
 use cortexkit_role_budget::SpendLimitReached;
 use cortexkit_role_llm_runner::run::RunError;
 
-// The llm-runner contract crate names this send member and reason from 0.10.82 on.
-pub(super) const FIELD: &str = "on_spend_limit";
-pub(super) const REASON: &str = "spend_limit_reached";
+pub(super) use cortexkit_role_llm_runner::{
+    errors::SPEND_LIMIT_REACHED as REASON, send::ON_SPEND_LIMIT_FIELD as FIELD,
+};
+/// What a send without the member asks for.
 pub(super) const WAIT: &str = "wait";
 const REFUSE: &str = "refuse";
 pub(crate) const ACCOUNT_FOR_CARD: &str = "account_for_card";
