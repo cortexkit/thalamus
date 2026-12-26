@@ -43,3 +43,30 @@ async fn a_program_that_is_not_what_the_search_found_is_not_taken() {
     let left = fs::read_dir(home(&root)).unwrap().count();
     assert_eq!(left, 0, "a refused copy stayed");
 }
+
+/// A record that can't be read could name the copy that is in use.
+#[tokio::test]
+async fn an_unreadable_record_deletes_no_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let program = root.join("opencode");
+    script(&program, "2.6.7", "one");
+    let own = Own::new(root.clone());
+    let (copied, pin) = own.take(&program, "2.6.7").await.unwrap();
+    drop(pin);
+    let record = home(&root).join(STATE_FILE);
+    let whole = fs::read(&record).unwrap();
+    for damaged in [&whole[..whole.len() / 2], b"not a record".as_slice()] {
+        fs::write(&record, damaged).unwrap();
+        own.all_held();
+        assert!(copied.program(&root).exists());
+        assert_eq!(
+            fs::read(&record).unwrap(),
+            damaged,
+            "the sweep wrote nothing"
+        );
+    }
+    fs::remove_file(&record).unwrap();
+    own.sweep();
+    assert!(!copied.program(&root).exists(), "nothing names it any more");
+}

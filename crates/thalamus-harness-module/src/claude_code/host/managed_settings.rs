@@ -5,6 +5,29 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+#[path = "managed_settings/computer.rs"]
+mod computer;
+
+/// Check every place where a policy for Claude Code can stand on this computer. Claude Code
+/// takes the first one that has any; each is checked here, because a lower one counts as soon
+/// as the higher one goes.
+pub(crate) fn check_computer() -> Result<(), String> {
+    check_places(computer::places())?;
+    check(platform_path())
+}
+
+fn check_places(places: Vec<computer::Place>) -> Result<(), String> {
+    for (place, policy) in places {
+        let policy = policy.map_err(|why| format!("{} {why}", place.display()))?;
+        if let Some(settings) = policy {
+            let mut policy = Policy::default();
+            policy.take(&settings, &place)?;
+            policy.check()?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn platform_path() -> &'static Path {
     #[cfg(target_os = "macos")]
     let path = "/Library/Application Support/ClaudeCode/managed-settings.json";
@@ -67,6 +90,7 @@ pub(crate) fn check(path: &Path) -> Result<(), String> {
 #[derive(Default)]
 struct Policy {
     settings: BTreeMap<&'static str, (Value, PathBuf)>,
+    env: BTreeMap<String, (String, PathBuf)>,
     denials: Vec<(String, PathBuf)>,
 }
 
@@ -86,17 +110,21 @@ impl Policy {
         }
         let value: Value = serde_json::from_slice(bytes)
             .map_err(|error| format!("{} malformed: {error}", path.display()))?;
+        self.take(&value, path)
+    }
+
+    fn take(&mut self, value: &Value, path: &Path) -> Result<(), String> {
         let object = value
             .as_object()
             .ok_or_else(|| format!("{} malformed: expected an object", path.display()))?;
         if let Some(env) = object.get("env").and_then(Value::as_object) {
-            for (key, setting) in [
-                ("ANTHROPIC_BASE_URL", "env.ANTHROPIC_BASE_URL"),
-                ("ANTHROPIC_API_KEY", "env.ANTHROPIC_API_KEY"),
-            ] {
-                if let Some(value) = env.get(key) {
-                    self.set(setting, value.clone(), path);
-                }
+            for (name, value) in env {
+                let value = match value {
+                    Value::String(text) => text.clone(),
+                    Value::Null => String::new(),
+                    other => other.to_string(),
+                };
+                self.env.insert(name.clone(), (value, path.to_owned()));
             }
         }
         if let Some(value @ Value::Bool(_)) = object.get("disableAllHooks") {
@@ -134,6 +162,12 @@ impl Policy {
     }
 
     fn check(self) -> Result<(), String> {
+        if let Some((name, document)) = self.diverting() {
+            return Err(format!(
+                "managed setting env.{name} in {}",
+                document.display()
+            ));
+        }
         for (key, (value, document)) in self.settings {
             if matches!(key, "disableAllHooks" | "allowManagedHooksOnly")
                 && value != Value::Bool(true)
@@ -155,6 +189,60 @@ impl Policy {
         Ok(())
     }
 }
+
+impl Policy {
+    /// The variable, if any, by which the policy sends the session's requests past the
+    /// module's gateway or its files past the session's folder. Tried on the real Claude Code
+    /// 2.1.358: each of these counts before the variables that the module starts it with.
+    fn diverting(&self) -> Option<(&str, &Path)> {
+        let on = |name: &str| {
+            self.env.get(name).is_some_and(|(value, _)| {
+                !matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "" | "0" | "false" | "no" | "off"
+                )
+            })
+        };
+        let proxied = PROXIES
+            .iter()
+            .any(|name| on(name) || on(&name.to_ascii_lowercase()));
+        // The module's own `no_proxy` keeps the requests to this computer off a proxy. The
+        // policy's takes its place, and the lower-case name counts before the other, except
+        // on Windows, where they are one.
+        let exposed = |name: &str| {
+            let names_it = self.env.get(name).is_some_and(|(hosts, _)| {
+                hosts
+                    .split([',', ' '])
+                    .any(|host| matches!(host, "127.0.0.1" | "*"))
+            });
+            self.env.contains_key(name) && proxied && !names_it
+        };
+        self.env
+            .iter()
+            .find(|(name, _)| match name.as_str() {
+                "ANTHROPIC_BASE_URL" | "ANTHROPIC_API_KEY" => true,
+                "ANTHROPIC_UNIX_SOCKET" | "CLAUDE_CONFIG_DIR" => on(name),
+                "no_proxy" => exposed(name),
+                "NO_PROXY" => cfg!(windows) && exposed(name),
+                name => PROVIDERS.contains(&name) && on(name),
+            })
+            .map(|(name, (_, document))| (name.as_str(), document.as_path()))
+    }
+}
+
+/// The switches by which Claude Code sends its requests to another provider than Anthropic.
+const PROVIDERS: [&str; 8] = [
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_GATEWAY",
+    "CLAUDE_CODE_USE_GATEWAY_AUTH",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_VERTEX",
+];
+/// The variables that name a proxy, also in lower case.
+const PROXIES: [&str; 3] = ["ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY"];
 
 // For a tool prefix, any suffix is a possible plan tool. A wildcard denial that can
 // reach that prefix must therefore be refused even before the plan is known.
@@ -179,6 +267,57 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::path::PathBuf;
+
+    /// A company's policy usually stands in a macOS profile or in the Windows registry.
+    #[test]
+    fn a_policy_that_the_system_keeps_is_refused_like_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = dir.path().join("somebody");
+        std::fs::create_dir(&ours).unwrap();
+        let profile = |folder: &Path, settings: &Value| {
+            let file = folder.join("com.anthropic.claudecode.plist");
+            plist::to_file_binary(file, settings).unwrap();
+        };
+        let look = |user| check_places(computer::profiles(dir.path(), Some(user)));
+        assert_eq!(look("somebody"), Ok(()));
+
+        profile(dir.path(), &json!({"cleanupPeriodDays": 20}));
+        assert_eq!(look("somebody"), Ok(()));
+        profile(
+            &ours,
+            &json!({"env": {"ANTHROPIC_BASE_URL": "https://gateway.example.invalid"}}),
+        );
+        let refused = look("somebody").unwrap_err();
+        assert!(refused.contains("env.ANTHROPIC_BASE_URL"), "{refused}");
+        assert!(refused.contains("somebody"), "{refused}");
+        assert_eq!(look("another"), Ok(()));
+
+        profile(dir.path(), &json!({"disableAllHooks": true}));
+        assert!(look("another").unwrap_err().contains("disableAllHooks"));
+        std::fs::write(dir.path().join("com.anthropic.claudecode.plist"), "<plist").unwrap();
+        assert!(look("another").unwrap_err().contains("malformed"));
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    #[ignore = "needs a policy with a gateway address in this computer's profile or registry"]
+    fn real_policy_that_the_system_keeps_is_found() {
+        let refused = check_computer().unwrap_err();
+        assert!(refused.contains("env.ANTHROPIC_BASE_URL"), "{refused}");
+    }
+
+    #[test]
+    fn a_registry_text_is_read_as_the_policy() {
+        let at = |text: &str| {
+            let place = PathBuf::from(r"HKLM\SOFTWARE\Policies\ClaudeCode\Settings");
+            check_places(vec![(place, computer::from_text(text))])
+        };
+        assert_eq!(at(""), Ok(()));
+        assert_eq!(at(r#"{"model":"opus"}"#), Ok(()));
+        let refused = at(r#"{"forceLoginMethod":"gateway"}"#).unwrap_err();
+        assert!(refused.contains("forceLoginMethod") && refused.contains("HKLM"));
+        assert!(at("{").unwrap_err().contains("malformed"));
+    }
 
     #[test]
     fn managed_settings_refuses_each_interfering_setting() {
@@ -212,6 +351,67 @@ mod tests {
         ] {
             std::fs::write(&path, json!({"permissions":{"deny":[denial]}}).to_string()).unwrap();
             assert!(check(&path).unwrap_err().contains(denial));
+        }
+    }
+
+    /// The settings that sent the real Claude Code 2.1.358 past the gateway, and their
+    /// harmless neighbours.
+    #[test]
+    fn managed_settings_that_name_another_provider_or_expose_requests_to_a_proxy_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("managed-settings.json");
+        let proxy = "http://proxy.example:8080";
+        for (env, refused) in [
+            (
+                json!({"CLAUDE_CODE_USE_BEDROCK":"1"}),
+                Some("CLAUDE_CODE_USE_BEDROCK"),
+            ),
+            (
+                json!({"CLAUDE_CODE_USE_VERTEX":true}),
+                Some("CLAUDE_CODE_USE_VERTEX"),
+            ),
+            (
+                json!({"CLAUDE_CODE_USE_FOUNDRY":"yes"}),
+                Some("CLAUDE_CODE_USE_FOUNDRY"),
+            ),
+            (
+                json!({"CLAUDE_CODE_USE_BEDROCK":"0", "CLAUDE_CODE_USE_VERTEX":null}),
+                None,
+            ),
+            (json!({"CLAUDE_CODE_USE_POWERSHELL_TOOL":"1"}), None),
+            (
+                json!({"CLAUDE_CONFIG_DIR":"/company"}),
+                Some("CLAUDE_CONFIG_DIR"),
+            ),
+            // The module's own `no_proxy` still counts beside a policy's proxy.
+            (json!({"HTTPS_PROXY":proxy, "http_proxy":proxy}), None),
+            (
+                json!({"HTTPS_PROXY":proxy, "no_proxy":".corp.example"}),
+                Some("no_proxy"),
+            ),
+            (
+                json!({"all_proxy":proxy, "no_proxy":"localhost"}),
+                Some("no_proxy"),
+            ),
+            (
+                json!({"HTTP_PROXY":proxy, "no_proxy":"localhost, 127.0.0.1"}),
+                None,
+            ),
+            (json!({"HTTP_PROXY":proxy, "no_proxy":"*"}), None),
+            (json!({"no_proxy":".corp.example"}), None),
+            (
+                json!({"HTTP_PROXY":proxy, "NO_PROXY":".corp.example"}),
+                cfg!(windows).then_some("NO_PROXY"),
+            ),
+        ] {
+            std::fs::write(&path, json!({"env":env}).to_string()).unwrap();
+            match (check(&path), refused) {
+                (Ok(()), None) => {}
+                (Err(why), Some(name)) => {
+                    assert!(why.contains(&format!("env.{name} in")), "{env}: {why}");
+                }
+                (result, _) => panic!("{env}: {result:?}"),
+            }
         }
     }
 

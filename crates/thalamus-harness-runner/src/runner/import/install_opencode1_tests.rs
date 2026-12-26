@@ -306,3 +306,47 @@ fn a_copy_that_is_stopped_gives_up() {
     let refusal = rig.copy_as("ses_a", &Job::new("request"), &stop, u64::MAX);
     assert_eq!(refusal.unwrap_err().code, "cancelled");
 }
+
+/// The chats of one store are of every kind, so the copy goes by the chat.
+#[test]
+fn a_store_that_opencode_2_converted_gives_only_the_chats_that_opencode_1_has_newer() {
+    let rig = Rig::new(store::SCHEMA_1_19);
+    for id in ["ses_same", "ses_on_in_1", "ses_on_in_2"] {
+        store::chat(&rig.conn, id, "Title", "1.19.6", 1);
+        store::turns(&rig.conn, id, 2);
+    }
+    store::open_opencode_2(&rig.conn);
+    store::go_on(&rig.conn, "ses_on_in_1", 20_000);
+    store::go_on_in_2(&rig.conn, "ses_on_in_2", 20_000);
+    store::chat(&rig.conn, "ses_new", "Title", "1.19.6", 20_000);
+    store::turns(&rig.conn, "ses_new", 1);
+    for (id, messages) in [
+        ("ses_same", None),
+        ("ses_on_in_2", None),
+        ("ses_unknown", None),
+        ("ses_on_in_1", Some(6)),
+        ("ses_new", Some(2)),
+    ] {
+        assert_eq!(
+            is_source(&rig.store(), id).unwrap(),
+            messages.is_some(),
+            "{id}"
+        );
+        let copied = rig.copy(id);
+        let Some(messages) = messages else {
+            assert_eq!(copied.unwrap_err().code, "source_changed", "{id}");
+            continue;
+        };
+        copied.unwrap();
+        let copied = contents(&rig.copy_path());
+        // With the record of the conversion or a chat of OpenCode 2, OpenCode would not
+        // convert the copy.
+        let tables: Vec<_> = copied.keys().map(String::as_str).collect();
+        assert_eq!(
+            tables,
+            ["message", "migration", "part", "project", "session"]
+        );
+        assert_eq!(copied["message"].len(), messages, "{id}");
+        fs::remove_file(rig.copy_path()).unwrap();
+    }
+}

@@ -1,5 +1,8 @@
 use super::app::{unavailable, Harness};
-use crate::runner::{Refusal, Runner};
+use crate::{
+    runner::{Refusal, Runner},
+    sqlite_integer::read_u64,
+};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::Serialize;
 use serde_json::Value;
@@ -13,6 +16,7 @@ pub mod opencode2;
 #[path = "list_pi.rs"]
 pub mod pi;
 
+use opencode1::Origin;
 pub use opencode2::classify_native as classify_opencode2;
 pub(crate) use pi::classify as classify_pi;
 
@@ -81,6 +85,11 @@ struct Session {
     supported: bool,
     unsupported: Option<Unsupported>,
     installed: Option<Installed>,
+    /// Said only of a chat that OpenCode 2 has converted and that went on in OpenCode 1
+    /// afterwards: it is listed and imported as OpenCode 1 has it. Magic Context refuses such
+    /// a chat unless the row says so.
+    #[serde(rename = "read_from", skip_serializing_if = "Origin::is_unsaid")]
+    origin: Origin,
 }
 
 impl Session {
@@ -153,7 +162,7 @@ impl Page {
                 .query_row((harness, &row.session), |row| {
                     Ok(Installed {
                         session_ref: row.get(0)?,
-                        at_ms: nonnegative_integer(row, 1)?,
+                        at_ms: read_u64(row, 1)?,
                     })
                 })
                 .optional()?;
@@ -201,9 +210,25 @@ fn text_content(content: &Value) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
-fn nonnegative_integer(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64> {
-    let value: i64 = row.get(column)?;
-    u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, value))
+fn decode_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
+    Ok(Session {
+        session: row.get(0)?,
+        title: row
+            .get::<_, Option<String>>(1)?
+            .as_deref()
+            .and_then(clean_title)
+            .unwrap_or_default(),
+        folder: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+        created_at_ms: read_u64(row, 3)?,
+        updated_at_ms: read_u64(row, 4)?,
+        writer_version: row.get(5)?,
+        message_count: read_u64(row, 6)?,
+        subagent: Subagent::No,
+        supported: true,
+        unsupported: None,
+        installed: None,
+        origin: Origin::default(),
+    })
 }
 
 pub(super) async fn serve(
@@ -298,6 +323,32 @@ fn import_list_caps_titles_at_80_unicode_scalars() {
 }
 
 #[test]
+fn import_list_session_row_preserves_columns_and_rejects_negative_counts_and_times() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    let mut query = conn
+        .prepare("SELECT 'ses_a', '<!-- imported -->  Title', NULL, ?1, ?2, '2.6.1', ?3")
+        .unwrap();
+    let values = [11_i64, 22, 3];
+    let row = query.query_row(values, decode_session_row).unwrap();
+    assert_eq!(
+        serde_json::to_value(row).unwrap(),
+        serde_json::json!({
+            "session": "ses_a", "title": "Title", "folder": "", "created_at_ms": 11,
+            "updated_at_ms": 22, "message_count": 3, "subagent": "no", "writer_version": "2.6.1",
+            "supported": true, "unsupported": null, "installed": null,
+        })
+    );
+    for (parameter, column) in [3, 4, 6].into_iter().enumerate() {
+        let mut invalid = values;
+        invalid[parameter] = -1;
+        assert!(matches!(
+            query.query_row(invalid, decode_session_row),
+            Err(rusqlite::Error::IntegralValueOutOfRange(index, -1)) if index == column
+        ));
+    }
+}
+
+#[test]
 fn import_list_installed_uses_the_harness_and_native_id() {
     let conn = rusqlite::Connection::open_in_memory().unwrap();
     conn.execute_batch(super::store::MIGRATIONS[0].statements)
@@ -321,6 +372,7 @@ fn import_list_installed_uses_the_harness_and_native_id() {
         supported: true,
         unsupported: None,
         installed: None,
+        origin: Origin::default(),
     };
     let mut page = Page::new(
         Path::new("/source"),

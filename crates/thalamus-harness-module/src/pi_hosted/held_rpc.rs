@@ -4,11 +4,19 @@ use super::rpc::PiRpc;
 use serde_json::Value;
 use std::sync::Arc;
 use thalamus_holder::{
-    attached::{Attached, HeldEvent, MutateError},
+    attached::{Attached, EventSink, HeldEvent, MutateError},
     client::Mutation,
     protocol::{OpRecord, OpState},
 };
 use tokio::sync::watch;
+
+/// The queue a held Pi's records take from its holder attachment to [`held_rpc`]. Pi's
+/// progress records ([`super::rpc::is_progress`]) are left out of it.
+pub(super) fn held_events() -> (EventSink, tokio::sync::mpsc::UnboundedReceiver<HeldEvent>) {
+    let (sender, events) = tokio::sync::mpsc::unbounded_channel();
+    let unused = super::rpc::is_progress;
+    (EventSink::LinesExcept { sender, unused }, events)
+}
 
 /// A held head's RPC pipe, carried by its holder attachment: Pi's records come in as the
 /// holder's events, and each command goes out as one `mutate` line, its id carrying this

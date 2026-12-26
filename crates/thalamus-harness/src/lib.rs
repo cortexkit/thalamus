@@ -11,6 +11,8 @@ pub mod os_account;
 pub mod owner_watch;
 pub mod process_identity;
 pub mod read_surface;
+#[cfg(windows)]
+pub mod registry;
 pub mod session_events;
 #[cfg(any(all(unix, test), all(any(unix, windows), feature = "test-support")))]
 pub mod test_support;
