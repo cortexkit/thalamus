@@ -15,6 +15,7 @@ pub use store::retention::erase::resume as resume_content_erasure;
 use store::tool_call_records::AwaitedCall;
 
 pub mod apply;
+mod identity;
 #[cfg(test)]
 mod release_expect_tests;
 
@@ -250,6 +251,13 @@ impl SessionRecord {
         self.retention_policy
             .as_ref()
             .is_some_and(|frozen| frozen.source == RetentionSource::Starter && frozen.policy.backup)
+    }
+
+    /// Whether the session's policy keeps nothing of it once its run has ended.
+    pub(crate) fn keeps_nothing(&self) -> bool {
+        self.retention_policy
+            .as_ref()
+            .is_some_and(|frozen| frozen.policy.keep == Keep::None)
     }
 
     pub(super) fn has_session_retention(&self) -> bool {
@@ -529,6 +537,7 @@ impl Runner {
             if harness_release || session.has_session_retention() {
                 if !harness_release
                     && !session.parked
+                    && !self.names_nothing_here(&session)
                     && self
                         .host_for(&session)?
                         .parks_before_retirement(&session.launch)
@@ -563,7 +572,9 @@ impl Runner {
             self.retire_live(session_ref, &mut session, expired_at, guard)
                 .await?;
         }
-        self.finish_content_erase(session_ref, false).await?;
+        self.finish_content_erase(session_ref, &session, false)
+            .await?;
+        self.erase_deleted_import(session_ref).await;
         #[cfg(feature = "runner-crash-hooks")]
         if starting {
             // The tombstone and runner content erase are durable; the host's own copy
@@ -572,6 +583,8 @@ impl Runner {
         }
         self.finish_cleanup_with(session_ref, &session, guard, false)
             .await?;
+        // Its records are kept until the harness's copy is gone too.
+        self.erase_deleted_import(session_ref).await;
         if harness_release && self.cleanup_complete(session_ref, &session.lineage)? {
             self.cleanup_released_harness_source(session_ref)
                 .map_err(|why| why.message)?;
@@ -627,7 +640,7 @@ impl Runner {
                     ));
                 }
             }
-            self.stop_returning(&session_ref)?;
+            let waits = self.stop_returning(&session_ref)?;
             let now = self.now();
             session.released = Some(Released::new(now, now.max(session.last_activity)));
             let harness_release = self.is_releasable_harness_source(&session_ref)?;
@@ -652,6 +665,9 @@ impl Runner {
                 self.store.write_harness_release(&session_ref, write)?;
             } else {
                 self.store.write(&session_ref, write)?;
+            }
+            if let Some(waits) = waits {
+                waits.end_wait();
             }
             if agent.is_some() {
                 self.stream_discard_wake.notify_one();
@@ -818,6 +834,9 @@ impl Runner {
         let Some(id) = recorded_host_id(session) else {
             return Ok(true);
         };
+        if self.names_nothing_here(session) {
+            return Ok(true);
+        }
         self.session_io(
             session_ref,
             guard,
@@ -825,6 +844,14 @@ impl Runner {
                 .retirement_reader_ready(self, session_ref, &session.key, &id),
         )
         .await?
+    }
+
+    /// Whether the chat's host has nothing of it, because its record came with the backup of
+    /// another computer ([`super::host::Host::names_nothing_here`]).
+    fn names_nothing_here(&self, session: &SessionRecord) -> bool {
+        self.hosts
+            .get(&session.harness)
+            .is_some_and(|host| host.names_nothing_here(session))
     }
 
     pub fn cleanup_complete(&self, session_ref: &str, lineage: &str) -> Result<bool, Error> {
@@ -846,12 +873,13 @@ impl Runner {
             .await
     }
 
-    /// The discard worker runs this only after the agent registry confirmed deletion twice.
+    /// The discard worker runs this only after the agent registry confirmed deletion twice, or
+    /// for a chat without an agent, after Engram said that the chat is this computer's.
     pub(crate) async fn erase_closed_move(&self, session_ref: &str) -> Result<bool, Error> {
         let _gate = self.send_gate(session_ref).await;
         let mut guard = Some(self.lock(session_ref).await);
         if !self.store.cuts.gate.closed(session_ref) || !self.store.cuts.db.with_read(|conn| {
-            conn.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_stream_discard WHERE session_ref=?1 AND confirmed=1)",
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_stream_discard WHERE session_ref=?1 AND (confirmed=1 OR agent_id=''))",
                 [session_ref], |row| row.get::<_, bool>(0))
         })? {
             return Ok(true);
@@ -876,9 +904,12 @@ impl Runner {
             session.released = Some(Released::new(now, now));
             self.retire_with_calls(session_ref, &mut session, self.now(), &[], true)?;
         }
-        self.finish_content_erase(session_ref, true).await?;
+        self.finish_content_erase(session_ref, &session, true)
+            .await?;
+        self.erase_deleted_import(session_ref).await;
         self.finish_cleanup_with(session_ref, &session, &mut guard, true)
             .await?;
+        self.erase_deleted_import(session_ref).await;
         self.cleanup_complete(session_ref, &session.lineage)
     }
 
@@ -904,13 +935,23 @@ impl Runner {
         }
     }
 
-    async fn finish_content_erase(&self, session_ref: &str, closed: bool) -> Result<(), Error> {
+    /// Erase the content of the retired `session`, and then its saved tool outputs.
+    async fn finish_content_erase(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        closed: bool,
+    ) -> Result<(), Error> {
         if self
             .store
             .snapshot(session_ref, |tx| tx.content_erase_pending())?
         {
             while !self.write_cleanup(session_ref, closed, |tx| tx.erase_content_step())? {
                 tokio::task::yield_now().await;
+            }
+            if let Some(outputs) = self.saved_outputs.get() {
+                let bind = session.session_bind().identity;
+                outputs.forget(&bind.harness, &bind.session).await;
             }
         }
         Ok(())
@@ -930,7 +971,8 @@ impl Runner {
         let exempt = !closed && session.exempts_host_from_retirement();
         // Stop native writers before removing external copies. A failed stop leaves
         // those cleanup receipts pending; the watcher will try again.
-        if pending[2] && !exempt {
+        let elsewhere = self.names_nothing_here(session);
+        if pending[2] && !exempt && !elsewhere {
             if let Some(host) = &session.host {
                 self.session_io(
                     session_ref,
@@ -970,7 +1012,9 @@ impl Runner {
             // The session can no longer write: a private server has exited, and a shared
             // one no longer takes its prompts. Publish its final state before asking
             // whether Astrocyte committed a read covering that publication.
-            let permitted = if closed
+            let permitted = if elsewhere {
+                true
+            } else if closed
                 || session.has_session_retention()
                 || (session.released.is_some() && self.is_releasable_harness_source(session_ref)?)
             {
@@ -992,6 +1036,7 @@ impl Runner {
                 return Ok(());
             }
             let deleted = match recorded_host_id(session).as_ref() {
+                Some(_) if elsewhere => true,
                 Some(id) => {
                     self.session_io(
                         session_ref,
@@ -1111,36 +1156,18 @@ pub(crate) fn retire_lifetime(
     // host's copy is gone.
     let host_deleted = tx.tombstone_host_deleted(&session.lineage)?;
     session.expired_at = Some(expired_at);
-    // Configuration is not ID-only: selections, Setup and provider params can all
-    // embed conversation text, just like the primary transcript.
-    session.launch.bootstrap = Default::default();
-    session.launch.selections = Default::default();
-    session.launch.scope = None;
-    session.launch.model = None;
-    session.launch.variant = None;
-    session.registrations.clear();
-    session.compaction = None;
-    session.host_model = None;
-    session.baseline.items.clear();
-    session.baseline.absent_items.clear();
-    session.baseline.tool_names.clear();
-    session.baseline.user_commands.clear();
-    session.baseline.effective = None;
-    session.baseline.pending = None;
-    session.baseline.rungs = None;
-    session.baseline.session_capabilities.clear();
     session.ended_reason = Some(reason.into());
-    session.senders = Default::default();
-    session.frozen = Default::default();
-    *session.change = Default::default();
+    identity::forget_session_content(session);
     tx.put_session(session, now)?;
     let mut sends: Vec<SendRecord> = tx.sends()?;
-    for send in &mut sends {
-        send.prompt = None;
-        if let Some(ordered) = &mut send.ordered {
-            ordered.dedupe_key = None;
-            ordered.tool_result = None;
-        }
+    // A chat can begin again after its deletion. What it sent before that was scrubbed then,
+    // and is fenced.
+    let ended = tx.tombstoned_lineages()?;
+    for send in sends
+        .iter_mut()
+        .filter(|send| !ended.contains(&send.lineage))
+    {
+        identity::forget_send_content(send);
         tx.put_send(&send.send_id.clone(), send)?;
     }
     // Erasure removes the run that owns the hold. Decide before the tombstone while
@@ -1173,7 +1200,9 @@ pub(crate) fn retire_lifetime(
     }
     tx.start_content_erase()?;
     if owes_discard {
-        crate::agent_streams::discard::owe(tx.tx, tx.session_ref, now)?;
+        // What this store knows isn't enough to say that the chat is here: it can be an older
+        // copy, from before the chat went to another computer.
+        crate::agent_streams::discard::owe(tx.tx, tx.session_ref, false, now)?;
     }
     Ok(())
 }
@@ -1247,7 +1276,9 @@ fn replay_removal_with_scope(
             reason.as_str(),
             POLICY_RELEASE_REASON | POLICY_EXPIRY_REASON
         );
-    if exact && session.lineage != *lineage {
+    // The copy can hold the same lifetime on an earlier line, from before a restore or a rewrite
+    // moved it, or a lifetime that ended before it. Only a later one stays.
+    if exact && !super::lineage::is_or_precedes(session_ref, &session.lineage, lineage) {
         return Ok(());
     }
     if handle.cleanup_started(&session.lineage)? {

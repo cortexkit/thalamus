@@ -174,8 +174,9 @@ type OnExtension = Box<dyn FnOnce(&Path) + Send>;
 /// The person's Pi for the running module.
 pub(crate) struct PersonsPi {
     reader: Arc<StatusReader>,
-    /// Held while something is set up or deleted. The copies whose files were counted since
-    /// the module started: a computer that lost power can have left one incomplete.
+    /// Held while something is set up or deleted. The copies and sets of plugins whose files
+    /// were counted since the module started: a computer that lost power can have left one
+    /// incomplete.
     counted: tokio::sync::Mutex<Vec<String>>,
     /// The folders that Pis being started run from.
     starting: Arc<Mutex<BTreeMap<String, usize>>>,
@@ -352,19 +353,31 @@ impl PersonsPi {
             && (counted.contains(&plan.name) || blocking(move || files::is_complete(&copy)).await);
         let sets = self.reader.pi_sign_in_sets().await;
         // Without a list, or with one that names no plugins, the last set goes on.
-        let kept = last
-            .as_ref()
-            .filter(|last| sets.is_empty() && self.folder().join(&last.sign_ins).is_dir());
-        if sets.is_empty() && kept.is_none() {
-            return Err(NotStarted::Unanswered(
-                "Pi's sign-ins can't be fetched: CortexKit has no current version list that names them. Check the network and try again.".into(),
-            ));
-        }
-        let missing = match (&kept, sets.first()) {
-            (None, Some(set)) if !self.folder().join(&set.name).is_dir() => Some(set.bytes()),
+        let kept = match &last {
+            Some(last) if sets.is_empty() => {
+                let plugins = last.plugins.values().cloned().collect();
+                self.have_set(counted, &last.sign_ins, plugins)
+                    .await
+                    .then_some(last)
+            }
             _ => None,
         };
-        let work = self.make(&package, &node, &plan, have_copy, sets);
+        if sets.is_empty() && kept.is_none() {
+            let why = if self.reader.has_list() {
+                "CortexKit's list of tested versions names no sign-ins for Pi yet, so chats can't run on it. Try again later."
+            } else {
+                "Pi's sign-ins can't be fetched: CortexKit has no current list of tested versions. Check the network and try again."
+            };
+            return Err(NotStarted::Unanswered(why.into()));
+        }
+        let missing = match sets.first() {
+            Some(set) => {
+                let have = self.have_set(counted, &set.name, plugin_folders(set)).await;
+                (!have).then(|| set.bytes())
+            }
+            None => None,
+        };
+        let work = self.make(&package, &node, &plan, have_copy, sets, counted);
         let chosen = if have_copy && missing.is_none() {
             work.await
         } else {
@@ -397,6 +410,20 @@ impl PersonsPi {
         Ok((set_up, changed))
     }
 
+    /// Whether the set of sign-in plugins `name` is there with all its files. `plugins` are
+    /// the plugins' folders in it.
+    async fn have_set(&self, counted: &mut Vec<String>, name: &str, plugins: Vec<PathBuf>) -> bool {
+        let folder = self.folder().join(name);
+        if counted.iter().any(|counted| counted == name) {
+            return folder.is_dir();
+        }
+        let complete = blocking(move || files::is_complete_set(&folder, &plugins)).await;
+        if complete {
+            counted.push(name.to_owned());
+        }
+        complete
+    }
+
     /// Copy the package, unless it is there, and fetch the first of `sets` whose plugins the
     /// package's version can load. `None` without a set, and a reason when none can be
     /// loaded.
@@ -407,6 +434,7 @@ impl PersonsPi {
         plan: &Plan,
         have_copy: bool,
         sets: Vec<SignInSet>,
+        counted: &mut Vec<String>,
     ) -> Result<Option<Result<(String, BTreeMap<String, PathBuf>), String>>, InstallError> {
         make_private(self.root(), &self.folder()).map_err(|error| failed("Pi's folder", error))?;
         if !have_copy {
@@ -415,7 +443,10 @@ impl PersonsPi {
         let mut refused = None;
         for set in sets {
             let folder = self.folder().join(&set.name);
-            let set = if folder.is_dir() {
+            let have = self
+                .have_set(counted, &set.name, plugin_folders(&set))
+                .await;
+            let set = if have {
                 set
             } else {
                 let stage = files::Stage::new(&self.folder())
@@ -424,6 +455,8 @@ impl PersonsPi {
                 let set = set
                     .fetch(stage.path(), |progress| store.report(PI, progress))
                     .await?;
+                let fetched = stage.path().to_owned();
+                in_background(move || files::count(&fetched)).await?;
                 stage
                     .publish(&folder)
                     .map_err(|error| failed("Pi's sign-ins", error))?;
@@ -610,6 +643,12 @@ impl PersonsPi {
             tracing::warn!(target: "lifecycle", %error, "unused copies of Pi can't be deleted yet");
         }
     }
+}
+
+/// The folders of `set`'s plugins, below the set's own.
+fn plugin_folders(set: &SignInSet) -> Vec<PathBuf> {
+    let plugins = set.plugins_in(Path::new(""));
+    plugins.into_iter().map(|plugin| plugin.folder).collect()
 }
 
 async fn plan(package: &Package) -> Result<Plan, InstallError> {

@@ -63,6 +63,10 @@ const NOT_READY: &str = "routing_not_ready";
 pub(crate) const SELECTION_RETRY_FIRST_MS: u64 = 1_000;
 const SELECTION_RETRY_MAX_MS: u64 = 30_000;
 
+/// The longest single sleep towards a time by the wall clock. A sleep stands still while the
+/// computer sleeps, so a long wait goes in pieces and looks at the clock after each.
+pub(crate) const WALL_CLOCK_LOOK_MS: u64 = 60_000;
+
 /// How much sooner than the auth plugin's own deadline the relay stops waiting for
 /// routing, so its answer (a refusal to wait on) reaches the plugin before the plugin
 /// gives up on the ask and reads it as no answer.
@@ -1441,7 +1445,16 @@ impl Relay {
         store: Arc<cortexkit_store::SqliteStore>,
         parked: Option<ParkedSink>,
     ) -> Result<Arc<Self>, crate::Error> {
-        let outbox = Arc::new(outbox::Outbox::open(store.clone(), parked)?);
+        let outbox = outbox::Outbox::open(store.clone(), parked)?;
+        Self::with_outbox(provider, store, outbox)
+    }
+
+    fn with_outbox(
+        provider: Arc<dyn Provider>,
+        store: Arc<cortexkit_store::SqliteStore>,
+        outbox: outbox::Outbox,
+    ) -> Result<Arc<Self>, crate::Error> {
+        let outbox = Arc::new(outbox);
         let open = admissions::OpenAdmissions::load(&store)?;
         let (stopping, deadline) = tokio::sync::watch::channel(None);
         let counters = Arc::new(Counters::default());
@@ -1635,12 +1648,17 @@ impl Relay {
                 return selection;
             };
             paused = true;
-            let sleep = tokio::time::sleep(Duration::from_millis(delay));
-            tokio::select! {
-                biased;
-                _ = &mut abort => return ended(paused),
-                _ = &mut stopped => return ended(paused),
-                _ = sleep => {}
+            let due = now().saturating_add(delay);
+            let mut left = delay;
+            while left > 0 {
+                let piece = left.min(WALL_CLOCK_LOOK_MS);
+                tokio::select! {
+                    biased;
+                    _ = &mut abort => return ended(paused),
+                    _ = &mut stopped => return ended(paused),
+                    _ = tokio::time::sleep(Duration::from_millis(piece)) => {}
+                }
+                left = if now() >= due { 0 } else { left - piece };
             }
         }
     }
@@ -2869,7 +2887,9 @@ impl Relay {
         owned_gateway: bool,
         proof_run: Option<&str>,
     ) {
-        let now = self.outbox.now_ms();
+        // The times in a report are wall-clock times of whoever sent it. The outbox's clock
+        // stands still while the computer sleeps, so it can't judge them.
+        let now = crate::now().0;
         let _order = self.order();
         let id = request_reports::request_id(&report["request_id"]);
         let counters = &self.counters.reports;
@@ -3318,7 +3338,8 @@ impl Relay {
         started: Option<u64>,
         observed: Option<u64>,
     ) {
-        let now = self.outbox.now_ms();
+        // The wall clock, as for a plugin's report.
+        let now = crate::now().0;
         let _order = self.order();
         let counters = &self.counters.reports;
         counters.total.fetch_add(1, Ordering::Relaxed);

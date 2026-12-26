@@ -344,7 +344,7 @@ async fn only_new_opencode2_sessions_refuse_a_missing_project_root() {
         assert_eq!(refusal.code, "invalid_params", "{refusal:?}");
         assert_eq!(
             refusal.detail,
-            Some(json!({"field":"scope", "problem":"workdir_missing"}))
+            Some(json!({"field":"scope", "problem":"workdir_missing", "path":project}))
         );
     }
 

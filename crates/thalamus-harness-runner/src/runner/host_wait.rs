@@ -11,6 +11,26 @@ pub struct HostWait {
     cause: String,
 }
 
+/// A session with a wait past its time. It is kept only in memory: after a restart the host is
+/// tried anew anyway.
+pub(super) struct Overdue {
+    /// When a look first found the wait past its time.
+    since: u64,
+    /// The host's own note of an earlier failure was met once, and the prompt offered again.
+    offered: bool,
+}
+
+/// What a look at the session's waits knows of its host.
+#[derive(Clone, Copy, PartialEq)]
+enum Look {
+    /// The host is still to be tried.
+    Ahead,
+    /// The host's last try failed, before this look. The prompt is offered again after it.
+    FailedBefore,
+    /// The host was just tried, and isn't there.
+    Failed,
+}
+
 /// A fresh delivery id does not erase an earlier hand-over. Require retained proof
 /// for every earlier retry generation; a gap or an unreadable receipt is not proof.
 fn earlier_attempts_proven(
@@ -93,11 +113,41 @@ impl Runner {
             .unwrap();
     }
 
-    /// Record a host-only wait, or retire waits already recorded past their deadline.
+    /// Record a host-only wait, or retire waits recorded past their deadline once the host was
+    /// tried after it ([`Self::overdue_ends`]). A `cause` says that a try just failed; without
+    /// one the host is still to be tried.
     /// Callers hold the session lock, including before any relaunch or hand-over. The
     /// ledger lock fences retirement against an adapter claiming the same delivery.
     pub fn host_waiting(&self, reference: &str, cause: Option<&str>) -> Result<(), Error> {
         self.host_waiting_on(reference, cause, None)
+    }
+
+    /// [`Self::host_waiting`] for a `cause` that the host remembers from an earlier try.
+    pub(super) fn host_failed_before(&self, reference: &str, cause: &str) -> Result<(), Error> {
+        self.look_at_waits(reference, Some(cause), None, Look::FailedBefore)
+    }
+
+    /// Whether a wait past its time ends at this look. A sleeping computer can let the whole
+    /// time pass without one try of the host, so the host is tried once more first. The wait
+    /// ends when that try fails, or when as much time again has passed without a try.
+    fn overdue_ends(&self, reference: &str, look: Look, now: u64) -> bool {
+        let mut overdue = self.overdue_waits.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(wait) = overdue.get_mut(reference) else {
+            overdue.insert(
+                reference.to_owned(),
+                Overdue {
+                    since: now,
+                    offered: look == Look::FailedBefore,
+                },
+            );
+            return false;
+        };
+        let failed = match look {
+            Look::Ahead => false,
+            Look::FailedBefore => std::mem::replace(&mut wait.offered, true),
+            Look::Failed => true,
+        };
+        failed || now.saturating_sub(wait.since) >= WAIT_MS
     }
 
     /// End the session's sends whose turn is due now, because the model catalog lets no
@@ -112,7 +162,7 @@ impl Runner {
         if self.intake_running(reference) {
             return Ok(false);
         }
-        self.retire_due(reference, None, Some(lineage), Some(refusal))
+        self.retire_due(reference, None, Some(lineage), Some(refusal), false)
     }
 
     /// A caller that has already read the current lineage under the session lock
@@ -122,6 +172,20 @@ impl Runner {
         reference: &str,
         cause: Option<&str>,
         lineage: Option<&str>,
+    ) -> Result<(), Error> {
+        let look = match cause {
+            Some(_) => Look::Failed,
+            None => Look::Ahead,
+        };
+        self.look_at_waits(reference, cause, lineage, look)
+    }
+
+    fn look_at_waits(
+        &self,
+        reference: &str,
+        cause: Option<&str>,
+        lineage: Option<&str>,
+        look: Look,
     ) -> Result<(), Error> {
         if self.intake_running(reference) {
             return Ok(());
@@ -135,22 +199,33 @@ impl Runner {
                 .is_some_and(|session| self.host_drain_phase(&session).is_some());
         let cause = if draining { None } else { cause };
         let now = self.now();
-        let waiting = self.store.snapshot(reference, |tx| {
+        let (begins, overdue) = self.store.snapshot(reference, |tx| {
             let sends: Vec<SendRecord> = match lineage {
                 Some(lineage) => tx.live_sends_on(lineage)?,
                 None => tx.live_sends()?,
             };
-            Ok(sends.iter().any(|send| {
+            let (mut begins, mut overdue) = (false, false);
+            for send in sends.iter().filter(|send| {
                 send.state == SendState::Accepted
                     && send.delivered.is_none()
                     && send.not_delivered.is_none()
-                    && match &send.host_wait {
-                        Some(wait) => draining || now >= wait.due_at_ms.saturating_add(WAIT_MS),
-                        None => cause.is_some(),
+            }) {
+                match &send.host_wait {
+                    Some(wait) => {
+                        overdue |= draining || now >= wait.due_at_ms.saturating_add(WAIT_MS);
                     }
-            }))
+                    None => begins |= cause.is_some(),
+                }
+            }
+            Ok((begins, overdue))
         })?;
-        if !waiting {
+        if !overdue {
+            self.overdue_waits
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(reference);
+        }
+        if !begins && !overdue {
             return Ok(());
         }
         if draining {
@@ -166,18 +241,24 @@ impl Runner {
                 Ok(())
             });
         }
-        self.retire_due(reference, cause, lineage, None).map(drop)
+        let ends = overdue && self.overdue_ends(reference, look, now);
+        if !begins && !ends {
+            return Ok(());
+        }
+        self.retire_due(reference, cause, lineage, None, ends)
+            .map(drop)
     }
 
     /// Note since when the session's due sends wait for a host that is away for `cause`,
-    /// and end those that waited too long, or every due one when `refused`. Answers
-    /// whether one ended.
+    /// and end those that waited too long if `overdue_ends`, or every due one when `refused`.
+    /// Answers whether one ended.
     fn retire_due(
         &self,
         reference: &str,
         cause: Option<&str>,
         lineage: Option<&str>,
         refused: Option<TrustRefusal>,
+        overdue_ends: bool,
     ) -> Result<bool, Error> {
         let now = self.now();
         // The session guard keeps the timing facts current until the write below.
@@ -294,7 +375,7 @@ impl Runner {
                         tx.put_send(&send.send_id, send)?;
                     }
                     let wait = send.host_wait.as_ref().expect("the host wait was recorded");
-                    if now < wait.due_at_ms.saturating_add(WAIT_MS) {
+                    if !overdue_ends || now < wait.due_at_ms.saturating_add(WAIT_MS) {
                         continue;
                     }
                     Some(wait.cause.clone())

@@ -420,6 +420,129 @@ async fn an_owed_discard_outlives_a_long_outage() {
     assert_eq!(worker.one().await.unwrap(), None);
 }
 
+/// A deleted chat may go on on another computer, which this one's store needn't know: its
+/// stream is discarded only once Engram says that it is here.
+#[tokio::test(start_paused = true)]
+async fn a_deleted_chats_stream_is_discarded_only_when_engram_says_that_it_is_here() {
+    for (status, ours) in [
+        (
+            json!({"place":"another_computer", "inUse":false, "computerName":"Example"}),
+            false,
+        ),
+        (json!({"place":"moved_away", "inUse":false}), false),
+        // The computer that the backup is from still uses it.
+        (json!({"place":"free", "inUse":true}), false),
+        (json!({"place":"free", "inUse":false}), true),
+        (json!({"place":"this_computer", "inUse":false}), true),
+    ] {
+        let mut rig = Rig::asking(false, true, [], false).await;
+        let naming = crate::agent_data::STREAM_NAMING;
+        let producer = rig.producer(naming, None);
+        let worker = rig.worker(&producer);
+        rig.release().await;
+        // The question gets no answer, or one that says nothing.
+        rig.door
+            .door
+            .refuse_next("session.status", "unavailable", Value::Null);
+        rig.door.door.set_status(
+            &rig.container(),
+            json!({"place":"unavailable", "inUse":false}),
+        );
+        for pause in [5_000, 10_000] {
+            assert_eq!(worker.one().await.unwrap(), Some(0), "{status}");
+            assert_eq!(worker.one().await.unwrap(), Some(pause), "{status}");
+            rig.advance(pause);
+        }
+        assert!(fenced(&rig.runner.store).unwrap().is_empty(), "{status}");
+        assert_eq!(
+            owed(&rig.runner.store).unwrap(),
+            [rig.session.clone()].into(),
+            "{status}"
+        );
+        drop((worker, producer));
+        rig.runner.restart();
+        assert!(rig.discards().is_empty(), "{status}");
+
+        rig.door.door.set_status(&rig.container(), status.clone());
+        let producer = rig.producer(naming, None);
+        let worker = rig.worker(&producer);
+        assert_eq!(worker.one().await.unwrap(), Some(0), "{status}");
+        assert_eq!(worker.one().await.unwrap(), None, "{status}");
+        assert_eq!(rig.discards().len(), usize::from(ours), "{status}");
+        assert!(owed(&rig.runner.store).unwrap().is_empty(), "{status}");
+    }
+}
+
+/// Engram discards a stream without looking at who has it now. So a try that failed isn't
+/// repeated once another computer has the chat.
+#[tokio::test(start_paused = true)]
+async fn a_failed_discard_is_not_repeated_after_the_chat_went_elsewhere() {
+    let rig = Rig::asking(false, true, [], false).await;
+    let producer = rig.producer(crate::agent_data::STREAM_NAMING, None);
+    let worker = rig.worker(&producer);
+    rig.release().await;
+    let door = &rig.door.door;
+    door.refuse_next("session.discard", "unavailable", Value::Null);
+    assert_eq!(worker.one().await.unwrap(), Some(0));
+    assert_eq!(rig.discards().len(), 1);
+    // Also after a stop here the next try asks first.
+    assert!(fenced(&rig.runner.store).unwrap().is_empty());
+
+    let elsewhere = json!({"place":"another_computer", "inUse":true, "computerName":"Example"});
+    door.set_status(&rig.container(), elsewhere);
+    rig.advance(MAX_BACKOFF_MS);
+    assert_eq!(worker.one().await.unwrap(), Some(0));
+    assert_eq!(worker.one().await.unwrap(), None);
+    assert_eq!(rig.discards().len(), 1);
+    assert!(owed(&rig.runner.store).unwrap().is_empty());
+}
+
+/// The version before asked about an agent that such a stream doesn't have, and gave up at the
+/// refusal. After the update the stream is discarded all the same.
+#[tokio::test(start_paused = true)]
+async fn a_discard_that_the_version_before_gave_up_is_taken_up_again() {
+    let rig = Rig::asking(false, true, [], false).await;
+    rig.release().await;
+    rig.runner
+        .store
+        .with_conn_fenced(|tx| {
+            tx.execute(
+                "UPDATE harness_runner_stream_discard
+                 SET due_at_ms=NULL, failures=1, warning='agent.resolve refused'",
+                [],
+            )
+        })
+        .unwrap();
+    assert!(owed(&rig.runner.store).unwrap().is_empty());
+    let producer = rig.producer(crate::agent_data::STREAM_NAMING, None);
+    let owed = owed(&rig.runner.store).unwrap();
+    assert_eq!(owed, [rig.session.clone()].into());
+    let worker = rig.worker(&producer);
+    assert_eq!(worker.one().await.unwrap(), Some(0));
+    assert_eq!(rig.discards().len(), 1);
+    assert_eq!(worker.one().await.unwrap(), None);
+}
+
+/// An Engram without `session.status` can still tell a stream that this computer holds.
+#[tokio::test(start_paused = true)]
+async fn an_older_engram_is_asked_by_an_empty_write_whether_the_stream_is_here() {
+    for held in [true, false] {
+        let rig = Rig::asking(false, true, [], false).await;
+        rig.door.door.forget_status_operation();
+        let door = Door::new(rig.door.clone() as Arc<dyn Transport>);
+        door.admit(&rig.container(), 0, b"chat").await.unwrap();
+        if !held {
+            rig.door.door.keep_only_in_cloud(&rig.container());
+        }
+        let producer = rig.producer(crate::agent_data::STREAM_NAMING, None);
+        let worker = rig.worker(&producer);
+        rig.release().await;
+        assert_eq!(worker.one().await.unwrap(), Some(0));
+        assert_eq!(worker.one().await.unwrap(), (!held).then_some(5_000));
+        assert_eq!(rig.discards().len(), usize::from(held));
+    }
+}
+
 async fn confirm(rig: &Rig, worker: &Worker) {
     rig.release().await;
     assert_eq!(
@@ -696,7 +819,7 @@ async fn unknown_resolution_retries_to_a_durable_health_warning() {
     }
     assert_eq!(worker.one().await.unwrap(), Some(0));
     let restarted = rig.worker(&producer);
-    assert_eq!(restarted.one().await.unwrap(), None);
+    assert_eq!(restarted.one().await.unwrap(), Some(LATE_RETRY_MS));
     assert_eq!(rig.calls().len(), 12);
     assert!(rig.discards().is_empty());
     restarted.refresh_warning().unwrap();
@@ -706,7 +829,52 @@ async fn unknown_resolution_retries_to_a_durable_health_warning() {
         .unwrap()
         .as_ref()
         .unwrap()
-        .contains("retry limit reached"));
+        .contains(TRIES_GO_ON));
+}
+
+/// An agent that was deleted while neither its registry nor its backup could be reached for hours.
+/// Each question goes on once an hour, with a warning until it is answered.
+#[tokio::test(start_paused = true)]
+async fn a_deleted_agents_stream_goes_also_after_an_outage_of_hours() {
+    let replies = (0..20)
+        .map(|_| Err(DoorError::new("unavailable", "test outage")))
+        .chain([Ok(Resolution::Deleted), Ok(Resolution::Deleted)]);
+    let rig = Rig::new(true, replies, false).await;
+    let producer = rig.producer(crate::agent_data::STREAM_NAMING, None);
+    let worker = rig.worker(&producer);
+    let warned = || {
+        worker.refresh_warning().unwrap();
+        worker.warning.lock().unwrap().is_some()
+    };
+    rig.release().await;
+    for failures in 1..=20 {
+        assert_eq!(worker.one().await.unwrap(), Some(0));
+        let delay = worker.one().await.unwrap().unwrap();
+        assert_eq!(delay == LATE_RETRY_MS, failures >= 12, "{failures}");
+        assert_eq!(warned(), failures >= 12, "{failures}");
+        rig.advance(delay);
+    }
+    assert_eq!(worker.one().await.unwrap(), Some(0));
+    assert!(!warned(), "the registry answers");
+    assert_eq!(worker.one().await.unwrap(), Some(CONFIRM_MS));
+    rig.advance(CONFIRM_MS);
+    assert_eq!(worker.one().await.unwrap(), Some(0));
+    assert_eq!(rig.calls().len(), 22);
+
+    for failures in 1..=20 {
+        rig.door
+            .door
+            .refuse_next("session.discard", "unavailable", Value::Null);
+        assert_eq!(worker.one().await.unwrap(), Some(0));
+        let delay = worker.one().await.unwrap().unwrap();
+        assert_eq!(delay == LATE_RETRY_MS, failures >= 12, "{failures}");
+        assert_eq!(warned(), failures >= 12, "{failures}");
+        rig.advance(delay);
+    }
+    assert_eq!(worker.one().await.unwrap(), Some(0));
+    assert_eq!(rig.discards(), vec![rig.container(); 21]);
+    assert_eq!(worker.one().await.unwrap(), None);
+    assert!(!warned());
 }
 
 #[tokio::test(start_paused = true)]
@@ -725,4 +893,54 @@ async fn invalid_resolve_request_stops_without_a_second_lookup() {
     assert_eq!(worker.one().await.unwrap(), None);
     assert_eq!(rig.calls(), [AGENT]);
     assert!(rig.discards().is_empty());
+}
+
+/// The container of a sealed part is filled for one cut. It is emptied when that cut is over,
+/// and not while another cut has begun to fill it again.
+#[tokio::test(start_paused = true)]
+async fn a_parts_container_is_emptied_only_when_no_cut_fills_it() {
+    use crate::agent_data::parts;
+    let rig = Rig::asking(false, false, [], false).await;
+    let producer = rig.producer(crate::agent_data::STREAM_NAMING, None);
+    let worker = rig.worker(&producer);
+    let container = parts::container("p1.00000000000000aa.identity");
+    let door = Door::new(rig.door.clone() as Arc<dyn Transport>);
+    let end = door.admit(&container, 0, b"files").await.unwrap();
+    let step = |cut: &str, step: &str| {
+        rig.runner
+            .store
+            .with_conn_fenced(|tx| {
+                tx.execute(
+                    "INSERT INTO runner_move_cut VALUES (?1,'[]',?2)
+                     ON CONFLICT(cut_id) DO UPDATE SET step=excluded.step",
+                    params![cut, step],
+                )?;
+                match step {
+                    "none" => parts::sending(tx, cut, &container),
+                    _ => parts::discard_sent(tx, cut, 0).map(drop),
+                }
+            })
+            .unwrap();
+    };
+    step("first", "none");
+    step("first", "aborted");
+    // The next move begins before the discard of the last one did.
+    step("second", "none");
+    assert_eq!(worker.one().await.unwrap(), Some(0));
+    assert!(rig.discards().is_empty(), "a cut fills the container");
+    assert_eq!(worker.one().await.unwrap(), Some(CONFIRM_MS));
+
+    step("second", "released");
+    rig.door
+        .door
+        .refuse_next("session.discard", "trim_cut_reserved", Value::Null);
+    assert_eq!(worker.one().await.unwrap(), Some(0));
+    let again = worker.one().await.unwrap().unwrap();
+    assert!(again > 0, "Engram still needs the bytes for the cut");
+    rig.advance(again);
+    assert_eq!(worker.one().await.unwrap(), Some(0));
+    assert_eq!(rig.discards(), vec![container.clone(); 2]);
+    let (floor, bytes) = rig.door.door.stream(&container);
+    assert_eq!((floor, bytes.len()), (end.durable_offset, 0));
+    assert_eq!(worker.one().await.unwrap(), None);
 }

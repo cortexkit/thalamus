@@ -372,14 +372,9 @@ fn unstored_live_calls(
     lineage: &str,
     run_id: &str,
 ) -> rusqlite::Result<Vec<(String, RunToolCall)>> {
-    let recorded: std::collections::BTreeSet<String> = tx
-        .call_places(run_id)?
-        .into_iter()
-        .map(|(mid, _)| mid)
-        .collect();
     let mut live = Vec::new();
     for (mid, mut call) in tx.live_calls(run_id)? {
-        if recorded.contains(&mid) || tx.entry_ordinal(lineage, &mid)?.is_some() {
+        if tx.records_call_of(run_id, &mid)? || tx.entry_ordinal(lineage, &mid)?.is_some() {
             continue;
         }
         call.outcome = outcomes::INDETERMINATE.into();
@@ -1025,7 +1020,7 @@ impl Runner {
         }
         let mut run: RunRecord = self
             .store
-            .read(&session_ref, |tx| tx.run(&request.run_id))?
+            .read(&session_ref, |tx| tx.run_state(&request.run_id))?
             .filter(|r: &RunRecord| r.lineage == session.lineage)
             .ok_or_else(|| {
                 Refusal::new(errors::UNKNOWN_RUN, "the run is not in this lineage", None)
@@ -1037,12 +1032,24 @@ impl Runner {
                 None,
             ));
         }
+        let apart = self
+            .store
+            .snapshot(&session_ref, |tx| tx.keeps_calls_apart(&request.run_id))?;
+        if !apart {
+            run = self
+                .store
+                .read(&session_ref, |tx| tx.run(&request.run_id))?
+                .unwrap_or(run);
+        }
         let start = match &request.after {
             None => 0,
-            Some(after) => *run
-                .call_cursors
-                .get(after)
-                .ok_or_else(|| Refusal::invalid("after"))?,
+            Some(after) => match run.call_cursors.get(after) {
+                Some(offset) => *offset,
+                None => self
+                    .store
+                    .snapshot(&session_ref, |tx| tx.call_cursor(&request.run_id, after))?
+                    .ok_or_else(|| Refusal::invalid("after"))?,
+            },
         };
         let limit = request
             .limit
@@ -1070,6 +1077,28 @@ impl Runner {
         } else {
             false
         };
+        // From here on `calls` are the page's calls, `places` say where the recorded ones among
+        // them sit, and `total` counts the run's. Of recorded calls only the page's are read:
+        // a reader that walks a long run would else read all of it for each page.
+        let (mut calls, places, mut total): (Vec<RunToolCall>, Vec<(String, u32)>, usize) =
+            if rebuilt || !apart {
+                let places = if rebuilt {
+                    Vec::new()
+                } else {
+                    self.store
+                        .snapshot(&session_ref, |tx| tx.call_places(&run.run_id))?
+                };
+                let total = run.calls.len();
+                let calls = std::mem::take(&mut run.calls);
+                (
+                    calls.into_iter().skip(start).take(limit).collect(),
+                    places.into_iter().skip(start).take(limit).collect(),
+                    total,
+                )
+            } else {
+                self.store
+                    .snapshot(&session_ref, |tx| tx.call_page(&run.run_id, start, limit))?
+            };
         // A call the host reported running from a reply it hasn't stored yet has no call
         // record until that reply is stored with the call's result, when the record is
         // added after the run's others. Until then it is listed there from what the runner
@@ -1080,6 +1109,11 @@ impl Runner {
                 unstored_live_calls(tx, &session.lineage, &run.run_id)
             })?;
             for (mid, mut call) in live {
+                let index = total;
+                total += 1;
+                if !(start..start + limit).contains(&index) {
+                    continue;
+                }
                 call.dispatched_to = dispatched_to(&call.name, &session.registrations);
                 let key = format!("{mid}/{}", call.tool_call_id);
                 if self
@@ -1089,7 +1123,7 @@ impl Runner {
                 {
                     call.call_key = Some(key);
                 }
-                run.calls.push(call);
+                calls.push(call);
             }
         }
         // A call in a numbered message keeps no arguments in its record: they are rebuilt
@@ -1099,21 +1133,26 @@ impl Runner {
         // changed, the whole page is refused `served_bytes_changed`, naming the first one
         // in page order: never a partial page, never a call with missing arguments. A
         // record from an older build that has no part id gets it the same way.
-        let (places, cut_calls, routes, checks) = self.store.snapshot(&session_ref, |tx| {
-            let places = if rebuilt {
-                Vec::new()
-            } else {
-                tx.call_places(&run.run_id)?
-            };
+        let (cut_calls, routes, checks) = self.store.snapshot(&session_ref, |tx| {
             let mut cut_calls = BTreeMap::new();
-            for ((mid, id), cause) in tx.cut_calls_of(&run.run_id, None)? {
-                if let Some(ordinal) = tx.entry_ordinal(&session.lineage, &mid)? {
-                    cut_calls.insert((ordinal, id), cause);
+            if rebuilt {
+                for ((mid, id), cause) in tx.cut_calls_of(&run.run_id, None)? {
+                    if let Some(ordinal) = tx.entry_ordinal(&session.lineage, &mid)? {
+                        cut_calls.insert((ordinal, id), cause);
+                    }
+                }
+            }
+            for (call, (mid, _)) in calls.iter().zip(&places) {
+                let Some(cause) = tx.cut_cause_of(mid, &call.tool_call_id)? else {
+                    continue;
+                };
+                if let Some(ordinal) = tx.entry_ordinal(&session.lineage, mid)? {
+                    cut_calls.insert((ordinal, call.tool_call_id.clone()), cause);
                 }
             }
             let mut routes = BTreeMap::new();
             let mut checks = BTreeMap::new();
-            for (index, call) in run.calls.iter().enumerate().skip(start).take(limit) {
+            for (index, call) in calls.iter().enumerate() {
                 let own = places
                     .get(index)
                     .map(|(mid, _)| format!("{mid}/{}", call.tool_call_id));
@@ -1134,13 +1173,13 @@ impl Runner {
                     }
                 }
             }
-            Ok((places, cut_calls, routes, checks))
+            Ok((cut_calls, routes, checks))
         })?;
-        let page = start..(start + limit).min(run.calls.len());
-        let wanted: Vec<&str> = page
-            .clone()
-            .filter(|&i| run.calls[i].args.is_null() || run.calls[i].call_key.is_none())
-            .filter_map(|i| places.get(i).map(|(mid, _)| mid.as_str()))
+        let wanted: Vec<&str> = calls
+            .iter()
+            .zip(&places)
+            .filter(|(call, _)| call.args.is_null() || call.call_key.is_none())
+            .map(|(_, (mid, _))| mid.as_str())
             .collect();
         let messages = self
             .messages_by_mid_under(&session_ref, &session.lineage, &wanted, Some(guard))
@@ -1150,8 +1189,7 @@ impl Runner {
         let mut picked = Vec::new();
         let mut reasons = Vec::new();
         let mut bytes = 0;
-        for (index, call) in page.map(|i| (i, &run.calls[i])) {
-            let mut call = call.clone();
+        for (index, mut call) in calls.into_iter().enumerate() {
             if call.args.is_null() || call.call_key.is_none() {
                 let held = places.get(index).and_then(|(mid, position)| {
                     messages
@@ -1217,15 +1255,19 @@ impl Runner {
         // until it fits; a single call that still does not fit is refused.
         let (value, next) = loop {
             let end = start + picked.len();
-            let next = (end < run.calls.len()).then(|| {
-                let cursor = run
-                    .call_cursors
-                    .iter()
-                    .find(|(_, offset)| **offset == end)
-                    .map(|(cursor, _)| cursor.clone())
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-                (cursor, end)
-            });
+            let next = if end < total {
+                let held = run.call_cursors.iter().find(|(_, offset)| **offset == end);
+                let given = match held {
+                    Some((cursor, _)) => Some(cursor.clone()),
+                    None => self
+                        .store
+                        .snapshot(&session_ref, |tx| tx.call_cursor_at(&run.run_id, end))?,
+                };
+                let cursor = given.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                Some((cursor, end))
+            } else {
+                None
+            };
             let mut page = ToolCallsPage::new(&run.run_id, picked.clone());
             page.next = next.as_ref().map(|(cursor, _)| cursor.clone());
             let mut value = serde_json::to_value(&page).expect("tool page is JSON");
@@ -1497,6 +1539,80 @@ mod tests {
             ],
             "{page}"
         );
+    }
+
+    /// A page of a run's recorded calls reads the calls it lists and none of the run's
+    /// others. The pages together list each call once, in order, with its arguments, and last
+    /// a call whose reply isn't stored yet, also when that call has a page of its own.
+    #[tokio::test]
+    async fn a_page_reads_only_the_recorded_calls_it_lists() {
+        use crate::runner::stand_in::{fixture, owner};
+        const CALLS: usize = 40;
+        let f = fixture();
+        let key = owner().session_ref().unwrap();
+        let sent = f
+            .call(
+                &owner(),
+                "session.send",
+                crate::runner::tests::send("go", "s1"),
+            )
+            .await
+            .unwrap();
+        let run = sent["run_id"].as_str().unwrap();
+        f.handover_finished(&key).await;
+        let made: Vec<Value> = (0..CALLS)
+            .map(|n| opencode2_read(&format!("call_{n}"), &format!("/{n}"), "text"))
+            .collect();
+        f.host.reply(&f.host.only(), json!(made));
+        f.observe(&key).await;
+        let live = RunToolCall::new(
+            "call_live",
+            "read",
+            json!({"filePath": "/live"}),
+            "pending",
+            99,
+        )
+        .with_position(0);
+        f.runner
+            .store
+            .write(&key, |tx| tx.put_live_call(run, "m9999", &live))
+            .unwrap();
+        let mut expected: Vec<Value> = (0..CALLS)
+            .map(|n| json!([format!("call_{n}"), {"filePath": format!("/{n}")}]))
+            .collect();
+        expected.push(json!(["call_live", {"filePath": "/live"}]));
+
+        // Eight fill the last page of recorded calls, nine leave room on it.
+        for limit in [8, 9] {
+            let mut pages = Vec::new();
+            let mut after = Value::Null;
+            loop {
+                let mut ask = json!({"run_id": run, "limit": limit});
+                if after.is_string() {
+                    ask["after"] = after.clone();
+                }
+                store::records::take_cost();
+                let page = f
+                    .call(&owner(), "run.tool_calls", ask)
+                    .await
+                    .unwrap_or_else(|refusal| panic!("run.tool_calls refused: {refusal:?}"));
+                let read = store::records::take_cost().decoded[2];
+                assert!(
+                    read < 2 * limit,
+                    "a page of {limit} read {read} of {CALLS} calls"
+                );
+                pages.extend(
+                    listed(&page)
+                        .into_iter()
+                        .map(|call| json!([call[0], call[1]])),
+                );
+                after = page["next"].clone();
+                if after.is_null() {
+                    break;
+                }
+            }
+            assert_eq!(pages, expected, "pages of {limit}");
+        }
     }
 
     /// A call OpenCode 2 reports running from a reply it hasn't stored yet is listed after

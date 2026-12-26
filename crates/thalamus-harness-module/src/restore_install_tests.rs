@@ -68,7 +68,7 @@ fn backup(dir: &Path, to: &Path) {
 
 /// Every path under `dir` with its bytes. Lease files are listed by name only, since
 /// taking the lease raises the epoch written in them.
-fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+pub(super) fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     let mut out = BTreeMap::new();
     let mut pending = vec![dir.to_path_buf()];
     while let Some(next) = pending.pop() {
@@ -479,7 +479,7 @@ async fn session_retention_restore_fixture() -> Rig {
     }
 }
 
-fn retention_ack(dir: &Path) -> ModuleHelloAckBody {
+pub(super) fn retention_ack(dir: &Path) -> ModuleHelloAckBody {
     let mut ack = ack(dir);
     ack.storage.as_mut().unwrap()["storage_namespace"] = serde_json::json!(MODULE_ID);
     ack
@@ -603,6 +603,29 @@ async fn session_retention_restore_marker_for_another_file_is_ignored_and_report
     assert_eq!(retained_names(&db).len(), 4);
 }
 
+/// The computer may start again between the placement and the module's first start.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_marker_is_applied_after_the_device_number_changed() {
+    let rig = session_retention_restore_fixture().await;
+    install_with_marker(
+        &module(rig.live.clone()),
+        &request(&rig),
+        Fault::None,
+        |incoming| super::backup_marker(incoming, super::Source::Backup),
+    )
+    .unwrap();
+    let marker_path = rig.live.join(super::restore_install::RESTORE_FROM_BACKUP);
+    let mut marker: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&marker_path).unwrap()).unwrap();
+    let device = marker["file"]["dev"].as_u64().unwrap();
+    marker["file"]["dev"] = (device + 1).into();
+    std::fs::write(&marker_path, marker.to_string()).unwrap();
+    let (store, _) = start_retention(&rig.live);
+    assert_eq!(retained_names(&store), ["runner-default"]);
+    assert!(!marker_path.exists());
+}
+
 #[tokio::test]
 async fn session_retention_restore_replay_never_removes_a_later_lineage_but_legacy_entries_replay()
 {
@@ -621,6 +644,36 @@ async fn session_retention_restore_replay_never_removes_a_later_lineage_but_lega
     db.with_conn_fenced(|tx| crate::runner::replay_removal(tx, &legacy, 123))
         .unwrap();
     assert_eq!(retained_names(&db).len(), 3);
+}
+
+/// A chat's history can move to a new line, by a restore or an undo. When the chat is released
+/// after that, a backup from before still has it on the earlier line.
+#[tokio::test]
+async fn a_removal_takes_the_chat_out_of_a_copy_that_has_it_on_an_earlier_line() {
+    let rig = session_retention_restore_fixture().await;
+    let descriptor = serde_json::from_value(retention_ack(&rig.live).storage.unwrap()).unwrap();
+    let db = crate::removals::open(&descriptor).unwrap();
+    let read = "SELECT session_ref, json_extract(record,'$.lineage') FROM harness_runner_session";
+    let chats = db
+        .with_read(|conn| {
+            conn.prepare(read)?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<Vec<(String, String)>, _>>()
+        })
+        .unwrap();
+    let count = retained_names(&db).len();
+    let (reference, lineage) = &chats[0];
+    let generation = lineage.strip_prefix("lin_g").unwrap();
+    let generation: u64 = generation.split('_').next().unwrap().parse().unwrap();
+    let release = |generation| {
+        let line = crate::runner::lineage::lineage_id(reference, generation);
+        let ids = crate::runner::retention::removal_ids(reference, &line, 123, "policy_released");
+        db.with_conn_fenced(|tx| crate::runner::replay_removal(tx, &ids, 123))
+            .unwrap();
+        retained_names(&db).len()
+    };
+    assert_eq!(release(generation - 1), count, "a later chat was removed");
+    assert_eq!(release(generation + 1), count - 1);
 }
 
 #[tokio::test]
@@ -702,4 +755,34 @@ async fn session_retention_legacy_open_refuses_unknown_backup_removal_without_er
         "{refusal}"
     );
     assert_eq!(super::backup_exclusions(&store_path).unwrap().len(), 2);
+}
+
+/// The person is told how many chats come back, so one that the next start removes again
+/// isn't among them.
+#[test]
+fn a_chat_that_asked_for_no_backup_does_not_count_as_coming_back() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    assert_eq!(super::count_chats(&conn, true).unwrap(), 0, "no table yet");
+    conn.execute_batch("CREATE TABLE harness_runner_session (record TEXT)")
+        .unwrap();
+    let policy = |source: &str, backup: bool| serde_json::json!({"retention_policy": {"source": source, "policy": {"backup": backup}}});
+    for record in [
+        serde_json::json!({}),
+        policy("starter", true),
+        policy("starter", false),
+        policy("default", false),
+        serde_json::json!({"expired_at": 1}),
+    ] {
+        conn.execute(
+            "INSERT INTO harness_runner_session VALUES (?1)",
+            [record.to_string()],
+        )
+        .unwrap();
+    }
+    assert_eq!(super::count_chats(&conn, true).unwrap(), 3);
+    assert_eq!(
+        super::count_chats(&conn, false).unwrap(),
+        4,
+        "this computer's own store"
+    );
 }

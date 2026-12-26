@@ -257,6 +257,40 @@ async fn a_forks_request_extends_the_heads_and_its_tool_call_ends_the_answer() {
     );
 }
 
+/// The provider has a side question's request when the question is given up. It may have worked
+/// on it, so its row must go out. One that is given up before it was sent costs nothing.
+#[tokio::test]
+async fn a_fork_given_up_before_its_answer_knows_whether_the_provider_got_it() {
+    let rig = rig().await;
+    rig.send_captured(&main_requests()[0], |_| {}).await;
+    let lane = rig.gateway.forks();
+    let base = eventually(|| lane.base(SESSION_REF, now_ms())).await;
+    *rig.provider.headers_held.lock().unwrap() = Some(Arc::default());
+    let stop = tokio::sync::watch::Sender::new(false);
+    let ask = || ForkAsk {
+        #[cfg(feature = "test-support")]
+        test_fork_id: None,
+        effort: None,
+        branch: &[],
+        question: "Now?",
+        max_tokens: None,
+        account: None,
+        limit: Duration::from_secs(10),
+        stop: &stop,
+    };
+    let given_up = async {
+        eventually(|| (rig.received() == 2).then_some(())).await;
+        stop.send_replace(true);
+    };
+    let (sent, ()) = tokio::join!(lane.ask(&base, ask()), given_up);
+    let sent = sent.unwrap();
+    assert_eq!((sent.status, sent.reached), (None, true));
+
+    let sent = lane.ask(&base, ask()).await.unwrap();
+    assert_eq!((sent.status, sent.reached), (None, false));
+    assert_eq!(rig.received(), 2);
+}
+
 /// The head's answer that makes a tool call never joins, nor one that was still streaming
 /// when the fork was prepared: the fork's request is then the head's request and the
 /// question.

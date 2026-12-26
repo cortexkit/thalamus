@@ -1,6 +1,7 @@
 //! The chats of a store that only OpenCode 1 has opened. OpenCode 2 keeps its store in the
 //! same file, in tables of its own, which it adds when it opens the file for the first time.
-use super::{clean_title, nonnegative_integer, opencode2, Session, Subagent};
+use super::{clean_title, decode_session_row, opencode2, Session};
+use crate::sqlite_integer::read_u64;
 use rusqlite::{Connection, OptionalExtension};
 
 /// Whether `conn` is such a store. One with OpenCode 2's tables was converted by it.
@@ -59,25 +60,7 @@ pub(super) fn sessions(
     let index = message_index(conn)?;
     let mut rows = conn
         .prepare(&page_query(&index))?
-        .query_map((time, id, i64::from(limit) + 1), |row| {
-            Ok(Session {
-                session: row.get(0)?,
-                title: row
-                    .get::<_, Option<String>>(1)?
-                    .as_deref()
-                    .and_then(clean_title)
-                    .unwrap_or_default(),
-                folder: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                created_at_ms: nonnegative_integer(row, 3)?,
-                updated_at_ms: nonnegative_integer(row, 4)?,
-                writer_version: row.get(5)?,
-                message_count: nonnegative_integer(row, 6)?,
-                subagent: Subagent::No,
-                supported: true,
-                unsupported: None,
-                installed: None,
-            })
-        })?
+        .query_map((time, id, i64::from(limit) + 1), decode_session_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let api = has(conn, "index", "session_message_session_type_seq_idx")?;
     // The extra row only signals another page.
@@ -100,7 +83,7 @@ pub(super) fn sessions(
                      INDEXED BY session_message_session_type_seq_idx
                      WHERE session_id=?1 AND type IN ('user', 'assistant')",
                 )?
-                .query_row([&row.session], |count| nonnegative_integer(count, 0))?;
+                .query_row([&row.session], |count| read_u64(count, 0))?;
         }
         if row.title.is_empty() {
             row.title = if api {

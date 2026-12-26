@@ -6,12 +6,14 @@ use super::{groups, host, store, Binding, Refusal, Runner, SessionRecord};
 use crate::neutral::antigravity;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use cortexkit_role_compaction::part::{PartBody, ToolStatus};
+use cortexkit_role_compaction::read::Entry;
 use cortexkit_role_llm_runner::{ops, output_refs as wire};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Mutex, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
+use tokio::sync::Notify;
 
 pub(crate) type Catalog = BTreeMap<String, Vec<wire::ReferenceSlot>>;
 
@@ -455,13 +457,22 @@ type Sets = Vec<(Option<String>, wire::Resolution)>;
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MOST: Duration = Duration::from_secs(60);
 
-/// What one runner retries in the background: the sessions whose owed reference work a
-/// task is looking after, each with whether more work failed while that task was trying,
-/// and whether the runner has taken up the work an earlier process left owed.
+/// What one runner does in the background: the sessions whose owed reference work a task is
+/// looking after, and whether the runner has taken up the work an earlier process left owed.
 struct Retries {
     runner: Weak<Runner>,
     resumed: bool,
-    sessions: BTreeMap<String, bool>,
+    sessions: BTreeMap<String, LookedAfter>,
+}
+
+/// What a session's task is told while it runs.
+#[derive(Default)]
+struct LookedAfter {
+    /// More work is owed or failed since the task's last try began, so it must not stop
+    /// after that try.
+    again: bool,
+    /// Ends the task's wait: a reply just stored doesn't wait for an older one's retry.
+    wake: Arc<Notify>,
 }
 
 /// Every runner's [`Retries`], found by the runner's own reference. A runner that is gone
@@ -526,12 +537,12 @@ impl Runner {
             return;
         }
         // A session that can't be read now is found by the next intake or the next start.
-        let owes = self.store.snapshot(session_ref, |tx| tx.owes_output_refs());
-        let (Ok(true), Some(runner)) = (owes, self.self_ref.upgrade()) else {
-            return;
-        };
-        let session_ref = session_ref.to_owned();
-        tokio::spawn(async move { runner.record_output_refs(&session_ref, &[]).await });
+        if matches!(
+            self.store.snapshot(session_ref, |tx| tx.owes_output_refs()),
+            Ok(true)
+        ) {
+            self.look_after_output_refs(session_ref, true);
+        }
     }
 
     /// Resolve and record the output references the session's finished
@@ -546,20 +557,26 @@ impl Runner {
     /// the work an earlier process left in every other session, including sessions that
     /// take in no new message.
     pub async fn record_output_refs(&self, session_ref: &str, rows: &[Value]) {
-        if !retries(&self.self_ref, |retries| retries.resumed)
-            && self.resume_output_refs(Some(session_ref))
-        {
-            retries(&self.self_ref, |retries| retries.resumed = true);
-        }
+        self.resume_output_refs_once(session_ref);
         match self.resolve_output_refs(session_ref, rows).await {
             Ok(true) => {}
-            Ok(false) => self.retry_output_refs(session_ref),
+            Ok(false) => self.look_after_output_refs(session_ref, false),
             Err(refusal) => {
                 tracing::warn!(target: "thalamus-harness.runner", session = %session_ref,
                     code = %refusal.code, refusal_message = %refusal.message,
                     "output references were not recorded; they are tried again later");
-                self.retry_output_refs(session_ref);
+                self.look_after_output_refs(session_ref, false);
             }
+        }
+    }
+
+    /// Take up the reference work an earlier process left in the sessions other than
+    /// `session_ref`, unless this process already has.
+    fn resume_output_refs_once(&self, session_ref: &str) {
+        if !retries(&self.self_ref, |retries| retries.resumed)
+            && self.resume_output_refs(Some(session_ref))
+        {
+            retries(&self.self_ref, |retries| retries.resumed = true);
         }
     }
 
@@ -581,7 +598,7 @@ impl Runner {
                     .iter()
                     .filter(|session_ref| Some(session_ref.as_str()) != except)
                 {
-                    self.retry_output_refs(session_ref);
+                    self.look_after_output_refs(session_ref, false);
                 }
                 true
             }
@@ -593,34 +610,48 @@ impl Runner {
         }
     }
 
-    /// Try `session_ref`'s owed reference work again in the background, waiting longer
-    /// after each failed try, until none is left. One task looks after a session at a
-    /// time; work that fails while it runs makes it try once more before it stops.
-    fn retry_output_refs(&self, session_ref: &str) {
-        let start = retries(&self.self_ref, |retries| {
-            match retries.sessions.get_mut(session_ref) {
-                Some(again) => {
-                    *again = true;
-                    false
+    /// Try `session_ref`'s owed reference work in the background until none is left, waiting
+    /// longer after each failed try. The first try is made at once when `now`, for replies
+    /// just stored, else after a wait, for work that just failed. One task looks after a
+    /// session at a time: each try reads every reply that owes, so two at once would only ask
+    /// the host the same again. Work that comes while the task runs makes it try once more
+    /// before it stops, and at once when `now`.
+    fn look_after_output_refs(&self, session_ref: &str, now: bool) {
+        let started = retries(&self.self_ref, |retries| {
+            if let Some(task) = retries.sessions.get_mut(session_ref) {
+                task.again = true;
+                if now {
+                    task.wake.notify_one();
                 }
-                None => {
-                    retries.sessions.insert(session_ref.to_owned(), false);
-                    true
-                }
+                return None;
             }
+            let task = LookedAfter::default();
+            let wake = task.wake.clone();
+            retries.sessions.insert(session_ref.to_owned(), task);
+            Some(wake)
         });
-        if !start {
+        let Some(wake) = started else {
             return;
-        }
+        };
         let runner = self.self_ref.clone();
         let session_ref = session_ref.to_owned();
         tokio::spawn(async move {
-            let mut wait = RETRY_FIRST;
+            let mut wait = if now { Duration::ZERO } else { RETRY_FIRST };
             loop {
-                tokio::time::sleep(wait).await;
+                let waited = tokio::select! {
+                    () = tokio::time::sleep(wait) => true,
+                    () = wake.notified() => false,
+                };
                 let Some(live) = runner.upgrade() else {
                     return;
                 };
+                // The try reads what is owed after this, so it covers what was told so far.
+                retries(&runner, |retries| {
+                    if let Some(task) = retries.sessions.get_mut(&session_ref) {
+                        task.again = false;
+                    }
+                });
+                live.resume_output_refs_once(&session_ref);
                 let done = match live.resolve_output_refs(&session_ref, &[]).await {
                     Ok(done) => done,
                     Err(refusal) => {
@@ -631,20 +662,21 @@ impl Runner {
                     }
                 };
                 if !done {
-                    wait = (wait * 2).min(RETRY_MOST);
+                    // Only a wait that ran out makes the next one longer: many replies stored
+                    // within a second don't put off the retry by a minute.
+                    let next = if waited { wait * 2 } else { wait };
+                    wait = next.clamp(RETRY_FIRST, RETRY_MOST);
                     continue;
                 }
                 let again = retries(&runner, |retries| {
-                    match retries.sessions.get_mut(&session_ref) {
-                        Some(again) if *again => {
-                            *again = false;
-                            true
-                        }
-                        _ => {
-                            retries.sessions.remove(&session_ref);
-                            false
-                        }
+                    let again = retries
+                        .sessions
+                        .get(&session_ref)
+                        .is_some_and(|task| task.again);
+                    if !again {
+                        retries.sessions.remove(&session_ref);
                     }
+                    again
                 });
                 if !again {
                     return;
@@ -775,6 +807,15 @@ impl Runner {
         let keys = self.store.snapshot(session_ref, |tx| {
             call_keys(tx, session, mid, message, &reply)
         })?;
+        // Most replies name no number. Their sets don't depend on the request that wrote
+        // them, so it isn't looked up.
+        let unresolved = reply.sets(&keys, catalog, &BTreeMap::new());
+        if unresolved
+            .iter()
+            .all(|(_, resolution)| resolution.records.iter().all(|record| record.tag.is_none()))
+        {
+            return Ok(Some(unresolved));
+        }
         if work.created.is_none() {
             let written = super::compaction::RowFacts(&[row]).replies(&session.harness);
             work.created = written.first().map(|(_, at)| *at);
@@ -791,8 +832,7 @@ impl Runner {
         }
         let mut targets = BTreeMap::new();
         if let (Some((rendered_at, shown)), Some(compaction)) = (&work.writing, &compaction) {
-            let wanted: std::collections::BTreeSet<u64> = reply
-                .sets(&keys, catalog, &BTreeMap::new())
+            let wanted: std::collections::BTreeSet<u64> = unresolved
                 .iter()
                 .flat_map(|(_, resolution)| resolution.records.iter().take(wire::MAX_REFERENCES))
                 .filter_map(|record| record.tag.as_deref()?.parse().ok())
@@ -800,7 +840,10 @@ impl Runner {
                 .collect();
             // The session's entries before the reply, numbered as the runner numbers them
             // now: mapped only for a reply that names a number with no record.
-            let mut counted: Option<Vec<cortexkit_role_compaction::read::Entry>> = None;
+            let mut counted: Option<Vec<Entry>> = None;
+            // The parts that the numbers name, by the message that holds them. Several numbers
+            // often name parts of one message, which is asked of the host once.
+            let mut sources: BTreeMap<String, Vec<(u64, String)>> = BTreeMap::new();
             for number in wanted {
                 let recorded = compaction
                     .sessions
@@ -840,13 +883,20 @@ impl Runner {
                         })
                     }
                 };
-                let Some((source_mid, part)) = named else {
-                    continue;
-                };
+                if let Some((source_mid, part)) = named {
+                    sources.entry(source_mid).or_default().push((number, part));
+                }
+            }
+            for (source_mid, parts) in sources {
                 if session.harness != host::OPENCODE2 {
-                    let target = self.shown_target(session_ref, session, &source_mid, &part);
-                    if let Some(target) = target.await? {
-                        targets.insert(number, target);
+                    let read = self.entry_with_results(session_ref, session, &source_mid);
+                    let Some((entry, rows)) = read.await? else {
+                        continue;
+                    };
+                    for (number, part) in parts {
+                        let target =
+                            self.shown_target(session_ref, session, &entry, &rows, &part)?;
+                        targets.extend(target.map(|target| (number, target)));
                     }
                     continue;
                 }
@@ -858,11 +908,16 @@ impl Runner {
                 let Some(source) = source else {
                     continue;
                 };
-                if let Some(target) = self.store.snapshot(session_ref, |tx| {
-                    opencode2_target(tx, session, &source, &part)
-                })? {
-                    targets.insert(number, target);
-                }
+                let found = self.store.snapshot(session_ref, |tx| {
+                    parts
+                        .iter()
+                        .map(|(number, part)| {
+                            let target = opencode2_target(tx, session, &source, part)?;
+                            Ok(target.map(|target| (*number, target)))
+                        })
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })?;
+                targets.extend(found.into_iter().flatten());
             }
         }
         Ok(Some(reply.sets(&keys, catalog, &targets)))
@@ -885,22 +940,21 @@ impl Runner {
         Ok(rows.remove(mid))
     }
 
-    /// What part `part` of message `mid` offers a reference on Pi, Claude Code and
+    /// What part `part` of the message `entry` offers a reference on Pi, Claude Code and
     /// Antigravity, which keep a call's result in a later message: the result as the session
     /// stores it, without the notes a request adds to it, or its first picture when it has no
-    /// text. A part that isn't a call resolves with no content. `None` for a call without a
-    /// result, and for a message that is gone.
-    async fn shown_target(
+    /// text. `rows` are the message and those that hold its calls' results
+    /// ([`Self::entry_with_results`]). A part that isn't a call resolves with no content.
+    /// `None` for a call without a result.
+    fn shown_target(
         &self,
         session_ref: &str,
         session: &SessionRecord,
-        mid: &str,
+        entry: &Entry,
+        rows: &[Value],
         part: &str,
     ) -> Result<Option<wire::Target>, Refusal> {
-        let read = self.entry_with_results(session_ref, session, mid).await?;
-        let Some((entry, rows)) = read else {
-            return Ok(None);
-        };
+        let mid = entry.mid.as_str();
         let Some(held) = entry.parts.iter().find(|held| held.id == part) else {
             return Ok(None);
         };
@@ -957,7 +1011,7 @@ impl Runner {
             let stored = |step: &str, sha256: &str| {
                 super::attachments::step_picture(reader.as_deref()?, step, 0, sha256)
             };
-            if let Some((mime, bytes)) = result_picture(&rows, part, stored) {
+            if let Some((mime, bytes)) = result_picture(rows, part, stored) {
                 target.content = bytes;
                 target = target.with_image(mime);
             }

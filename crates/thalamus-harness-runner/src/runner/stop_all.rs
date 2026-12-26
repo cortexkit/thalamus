@@ -1,11 +1,15 @@
 //! `session.stop_all` (llm-runner `stop_all`): stop a run and request provider cleanup.
 //! Ordinary Stop (`run.cancel`) ends only the turn; work a tool provider runs for the
 //! session (a handed-back call, a background command, a consult) may go on. The runner
-//! cancels the named or active run as an immediate Stop does, then asks the eligible
+//! cancels the named or current run as an immediate Stop does, then asks the eligible
 //! tool providers to stop their work for the session (`tool.stop_session`, tool-provider
 //! `stop-session/v1`). Each provider gets an outcome in the reply, even if it wasn't
 //! contacted. The spawned cancellation, end polling and provider calls share a
 //! 15-second deadline.
+//!
+//! A provider stops whatever runs for the session at that moment. So no prompt goes out
+//! until every provider has answered: a message that waited would otherwise start its turn
+//! in between, and lose that turn's commands.
 use super::*;
 use cortexkit_role_llm_runner::stop_all::{
     self as contract, outcomes, ProviderStop, RunnerStop, StopAllReply,
@@ -15,7 +19,70 @@ use cortexkit_role_tool_provider::{ops::TOOL_STOP_SESSION, STOP_SESSION_V1};
 /// How often the runner looks whether the cancelled turn's end is stored yet.
 const TURN_END_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// The `session.stop_all` requests in progress: the session, the request's id, and the lock that
+/// repeats of the same request take one after the other.
+pub(super) type InProgress = BTreeMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
+
+/// A `session.stop_all` in progress. While one is there, no prompt of its session goes out.
+struct Stopping<'a> {
+    runner: &'a Runner,
+    request: (String, String),
+    turn: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for Stopping<'_> {
+    fn drop(&mut self) {
+        let mut stopping = self.runner.stopping_everything.lock().unwrap();
+        self.turn = None;
+        // A repeat that waits for its turn keeps the entry.
+        if stopping
+            .get(&self.request)
+            .is_none_or(|lock| Arc::strong_count(lock) > 1)
+        {
+            return;
+        }
+        stopping.remove(&self.request);
+        // A message that waited for this starts its turn now, not with the next event.
+        if let (Some(runner), Ok(tokio)) = (
+            self.runner.self_ref.upgrade(),
+            tokio::runtime::Handle::try_current(),
+        ) {
+            let session_ref = self.request.0.clone();
+            tokio.spawn(async move { runner.observe(&session_ref).await });
+        }
+    }
+}
+
 impl Runner {
+    /// Whether a `session.stop_all` still waits for the turn's end or for a provider.
+    pub(super) fn stops_everything(&self, session_ref: &str) -> bool {
+        self.stopping_everything
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|(session, _)| session == session_ref)
+    }
+
+    /// Wait for the same request, if it is still in progress: its reply is this one's too. It
+    /// ends soon after its budget.
+    async fn stop_everything_turn(&self, session_ref: &str, request_id: &str) -> Stopping<'_> {
+        let request = (session_ref.to_owned(), request_id.to_owned());
+        let lock = self
+            .stopping_everything
+            .lock()
+            .unwrap()
+            .entry(request.clone())
+            .or_default()
+            .clone();
+        let mut stopping = Stopping {
+            runner: self,
+            request,
+            turn: None,
+        };
+        stopping.turn = Some(lock.lock_owned().await);
+        stopping
+    }
+
     pub(super) async fn stop_all(
         &self,
         binding: &Binding,
@@ -71,6 +138,9 @@ impl Runner {
         ) {
             return Err(Refusal::not_owner(Some(&session.owner)));
         }
+        let _stopping = self
+            .stop_everything_turn(&session_ref, &request.request_id)
+            .await;
         if let Some(first) = self
             .store
             .read(&session_ref, |tx| tx.stop_all_reply(&request.request_id))?
@@ -85,11 +155,12 @@ impl Runner {
             ),
             None => None,
         };
-        // The addressed run, or without one the session's active run, ends as `run.cancel`
-        // with `at: "now"` ends it; a run that already ended needs nothing.
+        // The addressed run, or without one the session's current run, ends as `run.cancel`
+        // with `at: "now"` ends it; a run that already ended needs nothing. The current run
+        // can still be stored as `pending`: the host has its prompt but hasn't reported it.
         let ending = match &addressed {
             Some(run) => (!run.terminal()).then(|| run.run_id.clone()),
-            None => self.active_run_id(&session_ref),
+            None => self.current_run_to_cancel(&session_ref)?,
         };
         ended_run.clone_from(&ending);
         if let Some(run_id) = &ending {
@@ -125,28 +196,24 @@ impl Runner {
             Some(run_id) => self.turn_end_stored(&session_ref, run_id, deadline).await,
             None => true,
         };
+        if !ended {
+            // Nothing is stored, so the same request asks the providers when it is repeated.
+            tracing::warn!(target: "runner", session = %session_ref,
+                "stop_all: the cancelled turn's end was not stored within the budget");
+            return Err(Refusal::transient("the turn hasn't ended yet"));
+        }
         let providers = stop_providers(&session, addressed.as_ref());
-        let replies = if ended {
+        let replies = {
             let _move_activity =
                 self.move_activity(&session_ref, crate::agent_data::freeze::Work::Write)?;
             self.ask_providers_to_stop(&session, &providers, &request.request_id, deadline)
                 .await
-        } else {
-            // Polling didn't find a terminal or absent run within the budget, so no
-            // provider was asked.
-            tracing::warn!(target: "runner", session = %session_ref,
-                "stop_all: the cancelled turn's end was not stored within the budget");
-            providers
-                .iter()
-                .map(|provider| ProviderStop::new(provider, outcomes::NO_ANSWER))
-                .collect()
         };
         // Work of the runner's own for the session (none it can stop yet) would be listed
         // in `runner.items`.
         let reply = serde_json::to_value(StopAllReply::new(replies, RunnerStop::new(Vec::new())))
             .expect("a stop reply is JSON");
-        // The first complete reply is stored before anyone is answered; a request that
-        // raced this one with the same id is answered with whichever was stored first.
+        // The first complete reply is stored before anyone is answered.
         Ok(self.store.write(&session_ref, |tx| {
             tx.keep_stop_all_reply(&request.request_id, &reply, crate::now().0)
         })?)
@@ -163,7 +230,7 @@ impl Runner {
         let ended = || {
             let run: Option<RunRecord> = self
                 .store
-                .read(session_ref, |tx| tx.run(run_id))
+                .read(session_ref, |tx| tx.run_state(run_id))
                 .ok()
                 .flatten();
             run.is_none_or(|run| run.terminal())
