@@ -2,16 +2,21 @@ use serde::Deserialize;
 use serde_json::{value::RawValue, Value};
 
 use super::{decode_mutation, DiscoverableHarness, StatusReader};
-use crate::runner::Refusal;
+use crate::{
+    harness_versions::Harness,
+    runner::{Refusal, Runner},
+};
 
 pub(crate) const STATUS: &str = "harness.status";
 pub(crate) const INSTALL: &str = "harness.install";
 pub(crate) const REMOVE: &str = "harness.remove";
+pub(crate) const CHOOSE_FOLDER: &str = "agent_streams.choose_folder";
 
 pub(crate) enum WireOp {
     Status,
     Install,
     Remove,
+    ChooseFolder,
 }
 
 impl WireOp {
@@ -20,6 +25,7 @@ impl WireOp {
             Self::Status => STATUS,
             Self::Install => INSTALL,
             Self::Remove => REMOVE,
+            Self::ChooseFolder => CHOOSE_FOLDER,
         }
     }
 }
@@ -43,6 +49,7 @@ impl WireRequest {
             STATUS => WireOp::Status,
             INSTALL => WireOp::Install,
             REMOVE => WireOp::Remove,
+            CHOOSE_FOLDER => WireOp::ChooseFolder,
             _ => return None,
         };
         Some(Self {
@@ -57,40 +64,76 @@ impl WireRequest {
             .map_or(b"null", |p| p.get().as_bytes())
     }
 
-    pub(crate) fn confirmation(&self, reader: &StatusReader) -> Result<Option<String>, Refusal> {
-        let name = |harness| match harness {
-            DiscoverableHarness::ClaudeCode => "Claude Code",
-            DiscoverableHarness::Antigravity => "Antigravity",
-            DiscoverableHarness::OpenCode | DiscoverableHarness::OpenCodeSignIns => "OpenCode",
-            DiscoverableHarness::Pi => "Pi",
-        };
+    pub(crate) fn needs_runner(&self) -> bool {
+        matches!(self.op, WireOp::ChooseFolder)
+    }
+
+    pub(crate) fn confirmation(
+        &self,
+        reader: Option<&StatusReader>,
+    ) -> Result<Option<String>, Refusal> {
+        let name = |harness: DiscoverableHarness| Harness::from(harness).name();
         // A person reads this in the question whether it's them.
         Ok(Some(match self.op {
-            WireOp::Status => return Ok(None),
+            WireOp::Status | WireOp::ChooseFolder => return Ok(None),
             WireOp::Install => format!(
                 "Install {} for CortexKit",
                 name(decode_mutation(self.params())?)
             ),
             WireOp::Remove => format!(
                 "Remove CortexKit's copy of {}",
-                name(reader.check_remove(self.params())?)
+                name(management(reader)?.check_remove(self.params())?)
             ),
         }))
     }
 
     pub(crate) async fn serve(
         &self,
-        reader: &StatusReader,
+        reader: Option<&StatusReader>,
+        runner: Option<&Runner>,
     ) -> Result<serde_json::Result<Value>, Refusal> {
         match self.op {
-            WireOp::Status => reader.status(self.params()).await.map(serde_json::to_value),
-            WireOp::Install => reader
+            WireOp::Status => management(reader)?
+                .status(self.params())
+                .await
+                .map(serde_json::to_value),
+            WireOp::Install => management(reader)?
                 .install(self.params())
                 .await
                 .map(serde_json::to_value),
-            WireOp::Remove => reader.remove(self.params()).await.map(serde_json::to_value),
+            WireOp::Remove => management(reader)?
+                .remove(self.params())
+                .await
+                .map(serde_json::to_value),
+            WireOp::ChooseFolder => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Choice {
+                    session_ref: String,
+                    folder: String,
+                }
+                let choice: Choice = serde_json::from_slice(self.params())
+                    .map_err(|why| Refusal::new("invalid_request", &why.to_string(), None))?;
+                let runner = runner.ok_or_else(|| {
+                    Refusal::new("unavailable", "the runner is not available", None)
+                })?;
+                runner
+                    .choose_return_folder(&choice.session_ref, std::path::Path::new(&choice.folder))
+                    .await?;
+                Ok(Ok(serde_json::json!({"result": {"state": "restoring"}})))
+            }
         }
     }
+}
+
+fn management(reader: Option<&StatusReader>) -> Result<&StatusReader, Refusal> {
+    reader.ok_or_else(|| {
+        Refusal::new(
+            "unavailable",
+            "harness management has no module data directory",
+            None,
+        )
+    })
 }
 
 #[cfg(test)]
@@ -116,7 +159,7 @@ fn the_question_names_cortexkit_and_the_program() {
     ] {
         let body = serde_json::json!({"method": method, "params": {"harness": harness}});
         let request = WireRequest::parse(body.to_string().as_bytes()).unwrap();
-        let question = request.confirmation(&reader).ok().flatten();
+        let question = request.confirmation(Some(&reader)).ok().flatten();
         assert_eq!(question.as_deref(), Some(summary));
     }
 }

@@ -16,7 +16,10 @@ use cortexkit_role_compaction::read::Entry;
 use cortexkit_role_llm_runner::display::{DisplayEntry, Limits};
 use cortexkit_role_llm_runner::history::HistoryEntry;
 use cortexkit_role_llm_runner::read::{descriptors::DESCRIPTOR_MESSAGE_MAX, MediaMode};
-use cortexkit_role_llm_runner::{errors, sealed::check_parts};
+use cortexkit_role_llm_runner::{
+    errors::{self, sealed_part_reasons as reasons},
+    sealed::check_parts,
+};
 use serde_json::{json, Value};
 use thalamus_harness_archive::{
     display_row, read_row, ArchiveError, ClosedRow, Numbered, Reader, SealedPart, SealedThrough,
@@ -93,6 +96,11 @@ pub(in crate::runner) enum Named<'a> {
     /// The key of a call that this module's runner made.
     Call(&'a str),
 }
+
+/// How long after a chat was activated on this computer a part whose files aren't here counts as
+/// on its way. Each module puts its own parts in place, and a reader can't see how far another
+/// one is.
+const ARRIVES_WITHIN_MS: u64 = 10 * 60 * 1000;
 
 /// How many messages one look into a part takes at most.
 const ROWS_AT_ONCE: u64 = 32;
@@ -175,7 +183,8 @@ impl Runner {
             .find(|part| (part.first..=part.through.ordinal).contains(&ordinal))
             .ok_or_else(|| Refusal::invalid("from_ordinal"))?;
         Ok((
-            self.closed_part_reader(&part, border).await?,
+            self.closed_part_reader(Some(session_ref), &part, border)
+                .await?,
             part.first,
             part.through.ordinal.min(border.ordinal),
         ))
@@ -187,7 +196,7 @@ impl Runner {
         &self,
         part: &SealedPart,
     ) -> Result<Option<(u64, (u64, String))>, Refusal> {
-        let reader = self.closed_part_reader(part, &part.through).await?;
+        let reader = self.closed_part_reader(None, part, &part.through).await?;
         let (first, through) = (part.first, part.through.ordinal);
         let (first, last) = blocking(move || async move {
             Ok((reader.rows(first, 1).await?, reader.rows(through, 1).await?))
@@ -203,8 +212,11 @@ impl Runner {
             }))
     }
 
+    /// Open `part`, which the chat of `session_ref` needs. `None` for a part that a change of
+    /// harness only looks at.
     async fn closed_part_reader(
         &self,
+        session_ref: Option<&str>,
         part: &SealedPart,
         border: &SealedThrough,
     ) -> Result<Arc<Reader>, Refusal> {
@@ -217,7 +229,16 @@ impl Runner {
             )
         })?;
         let failed = |error: ArchiveError| unreadable(through, &error);
-        let reader = files.reader(part).await.map_err(failed)?;
+        let reader = match files.reader(part).await {
+            Err(error) if error.reason() == reasons::MISSING && self.may_arrive(session_ref)? => {
+                return Err(refused(
+                    through,
+                    reasons::IO,
+                    "their files are on their way from another computer",
+                ));
+            }
+            reader => reader.map_err(failed)?,
+        };
         // The reference vouches for its own end, not for a border before it.
         if part.through.ordinal >= border.ordinal {
             let (reader, border) = (reader.clone(), border.clone());
@@ -231,6 +252,18 @@ impl Runner {
             }
         }
         Ok(reader)
+    }
+
+    /// Whether the chat of `session_ref` came to this computer so short a time ago that files of
+    /// its parts can still come. The time is kept with the move, so a restart doesn't end it.
+    fn may_arrive(&self, session_ref: Option<&str>) -> Result<bool, Refusal> {
+        let Some(session_ref) = session_ref else {
+            return Ok(false);
+        };
+        let since = self.store.read(session_ref, |tx| {
+            crate::agent_data::receive::activated_at(tx.tx, session_ref)
+        })?;
+        Ok(since.is_some_and(|at| self.now() < at.saturating_add(ARRIVES_WITHIN_MS)))
     }
 
     /// Up to `limit` closed messages of `span` that `keep` measures at no more than `cap` bytes
@@ -421,7 +454,9 @@ impl Runner {
         named: Named<'_>,
     ) -> Result<Option<ClosedRow>, Refusal> {
         for part in self.closed_parts(session_ref, border)?.into_iter().rev() {
-            let reader = self.closed_part_reader(&part, border).await?;
+            let reader = self
+                .closed_part_reader(Some(session_ref), &part, border)
+                .await?;
             let found = match named {
                 Named::Mid(mid) => {
                     let mid = mid.to_owned();
@@ -454,7 +489,7 @@ impl Runner {
     ) -> Result<Option<String>, Refusal> {
         let mids = Arc::new(mids);
         for part in parts {
-            let reader = self.closed_part_reader(part, &part.through).await?;
+            let reader = self.closed_part_reader(None, part, &part.through).await?;
             let (mids, through) = (mids.clone(), part.through.ordinal);
             let found = blocking(move || async move {
                 for mid in mids.iter() {
@@ -483,7 +518,9 @@ impl Runner {
             if tag <= part.tag_before || tag > part.through.tag_checkpoint {
                 continue;
             }
-            let reader = self.closed_part_reader(&part, border).await?;
+            let reader = self
+                .closed_part_reader(Some(session_ref), &part, border)
+                .await?;
             let found = blocking(move || async move { reader.row_by_tag(tag).await })
                 .await
                 .map_err(|error| unreadable(part.through.ordinal, &error))?;
@@ -505,7 +542,9 @@ impl Runner {
         sha256: &str,
     ) -> Result<Option<(String, Vec<u8>)>, Refusal> {
         for part in self.closed_parts(session_ref, border)?.into_iter().rev() {
-            let reader = self.closed_part_reader(&part, border).await?;
+            let reader = self
+                .closed_part_reader(Some(session_ref), &part, border)
+                .await?;
             let sha256 = sha256.to_owned();
             let found = blocking(move || async move { reader.medium(&sha256).await })
                 .await

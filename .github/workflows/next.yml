@@ -1,0 +1,60 @@
+name: The step from the public version
+
+# Not for main.
+on:
+  push:
+    branches: ['public-update-*']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  PUBLIC: v0.1.0
+
+jobs:
+  update:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults: { run: { working-directory: thalamus } }
+    steps:
+      - uses: actions/checkout@v5
+        with: { path: thalamus, persist-credentials: false }
+      - uses: actions/checkout@v5
+        with: { repository: cortexkit/subconscious, ref: 3ac7d34727c8ecb3a665d8b923a2c8b8dbbadf4b, path: subconscious, persist-credentials: false }
+      - uses: actions/checkout@v5
+        with: { ref: v0.1.0, path: public, persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - run: mkdir -p "$HOME/.local/share" && chmod go-w "$HOME" "$HOME/.local" "$HOME/.local/share"
+      - name: Programs
+        run: |
+          set -eux
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          H=$RUNNER_TEMP/hosts; mkdir -p $H/public
+          E() { echo "$1=$2" >> $GITHUB_ENV; }
+          bash probes/opencode-linux/fetch.sh $H/oc 2.6.7; E THALAMUS_OPENCODE2_BIN $H/oc/opencode
+          bash probes/claude-code-linux/fetch.sh $H/cc; E THALAMUS_CLAUDE_CODE_BIN $H/cc/claude
+          for d in . ../public; do (cd $d/pi-extension/thalamus && npm ci --ignore-scripts --no-audit --no-fund); done
+          for d in . ../public; do (cd $d/opencode2-plugin/thalamus && npm ci --ignore-scripts --no-audit --no-fund); done
+          E PI_BIN $PWD/pi-extension/thalamus/node_modules/.bin/pi
+          curl -fsSL --retry 5 -o $H/public/m.zip https://github.com/cortexkit/thalamus/releases/download/$PUBLIC/ck-thalamus-harness-linux-x64.zip
+          (cd $H/public && unzip -q m.zip && find . -type f | head -20)
+          P=$(find $H/public -type f -name ck-thalamus-harness | head -1); chmod 755 $P; $P --version
+          E THALAMUS_TEST_PUBLIC_MODULE $P; E THALAMUS_TEST_PUBLIC_TREE $(realpath ../public)
+          E THALAMUS_SUBCONSCIOUS_ROOT $(realpath ../subconscious)
+          git status --short | head
+      - name: The service
+        working-directory: subconscious
+        run: cargo build --locked -p subc-core --bin ck-subc 2>&1 | tail -3 || true
+      - name: Build
+        run: cargo test --locked -p thalamus-harness-module --features restart-survival-real --test restart_survival_real --no-run
+      - name: While the service runs
+        run: cargo test --locked -p thalamus-harness-module --features restart-survival-real --test restart_survival_real -- --include-ignored --nocapture --test-threads=1 an_update_while_the_service_runs 2>&1 | cut -c1-3000
+        shell: bash -o pipefail {0}
+      - name: With the service
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p thalamus-harness-module --features restart-survival-real --test restart_survival_real -- --include-ignored --nocapture --test-threads=1 an_update_with_the_service 2>&1 | cut -c1-3000
+        shell: bash -o pipefail {0}

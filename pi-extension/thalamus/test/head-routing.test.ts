@@ -3,6 +3,7 @@ import test from "node:test";
 import { createHeadConnector } from "../head/connect.ts";
 import { installRouting, MAX_DEADLINE_MS, validOutputCap, validTurnNotes } from "../head/routing.ts";
 import { createPlanNotes } from "../head/plan-notes.ts";
+import { clearChosenTier, tierPayload } from "../head/service-tier.ts";
 import type { RoutingAccessor } from "../head/routing.ts";
 import type { HeadSession } from "../head/bootstrap.ts";
 import type { RoutingBody, TurnNote } from "../wire.ts";
@@ -45,6 +46,22 @@ test("an_attached_head_relays_account_for_and_returns_routings_choice", async ()
   assert.equal(r.requests[1].payload.deadline_ms, 300, "the module is told the caller's deadline");
   await handle.accountFor({ provider: "anthropic", modelId: "m" }, { deadlineMs: 60_000 });
   assert.equal(r.requests[2].deadline, MAX_DEADLINE_MS, "no call waits past the cap");
+});
+
+test("the_level_routing_chose_with_the_account_reaches_the_request_of_each_provider_that_has_one", async () => {
+  const choice = { account_id: "acct-1", credential_id: "cred-1" };
+  rig(() => ({ choice, service_tier_chosen: "fast" }));
+  for (const [provider, api, level] of [
+    ["openai", "openai-codex-responses", { service_tier: "priority" }],
+    ["openai-platform", "openai-responses", { service_tier: "priority" }],
+    ["anthropic-platform", "anthropic-messages", { speed: "fast" }],
+    ["anthropic", "anthropic-messages", undefined],
+  ] as const) {
+    clearChosenTier("attached");
+    assert.deepEqual(await routing("attached")!.accountFor({ provider, modelId: "m" }), choice);
+    assert.deepEqual(tierPayload("attached", { api, provider, id: "m" }, {}), level, provider);
+  }
+  clearChosenTier("attached");
 });
 
 test("an_account_ask_forwards_the_integer_hold_budget_independently_of_the_rpc_deadline", async () => {

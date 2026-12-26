@@ -56,7 +56,7 @@ pub(super) fn install(
     let hooks = json!({
         "thalamus-tool-gate": {
             "PreToolUse": [{
-                "matcher": "^(manage_task|list_resources|read_resource)$",
+                "matcher": format!("^({})$", super::gateway::run_limits::OWN_TOOLS.join("|")),
                 "hooks": [{"type": "command", "command": format!("{quoted} {COMMAND}{argument}"), "timeout": 5}]
             }]
         }
