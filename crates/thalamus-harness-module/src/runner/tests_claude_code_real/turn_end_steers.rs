@@ -603,6 +603,8 @@ async fn real_claude_code_an_interrupting_send_takes_the_waiting_steer_into_its_
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_two_steers_waiting_at_a_turns_end_land_on_their_one_row() {
     let rig = Rig::start_with("cc-two-steers-at-end", None, &plans()).await;
+    // Without the gateway the host doesn't know that the steers' request is under way.
+    let _gateway = rig.through_gateway().await;
     let binding = rig.binding("cc-two-steers-at-end");
     let phone = ready(&rig, &binding).await;
     let before = rig.requests().len();
