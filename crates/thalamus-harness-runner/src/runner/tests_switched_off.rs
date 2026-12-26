@@ -96,20 +96,19 @@ async fn a_message_that_waits_for_a_switched_off_harness_ends_and_names_the_swit
     let mut rig = stand_in::fixture();
     answered(&rig).await;
     let reference = stand_in::owner().session_ref().unwrap();
-    // The harness couldn't be started any more when the message came.
-    let keys = std::mem::take(&mut *rig.host.keys.lock().unwrap());
-    *rig.host.refuse.lock().unwrap() = Some(json!({"error": "resume_unsupported"}));
+    // The program stops before the message reaches the harness.
+    rig.runner.hold_host_handover_for_test(&reference);
     let sent = ask(&rig, "session.send", tests::send("second", "second"))
         .await
         .unwrap();
-    rig.handover_finished(&reference).await;
+    assert_eq!(sent["state"], "pending", "{sent}");
     let started = rig.runner.now();
 
     restart_without_it(&mut rig);
+    // The first look finds no harness, and the wait begins.
+    assert!(rig.runner.recover_session(&reference).await.is_err());
     rig.clock.store(started + 290_000, Ordering::SeqCst);
-    for _ in 0..2 {
-        assert!(rig.runner.recover_session(&reference).await.is_err());
-    }
+    assert!(rig.runner.recover_session(&reference).await.is_err());
     assert_eq!(second_message(&rig).await["state"], "pending");
     rig.clock.store(started + 310_000, Ordering::SeqCst);
     assert!(rig.runner.recover_session(&reference).await.is_err());
@@ -141,8 +140,6 @@ async fn a_message_that_waits_for_a_switched_off_harness_ends_and_names_the_swit
         json!({"subject": {"harness": HARNESS}, "cause": "switched_off"})
     );
 
-    *rig.host.keys.lock().unwrap() = keys;
-    *rig.host.refuse.lock().unwrap() = None;
     rig.restart_with(BTreeMap::from([(
         HARNESS.to_owned(),
         rig.host.clone() as Arc<dyn host::Host>,

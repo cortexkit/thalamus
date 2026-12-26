@@ -157,10 +157,11 @@ pub(super) fn read(tx: &Transaction<'_>, reference: &str, table: &str) -> Result
         ""
     };
     // A line that the session has left is deleted in several writes. Between two of them its
-    // entries are there without its window, and nothing serves them any more.
+    // entries are there without its window, and nothing serves them any more. A chat that is just
+    // being written here has no session row yet, and none of its lines is dead.
     let only_current = if dead_lines::holds_lines(table) {
-        " AND lineage=(SELECT json_extract(record,'$.lineage')
-              FROM harness_runner_session WHERE session_ref=?1)"
+        " AND lineage=coalesce((SELECT json_extract(record,'$.lineage')
+              FROM harness_runner_session WHERE session_ref=?1),lineage)"
     } else {
         ""
     };
