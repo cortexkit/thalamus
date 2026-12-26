@@ -560,7 +560,7 @@ The store's folder, which the daemon's storage descriptor names; by default
 | `hosted-heads/<name>.json` | One owner-only record per listed Pi head. |
 | `pi-heads/<name>/agent/` | A listed head's Pi agent folder. Pi's stdout is read as RPC, and its stderr goes to `pi-heads/<name>/pi.stderr` instead of the holder's `.host.log`. |
 | `pi-sessions-agent/` | Shared agent folder prepared on demand for Pi processes started by a send, separate from listed heads' agent folders. |
-| `pi-sessions/<key>/session.jsonl` | Journal for an on-demand Pi session. Pi writes it for a new session; for an imported chat Thalamus first places an unchanged copy of the source journal here. The holder uses the same path after a park or idle stop. |
+| `pi-sessions/<key>/session.jsonl` | Journal for an on-demand Pi session. Pi writes it for a new session; for an imported chat Thalamus first places an unchanged copy of the source journal here. Its first line gets another `cwd` when the chat's first start names another folder. The holder uses the same path after a park or idle stop. |
 | `pi/roots.json` | Billing folder declarations for send-started sessions, never listed heads. A declaration gets its native session id at attach and includes the byte cutoff for a received journal. |
 | `hosted-heads-processes/` | Process records of running hosted heads. |
 | `hosts/pi/` | The person's own Pi as CortexKit runs it ([§3.5](#35-a-persons-own-pi)): `set-up.json`, a folder `own-<version>-<digest>` per copy and `sign-ins-<revision>-<digest>` per set of sign-in plugins. Absent until something needs Pi. |
@@ -1069,8 +1069,12 @@ apply to the hosted model request.
 An installed chat stays staged and makes no model requests. After the view is saved,
 prefrontal calls `harness.host_start` with the head's plan and then `session.adopt`.
 Host start refuses to proceed before a view is saved and applies it before history is
-numbered. After a lost install or install-view reply, retry the same request with the
-same `request_key`; do not reuse the key for a different request.
+numbered. The chat starts in the project folder that the scope of this first start names, also
+when it was imported from another folder (one that has been renamed or moved since, or a
+subfolder or git worktree of the project); a folder that isn't on this computer is refused
+`invalid_params` with problem `workdir_missing`. After a lost install or install-view reply,
+retry the same request with the same `request_key`; do not
+reuse the key for a different request.
 
 Prefrontal prepares before it creates anything for an import: `import.prepare`, then,
 only if that succeeds, the new head and its scope, then `import.install` with the

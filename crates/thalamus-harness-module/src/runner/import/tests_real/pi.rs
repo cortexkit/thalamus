@@ -348,3 +348,53 @@ async fn real_pi_imports_the_active_path_and_applies_views() {
         scenario(source).await;
     }
 }
+
+/// The source chats lived in a folder that is gone, in a subfolder of the project and in a folder
+/// beside it, as a git worktree is. Prefrontal's scope names the project.
+async fn moved(source: PathBuf) {
+    let rig = Rig::new();
+    let root = rig.root.path().canonicalize().unwrap();
+    let project = root.join("the project");
+    fs::create_dir_all(project.join("web")).unwrap();
+    fs::create_dir(root.join("worktree")).unwrap();
+    let source = source.join("sessions/project");
+    fs::create_dir_all(&source).unwrap();
+    let fixture = open_tests::fixture();
+    let hosted = rig.start(&fixture);
+    let runner = open_tests::runner(&fixture);
+    let provider = open_tests::provider(&fixture);
+    for (case, old) in ["old project", "the project/web", "worktree"]
+        .into_iter()
+        .enumerate()
+    {
+        let old = root.join(old);
+        let id = format!("052216c3-ef7e-41bc-8be3-1{case:011}");
+        let written = journal(&old, &id, false);
+        fs::write(source.join(format!("{id}.jsonl")), &written).unwrap();
+        let mut chat = Chat::install(&runner, &old, "pi", &id, ACTIVE, 3).await;
+        let path = pi_hosted::sessions::plan_paths(&root, &chat.reference)
+            .unwrap()
+            .session_file;
+        assert_eq!(fs::read_to_string(&path).unwrap(), written);
+
+        chat.start_elsewhere(&runner, &rig.mc, 1, &project).await;
+        chat.assert_turn_elsewhere(&runner, &rig.model, &provider, 1, 0)
+            .await;
+        // Only the folder changed, and Pi wrote on behind the imported lines.
+        let after = fs::read_to_string(&path).unwrap();
+        assert!(after.starts_with(&journal(&project, &id, false)), "{after}");
+    }
+    drop((runner, provider));
+    hosted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Pi 1.12.0 in PI_BIN, Node and the holder image"]
+async fn real_pi_starts_an_imported_chat_in_another_folder() {
+    if let Some(source) = isolated(
+        "runner::import::tests_real::pi::real_pi_starts_an_imported_chat_in_another_folder",
+        "PI_CODING_AGENT_DIR",
+    ) {
+        moved(source).await;
+    }
+}

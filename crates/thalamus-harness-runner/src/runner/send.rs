@@ -4191,6 +4191,7 @@ impl Runner {
         let native = NativeSessionId(binding.identity.session.clone());
         let _move_activity =
             self.move_activity(&session_ref, crate::agent_data::freeze::Work::Write)?;
+        Box::pin(self.put_import_in_place(binding, &session_ref, &mut guard)).await?;
         self.admit(
             binding,
             &session_ref,

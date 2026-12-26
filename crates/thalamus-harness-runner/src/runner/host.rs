@@ -189,6 +189,22 @@ pub fn canonicalize_project_root(project_root: &str) -> Result<std::path::PathBu
     })
 }
 
+/// Whether `a` and `b` name the same folder, also when one of them goes through a symbolic link.
+/// Folders that aren't there, or lie on a drive that doesn't answer in time, are the same only
+/// if they are written the same.
+pub async fn same_folder(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let (a, b) = (a.to_owned(), b.to_owned());
+    let compared = tokio::task::spawn_blocking(move || {
+        let real = |folder: &str| std::fs::canonicalize(folder).ok();
+        real(&a).is_some_and(|a| Some(a) == real(&b))
+    });
+    let waited = tokio::time::timeout(super::send::folder::LOOK_TIME, compared).await;
+    matches!(waited, Ok(Ok(true)))
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OpenSurface {
     pub generation: u64,
@@ -1311,6 +1327,26 @@ pub trait Host: std::any::Any + Send + Sync {
     /// read fails while [`Self::program_refusal`] has an answer.
     fn reads_through_program(&self) -> bool {
         false
+    }
+    /// Put the chat `native`, which was imported into this host's store, into `folder` before
+    /// its first start: the person's project folder was renamed or moved since the import's
+    /// source was written. `reference` is the runner's name for the chat. No turn of the chat
+    /// has run here, and none runs now. `folder` is there, the old one may be gone. The runner
+    /// asks without the session's lock and records the new folder afterwards.
+    ///
+    /// This has to be repeatable. A start that is cut off before the runner's record is
+    /// written asks again, and a chat that is in `folder` already must stay as it is. A failure
+    /// is answered as [`Self::launch`] answers one, and refuses the start.
+    ///
+    /// By default there is nothing to do: the host's store names no folder that a chat works in,
+    /// or no chat can be imported to the host.
+    async fn move_unstarted(
+        &self,
+        _reference: &str,
+        _native: &NativeSessionId,
+        _folder: &str,
+    ) -> Result<(), Value> {
+        Ok(())
     }
     /// Launch (or relaunch, with `launch.native_id`) the private host. A refusal is the
     /// manager's `{"ok":false,...}` reply.

@@ -64,7 +64,7 @@ pub struct StandInHost {
     pub settle_before_start: AtomicBool,
     pub retirement_reader_ready: std::sync::atomic::AtomicBool,
     pub fail_retirement_delete: std::sync::atomic::AtomicBool,
-    /// The reply the next launch refuses with, if any.
+    /// The reply the next launch, or the next move of an unstarted chat, refuses with, if any.
     pub refuse: Mutex<Option<Value>>,
     /// While set, the harness isn't installed on this computer: no launch can succeed.
     pub not_installed: AtomicBool,
@@ -287,6 +287,9 @@ pub struct StandInHost {
     pub declared: Mutex<Vec<String>>,
     /// Called while the store writes a chat's new places, or its first launch.
     pub on_owner_asked: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// Every request to put an imported chat into another folder before its first start
+    /// (`Host::move_unstarted`): the chat's native id and the folder.
+    pub moved_unstarted: Mutex<Vec<(String, String)>>,
 }
 
 impl StandInHost {
@@ -382,6 +385,7 @@ impl StandInHost {
             fail_stored_history: AtomicBool::new(false),
             declared: Mutex::default(),
             on_owner_asked: Mutex::default(),
+            moved_unstarted: Mutex::default(),
         })
     }
     /// The runner whose sessions this host reports to.
@@ -921,6 +925,16 @@ impl host::Host for StandInHost {
             max_steps: true,
             temperature: true,
         }
+    }
+    async fn move_unstarted(
+        &self,
+        _reference: &str,
+        native: &NativeSessionId,
+        folder: &str,
+    ) -> Result<(), Value> {
+        let asked = (native.0.clone(), folder.to_owned());
+        self.moved_unstarted.lock().unwrap().push(asked);
+        self.refuse.lock().unwrap().take().map_or(Ok(()), Err)
     }
     async fn launch(
         &self,

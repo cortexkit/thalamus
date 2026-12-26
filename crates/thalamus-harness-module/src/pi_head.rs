@@ -314,6 +314,8 @@ mod on_demand;
 pub mod open;
 pub(crate) mod structured;
 pub(crate) mod turn_end;
+#[cfg(any(unix, windows))]
+mod unstarted;
 
 /// How far the extension inside a Pi the module started has got with attaching it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3066,6 +3068,16 @@ impl Host for PiHeadHost {
             .map_err(|error| error.to_string())?;
         self.offer(&reference);
         Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    async fn move_unstarted(
+        &self,
+        reference: &str,
+        _native: &NativeSessionId,
+        folder: &str,
+    ) -> Result<(), Value> {
+        self.put_journal_in_folder(reference, folder).await
     }
 
     /// A Pi head's Pi is started by the hosted-heads supervisor from the list of heads,

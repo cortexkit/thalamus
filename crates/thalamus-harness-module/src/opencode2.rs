@@ -120,6 +120,7 @@ mod test_grants;
 #[cfg(test)]
 mod unknown_tests;
 mod unresolved;
+mod unstarted;
 
 #[cfg(all(test, feature = "test-support", debug_assertions))]
 impl Opencode2Host {
@@ -4312,6 +4313,15 @@ impl Host for Opencode2Host {
             }
             Ok(())
         }))
+    }
+
+    async fn move_unstarted(
+        &self,
+        _reference: &str,
+        native: &NativeSessionId,
+        folder: &str,
+    ) -> Result<(), Value> {
+        self.put_in_folder(&native.0, folder).await
     }
 
     async fn launch(

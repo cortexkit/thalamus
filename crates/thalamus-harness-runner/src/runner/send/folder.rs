@@ -15,12 +15,20 @@ pub(super) fn missing(message: &str, folder: Option<&str>) -> Refusal {
     Refusal::new(errors::INVALID_PARAMS, message, Some(detail))
 }
 
+/// [`missing`] for a chat that is there already, or was imported, and works in `folder`.
+pub(in crate::runner) fn chat_folder_missing(folder: &str) -> Refusal {
+    missing(
+        &format!("This chat's folder isn't on this computer: {folder}"),
+        Some(folder),
+    )
+}
+
 /// How a runner looks whether a folder isn't there ([`not_there`]). Tests whose chats have
 /// made-up folders set their own ([`Runner::look_for_folders`]).
 pub(in crate::runner) type FolderLook = fn(&str) -> bool;
 
 /// How long a look waits for a drive.
-const LOOK_TIME: std::time::Duration = std::time::Duration::from_secs(2);
+pub(in crate::runner) const LOOK_TIME: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Whether `folder` isn't there, or is no folder. One that can't be looked into counts as there:
 /// a turn in it then says what is wrong.
@@ -53,8 +61,13 @@ impl Runner {
         let Some(folder) = folder.filter(|folder| !folder.is_empty()) else {
             return Ok(None);
         };
+        Ok(self.folder_is_gone(&folder).await.then_some(folder))
+    }
+
+    /// Whether `folder` isn't on this computer, or is no folder. Asked without a chat's lock too.
+    pub(in crate::runner) async fn folder_is_gone(&self, folder: &str) -> bool {
         let look = *self.folder_look.read().unwrap_or_else(|p| p.into_inner());
-        Ok(is_gone(&folder, look).await.then_some(folder))
+        is_gone(folder, look).await
     }
 
     /// Refuse a new message to `session` when its folder is `gone`, unless it steers a turn that
@@ -84,9 +97,6 @@ impl Runner {
         }
         tracing::info!(target: "runner", session = %reference, folder = %folder,
             "a message is refused: the chat's folder isn't on this computer");
-        Err(missing(
-            &format!("This chat's folder isn't on this computer: {folder}"),
-            Some(folder),
-        ))
+        Err(chat_folder_missing(folder))
     }
 }
