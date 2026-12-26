@@ -2089,7 +2089,7 @@ impl Store {
         f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, Error> {
         self.count_write_site();
-        self.transact(session_ref, false, f, |value| value)
+        self.transact(session_ref, Passes::Nothing, f, |value| value)
     }
 
     /// [`Self::write`], then `after_commit` on the transaction's value as soon as the
