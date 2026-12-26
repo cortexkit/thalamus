@@ -1001,6 +1001,97 @@ impl Tx<'_> {
             .collect()
     }
 
+    /// Whether run `run_id`'s calls and cursors are kept in rows of their own. A record
+    /// written by a much older build holds them itself: [`Self::run`] reads both kinds.
+    pub(crate) fn keeps_calls_apart(&self, run_id: &str) -> rusqlite::Result<bool> {
+        Ok(self
+            .tx
+            .prepare_cached(
+                "SELECT json_extract(record,'$.calls_external') IS 1 FROM harness_runner_run
+                 WHERE session_ref=?1 AND run_id=?2",
+            )?
+            .query_row(params![self.session_ref, run_id], |row| row.get(0))
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    /// At most `limit` of a run's recorded calls from the `start`th on, where each sits (as
+    /// [`Self::call_places`] says), and how many calls the run has recorded. Only the calls
+    /// given are read. A run's slots are given out from 0 and none is ever taken away alone,
+    /// so a call's slot is its place in the list.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn call_page(
+        &self,
+        run_id: &str,
+        start: usize,
+        limit: usize,
+    ) -> rusqlite::Result<(
+        Vec<cortexkit_role_llm_runner::tool_calls::RunToolCall>,
+        Vec<(String, u32)>,
+        usize,
+    )> {
+        let recorded = self
+            .tx
+            .prepare_cached(
+                "SELECT COALESCE(MAX(slot)+1,0) FROM harness_runner_call WHERE session_ref=?1 AND run_id=?2",
+            )?
+            .query_row(params![self.session_ref, run_id], |row| read_usize(row, 0))?;
+        let (mut calls, mut places) = (Vec::new(), Vec::new());
+        let mut query = self.tx.prepare_cached(
+            "SELECT record, native_mid, position FROM harness_runner_call
+             WHERE session_ref=?1 AND run_id=?2 AND slot>=?3 ORDER BY slot LIMIT ?4",
+        )?;
+        let mut rows = query.query(params![
+            self.session_ref,
+            run_id,
+            sql_i64(start)?,
+            sql_i64(limit)?
+        ])?;
+        while let Some(row) = rows.next()? {
+            calls.push(parse(&row.get::<_, String>(0)?, Kind::Call)?);
+            places.push((row.get(1)?, row.get(2)?));
+        }
+        Ok((calls, places, recorded))
+    }
+
+    /// Whether run `run_id` has recorded a call of message `mid`.
+    pub(crate) fn records_call_of(&self, run_id: &str, mid: &str) -> rusqlite::Result<bool> {
+        self.tx
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM harness_runner_call
+                 WHERE session_ref=?1 AND run_id=?2 AND native_mid=?3)",
+            )?
+            .query_row(params![self.session_ref, run_id, mid], |row| row.get(0))
+    }
+
+    /// Where the page after `cursor` of run `run`'s calls begins, if that cursor was given.
+    pub(crate) fn call_cursor(&self, run: &str, cursor: &str) -> rusqlite::Result<Option<usize>> {
+        self.tx
+            .query_row(
+                "SELECT offset FROM harness_runner_call_cursor
+                 WHERE session_ref=?1 AND run_id=?2 AND cursor=?3",
+                params![self.session_ref, run, cursor],
+                |row| read_usize(row, 0),
+            )
+            .optional()
+    }
+
+    /// The cursor already given for the page of run `run`'s calls that begins at `offset`.
+    pub(crate) fn call_cursor_at(
+        &self,
+        run: &str,
+        offset: usize,
+    ) -> rusqlite::Result<Option<String>> {
+        self.tx
+            .query_row(
+                "SELECT cursor FROM harness_runner_call_cursor
+                 WHERE session_ref=?1 AND run_id=?2 AND offset=?3 ORDER BY cursor LIMIT 1",
+                params![self.session_ref, run, sql_i64(offset)?],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+
     pub(crate) fn put_call_cursor(
         &self,
         run: &str,
