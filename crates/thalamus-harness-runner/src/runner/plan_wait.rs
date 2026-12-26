@@ -1,5 +1,5 @@
-//! A message that a person sends while their plan's limit is used up waits here, and goes to the
-//! program once the limit is over (`wait_for_account` on the send).
+//! An opted-in message waits here until the model has an account: either the plan's limit clears
+//! or the person renews a sign-in (`wait_for_account` on the send).
 //!
 //! It has to wait before its program gets it: nobody can take a message back out of the program's
 //! own history. So routing is asked first whether the limit closes every path of the chat's model
@@ -13,20 +13,28 @@
 use super::*;
 use crate::routing::PlanBlock;
 use cortexkit_role_llm_runner::{
-    awaits::{AwaitParty, RunAwaits},
-    errors::provider_codes,
-    run::{RunError, RunReason},
-    send::REASON_START_REFUSED,
+    awaits::{AwaitAction, AwaitParty, AwaitPerson, RunAwaits},
+    run::RunReason,
 };
 
-/// The send's member that asks for the wait.
+// The runner role crate has these names from 0.10.86 on.
 pub(super) const FIELD: &str = "wait_for_account";
+pub(super) const WAITING_SEND: &str = "waiting_send";
 
-/// Whether a send asks to wait until the plan's limit is over.
+/// Whether a send asks to wait for an account.
 pub(super) fn requested(send: &Map<String, Value>) -> Result<bool, Refusal> {
     match send.get(FIELD) {
-        None | Some(Value::Null) => Ok(false),
-        Some(Value::Bool(waits)) => Ok(*waits),
+        None => Ok(false),
+        Some(Value::Bool(true)) => {
+            if send
+                .get("send_id")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+            {
+                return Err(Refusal::invalid("send_id"));
+            }
+            Ok(true)
+        }
         Some(_) => Err(Refusal::invalid(FIELD)),
     }
 }
@@ -34,16 +42,19 @@ pub(super) fn requested(send: &Map<String, Value>) -> Result<bool, Refusal> {
 /// How long a wait goes without another look. A limit can be over before its time: the person
 /// takes a saved reset, or another account comes free.
 pub(super) const LOOK_MS: u64 = 60_000;
-/// The next look when nobody could say whether the limit is over.
+/// The next look when routing or the vault could not say whether the wait is over.
 pub(super) const UNANSWERED_MS: u64 = 15_000;
 
 /// When each waiting chat is looked at next, with the send that waits in it.
 #[derive(Default)]
-pub(super) struct Looks(Mutex<BTreeMap<String, (String, u64)>>);
+pub(super) struct Looks {
+    due: Mutex<BTreeMap<String, (String, u64)>>,
+    accounts: std::sync::atomic::AtomicU64,
+}
 
 impl Looks {
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, (String, u64)>> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner())
+        self.due.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     pub(super) fn due(&self, session: &str, send_id: &str) -> Option<u64> {
@@ -66,22 +77,36 @@ impl Looks {
     }
 }
 
-pub(super) fn is_plan_wait(wait: &RunAwaits) -> bool {
-    wait.reason == Some(RunReason::AccountLimit)
+pub(super) fn is_account_wait(wait: &RunAwaits) -> bool {
+    matches!(
+        wait.reason,
+        Some(RunReason::AccountLimit | RunReason::AuthRequired)
+    )
 }
 
 fn waits(send: &SendRecord) -> bool {
-    send.send_awaits.as_deref().is_some_and(is_plan_wait)
+    send.send_awaits.as_deref().is_some_and(is_account_wait)
 }
 
-/// The send that waits for the plan, if one of the session does.
-fn waiting(tx: &store::Tx<'_>) -> rusqlite::Result<Option<SendRecord>> {
+/// The oldest send that waits for an account, if any.
+pub(super) fn waiting(tx: &store::Tx<'_>) -> rusqlite::Result<Option<SendRecord>> {
     for id in tx.send_wait_ids()? {
         if let Some(send) = tx.send::<SendRecord>(&id)?.filter(waits) {
             return Ok(Some(send));
         }
     }
     Ok(None)
+}
+
+pub(super) fn waiting_head(tx: &store::Tx<'_>) -> rusqlite::Result<Option<Value>> {
+    Ok(waiting(tx)?.and_then(|send| {
+        let wait = send.send_awaits.as_deref()?;
+        Some(json!({
+            "send_id": super::send_events::wire_id(&send),
+            "since_ms": wait.since_ms,
+            "awaits": wait,
+        }))
+    }))
 }
 
 /// `send` as it is stored now, when it still starts a run that hasn't begun.
@@ -94,6 +119,9 @@ fn unstarted(tx: &store::Tx<'_>, send: &SendRecord) -> rusqlite::Result<Option<S
     let Some(stored) = stored else {
         return Ok(None);
     };
+    if super::hold::handed_in(tx, &stored)? {
+        return Ok(None);
+    }
     let run = tx.run_summary::<read::RunMeta>(&stored.run_id)?;
     Ok(run
         .is_some_and(|run| run.send_id == stored.send_id && run.state == "pending")
@@ -101,6 +129,36 @@ fn unstarted(tx: &store::Tx<'_>, send: &SendRecord) -> rusqlite::Result<Option<S
 }
 
 impl Runner {
+    /// Drop scheduled looks so a newly usable account needn't wait for the next timer.
+    pub fn account_availability_changed(&self) {
+        if !self.takes_plan_waits() {
+            return;
+        }
+        self.plan_looks
+            .accounts
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        // The sweep also has its own timers. Mark these chats for a visit now rather than
+        // waking a sweep that still thinks none of them is due.
+        let due = std::mem::take(&mut *self.plan_looks.lock());
+        for session in due.keys() {
+            self.store.written.mark(session);
+        }
+        self.wake.notify_one();
+    }
+
+    pub fn account_availability_revision(&self) -> u64 {
+        self.plan_looks
+            .accounts
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn check_plan_wait(&self, send: &Map<String, Value>) -> Result<(), Refusal> {
+        if send.contains_key(FIELD) && !self.takes_plan_waits() {
+            return Err(Refusal::invalid(FIELD));
+        }
+        requested(send).map(|_| ())
+    }
+
     pub(super) fn takes_plan_waits(&self) -> bool {
         self.plan_waits.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -110,9 +168,85 @@ impl Runner {
             .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Whether `send` can't start its run yet, because it or a message before it waits for the
-    /// plan and isn't to be looked at yet.
-    pub(super) fn waits_for_plan(
+    pub(super) fn wait_for_sign_in(
+        &self,
+        session_ref: &str,
+        send: &SendRecord,
+        on: Option<String>,
+    ) -> Result<(), Error> {
+        if self.stops_everything(session_ref) {
+            return Ok(());
+        }
+        let now = self.now();
+        let waiting = self.store.write(session_ref, |tx| {
+            if super::hold::in_store(tx)? {
+                return Ok(false);
+            }
+            let Some(mut stored) = unstarted(tx, send)? else {
+                return Ok(false);
+            };
+            let since = stored
+                .send_awaits
+                .as_deref()
+                .filter(|wait| is_account_wait(wait))
+                .map_or(now, |wait| wait.since_ms);
+            let mut wait = RunAwaits::new(AwaitParty::Person, since);
+            wait.reason = Some(RunReason::AuthRequired);
+            let mut person = AwaitPerson::new(AwaitAction::SignIn);
+            person.on = on;
+            wait.person = Some(person);
+            if stored.host_wait.take().is_some() {
+                tx.put_send(&stored.send_id, &stored)?;
+            }
+            tx.set_send_awaits(&stored.send_id, Some(&wait))?;
+            Ok(true)
+        })?;
+        if waiting {
+            self.plan_looks
+                .schedule(session_ref, &send.send_id, now.saturating_add(LOOK_MS));
+        }
+        Ok(())
+    }
+
+    pub(super) fn keep_unverified_sign_in(
+        &self,
+        session_ref: &str,
+        send: &SendRecord,
+    ) -> Result<bool, Error> {
+        let waiting = self.store.snapshot(session_ref, |tx| {
+            Ok(unstarted(tx, send)?
+                .and_then(|stored| stored.send_awaits)
+                .is_some_and(|wait| wait.reason == Some(RunReason::AuthRequired)))
+        })?;
+        if waiting {
+            self.plan_looks.schedule(
+                session_ref,
+                &send.send_id,
+                self.now().saturating_add(UNANSWERED_MS),
+            );
+        }
+        Ok(waiting)
+    }
+
+    pub(super) fn expire_account_send(
+        &self,
+        session_ref: &str,
+        send: &SendRecord,
+    ) -> Result<bool, Error> {
+        let now = self.now();
+        if !send.wait_for_account || account_deadline(send).is_none_or(|at| now < at) {
+            return Ok(false);
+        }
+        self.store
+            .write(session_ref, |tx| super::hold::expire_sends(tx, now))?;
+        self.plan_looks.now(session_ref);
+        self.wake.notify_one();
+        Ok(true)
+    }
+
+    /// Whether `send` can't start its run yet, because it or a message before it waits for an
+    /// account and isn't due for another look.
+    pub(super) fn waits_for_account(
         &self,
         session_ref: &str,
         send: &SendRecord,
@@ -123,13 +257,15 @@ impl Runner {
             };
             if waiting.send_id == send.send_id {
                 let due = self.plan_looks.due(session_ref, &send.send_id);
-                return Ok(due.is_some_and(|due| self.now() < due));
+                let now = self.now();
+                return Ok(due.is_some_and(|due| now < due)
+                    && account_deadline(&waiting).is_none_or(|deadline| now < deadline));
             }
             Ok(unstarted(tx, send)?.is_some())
         })
     }
 
-    /// When the chat is looked at next, if all it has to do is to wait for its plan.
+    /// When the chat is looked at next, if all it has to do is to wait for an account.
     pub(super) fn next_plan_look(
         &self,
         tx: &store::Tx<'_>,
@@ -140,7 +276,10 @@ impl Runner {
         {
             return Ok(None);
         }
-        let due = waiting(tx)?.and_then(|send| self.plan_looks.due(tx.session_ref, &send.send_id));
+        let due = waiting(tx)?.and_then(|send| {
+            let due = self.plan_looks.due(tx.session_ref, &send.send_id)?;
+            Some(account_deadline(&send).map_or(due, |deadline| deadline.min(due)))
+        });
         Ok(due.filter(|due| *due > self.now()))
     }
 
@@ -158,10 +297,8 @@ impl Runner {
         }
         let routing = &self.store.routing;
         let relay = routing.read().unwrap_or_else(|p| p.into_inner()).clone();
-        let model = send::asked_model(session, send.model.as_ref());
-        let (Some(relay), Some((provider, model))) = (relay, model) else {
-            return Ok(true);
-        };
+        let effective = send::starting_model(session, send.model.as_ref());
+        let model = send::asked_model(session, effective.as_ref());
         let run = self.store.snapshot(session_ref, |tx| {
             tx.run_summary::<read::RunMeta>(&send.run_id)
         })?;
@@ -175,13 +312,33 @@ impl Runner {
         let Some(_asking) = self.route_preflight(key) else {
             return Ok(false);
         };
-        let provider = provider_names::fleet_provider(&provider).to_owned();
-        let answer = self
-            .session_io(session_ref, guard, relay.plan_block(&provider, &model))
-            .await?;
+        let revision = self.account_availability_revision();
+        let answer = match (relay, model) {
+            (Some(relay), Some((provider, model))) => {
+                let provider = provider_names::fleet_provider(&provider);
+                match self
+                    .session_io(session_ref, guard, relay.plan_block(provider, &model))
+                    .await
+                {
+                    Ok(answer) => answer,
+                    Err(error) if super::io_phase::stale(&error) => {
+                        self.wake.notify_one();
+                        return Ok(false);
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            _ => PlanBlock::Unknown,
+        };
+        if revision != self.account_availability_revision()
+            || self.stops_everything(session_ref)
+            || self.delivery_offer_in_flight(&send.delivery_id)
+            || self.expire_account_send(session_ref, send)?
+        {
+            return Ok(false);
+        }
         let now = self.now();
         let mut look = None;
-        let mut over = false;
         let starts = self.store.write(session_ref, |tx| {
             if super::hold::in_store(tx)? {
                 return Ok(false);
@@ -189,9 +346,19 @@ impl Runner {
             let Some(mut stored) = unstarted(tx, send)? else {
                 return Ok(false);
             };
-            let before = stored.send_awaits.take().filter(|wait| is_plan_wait(wait));
+            if stored.model != send.model {
+                return Ok(false); // The chat changed models while routing was asked.
+            }
+            let before = stored
+                .send_awaits
+                .take()
+                .filter(|wait| is_account_wait(wait));
             let (wait, after_ms) = match (answer, &before) {
-                (PlanBlock::Unknown, Some(before)) => ((**before).clone(), UNANSWERED_MS),
+                (PlanBlock::Unknown, Some(before))
+                    if before.reason == Some(RunReason::AccountLimit) =>
+                {
+                    ((**before).clone(), UNANSWERED_MS)
+                }
                 (PlanBlock::Open | PlanBlock::Unknown, _) => {
                     if before.is_some() {
                         tx.set_send_awaits(&send.send_id, None)?;
@@ -209,50 +376,37 @@ impl Runner {
                     let mut wait = RunAwaits::new(AwaitParty::Runner, since);
                     wait.reason = Some(RunReason::AccountLimit);
                     wait.next_ms = resets_at_ms.filter(|at| *at > now);
-                    let after = retry_after_ms.unwrap_or(LOOK_MS);
+                    let after = retry_after_ms.unwrap_or_else(|| {
+                        if wait.next_ms.is_some() {
+                            LOOK_MS
+                        } else {
+                            UNANSWERED_MS.saturating_add(now.saturating_sub(since))
+                        }
+                    });
                     (wait, after.clamp(1_000, LOOK_MS))
                 }
             };
-            let ordered = stored.ordered.as_ref();
-            if ordered
-                .and_then(|order| order.expires_at_ms)
-                .is_some_and(|at| now >= at)
-            {
-                stored.state = SendState::Expired;
-                stored.prompt = None;
-                tx.put_send(&stored.send_id, &stored)?;
-                if let Some(mut run) = tx.run::<RunRecord>(&stored.run_id)? {
-                    run.state = "retracted".into();
-                    run.ended_at = Some(now);
-                    tx.put_run(&stored.run_id, &run)?;
-                }
-                tx.event(json!({"event": "send_expired", "send_id": stored.send_id}));
-                return Ok(false);
-            }
-            over = now.saturating_sub(wait.since_ms) >= restart::MAX_CHAT_PAUSE_MS;
-            if over {
-                return Ok(false);
-            }
             // Its host isn't what it waits for.
             if stored.host_wait.take().is_some() {
                 tx.put_send(&stored.send_id, &stored)?;
             }
             tx.set_send_awaits(&stored.send_id, Some(&wait))?;
-            look = Some(now.saturating_add(after_ms));
+            let due = now.saturating_add(after_ms);
+            look = Some(
+                wait.next_ms
+                    .filter(|next| *next > now)
+                    .map_or(due, |next| next.min(due)),
+            );
             Ok(false)
         })?;
         match look {
             Some(due) => self.plan_looks.schedule(session_ref, &send.send_id, due),
             None => self.plan_looks.now(session_ref),
         }
-        if over {
-            let error = RunError::new(
-                "transient",
-                "the message waited for the plan's limit for 14 days",
-                provider_codes::ACCOUNT_LIMIT_EXHAUSTED,
-            );
-            self.end_run_before_delivery(session_ref, &send.run_id, REASON_START_REFUSED, error)?;
-        }
         Ok(starts)
     }
+}
+
+fn account_deadline(send: &SendRecord) -> Option<u64> {
+    send.ordered.as_ref().and_then(|order| order.expires_at_ms)
 }

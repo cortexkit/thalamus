@@ -763,8 +763,8 @@ pub(crate) fn open_runner(
     );
     runner.set_harness_move_root(root.to_path_buf());
     runner.set_switched_off(crate::runner_assembly::switched_off(&config.settings));
-    // An answer that meets the plan's limit goes on by itself after the reset. A message can't
-    // ask for that wait yet (`Runner::set_plan_waits`): its contract isn't published.
+    // Let a turn that has already started continue after the plan limit resets. Pending sends
+    // have their own opt-in group, which this module does not advertise yet.
     runner.set_plan_pauses(true);
     runner.set_package_source(Arc::new(
         crate::runner::harness_move::package_route::Daemon::new(
@@ -1683,7 +1683,7 @@ async fn run_inner(
                 }
             }
             // The plugins reach the vault only through the relay, even when it is unavailable.
-            let vault_relay = crate::vault_relay::open_for_hosts(
+            let mut vault_relay = crate::vault_relay::open_for_hosts(
                 &root,
                 || {
                     Arc::new(crate::vault_relay::Live::with_upgrade(
@@ -1697,6 +1697,7 @@ async fn run_inner(
                 &health,
             )
             .await;
+            vault_relay.wake_account_waits(&runner);
             if vault_relay.relay.is_none() {
                 compat.relay_unavailable();
             }

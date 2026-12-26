@@ -13,17 +13,19 @@ use cortexkit_role_llm_runner::{
 };
 
 /// Where an answer, a refusal's detail or a subscription frame carries a wait.
-const WAITS: [&str; 5] = [
+const WAITS: [&str; 7] = [
     // `run.status`, `run.result`, and a frame that carries the run's state beside its event.
     "/awaits",
     // The reply to a send, and its status.
     "/send_awaits",
     // `session.head`.
     "/last_run_state/awaits",
+    "/waiting_send/awaits",
     // `session.subscribe`: the event of a frame.
     "/event/awaits",
     // The head in a refused `session.release`.
     "/head/last_run_state/awaits",
+    "/head/waiting_send/awaits",
 ];
 
 impl Runner {

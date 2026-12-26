@@ -13,7 +13,7 @@ use thalamus_harness::{
     read_surface::{ReadError, Usage},
 };
 
-pub use super::model_unavailable::ModelUnavailable;
+pub use super::model_unavailable::{ModelLogin, ModelUnavailable};
 
 pub const CLAUDE_CODE: &str = "claude-code";
 pub const ANTIGRAVITY: &str = "antigravity";
@@ -1324,6 +1324,13 @@ pub trait Host: std::any::Any + Send + Sync {
     /// ([`super::serves::State`]) lacks the model isn't the host's to answer.
     async fn model_unavailable(&self, _model: &OpenModel) -> Option<ModelUnavailable> {
         None
+    }
+
+    /// A stored sign-in wait needs a positive answer to release it, not just an absent refusal.
+    async fn model_login(&self, model: &OpenModel) -> ModelLogin {
+        self.model_unavailable(model)
+            .await
+            .map_or(ModelLogin::Available, ModelLogin::Unavailable)
     }
     /// Whether a running program of this host offers `model`, for a host whose published list
     /// can lag behind its programs or be read from another one. Such a model isn't unknown.

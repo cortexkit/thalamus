@@ -640,17 +640,21 @@ impl Runner {
                 self.check_not_staged(&session_ref)?;
             }
             if let Some(expect) = request.expect {
-                let head = self.project_head(
+                let (head, waiting) = self.project_head(
                     binding,
                     &session_ref,
                     &session,
                     self.local_model_input(&session),
                 )?;
                 if !expect.matches(&head) {
+                    let mut detail = json!(RevisionChangedDetail::new(head));
+                    if let Some(waiting) = waiting {
+                        detail["head"][super::plan_wait::WAITING_SEND] = waiting;
+                    }
                     return Err(Refusal::new(
                         errors::REVISION_CHANGED,
                         "the session head changed; read it again before deciding whether to release",
-                        Some(json!(RevisionChangedDetail::new(head))),
+                        Some(detail),
                     ));
                 }
                 if let Some(state) = self.release_busy(&session_ref, &session.lineage)? {

@@ -1304,11 +1304,12 @@ output cap or a refusal), nor about a reply that a restart or a lost connection 
 stopped reply that an earlier version stored stays too, since leaving it out now would
 change requests that already went out.
 
-### A message that waits for the plan's reset (`wait_for_account`)
+### A message that waits for an account (`wait_for_account`)
 
-This wait is built and not offered yet: the runner refuses the member, as any it doesn't know,
-until the published contract names it. A message that is sent while the limit is used up starts
-its turn, and the turn waits as described [below](#an-answer-that-waits-for-the-plans-reset).
+The runner does not offer this group by default. When it is off, the runner refuses the member
+as unknown. Send `wait_for_account: true` only if `role.describe` declares the group. It requires
+a `send_id`; `false`, `null` and other values are refused. Repeating an accepted send with or
+without the member keeps the original send and its choice to wait.
 
 A send with `wait_for_account: true` doesn't start its turn while the plan's limit closes every
 path of the chat's model. It stays `pending`, and its `send_awaits` says so:
@@ -1320,19 +1321,31 @@ path of the chat's model. It stays `pending`, and its `send_awaits` says so:
 `next_ms` is the next reset that routing knows of. It isn't there when routing names none, and it
 is no promise: another limit can still stand in the way.
 
+A sign-in that has ended but can be renewed also leaves the send pending. Its `send_awaits` has
+`party: "person"`, `reason: "auth_required"` and `person.action: "sign_in"`, without `next_ms`.
+Only readers who may see the account in a run's wait may see `person.on` here. A missing key or
+a provider without any login is not a renewable sign-in.
+The first send to a new chat can still be refused if the host cannot identify its model while
+signed out, even where a later send to an existing chat would wait.
+
 The runner asks routing before it hands the message to the program (`route.pool_block`, on a
 router that names `pool_block_runner`), because nobody can take a message back out of the
 program's own history. Routing gives out no account for this. The program's own first request
 asks for the account as always, so the chat keeps the account whose prompt cache is warm.
 
-- The runner looks again once a minute, or when routing says to if that is sooner. It looks at
-  once after another message, after a plan change and after a restart.
+- The runner looks again within a minute, sooner when it knows the reset is due, when routing
+  names a shorter delay, or when the vault reports a change. It also checks after another send,
+  a chat model change, or a restart. A message that names its own model keeps it.
 - The chat's later sends wait behind the first one, in their order. A `session.retract` takes a
-  waiting message back. One with `expires_at_ms` ends `expired` at that time.
-- When nobody can say whether the limit is over, a message that waits goes on waiting. One that
-  doesn't wait yet starts its turn as without the member.
-- After 14 days the message isn't sent any more, and its run ends `error` with
-  `account_limit_exhausted`.
+  waiting message back. One with `expires_at_ms` ends `expired` at that time. The runner sets no
+  deadline of its own. If the model or the last usable sign-in is removed, the send ends
+  `not_delivered` with `start_refused`; the run's error says why.
+- If routing or the vault can't answer, a send already waiting on that answer keeps waiting.
+  One that doesn't wait yet starts its turn as without the member. A change between waiting for
+  a limit and waiting for sign-in keeps the original `since_ms`.
+- `session.head.waiting_send` gives the oldest account-waiting send's `{send_id, since_ms, awaits}`.
+  The wait is the one shown in `session.send_status`. A session hold hides it without resetting
+  its age, and no new turn starts while the hold is in force. Changes notify the sender.
 
 A send without `wait_for_account` does not wait in the queue for routing to prove
 the plan is used up. It starts as today. If its turn later receives a usage-limit

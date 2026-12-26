@@ -62,7 +62,7 @@ pub(crate) use tool_definitions::{offered_plan_names, render as render_tool_defi
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub(crate) use credential::is_subscription;
+pub(crate) use credential::{is_subscription, takes_subscription};
 #[cfg(feature = "test-support")]
 pub use credential::TestUpstreams;
 pub use credential::{UpstreamSource, Vault};

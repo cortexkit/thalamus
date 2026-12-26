@@ -44,6 +44,11 @@ pub struct StandInSession {
     pub inbox: std::collections::VecDeque<(DeliveryId, String, String)>,
 }
 
+struct ModelLoginPause {
+    entered: tokio::sync::oneshot::Sender<()>,
+    resume: tokio::sync::oneshot::Receiver<()>,
+}
+
 pub struct StandInHost {
     #[cfg(unix)]
     pub room_host: Mutex<Option<Arc<dyn host::Host>>>,
@@ -269,6 +274,9 @@ pub struct StandInHost {
     pub configured_model: AtomicBool,
     /// The models, by provider and id, that no turn can run on (`Host::model_unavailable`).
     pub unavailable_models: Mutex<BTreeMap<(String, String), host::ModelUnavailable>>,
+    pub unverified_model_login: AtomicBool,
+    model_login_pause: Mutex<Option<ModelLoginPause>>,
+    pub delivery_offers: AtomicU64,
     /// While set, the host has to ask somebody before it answers that.
     pub asks_for_unavailable: AtomicBool,
     /// The providers whose models this host doesn't have. None by default.
@@ -307,6 +315,23 @@ pub struct StandInHost {
 }
 
 impl StandInHost {
+    pub fn pause_model_login(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (proceed, resume) = tokio::sync::oneshot::channel();
+        let previous = self
+            .model_login_pause
+            .lock()
+            .unwrap()
+            .replace(ModelLoginPause { entered, resume });
+        assert!(previous.is_none());
+        (waiting, proceed)
+    }
+
     pub fn new(ledger: SharedLedger, provider: Option<Arc<FakeProvider>>) -> Arc<Self> {
         Arc::new(Self {
             #[cfg(unix)]
@@ -392,6 +417,9 @@ impl StandInHost {
             // Fixtures unrelated to model selection run with a deployment default.
             configured_model: AtomicBool::new(true),
             unavailable_models: Mutex::default(),
+            unverified_model_login: AtomicBool::default(),
+            model_login_pause: Mutex::default(),
+            delivery_offers: AtomicU64::default(),
             asks_for_unavailable: AtomicBool::new(false),
             unserved_providers: Mutex::default(),
             model_inputs: Mutex::default(),
@@ -929,7 +957,22 @@ impl host::Host for StandInHost {
             tokio::task::yield_now().await;
         }
         let model = (model.provider.clone(), model.id.clone());
-        self.unavailable_models.lock().unwrap().get(&model).copied()
+        self.unavailable_models.lock().unwrap().get(&model).cloned()
+    }
+
+    async fn model_login(&self, model: &OpenModel) -> host::ModelLogin {
+        use host::ModelLogin;
+        let pause = self.model_login_pause.lock().unwrap().take();
+        if let Some(pause) = pause {
+            let _ = pause.entered.send(());
+            let _ = pause.resume.await;
+        }
+        if self.unverified_model_login.load(Ordering::SeqCst) {
+            return ModelLogin::Unverified;
+        }
+        self.model_unavailable(model)
+            .await
+            .map_or(ModelLogin::Available, ModelLogin::Unavailable)
     }
 
     async fn model_input(
@@ -1091,6 +1134,7 @@ impl host::Host for StandInHost {
     }
 
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
+        self.delivery_offers.fetch_add(1, Ordering::SeqCst);
         let pause = self.pause_next_delivery.lock().unwrap().take();
         if let Some((entered, release)) = pause {
             let _ = entered.send(());

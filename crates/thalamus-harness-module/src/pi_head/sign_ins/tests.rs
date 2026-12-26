@@ -1,5 +1,5 @@
 use super::*;
-use crate::runner::host::Host;
+use crate::runner::host::{Host, ModelUnavailable};
 use crate::vault_relay::{server::Shared, stand_in::StandIn};
 
 fn model(provider: &str, id: &str) -> OpenModel {
@@ -41,6 +41,25 @@ async fn a_model_is_signed_out_when_its_packages_login_is_gone() {
         host.set_sign_ins(Some(HostedRelay::over(&shared)), Plugin::ALL.to_vec());
         vault.list_only(&[]);
         assert_eq!(host.model_unavailable(model).await, signed_out, "{model:?}");
+        vault.list_only(&[*login]);
+        let ended = vault
+            .listing
+            .lock()
+            .unwrap()
+            .replace(r#""state":"active""#, r#""state":"locked""#);
+        *vault.listing.lock().unwrap() = ended;
+        let expected = match *login {
+            "oauth:anthropic" => ModelUnavailable::SignInEnded {
+                on: Some("consumer@example.invalid".into()),
+            },
+            "chatgpt:openai" | "antigravity:google" => ModelUnavailable::SignInEnded { on: None },
+            _ => ModelUnavailable::NotSignedIn,
+        };
+        assert_eq!(
+            host.model_unavailable(model).await,
+            Some(expected),
+            "{model:?}"
+        );
         vault.list_only(&[*login]);
         assert_eq!(host.model_unavailable(model).await, None, "{model:?}");
     }

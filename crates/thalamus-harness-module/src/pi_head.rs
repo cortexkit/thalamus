@@ -3509,7 +3509,11 @@ impl Host for PiHeadHost {
     }
 
     async fn model_unavailable(&self, model: &OpenModel) -> Option<ModelUnavailable> {
-        self.signed_out(model).await
+        self.sign_in(model).await.problem()
+    }
+
+    async fn model_login(&self, model: &OpenModel) -> crate::runner::host::ModelLogin {
+        self.sign_in(model).await
     }
 
     /// Each Pi learns models of its own, and the published list is one Pi's.

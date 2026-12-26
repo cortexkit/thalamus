@@ -25,6 +25,11 @@ async fn a_google_model_is_signed_out_without_an_active_antigravity_login() {
         provider_ids: vec!["google".into()],
         ..login.clone()
     };
+    let ended = ListedCredential {
+        state: "locked".into(),
+        email: Some("google@example.invalid".into()),
+        ..login.clone()
+    };
     let model = |provider: &str| OpenModel {
         provider: provider.into(),
         id: "example-model".into(),
@@ -38,6 +43,13 @@ async fn a_google_model_is_signed_out_without_an_active_antigravity_login() {
             Some(ModelUnavailable::NotSignedIn),
         ),
         (vec![], true, None),
+        (
+            vec![&ended, &key],
+            false,
+            Some(ModelUnavailable::SignInEnded {
+                on: ended.email.clone(),
+            }),
+        ),
     ] {
         let temp = tempfile::tempdir().unwrap();
         let (_, ledger) = crate::tests::open(&temp.path().join("store.db"));

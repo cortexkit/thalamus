@@ -1123,6 +1123,7 @@ impl Runner {
                 &Value::Object(request.plan.clone()),
                 &session.harness,
                 &session.project_root,
+                false,
             )
             .await?;
         // A change replaces the tools, the system text and the plan's senders. It may add

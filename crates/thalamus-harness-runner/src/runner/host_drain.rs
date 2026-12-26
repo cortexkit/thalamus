@@ -70,9 +70,9 @@ impl Drain {
 }
 
 /// A wait of its own, which neither the drain nor its end changes.
-fn waits_for_its_plan(send: &SendRecord) -> bool {
+fn waits_for_its_account(send: &SendRecord) -> bool {
     let wait = send.send_awaits.as_deref();
-    wait.is_some_and(super::plan_wait::is_plan_wait)
+    wait.is_some_and(super::plan_wait::is_account_wait)
 }
 
 fn wait_since(send: &SendRecord, fence_since: u64) -> u64 {
@@ -232,7 +232,7 @@ impl Runner {
             };
             if let Some(send) = tx.send::<SendRecord>(send_id)? {
                 if can_hold_start(&send, false)
-                    && !waits_for_its_plan(&send)
+                    && !waits_for_its_account(&send)
                     && tx.delivery_receipt(&send.delivery_id)?.is_none()
                 {
                     tx.set_send_awaits(send_id, Some(&drain.wait(&send)))?;
@@ -295,7 +295,7 @@ impl Runner {
             if self.host_drain_phase(&session).is_none() {
                 for id in tx.send_wait_ids()? {
                     let send = tx.send::<SendRecord>(&id)?;
-                    if !send.as_ref().is_some_and(waits_for_its_plan) {
+                    if !send.as_ref().is_some_and(waits_for_its_account) {
                         tx.set_send_awaits(&id, None)?;
                     }
                 }
@@ -317,7 +317,7 @@ impl Runner {
         let busy = running != 0;
         let mut recovery_start = recovering_since.filter(|_| !busy && !session.parked);
         for send in tx.live_sends_on::<SendRecord>(&session.lineage)? {
-            if waits_for_its_plan(&send) {
+            if waits_for_its_account(&send) {
                 continue;
             }
             let joins_allowed = busy && drain.is_none_or(|drain| drain.phase == Phase::Draining);

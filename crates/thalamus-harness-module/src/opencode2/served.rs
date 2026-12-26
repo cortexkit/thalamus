@@ -4,7 +4,7 @@
 use super::{catalog_compat, installed, launcher, Client, Opencode2Host, MODEL_POLL};
 use crate::management::OpenModel;
 use crate::runner::{
-    host::ModelUnavailable, key_providers::KeyProviders, provider_names::native_by_id, serves,
+    host::ModelLogin, key_providers::KeyProviders, provider_names::native_by_id, serves,
 };
 use crate::vault_relay::{share::Plugin, HostVault, HostedRelay};
 use cortexkit_role_llm_runner::serves::ServesEntry;
@@ -93,14 +93,22 @@ impl Opencode2Host {
 
     /// Why no turn could run on `model`: nothing in the vault signs in to its provider. The
     /// key plugin's providers are known once a server's models were listed.
-    pub(super) async fn signed_out(&self, model: &OpenModel) -> Option<ModelUnavailable> {
+    pub(super) async fn sign_in(&self, model: &OpenModel) -> ModelLogin {
         let provider = native_by_id(model.clone()).provider;
         let plugins = {
             let keys = self.module.keys.lock().unwrap();
-            self.sign_in_plugins(&provider, keys.as_ref()?)?
+            let Some(keys) = keys.as_ref() else {
+                return ModelLogin::Unverified;
+            };
+            let Some(plugins) = self.sign_in_plugins(&provider, keys) else {
+                return ModelLogin::Available;
+            };
+            plugins
         };
-        let lacks = self.relay()?.lacks_login(&plugins, &provider).await;
-        lacks.then_some(ModelUnavailable::NotSignedIn)
+        let Some(relay) = self.relay() else {
+            return ModelLogin::Unverified;
+        };
+        relay.check_login(&plugins, &provider).await
     }
 }
 

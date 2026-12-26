@@ -226,13 +226,28 @@ async fn held_sends_wait_and_start_in_order() {
                 status["send_awaits"]
             );
         }
-        assert_eq!(chat.hold(false, 2).await["waiting"], 2);
+        RELEASE_OBSERVATION
+            .scope(Default::default(), async {
+                assert_eq!(chat.hold(false, 2).await["waiting"], 2);
+                let observation = RELEASE_OBSERVATION
+                    .with(|task| task.take().expect("release starts an observation"));
+                observation.await.unwrap();
+            })
+            .await;
         chat.f.observe(&chat.key).await;
         assert_eq!(chat.prompts(), ["first", "second"], "{harness}");
         chat.finish("second").await;
         chat.f.observe(&chat.key).await;
         assert_eq!(chat.prompts(), ["first", "second", "third"], "{harness}");
     }
+}
+
+tokio::task_local! {
+    static RELEASE_OBSERVATION: std::cell::Cell<Option<tokio::task::JoinHandle<()>>>;
+}
+
+pub(super) fn record_release_observation(observation: tokio::task::JoinHandle<()>) {
+    let _ = RELEASE_OBSERVATION.try_with(|task| task.set(Some(observation)));
 }
 
 #[tokio::test]

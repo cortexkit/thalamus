@@ -23,11 +23,13 @@ impl Looks {
     }
 
     /// Refuse a message that starts a turn on `model`, when that is the one no turn can run on.
-    pub(super) fn check_model(&self, model: &OpenModel) -> Result<(), Refusal> {
+    fn check_model(&self, model: &OpenModel, wait: bool, behind: bool) -> Result<(), Refusal> {
         match &self.model {
+            Some((_, ModelUnavailable::SignInEnded { .. })) if wait || behind => Ok(()),
+            Some((_, ModelUnavailable::NotSignedIn)) if behind => Ok(()),
             Some((looked, why)) if looked == model => {
                 tracing::info!(target: "runner", provider = %model.provider, model = %model.id,
-                    ?why, "a message is refused: no turn can run on its model");
+                    reason = why.code(), "a message is refused: no turn can run on its model");
                 Err(why.refusal(model))
             }
             _ => Ok(()),
@@ -84,7 +86,16 @@ impl Runner {
         let Some(model) = named.or_else(|| session.and_then(selected)) else {
             return Ok(None);
         };
-        let Some(why) = self.model_unavailable(&**host, harness, &model).await else {
+        let unavailable = async |model: &OpenModel| {
+            if params.get(super::super::plan_wait::FIELD) == Some(&Value::Bool(true)) {
+                self.account_wait_model(&**host, harness, model)
+                    .await
+                    .problem()
+            } else {
+                self.model_unavailable(&**host, harness, model).await
+            }
+        };
+        let Some(why) = unavailable(&model).await else {
             return Ok(None);
         };
         // The person can have picked another model in the program itself. The record learns that
@@ -92,7 +103,7 @@ impl Runner {
         if let Some(session) = session.filter(|_| names_none) {
             if let Some(picked) = self.unnoted_switch(reference, session).await? {
                 let picked = open_model(&picked);
-                let why = self.model_unavailable(&**host, harness, &picked).await;
+                let why = unavailable(&picked).await;
                 return Ok(why.map(|why| (picked, why)));
             }
         }
@@ -113,6 +124,7 @@ impl Runner {
         active: bool,
         delivery: &str,
         ordered: Option<&delivery::OrderedSend>,
+        wait: bool,
     ) -> Result<(), Refusal> {
         let steers = ordered.map_or(delivery == "steer", |order| {
             order.modes.contains(&Mode::Steer)
@@ -121,7 +133,23 @@ impl Runner {
             return Ok(());
         }
         folder::check(reference, session, looks.gone_folder.as_deref())?;
-        model.map_or(Ok(()), |model| looks.check_model(model))
+        let Some(model) = model else { return Ok(()) };
+        let behind = matches!(
+            looks.model.as_ref(),
+            Some((
+                _,
+                ModelUnavailable::SignInEnded { .. } | ModelUnavailable::NotSignedIn
+            ))
+        ) && self.store.snapshot(reference, |tx| {
+            if super::super::plan_wait::waiting(tx)?.is_some() {
+                return Ok(true);
+            }
+            Ok(tx
+                .live_runs_on::<RunRecord>(&session.lineage)?
+                .iter()
+                .any(RunRecord::is_plan_paused))
+        })?;
+        looks.check_model(model, wait, behind)
     }
 
     /// Judge the model that a chat's first request names itself, for the `host` it starts on.
@@ -131,12 +159,13 @@ impl Runner {
         named_by: &NamedBy,
         model: Option<&OpenModel>,
         looks: &Looks,
+        wait: bool,
     ) -> Result<(), Refusal> {
         let Some(model) = model else {
             return Ok(());
         };
         if let NamedBy::Send(model) = named_by {
-            looks.check_model(model)?;
+            looks.check_model(model, wait, false)?;
         }
         if host.serves_provider(&model.provider) {
             return Ok(());

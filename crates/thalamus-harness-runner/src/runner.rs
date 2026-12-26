@@ -4018,8 +4018,11 @@ impl Runner {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let params = object.get("params").cloned().unwrap_or_else(|| json!({}));
-        if !params.is_object() {
-            return Err(Refusal::invalid("params"));
+        let members = params
+            .as_object()
+            .ok_or_else(|| Refusal::invalid("params"))?;
+        if method == ops::SESSION_SEND {
+            self.check_plan_wait(members)?;
         }
         if let Ok(reference) = binding.session_ref() {
             self.check_left(&reference, method)?;
@@ -4346,6 +4349,9 @@ impl Runner {
                     }
                     if self.serves_sealed_history() {
                         describe_sealed_history(&mut description);
+                    }
+                    if self.takes_plan_waits() && self.hosts.contains_key(binding.harness()) {
+                        description = with_group(description, plan_wait::FIELD);
                     }
                     self.serves.describe(&params, &mut description);
                     text(description)

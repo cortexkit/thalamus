@@ -37,8 +37,8 @@ use crate::native_tools::HostFailedResults;
 use crate::neutral::antigravity::StepNames;
 use crate::runner::{
     host::{
-        ChatPlace, Host, HostState, Launch, LaunchCommit, LaunchLease, Launched, ModelUnavailable,
-        SteerHandoff, TurnEnding, UntakenSteers,
+        ChatPlace, Host, HostState, Launch, LaunchCommit, LaunchLease, Launched, ModelLogin,
+        ModelUnavailable, SteerHandoff, TurnEnding, UntakenSteers,
     },
     store::harness_content::ContentLocator,
     Runner, SessionRecord,
@@ -1414,12 +1414,19 @@ impl Host for AntigravityHost {
     /// The gateway sends with an Antigravity login alone. Routing chooses which one, so any
     /// that is active counts.
     async fn model_unavailable(&self, model: &OpenModel) -> Option<ModelUnavailable> {
-        let logins = self.logins.get()?;
-        let lack = self.serves_provider(&model.provider)
-            && logins
-                .lack(crate::harness_sign_ins::is_antigravity_login)
-                .await;
-        lack.then_some(ModelUnavailable::NotSignedIn)
+        self.model_login(model).await.problem()
+    }
+
+    async fn model_login(&self, model: &OpenModel) -> ModelLogin {
+        if !self.serves_provider(&model.provider) {
+            return ModelLogin::Available;
+        }
+        let Some(logins) = self.logins.get() else {
+            return ModelLogin::Unverified;
+        };
+        logins
+            .check(crate::harness_sign_ins::takes_antigravity_login)
+            .await
     }
     /// A variant is the effort, and each effort of a model is a route of its own.
     fn selects_variant(&self, model: &crate::management::OpenModel, variant: &str) -> bool {

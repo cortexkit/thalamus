@@ -176,6 +176,7 @@ pub struct Opened {
     pub hosts: HostVault,
     // The task keeps the recovered relay alive just as `relay` does for an immediate open.
     _retry: Option<Opening>,
+    account_changes: Option<logins::AccountChanges>,
 }
 
 struct Opening(tokio::task::JoinHandle<Relay>);
@@ -232,6 +233,7 @@ pub async fn open_for_hosts(
             hosts: HostVault::Relay(offer(&relay, secrets)),
             relay: Some(relay),
             _retry: None,
+            account_changes: None,
         },
         Err(error) => {
             tracing::error!(target: "vault_relay", %error,
@@ -247,6 +249,7 @@ pub async fn open_for_hosts(
                     relay: None,
                     hosts,
                     _retry: None,
+                    account_changes: None,
                 };
             }
             let ready = Arc::new(OnceLock::new());
@@ -273,6 +276,7 @@ pub async fn open_for_hosts(
                 relay: None,
                 hosts,
                 _retry: Some(Opening(retry)),
+                account_changes: None,
             }
         }
     };

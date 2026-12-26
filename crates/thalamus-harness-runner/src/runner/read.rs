@@ -3621,12 +3621,16 @@ impl Runner {
         } else {
             cortexkit_role_llm_runner::read::HeadInput::new("unknown")
         };
-        let head = self.project_head(binding, &session_ref, &current, input)?;
+        let (head, waiting) = self.project_head(binding, &session_ref, &current, input)?;
         drop(_guard.take());
-        Ok(json!(match self.sealed_formats(&session_ref).await {
+        let mut reply = json!(match self.sealed_formats(&session_ref).await {
             Some(formats) => head.with_sealed_formats(formats),
             None => head,
-        }))
+        });
+        if let Some(waiting) = waiting {
+            reply[super::plan_wait::WAITING_SEND] = waiting;
+        }
+        Ok(reply)
     }
 
     /// Project the current runner facts while holding the session lock, without
@@ -3637,7 +3641,7 @@ impl Runner {
         session_ref: &str,
         session: &SessionRecord,
         input: cortexkit_role_llm_runner::read::HeadInput,
-    ) -> Result<HeadMeta, Refusal> {
+    ) -> Result<(HeadMeta, Option<Value>), Refusal> {
         // Checked before the history's extent is read: an intake ends only once it has
         // stored everything it took in, so when none runs here, the extent read next is
         // the whole history.
@@ -3645,9 +3649,14 @@ impl Runner {
         let catalog = self
             .store
             .read(session_ref, |tx| tx.entry_catalog(&session.lineage))?;
-        let cut = self
-            .store
-            .snapshot(session_ref, |tx| tx.window_cut(&session.lineage))?;
+        let (cut, waiting) = self.store.snapshot(session_ref, |tx| {
+            let waiting = if session.hold.as_ref().is_some_and(|hold| hold.on) {
+                None
+            } else {
+                super::plan_wait::waiting_head(tx)?
+            };
+            Ok((tx.window_cut(&session.lineage)?, waiting))
+        })?;
         // Where the host's newest marker starts what the model sees; without a marker that is
         // the chat's first message. It isn't the first message stored here: a chat that came
         // from another harness begins here after the messages that stayed in sealed files.
@@ -3797,7 +3806,7 @@ impl Runner {
             meta = meta.with_history_intake_running();
         }
         debug_assert!(meta.snapshot_consistent(), "{meta:?}");
-        Ok(meta)
+        Ok((meta, waiting))
     }
 
     /// The model the session's next turn uses (`session.head.model`). On a harness with

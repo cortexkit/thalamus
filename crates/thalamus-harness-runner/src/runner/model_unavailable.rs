@@ -11,30 +11,52 @@ use cortexkit_role_llm_runner::{
     errors::ModelUnavailableDetail, head_selection::PlanModelProblem, run::RunError,
     send::REASON_START_REFUSED,
 };
-use std::{future::Future, pin::Pin, task::Poll};
+use std::{future::Future, pin::Pin};
 use thalamus_harness::ledger::RunModel;
 
 /// Why no turn can run on a model.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModelUnavailable {
     /// The credential vault answered, and holds no active key or sign-in for the provider.
     NotSignedIn,
+    /// There is no active login, but a person can renew one that the host uses.
+    SignInEnded { on: Option<String> },
     /// The models that the host offers don't have it.
     Unknown,
 }
 
-impl ModelUnavailable {
-    fn code(self) -> &'static str {
+/// What a host could confirm about the login needed for a model.
+pub enum ModelLogin {
+    Available,
+    Unverified,
+    Unavailable(ModelUnavailable),
+    /// Preserve the ordinary-send refusal, but don't end a stored wait on an incomplete list.
+    IncompleteListing,
+}
+
+impl ModelLogin {
+    /// Outside a stored sign-in wait, a vault that cannot answer is not a refusal.
+    pub fn problem(self) -> Option<ModelUnavailable> {
         match self {
-            Self::NotSignedIn => errors::PROVIDER_NOT_SIGNED_IN,
+            Self::Unavailable(why) => Some(why),
+            Self::IncompleteListing => Some(ModelUnavailable::NotSignedIn),
+            Self::Available | Self::Unverified => None,
+        }
+    }
+}
+
+impl ModelUnavailable {
+    pub(super) fn code(&self) -> &'static str {
+        match self {
+            Self::NotSignedIn | Self::SignInEnded { .. } => errors::PROVIDER_NOT_SIGNED_IN,
             Self::Unknown => errors::MODEL_UNKNOWN,
         }
     }
 
     /// What the person reads.
-    fn words(self, provider: &str, model: &str) -> String {
+    fn words(&self, provider: &str, model: &str) -> String {
         match self {
-            Self::NotSignedIn => format!(
+            Self::NotSignedIn | Self::SignInEnded { .. } => format!(
                 "There is no active key or sign-in for {provider}. Add one, or choose another model."
             ),
             Self::Unknown => format!(
@@ -48,7 +70,7 @@ impl ModelUnavailable {
     }
 
     /// The refusal of a message to `model`.
-    pub(super) fn refusal(self, model: &OpenModel) -> Refusal {
+    pub(super) fn refusal(&self, model: &OpenModel) -> Refusal {
         let provider = provider_names::fleet_provider(&model.provider);
         Refusal::new(
             self.code(),
@@ -136,8 +158,23 @@ impl Runner {
         (lacks && !host.offers_model(model)).then_some(ModelUnavailable::Unknown)
     }
 
-    /// [`Self::model_unavailable`], asked with the session's lock held. The answer is mostly
-    /// known at once; only when the host has to ask somebody is the lock released meanwhile.
+    /// An opted-in wait can't make a removed model come back. A catalog that doesn't list the
+    /// provider at all says nothing about the model, so a sign-in may still help in that case.
+    pub(super) async fn account_wait_model(
+        &self,
+        host: &dyn host::Host,
+        harness: &str,
+        model: &OpenModel,
+    ) -> ModelLogin {
+        if self.serves.lacks(harness, &model.provider, &model.id) && !host.offers_model(model) {
+            ModelLogin::Unavailable(ModelUnavailable::Unknown)
+        } else {
+            host.model_login(model).await
+        }
+    }
+
+    /// Ask whether a model can start a send. Release the session lock before asking a host,
+    /// even when the answer may be cached.
     pub(super) async fn model_unavailable_locked(
         &self,
         session_ref: &str,
@@ -146,12 +183,12 @@ impl Runner {
         harness: &str,
         model: &OpenModel,
     ) -> Result<Option<ModelUnavailable>, crate::Error> {
-        let mut asked = Box::pin(self.model_unavailable(host, harness, model));
-        let at_once = std::future::poll_fn(|cx| Poll::Ready(asked.as_mut().poll(cx))).await;
-        match at_once {
-            Poll::Ready(why) => Ok(why),
-            Poll::Pending => self.session_io_host(session_ref, guard, asked).await,
-        }
+        self.session_io_host(
+            session_ref,
+            guard,
+            Box::pin(self.model_unavailable(host, harness, model)),
+        )
+        .await
     }
 
     /// [`Self::model_at_run_start`], boxed here so that the caller's frame never holds its future.
@@ -184,17 +221,63 @@ impl Runner {
         let Some(run) = own_run()? else {
             return Ok(true);
         };
-        let model = run.model.as_ref().map(open_model);
+        let model = if send.wait_for_account {
+            send.model.as_ref()
+        } else {
+            run.model.as_ref()
+        }
+        .map(open_model);
         let Some(model) = model.or_else(|| selected(session)) else {
             return Ok(true);
         };
         let host = self.host_for(session)?.clone();
-        let asked = self
-            .model_unavailable_locked(session_ref, guard, &*host, &session.harness, &model)
-            .await;
+        let revision = self.account_availability_revision();
+        let asked = if send.wait_for_account {
+            self.session_io_host(
+                session_ref,
+                guard,
+                Box::pin(self.account_wait_model(&*host, &session.harness, &model)),
+            )
+            .await
+        } else {
+            self.model_unavailable_locked(session_ref, guard, &*host, &session.harness, &model)
+                .await
+                .map(|why| why.map_or(ModelLogin::Available, ModelLogin::Unavailable))
+        };
+        if send.wait_for_account && revision != self.account_availability_revision() {
+            self.wake.notify_one();
+            return Ok(false);
+        }
+        if send.wait_for_account
+            && (self.held(session_ref)
+                || self.stops_everything(session_ref)
+                || self.delivery_offer_in_flight(&send.delivery_id)
+                || self.expire_account_send(session_ref, send)?)
+        {
+            return Ok(false);
+        }
+        if send.wait_for_account
+            && !self.store.snapshot(session_ref, |tx| {
+                Ok(tx
+                    .send::<SendRecord>(&send.send_id)?
+                    .is_some_and(|latest| latest.model == send.model))
+            })?
+        {
+            self.wake.notify_one();
+            return Ok(false);
+        }
         let why = match asked {
-            Ok(Some(why)) => why,
-            Ok(None) => return Ok(true),
+            Ok(ModelLogin::Unavailable(why)) => why,
+            Ok(ModelLogin::Available) => return Ok(true),
+            Ok(ModelLogin::Unverified) => {
+                return Ok(!self.keep_unverified_sign_in(session_ref, send)?)
+            }
+            Ok(ModelLogin::IncompleteListing) => {
+                if self.keep_unverified_sign_in(session_ref, send)? {
+                    return Ok(false);
+                }
+                ModelUnavailable::NotSignedIn
+            }
             // The session changed while the host was asked: the next pass asks again.
             Err(error) if io_phase::stale(&error) => {
                 self.wake.notify_one();
@@ -213,8 +296,14 @@ impl Runner {
         if !waits || own_run()?.is_none() {
             return Ok(false);
         }
+        if send.wait_for_account {
+            if let ModelUnavailable::SignInEnded { on } = why {
+                self.wait_for_sign_in(session_ref, send, on)?;
+                return Ok(false);
+            }
+        }
         tracing::info!(target: "runner", session = %session_ref, run = %run.run_id,
-            provider = %model.provider, model = %model.id, ?why,
+            provider = %model.provider, model = %model.id, reason = why.code(),
             "a waiting message ends undelivered: no turn can run on its model any more");
         let error = why.run_error(&model);
         self.end_run_before_delivery(session_ref, &run.run_id, REASON_START_REFUSED, error)?;

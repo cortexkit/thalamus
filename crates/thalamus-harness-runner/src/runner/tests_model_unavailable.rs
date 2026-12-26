@@ -76,7 +76,7 @@ fn stored(rig: &Rig) -> (usize, usize) {
 
 fn refusal(why: ModelUnavailable, provider: &str, model: &str) -> Refusal {
     let (code, words) = match why {
-        NotSignedIn => (
+        NotSignedIn | ModelUnavailable::SignInEnded { .. } => (
             "provider_not_signed_in",
             format!("There is no active key or sign-in for {provider}. Add one, or choose another model."),
         ),
@@ -103,11 +103,11 @@ async fn a_message_stays_with_its_sender_until_a_turn_can_run_on_its_model() {
     let second = [plain("second"), on("second", PROVIDER, MODEL)];
     for (why, second) in [NotSignedIn, Unknown]
         .into_iter()
-        .flat_map(|why| second.clone().map(|second| (why, second)))
+        .flat_map(|why| second.clone().map(move |second| (why.clone(), second)))
     {
         let rig = answered().await;
         let before = stored(&rig);
-        set(&rig, PROVIDER, MODEL, Some(why));
+        set(&rig, PROVIDER, MODEL, Some(why.clone()));
         let refused = say(&rig, second.clone()).await.unwrap_err();
         assert_eq!(refused, refusal(why, PROVIDER, MODEL), "{second}");
         assert_eq!(stored(&rig), before);
@@ -135,7 +135,7 @@ async fn a_message_stays_with_its_sender_until_a_turn_can_run_on_its_model() {
 async fn a_chats_first_message_is_judged_by_the_model_it_names() {
     for why in [NotSignedIn, Unknown] {
         let rig = stand_in::fixture();
-        set(&rig, PROVIDER, MODEL, Some(why));
+        set(&rig, PROVIDER, MODEL, Some(why.clone()));
         let refused = say(&rig, tests::send("first", "first")).await.unwrap_err();
         assert_eq!(refused, refusal(why, PROVIDER, MODEL));
         assert!(rig.runner.session(&reference()).unwrap().is_none());
@@ -211,7 +211,7 @@ async fn a_waiting_message_ends_undelivered_with_the_cause_and_the_next_one_goes
         let rig = stand_in::fixture();
         two_waiting(&rig).await;
         rig.host.asks_for_unavailable.store(asks, SeqCst);
-        set(&rig, PROVIDER, MODEL, Some(why));
+        set(&rig, PROVIDER, MODEL, Some(why.clone()));
         finish(&rig).await;
 
         let (run, send) = run_of(&rig, "second");
@@ -244,8 +244,8 @@ async fn a_plan_that_is_admitted_is_judged_first_and_keeps_its_own_refusal() {
     for why in [NotSignedIn, Unknown] {
         // The plan of a first message that names a model of its own, which is gone, too.
         let rig = stand_in::fixture();
-        set(&rig, "openai", "gone", Some(why));
-        set(&rig, PROVIDER, MODEL, Some(why));
+        set(&rig, "openai", "gone", Some(why.clone()));
+        set(&rig, PROVIDER, MODEL, Some(why.clone()));
         let mut first = tests::send("first", "first");
         first["plan"] = plan.clone();
         let refused = say(&rig, first.clone()).await.unwrap_err();
@@ -371,7 +371,7 @@ async fn the_published_samples_are_what_the_runner_answers() {
         (Unknown, "model-unknown"),
     ] {
         let rig = stand_in::fixture();
-        set(&rig, AT.0, AT.1, Some(why));
+        set(&rig, AT.0, AT.1, Some(why.clone()));
         let refused = say(&rig, on("first", AT.0, AT.1)).await.unwrap_err();
         add(&format!("send-{name}"), json!(refused));
 

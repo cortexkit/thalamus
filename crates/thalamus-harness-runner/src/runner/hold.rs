@@ -239,7 +239,9 @@ impl Runner {
             self.plan_looks.now(&session_ref);
             self.wake.notify_one();
             if let Some(runner) = self.self_ref.upgrade() {
-                tokio::spawn(async move { runner.observe(&session_ref).await });
+                let _observation = tokio::spawn(async move { runner.observe(&session_ref).await });
+                #[cfg(test)]
+                tests::record_release_observation(_observation);
             }
         }
         let mut reply = json!({"on": state.on, "rev": state.rev, "waiting": waiting});
@@ -291,7 +293,7 @@ fn send_deadlines(
     Ok((due, next))
 }
 
-fn expire_sends(tx: &mut store::Tx<'_>, now: u64) -> rusqlite::Result<Option<u64>> {
+pub(super) fn expire_sends(tx: &mut store::Tx<'_>, now: u64) -> rusqlite::Result<Option<u64>> {
     let (due, next) = send_deadlines(tx, now)?;
     for mut send in due {
         send.state = SendState::Expired;
@@ -337,17 +339,6 @@ fn stop_clock(tx: &store::Tx<'_>, held_since: u64, now: u64) -> rusqlite::Result
         if let Some(restart) = run.restart.as_mut() {
             if restart.exclude_hold_time(held_since, now) {
                 tx.put_run_state(&run.run_id, &run)?;
-            }
-        }
-    }
-    for id in tx.send_wait_ids()? {
-        if let Some(mut wait) = tx
-            .send::<SendRecord>(&id)?
-            .and_then(|send| send.send_awaits)
-        {
-            if plan_wait::is_plan_wait(&wait) {
-                shift_since(&mut wait.since_ms, held_since, now);
-                tx.set_send_awaits(&id, Some(&wait))?;
             }
         }
     }

@@ -152,6 +152,7 @@ impl super::Runner {
         plan: &Value,
         harness: &str,
         directory: &str,
+        wait_for_account: bool,
     ) -> Result<Option<PlanModel>, Refusal> {
         let describe = self.delivery_describe(harness);
         let route = match named(plan) {
@@ -177,7 +178,13 @@ impl super::Runner {
                         &model,
                     ))
                     .await?
-                    .is_some();
+                    .is_some_and(|why| {
+                        !wait_for_account
+                            || !matches!(
+                                why,
+                                super::model_unavailable::ModelUnavailable::SignInEnded { .. }
+                            )
+                    });
                 // Neither can a variant the host can't run the model in.
                 route.filter(|_| !unavailable).filter(|_| {
                     named_variant(plan).is_none_or(|variant| host.selects_variant(&model, variant))

@@ -8,6 +8,15 @@ use std::sync::Arc;
 
 const CLAUDE: &[Plugin] = &[Plugin::Anthropic];
 
+impl HostedRelay {
+    async fn lacks_login(&self, plugins: &[Plugin], provider: &str) -> bool {
+        self.check_login(plugins, provider)
+            .await
+            .problem()
+            .is_some()
+    }
+}
+
 /// A vault that takes `0` to answer.
 struct Slow(Duration, Arc<StandIn>);
 
@@ -91,6 +100,12 @@ async fn a_vault_that_does_not_answer_misses_no_login() {
     vault.list_only(&[]);
     a_moment().await;
     assert!(no_claude(relay.clone()).await);
+    *vault.listing.lock().unwrap() = r#"{"result":{"credentials":[{}]}}"#.into();
+    a_moment().await;
+    assert!(matches!(
+        relay.check_login(CLAUDE, "anthropic").await,
+        ModelLogin::IncompleteListing
+    ));
     #[cfg(unix)]
     {
         vault.set_unreachable(true);
@@ -122,6 +137,44 @@ async fn a_login_that_the_vault_just_took_away_is_missing_before_the_minute_is_o
     assert!(matches!(watch.events.recv().await, Some(Event::Notice(_))));
     a_moment().await;
     assert!(relay.lacks_login(CLAUDE, "anthropic").await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_vault_notice_wakes_the_runner_and_invalidates_the_gateway_listing() {
+    let (vault, _shared, relay) = relay(Duration::from_millis(10));
+    let f = crate::runner::stand_in::fixture();
+    f.runner.set_plan_waits(true);
+    let mut opened = super::super::Opened {
+        relay: None,
+        hosts: super::super::HostVault::Relay(relay),
+        _retry: None,
+        account_changes: None,
+    };
+    opened.wake_account_waits(&f.runner);
+    let gateway = Arc::new(crate::listed_logins::tests::StandIn::default());
+    gateway.list(&[&crate::listed_logins::tests::subscription()]);
+    let listed = crate::listed_logins::ListedLogins::new(gateway.clone()).following(&f.runner);
+    assert!(matches!(
+        listed.check(|_| true).await,
+        ModelLogin::Available
+    ));
+    tokio::time::timeout(LOOK_TIME, async {
+        while vault.opened.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        gateway.list(&[]);
+        let revision = f.runner.account_availability_revision();
+        vault.notify(Service::Claustrum, NOTICES[0]);
+        while f.runner.account_availability_revision() == revision {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        listed.check(|_| true).await,
+        ModelLogin::Unavailable(crate::runner::host::ModelUnavailable::NotSignedIn)
+    ));
 }
 
 #[tokio::test(start_paused = true)]

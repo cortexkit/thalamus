@@ -1,6 +1,6 @@
 use super::*;
 use crate::opencode2::{Config, Hosts};
-use crate::runner::host::Host;
+use crate::runner::host::{Host, ModelUnavailable};
 use crate::vault_relay::{server::Shared, stand_in::StandIn};
 
 fn login(provider: &str, plugin: Option<Plugin>) -> launcher::Login {
@@ -77,4 +77,21 @@ async fn a_model_is_signed_out_when_its_plugins_login_is_gone() {
     for provider in ["elsewhere", "configured", "opencode"] {
         assert_eq!(ask(provider, "a").await, None, "{provider}");
     }
+
+    let other = Shared::new(vault.clone());
+    host.set_vault_relay(HostVault::Relay(HostedRelay::over(&other)));
+    vault.list_only(&["oauth:anthropic", "apikey:google"]);
+    let ended = vault
+        .listing
+        .lock()
+        .unwrap()
+        .replace(r#""state":"active""#, r#""state":"locked""#);
+    *vault.listing.lock().unwrap() = ended;
+    assert_eq!(
+        ask("anthropic", "a").await,
+        Some(ModelUnavailable::SignInEnded {
+            on: Some("consumer@example.invalid".into())
+        })
+    );
+    assert_eq!(ask("google", "gemini-a").await, signed_out);
 }

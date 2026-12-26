@@ -217,6 +217,10 @@ impl Runner {
                 send.state == SendState::Accepted
                     && send.delivered.is_none()
                     && send.not_delivered.is_none()
+                    && !send
+                        .send_awaits
+                        .as_deref()
+                        .is_some_and(super::plan_wait::is_account_wait)
             }) {
                 match &send.host_wait {
                     Some(wait) => {
@@ -330,6 +334,16 @@ impl Runner {
                     || send.state != SendState::Accepted
                     || send.delivered.is_some()
                     || send.not_delivered.is_some()
+                {
+                    continue;
+                }
+                // A missing host doesn't start a deadline for a message held back for its
+                // account. A permanent catalog refusal still applies to that message.
+                if refused.is_none()
+                    && send
+                        .send_awaits
+                        .as_deref()
+                        .is_some_and(super::plan_wait::is_account_wait)
                 {
                     continue;
                 }

@@ -901,7 +901,11 @@ impl Tx<'_> {
             self.session_ref,
             "UPDATE harness_runner_session SET record=json_set(record,'$.hold',json(?2)) WHERE session_ref=?1",
             &[&hold],
-        )
+        )?;
+        // A hold hides a stored account wait without changing its age or reason in storage.
+        // Notify the sender when its status shows or hides the account wait.
+        self.notice_sends.borrow_mut().extend(self.send_wait_ids()?);
+        Ok(())
     }
     pub fn put_session<T: Serialize + 'static>(
         &self,
@@ -1287,7 +1291,8 @@ impl Tx<'_> {
                AND json_extract(record,'$.lineage')=(SELECT json_extract(record,'$.lineage')
                    FROM harness_runner_session WHERE session_ref=?1)
                AND COALESCE(json_extract(record,'$.delivered.as'),'pending')='pending'
-               AND json_type(record,'$.send_awaits') IS NOT NULL",
+                AND json_type(record,'$.send_awaits') IS NOT NULL
+              ORDER BY seq",
             )?
             .query_map([self.session_ref], |row| row.get(0))?
             .collect()

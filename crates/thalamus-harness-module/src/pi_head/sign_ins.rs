@@ -5,7 +5,7 @@ use super::PiHeadHost;
 use crate::{
     management::OpenModel,
     runner::{
-        host::ModelUnavailable,
+        host::ModelLogin,
         key_providers::KeyProviders,
         provider_names::{fleet_provider, native_by_id},
     },
@@ -42,15 +42,21 @@ impl PiHeadHost {
     }
 
     /// Why no turn could run on `model`: nothing in the vault signs in to its provider.
-    pub(super) async fn signed_out(&self, model: &OpenModel) -> Option<ModelUnavailable> {
-        let package = package(model)?;
+    pub(super) async fn sign_in(&self, model: &OpenModel) -> ModelLogin {
+        let Some(package) = package(model) else {
+            return ModelLogin::Available;
+        };
         let relay = {
             let sign_ins = self.sign_ins.0.lock().unwrap();
-            let (relay, packages) = sign_ins.as_ref()?;
-            packages.contains(&package).then(|| relay.clone())?
+            let Some((relay, packages)) = sign_ins.as_ref() else {
+                return ModelLogin::Unverified;
+            };
+            if !packages.contains(&package) {
+                return ModelLogin::Unverified;
+            }
+            relay.clone()
         };
-        let lacks = relay.lacks_login(&[package], &model.provider).await;
-        lacks.then_some(ModelUnavailable::NotSignedIn)
+        relay.check_login(&[package], &model.provider).await
     }
 }
 

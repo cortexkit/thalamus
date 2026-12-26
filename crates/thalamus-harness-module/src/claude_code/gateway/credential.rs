@@ -352,10 +352,13 @@ impl Vault {
 /// Whether the gateway may send with a listed row: an active Anthropic OAuth subscription
 /// the module may read, naming its account. API keys never qualify.
 pub(crate) fn is_subscription(row: &ListedCredential) -> bool {
+    row.state == "active" && takes_subscription(row)
+}
+
+pub(crate) fn takes_subscription(row: &ListedCredential) -> bool {
     row.auth_method.as_deref() == Some("oauth")
         && row.categories.iter().any(|c| c == "anthropic-native")
         && row.refresh_adapter.as_deref() == Some("anthropic")
-        && row.state == "active"
         && row.operations.iter().any(|op| op == "read")
         && !row.id.is_empty()
         && row.account_id.as_deref().is_some_and(|id| !id.is_empty())

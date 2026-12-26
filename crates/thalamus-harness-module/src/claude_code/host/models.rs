@@ -1,7 +1,7 @@
 //! Which models Claude Code runs, and their limits.
 
 use super::{ClaudeCodeHost, PROVIDER};
-use crate::runner::host::ModelUnavailable;
+use crate::runner::host::ModelLogin;
 
 /// The context window and output limit, in tokens, of each Claude 5 or later model Claude
 /// Code 2.1.318 runs, as that release itself gives them: the window is what its
@@ -79,20 +79,21 @@ impl ClaudeCodeHost {
     /// Why no turn could run on a model of `provider`: the gateway would find neither a Claude
     /// subscription nor, for another provider, a company gateway of that name in the vault. A
     /// provider that people sign in to elsewhere is no gateway, and no sign-in would help.
-    pub(super) async fn signed_out(&self, provider: &str) -> Option<ModelUnavailable> {
+    pub(super) async fn sign_in(&self, provider: &str) -> ModelLogin {
         use crate::runner::serves::{is_gateway, is_vendor};
 
-        let logins = self.logins.get()?;
-        let lack = if provider == PROVIDER {
-            logins.lack(super::gateway::is_subscription).await
-        } else {
-            let named = |id: &String| id == provider;
-            !is_vendor(provider)
-                && logins
-                    .lack(|row| is_gateway(row) && row.provider_ids.iter().any(named))
-                    .await
+        let Some(logins) = self.logins.get() else {
+            return ModelLogin::Unverified;
         };
-        lack.then_some(ModelUnavailable::NotSignedIn)
+        if provider == PROVIDER {
+            logins.check(super::gateway::takes_subscription).await
+        } else if !is_vendor(provider) {
+            logins
+                .check(|row| is_gateway(row) && row.provider_ids.iter().any(|id| id == provider))
+                .await
+        } else {
+            ModelLogin::Available
+        }
     }
 }
 

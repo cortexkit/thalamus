@@ -4089,7 +4089,11 @@ impl Host for Opencode2Host {
         &self,
         model: &OpenModel,
     ) -> Option<crate::runner::host::ModelUnavailable> {
-        self.signed_out(model).await
+        self.sign_in(model).await.problem()
+    }
+
+    async fn model_login(&self, model: &OpenModel) -> crate::runner::host::ModelLogin {
+        self.sign_in(model).await
     }
 
     /// A model the server lists for `directory` can be selected there: the server lists

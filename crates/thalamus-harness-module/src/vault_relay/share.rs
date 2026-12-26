@@ -177,6 +177,8 @@ pub struct Row {
     #[serde(default)]
     pub account_id: Option<String>,
     #[serde(default)]
+    pub email: Option<serde_json::Value>,
+    #[serde(default)]
     pub state: Option<String>,
     #[serde(default)]
     pub condition: Option<serde_json::Value>,

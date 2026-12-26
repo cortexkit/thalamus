@@ -4271,7 +4271,14 @@ impl Host for ClaudeCodeHost {
         &self,
         model: &crate::management::OpenModel,
     ) -> Option<crate::runner::host::ModelUnavailable> {
-        self.signed_out(&model.provider).await
+        self.sign_in(&model.provider).await.problem()
+    }
+
+    async fn model_login(
+        &self,
+        model: &crate::management::OpenModel,
+    ) -> crate::runner::host::ModelLogin {
+        self.sign_in(&model.provider).await
     }
 
     /// A selection's variant is the run's effort level, which must be one Claude Code

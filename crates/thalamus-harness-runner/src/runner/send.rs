@@ -402,7 +402,10 @@ pub(super) fn field_digests(
         // A `session_class` label is ignored by this runner, which doesn't declare its
         // group, so it is no part of the send's identity: a retry with another label is
         // the same send, and nothing of the label is stored.
-        !matches!(k.as_str(), "send_id" | "session_class" | DEADLINE_FIELD) && !v.is_null()
+        !matches!(
+            k.as_str(),
+            "send_id" | "session_class" | DEADLINE_FIELD | super::plan_wait::FIELD
+        ) && !v.is_null()
     }) {
         // The default is omitted so a stored send from before the option still matches `wait`.
         if name != super::spend_limit::FIELD || value.as_str() != Some(super::spend_limit::WAIT) {
@@ -434,10 +437,10 @@ pub(super) fn reused_field(
             })
             .cloned()
     };
-    // Records stored before deadlines left the comparison still hold one.
+    // Older records may still hold these digests. A retry keeps the original deadline and wait.
     old.keys()
         .chain(new.keys())
-        .filter(|k| k.as_str() != DEADLINE_FIELD)
+        .filter(|k| !matches!(k.as_str(), DEADLINE_FIELD | super::plan_wait::FIELD))
         .filter(|k| member(old, k) != member(new, k))
         .min()
         .cloned()
@@ -1022,6 +1025,9 @@ impl Runner {
         provider_notice: bool,
         catch_up: bool,
     ) -> Result<Value, Refusal> {
+        if let Some(object) = params.as_object() {
+            self.check_plan_wait(object)?;
+        }
         let session_ref = binding.session_ref()?;
         self.check_move_intake(&session_ref)?;
         if !provider_notice
@@ -1254,15 +1260,12 @@ impl Runner {
                 active.is_some(),
                 &preflight.1,
                 preflight.2.as_ref(),
+                super::plan_wait::requested(&object)?,
             )?;
         }
         super::directives::requested(&object)?;
         client_message_id(&object)?;
         route_decision_id(&object)?;
-        if object.contains_key(super::plan_wait::FIELD) && !self.takes_plan_waits() {
-            return Err(Refusal::invalid(super::plan_wait::FIELD));
-        }
-        super::plan_wait::requested(&object)?;
         // A runner declaring `cache_policy` takes `cache`, checked above.
         let takes_cache = self.declares_cache_policy(binding.harness());
         if let Some(name) = REFUSED_FIELDS.iter().find(|f| {
@@ -1831,7 +1834,9 @@ impl Runner {
             None => NamedBy::Other,
         };
         // Answered only below: a plan that comes with the model is judged first.
-        let own_model = self.check_first_model(&**selected_host, &named_by, model.as_ref(), looks);
+        let waits = super::plan_wait::requested(&object)?;
+        let own_model =
+            self.check_first_model(&**selected_host, &named_by, model.as_ref(), looks, waits);
         let mut bootstrap = bootstrap(&object)?;
         let plan = match object.get("plan") {
             None | Some(Value::Null) => None,
@@ -2103,6 +2108,7 @@ impl Runner {
                         &Value::Object(plan.clone()),
                         binding.harness(),
                         project_root,
+                        waits,
                     )
                     .await?;
                 own_model?;
@@ -3390,6 +3396,7 @@ impl Runner {
             active.is_some(),
             &delivery,
             ordered.as_ref(),
+            own.waits_for_plan,
         )?;
         let may_join = may_join(active.as_ref(), &delivery, ordered.as_ref());
         if may_join
@@ -3842,7 +3849,9 @@ impl Runner {
         // A send that starts its own run on an idle session is answered the same way,
         // whatever its delivery: an `interrupt` with no run active has nothing to stop,
         // so it is an ordinary start and answers `pending` like a queued one.
-        let idle_ordered = send.ordered.is_some() && idle && !blocked;
+        // An account wait belongs in the first receipt, so check an opted-in idle send
+        // before answering even when observation must first choose its delivery mode.
+        let idle_ordered = send.ordered.is_some() && idle && !blocked && !send.wait_for_account;
         if idle_ordered || (starts_now && !joins && active.is_none() && decision_ready) {
             let reply = self.recorded_reply(session_ref, &send_id)?;
             let runner = self.self_ref.clone();
@@ -4577,8 +4586,11 @@ impl Runner {
         send: &SendRecord,
     ) -> Result<bool, Refusal> {
         if !self.starter_has_turn(session_ref, session, send)?
-            || self.waits_for_plan(session_ref, send)?
+            || self.waits_for_account(session_ref, send)?
         {
+            return Ok(false);
+        }
+        if self.expire_account_send(session_ref, send)? {
             return Ok(false);
         }
         if !self
