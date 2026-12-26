@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use tokio::time::Instant;
 
 use super::{
+    pi,
     texts::{self, Asked},
     Failed, Service,
 };
@@ -253,7 +254,9 @@ fn ended(row: &Row, screen: &mut Screen<'_>) -> i32 {
 pub(super) async fn remove(service: &dyn Service, harness: &str, screen: &mut Screen<'_>) -> i32 {
     let asked = Asked::Remove(harness);
     // The removal's answer doesn't tell whether there was anything to remove, so a person's
-    // command looks first, and doesn't have them confirm a removal of nothing.
+    // command looks first, and doesn't have them confirm a removal of nothing. Pi's row can't
+    // tell either: once the person's own Pi is gone it says `not_installed`, also while
+    // CortexKit still keeps its copy and would take a new Pi for one that is set up.
     let mut before = None;
     if !screen.json {
         let found = match service.call(STATUS, json!({})).await {
@@ -261,7 +264,7 @@ pub(super) async fn remove(service: &dyn Service, harness: &str, screen: &mut Sc
             Err(why) => Err(why),
         };
         match found {
-            Ok(row) if row.state == "not_installed" => {
+            Ok(row) if row.state == "not_installed" && harness != pi::PI => {
                 screen.line(&texts::nothing_to_remove(harness));
                 return 0;
             }

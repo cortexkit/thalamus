@@ -691,6 +691,89 @@ async fn pi_is_set_up_and_given_back() {
             "CortexKit doesn't use Pi any more. Pi 1.11.0 stays: CortexKit didn't install that copy.\n"
         )
     );
+    // Without the person's Pi only the service knows whether a copy of CortexKit's is left.
+    let answers = [pi_status(json!({})), pi_reply(json!({}))];
+    let ended = ran(Action::Remove("pi"), How::Plain, answers, None).await;
+    assert_eq!(
+        (ended.code, &*ended.out),
+        (0, "CortexKit doesn't use a Pi on this computer.\n")
+    );
+    assert_eq!(ended.methods(), [STATUS, REMOVE]);
+}
+
+/// The person uninstalled their Pi first. A copy that CortexKit kept would make a Pi installed
+/// later count as set up, though nobody asked for that.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn cortexkits_copy_of_pi_is_removed_when_the_persons_own_is_already_gone() {
+    use crate::{
+        config::HostedHeadsConfig,
+        harness_install::download_tests::Registry,
+        harness_ops::{tests::Rig, StatusReader},
+        harness_programs::Programs,
+    };
+
+    /// The module's own operations, without the way to them.
+    struct Served(Arc<StatusReader>);
+
+    #[async_trait::async_trait]
+    impl Service for Served {
+        async fn call(&self, method: &str, params: Value) -> Result<Value, Failed> {
+            let params = serde_json::to_vec(&params).unwrap();
+            let reply = if method == STATUS {
+                let reply = self.0.status(&params).await;
+                reply.map(|reply| serde_json::to_value(reply).unwrap())
+            } else {
+                let reply = self.0.remove(&params).await;
+                reply.map(|reply| serde_json::to_value(reply).unwrap())
+            };
+            reply.map_err(|why| {
+                let body = json!({"code": why.code, "message": why.message});
+                Failed::Refused(serde_json::from_value(body).unwrap())
+            })
+        }
+    }
+
+    let npm = Registry::start().await;
+    let rig = Rig::searching(
+        json!({"pi": {"default": "1.11.0", "sign_ins": [npm.pi_sign_ins("1", "*")],
+            "versions": [{"version": "1.11.0", "label": "verified"}]}}),
+        &["bin"],
+    );
+    let programs = Programs::new(rig.reader.clone());
+    let service = Served(rig.reader.clone());
+    for as_json in [false, true] {
+        let pi = rig.npm_pi(".", "1.11.0", "v24.1.0");
+        let set_up = programs.pi.launch(&HostedHeadsConfig::default()).await;
+        let Ok((hosted, running)) = set_up else {
+            panic!("Pi can't be set up");
+        };
+        std::fs::remove_file(pi).unwrap();
+        let remove = async || {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut screen = Screen {
+                out: &mut out,
+                err: &mut err,
+                terminal: false,
+                json: as_json,
+                unattended: false,
+            };
+            let code = flow::remove(&service, "pi", &mut screen).await;
+            (code, String::from_utf8(out).unwrap())
+        };
+        assert_eq!(remove().await.0, 1, "a Pi runs from the copy");
+        assert!(hosted.pi.is_file() && programs.pi.needed());
+        drop(running);
+        let (code, out) = remove().await;
+        assert_eq!(code, 0, "{out}");
+        if !as_json {
+            assert_eq!(out, "CortexKit doesn't use a Pi on this computer.\n");
+        }
+        assert!(!hosted.pi.exists() && !programs.pi.needed());
+    }
+    rig.npm_pi(".", "1.11.0", "v24.1.0");
+    let rows = serde_json::to_value(rig.reader.read().await.unwrap()).unwrap();
+    assert_eq!(rows["harnesses"][3]["state"], "not_installed", "{rows}");
 }
 
 #[tokio::test(start_paused = true)]

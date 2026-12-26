@@ -375,9 +375,8 @@ files differ, and ended after 3 seconds. It gets the usual names of the environm
 the module's own. The folders are kept in `login-path.json` and searched last, so an answer
 changes nothing that is found without it. The module asks once per start, and again, at
 most every five minutes, when somebody reads `harness.status` while a harness is missing or
-calls `harness.install` for a Pi that isn't found or can't be used. On
-Windows nothing is asked: there a service has the person's `PATH` as it was when they signed
-in.
+calls `harness.install` for a Pi that isn't found or can't be used. On Windows nothing is
+asked: there a service has the person's `PATH` as it was when they signed in.
 
 ##### A person's own OpenCode
 
@@ -914,9 +913,10 @@ names Pi, or `harness.install` is called for `pi`. The module then
 
 Each new process looks again, so an updated Pi or a newer set counts from the next one on.
 A running Pi keeps its files until it stops, also across a module restart, and what no Pi
-uses is deleted. `harness.remove` deletes all of it, is refused as `busy` while a Pi runs,
-and leaves the person's own Pi as it is. Stored chats don't bring it back after that; new
-work does.
+uses is deleted. `harness.remove` deletes all of it, also once the person's own Pi is gone,
+so `ck harness remove pi` asks the module even when no Pi is found. It is refused as `busy`
+while a Pi runs, and leaves the person's own Pi as it is. Stored chats don't bring it back
+after that; new work does.
 
 Its settings, sessions and sign-ins are the module's own ([data folder](#22-data-folder)).
 The person's `~/.pi/agent` is neither read nor written, except by an import, which reads the
