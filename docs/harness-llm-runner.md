@@ -2601,11 +2601,15 @@ request prefix so a provider can serve that prefix from its prompt cache.
   (`fork_of`) instead of `requested_account`, and routing admits on that exact account;
   any routing refusal of such a request is `fork_account_held`, with routing's detail. With
   no such admission (after a module restart, before the head runs) the request is as
-  above. Another account, credential or tier, or a hold, is refused `fork_account_held`;
+  above. Another account, credential or tier, or a routing account hold, is refused `fork_account_held`;
   any other routing refusal `fork_account_blocked`. Every admission is released with
   `run_finished`. A fork prepared after a module restart, before the head has run again, has
   no account to ask for: the attempt goes out on the one routing names, and is held when
   routing doesn't answer.
+  A pay-per-use side question can have a spending hold of its own. Later requests that
+  use that hold are checked before they go out: `spend_limit_reached` ends the question
+  rather than pausing it, and an ended question releases its hold unless a granted
+  request may have begun a reply whose usage was not recorded.
 - **OpenCode 2 billing and cleanup.** A fork's child session is declared to Astrocyte
   in the billing roots file's shared entry before it is created, as its own item:
   `session_ref` is the fork's id and `owner_principal` the head's owner. Once the fork takes no more questions

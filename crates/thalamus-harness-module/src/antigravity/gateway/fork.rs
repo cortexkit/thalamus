@@ -317,6 +317,7 @@ impl ForkLane {
                     .last_mut()
                     .and_then(|results| results["parts"].as_array_mut())
                 else {
+                    run.not_bought(step)?;
                     return Ok(failed());
                 };
                 results.push(json!({"text": instruction}));
@@ -324,6 +325,7 @@ impl ForkLane {
             let body = match asked.with(&suffix) {
                 Ok(body) => body,
                 Err(why) => {
+                    run.not_bought(step)?;
                     tracing::warn!(target: "antigravity", %why, "the fork's continuation couldn't be built");
                     return Ok(failed());
                 }
@@ -332,8 +334,14 @@ impl ForkLane {
             ask.limit = deadline.saturating_duration_since(tokio::time::Instant::now());
             let sent = match self.send(base, &ask, &body).await {
                 Ok(sent) => sent,
-                Err(NotSent::Untrusted(refusal)) if step == 1 => return Err(refusal.refusal()),
                 Err(why) => {
+                    run.not_bought(step)?;
+                    if let NotSent::Untrusted(refusal) = why {
+                        if step == 1 {
+                            return Err(refusal.refusal());
+                        }
+                        return Ok(failed());
+                    }
                     tracing::warn!(target: "antigravity", %why, "the fork's request couldn't be sent");
                     return Ok(failed());
                 }

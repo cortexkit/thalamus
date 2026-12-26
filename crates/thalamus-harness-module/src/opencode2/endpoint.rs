@@ -1764,7 +1764,7 @@ impl Endpoint {
     /// the run that prompted them; only the shared fork gate can dispatch a call.
     async fn fork_request(
         &self,
-        flight: &crate::runner::fork::Flight,
+        flight: &Arc<crate::runner::fork::Flight>,
         path: &str,
         value: &Value,
     ) -> Value {

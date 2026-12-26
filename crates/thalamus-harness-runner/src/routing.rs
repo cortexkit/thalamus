@@ -4289,6 +4289,7 @@ pub struct ForkAdmitted {
     pub admission_id: String,
     pub module: String,
     pub account: Choice,
+    pub budget_hold: Option<PlacedHold>,
     /// Routing's `service_tier_chosen`, absent when it chose the standard tier.
     pub service_tier: Option<String>,
 }
@@ -4409,8 +4410,9 @@ impl Relay {
                 match (
                     account["account_id"].as_str(),
                     account["credential_id"].as_str(),
+                    PlacedHold::from_answer(&answer, request.admission_id),
                 ) {
-                    (Some(account_id), Some(credential_id)) => {
+                    (Some(account_id), Some(credential_id), Ok(budget_hold)) => {
                         ForkAdmission::Admitted(ForkAdmitted {
                             admission_id: request.admission_id.to_owned(),
                             module,
@@ -4421,6 +4423,7 @@ impl Relay {
                                 provider: account["provider"].as_str().map(str::to_owned),
                             },
                             service_tier: answer["service_tier_chosen"].as_str().map(str::to_owned),
+                            budget_hold,
                         })
                     }
                     _ => ForkAdmission::Unavailable("malformed"),

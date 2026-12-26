@@ -182,14 +182,14 @@ impl ForkHost for Opencode2Host {
         };
         if let Some(client) = server.running_client().await {
             let _ = client.interrupt(&fork.child).await;
-            if let Ok(rows) =
+            if let Ok((rows, found_question)) =
                 fork_rows_after(&client, &fork.child, question_of(&flight), true).await
             {
                 if let Err(error) = report_steps(runner, &flight, &rows, true) {
                     tracing::warn!(target: "runner", fork = %fork.fork_id, code = %error.code,
                         "could not save the interrupted OpenCode 2 fork's usage");
                 }
-                runner.fork_payer_rows(fork, &rows);
+                runner.fork_payer_rows(fork, found_question.then_some(flight.as_ref()), &rows);
             }
         }
     }
@@ -341,8 +341,9 @@ fn report_steps(
         let step = index as u64 + 1;
         let provider = row["model"]["providerID"].as_str().unwrap_or_default();
         let model = row["model"]["id"].as_str().unwrap_or_default();
+        let completed = row["time"]["completed"].is_number() && row["error"].is_null();
         if stopped {
-            runner.reconcile_stopped_step(flight, step, provider, model, usage)?;
+            runner.reconcile_stopped_step(flight, step, provider, model, usage, completed)?;
         } else {
             runner.fork_step_report(
                 crate::runner::host::OPENCODE2,
@@ -353,6 +354,7 @@ fn report_steps(
                 model,
                 usage,
                 None,
+                completed,
             )?;
         }
     }
@@ -378,7 +380,8 @@ impl Opencode2Host {
         let Ok(client) = self.fork_client().await else {
             return None;
         };
-        let Ok(rows) = fork_rows_after(&client, &flight.child, question_of(flight), true).await
+        let Ok((rows, _)) =
+            fork_rows_after(&client, &flight.child, question_of(flight), true).await
         else {
             return None;
         };
@@ -400,7 +403,7 @@ impl Opencode2Host {
         }
         let failed = || Refusal::transient("the fork's model usage could not be read");
         let client = self.fork_client().await.map_err(|_| failed())?;
-        let rows = fork_rows_after(&client, &flight.child, question_of(flight), true)
+        let (rows, _) = fork_rows_after(&client, &flight.child, question_of(flight), true)
             .await
             .map_err(|_| failed())?;
         report_steps(runner, flight, &rows, false)
@@ -426,10 +429,10 @@ async fn fork_wait(
             tracing::warn!(target: "runner", fork = %fork.fork_id,
                 "a fork's question took too long; its turn is stopped");
             let _ = client.interrupt(&fork.child).await;
-            let rows = fork_rows_after(client, &fork.child, question_mid, false)
+            let (rows, found_question) = fork_rows_after(client, &fork.child, question_mid, false)
                 .await
                 .unwrap_or_default();
-            runner.fork_payer_rows(fork, &rows);
+            runner.fork_payer_rows(fork, found_question.then_some(flight), &rows);
             let mut reply = ForkReply::failed(rows_reply(&rows).usage);
             reply.effort_applied = flight.effort_applied();
             return Ok(reply);
@@ -445,13 +448,24 @@ async fn fork_wait(
         let refused = flight.refusal();
         if let Some(refusal) = &refused {
             if REFUSALS.contains(&refusal.code.as_str()) {
-                runner.fork_payer_rows(fork, &[]);
+                if refusal.code == cortexkit_role_budget::SPEND_LIMIT_REACHED {
+                    // This denial follows an earlier request whose bill still belongs to the ask.
+                    let (rows, found_question) =
+                        fork_rows_after(client, &fork.child, question_mid, tool_aware)
+                            .await
+                            .unwrap_or_default();
+                    runner.fork_payer_rows(fork, found_question.then_some(flight), &rows);
+                } else {
+                    runner.fork_payer_rows(fork, None, &[]);
+                }
                 return Err(refusal.clone());
             }
             tracing::warn!(target: "runner", fork = %fork.fork_id, code = %refusal.code,
                 "the plugin couldn't make a fork's model request; the question fails");
         }
-        let Ok(rows) = fork_rows_after(client, &fork.child, question_mid, tool_aware).await else {
+        let Ok((rows, found_question)) =
+            fork_rows_after(client, &fork.child, question_mid, tool_aware).await
+        else {
             continue;
         };
         let settled = rows
@@ -462,7 +476,7 @@ async fn fork_wait(
                     || row.get("error").is_some_and(|e| !e.is_null())
             });
         if settled || seen_active || refused.is_some() || elapsed > START_LIMIT {
-            runner.fork_payer_rows(fork, &rows);
+            runner.fork_payer_rows(fork, found_question.then_some(flight), &rows);
             let mut reply = if tool_aware {
                 let steps = flight.steps();
                 report_steps(runner, flight, &rows, false)?;
@@ -513,16 +527,17 @@ async fn delete_child(
 }
 
 /// The rows the fork's child session `child` stored after its question `question_mid`,
-/// oldest first.
+/// oldest first. A legacy read can fall back to older rows; they must not be billed
+/// under this question's admission if its own question message wasn't found.
 async fn fork_rows_after(
     client: &thalamus_harness_opencode::v2::Client,
     child: &str,
     question_mid: &str,
     require_question: bool,
-) -> Result<Vec<Value>, thalamus_harness_opencode::http::ClientError> {
+) -> Result<(Vec<Value>, bool), thalamus_harness_opencode::http::ClientError> {
     let (mut rows, _) = client.messages(child, "desc", None, 50).await?;
     let at = rows.iter().position(|row| row["id"] == question_mid);
     rows.truncate(at.unwrap_or(if require_question { 0 } else { rows.len() }));
     rows.reverse();
-    Ok(rows)
+    Ok((rows, at.is_some()))
 }

@@ -4185,6 +4185,7 @@ async fn a_fork_admission_asks_for_the_heads_account_and_is_released_on_its_own(
             module: "router".into(),
             account: requested.clone(),
             service_tier: None,
+            budget_hold: None,
         })
     );
     {
@@ -4250,6 +4251,46 @@ async fn a_fork_admission_asks_for_the_heads_account_and_is_released_on_its_own(
         panic!("admitted");
     };
     assert_eq!(fast.service_tier.as_deref(), Some("fast"));
+}
+
+#[tokio::test]
+async fn fork_admission_keeps_its_budget_hold_and_rejects_a_malformed_hold() {
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    let request = || ForkAccountRequest {
+        fork_id: "fork",
+        head_session: "head",
+        provider: "anthropic",
+        model: "opus",
+        conversation_key: "fork:k",
+        admission_id: "fork:a",
+        requested: None,
+    };
+    let answer = |hold| {
+        Ok(json!({
+            "account": {"account_id": "a", "credential_id": "c"},
+            "budget_hold": hold,
+        }))
+    };
+    *fake.answer.lock().unwrap() =
+        answer(json!({"hold_id": "question-hold", "expires_at_ms": 1234}));
+    let ForkAdmission::Admitted(admitted) = relay.fork_account_for(request()).await else {
+        panic!("expected a held admission");
+    };
+    assert_eq!(
+        admitted.budget_hold,
+        Some(PlacedHold {
+            hold_id: "question-hold".into(),
+            expires_at_ms: 1234,
+            admission_id: "fork:a".into(),
+        }),
+    );
+
+    *fake.answer.lock().unwrap() = answer(json!({"hold_id": "question-hold"}));
+    assert_eq!(
+        relay.fork_account_for(request()).await,
+        ForkAdmission::Unavailable("malformed"),
+    );
 }
 
 #[tokio::test]

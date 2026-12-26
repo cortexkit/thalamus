@@ -198,6 +198,11 @@ is not stored: a recovered wait checks routing again. The restart kind is not
 changed, so a build without plan waits reads it as an ordinary restart and can
 continue the turn without honoring the new pause.
 
+An in-flight fork question can record its own spending hold, the checks it sent to the
+Spending Tracker and which granted steps are accounted for. Older builds ignore these optional
+members; there is no new table. A native fork reply can use the existing held-step
+index so its bill can still be matched to the hold after the question ends.
+
 ### Adding a migration
 
 Add the next version of the owning crate's chain; never edit a version that shipped.

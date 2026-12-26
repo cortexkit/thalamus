@@ -330,17 +330,7 @@ impl Rig {
                 answer: None,
                 written: None,
                 run_id: None,
-                flight: Some(FlightRecord {
-                    attempt: 1,
-                    run_id: run_id.into(),
-                    question_mid: "question".into(),
-                    admission: None,
-                    effort_hint: None,
-                    effort_change: None,
-                    steps: 0,
-                    reports: BTreeMap::new(),
-                    calls: BTreeMap::new(),
-                }),
+                flight: Some(FlightRecord::new(1, run_id.into(), "question".into())),
             };
             self.runner
                 .store
@@ -1078,10 +1068,23 @@ async fn step_reports_queue_each_payer_row_once_and_keep_prior_usage_on_timeout(
             "model",
             input_usage(input),
             Some(payer_row(&rig.fork, &flight.run_id, input)),
+            true,
         )
     };
     assert!(!report(1, 999).unwrap(), "step one is not granted yet");
     assert_eq!(grant().await["step"], 1);
+    let mut ask = rig.ask_record(&flight);
+    ask.flight.as_mut().unwrap().budget_hold = Some(crate::routing::PlacedHold {
+        hold_id: "question-hold".into(),
+        expires_at_ms: u64::MAX,
+        admission_id: "question-admission".into(),
+    });
+    rig.runner
+        .store
+        .write(&flight.session_ref, |tx| {
+            tx.put_fork_ask(&flight.fork_id, &flight.ask_id, &ask)
+        })
+        .unwrap();
     assert!(report(1, 11).unwrap());
     assert!(!report(1, 999).unwrap());
     assert_eq!(grant().await["step"], 2);
@@ -1098,6 +1101,7 @@ async fn step_reports_queue_each_payer_row_once_and_keep_prior_usage_on_timeout(
     );
     for ((step, report), row) in stored.reports.iter().zip(&rows) {
         assert_eq!(row.account_ref.as_deref(), Some("account"));
+        assert_eq!(row.admission_id.as_deref(), Some("question-admission"));
         assert_eq!(row.session, rig.fork.child);
         assert_eq!(report.payer.as_ref(), Some(row));
         let billed: Value = serde_json::from_str(row.usage_json.as_deref().unwrap()).unwrap();
@@ -1127,6 +1131,7 @@ async fn step_reports_queue_each_payer_row_once_and_keep_prior_usage_on_timeout(
     assert_eq!(failed.reply.usage.steps, 2);
     assert_eq!(failed.reply.usage.input_tokens, Some(34));
     assert_eq!(rig.payer_rows(), rows);
+    assert!(rig.runner.store.next_budget_release().unwrap().is_none());
 }
 
 #[tokio::test]
@@ -1146,6 +1151,7 @@ async fn restart_withdraws_the_fork_key_without_publishing_a_retained_result_to_
             "model",
             input_usage(19),
             None,
+            true,
         )
         .unwrap());
     tokio::select! {
@@ -1255,6 +1261,7 @@ async fn completed_tool_ask_replays_after_restart_and_rejects_changed_identity()
             "model",
             input_usage(7),
             None,
+            true,
         )
         .unwrap());
     flight.tool_run.get().unwrap().close(RunClose::Finished);
@@ -1383,6 +1390,7 @@ async fn fork_records_are_additive_in_both_directions() {
             "model",
             input_usage(5),
             None,
+            true,
         )
         .unwrap());
     let old: OldAsk = rig
@@ -1424,6 +1432,7 @@ async fn opencode_step_usage_does_not_queue_a_second_payer_row() {
             "model",
             input_usage(7),
             payer,
+            true,
         )
     };
     let error = report(Some(payer_row(&rig.fork, &flight.run_id, 7))).unwrap_err();
@@ -1446,17 +1455,7 @@ fn legacy_in_flight(run_id: &str) -> AskRecord {
         answer: None,
         written: None,
         run_id: None,
-        flight: Some(FlightRecord {
-            attempt: 1,
-            run_id: run_id.into(),
-            question_mid: "question".into(),
-            admission: None,
-            effort_hint: None,
-            effort_change: None,
-            steps: 0,
-            reports: BTreeMap::new(),
-            calls: BTreeMap::new(),
-        }),
+        flight: Some(FlightRecord::new(1, run_id.into(), "question".into())),
     }
 }
 

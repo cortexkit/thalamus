@@ -330,17 +330,9 @@ impl Runner {
         } else {
             None
         };
-        let flight_record = FlightRecord {
-            attempt,
-            run_id: run_id.clone(),
-            question_mid: question_mid.clone(),
-            admission: None,
-            effort_hint,
-            effort_change,
-            steps: 0,
-            reports: BTreeMap::new(),
-            calls: BTreeMap::new(),
-        };
+        let mut flight_record = FlightRecord::new(attempt, run_id.clone(), question_mid.clone());
+        flight_record.effort_hint = effort_hint;
+        flight_record.effort_change = effort_change;
         let in_flight = AskRecord {
             question: request.question.clone(),
             effort: request.effort,
@@ -403,7 +395,13 @@ impl Runner {
                 }
                 outcome = host.turn(self, &fork, &flight, &request.question) => outcome,
             };
-            if run.close(tools::RunClose::Finished) == tools::RunClose::Stopped
+            let closed = run.close(tools::RunClose::Finished);
+            let budget_refusal = (closed != tools::RunClose::Stopped)
+                .then(|| flight.refusal().filter(spending::is_budget_refusal))
+                .flatten();
+            if let Some(refusal) = budget_refusal {
+                Err(refusal)
+            } else if closed == tools::RunClose::Stopped
                 // A refusal for the model catalog names no step that went out: a flight
                 // takes none after its first.
                 || (outcome
@@ -433,18 +431,8 @@ impl Runner {
         let mut decided = match outcome {
             // A refusal is never stored; only the attempt it took is counted.
             Err(refusal) => {
-                let refused = AskRecord {
-                    flight: None,
-                    ..in_flight
-                };
                 let unasked = stored.is_none() && refusal.code == errors::CATALOG_WITHDRAWN;
-                self.store.write(&fork.session_ref, |tx| {
-                    if unasked {
-                        tx.remove_fork_ask(&fork.fork_id, &request.ask_id)
-                    } else {
-                        tx.put_fork_ask(&fork.fork_id, &request.ask_id, &refused)
-                    }
-                })?;
+                self.fork_refused_attempt(&fork, &request.ask_id, &run_id, unasked)?;
                 tracing::info!(target: "runner", fork = %fork.fork_id, ask = %request.ask_id,
                     attempt, code = %refusal.code, "a fork's question was refused");
                 return Err(refusal);
@@ -482,9 +470,14 @@ impl Runner {
             };
             if ask.policy.enabled() {
                 decided.reply.usage = record.usage();
-            } else if let Some(row) = &decided.payer {
+            } else if let Some(row) = &mut decided.payer {
+                row.admission_id = record
+                    .budget_hold
+                    .as_ref()
+                    .map(|hold| hold.admission_id.clone());
                 tx.payer_fork_answer(row)?;
             }
+            tx.owe_fork_budget_release(&record, decided.reply.finish != ForkFinish::ModelError)?;
             // The head's requests show the model a number before each message, and a fork's
             // request begins with the head's. The model copies such numbers into its answer.
             if tx.cleans_replies()? {
@@ -542,7 +535,11 @@ impl Runner {
 
     /// Close an interrupted tool-aware ask without resuming its model or tool sends.
     /// Otherwise let the legacy host recover the attempt on its own.
-    async fn fork_recover(&self, host: &dyn ForkHost, fork: &ForkRecord) -> Result<(), Refusal> {
+    pub(super) async fn fork_recover(
+        &self,
+        host: &dyn ForkHost,
+        fork: &ForkRecord,
+    ) -> Result<(), Refusal> {
         let forks = host.forks();
         if forks.busy(&fork.fork_id) {
             return Ok(());
@@ -606,13 +603,7 @@ impl Runner {
                 }
                 // As for a live ask: a refusal is never stored, only the attempt counted.
                 Err(refusal) => {
-                    let refused = AskRecord {
-                        flight: None,
-                        ..ask.clone()
-                    };
-                    self.store.write(&fork.session_ref, |tx| {
-                        tx.put_fork_ask(&fork.fork_id, &ask_id, &refused)
-                    })?;
+                    self.fork_refused_attempt(fork, &ask_id, &record.run_id, false)?;
                     tracing::info!(target: "runner", fork = %fork.fork_id, ask = %ask_id,
                         code = %refusal.code, "a fork's question carried on at restart was refused");
                 }
@@ -803,12 +794,16 @@ impl Runner {
             return;
         };
         relay.fork_unused(&admitted.module, &admitted.admission_id, &flight.run_id);
-        // The observation is queued; recovery should no longer release this admission.
-        if let Err(error) = self.store.write(&flight.session_ref, |tx| {
-            tx.update_fork_flight(flight, |_, record| {
+        // Clear ownership in the same write that owes the release, so recovery cannot
+        // enqueue it again after the worker has sent it.
+        if let Err(error) = self.store.write_past_gate(&flight.session_ref, |tx| {
+            tx.update_fork_flight(flight, |tx, record| {
                 let matches = record.admission.as_ref().is_some_and(|(id, _)| id == ask);
                 if matches {
                     record.admission = None;
+                    if let Some(hold) = record.budget_hold.take() {
+                        tx.owe_unused_fork_hold(&hold)?;
+                    }
                 }
                 Ok(matches)
             })
@@ -862,14 +857,14 @@ impl Runner {
     }
 
     /// Legacy OpenCode callback: the tool-free protocol has no run identity on this path.
-    pub async fn fork_step(&self, flight: &Flight) -> Value {
+    pub async fn fork_step(&self, flight: &Arc<Flight>) -> Value {
         if flight.tool_run.get().is_some() {
             return json!({"managed": true, "refused": NOT_ASKING});
         }
         self.fork_step_legacy(flight).await
     }
 
-    async fn fork_step_legacy(&self, flight: &Flight) -> Value {
+    async fn fork_step_legacy(&self, flight: &Arc<Flight>) -> Value {
         if flight.step() > 1 {
             return json!({"managed": true, "refused": STEP_LIMIT});
         }
@@ -883,7 +878,11 @@ impl Runner {
             flight.refuse(refusal);
             return json!({"managed": true, "refused": code});
         }
-        if let Err(refusal) = self.fork_admit(flight).await {
+        let checked = self
+            .fork_admit_live(flight)
+            .await
+            .and_then(|()| self.fork_grant_legacy_step(flight));
+        if let Err(refusal) = checked {
             let code = refusal.code.clone();
             flight.refuse(refusal);
             return json!({"managed": true, "refused": code});
@@ -905,6 +904,9 @@ impl Runner {
         if !run.is_live(fork_id, run_id) {
             return not_asking();
         }
+        if let Some(refusal) = flight.refusal().filter(spending::is_budget_refusal) {
+            return json!({"managed": true, "refused": refusal.code, "detail": refusal.detail});
+        }
         let limit = if run.policy.allowed_tools.is_some() {
             tools::LAST_STEP
         } else {
@@ -913,22 +915,32 @@ impl Runner {
         if flight.steps() >= limit {
             return json!({"managed": true, "refused": STEP_LIMIT});
         }
-        if flight.steps() == 0 {
+        let checked_hold = if flight.steps() == 0 {
             let admission = flight
                 .gate
                 .get_or_init(|| async {
                     if !self.fork_base_stands(&flight) {
                         return Err(base_unavailable("the head no longer holds the fork's base"));
                     }
-                    self.fork_admit(&flight).await
+                    self.fork_admit_live(&flight).await
                 })
                 .await;
             if let Err(refusal) = admission {
                 flight.refuse(refusal.clone());
                 return json!({"managed": true, "refused": refusal.code});
             }
-        }
-        let step = match run.grant_step(self, &flight) {
+            None
+        } else {
+            let hold = flight.admitted().and_then(|admitted| admitted.budget_hold);
+            if let Err(refusal) = self.check_fork_spend(&flight, run.deadline).await {
+                let code = refusal.code.clone();
+                let detail = refusal.detail.clone();
+                flight.refuse(refusal);
+                return json!({"managed": true, "refused": code, "detail": detail});
+            }
+            hold
+        };
+        let step = match run.grant_step(self, &flight, checked_hold.as_ref()) {
             Ok(Some(step)) => step,
             Ok(None) => return not_asking(),
             Err(refusal) => {
@@ -1129,40 +1141,56 @@ impl Runner {
                 } else {
                     None
                 };
+                // Kept with the ask, so a restart releases it.
+                let keep = || -> Result<bool, crate::Error> {
+                    if *flight.stop.borrow() {
+                        return Ok(false);
+                    }
+                    let written = self.store.write(&flight.session_ref, |tx| {
+                        tx.update_fork_flight(flight, |tx, record| {
+                            if let Some(previous) = &record.budget_hold {
+                                if admitted
+                                    .budget_hold
+                                    .as_ref()
+                                    .is_none_or(|hold| hold.hold_id != previous.hold_id)
+                                {
+                                    tx.owe_fork_budget_release(record, false)?;
+                                }
+                            }
+                            record.admission = mismatch
+                                .is_none()
+                                .then(|| (admitted.admission_id.clone(), admitted.module.clone()));
+                            record.budget_hold.clone_from(&admitted.budget_hold);
+                            Ok(true)
+                        })
+                    })?;
+                    if written && mismatch.is_none() {
+                        flight.admit(admitted.clone());
+                    }
+                    Ok(written)
+                };
+                let written = if let Some(run) = flight.tool_run.get() {
+                    run.while_live(keep).unwrap_or(Ok(false))
+                } else {
+                    keep()
+                };
                 if let Some(mismatch) = mismatch {
                     tracing::warn!(target: "runner", fork = %flight.fork_id, %mismatch,
                         "routing admitted a fork on another account, credential or tier than its head's; the fork is held");
                     relay.fork_release(&admitted.module, &admitted.admission_id, &flight.run_id);
+                    if !matches!(written, Ok(true)) {
+                        self.owe_losing_fork_hold(flight, &admitted);
+                    }
                     return Err(held(Some(mismatch)));
                 }
-                // Kept with the ask, so a restart releases it.
-                let noted = (admitted.admission_id.clone(), admitted.module.clone());
-                let written = self.store.write(&flight.session_ref, |tx| {
-                    if let Some(mut ask) =
-                        tx.fork_ask::<AskRecord>(&flight.fork_id, &flight.ask_id)?
-                    {
-                        if let Some(record) = ask
-                            .flight
-                            .as_mut()
-                            .filter(|record| record.run_id == flight.run_id)
-                        {
-                            record.admission = Some(noted.clone());
-                        }
-                        tx.put_fork_ask(&flight.fork_id, &flight.ask_id, &ask)?;
-                    }
-                    Ok(())
-                });
-                if written.is_err() {
+                if !matches!(written, Ok(true)) {
                     relay.fork_release(&admitted.module, &admitted.admission_id, &flight.run_id);
-                    return Err(held(None));
-                }
-                if let Some(run) = flight.tool_run.get() {
-                    if run.while_live(|| flight.admit(admitted)).is_none() {
-                        relay.fork_release(&noted.1, &noted.0, &flight.run_id);
-                        return Err(Refusal::new(NOT_ASKING, "the fork's run has stopped", None));
-                    }
-                } else {
-                    flight.admit(admitted);
+                    self.owe_losing_fork_hold(flight, &admitted);
+                    return Err(if written.is_err() {
+                        held(None)
+                    } else {
+                        Refusal::new(NOT_ASKING, "the fork's run has stopped", None)
+                    });
                 }
                 Ok(())
             }
@@ -1307,10 +1335,10 @@ impl Runner {
             .is_some()
     }
 
-    pub fn fork_payer_rows(&self, fork: &ForkRecord, rows: &[Value]) {
+    pub fn fork_payer_rows(&self, fork: &ForkRecord, flight: Option<&Flight>, rows: &[Value]) {
         if let Err(error) = self
             .store
-            .write(&fork.child, |tx| tx.payer_on_fork_rows(rows))
+            .write(&fork.child, |tx| tx.payer_on_fork_rows(rows, flight))
         {
             tracing::warn!(target: "payer", child = %fork.child, %error,
                 "a fork's stored answer could not be matched to its payer reports");

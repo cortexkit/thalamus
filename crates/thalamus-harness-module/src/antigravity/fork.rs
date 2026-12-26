@@ -291,15 +291,20 @@ impl ForkHost for AntigravityHost {
             };
             return lane.ask_with_tools(&base, ask, tools).await;
         }
+        runner.fork_grant_legacy_step(flight)?;
         let sent = match lane.ask(&base, &ask).await {
             Ok(sent) => sent,
-            Err(NotSent::Untrusted(refusal)) => return Err(refusal.refusal()),
             Err(why) => {
+                runner.fork_step_not_bought(flight, 1)?;
+                if let NotSent::Untrusted(refusal) = why {
+                    return Err(refusal.refusal());
+                }
                 tracing::warn!(target: "runner", fork = %fork.fork_id, %why,
                     "a fork's request couldn't be sent; the question fails");
                 return failed();
             }
         };
+        note_unbought(runner, flight, 1, &sent)?;
         tracing::info!(target: "runner", fork = %fork.fork_id, attempt = flight.attempt,
             status = ?sent.status, answer_joins = base.answer_joins(), model = %base.model(),
             "a fork's request was sent through the Antigravity gateway");
@@ -377,6 +382,7 @@ impl ToolAsk<'_> {
 
     /// Record what `step`'s request cost, before any of its calls runs.
     pub(crate) fn report(&self, step: u64, sent: &ForkSent) -> Result<bool, Refusal> {
+        note_unbought(self.runner, self.flight, step, sent)?;
         tell_routing(self.runner, self.flight, step, sent);
         self.runner.fork_step_report(
             ANTIGRAVITY,
@@ -387,7 +393,12 @@ impl ToolAsk<'_> {
             &sent.model,
             step_usage(sent),
             payer_row_of(self.runner, self.fork, self.flight, sent),
+            sent.outcome == crate::payer::report::names::COMPLETED,
         )
+    }
+
+    pub(crate) fn not_bought(&self, step: u64) -> Result<(), Refusal> {
+        self.runner.fork_step_not_bought(self.flight, step)
     }
 
     pub(crate) async fn execute(
@@ -419,6 +430,22 @@ impl ToolAsk<'_> {
             .await;
         sent_reply(sent)
     }
+}
+
+fn note_unbought(
+    runner: &Runner,
+    flight: &Flight,
+    step: u64,
+    sent: &ForkSent,
+) -> Result<(), Refusal> {
+    if (sent.progress.reached() == Reached::Nothing && sent.status.is_none())
+        || sent
+            .status
+            .is_some_and(|status| (400..500).contains(&status) && status != 408)
+    {
+        runner.fork_step_not_bought(flight, step)?;
+    }
+    Ok(())
 }
 
 fn tell_routing(runner: &Runner, flight: &Flight, step: u64, sent: &ForkSent) {

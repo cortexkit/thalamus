@@ -100,6 +100,7 @@ impl Flight {
             let model = fork.model["id"].as_str()?;
             Some((fleet(provider).to_owned(), model.to_owned()))
         });
+        flight.steps.store(record.steps, Ordering::SeqCst);
         flight
     }
 
@@ -204,9 +205,17 @@ impl Flight {
         self.steps.load(Ordering::SeqCst)
     }
 
-    /// Preserve the first refusal of the initial request. Refusals after that request
-    /// do not replace the error recorded here.
+    /// Preserve the first refusal of the initial request. An explicit spending denial
+    /// of a later request is also returned to the caller, even if a host reports only
+    /// a failed answer after seeing it.
     pub fn refuse(&self, refusal: crate::runner::Refusal) {
+        if refusal.code == cortexkit_role_budget::SPEND_LIMIT_REACHED {
+            // A host can echo the code, but only the budget check knows the limit.
+            if super::spending::is_budget_refusal(&refusal) {
+                *self.refusal.lock().unwrap_or_else(|p| p.into_inner()) = Some(refusal);
+            }
+            return;
+        }
         // A question one of whose requests went out has an answer, if a failed one.
         let sent = refusal.code == cortexkit_role_llm_runner::errors::CATALOG_WITHDRAWN
             && self

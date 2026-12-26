@@ -76,6 +76,37 @@ pub enum Question {
 }
 
 impl Question {
+    pub(super) fn for_hold(
+        hold: &crate::routing::PlacedHold,
+        run_id: &str,
+        ordinal: u64,
+        credential_id: &str,
+        agent_id: Option<String>,
+        price: Option<u64>,
+        ask_unpriced: bool,
+    ) -> Option<Self> {
+        let request_id = verdict_id(&hold.admission_id, run_id, ordinal, credential_id);
+        match price {
+            Some(0) => None,
+            Some(price) => {
+                let mut question =
+                    VerdictRequest::new(request_id, Kind::Model, price.min(MAX_NANOS))
+                        .with_hold_id(&hold.hold_id)
+                        .with_credential_id(credential_id);
+                question.agent_id = agent_id;
+                Some(Self::Priced(question))
+            }
+            None if ask_unpriced => {
+                let mut question = UnpricedVerdictRequest::new(request_id, Kind::Model)
+                    .with_hold_id(&hold.hold_id)
+                    .with_credential_id(credential_id);
+                question.agent_id = agent_id;
+                Some(Self::Unpriced(question))
+            }
+            None => None,
+        }
+    }
+
     pub fn request_id(&self) -> &str {
         match self {
             Self::Priced(question) => &question.request_id,
@@ -629,29 +660,20 @@ impl Runner {
                         .ok_or(rusqlite::Error::InvalidQuery)?;
                     let hold_id = hold.hold_id.clone();
                     let agent_id = run.scope.as_ref().and(run.agent_id.clone());
-                    let saved = stored.and_then(|step| step.question(&request_id));
-                    let question = match estimate {
-                        _ if saved.is_some() => saved,
-                        Some(estimate) => {
-                            let mut question = VerdictRequest::new(
-                                request_id,
-                                Kind::Model,
-                                estimate.get().min(MAX_NANOS),
-                            )
-                            .with_hold_id(&hold_id)
-                            .with_credential_id(credential_id);
-                            question.agent_id = agent_id;
-                            Some(Question::Priced(question))
-                        }
-                        None if unpriced && later_on_hold => {
-                            let mut question = UnpricedVerdictRequest::new(request_id, Kind::Model)
-                                .with_hold_id(&hold_id)
-                                .with_credential_id(credential_id);
-                            question.agent_id = agent_id;
-                            Some(Question::Unpriced(question))
-                        }
-                        None => None,
-                    };
+                    let question =
+                        stored
+                            .and_then(|step| step.question(&request_id))
+                            .or_else(|| {
+                                Question::for_hold(
+                                    hold,
+                                    run_id,
+                                    ordinal,
+                                    credential_id,
+                                    agent_id,
+                                    estimate.map(NonZeroU64::get),
+                                    unpriced && later_on_hold,
+                                )
+                            });
                     let state = run.spend_checks.get_or_insert_with(Checks::default);
                     if let Some(token) = step_token.as_ref().filter(|_| record_placement) {
                         state.claude_placements.insert(

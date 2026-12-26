@@ -82,6 +82,7 @@ pub const REFUSALS: &[&str] = &[
     errors::FORK_BASE_UNAVAILABLE,
     errors::FORK_ACCOUNT_HELD,
     errors::FORK_ACCOUNT_BLOCKED,
+    cortexkit_role_budget::SPEND_LIMIT_REACHED,
 ];
 
 /// Routing refusals that are only a hold on the head's account: the ask may be retried.
@@ -192,6 +193,11 @@ pub struct FlightRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission: Option<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_hold: Option<crate::routing::PlacedHold>,
+    /// A retry of a check must not change its estimate under the same request id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    budget_questions: BTreeMap<u64, crate::runner::spend_check::Question>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort_hint: Option<effort::Hint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort_change: Option<effort::Change>,
@@ -200,6 +206,9 @@ pub struct FlightRecord {
     pub steps: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reports: BTreeMap<u64, tools::StepReport>,
+    /// Granted steps the host knows ended with recorded usage or without a purchase.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub settled_steps: std::collections::BTreeSet<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub calls: BTreeMap<String, tools::CallRoute>,
 }
@@ -209,6 +218,23 @@ fn is_zero(value: &u64) -> bool {
 }
 
 impl FlightRecord {
+    pub fn new(attempt: u64, run_id: String, question_mid: String) -> Self {
+        Self {
+            attempt,
+            run_id,
+            question_mid,
+            admission: None,
+            budget_hold: None,
+            budget_questions: BTreeMap::new(),
+            effort_hint: None,
+            effort_change: None,
+            steps: 0,
+            reports: BTreeMap::new(),
+            settled_steps: Default::default(),
+            calls: BTreeMap::new(),
+        }
+    }
+
     pub fn usage(&self) -> RunUsage {
         let mut usage = RunUsage::new();
         for report in self.reports.values() {
@@ -365,9 +391,9 @@ pub struct Decided {
     pub kept: Vec<String>,
     pub ends: bool,
     /// The payer row the fork's model request is billed with, written in the same store
-    /// write as the answer. Only Pi sets it: its forks send no billing report, so the
-    /// answer's own usage is the bill. An OpenCode 2 fork child is billed from its stored
-    /// replies instead.
+    /// write as the answer. Hosts that send their own requests bill from the answer's
+    /// usage. A host with a child session can instead match billing reports to its saved
+    /// replies.
     pub payer: Option<crate::payer::report::Row>,
 }
 
@@ -803,6 +829,7 @@ pub mod opencode2;
 mod ops_impl;
 pub mod pi;
 mod reconcile;
+mod spending;
 pub(super) use reconcile::BaseReconciliation;
 
 #[cfg(any(test, feature = "test-seams"))]

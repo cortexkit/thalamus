@@ -369,11 +369,17 @@ impl ToolRun {
         &self,
         runner: &Runner,
         flight: &Flight,
+        checked_hold: Option<&crate::routing::PlacedHold>,
     ) -> Result<Option<u64>, Refusal> {
         self.while_live(|| {
             let step = flight.steps() + 1;
             let saved = runner.store.write(&flight.session_ref, |tx| {
                 tx.update_fork_flight(flight, |_, record| {
+                    // A host can return an unused admission while its budget check is
+                    // in flight. Its allowance no longer permits another send.
+                    if checked_hold.is_some() && checked_hold != record.budget_hold.as_ref() {
+                        return Ok(false);
+                    }
                     record.steps = step;
                     Ok(true)
                 })
@@ -841,6 +847,7 @@ impl Runner {
         model: &str,
         usage: StepUsage,
         payer: Option<Row>,
+        completed: bool,
     ) -> Result<bool, Refusal> {
         if harness == crate::runner::host::OPENCODE2 && payer.is_some() {
             return Err(Refusal::invalid("payer"));
@@ -861,6 +868,7 @@ impl Runner {
                     usage: usage.into(),
                     payer,
                 },
+                completed,
             )
         })
         .unwrap_or(Ok(false))
@@ -876,6 +884,7 @@ impl Runner {
         provider: &str,
         model: &str,
         usage: StepUsage,
+        completed: bool,
     ) -> Result<(), Refusal> {
         let Some(run) = flight.tool_run.get() else {
             return Ok(());
@@ -891,6 +900,7 @@ impl Runner {
                     usage: usage.into(),
                     payer: None,
                 },
+                completed,
             )?;
         }
         Ok(())
@@ -901,6 +911,7 @@ impl Runner {
         flight: &Flight,
         step: u64,
         mut report: StepReport,
+        completed: bool,
     ) -> Result<bool, Refusal> {
         if let Some(row) = &mut report.payer {
             // The payer outbox deduplicates on attempt_id, not a separate step column.
@@ -911,7 +922,21 @@ impl Runner {
                 if step == 0 || step > record.steps || record.reports.contains_key(&step) {
                     return Ok(false);
                 }
-                if let Some(row) = &report.payer {
+                let cut = report.payer.as_ref().is_some_and(|row| {
+                    row.outcome.as_deref() == Some(crate::payer::report::names::CUT)
+                });
+                if record.budget_hold.is_some()
+                    && completed
+                    && !cut
+                    && StepUsage::from(report.usage).is_reported()
+                {
+                    record.settled_steps.insert(step);
+                }
+                if let Some(row) = &mut report.payer {
+                    row.admission_id = record
+                        .budget_hold
+                        .as_ref()
+                        .map(|hold| hold.admission_id.clone());
                     tx.payer_fork_answer(row)?;
                 }
                 record.reports.insert(step, report);

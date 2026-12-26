@@ -1,0 +1,248 @@
+use super::*;
+use crate::routing::VERDICT_WAIT;
+use crate::runner::{spend_check, store::HeldStepUsage};
+use cortexkit_role_budget::{SpendLimitReached, Verdict, SPEND_LIMIT_REACHED};
+use tokio::time::Instant;
+
+pub(super) fn is_budget_refusal(refusal: &Refusal) -> bool {
+    refusal.code == SPEND_LIMIT_REACHED
+        && refusal
+            .detail
+            .as_ref()
+            .is_some_and(|detail| detail["limit"].is_object())
+}
+
+impl FlightRecord {
+    /// Silence is not proof that a granted request went unspent. Leave its hold to
+    /// expire if the host could have begun a reply that we cannot account for.
+    fn has_unsettled_budget_step(&self) -> bool {
+        (1..=self.steps).any(|step| !self.settled_steps.contains(&step))
+    }
+}
+
+impl crate::runner::store::Tx<'_> {
+    pub(in crate::runner) fn owe_fork_budget_release(
+        &self,
+        record: &FlightRecord,
+        answered: bool,
+    ) -> rusqlite::Result<()> {
+        if let Some(hold) = &record.budget_hold {
+            if answered || !record.has_unsettled_budget_step() {
+                self.owe_unused_fork_hold(hold)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::runner) fn owe_unused_fork_hold(
+        &self,
+        hold: &crate::routing::PlacedHold,
+    ) -> rusqlite::Result<()> {
+        let session = self.session::<SessionRecord>()?;
+        self.owe_budget_release(hold, session.as_ref().and_then(|s| s.launch.scope.as_ref()))
+    }
+}
+
+impl Runner {
+    pub(super) fn fork_refused_attempt(
+        &self,
+        fork: &ForkRecord,
+        ask_id: &str,
+        run_id: &str,
+        forget: bool,
+    ) -> Result<(), Refusal> {
+        self.store.write(&fork.session_ref, |tx| {
+            let Some(mut ask) = tx.fork_ask::<AskRecord>(&fork.fork_id, ask_id)? else {
+                return Ok(());
+            };
+            let Some(record) = ask.flight.take().filter(|record| record.run_id == run_id) else {
+                return Ok(());
+            };
+            tx.owe_fork_budget_release(&record, false)?;
+            if forget {
+                tx.remove_fork_ask(&fork.fork_id, ask_id)
+            } else {
+                tx.put_fork_ask(&fork.fork_id, ask_id, &ask)
+            }
+        })?;
+        Ok(())
+    }
+
+    /// Once routing has been asked to admit the fork, finish the call even if the host stops waiting.
+    /// A hold in a late answer still needs an owner or a queued release.
+    pub(super) async fn fork_admit_live(&self, flight: &Arc<Flight>) -> Result<(), Refusal> {
+        let runner = self
+            .self_ref
+            .upgrade()
+            .ok_or_else(|| Refusal::transient("the runner is stopping"))?;
+        let flight = flight.clone();
+        tokio::spawn(async move {
+            let result = runner.fork_admit(&flight).await;
+            if *flight.stop.borrow() {
+                if let Some(admitted) = flight.take_admission() {
+                    runner.fork_release(&admitted.module, &admitted.admission_id, &flight.run_id);
+                }
+            }
+            result
+        })
+        .await
+        .map_err(|_| Refusal::transient("the fork's routing exchange failed"))?
+    }
+
+    /// A legacy request has no step callback after its initial setup. Store the grant
+    /// before returning control to the sender so a restart can distinguish it from setup.
+    pub fn fork_grant_legacy_step(&self, flight: &Flight) -> Result<(), Refusal> {
+        let stopped = || Refusal::new(NOT_ASKING, "the fork's run has stopped", None);
+        if *flight.stop.borrow() {
+            return Err(stopped());
+        }
+        if flight
+            .admitted()
+            .is_none_or(|admitted| admitted.budget_hold.is_none())
+        {
+            return Ok(());
+        }
+        let granted = self.store.write(&flight.session_ref, |tx| {
+            tx.update_fork_flight(flight, |_, record| {
+                record.steps = 1;
+                Ok(true)
+            })
+        })?;
+        if !granted {
+            return Err(stopped());
+        }
+        Ok(())
+    }
+
+    pub(super) fn owe_losing_fork_hold(
+        &self,
+        flight: &Flight,
+        admitted: &crate::routing::ForkAdmitted,
+    ) {
+        if let Some(hold) = &admitted.budget_hold {
+            if let Err(error) = self
+                .store
+                .write_past_gate(&flight.session_ref, |tx| tx.owe_unused_fork_hold(hold))
+            {
+                tracing::warn!(target: "budget", %error, hold_id = %hold.hold_id,
+                    "could not queue release of an unused fork budget hold");
+            }
+        }
+    }
+
+    /// The host proved this particular grant did not send a request, or the provider
+    /// refused it before answering. This fact is useful even if the ask is stopping.
+    pub fn fork_step_not_bought(&self, flight: &Flight, step: u64) -> Result<(), Refusal> {
+        self.store.write(&flight.session_ref, |tx| {
+            tx.update_fork_flight(flight, |_, record| {
+                Ok(record.budget_hold.is_some()
+                    && step != 0
+                    && step <= record.steps
+                    && record.settled_steps.insert(step))
+            })
+        })?;
+        Ok(())
+    }
+
+    pub(super) async fn check_fork_spend(
+        &self,
+        flight: &Flight,
+        deadline: Instant,
+    ) -> Result<(), Refusal> {
+        let Some(admitted) = flight.admitted() else {
+            return Ok(());
+        };
+        let Some(hold) = admitted.budget_hold else {
+            return Ok(());
+        };
+        let Some(relay) = self
+            .store
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        else {
+            return Ok(());
+        };
+        let preceding = flight.steps();
+        let ordinal = preceding + 1;
+        let stopped = || Refusal::new(NOT_ASKING, "the fork's run has stopped", None);
+        let plan = self.store.snapshot(&flight.session_ref, |tx| {
+            let Some(mut record) = tx
+                .fork_ask::<AskRecord>(&flight.fork_id, &flight.ask_id)?
+                .and_then(|ask| ask.flight)
+                .filter(|record| {
+                    record.run_id == flight.run_id && record.budget_hold.as_ref() == Some(&hold)
+                })
+            else {
+                return Ok(None);
+            };
+            let saved = record.budget_questions.remove(&ordinal);
+            let previous = record
+                .reports
+                .remove(&preceding)
+                .map(|report| HeldStepUsage {
+                    provider: report.provider,
+                    model: report.model,
+                    usage: report.usage.into(),
+                });
+            Ok(Some((tx.session::<SessionRecord>()?, saved, previous)))
+        })?;
+        let (session, saved, previous) = plan.ok_or_else(stopped)?;
+        let deadline = deadline.min(Instant::now() + VERDICT_WAIT);
+        let question = match saved {
+            Some(question) => question,
+            None => {
+                let price = match previous {
+                    Some(step) => {
+                        self.price_held_step(
+                            &step,
+                            deadline.saturating_duration_since(Instant::now()),
+                        )
+                        .await
+                    }
+                    None => None,
+                };
+                let Some(question) = spend_check::Question::for_hold(
+                    &hold,
+                    &flight.run_id,
+                    ordinal,
+                    &admitted.account.credential_id,
+                    None,
+                    price,
+                    true,
+                ) else {
+                    return Ok(());
+                };
+                let saved = self.store.write(&flight.session_ref, |tx| {
+                    tx.update_fork_flight(flight, |_, record| {
+                        if record.budget_hold.as_ref() != Some(&hold) || record.steps != preceding {
+                            return Ok(false);
+                        }
+                        record.budget_questions.insert(ordinal, question.clone());
+                        Ok(true)
+                    })
+                })?;
+                if !saved {
+                    return Err(stopped());
+                }
+                question
+            }
+        };
+        let scope = session
+            .as_ref()
+            .and_then(|session| session.launch.scope.as_ref());
+        let limit = match relay.budget_verdict(scope, &question, true, deadline).await {
+            Some(Verdict::Refuse { limit, .. }) => SpendLimitReached::new(limit),
+            Some(Verdict::Pending { limit, card_id, .. }) => {
+                SpendLimitReached::new(limit).with_card_id(card_id)
+            }
+            _ => return Ok(()),
+        };
+        Err(Refusal::new(
+            SPEND_LIMIT_REACHED,
+            "the side question reached the spending limit",
+            Some(json!(limit)),
+        ))
+    }
+}

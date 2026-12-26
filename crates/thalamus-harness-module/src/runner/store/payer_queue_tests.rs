@@ -118,7 +118,7 @@ impl Rig {
 
     fn fork_answer(&self, child: &str, rows: &[Value]) {
         self.store
-            .write(child, |tx| tx.payer_on_fork_rows(rows))
+            .write(child, |tx| tx.payer_on_fork_rows(rows, None))
             .unwrap();
     }
 
@@ -1446,6 +1446,7 @@ fn adding_a_host_declares_its_live_sessions_at_the_start_that_adds_it() {
 
 #[test]
 fn a_fork_primary_joins_its_childs_stored_answer() {
+    use crate::runner::fork::{AskRecord, Flight, ForkRecord};
     let rig = rig();
     rig.session("head", "opencode2", "ses_head");
     let child_ref = rig.fork("head", "ses_child");
@@ -1464,10 +1465,34 @@ fn a_fork_primary_joins_its_childs_stored_answer() {
         ),
     );
     assert_eq!(rig.queued(&child_ref), ["fork-attempt"]);
+    let fork: ForkRecord = rig
+        .store
+        .read("head", |tx| tx.fork("fork_test"))
+        .unwrap()
+        .unwrap();
+    let ask: AskRecord = serde_json::from_value(json!({
+        "question":"side", "attempts":1,
+        "flight":{"attempt":1,"run_id":"side-run","question_mid":"side","steps":1,
+            "budget_hold":{"hold_id":"fork-hold","expires_at_ms":2000000,"admission_id":"fork-admission"}},
+    })).unwrap();
+    let flight = Flight::of(
+        &fork,
+        "side",
+        ask.flight.as_ref().unwrap(),
+        json!({}),
+        json!({}),
+    );
+    rig.store
+        .write("head", |tx| tx.put_fork_ask(&fork.fork_id, "side", &ask))
+        .unwrap();
     let mut row = opencode2_row(10, 5);
     row["type"] = json!("assistant");
     row["id"] = json!("msg_child_answer");
-    rig.fork_answer(&child_ref, &[row]);
+    rig.store
+        .write(&child_ref, |tx| {
+            tx.payer_on_fork_rows(&[row], Some(&flight))
+        })
+        .unwrap();
     let rows = rig.outbox();
     assert_eq!(
         kinds_of(&rows),
@@ -1475,6 +1500,8 @@ fn a_fork_primary_joins_its_childs_stored_answer() {
     );
     assert_eq!(rows[0].session, "ses_child");
     assert_eq!(rows[0].harness, "opencode");
+    assert_eq!(rows[0].admission_id.as_deref(), Some("fork-admission"));
+    assert!(rows[0].run_id.is_none());
     assert!(rig.queued(&child_ref).is_empty());
 }
 

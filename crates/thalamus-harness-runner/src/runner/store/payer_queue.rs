@@ -625,12 +625,32 @@ impl Tx<'_> {
 
     /// Fork answers live on the shared server, not in runner steps. The fork reader
     /// supplies the same assistant rows and usage counts the normal step path matches.
-    pub fn payer_on_fork_rows(&self, rows: &[Value]) -> rusqlite::Result<()> {
+    pub fn payer_on_fork_rows(
+        &self,
+        rows: &[Value],
+        flight: Option<&crate::runner::fork::Flight>,
+    ) -> rusqlite::Result<()> {
         if self.payer_fork()?.is_none() {
             return Ok(());
         }
-        for row in rows.iter().filter(|row| row["type"] == "assistant") {
+        let hold = match flight {
+            Some(flight) => self
+                .fork_ask::<crate::runner::fork::AskRecord>(&flight.fork_id, &flight.ask_id)?
+                .and_then(|ask| ask.flight)
+                .filter(|record| record.run_id == flight.run_id)
+                .and_then(|record| record.budget_hold)
+                .map(|hold| (&flight.run_id, hold)),
+            None => None,
+        };
+        for (index, row) in rows
+            .iter()
+            .filter(|row| row["type"] == "assistant")
+            .enumerate()
+        {
             if let Some(mid) = row["id"].as_str().filter(|mid| !mid.is_empty()) {
+                if let Some((run_id, hold)) = &hold {
+                    self.record_fork_held_step(mid, run_id, index + 1, row, &hold.admission_id)?;
+                }
                 self.payer_on_step(mid, row, None)?;
             }
         }
@@ -740,7 +760,9 @@ impl Tx<'_> {
         let (held_run, admission_id) = self.held_step_placement(mid)?.unzip();
         row.admission_id = admission_id;
         if let Some(run_id) = run_id.or(held_run) {
-            row.attribute_run(self.session_ref, &run_id);
+            if self.payer_fork()?.is_none() {
+                row.attribute_run(self.session_ref, &run_id);
+            }
         }
         self.payer_out(&[row])?;
         self.tx.execute(
@@ -815,12 +837,17 @@ impl Tx<'_> {
                         }
                         cache = StepCache::matched(selected);
                         let (held_run, admission_id) = self.held_step_placement(mid)?.unzip();
+                        let run_id = if held_run.is_some() && self.payer_fork()?.is_some() {
+                            None
+                        } else {
+                            run_id.or(held_run.as_deref())
+                        };
                         self.payer_resolve(
                             members,
                             report,
                             End::Matched(mid),
                             admission_id,
-                            run_id.or(held_run.as_deref()),
+                            run_id,
                         )?;
                     }
                 }

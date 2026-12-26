@@ -300,12 +300,12 @@ impl Runner {
     /// The checks an attempt passes once, before the extension makes its model request:
     /// the head still holds the message the fork was prepared at, and routing admits the
     /// head's account for it. A failure is the attempt's refusal.
-    async fn pi_fork_admit(&self, flight: &Flight) -> Result<(), Refusal> {
+    async fn pi_fork_admit(&self, flight: &Arc<Flight>) -> Result<(), Refusal> {
         flight
             .gate
             .get_or_init(|| async {
                 let checked = if self.fork_base_stands(flight) {
-                    self.fork_admit(flight).await
+                    self.fork_admit_live(flight).await
                 } else {
                     Err(base_unavailable("the head no longer holds the fork's base"))
                 };
@@ -362,7 +362,11 @@ impl Runner {
             }
             return take;
         }
-        match self.pi_fork_admit(&flight).await {
+        let checked = self
+            .pi_fork_admit(&flight)
+            .await
+            .and_then(|()| self.fork_grant_legacy_step(&flight));
+        match checked {
             Ok(()) if !*flight.stop.borrow() => {
                 #[cfg(any(test, feature = "test-seams"))]
                 if let Some(host) = self.fork_host(crate::runner::host::PI) {
@@ -462,6 +466,10 @@ impl Runner {
             model,
             step_usage(message),
             payer,
+            matches!(
+                message["stopReason"].as_str(),
+                Some("stop" | "length" | "toolUse")
+            ),
         );
         match recorded {
             Ok(accepted) => {
