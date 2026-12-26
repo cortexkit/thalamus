@@ -32,7 +32,9 @@ pub(super) async fn read_catalog(
         },
     )
     .await?;
-    catalog_compat::check(&mut list, client, directory, &settings).await;
+    catalog_compat::check(&mut list, client, directory, &settings)
+        .await
+        .map_err(|error| error.to_string())?;
     Ok(list)
 }
 

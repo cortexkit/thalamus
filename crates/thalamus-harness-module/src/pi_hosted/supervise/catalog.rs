@@ -147,7 +147,7 @@ pub(super) async fn watch(
                         Some(CHECK_INPUTS)
                     }
                     Err(NotStarted::Unanswered(why)) => {
-                        tracing::warn!(target: "pi_hosted", %why, "the person's Pi can't be set up yet");
+                        tracing::warn!(target: "pi_hosted", why = why.reason, "the person's Pi can't be set up yet");
                         set_up.after(&Err::<(), _>(()));
                         Some(set_up.pause())
                     }

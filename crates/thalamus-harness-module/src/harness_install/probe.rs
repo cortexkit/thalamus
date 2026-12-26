@@ -244,11 +244,22 @@ async fn collect(
         Ok((wait.await.map_err(process_error)?, bytes))
     })
     .await
-    .map_err(|_| failed("--version did not finish within 20 seconds"))?
+    .map_err(|_| {
+        InstallError::failed(
+            FailureCause::NoAnswer,
+            "--version did not finish within 20 seconds",
+        )
+    })?
 }
 
 fn process_error(why: std::io::Error) -> InstallError {
-    failed(format!("--version process: {why}"))
+    use std::io::ErrorKind::{ExecutableFileBusy, OutOfMemory, WouldBlock};
+    // No process or memory is left at the moment, or the file is just being written.
+    let cause = match why.kind() {
+        ExecutableFileBusy | OutOfMemory | WouldBlock => FailureCause::NoAnswer,
+        _ => FailureCause::DoesntStart,
+    };
+    InstallError::failed(cause, format!("--version process: {why}"))
 }
 
 fn failed(reason: impl Into<String>) -> InstallError {

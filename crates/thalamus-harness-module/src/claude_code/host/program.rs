@@ -65,7 +65,7 @@ impl ClaudeCodeHost {
                     let reason = missing.refusal(super::super::HARNESS).message;
                     LaunchPrerequisite::Program(missing.code()).start_error(reason)
                 }
-                NotStarted::Unanswered(why) => StartError::Failed(why),
+                NotStarted::Unanswered(why) => StartError::Failed(why.reason),
             }),
         }
     }
@@ -123,8 +123,11 @@ impl ClaudeCodeHost {
         match &self.source {
             Source::Configured(_) => Some(self.excluded_models().await),
             Source::Installed(programs) => {
-                let version = programs.available(CLAUDE).await.ok()?;
-                Some(excluded_by(&version))
+                let found = match programs.available(CLAUDE).await {
+                    Err(NoProgram::NoAnswer(_)) => programs.last(CLAUDE)?,
+                    found => found,
+                };
+                Some(excluded_by(&found.ok()?))
             }
         }
     }

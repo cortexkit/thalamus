@@ -30,7 +30,7 @@ use tokio::sync::watch;
 
 use crate::{
     config::HostedHeadsConfig,
-    harness_discovery::DiscoverableHarness,
+    harness_discovery::{DiscoverableHarness, Unusable},
     harness_install::{DownloadProgress, FailureCause, InstallError, SignInPlugin, SignInSet},
     harness_ops::StatusReader,
     harness_programs::NotStarted,
@@ -103,21 +103,28 @@ pub(crate) fn folder(root: &Path) -> PathBuf {
         .fold(root.to_owned(), |at, part| at.join(part))
 }
 
+/// The record in the data folder `root`, if there is one. An error is one that can't be read
+/// now or is damaged: it could name what is in use, and that the person removed Pi, so nothing
+/// is deleted then and no chat has Pi set up again.
+fn stored_record(root: &Path) -> io::Result<Option<Record>> {
+    match fs::read(folder(root).join(RECORD)) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether a record was read and isn't one.
+fn damaged(error: &io::Error) -> bool {
+    use io::ErrorKind::{InvalidData, UnexpectedEof};
+    matches!(error.kind(), InvalidData | UnexpectedEof)
+}
+
 fn read_record(root: &Path) -> Option<Record> {
-    let path = folder(root).join(RECORD);
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
-        Err(error) => {
-            tracing::warn!(path = %path.display(), %error, "the record of Pi's set-up can't be read");
-            return None;
-        }
-    };
-    serde_json::from_slice(&bytes)
-        .inspect_err(|error| {
-            tracing::warn!(path = %path.display(), %error, "the record of Pi's set-up is damaged");
-        })
-        .ok()
+    stored_record(root).unwrap_or_else(|error| {
+        tracing::warn!(target: "lifecycle", %error, "the record of Pi's set-up can't be read");
+        None
+    })
 }
 
 /// Whether a Pi was set up in the data folder `root`, and not removed since.
@@ -278,7 +285,12 @@ impl PersonsPi {
 
     /// Something needs Pi. The module sets it up in the background.
     pub(crate) fn need(&self) -> io::Result<()> {
-        let record = read_record(self.root()).unwrap_or_default();
+        let record = match stored_record(self.root()) {
+            Ok(record) => record.unwrap_or_default(),
+            // A damaged one is written anew, and what it named is made anew.
+            Err(error) if damaged(&error) => Record::default(),
+            Err(error) => return Err(error),
+        };
         if !record.needed {
             self.write(&Record {
                 needed: true,
@@ -292,7 +304,7 @@ impl PersonsPi {
 
     /// Chats on Pi are stored here. They need it, unless the person had it removed.
     pub(crate) fn need_for_stored_chats(&self) -> io::Result<()> {
-        match read_record(self.root()) {
+        match stored_record(self.root())? {
             Some(_) => Ok(()),
             None => self.need(),
         }
@@ -313,7 +325,7 @@ impl PersonsPi {
         base: &HostedHeadsConfig,
     ) -> Result<(HostedHeadsConfig, Hold), NotStarted> {
         let mut counted = self.counted.lock().await;
-        let unanswered = |error: InstallError| NotStarted::Unanswered(error.reason);
+        let unanswered = |error: InstallError| NotStarted::Unanswered(error.into());
         let (set_up, changed) = self.set_up(&mut counted).await?;
         let uses = Uses {
             copy: set_up.copy.clone(),
@@ -344,7 +356,7 @@ impl PersonsPi {
     /// What a Pi started now runs from, and whether that differs from the record.
     async fn set_up(&self, counted: &mut Vec<String>) -> Result<(SetUp, bool), NotStarted> {
         let broken = |why: String| NotStarted::Missing(NoProgram::Broken(why));
-        let unanswered = |error: InstallError| NotStarted::Unanswered(error.reason);
+        let unanswered = |error: InstallError| NotStarted::Unanswered(error.into());
         let (package, node) = self.reader.persons_pi().await?;
         let plan = plan(&package).await.map_err(unanswered)?;
         let last = read_record(self.root()).and_then(|record| record.set_up);
@@ -368,7 +380,10 @@ impl PersonsPi {
             } else {
                 "Pi's sign-ins can't be fetched: CortexKit has no current list of tested versions. Check the network and try again."
             };
-            return Err(NotStarted::Unanswered(why.into()));
+            return Err(NotStarted::Unanswered(Unusable::new(
+                FailureCause::DownloadFailed,
+                why,
+            )));
         }
         let missing = match sets.first() {
             Some(set) => {
@@ -570,9 +585,12 @@ impl PersonsPi {
         let pi = self.clone();
         tokio::spawn(async move {
             let result = pi.launch(&HostedHeadsConfig::default()).await;
-            if let Err(NotStarted::Unanswered(why) | NotStarted::Missing(NoProgram::Broken(why))) =
-                &result
-            {
+            let why = match &result {
+                Err(NotStarted::Unanswered(why)) => Some(&why.reason),
+                Err(NotStarted::Missing(NoProgram::Broken(why))) => Some(why),
+                _ => None,
+            };
+            if let Some(why) = why {
                 tracing::warn!(target: "lifecycle", %why, "Pi can't be set up");
                 pi.reader.store().fail(PI, why);
             }
@@ -634,7 +652,7 @@ impl PersonsPi {
                 // No Pi can still be reading the extension of an earlier build.
                 RuntimeTree::Pi.remove_others(root)?;
             }
-            if let Some(set_up) = read_record(root).and_then(|record| record.set_up) {
+            if let Some(set_up) = stored_record(root)?.and_then(|record| record.set_up) {
                 keep.extend([set_up.copy, set_up.sign_ins]);
             }
             files::delete_others(&self.folder(), &keep)

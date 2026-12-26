@@ -1182,8 +1182,6 @@ impl Subject {
             let sessions = self.model.shared.0.lock().unwrap().sessions.len();
             super::pi::stage(root, &self.repo, &self.model.address, sessions)?;
             harness_env["HOME"] = json!(root.join("home"));
-            // The test-support build waits for Pi and its tool report on a loaded builder.
-            harness_env["THALAMUS_TEST_PI_ATTACH_SECS"] = json!("60");
         }
         harness_env[thalamus_harness_module::runner::test_queue::HOLD_DIRECTORY_ENV] =
             json!(root.join("idle-queue-holds"));

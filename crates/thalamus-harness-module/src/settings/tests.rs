@@ -88,7 +88,7 @@ fn generated_schema_matches_the_committed_schema_and_subc_accepts_it() {
     check_annotations(&generated, &vocabulary);
     let managed = subc_config::Schema::new(generated).unwrap();
     let defaults = managed.defaults();
-    assert_eq!(defaults["opencode2"]["worker_server"], true);
+    assert_eq!(defaults["opencode2"]["worker_server"], false);
     assert_eq!(from_effective(&defaults).unwrap(), Settings::default());
     assert_eq!(
         subc_config::raw_digest(file).as_str(),

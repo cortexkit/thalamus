@@ -294,12 +294,15 @@ impl AntigravityHost {
     /// Whether a company's settings on this computer leave the agent's requests and tools to
     /// the module ([`super::company`]).
     fn check_company_settings(&self) -> Result<(), String> {
+        let path = super::company::platform_path();
         #[cfg(test)]
-        let path = self.company_settings.lock().unwrap().clone();
-        #[cfg(not(test))]
-        let path: Option<PathBuf> = None;
-        super::company::check(&path.unwrap_or_else(super::company::platform_path))
-            .map_err(|why| format!("{HOST_POLICY_REFUSED}: {why}"))
+        let path = self
+            .company_settings
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or(path);
+        super::company::check(&path).map_err(|why| format!("{HOST_POLICY_REFUSED}: {why}"))
     }
 
     pub fn attach_runner(&self, runner: &Arc<Runner>) {

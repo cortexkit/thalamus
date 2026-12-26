@@ -162,7 +162,7 @@ impl AntigravityHost {
             Source::Installed(programs, last) => {
                 let found = programs.launch(AGENT).await.map_err(|why| match why {
                     NotStarted::Missing(missing) => NoStart::Missing(missing),
-                    NotStarted::Unanswered(why) => NoStart::Failed(why),
+                    NotStarted::Unanswered(why) => NoStart::Failed(why.reason),
                 })?;
                 let stamp = |path: &Path| {
                     FileStamp::read(path).map_err(|why| format!("{}: {why}", path.display()))

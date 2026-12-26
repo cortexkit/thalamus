@@ -328,7 +328,17 @@ pub fn environment(folder: &Path) -> BTreeMap<String, String> {
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_owned(),
             "1".to_owned(),
         ),
+        // A company's policy for Claude Code counts before this environment. With this
+        // switch Claude Code takes no provider, address or key from it, so a policy that
+        // the module's own check doesn't find can't send a chat elsewhere.
+        (
+            "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST".to_owned(),
+            "1".to_owned(),
+        ),
     ]);
+    // A policy may also name a proxy for the company's network. The module's gateway and MCP
+    // server are on this computer, and the gateway uses the proxy itself where one is needed.
+    env.extend(["NO_PROXY", "no_proxy"].map(|name| (name.to_owned(), "127.0.0.1".to_owned())));
     #[cfg(unix)]
     env.extend([
         ("PATH".to_owned(), "/usr/local/bin:/usr/bin:/bin".to_owned()),
@@ -873,6 +883,14 @@ pub(crate) mod tests {
                 "{name}"
             );
         }
+        // What keeps a company's policy from sending the session's requests elsewhere.
+        for (name, value) in [
+            ("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1"),
+            ("NO_PROXY", "127.0.0.1"),
+            ("no_proxy", "127.0.0.1"),
+        ] {
+            assert_eq!(env[name], value, "{name}");
+        }
         #[cfg(unix)]
         assert!(Path::new(&env["XDG_CONFIG_HOME"]).starts_with("/data/claude-code/sessions/s/home"));
         assert_eq!(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:4100");
@@ -888,6 +906,12 @@ pub(crate) mod tests {
         for (name, value) in crate::claude_code::mcp::ENVIRONMENT {
             assert_eq!(env[*name], *value, "{name}");
         }
+        assert_eq!(
+            env["MCP_TOOL_TIMEOUT"],
+            crate::claude_code::mcp::HELD_CALL_FOR
+                .as_millis()
+                .to_string()
+        );
         // Nothing of the module's own environment reaches Claude Code.
         for name in [
             "USER",

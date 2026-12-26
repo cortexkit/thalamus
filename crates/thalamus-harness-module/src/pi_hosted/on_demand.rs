@@ -22,21 +22,10 @@ mod restart;
 #[path = "on_demand/tests.rs"]
 mod tests;
 
-/// Pi alone has reached session_start within 340 ms; allow time for the holder,
-/// open and tool installation, but less than Pi's own process startup budget.
-pub const SESSION_ATTACH_WITHIN: Duration = Duration::from_secs(10);
-
-/// A live test starts Pi and the daemon on the same builder; allow the rig to give
-/// their launch and tool report more time without changing the shipped deadline.
-#[cfg(feature = "test-support")]
-fn test_attach_within() -> Duration {
-    std::env::var("THALAMUS_TEST_PI_ATTACH_SECS")
-        .ok()
-        .and_then(|seconds| seconds.parse::<std::num::NonZeroU32>().ok())
-        .map_or(SESSION_ATTACH_WITHIN, |seconds| {
-            Duration::from_secs(seconds.get().into())
-        })
-}
+/// How long the holder, Node, Pi, the extension and the sign-in plugins have to load and
+/// report the session's tools. A fast computer needs less than a second, an old or busy one
+/// most of a minute. A Pi that ends sooner ends the wait at once.
+pub const SESSION_ATTACH_WITHIN: Duration = Duration::from_secs(60);
 
 const SECRET_CLEANUP_WITHIN: Duration = Duration::from_secs(2);
 
@@ -515,7 +504,7 @@ impl Drop for PendingLaunch {
 fn error(code: &str) -> Value {
     match code {
         "pi_sessions_full" => {
-            json!({"ok": false, "error": code, "message": "no idle Pi could make room under the current session limit"})
+            json!({"ok": false, "error": code, "message": "as many Pi chats are working as the settings allow at a time. Wait until one has finished, or raise \"Concurrent Pi sessions\" in Settings"})
         }
         "startup_timeout" => {
             json!({"ok": false, "error": code, "message": "the started Pi did not attach and report its tools in time"})
@@ -664,10 +653,7 @@ impl Supervisor {
             startup: watch::Sender::new(false),
             halt,
             room: Mutex::default(),
-            #[cfg(not(feature = "test-support"))]
             attach_within: SESSION_ATTACH_WITHIN,
-            #[cfg(feature = "test-support")]
-            attach_within: test_attach_within(),
         }
     }
 
@@ -800,7 +786,7 @@ impl Supervisor {
                 .map_err(|why| match why {
                     NotStarted::Missing(missing) => missing.launch_reply(crate::pi_head::HARNESS),
                     NotStarted::Unanswered(why) => {
-                        json!({"ok": false, "error": "host_unavailable", "message": why})
+                        json!({"ok": false, "error": "host_unavailable", "message": why.reason})
                     }
                 })?;
         }

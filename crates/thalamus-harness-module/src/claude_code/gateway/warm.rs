@@ -360,7 +360,8 @@ impl Warmer {
             Progress::Over => {}
         }
         // No real request is on its way: a run in progress waits on a tool call (or on an
-        // account for its next request); with none, the run has ended.
+        // account for its next request); with none, the run has ended. One that waits at a
+        // spending limit was turned away above.
         let mode = policy.as_ref().map_or(KeepWarm::Off, Cache::keep_warm);
         let run_id = (mode == KeepWarm::ToolWaits)
             .then(|| self.sessions.warm_run(&session_ref))

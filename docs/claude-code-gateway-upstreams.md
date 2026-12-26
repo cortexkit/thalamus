@@ -116,11 +116,20 @@ and symlinks in filename order (JavaScript UTF-16 order); subfolders are not rea
 Later documents override scalars and individual `env` entries, while permission-denial
 arrays combine, so an empty later array does not clear an earlier denial. Omitted or
 ignored fields keep the earlier value. Missing files and folders are allowed.
-Unreadable or malformed policy, managed base URL/API key,
+Unreadable or malformed policy, managed base URL/API key, a switch to another provider
+(`CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX` and the like), a `CLAUDE_CONFIG_DIR`,
 disabled hooks (`disableAllHooks: true` or restrictive `allowManagedHooksOnly`),
 Model Context Protocol (MCP) denials targeting the `thalamus` server or
 its tools, and forced login/provider policies refuse the host
 as `host_policy_refused`, naming the setting and its place, and degrade module health.
+A managed proxy is allowed: Thalamus starts Claude Code with `NO_PROXY` for this computer, so
+requests still reach the gateway, which sends them on by
+[CortexKit's own proxy settings](module/thalamus-harness.md#behind-a-proxy). A managed
+`no_proxy` that leaves out `127.0.0.1` takes that place and is refused. Claude Code is also
+started with `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST`, so it takes no provider, address or key
+from a policy that Thalamus doesn't see, such as a Windows policy that counts inside WSL.
+Monitoring that a company switches on for Claude Code (telemetry and hooks) isn't refused, and
+covers Thalamus's sessions, too.
 `allowManagedHooksOnly` restricts hooks for `true`, `"true"`, or invalid non-null values;
 `false`, `"false"`, and an unset/null value do not add a restriction. Thalamus's `--plugin-dir`
 plugin is not a managed plugin, so its compaction hook cannot run under this restriction.

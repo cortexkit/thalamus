@@ -179,6 +179,44 @@ async fn a_model_the_loaded_sign_in_plugin_cannot_honor_is_refused_until_the_ser
     assert_eq!(requests(&server), ["plugin", "model", "plugin"].repeat(3));
 }
 
+/// The server listed its models and was then too busy to list its plugins. That says nothing
+/// about the models that only a newer sign-in plugin knows.
+#[tokio::test]
+async fn a_plugin_list_that_cannot_be_read_leaves_every_model_unknown() {
+    let root = tempfile::tempdir().unwrap();
+    let auth = root.path().canonicalize().unwrap().join("anthropic-auth");
+    std::fs::create_dir(&auth).unwrap();
+    let manifest = json!({"name":"@cortexkit/opencode-anthropic-auth","version":"2.31.1"});
+    std::fs::write(auth.join("package.json"), manifest.to_string()).unwrap();
+    let plugins = json!({"data":[{"source":{"type":"local","path":auth},
+        "state":{"status":"active"}}]});
+    let models = json!({"data":[{"providerID":"anthropic","id":"claude-opus-5-6",
+        "limit":{"context":1000000,"output":128000}}]});
+    let server = server(vec![
+        (200, plugins.clone()),
+        (200, models.clone()),
+        (503, Value::Null),
+        (200, plugins.clone()),
+        (200, models),
+        (200, plugins),
+    ])
+    .await;
+    let host = host_for_catalog(root.path(), &server);
+    let settings = json!({"plugin":[launcher::file_uri(&auth).unwrap()]});
+    std::fs::write(host.state_dir.join("opencode.json"), settings.to_string()).unwrap();
+    let model = OpenModel {
+        provider: "anthropic".into(),
+        id: "claude-opus-5-6".into(),
+    };
+    let unknown = host.model_route(&model, FOLDER).await;
+    assert!(
+        matches!(unknown, Err(ModelsUnknown::Unavailable)),
+        "{unknown:?}"
+    );
+    let known = host.model_route(&model, FOLDER).await.unwrap();
+    assert!(known.is_some());
+}
+
 /// A failed catalog read is tried once more, so a transient error does not hide a model.
 #[tokio::test]
 async fn a_model_list_that_fails_once_is_read_on_the_second_try() {

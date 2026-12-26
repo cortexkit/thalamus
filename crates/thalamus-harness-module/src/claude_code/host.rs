@@ -3542,6 +3542,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         session.is_some_and(|session| {
             session.harness == super::HARNESS && session.expired_at.is_none()
         }) && !runner.is_held(session_ref)
+            && !runner.stopped_at_spending_limit(session_ref)
     }
 
     fn warm_report(&self, session_ref: &str, report: Value) {

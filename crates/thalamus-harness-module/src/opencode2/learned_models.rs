@@ -41,7 +41,9 @@ impl Opencode2Host {
             )
             .await?;
             // A saved plan can name a model the published list leaves out.
-            catalog_compat::check_rows(&mut models, &client, directory, &settings).await;
+            catalog_compat::check_rows(&mut models, &client, directory, &settings)
+                .await
+                .map_err(|error| error.to_string())?;
             Ok::<_, String>(models)
         };
         let models = read.await.map_err(|error| {

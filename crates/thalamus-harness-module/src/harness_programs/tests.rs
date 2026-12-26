@@ -32,7 +32,7 @@ fn says(version: &str) -> String {
 fn missing(found: Result<Program, NotStarted>) -> NoProgram {
     match found {
         Err(NotStarted::Missing(missing)) => missing,
-        Err(NotStarted::Unanswered(why)) => panic!("unanswered: {why}"),
+        Err(NotStarted::Unanswered(why)) => panic!("unanswered: {}", why.reason),
         Ok(program) => panic!("found {}", program.path.display()),
     }
 }
@@ -530,4 +530,43 @@ async fn an_import_is_refused_before_it_stages_anything_without_a_host() {
         .await
         .unwrap_err();
     assert_ne!(went_on.code, "harness_not_installed", "{went_on:?}");
+}
+
+/// A program that is just being replaced gives no version. That doesn't make it a broken one:
+/// the models it had stay, and a message is told to come again.
+#[tokio::test]
+async fn a_program_that_only_gave_no_answer_is_not_called_broken() {
+    let rig = Rig::for_wire(None);
+    let programs = programs(&rig);
+    rig.script("bin/claude.exe", &says("3.0.0"));
+    let _program = programs.follow(CLAUDE);
+    let last = || programs.last(CLAUDE);
+    soon("the program is found", || {
+        last() == Some(Ok("3.0.0".into()))
+    })
+    .await;
+
+    // Its file changes while it is asked, as in an update.
+    let itself = rig.path("bin/claude.exe");
+    let changes = format!(
+        "echo '# newer' >> '{}'\n{}",
+        itself.display(),
+        says("3.0.1")
+    );
+    rig.script("bin/claude.exe", &changes);
+    let missing = programs.available(CLAUDE).await.unwrap_err();
+    assert!(matches!(missing, NoProgram::NoAnswer(_)), "{missing:?}");
+    let refusal = missing.refusal(CLAUDE_CODE);
+    assert_eq!(refusal.code, "transient");
+    let said = &refusal.message;
+    assert!(
+        said.starts_with("Claude Code didn't answer in time"),
+        "{said}"
+    );
+
+    let mut looks = rig.reader.looked();
+    rig.reader.status(b"{}").await.unwrap();
+    looks.changed().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(last(), Some(Ok("3.0.0".into())));
 }

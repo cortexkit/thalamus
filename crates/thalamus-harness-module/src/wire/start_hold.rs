@@ -23,6 +23,7 @@ pub(crate) const NEWER_STORE: &str = "This computer's chats were last used by a 
 pub(crate) const OLDER_STORE: &str = "This computer's chats come from a much older version of Third-Party Harnesses. Install a version in between first, then this one.";
 pub(crate) const RUNNING_HOSTS: &str = "Agents that another version of Third-Party Harnesses started are still running. It starts by itself once they have ended.";
 const DISK_FULL: &str = "The disk is full, so Third-Party Harnesses can't open its data. Free some space, and it starts by itself.";
+const RESTORE_CUT_OFF: &str = "A restore from the backup stopped halfway. Start the same restore again, and Third-Party Harnesses starts by itself once it is done. No chat is lost.";
 const STORE_IN_USE: &str = "Another copy of Third-Party Harnesses is still using its data. This one starts by itself once the other has ended.";
 
 /// How long a start waits for the vault before health and the refusals say so: most vaults
@@ -53,6 +54,18 @@ impl std::fmt::Display for SettingsRefused {
 }
 
 impl StdError for SettingsRefused {}
+
+/// A restore from the backup stopped while it exchanged the store's files.
+#[derive(Debug)]
+pub(crate) struct RestoreCutOff;
+
+impl std::fmt::Display for RestoreCutOff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(RESTORE_CUT_OFF)
+    }
+}
+
+impl StdError for RestoreCutOff {}
 
 /// The store in `folder` didn't open.
 #[derive(Debug)]
@@ -283,6 +296,15 @@ pub(super) fn approved_sentence(reason: &str) -> String {
     )
 }
 
+/// The same while it leaves out only what it can't use of them, for `reason`.
+pub(super) fn partly_approved_sentence(reason: &str) -> String {
+    sentence(
+        "Third-Party Harnesses leaves out a part of the approved settings that this version can't use: ",
+        reason,
+        ".",
+    )
+}
+
 /// What a person reads while the start can't go on, for `error`.
 pub(crate) fn start_sentence(error: &Error) -> String {
     let text = error.to_string();
@@ -296,6 +318,9 @@ pub(crate) fn start_sentence(error: &Error) -> String {
     ) || text.contains("database or disk is full")
     {
         return DISK_FULL.into();
+    }
+    if error.is::<RestoreCutOff>() {
+        return RESTORE_CUT_OFF.into();
     }
     if let Some(store) = error.downcast_ref::<StoreNotOpened>() {
         if text.contains("held by a live writer") {

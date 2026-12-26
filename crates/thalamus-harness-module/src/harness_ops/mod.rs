@@ -386,13 +386,13 @@ impl StatusReader {
                     Selection::Ready(copy) => Ok(copy.path),
                     Selection::NotInstalled => Err(NotStarted::Missing(NoProgram::NotInstalled)),
                     Selection::Broken(failure) => Err(match failure.kind {
-                        FailureKind::Failed(why) => NotStarted::Unanswered(why.reason),
+                        FailureKind::Failed(why) => NotStarted::Unanswered(why),
                         _ => NotStarted::Missing(NoProgram::Broken(failure.reason().to_owned())),
                     }),
                 },
             )
             .await?;
-        let unanswered = |why: Unusable| NotStarted::Unanswered(why.reason);
+        let unanswered = NotStarted::Unanswered;
         let package = find::package(&found).map_err(unanswered)?;
         let search = self.search_environment();
         let node = self

@@ -45,7 +45,8 @@ pub(super) fn is_request(body: &[u8]) -> bool {
 /// Admit an agent's own head route and a running flow's route, by what the daemon stamped on
 /// the route. With `owner_authorized` the daemon says that the scope's owner may name flows, so
 /// a flow's scope can belong to any module. A flow needs no agent, because a flow for everyone
-/// has none. A worker, and a run on an agent's behalf, is neither.
+/// has none, and whatever a flow starts carries the flow's name. A worker or a run of an agent
+/// alone is neither.
 pub(super) fn admit(
     principal: Option<&Principal>,
     stamp: Option<&ScopeStamp>,

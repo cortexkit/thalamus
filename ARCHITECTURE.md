@@ -250,7 +250,7 @@ A Pi head runs the same runner with a different host:
   (`get_state`), stops a turn (`clear_queue`, then `abort`), and sets a run's model
   (`set_model`, `set_thinking_level`). A listed head that hasn't attached within 30 s
   of launch is stopped through its holder (stdin closed first) and started again. An
-  on-demand Pi has 10 s from launch to attach and report its installed tools; on timeout
+  on-demand Pi has 60 s from launch to attach and report its installed tools; on timeout
   the module stops it and refuses the send. A refused attach can stop only the matching
   on-demand launch, not a listed head. An attach names the Pi's launch token, checked
   by its hash, which the holder's record keeps; before the
@@ -471,8 +471,9 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
 
 - **Start.** Handshake with the daemon and read the deployment file and the user
   settings: through the daemon's config gate when it offers one (a stamped computer with
-  no approved settings starts on the built-in defaults with `Degraded` health), otherwise
-  from the user settings file. With valid settings, read the hosts' keys from the vault, open the store (replaying
+  no approved settings starts on the built-in defaults with `Degraded` health, and one whose
+  approved settings hold something that this version doesn't know leaves only that out),
+  otherwise from the user settings file. With valid settings, read the hosts' keys from the vault, open the store (replaying
   the removals journal, checking high-water, then opening the ledger); pin the executable
   for host launches; write the backup catalog; open the runner, session events, routing and compaction
   (sessions a restore affected start a new history line, so no cursor or number handed
@@ -595,7 +596,7 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   and shows as waiting on the runner (`restart`); the next instance replays its cut
    step from the stored records, without the half-written reply. It ends `interrupted`
    instead when the host never recorded a result for a dispatched tool call, when the
-   same step is cut a third time (`restart_loop`) or after an hour's wait (`restart_expired`), and
+   same step is cut a third time (`restart_loop`) or after a wait of 14 days, or an hour in a session that isn't a person's chat (`restart_expired`), and
   `cancelled` when its owner had asked to cancel it. Either way the module gives the
   stop at most 20 s from the end of the control connection, whatever deadline the notice
   named (that deadline bounds the daemon's wait in that phase of the drain); then the

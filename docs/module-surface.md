@@ -135,18 +135,18 @@ The manifest and `role.describe` advertise `agent-data/v1`. Its `agent-data` ser
 uses the internal bulk transport and only admits the daemon-stamped Entorhinal
 principal. The service's own `describe` names the ref kinds and formats the destination
 can import: OpenCode 2, hosted Pi, Claude Code and Antigravity, subject to the installed
-host and the format recorded in the cut (the sealed move snapshot). A chat moves only
-between computers that run the same version of its harness, except on Antigravity: a
-computer also takes chats of the older Antigravity releases that this build knows,
-because a chat goes on when the agent is updated. A chat of a newer release is refused
-`incompatible_version`. The `thalamus_agent_data`
+host and the format recorded in the cut (the sealed move snapshot). A chat
+goes on under the release that wrote it last. A computer also takes one that an older Pi, Claude
+Code or Antigravity wrote, because these go on with their chats whenever they are updated; of
+Antigravity only the releases whose steps this build knows. A chat of a newer release, and one of
+any other OpenCode release, is refused `incompatible_version`. The `thalamus_agent_data`
 migration namespace tracks the store schema for move state. This service is separate
 from the offline `move-sessions` command and the operator's `restore-agents` command.
 
 A cut carries the messages that the chat's own harness holds. A chat that has changed its
-harness has its older messages only in sealed files, which a move doesn't carry yet, so
-`prepare` refuses it as `participant_failed` with the reason `sealed_history_not_carried`.
-Nothing is frozen then.
+harness has its older messages only in sealed files, and each of its sealed parts is an item of
+the cut beside the chat. `prepare` refuses a chat whose cut lacks a part it needs as
+`participant_failed` with the reason `sealed_history_not_carried`. Nothing is frozen then.
 
 A computer that was restored from its backup lists chats whose messages are missing there. A
 move may bring such a chat only while it is known to be in use on another computer: `busy`
@@ -209,7 +209,7 @@ written:
 |---|---|
 | `session_restoring` | It is being brought back, or waits. Repeat the call after `detail.retry_after_ms`. The message is written for the person, and `detail.reason` names the state: `restoring` ("This chat is being brought back from the backup."), `needs_folder` ("This chat comes back once its folder is chosen on this computer. It was <old folder>."; `detail.folder` holds the old folder), `still_used` ("The computer that the backup is from still uses this chat. It comes back here a few minutes after CortexKit stops there.") or `failing` ("This chat couldn't be brought back from the backup yet. CortexKit keeps trying."). With `needs_owner`, which only a message gets and which has no `retry_after_ms`, the chat is here and can be read, but no module on this computer has registered its scope, so a turn would get no account. The chat goes on once that module's data are here, too. |
 | `session_held_elsewhere` | It is in use on another computer, which the message names if it is known. It isn't brought back here while that is so. |
-| `session_not_backed_up` | Its data are missing and the backup doesn't hold them. It isn't tried again. |
+| `session_not_backed_up` | Its data are missing and the backup doesn't hold them. The backup is asked again once an hour, because the chat may reach it yet: this computer wasn't signed in to it, or the old one had not sent everything. |
 
 Before a session is brought back the module asks two questions. `agent.session_residence` of
 Agents and Projects must answer `here`, `not_registered`, or `unclaimed` at epoch 0. While it
@@ -299,7 +299,7 @@ settings are approved.
 | `payer.declare` | Session declarations, from `antigravity`, `claude_code`, `opencode`, `pi`, without repeats. | `["antigravity", "claude_code", "opencode", "pi"]` |
 | `opencode2.enabled`, `pi.enabled`, `claude_code.enabled`, `antigravity.enabled` | Allow the module to run the host when it is installed. | `true` |
 | `opencode2.fork_tools`, `pi.fork_tools`, `claude_code.fork_tools`, `antigravity.fork_tools` | Expose the host's fork tools. | `true` |
-| `opencode2.worker_server` | Place eligible new worker sessions on a separate OpenCode 2 server. | `true` |
+| `opencode2.worker_server` | Place eligible new worker sessions on a separate OpenCode 2 server. | `false` |
 | `opencode2.drain_max_minutes`, `pi.drain_max_minutes` | Minutes to drain a host before replacing it (integer from 0 through 60). | `10` |
 | `pi.sessions_max` | Maximum number of on-demand Pi processes (positive integer). Listed heads do not count. At the limit the supervisor parks the longest-idle eligible process, or refuses the new start as retryable when none can be parked. | `6` |
 | `pi.idle_stop_minutes` | Idle minutes before parking and stopping an on-demand Pi (positive integer). An active run, held message or reservation prevents idling out. The next send starts Pi on the same journal. | `2` |
@@ -415,7 +415,7 @@ removal is refused as `busy` while a turn, a waiting message, a side question, a
 a read uses OpenCode. Otherwise it stops both servers first. The chats stay: until OpenCode
 is installed again, sends and reads that need it are refused with `harness_not_installed`.
 
-`opencode2.worker_server` defaults to `true`. While it is enabled, a first send with a
+`opencode2.worker_server` defaults to `false`. While it is enabled, a first send with a
 non-head scope stamp can start a new session on the workers server. Explicit
 `harness.host_start` operations still use the heads server. Existing sessions keep
 their recorded server even if the setting is turned off. See the [rollback
@@ -754,7 +754,7 @@ A listed head whose Pi exits is started again after one second, doubling with ea
 that fails or exits within a minute, to at most a minute, and only once the old holder,
 keeper and Pi are proven gone. If a listed head this module instance launched hasn't
 attached within 30 s, the module stops it through its holder and starts it again. An
-on-demand Pi has 10 s from launch to attach and report its installed tools; on timeout
+on-demand Pi has 60 s from launch to attach and report its installed tools; on timeout
 the module stops it and refuses the send. An attach of a held Pi the module hasn't adopted
 yet is answered `503 recovering`. On a definitive refusal, the module requests a stop
 only for the matching on-demand launch and only if it can still verify its holder. For

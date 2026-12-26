@@ -5,6 +5,7 @@ use super::{launcher, Client, Value};
 use crate::claude_code::EFFORT_56_MODELS;
 use cortexkit_role_llm_runner::serves::{ServesEntry, ServesModels};
 use std::{collections::BTreeSet, path::Path};
+use thalamus_harness_opencode::http::ClientError;
 
 /// Which Claude models the sign-in plugin of the running server can ask.
 #[derive(Debug, PartialEq)]
@@ -106,19 +107,17 @@ pub(super) async fn check(
     client: &Client,
     directory: &str,
     settings: &Value,
-) {
+) -> Result<(), ClientError> {
     if list.iter().any(|entry| entry.provider == "anthropic") {
-        omit_unknown(list, &running(client, directory, settings).await);
+        omit_unknown(list, &running(client, directory, settings).await?);
     }
+    Ok(())
 }
 
 /// A configured replacement can still be in its trial. Use the actual
 /// server's plugin listing and launch file, not the next deployment.
-async fn running(client: &Client, directory: &str, settings: &Value) -> Knows {
-    match client.plugins(directory).await {
-        Ok(plugins) => loaded(settings, &plugins),
-        Err(_) => Knows::Before56,
-    }
+async fn running(client: &Client, directory: &str, settings: &Value) -> Result<Knows, ClientError> {
+    Ok(loaded(settings, &client.plugins(directory).await?))
 }
 
 /// [`check`] for the server's own model rows, which decide whether a plan is accepted.
@@ -127,10 +126,11 @@ pub(super) async fn check_rows(
     client: &Client,
     directory: &str,
     settings: &Value,
-) {
+) -> Result<(), ClientError> {
     if rows.iter().any(|row| row["providerID"] == "anthropic") {
-        omit_unknown_rows(rows, &running(client, directory, settings).await);
+        omit_unknown_rows(rows, &running(client, directory, settings).await?);
     }
+    Ok(())
 }
 
 fn omit_unknown_rows(rows: &mut Vec<Value>, knows: &Knows) {

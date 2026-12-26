@@ -957,6 +957,8 @@ pub struct HistoryRender {
     paired: std::sync::Mutex<HashMap<String, Paired>>,
     /// The plan tools each session's newest planner request lacked, when it lacked any.
     missing: std::sync::Mutex<HashMap<String, Vec<String>>>,
+    /// The agent's tools that were taken out of a request, each told once.
+    unknown: std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl HistoryRender {
@@ -965,6 +967,7 @@ impl HistoryRender {
             compaction,
             paired: std::sync::Mutex::default(),
             missing: std::sync::Mutex::default(),
+            unknown: std::sync::Mutex::default(),
         }
     }
 
@@ -1254,8 +1257,18 @@ impl super::Render for HistoryRender {
             self.describe_tools(&mut request.body, class, session).await;
             let only = self.compaction.only_tools(session).await;
             let only = only.map_err(|why| super::generate::record_unread(session, &why))?;
-            if let Some(names) = only {
-                super::run_limits::keep_only_tools(&mut request.body, &names);
+            match only {
+                Some(names) => super::run_limits::keep_only_tools(&mut request.body, &names),
+                None => {
+                    let mut told = self.unknown.lock().unwrap_or_else(|p| p.into_inner());
+                    for tool in super::run_limits::drop_unknown_tools(&mut request.body) {
+                        if !told.contains(&tool) {
+                            tracing::warn!(target: "antigravity", session = %session.session_ref, %tool,
+                                "Antigravity offers a tool of its own that this version doesn't know; the model doesn't get it");
+                            told.insert(tool);
+                        }
+                    }
+                }
             }
         }
         if class != super::RequestClass::Planner {

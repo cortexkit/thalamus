@@ -333,6 +333,7 @@ async fn a_list_without_sign_ins_for_pi_is_told_as_what_it_is() {
     let Err(NotStarted::Unanswered(why)) = programs.pi.launch(&base()).await else {
         panic!("started without sign-ins");
     };
+    let why = why.reason;
     assert!(why.contains("names no sign-ins for Pi yet"), "{why}");
 }
 
@@ -364,4 +365,27 @@ async fn a_failed_download_is_told_and_the_next_start_tries_again() {
     rig.relist(2, listed(json!([set])));
     drop(started(&Programs::new(rig.reader.clone())).await);
     assert_eq!(row(&rig).await["state"], "ready");
+}
+
+/// Another program holds the record for a moment, or a later version wrote it. It could name
+/// what is in use, and that the person removed Pi.
+#[tokio::test]
+async fn an_unreadable_record_deletes_nothing_and_is_not_written_over() {
+    let npm = Registry::start().await;
+    let set = npm.pi_sign_ins("1", "*");
+    let rig = Rig::searching(listed(json!([set])), &["bin"]);
+    rig.npm_pi(".", "1.12.0", "v24.1.0");
+    let programs = Programs::new(rig.reader.clone());
+    let (hosted, hold) = started(&programs).await;
+    drop(hold);
+    let path = folder(programs.root()).join(RECORD);
+    let whole = fs::read(&path).unwrap();
+    fs::write(&path, &whole[..whole.len() / 2]).unwrap();
+    programs.pi.clean_up_from_now().await;
+    assert!(hosted.pi.exists(), "the record may name it");
+    assert!(programs.pi.need_for_stored_chats().is_err());
+    assert_eq!(fs::read(&path).unwrap(), whole[..whole.len() / 2]);
+    // New work sets Pi up again and mends the record.
+    programs.pi.need().unwrap();
+    assert!(programs.pi.needed());
 }

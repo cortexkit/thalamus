@@ -668,6 +668,9 @@ fn open_ledger_reporting(
     ModuleStorage { descriptor, root }: ModuleStorage,
     restore_status: impl Fn(Option<String>),
 ) -> Result<(Arc<SqliteStore>, SharedLedger, PathBuf), Error> {
+    if thalamus_high_water::restore_install::is_interrupted(&root) {
+        return Err(start_hold::RestoreCutOff.into());
+    }
     // Opened with the removals journal, which replays every deletion the database has
     // not applied (a restored older copy) before anything reads it. A journal error
     // stops the start with its reason name on the storage health detail.
@@ -3945,9 +3948,12 @@ async fn control(frame: &Frame, health: &Arc<Health>) -> Result<Frame, Error> {
     if body.get("op").and_then(|op| op.as_str()) == Some("route.bind") {
         // The scope field is daemon-supplied caller metadata, retained by the dispatch router.
         // Remove it before parsing the closed route-bind DTO so new metadata attributes from
-        // a newer daemon do not prevent an otherwise valid connection.
-        if let Some(object) = body.as_object_mut() {
-            object.remove("scope");
+        // a newer daemon do not prevent an otherwise valid connection. A scope that can't be
+        // read at all refuses the bind: a route without one has more rights than a scoped one.
+        let scope = body.as_object_mut().and_then(|bind| bind.remove("scope"));
+        if let Some(scope) = scope.filter(|scope| !scope.is_null()) {
+            serde_json::from_value::<subc_protocol::scope::ScopeStamp>(scope)
+                .map_err(|_| "the route's scope can't be read")?;
         }
     }
     let request: ModuleControlRequest = serde_json::from_value(body)?;
@@ -4446,6 +4452,33 @@ mod runner_wire_tests {
         }
         drop(client);
         task.await.unwrap().unwrap();
+    }
+
+    /// A route without a scope may do more than a scoped one, so a scope that can't be read
+    /// refuses the bind. A member that a newer service adds to a scope doesn't.
+    #[tokio::test]
+    async fn a_bind_whose_scope_cannot_be_read_is_refused() {
+        let health = Arc::new(Health::default());
+        let scope = json!({"owner": {"kind": "reserved", "module_id": "prefrontal-core"},
+            "ref": "scope-1", "scope_epoch": 1, "kind": "head"});
+        let mut newer = scope.clone();
+        newer["added_later"] = json!({"any": "thing"});
+        let mut unknown = scope.clone();
+        unknown["kind"] = json!("added-later");
+        for (scope, bound) in [
+            (json!(null), true),
+            (scope, true),
+            (newer, true),
+            (unknown, false),
+            (json!("scope-1"), false),
+        ] {
+            let bind = json!({"op": "route.bind", "route_channel": 7, "epoch": 1, "scope": scope,
+                "principal": {"kind": "direct"}, "identity": {"harness": "desktop", "session": ""},
+                "target": {"kind": "management_surface", "module_id": crate::MODULE_ID}});
+            let body = serde_json::to_vec(&bind).unwrap();
+            let frame = Frame::build(FrameType::Request, flags(), 0, 0, 1, body).unwrap();
+            assert_eq!(control(&frame, &health).await.is_ok(), bound, "{bind}");
+        }
     }
 
     async fn import_wire_frame(

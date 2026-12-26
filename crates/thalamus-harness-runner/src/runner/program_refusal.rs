@@ -2,7 +2,7 @@
 //! can run. It is given at admission, before anything is recorded, so the same request can
 //! be made again once the program is installed.
 use super::{host, session_lock::SessionGuard, Refusal, Runner, SessionRecord};
-use cortexkit_role_llm_runner::errors::{HARNESS_BROKEN, HARNESS_NOT_INSTALLED};
+use cortexkit_role_llm_runner::errors::{HARNESS_BROKEN, HARNESS_NOT_INSTALLED, TRANSIENT};
 use serde_json::{json, Value};
 use std::future::Future;
 use std::pin::Pin;
@@ -16,6 +16,9 @@ pub enum NoProgram {
     /// The only copies found are of an earlier generation, which this module never runs. An
     /// import can go on with a copy that this module installs, whatever the old one holds.
     Outdated(String),
+    /// One is there and didn't say its version in time, which a busy computer or an update of
+    /// the program causes. The next try usually works.
+    NoAnswer(String),
 }
 
 /// [`host::Host::program_refusal`]'s answer, once its search finished.
@@ -26,6 +29,7 @@ impl NoProgram {
         match self {
             Self::NotInstalled => HARNESS_NOT_INSTALLED,
             Self::Broken(_) | Self::Outdated(_) => HARNESS_BROKEN,
+            Self::NoAnswer(_) => TRANSIENT,
         }
     }
 
@@ -38,6 +42,13 @@ impl NoProgram {
                 &missing
             }
             Self::Broken(reason) | Self::Outdated(reason) => reason,
+            Self::NoAnswer(reason) => {
+                missing = format!(
+                    "{} didn't answer in time, which a busy computer can cause. Try again in a moment. ({reason})",
+                    display_name(harness)
+                );
+                &missing
+            }
         };
         Refusal::new(
             self.code(),

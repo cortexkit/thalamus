@@ -55,6 +55,9 @@ pub enum FailureCause {
     DiskFull,
     /// The program is there but can't be used: it doesn't report a version, say.
     DoesntStart,
+    /// It didn't say its version in time, or was being replaced. An app shows both alike.
+    #[serde(rename = "doesnt_start")]
+    NoAnswer,
     UnsafePath,
     Internal,
 }

@@ -69,7 +69,7 @@ If OpenCode 2 or Pi is on your computer, CortexKit finds it, but copies, downloa
 
 CortexKit then makes a copy of the program for itself and downloads four small sign-in plugins of its own. From then on you can choose the models that the program runs on your sign-ins and keys.
 
-Your own program stays yours. CortexKit's copy has its own settings, chats and sign-ins, and changes nothing in yours. Your plugins, your configuration and your logins aren't used. Update your program whenever you like: a running answer is finished on the old version, and CortexKit takes the new one after it.
+Your own program stays yours. CortexKit's copy has its own settings, chats and sign-ins, and changes nothing in yours. Your plugins, your configuration and your logins aren't used. Update your program whenever you like: CortexKit takes the new version by itself. A running answer has ten minutes to finish on the old one; a longer answer is cut there and goes on with the new version. Until then, new messages to other OpenCode chats wait.
 
 `ck harness remove opencode` or `ck harness remove pi` removes CortexKit's parts. Your own program stays, and CortexKit stops using it until you need it again.
 
@@ -142,7 +142,7 @@ Whether a side question about an OpenCode chat may look things up with tools tha
 
 ### `/opencode2/worker_server`
 
-Whether the helpers that work for a Fonso run apart from your main chats, in an OpenCode of their own. Chats that exist already stay where they are. Default: on.
+Whether the helpers that work for a Fonso run apart from your main chats, in an OpenCode of their own. With many helpers at work, your main chats stay faster, but the second OpenCode needs memory of its own. Chats that exist already stay where they are. Default: off.
 
 ### `/opencode2/drain_max_minutes`
 
@@ -246,13 +246,13 @@ It checks CortexKit and says what is wrong and what to do. It also works while C
 
 **A chat asks you to sign in.** The account's sign-in has ended. Sign in again in the Alfonso app, then send the message again. If you use a key instead of a sign-in, the provider or your company's gateway doesn't accept it any more: save a new one in the Alfonso app.
 
-**An answer stopped when CortexKit restarted.** The chat waits, then goes on by itself. If it was just using a tool, or if the wait lasts longer than an hour, the answer ends instead. Send your message again.
+**An answer stopped when CortexKit restarted.** The chat waits, then goes on by itself. If it was just using a tool, or if the wait lasts longer than two weeks, the answer ends instead. Send your message again.
 
 **Installing a program doesn't work.** The command says why. For a failed download, check the internet connection and run it again. For a full disk, free some space first.
 
 **Claude Code, OpenCode or Antigravity is refused on a computer that a company manages.** The company's own rules for these programs can prevent what CortexKit needs, or send your chats to the company's own address or proxy instead of the account you chose. `ck doctor` says so, and whoever manages the computer can change it. If your company only watches how Claude Code is used, your chats work, and the company can see them as well.
 
-**A Fonso can't move to another computer because of its program.** Both computers need the same version of the program that the Fonso works in. Your own copy may have updated itself on one of them. Update it on the other, then move the Fonso again.
+**A Fonso can't move to another computer because of its program.** For OpenCode, both computers need the same version. For Pi, Claude Code and Antigravity, the new computer needs the same version or a newer one. Your own copy may have updated itself on one of them. Update it on the other, then move the Fonso again.
 
 **A Pi chat is refused because too many are running.** Wait until one has finished, or raise "Concurrent Pi sessions" in Settings.
 
@@ -267,7 +267,7 @@ CortexKit decides what each session sees (its system text, tools, model and cont
 - Agent Coordination sends each session its plan and turns. Context and Memory Manager decides what to summarize or drop as a conversation grows. AI Model Routing chooses the account for each run; when it doesn't answer, the module never picks an account itself.
 - The plan's tools run through the providers that serve them, and write tools are never available to a side question.
 - A side question is answered against the request the agent had sent when the question was prepared, so that the provider can serve it from its prompt cache. That request is saved on disk, in the OpenCode 2 server's state folder or beside a Pi or Claude Code session's files. Treat those files like the conversation itself.
-- A run whose model step is cut by a restart keeps its identity, waits with reason `restart`, and continues from the stored history without the half-written reply. If the host had already finished the turn, the run ends from that history. It ends `interrupted` when a tool call was in flight, when the same step was cut three times (`restart_loop`), or after an hour (`restart_expired`).
+- A run whose model step is cut by a restart keeps its identity, waits with reason `restart`, and continues from the stored history without the half-written reply. If the host had already finished the turn, the run ends from that history. It ends `interrupted` when a tool call was in flight, when the same step was cut three times (`restart_loop`), or when it couldn't go on within 14 days (`restart_expired`; an hour in a session that isn't a person's chat).
 
 ### Where the programs come from
 
@@ -286,7 +286,7 @@ Pi is looked for in the same way, in these folders after `PATH`: `~/.local/bin`,
 
 ### OpenCode 2
 
-Sessions share one server, except that new worker sessions get a server of their own (`opencode2.worker_server`), which starts when needed and stops after two idle minutes. A session stays on the server it started on. Each server runs with a private home, configuration, data and temporary folder, with project configuration and external skills switched off. A model chosen in OpenCode's own interface is honoured.
+Sessions share one server. With `opencode2.worker_server`, new worker sessions get a server of their own, which starts when needed and stops after two idle minutes. A session stays on the server it started on. Each server runs with a private home, configuration, data and temporary folder, with project configuration and external skills switched off. A model chosen in OpenCode's own interface is honoured.
 
 Both servers keep attachments inline and disable OpenCode 2.6's built-in Claude context cap, so the model catalog decides. Thalamus does not select OpenCode's `persistent` model variant. OpenAI Responses images add `detail: "auto"` on the supported 2.6 releases; that does not apply to Chat Completions. In 2.6.4, Chat Completions can place a filename before media from a tool result.
 

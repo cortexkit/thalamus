@@ -3459,6 +3459,9 @@ async fn a_spend_paused_run_does_not_take_the_gateways_refusal_as_its_error() {
             .unwrap();
         assert_eq!(run.is_spend_paused(), paused);
         assert_eq!(run.error.is_none(), paused, "{:?}", run.error);
+        // Nor is its prompt cache kept warm: that costs, too.
+        let stopped = rig.runner.stopped_at_spending_limit(&rig.reference());
+        assert_eq!(stopped, paused);
     }
 }
 

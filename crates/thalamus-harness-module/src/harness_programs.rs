@@ -17,8 +17,10 @@ use tokio::{
 };
 
 use crate::{
-    harness_discovery::{DiscoverableHarness, FailureKind, Selection, SelectionMode, Source},
-    harness_install::{InstallStore, SignInPlugin, VersionPin},
+    harness_discovery::{
+        DiscoverableHarness, FailureKind, Selection, SelectionMode, Source, Unusable,
+    },
+    harness_install::{FailureCause, InstallStore, SignInPlugin, VersionPin},
     harness_ops::StatusReader,
     harness_versions::Harness,
     opencode2::installed::own::{Own, Taken},
@@ -56,15 +58,17 @@ pub(crate) enum NotStarted {
     /// Nothing changes by trying again: the person has to install or update.
     Missing(NoProgram),
     /// The copy didn't answer this time, which a busy computer can cause.
-    Unanswered(String),
+    Unanswered(Unusable),
 }
 
 impl NotStarted {
     pub(crate) fn reason(self) -> String {
         match self {
             Self::Missing(NoProgram::NotInstalled) => "it isn't installed".into(),
-            Self::Missing(NoProgram::Broken(why) | NoProgram::Outdated(why))
-            | Self::Unanswered(why) => why,
+            Self::Missing(
+                NoProgram::Broken(why) | NoProgram::Outdated(why) | NoProgram::NoAnswer(why),
+            ) => why,
+            Self::Unanswered(why) => why.reason,
         }
     }
 }
@@ -76,8 +80,15 @@ fn found(result: &Result<Program, NotStarted>) -> Found {
     match result {
         Ok(program) => Ok(program.version.clone()),
         Err(NotStarted::Missing(missing)) => Err(missing.clone()),
-        Err(NotStarted::Unanswered(why)) => Err(NoProgram::Broken(why.clone())),
+        Err(NotStarted::Unanswered(why)) => Err(match why.cause {
+            FailureCause::NoAnswer => NoProgram::NoAnswer(why.reason.clone()),
+            _ => NoProgram::Broken(why.reason.clone()),
+        }),
     }
+}
+
+fn no_answer(found: &Found) -> bool {
+    matches!(found, Err(NoProgram::NoAnswer(_)))
 }
 
 /// The module's one answer to which program runs. It shares the install store, the version
@@ -218,7 +229,7 @@ impl Programs {
                             NoProgram::Broken(reason)
                         })
                     }
-                    FailureKind::Failed(why) => NotStarted::Unanswered(why.reason),
+                    FailureKind::Failed(why) => NotStarted::Unanswered(why),
                 }),
             })
             .await;
@@ -250,9 +261,17 @@ impl Programs {
         result
     }
 
+    /// What the follower last published.
+    pub(crate) fn last(&self, harness: DiscoverableHarness) -> Option<Found> {
+        self.watched(harness).found.borrow().clone()
+    }
+
     /// Have the follower look when an answer differs from what it last published. Only the
     /// follower publishes, so an answer that took long can't replace a newer one.
     fn noticed(&self, harness: DiscoverableHarness, found: &Found) {
+        if no_answer(found) {
+            return;
+        }
         let watched = self.watched(harness);
         let same = watched.found.borrow().as_ref() == Some(found);
         if !same {
@@ -315,7 +334,8 @@ impl Programs {
                 }
                 let found = found(&result);
                 watched.found.send_if_modified(|last| {
-                    let changed = last.as_ref() != Some(&found);
+                    // A program that was too slow to answer is still the one found before.
+                    let changed = !no_answer(&found) && last.as_ref() != Some(&found);
                     if changed {
                         tracing::info!(target: "lifecycle", harness = Harness::from(harness).as_str(),
                             version = found.as_ref().ok(), missing = found.as_ref().err().map(NoProgram::code),

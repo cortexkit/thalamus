@@ -739,7 +739,7 @@ impl Endpoint {
                     );
                 }
             }
-            // Not a session the module hosts: the plugin leaves it alone.
+            // Not a session the module hosts: the plugin refuses its request.
             return (StatusCode::OK, json!({"managed": false}));
         };
         if self.runner.pending_native_stop(&reference).unwrap_or(true) {

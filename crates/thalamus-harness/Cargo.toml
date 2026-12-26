@@ -12,7 +12,6 @@ test-support = ["thalamus-host-supervisor/test-support"]
 [dependencies]
 thalamus-host-supervisor = { path = "../thalamus-host-supervisor" }
 thalamus-high-water = { path = "../thalamus-high-water" }
-libc = "0.2"
 rusqlite = { workspace = true }
 cortexkit-store = { workspace = true }
 cortexkit-role-llm-runner = { workspace = true }
@@ -20,6 +19,9 @@ serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = { workspace = true }
 tokio = { workspace = true, features = ["process"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [

@@ -542,6 +542,41 @@ async fn real_claude_code_waits_out_a_held_call_and_reads_its_whole_result() {
     );
 }
 
+/// The longest call that Claude Code allows is the one its environment names, so the module's own
+/// limit there counts. Held here for longer than a short limit, the call ends at it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; stand-in model, no quota"]
+async fn real_claude_code_ends_a_held_call_at_the_time_its_environment_names() {
+    let session = uuid::Uuid::new_v4().to_string();
+    let lane = Arc::new(Held {
+        hold: Duration::from_secs(60),
+        text: "HELD_RESULT".into(),
+        description: "Ask a person and wait for the answer.".into(),
+        started: Mutex::default(),
+        stopped: AtomicU64::new(0),
+    });
+    let served = serve().await;
+    set_keepalive_for_test(Duration::from_secs(1));
+    let token = served.server.admit(&session, lane.clone());
+    let name = claude_name("wait_for_person");
+    let run = Run::start(json!({"thalamus-held": [
+        {"tools": [{"name": name, "input": {"question": "May I?"}}]},
+        {"text": "Nobody answered."},
+    ]}));
+    run.claude(
+        &session,
+        "[[script:thalamus-held]] ask the person",
+        &config_for(&served.listener.url, &token),
+        std::slice::from_ref(&name),
+        &[("MCP_TOOL_TIMEOUT", "8000")],
+    )
+    .await;
+    assert_eq!(lane.stopped.load(Ordering::SeqCst), 1);
+    let mut after = Vec::new();
+    texts(&run.requests()[1]["messages"], &mut after);
+    assert!(!after.iter().any(|seen| seen.contains("HELD_RESULT")));
+}
+
 fn claude_name(name: &str) -> String {
     crate::claude_code::tool_names::claude_name(name)
 }

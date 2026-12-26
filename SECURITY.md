@@ -88,7 +88,8 @@ below can tell its own caller from any other local process:
 
 Every endpoint binds `127.0.0.1` on a port the system picks. Loopback is not caller
 authentication, since any local process can connect, so each endpoint requires a token
-of its own:
+of its own. The one exception is the holder's list of models (`/models/api.json`), which
+holds nothing but public facts:
 
 | Endpoint | Caller | Authentication |
 |---|---|---|
