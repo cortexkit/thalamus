@@ -417,6 +417,9 @@ impl Runner {
             }
         };
         let forward = matches!(span, Span::Forward { .. });
+        if request.form() == HistoryForm::Display && to == end {
+            self.await_fresh_output_refs(reference).await;
+        }
         let identity = |entry: &HistoryEntry| -> Result<Anchor, Refusal> {
             let digest = self
                 .store

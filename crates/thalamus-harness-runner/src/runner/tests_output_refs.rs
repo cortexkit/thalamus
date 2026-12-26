@@ -686,6 +686,52 @@ async fn a_sessions_references_are_resolved_by_one_task_at_a_time() {
     }
 }
 
+/// An app reads the chat as soon as a reply has ended, while its references are still being
+/// looked up. The page waits for them, but never for a harness that doesn't answer.
+#[tokio::test]
+async fn a_page_read_right_after_a_reply_carries_its_references() {
+    use crate::runner::compaction::rig::{mid, Shape};
+    use std::sync::atomic::Ordering;
+    let rig = cited_on(Shape::Pi).await;
+    let numbers = rig.numbers();
+    let mut own = numbers.iter().filter(|(_, _, held, _)| *held == mid(1));
+    let number = own.find(|(_, _, _, part)| part == "call_1").unwrap().0;
+    let text = format!("$$tc({number})");
+    let session = rig.runner.session(&rig.key).unwrap().unwrap();
+    let mut app = rig.provider.clone();
+    app.role_versions = None;
+    app.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "prefrontal".into(),
+    });
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    // The look-up asks the harness by message, and the page reads its rows together.
+    *rig.host.message_gate.lock().unwrap() = Some(gate.clone());
+    let newest = async || -> Value {
+        let ask = json!({"limit": 1, "form": "display"});
+        let page = rig.runner.history(&app, &ask).await.unwrap();
+        serde_json::from_str::<Value>(&page).unwrap()["messages"][0].clone()
+    };
+
+    store_reply(&rig, &text);
+    rig.runner.settle_output_refs(&session, &rig.key);
+    let (row, ()) = tokio::join!(newest(), async {
+        while rig.host.messages_in_flight.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        gate.add_permits(1_000);
+    });
+    assert_eq!(row["output_refs"]["count"], 1, "{row}");
+
+    // Now the harness doesn't answer.
+    gate.forget_permits(1_000);
+    store_reply(&rig, &text);
+    rig.runner.settle_output_refs(&session, &rig.key);
+    let row = tokio::time::timeout(std::time::Duration::from_secs(10), newest()).await;
+    let row = row.expect("the page waited for the harness");
+    assert!(row["output_refs"].is_null(), "{row}");
+}
+
 /// Pi and Claude Code keep a result in a later message than its call. A reply names the result by
 /// the number that its own request showed, and gets the text the tool gave. A number of the
 /// person's words, and one that no request showed, name no output. A later request that gives the

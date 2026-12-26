@@ -460,12 +460,19 @@ type Sets = Vec<(Option<String>, wire::Resolution)>;
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MOST: Duration = Duration::from_secs(60);
 
+/// How long a page of a chat waits at most for the references of replies that were stored
+/// just now ([`Runner::await_fresh_output_refs`]).
+const FRESH_WAIT: Duration = Duration::from_millis(500);
+
 /// What one runner does in the background: the sessions whose owed reference work a task is
 /// looking after, and whether the runner has taken up the work an earlier process left owed.
 struct Retries {
     runner: Weak<Runner>,
     resumed: bool,
     sessions: BTreeMap<String, LookedAfter>,
+    /// The sessions whose host has its new replies' references looked up right now
+    /// ([`Runner::record_output_refs`]), with how many such look-ups run.
+    recording: BTreeMap<String, usize>,
 }
 
 /// What a session's task is told while it runs.
@@ -474,8 +481,43 @@ struct LookedAfter {
     /// More work is owed or failed since the task's last try began, so it must not stop
     /// after that try.
     again: bool,
+    /// How often replies were stored that the task was to look at once, and how many of
+    /// those times a try has covered since. Fewer means that a first try is still to end.
+    stored: u64,
+    tried: u64,
     /// Ends the task's wait: a reply just stored doesn't wait for an older one's retry.
     wake: Arc<Notify>,
+}
+
+/// A session's look-up of new replies' references that runs right now ([`Retries::recording`]).
+struct Recording {
+    runner: Weak<Runner>,
+    session_ref: String,
+}
+
+impl Recording {
+    fn begin(runner: &Weak<Runner>, session_ref: &str) -> Self {
+        retries(runner, |retries| {
+            *retries.recording.entry(session_ref.to_owned()).or_default() += 1;
+        });
+        Self {
+            runner: runner.clone(),
+            session_ref: session_ref.to_owned(),
+        }
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        retries(&self.runner, |retries| {
+            if let Some(running) = retries.recording.get_mut(&self.session_ref) {
+                *running -= 1;
+                if *running == 0 {
+                    retries.recording.remove(&self.session_ref);
+                }
+            }
+        });
+    }
 }
 
 /// Every runner's [`Retries`], found by the runner's own reference. A runner that is gone
@@ -492,6 +534,7 @@ fn retries<T>(runner: &Weak<Runner>, f: impl FnOnce(&mut Retries) -> T) -> T {
                 runner: runner.clone(),
                 resumed: false,
                 sessions: BTreeMap::new(),
+                recording: BTreeMap::new(),
             });
             all.len() - 1
         }
@@ -560,6 +603,7 @@ impl Runner {
     /// the work an earlier process left in every other session, including sessions that
     /// take in no new message.
     pub async fn record_output_refs(&self, session_ref: &str, rows: &[Value]) {
+        let _recording = Recording::begin(&self.self_ref, session_ref);
         self.resume_output_refs_once(session_ref);
         match self.resolve_output_refs(session_ref, rows).await {
             Ok(true) => {}
@@ -570,6 +614,26 @@ impl Runner {
                     "output references were not recorded; they are tried again later");
                 self.look_after_output_refs(session_ref, false);
             }
+        }
+    }
+
+    /// Wait until the references of the replies that were stored just now are found, at most
+    /// [`FRESH_WAIT`]. They are looked up right after the reply is stored, and an app reads the
+    /// chat at that moment. Its row would come without its references, and nothing tells the
+    /// app later that they are there. Work that failed before isn't waited for.
+    pub(super) async fn await_fresh_output_refs(&self, session_ref: &str) {
+        let looking = || {
+            retries(&self.self_ref, |retries| {
+                retries.recording.contains_key(session_ref)
+                    || retries
+                        .sessions
+                        .get(session_ref)
+                        .is_some_and(|task| task.tried < task.stored)
+            })
+        };
+        let begun = tokio::time::Instant::now();
+        while looking() && begun.elapsed() < FRESH_WAIT {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 
@@ -624,11 +688,15 @@ impl Runner {
             if let Some(task) = retries.sessions.get_mut(session_ref) {
                 task.again = true;
                 if now {
+                    task.stored += 1;
                     task.wake.notify_one();
                 }
                 return None;
             }
-            let task = LookedAfter::default();
+            let task = LookedAfter {
+                stored: u64::from(now),
+                ..Default::default()
+            };
             let wake = task.wake.clone();
             retries.sessions.insert(session_ref.to_owned(), task);
             Some(wake)
@@ -649,10 +717,12 @@ impl Runner {
                     return;
                 };
                 // The try reads what is owed after this, so it covers what was told so far.
-                retries(&runner, |retries| {
-                    if let Some(task) = retries.sessions.get_mut(&session_ref) {
+                let covers = retries(&runner, |retries| {
+                    let task = retries.sessions.get_mut(&session_ref);
+                    task.map_or(0, |task| {
                         task.again = false;
-                    }
+                        task.stored
+                    })
                 });
                 live.resume_output_refs_once(&session_ref);
                 let done = match live.resolve_output_refs(&session_ref, &[]).await {
@@ -664,6 +734,11 @@ impl Runner {
                         false
                     }
                 };
+                retries(&runner, |retries| {
+                    if let Some(task) = retries.sessions.get_mut(&session_ref) {
+                        task.tried = covers;
+                    }
+                });
                 if !done {
                     // Only a wait that ran out makes the next one longer: many replies stored
                     // within a second don't put off the retry by a minute.
