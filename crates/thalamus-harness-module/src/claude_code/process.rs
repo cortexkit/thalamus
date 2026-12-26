@@ -338,7 +338,10 @@ pub fn environment(folder: &Path) -> BTreeMap<String, String> {
     ]);
     // A policy may also name a proxy for the company's network. The module's gateway and MCP
     // server are on this computer, and the gateway uses the proxy itself where one is needed.
-    env.extend(["NO_PROXY", "no_proxy"].map(|name| (name.to_owned(), "127.0.0.1".to_owned())));
+    // Windows takes both spellings for one name, and starts no program that is given it twice.
+    env.insert("NO_PROXY".to_owned(), "127.0.0.1".to_owned());
+    #[cfg(not(windows))]
+    env.insert("no_proxy".to_owned(), "127.0.0.1".to_owned());
     #[cfg(unix)]
     env.extend([
         ("PATH".to_owned(), "/usr/local/bin:/usr/bin:/bin".to_owned()),
@@ -906,9 +909,15 @@ pub(crate) mod tests {
         for (name, value) in [
             ("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1"),
             ("NO_PROXY", "127.0.0.1"),
+            #[cfg(unix)]
             ("no_proxy", "127.0.0.1"),
         ] {
             assert_eq!(env[name], value, "{name}");
+        }
+        #[cfg(windows)]
+        for name in env.keys() {
+            let same = |other: &&String| other.eq_ignore_ascii_case(name);
+            assert_eq!(env.keys().filter(same).count(), 1, "{name}");
         }
         #[cfg(unix)]
         assert!(Path::new(&env["XDG_CONFIG_HOME"]).starts_with("/data/claude-code/sessions/s/home"));
