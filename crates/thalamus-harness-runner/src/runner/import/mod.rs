@@ -13,4 +13,4 @@ pub mod view;
 
 #[cfg(any(test, feature = "test-seams"))]
 pub use marked_message::ordinary_for_test;
-pub use store::{MIGRATIONS, PREPARE_MIGRATIONS};
+pub use store::{DELETION_MIGRATIONS, MIGRATIONS, PREPARE_MIGRATIONS};

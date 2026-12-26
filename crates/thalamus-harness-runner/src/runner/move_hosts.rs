@@ -152,6 +152,21 @@ pub trait MoveHosts: Send + Sync {
     fn hydrate_opencode(&self, message: &str, parts: &[String]) -> Result<String, crate::Error>;
     /// Fetch session info (not its messages), or `None` if the session does not exist.
     async fn opencode_session(&self, native: &str) -> Result<Option<Value>, Refusal>;
+    /// Check whether rows from a previous import could still own its message IDs.
+    async fn import_destination_has_rows(&self, _native: &str) -> Result<bool, Refusal> {
+        Err(Refusal::new(
+            "host_unavailable",
+            "the import destination is unavailable",
+            None,
+        ))
+    }
+    async fn delete_import_destination(&self, _native: &str) -> Result<(), Refusal> {
+        Err(Refusal::new(
+            "host_unavailable",
+            "the import destination is unavailable",
+            None,
+        ))
+    }
     async fn install_opencode(&self, body: File, bytes: u64) -> Result<Value, Refusal>;
     /// Check the installed model entries against the sealed ranges in order. Runs on a
     /// blocking worker; a refusal leaves the prepared claim available to its owner.

@@ -199,6 +199,43 @@ impl MoveHosts for Adapters {
         client.session(native).await.map_err(import_unavailable)
     }
 
+    async fn import_destination_has_rows(&self, native: &str) -> Result<bool, Refusal> {
+        let host = self
+            .opencode2
+            .as_ref()
+            .ok_or_else(|| import_unavailable("OpenCode 2 is not configured"))?;
+        // The server opens and, if necessary, upgrades its store before it can answer.
+        host.client().await.map_err(import_unavailable)?;
+        let database = opencode2::stored_media::database(&host.server_key());
+        let native = native.to_owned();
+        tokio::task::spawn_blocking(move || opencode_import_rows(&database, &native))
+            .await
+            .map_err(import_unavailable)?
+            .map_err(import_unavailable)
+    }
+
+    async fn delete_import_destination(&self, native: &str) -> Result<(), Refusal> {
+        let host = self
+            .opencode2
+            .as_ref()
+            .ok_or_else(|| import_unavailable("OpenCode 2 is not configured"))?;
+        let client = host.client().await.map_err(import_unavailable)?;
+        if client
+            .session(native)
+            .await
+            .map_err(import_unavailable)?
+            .is_some()
+        {
+            client.remove(native).await.map_err(import_unavailable)?;
+        }
+        if self.import_destination_has_rows(native).await? {
+            return Err(import_unavailable(
+                "the imported OpenCode 2 session still has stored rows",
+            ));
+        }
+        Ok(())
+    }
+
     async fn install_opencode(&self, body: File, bytes: u64) -> Result<Value, Refusal> {
         if !self.has_opencode2() {
             return Err(import_unavailable("OpenCode 2 is not configured"));
@@ -382,6 +419,40 @@ fn unavailable(error: impl std::fmt::Display) -> Refusal {
 
 fn import_unavailable(error: impl std::fmt::Display) -> Refusal {
     Refusal::new("host_unavailable", &error.to_string(), None)
+}
+
+fn opencode_import_rows(database: &Path, native: &str) -> crate::host_db::Result<bool> {
+    crate::host_db::open_readonly(database)?.read(|conn| {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_v2 WHERE id=?1
+                           UNION ALL SELECT 1 FROM session_message WHERE session_id=?1
+                           UNION ALL SELECT 1 FROM session_part WHERE session_id=?1)",
+            [native],
+            |row| row.get(0),
+        )?)
+    })
+}
+
+#[test]
+fn opencode_import_rows_find_orphaned_messages_and_parts() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("opencode.db");
+    let writer = rusqlite::Connection::open(&database).unwrap();
+    writer
+        .execute_batch("CREATE TABLE session_v2(id TEXT PRIMARY KEY);")
+        .unwrap();
+    writer
+        .execute_batch(opencode2::stored_media::TEST_SCHEMA)
+        .unwrap();
+    writer.execute_batch(
+        "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+             VALUES ('msg_stays','ses_message','user',1,1,1,'{}');
+         INSERT INTO session_part (message_id, session_id, ordinal, type, time_created, time_updated, data)
+             VALUES ('msg_child','ses_part',0,'text',1,1,'{}');",
+    ).unwrap();
+    assert!(opencode_import_rows(&database, "ses_message").unwrap());
+    assert!(opencode_import_rows(&database, "ses_part").unwrap());
+    assert!(!opencode_import_rows(&database, "ses_empty").unwrap());
 }
 
 fn matches_imported_messages(

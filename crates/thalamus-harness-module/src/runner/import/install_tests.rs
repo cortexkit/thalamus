@@ -69,8 +69,11 @@ mod prepare_tests;
 
 type SessionLookupPause = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
+#[derive(Clone, Default)]
+pub(crate) struct Hosts(Arc<HostState>);
+
 #[derive(Default)]
-pub(crate) struct Hosts {
+pub(crate) struct HostState {
     posted: Mutex<Vec<String>>,
     destination: Mutex<Option<Value>>,
     destination_mids: Mutex<Vec<String>>,
@@ -82,13 +85,21 @@ pub(crate) struct Hosts {
     pub(crate) converter: Arc<prepare_opencode1_tests::Converter>,
 }
 
+impl std::ops::Deref for Hosts {
+    type Target = HostState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 impl Hosts {
     #[cfg(feature = "test-support")]
     pub(crate) fn converting(converter: Arc<prepare_opencode1_tests::Converter>) -> Self {
-        Self {
+        Self(Arc::new(HostState {
             converter,
-            ..Self::default()
-        }
+            ..HostState::default()
+        }))
     }
 }
 
@@ -108,6 +119,25 @@ impl MoveHosts for Hosts {
             resume.await.unwrap();
         }
         Ok(self.destination.lock().unwrap().clone())
+    }
+    async fn import_destination_has_rows(&self, native: &str) -> Result<bool, Refusal> {
+        Ok(self
+            .destination
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|info| info["id"] == native))
+    }
+    async fn delete_import_destination(&self, native: &str) -> Result<(), Refusal> {
+        let mut destination = self.destination.lock().unwrap();
+        if destination
+            .as_ref()
+            .is_some_and(|info| info["id"] == native)
+        {
+            *destination = None;
+            self.destination_mids.lock().unwrap().clear();
+        }
+        Ok(())
     }
     async fn install_opencode(&self, mut body: File, bytes: u64) -> Result<Value, Refusal> {
         let mut json = String::new();
@@ -280,8 +310,24 @@ impl Rig {
         self.f.runner.set_harness_move_root(self.root().to_owned());
     }
 
+    fn restart_with_import_hosts(&mut self) {
+        self.f
+            .restart_with_move_hosts(Box::new((*self.hosts).clone()));
+        self.f.runner.set_harness_move_root(self.root().to_owned());
+    }
+
     fn dest(&self, request: &Install) -> Destination {
-        Destination::new(self.root(), request, &request_digest(request).unwrap())
+        let source = serde_json::to_value(&request.source).unwrap();
+        let count = self.f.store.with_read(|conn| conn.query_row(
+            "SELECT COALESCE((SELECT deletions FROM thalamus_import_deletion WHERE harness=?1 AND session=?2),0)",
+            (source["harness"].as_str().unwrap(), &request.source.session), |row| row.get::<_, i64>(0),
+        )).unwrap();
+        Destination::new(
+            self.root(),
+            request,
+            &request_digest(request).unwrap(),
+            count.try_into().unwrap(),
+        )
     }
 
     pub(crate) async fn serve(&self, request: Install) -> Reply {
@@ -316,6 +362,7 @@ impl Rig {
     }
 
     async fn stop_before_post(&self, call: Install) {
+        let posts = self.hosts.posted.lock().unwrap().len();
         let _admission = self.f.runner.send_gate(&self.dest(&call).reference).await;
         // An install reaches the admission gate after sealing or taking the snapshot,
         // but before sending the POST. Drop its future there to model an interrupted install.
@@ -344,7 +391,7 @@ impl Rig {
             result = self.serve(call) => panic!("install returned before the gate: {result:?}"),
             result = tokio::time::timeout(Duration::from_secs(5), claimed) => result.unwrap(),
         }
-        assert!(self.hosts.posted.lock().unwrap().is_empty());
+        assert_eq!(self.hosts.posted.lock().unwrap().len(), posts);
     }
 
     fn prepare(
@@ -479,35 +526,17 @@ impl Rig {
         reply: &Value,
         key: &str,
     ) -> (crate::runner::Binding, Value) {
-        use cortexkit_role_compaction::view::View;
-
         let dest = self.dest(request);
         self.f.host.compaction.store(true, Ordering::SeqCst);
         *self.f.host.limits.lock().unwrap() = Some((100_000, Some(10_000)));
-        let mut binding = owner();
-        binding.identity.harness = dest.harness.into();
-        binding.identity.session = dest.route;
-        binding.stamp.as_mut().unwrap().kind = subc_protocol::scope::ScopeKind::Head;
-        binding.set_folder(if dest.harness == "pi" {
-            "/work"
-        } else {
-            "/fixture/open-code"
-        });
+        let binding = self.imported_binding(reply);
         let (model, provider) = if dest.harness == "pi" {
             ("claude-sonnet-5", "anthropic")
         } else {
             ("gpt-5.4", "openai")
         };
 
-        let action = json!({"method":"import.install_view", "params":{
-            "request_key":key, "session_id_new":binding.identity.session,
-            "view":View::seal(1, Vec::new()), "tag_checkpoint":reply["installed"]["tag_highest"],
-        }});
-        let action =
-            crate::runner::import::app::decode(&serde_json::to_vec(&action).unwrap()).unwrap();
-        crate::runner::import::app::serve(&self.f.runner, action, false)
-            .await
-            .unwrap();
+        self.install_empty_view(&binding, reply, key).await;
         let mut plan = crate::runner::tests::worker_plan();
         plan["compaction_item"] = json!({"provider":"magic-context","preset":"head"});
         self.f
@@ -523,14 +552,44 @@ impl Rig {
         (binding, plan)
     }
 
+    async fn install_empty_view(&self, binding: &crate::runner::Binding, reply: &Value, key: &str) {
+        use cortexkit_role_compaction::view::View;
+
+        let action = json!({"method":"import.install_view", "params":{
+            "request_key":key, "session_id_new":binding.identity.session,
+            "view":View::seal(1, Vec::new()), "tag_checkpoint":reply["installed"]["tag_highest"],
+        }});
+        let action =
+            crate::runner::import::app::decode(&serde_json::to_vec(&action).unwrap()).unwrap();
+        crate::runner::import::app::serve(&self.f.runner, action, false)
+            .await
+            .unwrap();
+    }
+
+    fn imported_binding(&self, reply: &Value) -> crate::runner::Binding {
+        let mut binding = owner();
+        let installed = &reply["installed"];
+        binding.identity.harness = installed["harness"].as_str().unwrap().into();
+        binding.identity.session = installed["session_id_new"].as_str().unwrap().into();
+        binding.stamp.as_mut().unwrap().kind = subc_protocol::scope::ScopeKind::Head;
+        let folder: String = self
+            .f
+            .store
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT folder FROM thalamus_import_installed WHERE session_ref_new=?1",
+                    [installed["session_ref_new"].as_str().unwrap()],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        binding.set_folder(&folder);
+        binding
+    }
+
     /// Adopt the started chat and let its owner delete it. The stand-in host leaves Pi's
     /// journal, which a real one deletes.
-    async fn delete_imported(
-        &self,
-        request: &Install,
-        binding: &crate::runner::Binding,
-        plan: Value,
-    ) {
+    async fn delete_imported(&self, binding: &crate::runner::Binding, plan: Value) -> Value {
         self.f
             .call(
                 binding,
@@ -539,18 +598,22 @@ impl Rig {
             )
             .await
             .unwrap();
-        self.f
+        let deleted = self
+            .f
             .call(binding, "session.release", json!({}))
             .await
             .unwrap();
-        let reference = self.dest(request).reference;
+        let reference = binding.session_ref().unwrap();
         let record = self.f.runner.session(&reference).unwrap().unwrap();
         assert!(self
             .f
             .runner
             .cleanup_complete(&reference, &record.lineage)
             .unwrap());
-        fs::remove_file(self.pi_destination(request)).unwrap();
+        if binding.identity.harness == "pi" {
+            fs::remove_file(self.hosts.import_pi_path(self.root(), &reference).unwrap()).unwrap();
+        }
+        deleted
     }
 
     /// How many files below `imports/` hold `text`, and how many records say that a chat is
@@ -582,6 +645,109 @@ impl Rig {
             })
             .unwrap();
         (holding(&self.root().join("imports"), text), records)
+    }
+
+    /// Old native rows can still be present when the runner believes a deletion is complete.
+    async fn assert_opencode_reimport(&mut self, source: &str, first_call: &Install, first: Value) {
+        assert_eq!(first["installed"]["session_id_new"], source);
+        let (binding, plan) = self.start_imported(first_call, &first, "first-view").await;
+        self.delete_imported(&binding, plan).await;
+        assert_eq!(self.left_of_imports("").1, 0);
+        assert!(self.hosts.destination.lock().unwrap().is_some());
+        let prepare_call = || oc_prepare(source, "again");
+        let receipts = self.receipts();
+        let refused = self.serve_prepare(prepare_call(), || {}).await.unwrap_err();
+        assert_eq!(refused.code, "busy");
+        assert_eq!(
+            refused.message,
+            "the deleted chat is still being removed; try again in a few minutes"
+        );
+        assert_eq!(self.receipts(), receipts);
+        assert_eq!(self.hosts.posted.lock().unwrap().len(), 1);
+        self.hosts.destination.lock().unwrap().take();
+        self.hosts.destination_mids.lock().unwrap().clear();
+
+        loop {
+            let reply = self.serve_prepare(prepare_call(), || {}).await.unwrap();
+            if reply["state"] != "running" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let again = || oc_install(source, "again");
+        self.stop_before_post(again()).await;
+        self.restart();
+        let second = self.serve(again()).await.unwrap();
+        assert_ne!(
+            second["installed"]["session_ref_new"],
+            first["installed"]["session_ref_new"]
+        );
+        assert_eq!(second["installed"]["native_session"], source);
+        assert_eq!(
+            second["installed"]["tag_highest"],
+            first["installed"]["tag_highest"]
+        );
+        assert_eq!(
+            second["installed"]["list"]["sha256"],
+            first["installed"]["list"]["sha256"]
+        );
+        assert_eq!(self.serve(again()).await.unwrap(), second);
+        self.restart();
+        assert_eq!(self.serve(again()).await.unwrap(), second);
+
+        let (first_body, second_body): (Value, Value) = {
+            let posts = self.hosts.posted.lock().unwrap();
+            assert_eq!(posts.len(), 2);
+            (
+                serde_json::from_str(&posts[0]).unwrap(),
+                serde_json::from_str(&posts[1]).unwrap(),
+            )
+        };
+        assert_eq!(first_body["info"]["id"], source);
+        assert_eq!(
+            second_body["info"]["id"],
+            second["installed"]["session_id_new"]
+        );
+        assert_eq!(first_body["messages"], second_body["messages"]);
+
+        self.restart_with_import_hosts();
+        let second_binding = self.imported_binding(&second);
+        assert_eq!(
+            self.f
+                .call(&second_binding, "session.release", json!({}))
+                .await
+                .unwrap(),
+            json!({"state":"released"})
+        );
+        assert!(self.hosts.destination.lock().unwrap().is_none());
+        // A restored OpenCode store may contain the first copy, not the most recent one.
+        *self.hosts.destination.lock().unwrap() = Some(first_body["info"].clone());
+        let refused = self
+            .serve_prepare(oc_prepare(source, "third"), || {})
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "busy");
+        self.hosts.destination.lock().unwrap().take();
+        let third = loop {
+            let reply = self
+                .serve_prepare(oc_prepare(source, "third"), || {})
+                .await
+                .unwrap();
+            if reply["state"] != "running" {
+                break self.serve(oc_install(source, "third")).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        for earlier in [&first, &second] {
+            assert_ne!(
+                third["installed"]["session_ref_new"],
+                earlier["installed"]["session_ref_new"]
+            );
+            assert_eq!(
+                third["installed"]["list"]["sha256"],
+                earlier["installed"]["list"]["sha256"]
+            );
+        }
     }
 
     async fn assert_served_parts(&self, request: &Install, reply: &Value, rows: Vec<Value>) {
@@ -996,31 +1162,110 @@ fn private_row() -> Value {
 #[tokio::test]
 async fn import_install_pi_takes_a_deleted_chat_again_and_keeps_none_of_its_text() {
     let mut rig = Rig::for_harness("pi");
-    rig.pi_source(&[private_row()]);
+    let journal = rig.pi_source(&[private_row()]);
     let first = request("pi", PI_ID, "install-first");
+    let original_list = rig.dest(&first).list();
     let reply = rig
         .serve(request("pi", PI_ID, "install-first"))
         .await
         .unwrap();
     let (binding, plan) = rig.start_imported(&first, &reply, "view-first").await;
+    let list = fs::read(&original_list).unwrap();
     assert!(rig.left_of_imports(PRIVATE).0 > 0);
 
-    rig.delete_imported(&first, &binding, plan).await;
+    let deleted = rig.delete_imported(&binding, plan).await;
     assert_eq!(rig.left_of_imports(PRIVATE), (0, 0));
+    let old_reference = binding.session_ref().unwrap();
+    // The backup discard still names the deleted route, even after its import is gone.
+    rig.f.store.with_conn_fenced(|tx| tx.execute(
+        "INSERT INTO harness_runner_stream_discard (session_ref, agent_id, active_container, due_at_ms)
+         VALUES (?1, 'old-agent', 'old-backup', 1000000)
+         ON CONFLICT (session_ref) DO UPDATE SET due_at_ms=excluded.due_at_ms",
+        [&old_reference],
+    )).unwrap();
 
     let second = request("pi", PI_ID, "install-second");
     let again = rig
         .serve(request("pi", PI_ID, "install-second"))
         .await
         .unwrap();
-    assert_eq!(
+    assert_ne!(
         again["installed"]["session_ref_new"],
         reply["installed"]["session_ref_new"]
     );
-    rig.start_imported(&second, &again, "view-second").await;
-    let reference = rig.dest(&second).reference;
-    let record = rig.f.runner.session(&reference).unwrap().unwrap();
-    assert!(record.expired_at.is_none());
+    assert_eq!(fs::read(rig.dest(&second).list()).unwrap(), list);
+    let first_bytes = fs::read_to_string(journal).unwrap();
+    let second_bytes = fs::read_to_string(rig.pi_destination(&second)).unwrap();
+    let (header, entries) = second_bytes.split_once('\n').unwrap();
+    let header: Value = serde_json::from_str(header).unwrap();
+    assert_ne!(header["id"], PI_ID);
+    let native = Uuid::parse_str(header["id"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        again["installed"]["session_id_new"],
+        format!("ses_{}", native.simple())
+    );
+    assert_eq!(first_bytes.split_once('\n').unwrap().1, entries);
+    assert_eq!(
+        rig.serve(request("pi", PI_ID, "install-second"))
+            .await
+            .unwrap(),
+        again
+    );
+    rig.restart();
+    assert_eq!(
+        rig.serve(request("pi", PI_ID, "install-second"))
+            .await
+            .unwrap(),
+        again
+    );
+    assert_eq!(rig.serve(first).await.unwrap(), reply);
+
+    let second_binding = rig.imported_binding(&again);
+    assert_eq!(
+        rig.f
+            .call(&second_binding, "session.release", json!({}))
+            .await
+            .unwrap(),
+        json!({"state":"released"})
+    );
+    let third = rig
+        .serve(request("pi", PI_ID, "install-third"))
+        .await
+        .unwrap();
+    for prior in [&reply, &again] {
+        assert_ne!(
+            third["installed"]["session_ref_new"],
+            prior["installed"]["session_ref_new"]
+        );
+    }
+
+    let vectors =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/thalamus-import-again-v1");
+    for (name, body) in [
+        (
+            "first-install.request.json",
+            json!({"method": "import.install", "params": request("pi", PI_ID, "install-first")}),
+        ),
+        ("first-install.reply.json", json!({"result": reply})),
+        (
+            "release.request.json",
+            json!({"method": "session.release", "params": {}}),
+        ),
+        ("release.reply.json", json!({"result": deleted})),
+        (
+            "second-install.request.json",
+            json!({"method": "import.install", "params": second}),
+        ),
+        ("second-install.reply.json", json!({"result": again})),
+    ] {
+        if std::env::var_os("THALAMUS_PRINT_IMPORT_AGAIN_SAMPLES").is_some() {
+            println!("{name} {}", serde_json::to_string(&body).unwrap());
+        } else {
+            let checked: Value =
+                serde_json::from_slice(&fs::read(vectors.join(name)).unwrap()).unwrap();
+            assert_eq!(body, checked, "{name}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -1036,7 +1281,7 @@ async fn import_install_pi_cleans_up_after_a_chat_whose_import_outlived_it() {
     // While the source is in use, the deletion leaves the import alone, so everything of it
     // stays, as after a deletion by a build that knew nothing of the import.
     let gate = Gate::take(&rig.f.runner, "pi", PI_ID).unwrap();
-    rig.delete_imported(&first, &binding, plan).await;
+    rig.delete_imported(&binding, plan).await;
     drop(gate);
     assert!(rig.left_of_imports(PRIVATE).0 > 0);
 
@@ -1046,6 +1291,148 @@ async fn import_install_pi_cleans_up_after_a_chat_whose_import_outlived_it() {
     rig.serve(request("pi", PI_ID, "install-second"))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn import_install_pi_skips_a_deleted_route_from_a_build_that_kept_no_count() {
+    let mut rig = Rig::for_harness("pi");
+    rig.pi_source(&[private_row()]);
+    let first_call = request("pi", PI_ID, "install-first");
+    let first_list = rig.dest(&first_call).list();
+    let first = rig
+        .serve(request("pi", PI_ID, "install-first"))
+        .await
+        .unwrap();
+    let list = fs::read(first_list).unwrap();
+    let (binding, plan) = rig.start_imported(&first_call, &first, "first-view").await;
+    rig.delete_imported(&binding, plan).await;
+    assert_eq!(rig.left_of_imports(PRIVATE), (0, 0));
+    rig.f
+        .store
+        .with_conn_fenced(|tx| tx.execute("DELETE FROM thalamus_import_deletion", []))
+        .unwrap();
+    rig.restart();
+
+    let again_call = request("pi", PI_ID, "install-again");
+    let again = rig
+        .serve(request("pi", PI_ID, "install-again"))
+        .await
+        .unwrap();
+    assert_ne!(
+        again["installed"]["session_ref_new"],
+        first["installed"]["session_ref_new"]
+    );
+    assert_eq!(fs::read(rig.dest(&again_call).list()).unwrap(), list);
+    let journal = fs::read_to_string(rig.pi_destination(&again_call)).unwrap();
+    assert!(journal.lines().skip(1).any(|line| line.contains(PRIVATE)));
+    assert_eq!(rig.serve(first_call).await.unwrap(), first);
+}
+
+#[tokio::test]
+async fn import_release_pending_pi_survives_restart_and_retires_its_old_preparation() {
+    let mut rig = Rig::for_harness("pi");
+    rig.pi_source(&[private_row()]);
+    let source = json!({"harness":"pi","session":PI_ID});
+    let prepare_call = || {
+        serde_json::from_value(json!({
+            "request_key":"old-snapshot","import_id":"test-import","source":source,"tag_floor":41,
+        }))
+        .unwrap()
+    };
+    let prepared = rig.serve_prepare(prepare_call(), || {}).await.unwrap();
+    let id = prepared["prepared"]["prepare_id"].as_str().unwrap();
+    let install = |key| {
+        let mut call = request("pi", PI_ID, key);
+        call.prepare_id = Some(id.to_owned());
+        call
+    };
+    let first = rig.serve(install("first")).await.unwrap();
+    let path = rig.pi_destination(&install("first"));
+    let binding = rig.imported_binding(&first);
+    let mut unscoped = binding.clone();
+    unscoped.stamp.take();
+    assert_eq!(
+        rig.f
+            .call(&unscoped, "session.release", json!({}))
+            .await
+            .unwrap(),
+        json!({"state":"absent"})
+    );
+    assert!(path.exists());
+
+    // Keep an old ready row, as if a store that had sealed it were brought back.
+    rig.f.store.with_conn_fenced(|tx| tx.execute(
+        "UPDATE thalamus_import_preparation SET state='ready', install_key=NULL, released=0, cleaned=0
+         WHERE prepare_id=?1", [id],
+    )).unwrap();
+    // Release must commit its intent even when the source's gate prevents cleanup.
+    let gate = Gate::take(&rig.f.runner, "pi", PI_ID).unwrap();
+    assert_eq!(
+        rig.f
+            .call(&binding, "session.release", json!({}))
+            .await
+            .unwrap(),
+        json!({"state":"released"})
+    );
+    drop(gate);
+    assert!(path.exists());
+    for method in ["harness.host_start", "session.send"] {
+        assert_eq!(
+            rig.f
+                .call(&binding, method, json!({}))
+                .await
+                .unwrap_err()
+                .code,
+            cortexkit_role_llm_runner::errors::EXPIRED,
+        );
+    }
+    let blocked_install = || request("pi", PI_ID, "again");
+    let before = rig.receipts();
+    let refusal = rig.serve(blocked_install()).await.unwrap_err();
+    assert_eq!(refusal.code, "busy");
+    assert_eq!(
+        refusal.message,
+        "the deleted chat is still being removed; try again in a few minutes"
+    );
+    let prepare_again = || {
+        serde_json::from_value(json!({
+            "request_key":"prepare-again","import_id":"test-import","source":source,"tag_floor":41,
+        }))
+        .unwrap()
+    };
+    assert_eq!(
+        rig.serve_prepare(prepare_again(), || {}).await.unwrap_err(),
+        refusal
+    );
+    assert_eq!(rig.receipts(), before);
+
+    rig.restart();
+    rig.f.runner.clean_import_preparations().await;
+    assert!(!path.exists());
+    assert_eq!(
+        rig.f
+            .call(&binding, "session.release", json!({}))
+            .await
+            .unwrap(),
+        json!({"state":"absent"})
+    );
+    assert_eq!(
+        rig.serve(install("stale")).await.unwrap_err().code,
+        "prepare_gone"
+    );
+    let prepared_again = rig.serve_prepare(prepare_again(), || {}).await.unwrap();
+    let mut call = blocked_install();
+    call.prepare_id = Some(
+        prepared_again["prepared"]["prepare_id"]
+            .as_str()
+            .unwrap()
+            .into(),
+    );
+    let again = rig.serve(call).await.unwrap();
+    assert_ne!(
+        again["installed"]["session_id_new"],
+        first["installed"]["session_id_new"]
+    );
 }
 
 #[tokio::test]
@@ -1304,6 +1691,87 @@ fn opencode_source(path: &Path) -> Connection {
     conn.execute_batch("DELETE FROM session_part; DELETE FROM session_message;")
         .unwrap();
     conn
+}
+
+#[tokio::test]
+async fn import_install_opencode_reimports_after_old_native_rows_are_gone() {
+    let mut rig = Rig::new();
+    let conn = opencode_source(&rig.location);
+    add_oc_row(
+        &conn,
+        1,
+        "msg_asked",
+        "user",
+        json!({"time":{"created":100}, "text":"Question"}),
+        false,
+    );
+    add_oc_row(
+        &conn,
+        2,
+        "msg_answer",
+        "assistant",
+        json!({
+            "time":{"created":101,"completed":101}, "finish":"stop",
+            "content":[{"type":"text","text":"Answer"}],
+        }),
+        true,
+    );
+    let first = rig.serve_prepared(OC_ID, "first").await.unwrap();
+    rig.assert_opencode_reimport(OC_ID, &oc_install(OC_ID, "first"), first)
+        .await;
+}
+
+#[tokio::test]
+async fn import_release_wins_over_a_queued_first_start() {
+    let mut rig = Rig::new();
+    rig.restart_with_import_hosts();
+    let conn = opencode_source(&rig.location);
+    add_oc_row(
+        &conn,
+        1,
+        "msg_asked",
+        "user",
+        json!({"time":{"created":100}, "text":"Question"}),
+        false,
+    );
+    let first = rig.serve_prepared(OC_ID, "first").await.unwrap();
+    let binding = rig.imported_binding(&first);
+    rig.install_empty_view(&binding, &first, "first-view").await;
+    let reference = binding.session_ref().unwrap();
+    let gate = rig.f.runner.send_gate(&reference).await;
+    let release = rig.f.call(&binding, "session.release", json!({}));
+    let mut plan = crate::runner::tests::worker_plan();
+    plan["compaction_item"] = json!({"provider":"magic-context","preset":"head"});
+    let start = rig.f.call(
+        &binding,
+        "harness.host_start",
+        json!({
+            "send_id":"first-start", "plan":plan, "model":{"provider":"openai","model":"gpt-5.4"},
+        }),
+    );
+    tokio::pin!(release, start);
+    // Both calls must get as far as the send gate; release queues before host_start.
+    tokio::select! { biased;
+        result = &mut release => panic!("release bypassed its gate: {result:?}"),
+        result = &mut start => panic!("start bypassed its gate: {result:?}"),
+        () = tokio::task::yield_now() => {},
+    }
+    drop(gate);
+    let (release, start) = tokio::join!(release, start);
+    assert_eq!(release.unwrap(), json!({"state":"released"}));
+    assert_eq!(
+        start.unwrap_err().code,
+        cortexkit_role_llm_runner::errors::EXPIRED
+    );
+    assert!(rig.f.runner.session(&reference).unwrap().is_none());
+    assert!(rig.hosts.destination.lock().unwrap().is_none());
+    assert!(rig.f.host.launches.lock().unwrap().is_empty());
+    let second = rig.serve_prepared(OC_ID, "second").await.unwrap();
+    assert_ne!(second["installed"]["session_ref_new"], reference);
+    assert_eq!(
+        second["installed"]["list"]["sha256"],
+        first["installed"]["list"]["sha256"]
+    );
 }
 
 pub(crate) fn add_oc_row(

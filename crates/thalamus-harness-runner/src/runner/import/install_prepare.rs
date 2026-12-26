@@ -240,17 +240,36 @@ pub async fn serve_from(
     if let Some(reply) = running::ask(runner, &request.request_key, &digest).await {
         return reply;
     }
-    let dest = Destination::preparing(root, &request.source, &id);
     let native = &request.source.session;
-    let gate = Gate::take(runner, dest.harness, native)?;
-    if let Err(missing) = runner.check_import_program(dest.harness).await {
+    let harness = request.source.harness.name();
+    let gate = Gate::for_request(runner, &request.source)?;
+    if let Some(reply) = runner
+        .store
+        .read("", |tx| replayed(tx.tx, &request.request_key, &digest))
+        .map_err(internal)?
+    {
+        return reply;
+    }
+    if let Err(missing) = runner.check_import_program(harness).await {
         // A repeat of a request that was answered before the program went gets its answer.
         let answered = runner
             .store
-            .read("", |tx| replayed(tx.tx, &request.request_key, &digest))
+            .read("", |tx| {
+                if let Some(reply) = replayed(tx.tx, &request.request_key, &digest)? {
+                    return Ok(Some(reply));
+                }
+                Ok(store::source_deleted(tx.tx, harness, native)?
+                    .then(|| Err(super::deleted::busy())))
+            })
             .map_err(internal)?;
         return answered.unwrap_or(Err(missing));
     }
+    let dest = Destination::preparing(
+        root,
+        &request.source,
+        &id,
+        super::deletions(runner, &request.source)?,
+    );
     let now = runner.now();
     let begun = runner
         .store
@@ -276,6 +295,9 @@ pub async fn serve_from(
             Err(refusal) => return fail(runner, &request, &dest, &digest, &id, refusal),
         }
     }
+    if let Err(refusal) = preflight(runner, hosts.as_ref(), root, &dest).await {
+        return fail(runner, &request, &dest, &digest, &id, refusal);
+    }
     if let Some(store) = opencode1_store {
         let work = opencode1::Work {
             hosts,
@@ -292,8 +314,7 @@ pub async fn serve_from(
             digest.clone(),
         );
         running::start(runner, &key, &repeat, move |job, stop| async move {
-            let (_gate, outcome) =
-                opencode1::run(this.clone(), gate, work, job, stop, before_check).await?;
+            let (_gate, outcome) = opencode1::run(gate, work, job, stop, before_check).await?;
             match this.upgrade() {
                 Some(runner) => finish(&runner, &request, &dest, &digest, &id, outcome),
                 None => running::stopped(),
@@ -301,9 +322,6 @@ pub async fn serve_from(
         });
         let reply = running::ask(runner, &key, &repeat).await;
         return reply.unwrap_or_else(running::stopped);
-    }
-    if let Err(refusal) = preflight(runner, hosts.as_ref(), root, &dest, native).await {
-        return fail(runner, &request, &dest, &digest, &id, refusal);
     }
     let (stage, root, hosts, native, floor) = (
         dest.clone(),
@@ -397,6 +415,9 @@ fn begin(
         return Ok(Begin::Answer(reply));
     }
     let native = &request.source.session;
+    if store::source_deleted(conn, dest.harness, native)? {
+        return Ok(Begin::Answer(Err(super::deleted::busy())));
+    }
     // A claim of either install flow already owns the source.
     let claim: Option<(String, String)> = conn
         .query_row(
@@ -478,6 +499,17 @@ fn end(conn: &Connection, id: &str, why: &str) -> rusqlite::Result<usize> {
          WHERE prepare_id=?1 AND state IN ('preparing', 'ready')",
         params![id, why],
     )
+}
+
+/// A preparation made before deletion still names the deleted copy's destination.
+/// Keep its receipt and let the usual cleanup remove the unusable staging.
+pub(super) fn invalidate(conn: &Connection, harness: &str, session: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE thalamus_import_preparation SET state='gone', ended='abandoned'
+         WHERE harness=?1 AND session=?2 AND state IN ('preparing', 'ready')",
+        params![harness, session],
+    )?;
+    Ok(())
 }
 
 /// Stop a preparation that didn't seal: remove its staging, then its row. A refusal that

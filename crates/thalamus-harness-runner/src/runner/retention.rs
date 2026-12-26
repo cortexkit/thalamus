@@ -611,6 +611,11 @@ impl Runner {
         let mut guard = Some(self.lock(&session_ref).await);
         let answer = |state| json!(ReleaseReply::new(state));
         let Some(mut session) = self.session(&session_ref)? else {
+            if request.expect.is_none()
+                && self.release_pending_import(binding, &session_ref).await?
+            {
+                return Ok(json!({"state": "released"}));
+            }
             return Ok(answer(ReleaseState::Absent));
         };
         if session.expired_at.is_some() {

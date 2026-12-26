@@ -308,6 +308,19 @@ fn request_of_install(native: &str) -> Install {
 }
 
 #[tokio::test(start_paused = true)]
+async fn import_install_opencode1_reimports_the_same_converted_messages() {
+    let mut rig = Rig::opencode_1();
+    let mut first_call = request_of_install(CHAT);
+    first_call.prepare_id = Some(rig.ready(CHAT).await);
+    let first = rig
+        .serve(serde_json::from_value(serde_json::to_value(&first_call).unwrap()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(rig.brought().len(), 4);
+    rig.assert_opencode_reimport(CHAT, &first_call, first).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_second_conversion_waits_in_line() {
     let rig = Rig::opencode_1();
     rig.hold(true);

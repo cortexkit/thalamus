@@ -338,21 +338,7 @@ impl RunnerAssembly for Runner {
         plans: Option<Arc<dyn Provider>>,
         clock: Clock,
     ) -> Result<Arc<Self>, crate::Error> {
-        let (adapters, move_hosts) = parts(&hosts);
-        let runner = Self::build(
-            store,
-            high_water,
-            ledger,
-            hosts,
-            plans,
-            clock,
-            Default::default(),
-            adapters,
-            move_hosts,
-        )?;
-        // Many of the tests' chats have a made-up folder.
-        runner.look_for_folders(|_| false);
-        Ok(runner)
+        build_test_runner(store, high_water, ledger, hosts, plans, clock, None)
     }
 
     fn with_upgrade(
@@ -376,4 +362,30 @@ impl RunnerAssembly for Runner {
             move_hosts,
         )
     }
+}
+
+pub(crate) fn build_test_runner(
+    store: Arc<SqliteStore>,
+    high_water: Arc<HighWater>,
+    ledger: SharedLedger,
+    hosts: BTreeMap<String, Arc<dyn Host>>,
+    plans: Option<Arc<dyn Provider>>,
+    clock: Clock,
+    move_hosts: Option<Box<dyn MoveHosts>>,
+) -> Result<Arc<Runner>, crate::Error> {
+    let (adapters, standard_moves) = parts(&hosts);
+    let runner = Runner::build(
+        store,
+        high_water,
+        ledger,
+        hosts,
+        plans,
+        clock,
+        Default::default(),
+        adapters,
+        move_hosts.unwrap_or(standard_moves),
+    )?;
+    // Many of the tests' chats have a made-up folder.
+    runner.look_for_folders(|_| false);
+    Ok(runner)
 }

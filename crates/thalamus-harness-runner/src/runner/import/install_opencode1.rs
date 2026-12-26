@@ -6,7 +6,7 @@
 //! is only read. The copy is deleted however the preparation ends.
 
 use super::{
-    blocking, clean, internal, not_found, opencode2::read_error, preflight, running::Job, seal,
+    blocking, clean, internal, not_found, opencode2::read_error, running::Job, seal,
     source_changed, unsupported, Destination, Gate, Prepared,
 };
 use crate::runner::{
@@ -15,14 +15,14 @@ use crate::runner::{
         opencode2,
     },
     move_hosts::{Conversion, MoveHosts, NotConverted, Stop},
-    Refusal, Runner,
+    Refusal,
 };
 use rusqlite::{params_from_iter, types::ToSqlOutput, Connection, ErrorCode, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Weak},
+    sync::Arc,
     time::Duration,
 };
 use tokio::sync::Semaphore;
@@ -73,14 +73,13 @@ type Outcome = Result<(Prepared, Value), Refusal>;
 /// Check the destination, then copy, convert and seal the chat. By the end the program that
 /// was started for it has ended and the copy is deleted, whatever the outcome.
 pub(super) async fn run(
-    runner: Weak<Runner>,
     gate: Gate,
     work: Work,
     job: Arc<Job>,
     stop: Stop,
     before_check: impl FnOnce() + Send + 'static,
 ) -> Result<(Gate, Outcome), Refusal> {
-    let mut outcome = attempt(&runner, &work, &job, &stop, before_check).await;
+    let mut outcome = attempt(&work, &job, &stop, before_check).await;
     if stop.stopped() {
         outcome = Err(cancelled());
     }
@@ -105,19 +104,11 @@ pub(super) async fn run(
 }
 
 async fn attempt(
-    runner: &Weak<Runner>,
     work: &Work,
     job: &Arc<Job>,
     stop: &Stop,
     before_check: impl FnOnce() + Send + 'static,
 ) -> Outcome {
-    if let Some(runner) = runner.upgrade() {
-        tokio::select! {
-            biased;
-            () = stop.wait() => return Err(cancelled()),
-            free = preflight(&runner, work.hosts.as_ref(), &work.root, &work.dest, &work.native) => free?,
-        }
-    }
     let _turn = tokio::select! {
         biased;
         () = stop.wait() => return Err(cancelled()),

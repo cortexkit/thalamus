@@ -108,6 +108,11 @@ versions as JSON, without opening a store.
 | `thalamus_delivery_session_index` | `thalamus-harness-module` | [Delivery lookup by host session for retirement](../crates/thalamus-harness-module/src/runner/store/delivery_session_index.sql). |
 | `thalamus_import` | `thalamus-harness-module` | [Import receipts, claims, installed chats and numbered-part ranges](../crates/thalamus-harness-module/src/runner/import/store.rs) |
 | `thalamus_import_prepare` | `thalamus-harness-runner` | [Import preparations](../crates/thalamus-harness-runner/src/runner/import/prepare.sql): the metadata of each sealed source snapshot (request key and digest, source, floor, state, expiry and checksums), never message bodies. Rows stay as tombstones after a discard or expiry. Local to the store; older builds ignore the namespace. |
+| `thalamus_import_deletion` | `thalamus-harness-runner` | [Import deletions](../crates/thalamus-harness-runner/src/runner/import/deletion.sql): one persistent deletion count per source harness and session, with no text, title or folder. When the installed row goes, the count advances in the same transaction. The count and source determine the next session identity; request retries use that same identity. A separate local marker keeps a never-started release pending through restarts until its native copy and staging files are removed. |
+
+An import also skips and counts a deleted destination that an older build left without a
+count, but only if no live session, import claim or move still holds the route. The
+stored replies to past installs are not used to reconstruct old deletion counts.
 | `thalamus_budget_release` | `thalamus-harness-module` | [Pending budget releases](../crates/thalamus-harness-module/src/runner/store/budget_release.sql). A release commits with a run ending or hold replacement and survives run and session erasure. |
 | `thalamus_held_steps` | `thalamus-harness-module` | [Held model steps](../crates/thalamus-harness-module/src/runner/store/held_steps.sql). A held run's step facts and placement admission commit with the step and are removed by session erasure. Older builds ignore the namespace. |
 | `thalamus_payer_pending_run` | `thalamus-harness-runner` | [Pending payer matches](../crates/thalamus-harness-runner/src/runner/store/payer_pending_run.sql). A reply's run ID is kept until its pending match is removed. Older builds can still open the main store. |
@@ -279,7 +284,9 @@ missing, or whose journal ends before what the store has applied. An unmeasurabl
 rollback binary is an error. For a rollback build known to predate `--migration-chains`,
 `--rollback-predates-chains` lets the check continue with unknown rollback versions if
 the binary cannot report them. It still refuses advancing shared chains and pruned
-runner history. The check opens the store read-only. Exit codes: `0` safe, `1` refused,
+runner history. An unfinished re-import or a pending release of a never-started import
+requires both builds to report `thalamus_import_deletion`. The check opens the store
+read-only. Exit codes: `0` safe, `1` refused,
 `2` could not measure, which must be treated as refused. Its cases are tested by
 `probes/test_rollback_floor_check.py`. The procedure is in
 [deploy and roll back](deploy-and-rollback.md).

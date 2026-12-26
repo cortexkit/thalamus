@@ -12,7 +12,7 @@
 use super::*;
 use crate::management::{OpenModel, SharedLedger};
 use crate::native_tools::Registration;
-use crate::test_assembly::RunnerAssembly;
+use crate::test_assembly::build_test_runner;
 use host::{HostState, Launch, Launched, RunLimitSupport};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1610,6 +1610,7 @@ pub fn fixture_over(
                 .iter()
                 .map(|&name| (name.to_owned(), host.clone() as Arc<dyn host::Host>))
                 .collect(),
+            None,
         ),
         host,
         provider,
@@ -1626,15 +1627,17 @@ fn runner_on(
     provider: &Arc<FakeProvider>,
     clock: &Arc<AtomicU64>,
     hosts: BTreeMap<String, Arc<dyn host::Host>>,
+    move_hosts: Option<Box<dyn super::move_hosts::MoveHosts>>,
 ) -> Arc<Runner> {
     let tick = clock.clone();
-    let runner = Runner::with_hosts_and_clock(
+    let runner = build_test_runner(
         store.clone(),
         crate::high_water::test_handle(store),
         ledger.clone(),
         hosts,
         Some(Arc::new(ProviderHandle(provider.clone()))),
         Arc::new(move || tick.load(Ordering::SeqCst)),
+        move_hosts,
     )
     .unwrap();
     // Production always attaches compaction state (`wire::start_compaction`), which is
@@ -1657,6 +1660,19 @@ impl Fixture {
     }
     /// A restart after which only `hosts` are switched on.
     pub fn restart_with(&mut self, hosts: BTreeMap<String, Arc<dyn super::host::Host>>) {
+        self.restart_with_adapters(hosts, None);
+    }
+
+    /// Use the same move-host stand-in for installing imports and removing their native copies.
+    pub fn restart_with_move_hosts(&mut self, move_hosts: Box<dyn super::move_hosts::MoveHosts>) {
+        self.restart_with_adapters(self.runner.hosts.clone(), Some(move_hosts));
+    }
+
+    fn restart_with_adapters(
+        &mut self,
+        hosts: BTreeMap<String, Arc<dyn super::host::Host>>,
+        move_hosts: Option<Box<dyn super::move_hosts::MoveHosts>>,
+    ) {
         self.runner = runner_on(
             &self.store,
             &self.ledger,
@@ -1664,6 +1680,7 @@ impl Fixture {
             &self.provider,
             &self.clock,
             hosts,
+            move_hosts,
         );
     }
     pub async fn call(

@@ -253,6 +253,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::import::tests_real::opencode2::real_opencode2_imports_stock_parts_and_applies_views",
     "thalamus-harness-module runner::import::tests_real::opencode2::real_opencode2_imports_inline_parts_unchanged",
     "thalamus-harness-module runner::import::tests_real::opencode2::real_opencode2_260_import_replays_signed_thinking_and_names_blob_refusal",
+    "thalamus-harness-module runner::import::tests_real::opencode2::real_opencode2_reimports_a_deleted_chat_under_a_new_session_id",
     "thalamus-harness-module runner::import::tests_real::opencode2::both_programs::real_opencode2_imports_chats_that_went_on_in_open_code_1",
     "thalamus-harness-module runner::import::tests_real::opencode2::converted::real_opencode2_imports_converted_open_code_1",
     "thalamus-harness-module runner::import::tests_real::opencode2::from_opencode1::real_opencode2_imports_open_code_1_directly",

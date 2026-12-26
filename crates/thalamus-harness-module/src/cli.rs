@@ -1029,6 +1029,7 @@ mod tests {
                     ("thalamus_ride_refs", 1_u32),
                     ("thalamus_import", 1_u32),
                     ("thalamus_import_prepare", 1_u32),
+                    ("thalamus_import_deletion", 1_u32),
                 ]
                 .into_iter()
                 .map(|(name, version)| (name.to_owned(), serde_json::Value::from(version)))

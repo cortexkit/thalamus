@@ -34,12 +34,36 @@ impl Runner {
         &self,
         reference: &str,
     ) -> Result<Option<Installed>, Refusal> {
-        if !self.store.has_import(reference) {
-            return Ok(None);
-        }
-        Ok(self
-            .store
-            .read(reference, |tx| unadopted(tx.tx, reference))?)
+        let installed = self.store.has_import(reference);
+        self.store
+            .read(reference, |tx| {
+                if installed {
+                    let released_at = tx.tx.query_row(
+                        "SELECT released_at_ms FROM thalamus_import_pending_release WHERE session_ref_new=?1",
+                        [reference], |row| read_u64(row, 0),
+                    ).optional()?;
+                    if let Some(at) = released_at {
+                        return Ok(Err(Refusal::expired(at)));
+                    }
+                    if let Some(imported) = unadopted(tx.tx, reference)? {
+                        return Ok(Ok(Some(imported)));
+                    }
+                }
+                // A start may have waited for the release to erase the import. The
+                // retired-route record still rejects it, even with no session row.
+                let retired: bool = tx.tx.prepare_cached(
+                    "SELECT EXISTS (SELECT 1 FROM runner_retention WHERE session=?1 AND retired=1)
+                     AND NOT EXISTS (SELECT 1 FROM harness_runner_session WHERE session_ref=?1)",
+                )?.query_row(
+                    [reference],
+                    |row| row.get(0),
+                )?;
+                Ok(if retired {
+                    Err(Refusal::new(cortexkit_role_llm_runner::errors::EXPIRED, "the session was released", None))
+                } else {
+                    Ok(None)
+                })
+            })?
     }
 
     pub(in crate::runner) fn import_launch_paths(
@@ -189,12 +213,7 @@ impl Installed {
         binding: &Binding,
         head: bool,
     ) -> Result<NativeSessionId, Refusal> {
-        if !head
-            || !self.pending
-            || !self.has_view
-            || !is_prefrontal(binding)
-            || !matches_head(binding)
-        {
+        if !head || !self.pending || !self.has_view || !pending_import_owner(binding) {
             return Err(session_moving());
         }
         Ok(NativeSessionId(self.native.clone()))
@@ -308,6 +327,10 @@ fn is_prefrontal(binding: &Binding) -> bool {
     binding
         .attested()
         .is_some_and(crate::module_identity::is_prefrontal)
+}
+
+pub(super) fn pending_import_owner(binding: &Binding) -> bool {
+    is_prefrontal(binding) && matches_head(binding)
 }
 
 pub(in crate::runner) fn session_moving() -> Refusal {

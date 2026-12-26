@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::{
     fs::{self, File},
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
 };
 
@@ -54,6 +54,7 @@ pub(super) fn snapshot(
     hosts: &dyn MoveHosts,
     location: &Path,
     native: &str,
+    destination: &str,
     image: &Path,
 ) -> Result<Snapshot, Refusal> {
     let folders = fs::read_dir(location).map_err(|error| match error.kind() {
@@ -77,7 +78,7 @@ pub(super) fn snapshot(
         .map_err(internal)?;
     copy_snapshot(&mut source, &mut output, stamp.size)?;
     output.sync_all().map_err(internal)?;
-    let Some(header) = hosts
+    let Some(mut header) = hosts
         .pi_header(image)
         .map_err(host_unavailable)?
         .filter(|header| header["id"] == native)
@@ -102,6 +103,12 @@ pub(super) fn snapshot(
             io::ErrorKind::InvalidData => unreadable(Some(error.to_string())),
             _ => host_unavailable(error),
         })?;
+    if destination != native {
+        // A Pi journal's session ID is in its header. The rest of the journal, including
+        // entry IDs and links between entries, belongs to the source history unchanged.
+        header["id"] = serde_json::json!(destination);
+        rewrite_header(image, output, &header).map_err(internal)?;
+    }
     let check = move || -> Result<_, Refusal> {
         let current = File::open(&path)
             .and_then(|current| Stamp::read(&current))
@@ -123,6 +130,21 @@ pub(super) fn snapshot(
         check: Box::new(check),
         opencode_marker: None,
     })
+}
+
+fn rewrite_header(image: &Path, mut old: File, header: &Value) -> io::Result<()> {
+    old.rewind()?;
+    let mut old = BufReader::new(old);
+    old.skip_until(b'\n')?;
+    let next = image.with_extension("journal");
+    let mut out = BufWriter::new(File::create_new(&next)?);
+    serde_json::to_writer(&mut out, header)?;
+    out.write_all(b"\n")?;
+    io::copy(&mut old, &mut out)?;
+    out.flush()?;
+    out.get_ref().sync_all()?;
+    drop((old, out));
+    fs::rename(next, image)
 }
 
 #[derive(Serialize)]

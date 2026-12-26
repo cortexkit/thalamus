@@ -482,6 +482,10 @@ the session-reference backfill at its own cursor. A store upgrading from before 
 `thalamus_agent_data` migration namespace, which tracks the store schema for move
 state, applies its existing version 1. The move-enabled build does not revise that chain.
 
+Before reverting to a build without `thalamus_import_deletion`, leave the current module
+running until re-imports and releases of never-started imports finish, then retry the
+check. Completed imports do not prevent rollback.
+
 A same-computer harness switch is a separate cut, created by `harness_move.translate`,
 not an `agent-data/v1` computer move. Abort an unconsumed translation with
 `harness_move.abort`; do not prepare or abort it through `agent-data`. Scoped

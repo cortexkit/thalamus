@@ -153,10 +153,13 @@ impl Page {
     ) -> rusqlite::Result<()> {
         use rusqlite::OptionalExtension;
 
-        let mut query = conn.prepare_cached(
-            "SELECT session_ref_new, installed_at_ms FROM thalamus_import_installed
-             WHERE harness = ?1 AND session = ?2",
-        )?;
+        let mut query = conn.prepare_cached(&format!(
+            "SELECT i.session_ref_new, i.installed_at_ms FROM thalamus_import_installed i
+             LEFT JOIN harness_runner_session s ON s.session_ref=i.session_ref_new
+             LEFT JOIN thalamus_import_pending_release d USING (session_ref_new)
+             WHERE i.harness=?1 AND i.session=?2 AND NOT {}",
+            super::store::DELETED
+        ))?;
         for row in &mut self.sessions {
             row.installed = query
                 .query_row((harness, &row.session), |row| {
@@ -353,8 +356,11 @@ fn import_list_installed_uses_the_harness_and_native_id() {
     let conn = rusqlite::Connection::open_in_memory().unwrap();
     conn.execute_batch(super::store::MIGRATIONS[0].statements)
         .unwrap();
+    conn.execute_batch(super::store::DELETION_MIGRATIONS[0].statements)
+        .unwrap();
     conn.execute_batch(
-        "INSERT INTO thalamus_import_installed
+        "CREATE TABLE harness_runner_session (session_ref TEXT PRIMARY KEY, record TEXT);
+         INSERT INTO thalamus_import_installed
             (session_ref_new, harness, session, native_session, folder, list_id,
              list_path, entries_path, bytes, sha256, tag_floor, installed_at_ms)
          VALUES ('new_ref','pi','native','native','/work','imp_x','/list','/entries',4,'sha',0,1234),
@@ -381,10 +387,23 @@ fn import_list_installed_uses_the_harness_and_native_id() {
         false,
     );
     page.attach_installed(&conn, "pi").unwrap();
-    let result = serde_json::to_value(page).unwrap();
+    let result = serde_json::to_value(&page).unwrap();
     assert_eq!(
         result["sessions"][0]["installed"],
         serde_json::json!({"session_ref":"new_ref","at_ms":1234})
     );
     assert_eq!(result["sessions"][1]["installed"], Value::Null);
+
+    conn.execute_batch(
+        "INSERT INTO harness_runner_session VALUES ('new_ref','{\"expired_at\":456}');
+         INSERT INTO thalamus_import_pending_release VALUES ('other_ref',567);",
+    )
+    .unwrap();
+    for harness in ["pi", "opencode2"] {
+        page.attach_installed(&conn, harness).unwrap();
+        assert_eq!(
+            serde_json::to_value(&page).unwrap()["sessions"][0]["installed"],
+            Value::Null
+        );
+    }
 }

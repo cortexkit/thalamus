@@ -43,7 +43,7 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
                                   'thalamus_step_pictures', 'thalamus_journal_position',
                                   'thalamus_bring_back', 'thalamus_bring_back_chosen_folder',
                                   'thalamus_bring_back_held_files', 'thalamus_open_turn_notes',
-                                  'thalamus_ride_refs')
+                                  'thalamus_ride_refs', 'thalamus_import_deletion')
          ORDER BY namespace, version",
     )
     .unwrap()
@@ -119,6 +119,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_stopped_steps".into(), 1),
         ("thalamus_submit_call_index".into(), 1),
         ("thalamus_import_prepare".into(), 1),
+        ("thalamus_import_deletion".into(), 1),
         ("thalamus_tool_result".into(), 1),
         ("thalamus_call_recovery".into(), 1),
         ("thalamus_idle_checks".into(), 1),
@@ -751,6 +752,7 @@ fn a_previous_store_upgrades_to_an_indexed_delivery_retirement_lookup() {
     previous.remove("thalamus_stopped_steps");
     previous.remove("thalamus_submit_call_index");
     previous.remove("thalamus_import_prepare");
+    previous.remove("thalamus_import_deletion");
     previous.remove("thalamus_tool_result");
     previous.remove("thalamus_call_recovery");
     previous.remove("thalamus_idle_checks");
@@ -964,14 +966,17 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "runner_move_reply",
             "thalamus_block_order",
             "thalamus_import_claim",
+            "thalamus_import_deletion",
             "thalamus_import_installed",
             "thalamus_import_pending_cleanup",
+            "thalamus_import_pending_release",
             "thalamus_import_preparation",
             "thalamus_import_range",
             "thalamus_import_receipt",
             "harness_runner_post_tool_drop",
             "harness_runner_tool_result_drop_proof",
             "runner_retirement_erase_before_activation",
+            "thalamus_import_count_deletion",
         ],
     );
     let conn = Connection::open(&path).unwrap();
