@@ -453,7 +453,7 @@ impl PayerSink for PayerPort {
                 row.session = host.native_id.0;
             }
         }
-        runner.queue_payer_row(&row);
+        runner.queue_payer_row(row);
     }
 }
 

@@ -1020,6 +1020,38 @@ async fn payer_recovers_and_exports_the_attempt_billed_while_it_was_closed() {
     assert_eq!(credential, "cred-1");
 }
 
+/// Nobody but the module knows what its own gateway's request cost, so a report that the
+/// store couldn't take is stored later.
+#[tokio::test(start_paused = true)]
+async fn a_gateways_billing_report_is_stored_once_the_database_takes_it_again() {
+    let f = fixture();
+    let (key, _run) = active_run(&f).await;
+    let database = |sql: &str| f.store.with_conn(|conn| conn.execute_batch(sql)).unwrap();
+    let waiting = || -> u64 {
+        f.store
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM harness_runner_payer_report",
+                    [],
+                    |row| row.get::<_, u32>(0),
+                )
+            })
+            .unwrap()
+            .into()
+    };
+    database(
+        "CREATE TRIGGER full_disk BEFORE INSERT ON harness_runner_payer_report
+         BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;",
+    );
+    let report = billing("no-room", json!({"input": 12, "output": 3}), None);
+    f.runner.take_gateway_report(&key, report, None);
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    assert_eq!(waiting(), 0);
+    database("DROP TRIGGER full_disk");
+    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    assert_eq!(waiting(), 1);
+}
+
 /// A report with valid `cache`, matched to the step's row before the hint is built: the
 /// hint carries exactly that cache. Declare lists no host, so the facts are not held back
 /// for a declaration.

@@ -65,7 +65,7 @@ async fn a_model_is_signed_out_when_its_plugins_login_is_gone() {
         ("anthropic", "a", "oauth:anthropic"),
         ("google", "antigravity-a", "antigravity:google"),
         ("google", "gemini-a", "apikey:google"),
-        // The key plugin that was installed since knows more providers.
+        // The key plugin serves providers that the configured logins don't list.
         ("deepseek", "a", "apikey:deepseek"),
     ] {
         vault.list_only(&[]);

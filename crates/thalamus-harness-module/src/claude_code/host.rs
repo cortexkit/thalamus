@@ -2943,7 +2943,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
 
     async fn bill_attempt(&self, session_ref: &str, report: Value, run_id: Option<&str>) {
         if let Some(runner) = self.runner() {
-            runner.take_billing_report_for_run(session_ref, &report, run_id);
+            runner.take_gateway_report(session_ref, report, run_id);
         }
     }
 

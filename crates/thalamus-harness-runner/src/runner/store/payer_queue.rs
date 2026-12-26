@@ -28,6 +28,14 @@ use cortexkit_role_llm_runner::cache::{Chain, Report as CacheReport};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+/// The pauses between the tries to store what a request of the module's own cost.
+const STORE_AGAIN: [std::time::Duration; 5] = [
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(10),
+    std::time::Duration::from_secs(60),
+    std::time::Duration::from_secs(5 * 60),
+    std::time::Duration::from_secs(30 * 60),
+];
 /// The feed name the Pi host's rows carry.
 const PI: &str = "pi";
 /// The feed name the OpenCode 2 host's rows carry.
@@ -1142,14 +1150,56 @@ impl Runner {
 
     /// Queue the payer row of a request that the module itself sent and read the answer of. It
     /// waits in the runner store until the payer store has it.
-    pub fn queue_payer_row(&self, row: &Row) {
-        if let Err(error) = self
-            .store
-            .write("", |tx| tx.payer_out(std::slice::from_ref(row)))
-        {
-            tracing::warn!(target: "payer", session = %row.session, attempt_id = %row.attempt_id, %error,
-                "a payer row could not be queued; its request goes without one");
+    pub fn queue_payer_row(self: &Arc<Self>, row: Row) {
+        self.until_stored(move |runner| {
+            let queued = runner
+                .store
+                .write("", |tx| tx.payer_out(std::slice::from_ref(&row)));
+            if let Err(error) = &queued {
+                tracing::warn!(target: "payer", session = %row.session, attempt_id = %row.attempt_id, %error,
+                    "a payer row could not be queued");
+            }
+            queued.is_ok()
+        });
+    }
+
+    /// Take the billing report of a request that the module's own gateway sent for `run_id`.
+    pub fn take_gateway_report(
+        self: &Arc<Self>,
+        session_ref: &str,
+        report: Value,
+        run_id: Option<&str>,
+    ) {
+        let (session_ref, run_id) = (session_ref.to_owned(), run_id.map(str::to_owned));
+        self.until_stored(move |runner| {
+            runner
+                .take_billing_report_for_run(&session_ref, &report, run_id.as_deref())
+                .is_ok()
+        });
+    }
+
+    /// Do `store` now, and again after each pause of [`STORE_AGAIN`] while it says that it
+    /// couldn't store. A plugin sends its report again until it is taken. What the module's own
+    /// requests cost is known nowhere else, and a full disk or a busy database can last a while.
+    fn until_stored(self: &Arc<Self>, store: impl Fn(&Self) -> bool + Send + 'static) {
+        if store(self) {
+            return;
         }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let runner = Arc::downgrade(self);
+        runtime.spawn(async move {
+            for pause in STORE_AGAIN {
+                tokio::time::sleep(pause).await;
+                let Some(runner) = runner.upgrade() else {
+                    return;
+                };
+                if store(&runner) {
+                    return;
+                }
+            }
+        });
     }
 
     /// Take a routing report of `session_ref` that is a billing report, and say whether it
