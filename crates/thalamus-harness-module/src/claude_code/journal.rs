@@ -777,6 +777,11 @@ fn carries_media(message: &Value, media: &[&str]) -> bool {
 /// `anthropic-messages` strip rule), a user or system message holding exactly one plain
 /// text block written as that text (Claude Code's own rule, which held for every request
 /// measured), and each plan tool's call named as the model sees it.
+///
+/// Anthropic says on each call who made it, and Claude Code writes that `caller` into the
+/// answer's rows but leaves it out when it sends the answer back. For a call the model made
+/// itself it says nothing, so it isn't served: with it an answer would change at the request
+/// after it, and every reader would have to read the chat's end again at each step.
 pub fn served_form(message: &Value) -> Value {
     let mut served = cortexkit_role_llm_runner::serializer_profile::strip_cache_control(message);
     let one_text = served["role"] != "assistant"
@@ -793,6 +798,9 @@ pub fn served_form(message: &Value) -> Value {
         for block in blocks {
             if block["type"] != "tool_use" {
                 continue;
+            }
+            if block["caller"] == json!({"type": "direct"}) {
+                block.as_object_mut().map(|call| call.remove("caller"));
             }
             let renamed = block["name"]
                 .as_str()

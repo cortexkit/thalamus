@@ -121,6 +121,30 @@ pub fn start(model: &str, with_compaction: bool) -> Value {
     json!({"send_id":"start","plan":plan,"model":{"provider":"anthropic","model":model}})
 }
 
+/// Whoever deletes the copy asks first whether a turn runs in it.
+#[tokio::test]
+async fn an_installed_import_that_nobody_started_is_idle() {
+    for harness in [OPENCODE2, PI] {
+        let mut chat = InstalledChat::new(harness);
+        for (session, params, state) in [
+            ("ses_existing", json!({}), "idle"),
+            ("ses_existing", json!({"run_id": "run_none"}), "unknown"),
+            ("ses_nobody", json!({}), "unknown"),
+        ] {
+            chat.binding.identity.session = session.into();
+            let answer = chat
+                .f
+                .call(&chat.binding, "run.status", params.clone())
+                .await;
+            assert_eq!(
+                answer.unwrap(),
+                json!({"state": state}),
+                "{session} {params}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn import_view_start_seeds_omitted_parts_once() {
     use cortexkit_role_compaction::part::{Part, PartBody, ToolPart, ToolStatus};

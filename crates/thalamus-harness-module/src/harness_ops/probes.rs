@@ -15,6 +15,8 @@ use crate::{
 };
 
 const FAILURE_TTL: Duration = Duration::from_secs(60);
+/// A copy that was only slow, or was being replaced, is asked again soon: a message waits.
+const NO_ANSWER_TTL: Duration = Duration::from_secs(5);
 
 type ProbeResult = Result<String, Unusable>;
 
@@ -144,10 +146,11 @@ impl Probes {
                     let result = if found.stamp().is_ok_and(|after| after == expected) {
                         result
                     } else {
-                        Err(doesnt_start(format!(
-                            "{} changed during the version probe",
-                            found.entry.display()
-                        )))
+                        let changed = found.entry.display();
+                        Err(Unusable::new(
+                            FailureCause::TookTooLong,
+                            format!("{changed} changed during the version probe"),
+                        ))
                     };
                     send.send_replace(Some((result, Instant::now())));
                 });
@@ -181,7 +184,13 @@ impl Slot {
             None => self.result.has_changed().is_ok(),
             Some(_) if reuse == Reuse::Running => false,
             Some((Ok(_), _)) => true,
-            Some((Err(_), completed)) => completed.elapsed() < FAILURE_TTL,
+            Some((Err(why), completed)) => {
+                completed.elapsed()
+                    < match why.cause {
+                        FailureCause::TookTooLong => NO_ANSWER_TTL,
+                        _ => FAILURE_TTL,
+                    }
+            }
         }
     }
 }

@@ -2,6 +2,7 @@
 //! body policy forbids fetching message bodies over HTTP while the host is Unknown,
 //! without changing the background recovery task's ability to contact that host.
 
+use super::program_refusal::Wanted;
 use super::*;
 
 tokio::task_local! { pub static LOCAL_BODIES: (); }
@@ -71,6 +72,11 @@ impl Runner {
                     }
                     ops::SESSION_USER_COMMAND_STATUS => {
                         text(Box::pin(self.user_command_status(binding, params, deadline)).await?)
+                    }
+                    // Of a harness that is switched off, every read is answered so.
+                    _ if Wanted::of(method) == Wanted::Read => {
+                        self.dispatch_method_boxed(binding, method, params.clone(), deadline, false)
+                            .await
                     }
                     _ => return Err(Refusal::invalid("method")),
                 };

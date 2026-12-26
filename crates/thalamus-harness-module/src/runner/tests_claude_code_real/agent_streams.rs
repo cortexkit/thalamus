@@ -53,6 +53,24 @@ async fn real_claude_code_rebuilds_after_return_preserving_request_except_device
 }
 
 async fn claude_move_and_return(rebuild: bool, named: bool) {
+    claude_move_with_backup(rebuild, named, None).await;
+}
+
+use crate::agent_streams::round_trip::RestoreStory;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_restored_open_copy_allows_the_move_back() {
+    claude_move_with_backup(true, false, Some(RestoreStory::WasOpen)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_restored_closed_copy_opens_with_its_new_history() {
+    claude_move_with_backup(true, false, Some(RestoreStory::WasClosed)).await;
+}
+
+async fn claude_move_with_backup(rebuild: bool, named: bool, story: Option<RestoreStory>) {
     use crate::agent_data::receive::FileHost;
     use crate::agent_streams::round_trip::{
         change_cwd_for_measurement, check_move_ride, check_running_move, for_agent_move,
@@ -61,7 +79,7 @@ async fn claude_move_and_return(rebuild: bool, named: bool) {
     use crate::claude_code::process::session_file;
     use crate::runner::host::Host;
 
-    let a = Rig::start_with("cc-move-source", None, &json!({})).await;
+    let mut a = Rig::start_with("cc-move-source", None, &json!({})).await;
     let b = Rig::start_with("cc-move-receiver", None, &json!({})).await;
     let c = Rig::start_with("cc-move-cwd-control", None, &json!({})).await;
     let with_ride = !rebuild && !named;
@@ -135,6 +153,10 @@ async fn claude_move_and_return(rebuild: bool, named: bool) {
         new_folder,
         id,
     );
+    let backup = a.root.join("store-backup");
+    if story == Some(RestoreStory::WasOpen) {
+        crate::agent_streams::round_trip::back_up_store(&a.root, &backup);
+    }
     let mut cut =
         StreamMove::export(&a.runner, &reference, name, "claude-code-session", rebuild).await;
     // Claude Code has written the lines it adds as it ends, so its file stays as it was cut.
@@ -212,6 +234,71 @@ async fn claude_move_and_return(rebuild: bool, named: bool) {
         );
         advance_mock_ids(&b, &[&a]).await;
     }
+    if let Some(story) = story {
+        use crate::agent_data::receive::{test_root, Receiver, TestInventory};
+        use crate::agent_streams::round_trip::{
+            append_return, back_up_store, check_restored_chat, whole_chat,
+        };
+        const RETURN: &str = "f5dd0b926aba4700a6389615b5e43a90";
+        cut.release(&a.runner, None).await;
+        cut.stop_source();
+        if story == RestoreStory::WasClosed {
+            back_up_store(&a.root, &backup);
+        } else {
+            use_claude_backup(&mut a, &backup).await;
+            check_restored_chat(&a.runner, &from, cut.door(), None, story).await;
+        }
+        let state = b.runner.move_snapshot_with_source_for_test(
+            &reference,
+            Some(crate::runner_snapshot::Source {
+                agent_id: "agent-1".into(),
+                harness: "claude-code".into(),
+                host_version: real_claude_version().into(),
+            }),
+        );
+        let end = cut.door().records(&reference).last().unwrap().1;
+        let end = append_return(
+            cut.door(),
+            &reference,
+            end,
+            crate::agent_streams::frame::Kind::FileSnapshot,
+            &std::fs::read(&target).unwrap(),
+            &state,
+        )
+        .await;
+        cut.door().seal_for_move(RETURN, &reference, end);
+        let inventory = TestInventory {
+            roots: vec![test_root(old_folder, "bound")],
+            resolves: "the-project",
+        };
+        a.runner.set_move_receiver(
+            Receiver::new(&a.root, cut.door().clone(), Arc::new(inventory), None)
+                .with_file_hosts(None, Some(FileHost::ClaudeCode(a.host.clone()))),
+        );
+        for op in [
+            "agent_data.diverged",
+            "agent_data.import",
+            "agent_data.activate",
+        ] {
+            let reply = a
+                .runner
+                .agent_data(cut.request_at(op, RETURN))
+                .await
+                .unwrap();
+            if op == "agent_data.diverged" {
+                assert_eq!(reply["refs"][0]["state"], "at_cut");
+            }
+        }
+        adopt_moved(&a, &from).await;
+        let said = whole_chat(&a.runner, &from).await;
+        assert_eq!(said, whole_chat(&b.runner, &to).await);
+        if story == RestoreStory::WasClosed {
+            use_claude_backup(&mut a, &backup).await;
+            check_restored_chat(&a.runner, &from, cut.door(), None, story).await;
+            assert_eq!(whole_chat(&a.runner, &from).await, said);
+        }
+        return;
+    }
     cut.return_copy(
         &a.runner,
         &from,
@@ -264,6 +351,12 @@ async fn claude_move_and_return(rebuild: bool, named: bool) {
     assert_only_device_id_differs(&actual, &sent_with(&c, next));
 }
 
+async fn use_claude_backup(rig: &mut Rig, backup: &std::path::Path) {
+    (rig.store, rig.ledger) = crate::tests::open(&backup.join("store.db"));
+    assert!(crate::agent_streams::bring_back::prepare(&rig.store, true).unwrap());
+    rig.reopen().await;
+}
+
 /// Which message ends which run, as a reader is told.
 async fn run_ends(rig: &Rig, binding: &super::super::Binding) -> Vec<(Value, Value)> {
     let page = rig
@@ -279,25 +372,37 @@ async fn run_ends(rig: &Rig, binding: &super::super::Binding) -> Vec<(Value, Val
 }
 
 async fn advance_mock_ids(source: &Rig, receivers: &[&Rig]) {
+    for receiver in receivers {
+        skip_mock_ids(receiver, used_mock_ids(source)).await;
+    }
+}
+
+/// How many message IDs the stand-in of `rig` has gone through.
+fn used_mock_ids(rig: &Rig) -> usize {
+    let sent = std::fs::read_to_string(rig.out.join("requests.jsonl")).unwrap();
+    sent.lines().count()
+}
+
+/// Have the stand-in of `receiver` leave out its next `count` message IDs.
+async fn skip_mock_ids(receiver: &Rig, count: usize) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     // The stand-in generates message IDs from its HTTP request counter. Even a GET
     // that returns 404 advances that counter without adding messages to a session.
     // This keeps a resumed turn from reusing an ID already in the imported journal.
-    let sent = std::fs::read_to_string(source.out.join("requests.jsonl")).unwrap();
-    for receiver in receivers {
-        for _ in sent.lines() {
-            let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", receiver.port))
-                .await
-                .unwrap();
-            socket
-                .write_all(b"GET /reserve-message-id HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-                .await
-                .unwrap();
-            let mut reply = Vec::new();
-            socket.read_to_end(&mut reply).await.unwrap();
-            assert!(reply.starts_with(b"HTTP/1.1 404"));
-        }
+    for _ in 0..count {
+        let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", receiver.port))
+            .await
+            .unwrap();
+        socket
+            .write_all(
+                b"GET /reserve-message-id HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        socket.read_to_end(&mut reply).await.unwrap();
+        assert!(reply.starts_with(b"HTTP/1.1 404"));
     }
 }
 
@@ -512,4 +617,204 @@ async fn real_claude_code_quick_session_comes_back_by_itself() {
     assert_eq!(after["state"], "completed", "{after}");
     assert!(sent(&rig).len() > requests, "no new request went out");
     assert_eq!(sent_with(&rig, "Third turn."), sent_before);
+}
+
+/// The computer of a quick session is lost, and its store comes back on a computer whose user
+/// has another home folder. The store is older than the session's stream. The session waits for
+/// its folder, comes back whole in this computer's places, and goes on there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_session_comes_back_on_another_computer() {
+    comes_back_elsewhere(false).await;
+}
+
+/// The same for an agent's chat that had come to the lost computer by a move. What was counted
+/// where it came from stays behind the same limit. It can move on afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_moved_session_comes_back_on_another_computer() {
+    comes_back_elsewhere(true).await;
+}
+
+/// Start and adopt the chat that a move brought to `rig`.
+async fn adopt_moved(rig: &Rig, binding: &super::super::Binding) {
+    let start = json!({"send_id": "start-moved", "plan": plan(), "model": model()});
+    let started = rig.call(binding, "harness.host_start", start).await;
+    assert_eq!(started["started"], true, "{started}");
+    let adopt = json!({"send_id": "adopt-moved", "plan": plan()});
+    rig.call(binding, "session.adopt", adopt).await;
+}
+
+async fn comes_back_elsewhere(moved: bool) {
+    use crate::agent_data::receive::FileHost;
+    use crate::agent_streams::round_trip::{
+        back_up_store, backed_up, billed, comes_back_on_another_computer, whole_chat, NewComputer,
+    };
+    use crate::agent_streams::round_trip::{for_agent_move, StreamMove};
+    use crate::claude_code::process::session_file;
+
+    let homes = crate::tests::scratch::scratch("cc-other-computer");
+    let mut old = Rig::start_at(homes.join("lost-user"), None, &json!({})).await;
+    let bound = |rig: &Rig| match rig.binding("cc-restored") {
+        chat if moved => for_agent_move(chat),
+        chat => chat,
+    };
+    let there = bound(&old);
+    let reference = there.session_ref().unwrap();
+    // Where a move puts the chat of the native session `id` at `rig`.
+    let target = |rig: &Rig, folder: &std::path::Path, id: &str| {
+        let id = uuid::Uuid::parse_str(id).unwrap();
+        let sessions = rig.root.join("claude-code/sessions");
+        session_file(&sessions.join(id.to_string()), folder, id)
+    };
+    let mut first = json!({"prompt": "First turn.", "send_id": "t1"});
+    let mut limit = None;
+    let mut brought = None;
+    if moved {
+        let origin = Rig::start_at(homes.join("first-user"), None, &json!({})).await;
+        let from = bound(&origin);
+        let start = json!({"prompt": "On the first computer.", "send_id": "t0",
+            "model": model(), "plan": plan()});
+        let done = origin.turn(&from, start).await;
+        assert_eq!(done["state"], "completed", "{done}");
+        let record = origin.runner.session(&reference).unwrap().unwrap();
+        let Some(ContentLocator::ClaudeCode { file, session }) = record.content else {
+            panic!("no Claude Code locator")
+        };
+        let kind = "claude-code-session";
+        let cut = StreamMove::export(&origin.runner, &reference, None, kind, true).await;
+        let folder = there.project_root().unwrap();
+        let host = FileHost::ClaudeCode(old.host.clone());
+        let place = target(&old, folder, &session);
+        cut.receive(&old.runner, &old.root, folder, host, &place, false)
+            .await;
+        adopt_moved(&old, &there).await;
+        limit = Some(std::fs::metadata(&file).unwrap().len());
+        brought = Some(cut);
+        advance_mock_ids(&origin, &[&old]).await;
+        origin.host.shutdown().await;
+    } else {
+        first["model"] = model();
+        first["plan"] = plan();
+        first["retention_policy"] = backed_up();
+    }
+    let first = old.turn(&there, first).await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let new_root = homes.join("new-user/data");
+    back_up_store(&old.root, &new_root);
+
+    // What comes after the backup: a question with its answer, a tool call, and a turn that
+    // the person stopped.
+    for (send, prompt) in [
+        ("t2", "Second turn."),
+        ("t3", "[[script:cc-echo]] call echo please"),
+    ] {
+        let done = old
+            .turn(&there, json!({"prompt": prompt, "send_id": send}))
+            .await;
+        assert_eq!(done["state"], "completed", "{done}");
+    }
+    let held = json!({"prompt": "[[script:cc-hold]] start long", "send_id": "t4"});
+    let run = old.start_run(&there, held).await;
+    old.wait_started(&there, "t4").await;
+    old.call(&there, "run.cancel", json!({"run_id": run})).await;
+    let stopped = super::settle(&old.runner, &there, &run, 60).await;
+    assert_ne!(stopped["state"], "completed", "{stopped}");
+    old.restart().await;
+    let versions = Arc::new(FileHosts(real_claude_version().into()));
+    let door = match brought {
+        Some(cut) => cut.go_on(&old.runner, versions).await,
+        None => {
+            let listed = Listed::new(&old.runner, &[&reference]);
+            let mut streaming = Streaming::start(listed, versions);
+            streaming.settle().await;
+            streaming.stop();
+            streaming.door.clone()
+        }
+    };
+    let said = whole_chat(&old.runner, &there).await;
+    let record = old.runner.session(&reference).unwrap().unwrap();
+    let Some(ContentLocator::ClaudeCode { file, .. }) = record.content else {
+        panic!("no Claude Code locator")
+    };
+    let original = std::fs::read(&file).unwrap();
+    let old_folder = record.project_root;
+    old.host.shutdown().await;
+    old.watcher.abort();
+    let old_root = old.root.clone();
+    let used = used_mock_ids(&old);
+    drop(old);
+    std::fs::remove_dir_all(&old_root).unwrap();
+
+    let new = Rig::start_at(new_root, None, &json!({})).await;
+    skip_mock_ids(&new, used).await;
+    let here = bound(&new);
+    comes_back_on_another_computer(
+        &new.runner,
+        &here,
+        &door,
+        &NewComputer::default(),
+        &old_folder,
+    )
+    .await;
+    let record = new.runner.session(&reference).unwrap().unwrap();
+    let Some(ContentLocator::ClaudeCode { file, session }) = &record.content else {
+        panic!("no Claude Code locator")
+    };
+    assert!(
+        file.starts_with(new.root.canonicalize().unwrap()),
+        "{file:?}"
+    );
+    assert!(std::fs::read(file).unwrap() == original);
+    assert_eq!(whole_chat(&new.runner, &here).await, said);
+    assert!(sent(&new).is_empty(), "nothing was sent to the model");
+    let manifest = new.root.join("claude-code/roots.json");
+    let entry = billed(&manifest, &reference).expect("the session is on the billing list");
+    assert_eq!(entry["imported_through_bytes"], json!(limit), "{entry}");
+
+    let next = json!({"prompt": "Fifth turn.", "send_id": "t5"});
+    let done = new.turn(&here, next).await;
+    assert_eq!(done["state"], "completed", "{done}");
+    let request = sent_with(&new, "Fifth turn.");
+    for earlier in ["First turn.", "Second turn.", "echo: hi", "start long"] {
+        assert!(request.contains(earlier), "{earlier}: {request}");
+    }
+    // Claude Code notes the folder it works in on each line it writes.
+    let written = std::fs::read_to_string(file).unwrap();
+    let line = written
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|line| line["cwd"].is_string())
+        .unwrap();
+    assert_eq!(line["cwd"], record.project_root.as_str());
+    assert!(!old_root.exists());
+    if !moved {
+        return;
+    }
+
+    let next = Rig::start_at(homes.join("next-user"), None, &json!({})).await;
+    advance_mock_ids(&new, &[&next]).await;
+    let last = bound(&next);
+    let kind = "claude-code-session";
+    let lost = door.stream(&reference);
+    let cut = StreamMove::export_restored(&new.runner, &reference, kind, door.clone()).await;
+    let went_on = door.stream(&reference);
+    assert_eq!(went_on.0, lost.0);
+    assert!(went_on.1.len() > lost.1.len() && went_on.1.starts_with(&lost.1));
+    let whole = std::fs::read(file).unwrap();
+    let folder = last.project_root().unwrap();
+    let place = target(&next, folder, session);
+    let host = FileHost::ClaudeCode(next.host.clone());
+    cut.receive(&next.runner, &next.root, folder, host, &place, false)
+        .await;
+    assert!(std::fs::read(place).unwrap() == whole);
+    adopt_moved(&next, &last).await;
+    let words = json!({"prompt": "On the last computer.", "send_id": "t6"});
+    let done = next.turn(&last, words).await;
+    assert_eq!(done["state"], "completed", "{done}");
+    let request = sent_with(&next, "On the last computer.");
+    for earlier in ["On the first computer.", "Second turn.", "Fifth turn."] {
+        assert!(request.contains(earlier), "{earlier}: {request}");
+    }
 }

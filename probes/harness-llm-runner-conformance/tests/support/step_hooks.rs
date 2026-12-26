@@ -26,6 +26,8 @@ use tokio::sync::oneshot;
 /// The description that the provider gives its tool unless the plan names another
 /// (`src/provider.rs`).
 const DESCRIPTION: &str = "Return the scripted conformance result";
+/// The tool that opens saved outputs (`src/provider.rs`).
+const OUTPUT_READ: &str = "conformance_output_read";
 const CHANGED_DESCRIPTION: &str = "Say the scripted conformance result once more";
 
 fn error(e: impl std::fmt::Display) -> HarnessError {
@@ -49,9 +51,19 @@ pub struct StepHooks {
     /// result, which has no data for programs. So the records are read all the time.
     outcomes: Outcomes,
     watched: Mutex<BTreeSet<PathBuf>>,
+    /// The sessions whose plans offer a tool that opens saved outputs.
+    readers: Mutex<BTreeSet<String>>,
 }
 
 impl StepHooks {
+    /// Keep the results that the runner in `root` records, for [`Self::stored_result`].
+    pub fn watch_results(&self, root: PathBuf) {
+        if self.watched.lock().unwrap().insert(root.clone()) {
+            let outcomes = self.outcomes.clone();
+            std::thread::spawn(move || watch(&root, &outcomes));
+        }
+    }
+
     /// Put exactly `providers` into the plans of `session` from now on, and serve each of them
     /// on the daemon whose files are in `root`.
     pub async fn install(
@@ -60,11 +72,7 @@ impl StepHooks {
         session: &str,
         providers: &[ScriptedHookProvider],
     ) -> Result<bool, HarnessError> {
-        if self.watched.lock().unwrap().insert(root.clone()) {
-            let outcomes = self.outcomes.clone();
-            let root = root.clone();
-            std::thread::spawn(move || watch(&root, &outcomes));
-        }
+        self.watch_results(root.clone());
         for provider in providers {
             let module = (root.clone(), provider.module().to_owned());
             let up_already = self.served.lock().unwrap().get(&module).cloned();
@@ -86,8 +94,26 @@ impl StepHooks {
         Ok(true)
     }
 
-    /// Name the session's providers in `plan`, and none of an earlier plan's.
+    /// Offer a tool with the tag `output.read/v1` in every plan of `session` from now on.
+    pub fn offer_output_read(&self, session: &str) {
+        self.readers.lock().unwrap().insert(session.to_owned());
+    }
+
+    /// Name the session's providers in `plan`, and none of an earlier plan's, and offer the
+    /// tool that opens saved outputs when the case asked for one.
     pub fn add_to(&self, session: &str, plan: &mut Value) {
+        if self.readers.lock().unwrap().contains(session) {
+            // The provider's catalog answers the tool for this (`src/provider.rs`).
+            plan["tool_items"][0]["params"]["output_read"] = json!(true);
+            let composition = &mut plan["composition"];
+            if let Some(tools) = composition["providers"][0]["tools"].as_array_mut() {
+                tools.retain(|tool| tool["name"] != OUTPUT_READ);
+                tools.push(json!({"name": OUTPUT_READ,
+                    "capabilities": [cortexkit_role_tool_provider::OUTPUT_READ_TOOL_TAG]}));
+            }
+            let digest = cortexkit_role_tool_provider::catalog::composition_digest(composition);
+            plan["composition_digest"] = json!(digest.unwrap());
+        }
         let installed = self.installed.lock().unwrap();
         let Some(providers) = installed.get(session) else {
             return;

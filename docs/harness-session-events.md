@@ -51,7 +51,7 @@ ck.{acct}.live.thalamus-harness.{turn_started|turn_ended}.v1
 
 A hint is a plain NATS message that no stream keeps, for a listener that follows turns
 only while it is subscribed. It carries the stored event's headers (`Nats-Msg-Id` with the
-event key, `Ck-Content-Digest`, `session_ref` and `agent` when known) and no body. Hints
+event key, `Ck-Content-Digest`, `session_ref`, `run_id`, and `agent` when known) and no body. Hints
 are best-effort: one lost while the bus was unreachable is not sent again.
 
 There is no separate error event. An error during a turn is part of that turn's `turn_ended`;
@@ -356,7 +356,7 @@ stays in SQLite for `events_get`. In contrast, a `step.finished.v1` hint's body 
 in SQLite for retry and is sent as the payload of a plain NATS message, without headers.
 Lifecycle subjects come from `AccountNames::event_subject`, using the publishing module's
 id, `thalamus-harness`. Its manifest declares all four v1 session events, with the
-`session_ref` and `agent` headers.
+`session_ref` and `agent` headers, and `run_id` on the two turn events.
 The account is taken only from `ckbus.credential`, never from config, an environment variable
 or a session. Consumer connections are bound to this module using fresh claims minted on
 its registered daemon connection. No route supplies an explicit consumer identity; the
@@ -379,6 +379,12 @@ extra fields. The lifecycle notice headers are:
 - `Ck-Content-Digest`: bare lowercase SHA-256 hex of the body bytes. The header spelling and
   digest representation follow [the lifecycle events section of Basal's templates contract](https://github.com/cortexkit/basal/blob/master/docs/templates.md#lifecycle-events).
 - `session_ref`: the correlation-only session hash.
+- `run_id`, on `turn_started` and `turn_ended`: the run that the turn is. `run.result` asks
+  how exactly this run ended, also when the next one has ended since. An event that waited
+  in SQLite alone, because the memory queue was full or the module restarted, gets the run
+  from the session's event log, or from its send records once the chat is erased. If
+  neither names the run, as when no send started or joined it, the event goes out without
+  `run_id`.
 - `agent`: derived from the session's daemon-attested route scope, never from an event
   body or the caller's claimed agent. The stamp must match the recorded owner, scope
   reference and epoch, and authorize the Prefrontal owner. If it does not resolve an
@@ -389,8 +395,10 @@ commits, the publisher writes each notice's exact body to SQLite before queueing
 This may wait for the SQLite writer, but not for a credential RPC, NATS or a publish
 acknowledgement. A separate worker publishes the notices.
 The memory queue holds at most 256; stored notices beyond that limit wait in SQLite
-and are read back oldest first. After a restart the worker retries retained bodies
-without a recorded acknowledgement, using their original keys. If the body write
+and are read back in the order they were stored. After a restart the worker retries
+retained bodies without a recorded acknowledgement in that order, using their original
+keys. If they can't be read, `body_replay_failed` stays the last reason code, and newer
+stored notices wait until a read succeeds. If the body write
 fails, the notice can only be queued in memory; when that queue is already full,
 adding it drops the oldest notice and increments `dropped_oldest`.
 
