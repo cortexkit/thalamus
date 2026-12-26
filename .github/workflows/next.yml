@@ -1,0 +1,197 @@
+name: The real programs
+
+# Not for main.
+on:
+  push:
+    branches: ['real-programs-*']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  opencode:
+    name: OpenCode ${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix: { shard: ['1/4','2/4','3/4','4/4'] }
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - name: Programs
+        run: |
+          set -eux
+          curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ~/.cargo/bin
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          H=$RUNNER_TEMP/hosts; mkdir -p $H
+          E() { echo "$1=$2" >> $GITHUB_ENV; }
+          bash probes/opencode-linux/fetch.sh $H/oc 2.6.7; E THALAMUS_OPENCODE2_BIN $H/oc/opencode
+          bash probes/opencode-linux/fetch.sh $H/oc251 2.5.1; E THALAMUS_OPENCODE2_COMPARE_BIN $H/oc251/opencode
+          bash probes/claude-code-linux/fetch.sh $H/cc; E THALAMUS_CLAUDE_CODE_BIN $H/cc/claude
+          bash probes/claude-code-linux/fetch.sh $H/cc357 2.1.357; E THALAMUS_CC_MID_TURN_RESUME_BIN $H/cc357/claude
+          (cd pi-extension/thalamus && npm ci --ignore-scripts --no-audit --no-fund)
+          E PI_BIN $PWD/pi-extension/thalamus/node_modules/.bin/pi
+          mkdir -p $H/pi110 && (cd $H/pi110 && npm install --ignore-scripts --no-audit --no-fund --prefix . @earendil-works/pi-coding-agent@1.11.0); E PI_ROLLBACK_BIN $H/pi110/node_modules/.bin/pi
+          for p in anthropic-auth@2.31.1 openai-auth@1.34.2 claustrum-auth@0.7.2 antigravity-auth@3.2.14; do npm install --ignore-scripts --no-audit --no-fund --legacy-peer-deps --prefix $H/ocauth/${p%@*} @cortexkit/opencode-$p; done; E THALAMUS_TEST_OPENCODE_AUTH_PACKAGES $H/ocauth
+          npm install -g --prefix $H/ownoc @opencode/cli@2.6.6; E THALAMUS_TEST_OPENCODE_NPM_PREFIX $H/ownoc
+          old() { mkdir -p $H/$2; (cd $H/$2 && npm pack --silent opencode-linux-x64@$1 && tar xzf *.tgz); E $3 $H/$2/package/bin/opencode; }
+          old 1.19.6 oc119 THALAMUS_OPENCODE1_BIN; old 1.18.35 oc118 THALAMUS_OPENCODE1_18_BIN; old 1.2.21 oc12 THALAMUS_OPENCODE1_2_BIN
+          E THALAMUS_TEST_HOLDER_IMAGE $PWD/target/debug/ck-thalamus-harness
+      - name: Build
+        run: |
+          cargo build --locked -p thalamus-harness-module --features test-support --bin ck-thalamus-harness
+          cargo test --locked -p thalamus-harness-module --features test-support --lib --no-run
+      - name: Tests
+        run: |
+          cargo nextest run --locked -p thalamus-harness-module --features test-support --lib --run-ignored ignored-only --no-fail-fast --test-threads 4 --partition hash:${{ matrix.shard }} -E 'test(/real_opencode2/) and not test(/cost|memory|real_native_sign_in|five_minute|300_second|on_a_live_model|moved_from_thalamus_pi|adds_only_status_to_a_replayed/)' --final-status-level fail --status-level none --failure-output final 2>&1 | cut -c1-2500
+        shell: bash -o pipefail {0}
+  claude:
+    name: Claude Code ${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix: { shard: ['1/3','2/3','3/3'] }
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - name: Programs
+        run: |
+          set -eux
+          curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ~/.cargo/bin
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          H=$RUNNER_TEMP/hosts; mkdir -p $H
+          E() { echo "$1=$2" >> $GITHUB_ENV; }
+          bash probes/claude-code-linux/fetch.sh $H/cc; E THALAMUS_CLAUDE_CODE_BIN $H/cc/claude
+          bash probes/claude-code-linux/fetch.sh $H/cc357 2.1.357; E THALAMUS_CC_MID_TURN_RESUME_BIN $H/cc357/claude
+          bash probes/opencode-linux/fetch.sh $H/oc 2.6.7; E THALAMUS_OPENCODE2_BIN $H/oc/opencode
+          bash probes/opencode-linux/fetch.sh $H/oc251 2.5.1; E THALAMUS_OPENCODE2_COMPARE_BIN $H/oc251/opencode
+          E THALAMUS_TEST_HOLDER_IMAGE $PWD/target/debug/ck-thalamus-harness
+      - name: Build
+        run: |
+          cargo build --locked -p thalamus-harness-module --features test-support --bin ck-thalamus-harness
+          cargo test --locked -p thalamus-harness-module --features test-support --lib --no-run
+      - name: Tests
+        run: |
+          cargo nextest run --locked -p thalamus-harness-module --features test-support --lib --run-ignored ignored-only --no-fail-fast --test-threads 4 --partition hash:${{ matrix.shard }} -E 'test(/real_claude/) and not test(/cost|memory|real_native_sign_in|five_minute|300_second|on_a_live_model|moved_from_thalamus_pi|adds_only_status_to_a_replayed/)' --final-status-level fail --status-level none --failure-output final 2>&1 | cut -c1-2500
+        shell: bash -o pipefail {0}
+  antigravity:
+    name: Antigravity ${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix: { shard: ['1/2','2/2'] }
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - name: Programs
+        run: |
+          set -eux
+          curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ~/.cargo/bin
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          H=$RUNNER_TEMP/hosts; mkdir -p $H
+          E() { echo "$1=$2" >> $GITHUB_ENV; }
+          bash probes/antigravity-linux/fetch.sh $H/agy; tar xzf $H/agy/*.tar.gz -C $H/agy; E THALAMUS_ANTIGRAVITY_BIN $(find $H/agy -type f -perm -u+x -size +10M | head -1)
+          bash probes/opencode-linux/fetch.sh $H/oc 2.6.7; E THALAMUS_OPENCODE2_BIN $H/oc/opencode
+          bash probes/opencode-linux/fetch.sh $H/oc251 2.5.1; E THALAMUS_OPENCODE2_COMPARE_BIN $H/oc251/opencode
+          bash probes/claude-code-linux/fetch.sh $H/cc; E THALAMUS_CLAUDE_CODE_BIN $H/cc/claude
+          bash probes/claude-code-linux/fetch.sh $H/cc357 2.1.357; E THALAMUS_CC_MID_TURN_RESUME_BIN $H/cc357/claude
+          bash probes/antigravity-linux/fetch.sh $H/agyold x64 1.5.29; tar xzf $H/agyold/*.tar.gz -C $H/agyold; E THALAMUS_ANTIGRAVITY_OTHER_BIN $(find $H/agyold -type f -perm -u+x -size +10M | head -1); E THALAMUS_ANTIGRAVITY_OTHER_VERSION 1.5.29
+          E THALAMUS_TEST_HOLDER_IMAGE $PWD/target/debug/ck-thalamus-harness
+      - name: Build
+        run: |
+          cargo build --locked -p thalamus-harness-module --features test-support --bin ck-thalamus-harness
+          cargo test --locked -p thalamus-harness-module --features test-support --lib --no-run
+      - name: Tests
+        run: |
+          cargo nextest run --locked -p thalamus-harness-module --features test-support --lib --run-ignored ignored-only --no-fail-fast --test-threads 4 --partition hash:${{ matrix.shard }} -E 'test(/real_antigravity/) and not test(/cost|memory|real_native_sign_in|five_minute|300_second|on_a_live_model|moved_from_thalamus_pi|adds_only_status_to_a_replayed/)' --final-status-level fail --status-level none --failure-output final 2>&1 | cut -c1-2500
+        shell: bash -o pipefail {0}
+  pi:
+    name: Pi ${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix: { shard: ['1/2','2/2'] }
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - name: Programs
+        run: |
+          set -eux
+          curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ~/.cargo/bin
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          H=$RUNNER_TEMP/hosts; mkdir -p $H
+          E() { echo "$1=$2" >> $GITHUB_ENV; }
+          (cd pi-extension/thalamus && npm ci --ignore-scripts --no-audit --no-fund)
+          E PI_BIN $PWD/pi-extension/thalamus/node_modules/.bin/pi
+          mkdir -p $H/pi110 && (cd $H/pi110 && npm install --ignore-scripts --no-audit --no-fund --prefix . @earendil-works/pi-coding-agent@1.11.0); E PI_ROLLBACK_BIN $H/pi110/node_modules/.bin/pi
+          bash probes/opencode-linux/fetch.sh $H/oc 2.6.7; E THALAMUS_OPENCODE2_BIN $H/oc/opencode
+          bash probes/opencode-linux/fetch.sh $H/oc251 2.5.1; E THALAMUS_OPENCODE2_COMPARE_BIN $H/oc251/opencode
+          npm install --ignore-scripts --no-audit --no-fund --prefix $H/piauth @earendil-works/pi-coding-agent@1.12.0 @cortexkit/pi-anthropic-auth@2.31.1 @cortexkit/pi-openai-auth@1.34.2 @cortexkit/pi-claustrum-auth@0.7.2 @cortexkit/pi-antigravity-auth@3.2.14; E THALAMUS_TEST_PI_AUTH_PACKAGES $H/piauth/node_modules/@cortexkit
+          npm install -g --prefix $H/ownpi @earendil-works/pi-coding-agent@1.11.0; E THALAMUS_TEST_PERSONS_PI $H/ownpi
+          if [ -f probes/pi-sign-ins/set.mjs ]; then node probes/pi-sign-ins/set.mjs 1 $H/piset anthropic-auth@2.31.1 openai-auth@1.34.2 claustrum-auth@0.7.2 antigravity-auth@3.2.14; E THALAMUS_TEST_PI_SIGN_INS $H/piset; fi
+          E THALAMUS_TEST_HOLDER_IMAGE $PWD/target/debug/ck-thalamus-harness
+      - name: Build
+        run: |
+          cargo build --locked -p thalamus-harness-module --features test-support --bin ck-thalamus-harness
+          cargo test --locked -p thalamus-harness-module --features test-support --lib --no-run
+      - name: Tests
+        run: |
+          cargo nextest run --locked -p thalamus-harness-module --features test-support --lib --run-ignored ignored-only --no-fail-fast --test-threads 4 --partition hash:${{ matrix.shard }} -E 'test(/real_pi|real_hosted/) and not test(/cost|memory|real_native_sign_in|five_minute|300_second|on_a_live_model|moved_from_thalamus_pi|adds_only_status_to_a_replayed/)' --final-status-level fail --status-level none --failure-output final 2>&1 | cut -c1-2500
+        shell: bash -o pipefail {0}
+  moves:
+    name: Moves ${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix: { shard: ['1/1'] }
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - name: Programs
+        run: |
+          set -eux
+          curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ~/.cargo/bin
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          H=$RUNNER_TEMP/hosts; mkdir -p $H
+          E() { echo "$1=$2" >> $GITHUB_ENV; }
+          bash probes/antigravity-linux/fetch.sh $H/agy; tar xzf $H/agy/*.tar.gz -C $H/agy; E THALAMUS_ANTIGRAVITY_BIN $(find $H/agy -type f -perm -u+x -size +10M | head -1)
+          bash probes/opencode-linux/fetch.sh $H/oc 2.6.7; E THALAMUS_OPENCODE2_BIN $H/oc/opencode
+          bash probes/opencode-linux/fetch.sh $H/oc251 2.5.1; E THALAMUS_OPENCODE2_COMPARE_BIN $H/oc251/opencode
+          bash probes/claude-code-linux/fetch.sh $H/cc; E THALAMUS_CLAUDE_CODE_BIN $H/cc/claude
+          bash probes/claude-code-linux/fetch.sh $H/cc357 2.1.357; E THALAMUS_CC_MID_TURN_RESUME_BIN $H/cc357/claude
+          (cd pi-extension/thalamus && npm ci --ignore-scripts --no-audit --no-fund)
+          E PI_BIN $PWD/pi-extension/thalamus/node_modules/.bin/pi
+          mkdir -p $H/pi110 && (cd $H/pi110 && npm install --ignore-scripts --no-audit --no-fund --prefix . @earendil-works/pi-coding-agent@1.11.0); E PI_ROLLBACK_BIN $H/pi110/node_modules/.bin/pi
+          E THALAMUS_TEST_HOLDER_IMAGE $PWD/target/debug/ck-thalamus-harness
+      - name: Build
+        run: |
+          cargo build --locked -p thalamus-harness-module --features test-support --bin ck-thalamus-harness
+          cargo test --locked -p thalamus-harness-module --features test-support --lib --no-run
+      - name: Tests
+        run: |
+          cargo nextest run --locked -p thalamus-harness-module --features test-support --lib --run-ignored ignored-only --no-fail-fast --test-threads 4 --partition hash:${{ matrix.shard }} -E 'test(/real_harness|real_app|real_reply/) and not test(/cost|memory|real_native_sign_in|five_minute|300_second|on_a_live_model|moved_from_thalamus_pi|adds_only_status_to_a_replayed/)' --final-status-level fail --status-level none --failure-output final 2>&1 | cut -c1-2500
+        shell: bash -o pipefail {0}

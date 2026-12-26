@@ -116,6 +116,11 @@ pub(crate) const FAMILIES: &[thalamus_high_water::Family] = &[ROWS];
 /// the row may be deleted.
 pub const GRACE_MS: u64 = 60_000;
 
+/// The key of the moment, in Unix milliseconds, at which this store was last found restored.
+/// Its reader may have read the store before that, up to a moment after the rows in the copy
+/// were written, and never have seen them. So they all count as written at this moment.
+const RESTORED_AT: &str = "restored_at_ms";
+
 /// Where the payer store lives under the module's data root.
 pub fn path(module_root: &Path) -> std::path::PathBuf {
     module_root.join("payer").join("payer.db")
@@ -175,7 +180,8 @@ pub fn open(path: &Path) -> Result<(Arc<SqliteStore>, Arc<HighWater>), crate::Er
 }
 
 /// With the intact sidecar from a terminal stop, detected row loss gives the restored payer
-/// store a new incarnation. The repair also advances an existing `payer_record` SQLite
+/// store a new incarnation, and notes when that was ([`RESTORED_AT`]). The repair also
+/// advances an existing `payer_record` SQLite
 /// sequence. A copy made before the first payer row has no sequence to advance; readers
 /// must key their cursor by incarnation and sequence. A copy with no loss keeps its
 /// incarnation.
@@ -184,6 +190,11 @@ fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
         "INSERT INTO payer_meta(key, value) VALUES ('incarnation', lower(hex(randomblob(16))))
          ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         [],
+    )?;
+    tx.execute(
+        "INSERT INTO payer_meta(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![RESTORED_AT, crate::now().0.to_string()],
     )?;
     let seq: Option<i64> = tx
         .query_row(
@@ -404,11 +415,24 @@ pub fn sessions(store: &SqliteStore) -> Result<Vec<(String, String)>, crate::Err
     })?)
 }
 
+fn restored_at(store: &SqliteStore) -> Result<i64, crate::Error> {
+    let at: Option<String> = store.with_read(|conn| {
+        conn.query_row(
+            "SELECT value FROM payer_meta WHERE key=?1",
+            [RESTORED_AT],
+            |row| row.get(0),
+        )
+        .optional()
+    })?;
+    Ok(at.map(|at| at.parse()).transpose()?.unwrap_or(0))
+}
+
 /// Delete what Astrocyte (the billing module that reads this store) has read of finished
 /// sessions, going by the read watermark it reports: each row once the watermark is at
 /// least [`GRACE_MS`] past the row's recorded time, and a session's declaration once no row
 /// of it is left. A declaration with no rows at all goes once the watermark is at least
-/// [`GRACE_MS`] past its declaration time. Returns how many rows were deleted.
+/// [`GRACE_MS`] past its declaration time. After a restore both count from the restore on
+/// ([`RESTORED_AT`]). Returns how many rows were deleted.
 pub fn delete_read(
     store: &SqliteStore,
     watermark_ms: u64,
@@ -418,6 +442,9 @@ pub fn delete_read(
         return Ok(0);
     };
     let bound = i64::try_from(bound).unwrap_or(i64::MAX);
+    if bound < restored_at(store)? {
+        return Ok(0);
+    }
     // Test on a reader so a sweep with nothing to delete never opens a write transaction.
     if store.with_read(|conn| Ok(read_plan(conn, bound, &done, true)?.is_empty()))? {
         return Ok(0);

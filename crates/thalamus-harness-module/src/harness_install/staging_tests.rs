@@ -278,6 +278,8 @@ fn signed(document: Value, domain: &[u8], key_id: &str, key: &SigningKey) -> Vec
 
 const ISSUED: &str = "2040-01-01T00:00:00Z";
 const EXPIRES: &str = "2040-01-02T00:00:00Z";
+/// Nothing is installed from the list any more.
+const TOO_OLD: &str = "2040-04-01T00:00:00Z";
 
 fn fixture_trust(state: &str) -> Trust {
     let root = SigningKey::from_bytes(b"\x9d\x61\xb1\x9d\xef\xfd\x5a\x60\xba\x84\x4a\xf4\x92\xec\x2c\xc4\x44\x49\xc5\x69\x7b\x32\x69\x19\x70\x3b\xac\x03\x1c\xae\x7f\x60");
@@ -386,7 +388,7 @@ async fn artifact_staging_signed_archives_and_bare_files_cover_each_platform() {
         );
         assert_eq!(progress.last().unwrap().received_bytes, length);
         assert_eq!(fs::read(job.staged_entry().unwrap()).unwrap(), raw);
-        job.clear_scratch().unwrap();
+        job.clear_scratch();
         job.record_placement(|| Ok(target.clone())).unwrap();
         let state = serde_json::to_value(rig.store.layout(harness).read().unwrap()).unwrap();
         let inventory = state["versions"]["2"]["inventory"].as_object().unwrap();
@@ -786,7 +788,7 @@ async fn artifact_staging_header_deadline_keeps_progress_at_zero_and_cleans_up()
     rig.old_selection();
 
     let (mut socket, mut progress, pending) = stalled(&rig).await;
-    time::advance(Duration::from_secs(29)).await;
+    time::advance(Duration::from_secs(299)).await;
     socket
         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
         .await
@@ -794,7 +796,7 @@ async fn artifact_staging_header_deadline_keeps_progress_at_zero_and_cleans_up()
     progress
         .wait_for(|p| p.total_bytes == Some(100))
         .await
-        .expect("headers at 29 seconds must still be accepted");
+        .expect("headers within five minutes must still be accepted");
     assert_eq!(progress.borrow().received_bytes, 0);
     drop(socket);
     fail(pending.await.unwrap(), "cannot read artifact body");
@@ -802,13 +804,13 @@ async fn artifact_staging_header_deadline_keeps_progress_at_zero_and_cleans_up()
 
     let (_socket, progress, pending) = stalled(&rig).await;
     assert_eq!(*progress.borrow(), DownloadProgress::default());
-    time::advance(Duration::from_secs(29)).await;
+    time::advance(Duration::from_secs(299)).await;
     assert!(!pending.is_finished());
     fail(rig.store.remove(CC), "install state is in use");
     time::advance(Duration::from_millis(1001)).await;
     fail(
         pending.await.unwrap(),
-        "headers did not arrive within 30 seconds",
+        "headers did not arrive within 5 minutes",
     );
     assert_eq!(*progress.borrow(), DownloadProgress::default());
     rig.assert_unchanged();

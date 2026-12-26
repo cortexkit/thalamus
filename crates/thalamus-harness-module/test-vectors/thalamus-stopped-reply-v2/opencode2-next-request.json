@@ -1,0 +1,128 @@
+{
+  "max_completion_tokens": 1024,
+  "messages": [
+    {
+      "content": "Frozen OpenCode 2 system",
+      "role": "system"
+    },
+    {
+      "content": "§1§ Get ready.",
+      "role": "user"
+    },
+    {
+      "content": "§2§ PROBE_DONE",
+      "role": "assistant"
+    },
+    {
+      "content": "§3§ STOP_HALF_WAY",
+      "role": "user"
+    },
+    {
+      "content": "§4§ Say it another way.",
+      "role": "user"
+    }
+  ],
+  "model": "probe",
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  },
+  "tools": [
+    {
+      "function": {
+        "description": "bash from aft",
+        "name": "bash",
+        "parameters": {
+          "properties": {},
+          "type": "object"
+        },
+        "strict": false
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "edit from aft",
+        "name": "edit",
+        "parameters": {
+          "properties": {},
+          "type": "object"
+        },
+        "strict": false
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "read from aft",
+        "name": "read",
+        "parameters": {
+          "properties": {},
+          "type": "object"
+        },
+        "strict": false
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "ask from prefrontal-core",
+        "name": "ask",
+        "parameters": {
+          "properties": {},
+          "type": "object"
+        },
+        "strict": false
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "browser_use from prefrontal-core",
+        "name": "browser_use",
+        "parameters": {
+          "properties": {},
+          "type": "object"
+        },
+        "strict": false
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "computer_use from prefrontal-core",
+        "name": "computer_use",
+        "parameters": {
+          "properties": {},
+          "type": "object"
+        },
+        "strict": false
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "knowhow from prefrontal-core",
+        "name": "knowhow",
+        "parameters": {
+          "properties": {},
+          "type": "object"
+        },
+        "strict": false
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "sidekick from prefrontal-core",
+        "name": "sidekick",
+        "parameters": {
+          "properties": {},
+          "type": "object"
+        },
+        "strict": false
+      },
+      "type": "function"
+    }
+  ]
+}

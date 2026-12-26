@@ -134,14 +134,8 @@ async fn a_model_the_loaded_sign_in_plugin_cannot_honor_is_refused_until_the_ser
         {"providerID":"anthropic","id":"claude-opus-5-6","limit":limit},
         {"providerID":"anthropic-platform","id":"claude-opus-5-6","limit":limit},
     ]});
-    // Settle, list, check the plugin: once for each of three reads.
-    let answers = std::iter::repeat_with(|| {
-        [
-            (200, plugins.clone()),
-            (200, models.clone()),
-            (200, plugins.clone()),
-        ]
-    });
+    // Each of three reads takes the plugins once, so nothing after the model list can fail.
+    let answers = std::iter::repeat_with(|| [(200, plugins.clone()), (200, models.clone())]);
     let server = server(answers.take(3).flatten().collect()).await;
     let host = host_for_catalog(root.path(), &server);
     std::fs::write(
@@ -171,7 +165,7 @@ async fn a_model_the_loaded_sign_in_plugin_cannot_honor_is_refused_until_the_ser
     install("2.26.1");
     host.publish_catalog(None);
     assert_eq!(route("anthropic", "claude-opus-5-6").await, None);
-    assert_eq!(requests(&server), ["plugin", "model", "plugin"].repeat(3));
+    assert_eq!(requests(&server), ["plugin", "model"].repeat(3));
 }
 
 /// A failed catalog read is tried once more, so a transient error does not hide a model.
@@ -370,7 +364,7 @@ async fn fresh_install_describes_without_waiting_for_the_server_or_its_catalog()
     let describe: Value = serde_json::from_str(&describe).unwrap();
     assert_eq!(
         describe["serves"]["harnesses"],
-        json!({"claude-code":[], "pi":[]})
+        json!({"antigravity":[], "claude-code":[], "pi":[]})
     );
     release.send(()).unwrap();
 }
