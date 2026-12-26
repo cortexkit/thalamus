@@ -985,6 +985,8 @@ impl host::Host for StandInHost {
                 .map_err(|_| DeliverError::TransportUnavailable);
         }
         if let Some(proof) = self.not_forwarded.lock().unwrap().clone() {
+            // The runner compares this time with its own clock.
+            let now = Timestamp(CLOCK_START + now.0);
             return self
                 .ledger
                 .lock()
@@ -1404,6 +1406,9 @@ impl host::Host for StandInHost {
     }
 }
 
+/// The time at which the clock of a [`Fixture`]'s runner starts, in milliseconds.
+const CLOCK_START: u64 = 1_000_000;
+
 /// A runner whose sessions run on one [`StandInHost`], with the compaction
 /// state production attaches to every runner.
 pub struct Fixture {
@@ -1437,7 +1442,7 @@ fn fixture_with_hosts(harness: &'static str, hosts: &[&str]) -> Fixture {
     let host = StandInHost::new(ledger.clone(), Some(provider.clone()));
     host.structured_on_send
         .store(harness != crate::runner::host::PI, Ordering::SeqCst);
-    let clock = Arc::new(AtomicU64::new(1_000_000));
+    let clock = Arc::new(AtomicU64::new(CLOCK_START));
     Fixture {
         _dir: dir,
         runner: runner_on(
