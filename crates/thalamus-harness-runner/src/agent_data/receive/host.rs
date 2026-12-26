@@ -248,7 +248,7 @@ fn normalize_time(value: &mut Value) {
     }
 }
 
-fn same_message(left: &str, right: &str) -> serde_json::Result<bool> {
+pub(crate) fn same_message(left: &str, right: &str) -> serde_json::Result<bool> {
     // The host may renumber seq and stamp time.updated. Neither changes the message
     // rendered to the model. Compare tool inputs before Value sorts their object keys.
     fn body(text: &str) -> serde_json::Result<Value> {

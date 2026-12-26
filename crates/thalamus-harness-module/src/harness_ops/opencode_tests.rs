@@ -332,12 +332,13 @@ async fn a_changed_plugin_file_makes_the_installed_copy_unusable() {
     }
 }
 
-/// A list goes on to versions that an older build can't run. That build keeps what works.
+/// A list goes on to versions that need a newer CortexKit. An older build keeps what works.
 #[tokio::test]
 async fn an_older_build_keeps_the_newest_opencode_it_can_run() {
     let npm = Registry::start().await;
     let known = npm.opencode("2.6.7", "20261224-1");
-    let newer = npm.opencode("99.0.0", "20270101-1");
+    let mut newer = npm.opencode("99.0.0", "20270101-1");
+    newer["min_level"] = json!(crate::harness_versions::HARNESS_LIST_LEVEL + 1);
     let mut rig = rig(only(vec![known, newer.clone()]));
     let ready = installed(&rig).await;
     assert_eq!(
@@ -362,21 +363,28 @@ async fn an_older_build_keeps_the_newest_opencode_it_can_run() {
     assert_eq!(refused.code, "update_required");
 }
 
-/// After a step back to an older build, the copy a newer one installed is there and can't be
-/// launched.
+/// After a step back to an older build, the copy that a newer one installed is there. It goes
+/// on running, and one that is too old is replaced.
 #[tokio::test]
-async fn a_copy_that_only_a_newer_build_can_run_is_replaced() {
+async fn a_copy_that_another_build_installed_runs_unless_it_is_too_old() {
     let npm = Registry::start().await;
-    let rig = rig(only(vec![npm.opencode("2.6.7", "20261224-1")]));
-    rig.selected_copy(
-        "opencode",
-        "99.0.0+20270101-1",
-        "package/bin/opencode",
-        b"#!/bin/sh\necho 'opencode v99.0.0'\n",
-    );
+    let copy = |version: &str| {
+        let rig = rig(only(vec![npm.opencode("2.6.7", "20261224-1")]));
+        let bytes = format!("#!/bin/sh\necho 'opencode v{version}'\n");
+        let folder = format!("{version}+20270101-1");
+        let entry = "package/bin/opencode";
+        rig.selected_copy("opencode", &folder, entry, bytes.as_bytes());
+        rig
+    };
+    let newer = row(&copy("99.0.0")).await;
+    assert_eq!(newer["state"], "ready", "{newer}");
+    assert_eq!(newer["label"], "not_verified_yet");
+
+    let rig = copy("2.3.1");
     let left = row(&rig).await;
     assert_eq!(left["state"], "needs_update", "{left}");
-    assert_eq!(left["version"], "99.0.0");
+    assert_eq!(left["version"], "2.3.1");
+    assert_eq!(left["newer_version"], "2.6.7");
     let ready = installed(&rig).await;
     assert_eq!(
         (&ready["state"], &ready["version"]),
@@ -419,7 +427,7 @@ async fn a_persons_own_opencode_only_needs_the_sign_in_plugins() {
     let program = listed["artifacts"]["linux-x64"]["bytes"].as_u64().unwrap();
     let rig = rig(only(vec![listed]));
     let nothing = row(&rig).await;
-    // An OpenCode 1 under the first name doesn't hide it, and an unknown 2.x runs.
+    // An OpenCode 1 under the first name doesn't hide it, and an unknown newer one runs.
     own(&rig, "opencode", "1.19.5");
     let path = own(&rig, "opencode2", "2.99.0");
     let theirs = contents(&rig.path("bin"));
@@ -545,6 +553,59 @@ async fn an_opencode_whose_folder_is_gone_is_installed_again() {
     fs::remove_dir_all(rig.path("harnesses/opencode").join(FIRST)).unwrap();
     assert_eq!(row(&rig).await["state"], "failed");
     assert_eq!(installed(&rig).await["state"], "ready");
+}
+
+#[tokio::test]
+async fn an_opencode_with_a_damaged_file_is_installed_again() {
+    let npm = Registry::start().await;
+    let rig = rig(only(vec![npm.opencode("2.6.7", "20261224-1")]));
+    assert_eq!(installed(&rig).await["state"], "ready");
+    let launch = || rig.store().selected(OC, SelectionMode::Launch);
+    let running = launch().unwrap().unwrap();
+    // Finder's own file in the folder changes nothing.
+    npm.asked();
+    fs::write(
+        rig.path("harnesses/opencode").join(FIRST).join(".DS_Store"),
+        "x",
+    )
+    .unwrap();
+    let kept = rig.reader.install(PARAMS).await.unwrap().result;
+    assert_eq!(kept.state, State::Ready);
+    assert!(npm.asked().is_empty());
+
+    let file = running.sign_ins[3].folder.join("dist/server.js");
+    fs::remove_file(&file).unwrap();
+    assert_eq!(row(&rig).await["state"], "failed");
+    let busy = rig.reader.install(PARAMS).await.unwrap_err();
+    assert_eq!(busy.code, "busy");
+    drop(running);
+    assert_eq!(installed(&rig).await["state"], "ready");
+    assert!(file.is_file());
+    assert!(launch().unwrap().is_some());
+}
+
+#[tokio::test]
+async fn damaged_plugins_of_a_persons_own_opencode_are_downloaded_again() {
+    let npm = Registry::start().await;
+    let rig = rig(only(vec![npm.opencode("2.6.7", "20261224-1")]));
+    own(&rig, "opencode", "2.6.7");
+    assert_eq!(installed(&rig).await["state"], "ready");
+    let plugins = || rig.store().selected(SIGN_INS, SelectionMode::Launch);
+    let file = plugins().unwrap().unwrap().sign_ins[0]
+        .folder
+        .join("dist/server.js");
+    for by_itself in [false, true] {
+        fs::write(&file, "changed").unwrap();
+        assert!(plugins().is_err());
+        let ready = if by_itself {
+            rig.reader.renew_sign_ins("2.6.7");
+            ended(&rig).await
+        } else {
+            installed(&rig).await
+        };
+        assert_eq!(ready["state"], "ready", "by itself: {by_itself}");
+        assert!(plugins().unwrap().is_some());
+    }
 }
 
 /// `can_install` says where the list has a version for this computer.

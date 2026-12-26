@@ -136,10 +136,10 @@ impl MoveHosts for Moves {
     ) -> std::io::Result<crate::runner::host::PrivateHostPaths> {
         hosts().import_pi_host_paths(data, reference)
     }
-    fn import_pi_rows(&self, path: &Path, native: &str) -> Result<Vec<Value>, String> {
+    fn import_pi_rows(&self, path: &Path, native: &str) -> std::io::Result<Vec<Value>> {
         hosts().import_pi_rows(path, native)
     }
-    fn pi_header(&self, path: &Path) -> Option<Value> {
+    fn pi_header(&self, path: &Path) -> std::io::Result<Option<Value>> {
         hosts().pi_header(path)
     }
     async fn copy_opencode_scenario(
@@ -462,12 +462,10 @@ impl World {
             Default::default(),
             crate::runner_assembly::adapters(),
             Box::new(self.moves.clone()),
-            crate::agent_data::receive::MoveFallbacks {
-                pi: "0",
-                claude_code: "0",
-            },
         )
         .unwrap();
+        // The chats' folders are made up.
+        runner.look_for_folders(|_| false);
         attach_to_runner(&runner, &self.store, &self.mc);
         for session in &self.claude {
             runner
@@ -1754,6 +1752,21 @@ async fn an_import_takes_only_what_the_source_exported() {
     assert!(state_of(&rig).is_none(), "nothing was staged");
     let _ = std::fs::remove_dir_all(&sealed);
     std::fs::rename(&kept, &sealed).unwrap();
+    let package_file = std::fs::read_dir(world.root().join("harness-moves"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("package/package.jsonl"))
+        .find(|path| path.is_file())
+        .unwrap();
+    let parked = package_file.with_extension("parked");
+    std::fs::rename(&package_file, &parked).unwrap();
+    std::fs::create_dir(&package_file).unwrap();
+    let refused = call(&runner, &route, import, good.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "unavailable");
+    assert!(state_of(&rig).is_none(), "nothing was staged");
+    std::fs::remove_dir(&package_file).unwrap();
+    std::fs::rename(parked, package_file).unwrap();
     call(&runner, &route, import, good).await.unwrap();
 }
 
@@ -1937,12 +1950,12 @@ fn record_describes(without: &Value, with: &Value) {
         (
             "without-sealed-history.json",
             without,
-            include_str!("../../../../test-vectors/thalamus-sealed-history-describe-v5.2/without-sealed-history.json"),
+            include_str!("../../../../test-vectors/thalamus-sealed-history-describe-v5.5/without-sealed-history.json"),
         ),
         (
             "with-sealed-history.json",
             with,
-            include_str!("../../../../test-vectors/thalamus-sealed-history-describe-v5.2/with-sealed-history.json"),
+            include_str!("../../../../test-vectors/thalamus-sealed-history-describe-v5.5/with-sealed-history.json"),
         ),
     ];
     for (name, answer, recorded) in samples {
@@ -2448,6 +2461,8 @@ async fn a_moved_chat_starts_under_its_name_and_the_harnesss_own_id() {
 #[path = "sealed_beside.rs"]
 mod beside;
 
+#[path = "sealed_carried.rs"]
+mod carried;
 #[path = "sealed_calls_elsewhere.rs"]
 mod elsewhere;
 #[path = "sealed_formats.rs"]

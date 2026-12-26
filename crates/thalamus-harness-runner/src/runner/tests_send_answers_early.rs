@@ -548,12 +548,12 @@ async fn a_recorded_pi_own_run_steer_builds_a_prompt_on_recovery_but_joins_stay_
             .unwrap()
             .unwrap()
     };
-    let request = |send: &SendRecord| -> DeliveryRequest {
+    let request_on = |send: &SendRecord, joins: bool| -> DeliveryRequest {
         let session = f.runner.session(&key).unwrap().unwrap();
-        // The stand-in stores real send/run rows; only the host's steer differs: it is
-        // built as for a host whose steer only joins a running turn, as Pi's does.
+        // The stand-in stores real send/run rows; only the host's steer differs: with `joins`
+        // it is built as for a host whose steer only joins a running turn, as Pi's does.
         let joins_only = &f.host.steer_joins_only_a_running_turn;
-        joins_only.store(true, std::sync::atomic::Ordering::SeqCst);
+        joins_only.store(joins, std::sync::atomic::Ordering::SeqCst);
         let request = f
             .runner
             .delivery_request(&session, send, "stored words")
@@ -561,6 +561,7 @@ async fn a_recorded_pi_own_run_steer_builds_a_prompt_on_recovery_but_joins_stay_
         joins_only.store(false, std::sync::atomic::Ordering::SeqCst);
         request
     };
+    let request = |send: &SendRecord| request_on(send, true);
     let own = stored("idle-steer");
     let run: RunRecord = f
         .runner
@@ -581,6 +582,10 @@ async fn a_recorded_pi_own_run_steer_builds_a_prompt_on_recovery_but_joins_stay_
         recovered.model, own.model,
         "the new run keeps its selected model"
     );
+    // A host that starts a turn with a steer has to be told the model, too.
+    let steered = request_on(&own, false);
+    assert_eq!(steered.class, DeliveryClass::Steer);
+    assert_eq!(steered.model, own.model);
 
     f.runner.recover().await.unwrap();
     f.observe(&key).await;
@@ -589,8 +594,10 @@ async fn a_recorded_pi_own_run_steer_builds_a_prompt_on_recovery_but_joins_stay_
     f.runner.send(&owner(), join).await.unwrap();
     let joined = stored("join");
     assert_eq!(joined.run_id, own.run_id);
-    assert_eq!(request(&joined).class, DeliveryClass::Steer);
-    assert!(request(&joined).model.is_none());
+    for joins in [true, false] {
+        assert_eq!(request_on(&joined, joins).class, DeliveryClass::Steer);
+        assert!(request_on(&joined, joins).model.is_none());
+    }
 
     let mut ordered = send("ordered steer", "ordered");
     ordered["delivery"] = json!(["steer", "idle_start"]);

@@ -121,8 +121,8 @@ fn local_client(state: ListState, trust: Trust) -> ListClient {
 }
 
 fn label(client: &ListClient) -> String {
-    client.read(|list, trust, now| {
-        list.label(Harness::ClaudeCode, "2.1.10", trust, now)
+    client.read(|list, trust, _| {
+        list.label(Harness::ClaudeCode, "2.1.10", trust)
             .as_str()
             .into()
     })
@@ -173,12 +173,7 @@ async fn not_modified_rechecks_latest_freshness_and_key_state_without_writes() {
     let peer = Peer::new().await;
     for (key, time, reason, expected) in [
         (key.clone(), now(), None, "verified"),
-        (
-            key.clone(),
-            expired(),
-            Some("valid_until has passed"),
-            "not_verified_yet",
-        ),
+        (key.clone(), expired(), None, "verified"),
         (
             Arc::new(trust("harness-versions", "retired", None)),
             now(),
@@ -208,7 +203,7 @@ async fn not_modified_rechecks_latest_freshness_and_key_state_without_writes() {
             None => result.unwrap(),
         }
         let reread = ListState::open(dir.path(), Some(&key), time, None);
-        let reread_label = reread.label(Harness::ClaudeCode, "2.1.10", Some(&key), time);
+        let reread_label = reread.label(Harness::ClaudeCode, "2.1.10", Some(&key));
         assert_eq!(reread_label.as_str(), expected);
         assert_eq!(label(&client), expected);
         assert_eq!(files(dir.path()), before);
@@ -566,4 +561,19 @@ fn the_list_comes_through_the_computers_proxy() {
         transport.fetch(None).await.unwrap()
     });
     assert!(matches!(reply, Reply::Envelope(body) if body == "a list"));
+}
+
+/// A computer whose disk failed for a moment at the start gets its last list back at the next
+/// refresh, also without a network.
+#[tokio::test]
+async fn a_list_that_couldnt_be_read_at_the_start_is_read_at_the_next_refresh() {
+    let dir = data_dir();
+    let trust = active();
+    drop(boot(dir.path(), &trust));
+    let mut state = ListState::open(dir.path(), Some(&trust), now(), None);
+    state.forget_as_unread();
+    let client = local_client(state, trust);
+    assert_eq!(label(&client), "not_verified_yet");
+    client.shared.read_unread();
+    assert_eq!(label(&client), "verified");
 }

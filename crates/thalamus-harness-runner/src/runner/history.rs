@@ -837,7 +837,9 @@ impl Runner {
             if super::declares_group(&session.harness, groups::OUTPUT_REFS) {
                 super::output_refs::display(tx, &entry.mid, &entry.message, &mut row)?;
             }
-            self.show_result_cuts(tx, session, entry, &mut row)
+            self.show_result_cuts(tx, session, entry, &mut row)?;
+            // Last, because everything above is found by the key this session gives a call.
+            super::read::kept::display(tx, &entry.mid, &mut row)
         })?;
         Ok(row)
     }

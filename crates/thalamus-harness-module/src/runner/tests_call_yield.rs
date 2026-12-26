@@ -770,6 +770,95 @@ async fn stop_all_ends_the_turn_and_answers_each_providers_stop() {
     }
 }
 
+/// The work of a session can run on other computers, too. Each computer that the plan names is
+/// asked under the name it has there, beside this computer's provider of the same name; one that
+/// isn't connected is unreachable, and isn't waited for.
+#[tokio::test]
+async fn stop_all_asks_the_providers_on_the_plans_other_computers() {
+    use cortexkit_role_llm_runner::tool_routes::{RouteValue, ToolRoutes};
+    const WORKSTATION: &str = "fed:0123456789abcdef0123456789abcdef:aft";
+    const LAPTOP: &str = "fed:abcdef0123456789abcdef0123456789:aft";
+    let f = fixture();
+    let mut plan = person_plan();
+    let items = plan["tool_items"].as_array_mut().unwrap();
+    let aft = items
+        .iter_mut()
+        .find(|item| item["provider"] == "aft")
+        .unwrap();
+    aft["routes"] = json!(ToolRoutes::new(
+        "machine",
+        "Computer to run on.",
+        vec![
+            RouteValue::new("here", "aft"),
+            RouteValue::new("Workstation", WORKSTATION),
+            RouteValue::new("Laptop", LAPTOP),
+        ],
+    ));
+    let send = json!({"prompt": "work on it", "send_id": "first", "plan": plan});
+    let sent = f.call(&owner(), "session.send", send).await.unwrap();
+    assert!(!sent["run_id"].is_null(), "{sent}");
+    f.handover_finished(&owner().session_ref().unwrap()).await;
+    answering(&f);
+    f.provider
+        .modules
+        .lock()
+        .unwrap()
+        .insert(WORKSTATION.into());
+    let serves = &f.provider.stop_session;
+    serves.lock().unwrap().insert(WORKSTATION.into());
+    let build = json!({"kind": "shell", "id": "task-9", "label": "Build", "outcome": "stopped"});
+    let replies = &f.provider.stop_replies;
+    replies
+        .lock()
+        .unwrap()
+        .insert(WORKSTATION.into(), json!({"items": [build]}));
+    let begun = std::time::Instant::now();
+    let reply = f
+        .call(
+            &binding_as("app"),
+            "session.stop_all",
+            json!({"request_id": "stop-everywhere"}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        begun.elapsed() < Duration::from_secs(5),
+        "an absent computer was waited for"
+    );
+    let entries: Vec<_> = reply["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            let word = |member: &str| entry[member].as_str().unwrap_or("-").to_owned();
+            (word("provider"), word("peer"), word("outcome"))
+        })
+        .collect();
+    let entry = |provider: &str, peer: &str, outcome: &str| {
+        (provider.to_owned(), peer.to_owned(), outcome.to_owned())
+    };
+    assert_eq!(
+        entries,
+        [
+            entry("aft", "-", "answered"),
+            entry("aft", "Laptop", "unreachable"),
+            entry("aft", "Workstation", "answered"),
+            entry("magic-context", "-", "not_declared"),
+            entry("prefrontal-core", "-", "answered"),
+        ]
+    );
+    assert_eq!(reply["providers"][2]["items"], json!([build]));
+    let asked: Vec<_> = stop_requests(&f)
+        .into_iter()
+        .map(|(module, _)| module)
+        .collect();
+    assert_eq!(
+        asked.iter().filter(|module| *module == WORKSTATION).count(),
+        1
+    );
+    assert!(!asked.iter().any(|module| module == LAPTOP), "{asked:?}");
+}
+
 /// A provider that doesn't answer within the one 15-second budget is reported
 /// `no_answer`, and holds up neither the others nor the reply. The reply is the published
 /// `partial` sample.
@@ -843,6 +932,99 @@ async fn a_repeated_stop_all_answers_the_first_reply_without_stopping_anything_n
     );
     let sample = json!({"request": request, "first_reply": first, "repeat_reply": repeat});
     assert_eq!(sample, published("repeated-id", &sample));
+}
+
+/// Wait until `done`, which something else brings about soon.
+async fn soon(what: &str, done: impl Fn() -> bool) {
+    let wait = async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+}
+
+/// A provider stops whatever runs for the session when it is asked. So a message that waited
+/// for the turn's end starts its own turn only once every provider has answered, and then by
+/// itself; otherwise a slow provider would stop that turn's commands as well.
+#[tokio::test]
+async fn a_waiting_message_starts_its_turn_only_after_every_provider_has_answered() {
+    let f = fixture();
+    let reference = owner().session_ref().unwrap();
+    started(&f).await;
+    answering(&f);
+    let hang = "prefrontal-core".to_owned();
+    f.provider.stop_hangs.lock().unwrap().insert(hang.clone());
+    let waiting = json!({"prompt": "and then this", "send_id": "second", "delivery": "queue"});
+    f.call(&owner(), "session.send", waiting).await.unwrap();
+    f.handover_finished(&reference).await;
+    let taken = || {
+        f.host.session(|s| {
+            s.inbox.iter().any(|(_, _, text)| text == "and then this")
+                || s.rows
+                    .iter()
+                    .any(|row| row.to_string().contains("and then this"))
+        })
+    };
+    assert!(!taken(), "the turn still runs");
+    let app = binding_as("app");
+    let stop = f.call(
+        &app,
+        "session.stop_all",
+        json!({"request_id": "stop-waits"}),
+    );
+    let meanwhile = async {
+        soon("no provider was asked", || stop_requests(&f).len() == 2).await;
+        for _ in 0..5 {
+            f.observe(&reference).await;
+        }
+        assert!(
+            !taken(),
+            "the message went out before every provider had answered"
+        );
+        f.provider.stop_hangs.lock().unwrap().remove(&hang);
+    };
+    let (reply, ()) = tokio::join!(stop, meanwhile);
+    assert_eq!(reply.unwrap()["providers"].as_array().unwrap().len(), 3);
+    soon("the message never went out", taken).await;
+}
+
+/// The same request twice at a time: the second waits for the first and gets its reply. It
+/// asks no provider, and ends no turn that has begun since.
+#[tokio::test]
+async fn a_stop_repeated_while_the_first_one_works_gets_the_first_ones_reply() {
+    let f = fixture();
+    let reference = owner().session_ref().unwrap();
+    started(&f).await;
+    answering(&f);
+    let hang = "aft".to_owned();
+    f.provider.stop_hangs.lock().unwrap().insert(hang.clone());
+    let waiting = json!({"prompt": "and then this", "send_id": "second", "delivery": "queue"});
+    f.call(&owner(), "session.send", waiting).await.unwrap();
+    let app = binding_as("app");
+    let request = json!({"request_id": "stop-twice"});
+    let first = f.call(&app, "session.stop_all", request.clone());
+    let second = async {
+        soon("no provider was asked", || stop_requests(&f).len() == 2).await;
+        let again = f.call(&app, "session.stop_all", request.clone());
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            f.provider.stop_hangs.lock().unwrap().remove(&hang);
+        };
+        tokio::join!(again, release).0
+    };
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(first.unwrap(), second.unwrap());
+    assert_eq!(stop_requests(&f).len(), 2, "the providers were asked twice");
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    assert_eq!(
+        f.host.session(|s| s.interrupts),
+        1,
+        "the turn since then was stopped, too"
+    );
 }
 
 /// Every `session.stop_all` that reaches the op logs one line, target `runner`, naming

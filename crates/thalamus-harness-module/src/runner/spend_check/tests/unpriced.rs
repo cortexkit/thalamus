@@ -46,6 +46,11 @@ fn assert_unpriced(rig: &Rig, body: &Value) {
 
 async fn granted(rig: &Rig) {
     *rig.fake.verdict_reply.lock().unwrap() = Ok(json!({"decision":"allow"}));
+    granted_with_the_present_answer(rig).await;
+}
+
+/// The paused run's question is asked again, allowed, and its turn is taken up.
+pub(super) async fn granted_with_the_present_answer(rig: &Rig) {
     rig.f.clock.fetch_add(30_000, SeqCst);
     reasked(rig, || !rig.stored().is_spend_paused()).await;
     let runner = &rig.f.runner;
@@ -67,7 +72,7 @@ async fn reasked(rig: &Rig, mut until: impl FnMut() -> bool) {
     .expect("the re-ask settled");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn budget_check_unpriced_plugin_step_gets_the_same_verdicts_as_a_priced_one() {
     for harness in [host::OPENCODE2, host::PI] {
         for verdict in [json!({"decision":"allow"}), refused(), pending()] {
@@ -99,7 +104,7 @@ async fn budget_check_unpriced_plugin_step_gets_the_same_verdicts_as_a_priced_on
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn budget_check_unpriced_plugin_pause_repeats_its_question_and_resumes_on_an_allow() {
     for harness in [host::OPENCODE2, host::PI] {
         let mut rig = unpriced_rig(plugin_owner(harness)).await;
@@ -136,7 +141,7 @@ async fn budget_check_unpriced_plugin_pause_repeats_its_question_and_resumes_on_
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn budget_check_unpriced_claude_step_is_allowed_refused_paused_and_resumed() {
     for verdict in [json!({"decision":"allow"}), refused(), pending()] {
         let rig = claude_rig(true).await;
@@ -195,7 +200,7 @@ async fn budget_check_unpriced_claude_step_is_allowed_refused_paused_and_resumed
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn budget_check_unpriced_step_goes_out_unasked_while_the_owner_does_not_read_it() {
     let rig = unpriced_rig(stand_in::owner()).await;
     owner_reads_unpriced(&rig, false);
@@ -226,7 +231,7 @@ async fn budget_check_unpriced_step_goes_out_unasked_while_the_owner_does_not_re
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn budget_check_unpriced_claude_step_goes_out_unasked_while_the_owner_does_not_read_it() {
     let rig = claude_rig(true).await;
     let [one, two] = ["first", "second"].map(digest);
@@ -246,7 +251,7 @@ async fn budget_check_unpriced_claude_step_goes_out_unasked_while_the_owner_does
     ));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn budget_check_unpriced_first_step_of_every_hold_is_not_asked() {
     let rig = Rig::start(stand_in::owner(), false, true).await;
     owner_reads_unpriced(&rig, true);
@@ -276,7 +281,7 @@ async fn budget_check_unpriced_first_step_of_every_hold_is_not_asked() {
     assert_eq!(calls[0]["hold_id"], "hold-b");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn budget_check_a_step_after_one_not_stored_yet_is_asked_without_an_estimate() {
     let rig = unpriced_rig(stand_in::owner()).await;
     assert_eq!(rig.main("two").await["choice"]["credential_id"], "key-a");
@@ -288,7 +293,7 @@ async fn budget_check_a_step_after_one_not_stored_yet_is_asked_without_an_estima
     assert_ne!(calls[0]["request_id"], calls[1]["request_id"]);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn budget_check_a_step_known_to_cost_nothing_is_not_asked() {
     let mut rig = Rig::start(stand_in::owner(), false, true).await;
     owner_reads_unpriced(&rig, true);
@@ -303,7 +308,7 @@ async fn budget_check_a_step_known_to_cost_nothing_is_not_asked() {
     assert!(rig.calls("budget.verdict").is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn budget_check_a_step_an_older_build_let_go_unasked_stays_unasked() {
     let rig = unpriced_rig(stand_in::owner()).await;
     owner_reads_unpriced(&rig, false);

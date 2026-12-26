@@ -180,12 +180,14 @@ fn antigravity_a_named_program_must_be_a_known_release_and_a_found_one_need_not(
     let load =
         |version, releases| descriptor::load(&program, version, releases, &layouts).map(|_| ());
     assert_eq!(
-        load("1.7.0", Releases::Known).unwrap_err(),
+        load("1.7.0", Releases::Known).unwrap_err().to_string(),
         "Antigravity version 1.7.0 is not supported"
     );
     if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         assert_eq!(
-            load(crate::antigravity::PINNED_VERSION, Releases::Known).unwrap_err(),
+            load(crate::antigravity::PINNED_VERSION, Releases::Known)
+                .unwrap_err()
+                .to_string(),
             "Antigravity executable does not match the pinned Linux x64 release"
         );
     }
