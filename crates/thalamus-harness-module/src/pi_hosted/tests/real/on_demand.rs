@@ -544,7 +544,7 @@ async fn comes_back_elsewhere(moved: bool) {
         back_up_store, backed_up, billed, comes_back_on_another_computer, whole_chat, FileHosts,
         Listed, NewComputer, Streaming,
     };
-    use crate::agent_streams::round_trip::{for_agent_move, StreamMove};
+    use crate::agent_streams::round_trip::{for_agent_move, keep_for_billing, StreamMove};
 
     let old = rig_with_capture("012345678".into(), None, true).await;
     let (hosted, mut there) = start_sessions(&old);
@@ -596,6 +596,7 @@ async fn comes_back_elsewhere(moved: bool) {
             json!({"content":[{"type":"text","text":"ok"}]}),
         );
     let copy = tempfile::tempdir().unwrap();
+    let kept = if moved { "pi-moved" } else { "pi" };
     for (send, prompt) in [
         ("t1", "Start the conversation."),
         ("t2", "TOOL_TURN Run the probe."),
@@ -615,6 +616,7 @@ async fn comes_back_elsewhere(moved: bool) {
         assert_eq!(end["state"], "completed", "{end}");
         if send == "t1" {
             back_up_store(open_tests::store_folder(&old.f), copy.path());
+            keep_for_billing(&format!("{kept}/1-at-the-backup"), &old.data);
         }
     }
     let said = whole_chat(&runner, &there).await;
@@ -634,6 +636,7 @@ async fn comes_back_elsewhere(moved: bool) {
     let original = std::fs::read(&old_file).unwrap();
     let counted_here = bytes_after_limit(&old, &old_file);
     assert_eq!(counted_here.is_some(), moved);
+    keep_for_billing(&format!("{kept}/2-when-it-was-lost"), &old.data);
     drop((session, runner, old));
     assert!(!old_file.exists());
 
@@ -697,6 +700,7 @@ async fn comes_back_elsewhere(moved: bool) {
     }
     watcher.abort();
     hosted.shutdown().await;
+    keep_for_billing(&format!("{kept}/3-back-and-one-more-turn"), &new.data);
 }
 
 fn pi_identity(

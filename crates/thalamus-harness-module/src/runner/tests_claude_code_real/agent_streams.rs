@@ -650,7 +650,7 @@ async fn comes_back_elsewhere(moved: bool) {
     use crate::agent_streams::round_trip::{
         back_up_store, backed_up, billed, comes_back_on_another_computer, whole_chat, NewComputer,
     };
-    use crate::agent_streams::round_trip::{for_agent_move, StreamMove};
+    use crate::agent_streams::round_trip::{for_agent_move, keep_for_billing, StreamMove};
     use crate::claude_code::process::session_file;
 
     let homes = crate::tests::scratch::scratch("cc-other-computer");
@@ -702,6 +702,12 @@ async fn comes_back_elsewhere(moved: bool) {
     assert_eq!(first["state"], "completed", "{first}");
     let new_root = homes.join("new-user/data");
     back_up_store(&old.root, &new_root);
+    let kept = if moved {
+        "claude-code-moved"
+    } else {
+        "claude-code"
+    };
+    keep_for_billing(&format!("{kept}/1-at-the-backup"), &old.root);
 
     // What comes after the backup: a question with its answer, a tool call, and a turn that
     // the person stopped.
@@ -744,6 +750,7 @@ async fn comes_back_elsewhere(moved: bool) {
     let old_root = old.root.clone();
     let used = used_mock_ids(&old);
     drop(old);
+    keep_for_billing(&format!("{kept}/2-when-it-was-lost"), &old_root);
     std::fs::remove_dir_all(&old_root).unwrap();
 
     let new = Rig::start_at(new_root, None, &json!({})).await;
@@ -789,6 +796,7 @@ async fn comes_back_elsewhere(moved: bool) {
         .unwrap();
     assert_eq!(line["cwd"], record.project_root.as_str());
     assert!(!old_root.exists());
+    keep_for_billing(&format!("{kept}/3-back-and-one-more-turn"), &new.root);
     if !moved {
         return;
     }

@@ -1491,6 +1491,49 @@ pub(crate) fn back_up_store(from: &std::path::Path, to: &std::path::Path) {
         .unwrap();
 }
 
+/// When `THALAMUS_RETURNED_CHATS_OUTPUT` names a folder, keep there under `name` what the module
+/// that counts usage reads of the computer whose data lies in `data`: the lists of chats and the
+/// agent programs' own files. This module's stores aren't copied, as they can still be open here.
+pub(crate) fn keep_for_billing(name: &str, data: &std::path::Path) {
+    let Some(output) = std::env::var_os("THALAMUS_RETURNED_CHATS_OUTPUT") else {
+        return;
+    };
+    let output = std::path::PathBuf::from(output).join(name);
+    let mut folders: Vec<_> = [
+        "claude-code",
+        "opencode-sessions",
+        "opencode2-server",
+        "pi",
+        "pi-sessions",
+    ]
+    .map(|folder| data.join(folder))
+    .into();
+    while let Some(folder) = folders.pop() {
+        let Ok(files) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for file in files.map(Result::unwrap) {
+            let path = file.path();
+            if file.file_type().unwrap().is_dir() {
+                folders.push(path);
+                continue;
+            }
+            let read = file.file_name() == "roots.json"
+                || [".jsonl", ".db", ".db-wal"]
+                    .iter()
+                    .any(|end| file.file_name().to_string_lossy().ends_with(end));
+            if read {
+                let to = output.join(path.strip_prefix(data).unwrap());
+                std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+                std::fs::copy(&path, to).unwrap();
+            }
+        }
+    }
+    // The lists name whole paths, so a reader has to know where the data lay.
+    std::fs::create_dir_all(&output).unwrap();
+    std::fs::write(output.join("lay-in.txt"), data.to_str().unwrap()).unwrap();
+}
+
 /// Everything `session.read` serves of the chat: each message with its number and its id.
 pub(crate) async fn whole_chat(
     runner: &Arc<Runner>,

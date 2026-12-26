@@ -1193,7 +1193,7 @@ async fn comes_back_elsewhere(moved: bool) {
     use crate::agent_streams::round_trip::{
         back_up_store, backed_up, comes_back_on_another_computer, whole_chat, NewComputer,
     };
-    use crate::agent_streams::round_trip::{for_agent_move, StreamMove};
+    use crate::agent_streams::round_trip::{for_agent_move, keep_for_billing, StreamMove};
     use crate::runner::host::Host as _;
 
     let homes = crate::tests::scratch::scratch("oc2-other-computer");
@@ -1245,6 +1245,11 @@ async fn comes_back_elsewhere(moved: bool) {
         brought = Some(cut);
     }
     let new_root = homes.join("new-user/data");
+    let kept = if moved {
+        "opencode2-moved"
+    } else {
+        "opencode2"
+    };
     for (send, prompt) in [
         ("t1", "Say hello."),
         ("t2", "TOOL_TURN Run the probe."),
@@ -1260,6 +1265,7 @@ async fn comes_back_elsewhere(moved: bool) {
         assert_eq!(done["state"], "completed", "{done}");
         if send == "t1" {
             back_up_store(&old.root, &new_root);
+            keep_for_billing(&format!("{kept}/1-at-the-backup"), &old.root);
         }
     }
     let record = old.runner.session(&reference).unwrap().unwrap();
@@ -1289,6 +1295,7 @@ async fn comes_back_elsewhere(moved: bool) {
     old._watcher.abort();
     let old_root = old.root.clone();
     drop((client, host, old));
+    keep_for_billing(&format!("{kept}/2-when-it-was-lost"), &old_root);
     std::fs::remove_dir_all(&old_root).unwrap();
 
     let new = super::Rig::start_at(new_root).await;
@@ -1346,4 +1353,5 @@ async fn comes_back_elsewhere(moved: bool) {
     assert_eq!(info["location"]["directory"], record.project_root.as_str());
     assert!(!old_root.exists());
     new.running.shutdown().await;
+    keep_for_billing(&format!("{kept}/3-back-and-one-more-turn"), &new.root);
 }
