@@ -166,10 +166,23 @@ impl Tx<'_> {
             .optional()
     }
 
-    /// The side questions of the session's old record end, because a move brings the session
-    /// in the state it has elsewhere. An unanswered one would make the arrived session look at
-    /// work. The forks' own rows stay until the fork retention has removed their private files
-    /// and child sessions, which it finds only through them.
+    /// No side question of the session carries on by itself: each one that was being asked
+    /// reads as one whose attempt was refused, and is asked again only if somebody asks.
+    pub(in crate::runner) fn end_fork_flights(&self) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "UPDATE harness_runner_fork_ask SET record=json_remove(record,'$.flight')
+             WHERE json_type(record,'$.flight')='object' AND fork_id IN
+                 (SELECT fork_id FROM harness_runner_fork WHERE session_ref=?1)",
+            [self.session_ref],
+        )?;
+        Ok(())
+    }
+
+    /// The side questions of the session's record here end, because the session lives elsewhere
+    /// and a move brings it in the state it has there, or the record is deleted. After an
+    /// unanswered one, a session that arrives would seem to have work under way. The forks' own
+    /// rows stay until the fork retention has removed their private files and child sessions,
+    /// which it finds only through them.
     pub(crate) fn end_forks_for_arrival(&self) -> rusqlite::Result<()> {
         for sql in [
             "DELETE FROM harness_runner_fork_ask WHERE fork_id IN

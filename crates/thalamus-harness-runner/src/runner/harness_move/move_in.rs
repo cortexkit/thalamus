@@ -130,7 +130,7 @@ impl MoveIn {
         let rules = setup::rules(&setup.model.model, preserved);
         Self {
             session: Session {
-                runner: crate::runner_module(direction.target()),
+                runner: crate::MODULE_ID,
                 harness: direction.target(),
                 session: route_name,
             },

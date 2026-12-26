@@ -160,21 +160,26 @@ pub(super) fn load(
     version: &str,
     releases: Releases,
     layouts: &Layouts,
-) -> Result<(String, Arc<Decoder>), String> {
+) -> std::io::Result<(String, Arc<Decoder>)> {
+    let invalid = |why| std::io::Error::new(std::io::ErrorKind::InvalidData, why);
     let pinned = pinned_linux_image(version);
     if releases == Releases::Known && pinned.is_none() {
-        return Err(format!("Antigravity version {version} is not supported"));
+        return Err(invalid(format!(
+            "Antigravity version {version} is not supported"
+        )));
     }
     let (hash, binary) = read(path)?;
     if releases == Releases::Known
         && cfg!(all(target_os = "linux", target_arch = "x86_64"))
         && pinned != Some(hash.as_str())
     {
-        return Err("Antigravity executable does not match the pinned Linux x64 release".into());
+        return Err(invalid(
+            "Antigravity executable does not match the pinned Linux x64 release".into(),
+        ));
     }
     let decoder = match cached(&hash) {
         Some(decoder) => decoder,
-        None => cache(&hash, Decoder::from_binary(&binary)?),
+        None => cache(&hash, Decoder::from_binary(&binary).map_err(invalid)?),
     };
     layouts.save_or_warn(&hash, version, &decoder);
     Ok((hash, decoder))
@@ -208,13 +213,18 @@ pub(super) fn recorded(
 }
 
 /// The executable's SHA-256 and its bytes.
-fn read(path: &Path) -> Result<(String, Vec<u8>), String> {
+fn read(path: &Path) -> std::io::Result<(String, Vec<u8>)> {
     let mut binary = Vec::new();
     std::fs::File::open(path)
         .and_then(|file| file.take(MAX_IMAGE + 1).read_to_end(&mut binary))
-        .map_err(|error| format!("Antigravity executable: {error}"))?;
+        .map_err(|error| {
+            std::io::Error::new(error.kind(), format!("Antigravity executable: {error}"))
+        })?;
     if binary.len() as u64 > MAX_IMAGE {
-        return Err("Antigravity executable exceeds the size limit".into());
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Antigravity executable exceeds the size limit",
+        ));
     }
     Ok((format!("{:x}", Sha256::digest(&binary)), binary))
 }
@@ -397,6 +407,105 @@ impl Decoder {
         Some((attribute.number, attribute.message.as_deref()))
     }
 
+    /// The message `bytes` of type `kind` without the members that `paths` name. A path goes
+    /// down by dots, as in `chat_model.tools`. Everything else keeps its order and its bytes,
+    /// also a member that a path means but the executable describes by no such name. `None`
+    /// when the executable doesn't describe `kind`, or `bytes` isn't a message.
+    pub(super) fn without(&self, kind: &str, mut bytes: &[u8], paths: &[&str]) -> Option<Vec<u8>> {
+        let definition = self.0.get(kind)?;
+        let mut kept = Vec::new();
+        while !bytes.is_empty() {
+            let from = bytes;
+            let (number, _, value) = next(&mut bytes)?;
+            let whole = &from[..from.len() - bytes.len()];
+            let mut left_out = false;
+            let mut below = Vec::new();
+            let mut child = None;
+            for path in paths {
+                let (name, rest) = match path.split_once('.') {
+                    Some((name, rest)) => (name, Some(rest)),
+                    None => (*path, None),
+                };
+                let Some(attribute) = definition.get(name).filter(|a| a.number == number) else {
+                    continue;
+                };
+                match rest {
+                    Some(rest) => below.push(rest),
+                    None => left_out = true,
+                }
+                child = attribute.message.as_deref();
+            }
+            match (child, value) {
+                _ if left_out => (),
+                (Some(child), Field::Bytes(inner)) if !below.is_empty() => {
+                    let inner = self.without(child, inner, &below)?;
+                    super::steps::key(&mut kept, number, 2);
+                    super::steps::varint(&mut kept, inner.len() as u64);
+                    kept.extend(inner);
+                }
+                _ => kept.extend_from_slice(whole),
+            }
+        }
+        Some(kept)
+    }
+
+    /// For tests: the message `bytes` of type `kind` with the entries of each map in it in the
+    /// order of their keys, because the agent writes them in another order each time. The order
+    /// of everything else has a meaning and stays, and so does what the executable doesn't
+    /// describe as a message. `None` when it doesn't describe `kind`, or `bytes` isn't a message.
+    #[cfg(test)]
+    pub(super) fn with_ordered_maps(&self, kind: &str, mut bytes: &[u8]) -> Option<Vec<u8>> {
+        let definition = self.0.get(kind)?;
+        let mut maps = std::collections::BTreeSet::new();
+        let mut fields: Vec<(u32, Vec<u8>)> = Vec::new();
+        while !bytes.is_empty() {
+            let from = bytes;
+            let (number, _, value) = next(&mut bytes)?;
+            let mut field = from[..from.len() - bytes.len()].to_vec();
+            if let Some((name, attribute)) = definition.iter().find(|(_, a)| a.number == number) {
+                let child = attribute.message.as_deref();
+                let child = child.filter(|child| self.describes(child));
+                if let (Some(child), Field::Bytes(inner)) = (child, value) {
+                    field.truncate(field.len() - inner.len());
+                    field.extend(self.with_ordered_maps(child, inner)?);
+                    if self.is_map_entry(kind, name, child) {
+                        maps.insert(number);
+                    }
+                }
+            }
+            fields.push((number, field));
+        }
+        for map in maps {
+            let mut entries: Vec<Vec<u8>> = fields
+                .iter()
+                .filter(|(number, _)| *number == map)
+                .map(|(_, entry)| entry.clone())
+                .collect();
+            entries.sort_by_key(|entry| entry_key(entry));
+            let places = fields.iter_mut().filter(|(number, _)| *number == map);
+            for ((_, place), entry) in places.zip(entries) {
+                *place = entry;
+            }
+        }
+        Some(fields.into_iter().flat_map(|(_, field)| field).collect())
+    }
+
+    /// Whether `child` is the entry of the map `field` in the message `kind`. A descriptor has
+    /// no maps: it declares the field `tool_names` as repeated messages of a type that the
+    /// compiler puts into `kind`, with the name `ToolNamesEntry` and the members `key` and
+    /// `value`.
+    #[cfg(test)]
+    fn is_map_entry(&self, kind: &str, field: &str, child: &str) -> bool {
+        let words = field.split('_').map(|word| {
+            let (first, rest) = word.split_at(word.len().min(1));
+            first.to_ascii_uppercase() + rest
+        });
+        let number = |name| self.field(child, name).map(|(number, _)| number);
+        child == format!("{kind}.{}Entry", words.collect::<String>())
+            && self.0[child].len() == 2
+            && (number("key"), number("value")) == (Some(1), Some(2))
+    }
+
     /// Whether the executable describes the message `kind`.
     pub(super) fn describes(&self, kind: &str) -> bool {
         self.0.contains_key(kind)
@@ -476,6 +585,19 @@ impl<'a> Message<'a> {
             None => self.fields.last(unresolved_tag)?.bytes(),
         }
     }
+}
+
+/// The key of a map's entry, from the whole field that holds the entry.
+#[cfg(test)]
+fn entry_key(mut field: &[u8]) -> Option<Vec<u8>> {
+    let mut entry = next(&mut field)?.2.bytes()?;
+    while !entry.is_empty() {
+        let from = entry;
+        if next(&mut entry)?.0 == 1 {
+            return Some(from[..from.len() - entry.len()].to_vec());
+        }
+    }
+    None
 }
 
 #[cfg(test)]

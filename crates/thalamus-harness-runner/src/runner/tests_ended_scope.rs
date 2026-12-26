@@ -148,6 +148,12 @@ impl Chat {
         runs.unwrap().remove(0)
     }
 
+    fn runs(&self) -> usize {
+        let store = &self.f.runner.store;
+        let runs = store.read(&self.session, |tx| tx.runs::<RunRecord>());
+        runs.unwrap().len()
+    }
+
     fn questions(&self) -> usize {
         self.daemon.questions.load(SeqCst)
     }
@@ -444,4 +450,89 @@ async fn a_run_that_never_reached_its_host_ends_too() {
     assert_eq!(ended.state, "error");
     assert_eq!(ended.error.unwrap()["provider_code"], "scope_ended");
     assert_eq!(chat.f.host.session(|session| session.interrupts), 0);
+}
+
+/// The person's message, which comes from an app's module and not from the chat's owner.
+fn from_an_app(chat: &Chat) -> Binding {
+    let mut app = chat.owner.clone();
+    app.stamp = None;
+    app
+}
+
+/// As after a start of the module: nothing is known of any scope yet.
+fn started_anew(chat: &Chat) {
+    chat.f.host.answer(&chat.f.host.only(), "done");
+    chat.f.runner.owned.forget();
+}
+
+async fn message(chat: &Chat, id: &str) -> Result<Value, Refusal> {
+    let model = json!({"provider": "anthropic", "model": "opus"});
+    let params = json!({"prompt": "hello", "send_id": id, "model": model});
+    let app = from_an_app(chat);
+    chat.f.call(&app, "session.send", params).await
+}
+
+#[tokio::test]
+async fn a_message_to_a_chat_that_nobody_registered_here_is_refused_and_goes_through_later() {
+    let chat = chat().await;
+    started_anew(&chat);
+    chat.f.observe(&chat.session).await;
+    chat.daemon.live.store(0, SeqCst);
+    for id in ["second", "third"] {
+        let refused = message(&chat, id).await.unwrap_err();
+        assert_eq!(refused.code, "session_restoring");
+        assert_eq!(refused.detail, Some(json!({"reason": "needs_owner"})));
+    }
+    assert_eq!(chat.questions(), 2, "the refusal isn't remembered");
+    assert_eq!(chat.runs(), 1, "neither message started a turn");
+    let app = from_an_app(&chat);
+    let read = chat.f.call(&app, "session.read", json!({})).await;
+    read.expect("the chat can be read");
+
+    // The owner's data are there by now. The scope can have any epoch.
+    chat.daemon.live.store(7, SeqCst);
+    message(&chat, "second").await.unwrap();
+    assert_eq!((chat.questions(), chat.runs()), (3, 2));
+    // It was live once, so it can only be between two epochs from now on.
+    chat.f.handover_finished(&chat.session).await;
+    chat.daemon.live.store(0, SeqCst);
+    message(&chat, "fourth").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_message_is_taken_while_the_owner_or_the_daemon_cannot_say() {
+    for without_a_daemon in [false, true] {
+        let chat = chat().await;
+        started_anew(&chat);
+        chat.f.observe(&chat.session).await;
+        chat.daemon.live.store(0, SeqCst);
+        chat.daemon.owner_synced.store(false, SeqCst);
+        if without_a_daemon {
+            struct Away;
+            #[async_trait::async_trait]
+            impl Describe for Away {
+                async fn describe(&self, _: &Principal, _: &str) -> Result<Described, NoAnswer> {
+                    Err(NoAnswer::Failed)
+                }
+            }
+            chat.f
+                .runner
+                .daemon_upgrade
+                .scopes
+                .ask_through(Arc::new(Away));
+        }
+        message(&chat, "second").await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn the_owners_own_message_and_one_into_a_running_turn_ask_nothing() {
+    let chat = chat().await;
+    chat.daemon.live.store(0, SeqCst);
+    chat.f.runner.owned.forget();
+    message(&chat, "into the turn").await.unwrap();
+    started_anew(&chat);
+    chat.f.observe(&chat.session).await;
+    send(&chat.f, &chat.owner, &chat.session, "from the owner").await;
+    assert_eq!(chat.questions(), 0);
 }

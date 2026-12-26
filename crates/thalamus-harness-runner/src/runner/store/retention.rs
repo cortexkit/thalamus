@@ -3,6 +3,8 @@ use super::*;
 
 pub mod erase;
 
+use crate::runner::import::install::GONE;
+
 const LANDED_TEXT_BATCH: i64 = 200;
 
 // An aborted run can still send its original prompt again before the run's ending
@@ -47,6 +49,33 @@ pub const LANDED_TEXT_CONVERT: &str = concat!(
 );
 
 impl Store {
+    /// The chats that live elsewhere and whose copy here is being deleted. The other sessions'
+    /// list ([`Store::session_refs`]) leaves every chat out that lives elsewhere.
+    pub(crate) fn held_deletions(&self) -> Result<Vec<String>, Error> {
+        let mut held = self.cuts.gate.closed_sessions();
+        if held.is_empty() {
+            return Ok(held);
+        }
+        Ok(self.db.with_read(|conn| {
+            let mut deleted = conn.prepare(&format!(
+                "SELECT EXISTS(SELECT 1 FROM harness_runner_session s WHERE s.session_ref=?1
+                   AND (json_extract(s.record,'$.released') IS NOT NULL
+                     OR json_extract(s.record,'$.expired_at') IS NOT NULL OR ?2)
+                   AND NOT ({GONE}))"
+            ))?;
+            let mut failed = None;
+            held.retain(|session| {
+                let waited = self.cuts.gate.is_deleted_wait(session);
+                let found = deleted.query_row(params![session, waited], |row| row.get(0));
+                found.unwrap_or_else(|error| {
+                    failed = Some(error);
+                    false
+                })
+            });
+            failed.map_or(Ok(held), Err)
+        })?)
+    }
+
     /// A committed retirement can still owe the host's copy. `updated_at` is the
     /// retirement transaction's time, not the earlier retention deadline.
     pub(crate) fn policy_host_cleanup_overdue(&self, before: u64) -> Result<bool, Error> {
@@ -244,9 +273,16 @@ impl Store {
                          FROM runner_move_receive r JOIN harness_runner_session s USING(session_ref)
                          WHERE json_extract(r.metadata,'$.billing_cut.seq') IS NOT NULL",
                     )?;
-                    let received = query.query_map([], |row| {
+                    let mut received: super::super::billing::MoveCuts = query.query_map([], |row| {
                         Ok((row.get(0)?, (row.get(1)?, super::read_u64(row, 2)?)))
                     })?.collect::<rusqlite::Result<_>>()?;
+                    // A held copy can be rebuilt from the backup without an arriving move.
+                    // Its existing billing identity must still pass the publication check.
+                    if let Some((reference, native, seq)) = required_return {
+                        if crate::agent_streams::bring_back::held_files_since(tx, reference)?.is_some() {
+                            received.insert(reference.to_owned(), (native.to_owned(), seq));
+                        }
+                    }
                      let mut query = tx.prepare(
                          "SELECT r.session_ref, r.native_session, json_extract(r.metadata,'$.billing_cut.seq')
                           FROM runner_move_receive r JOIN runner_move_cut c USING(cut_id)
@@ -259,7 +295,16 @@ impl Store {
                      let pending_returns = query.query_map([], |row| {
                          Ok((row.get(0)?, (row.get(1)?, super::read_u64(row, 2)?)))
                      })?.collect::<rusqlite::Result<_>>()?;
-                     Ok((sessions, forks, copies, received, pending_returns))
+                     let awaited = crate::agent_streams::bring_back::awaited(tx)?
+                         .into_iter()
+                         .filter(|session| received.contains_key(session))
+                         // A chat that is only being taken in has its messages. The limit of
+                         // one that a move brings must be listed before its messages come.
+                         .filter(|session| {
+                             !self.cuts.gate.settling(session) && !self.cuts.gate.arriving(session)
+                         })
+                         .collect();
+                     Ok((sessions, forks, copies, received, pending_returns, awaited))
                 })?)
             },
             |temporary| {
@@ -389,7 +434,8 @@ impl Tx<'_> {
         self.tx.execute("DELETE FROM harness_adapter_checkpoint WHERE session=?1 AND adapter LIKE 'native-held:%'", [session_id])?;
         Ok(())
     }
-    /// Remove an unused move destination without retiring the ref or its native id.
+    /// Remove an unused move destination, or what is left of a deleted chat whose ref a new
+    /// chat takes, without retiring the ref or its native id.
     /// Bump the generation so a writer opened by the discarded instance stays stale.
     pub(in crate::runner) fn remove_empty_move_destination(
         &self,
@@ -443,6 +489,23 @@ impl Tx<'_> {
         self.lifetime_changed.set(true);
         *self.native_session.borrow_mut() = Some(None);
         self.reclaim_retired_parts()
+    }
+
+    /// The deleted chat comes back with the history it has elsewhere, on the same line and
+    /// under the same native id: nothing of its deletion refuses what arrives, and a later
+    /// deletion begins anew. Writers from before the deletion stay out.
+    pub(in crate::runner) fn forget_retirement(&self, native: &str) -> rusqlite::Result<()> {
+        for table in ["harness_runner_tombstone", "harness_runner_cleanup"] {
+            self.tx.execute(
+                &format!("DELETE FROM {table} WHERE session_ref=?1"),
+                [self.session_ref],
+            )?;
+        }
+        self.tx.execute(
+            "DELETE FROM harness_runner_retired_native WHERE native_id=?1",
+            [native],
+        )?;
+        crate::runner::store::retention_fence::activate(self.tx, self.session_ref)
     }
 
     pub fn cleanup_started(&self, lineage: &str) -> rusqlite::Result<bool> {

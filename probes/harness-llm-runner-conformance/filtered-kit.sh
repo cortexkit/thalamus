@@ -195,12 +195,11 @@ selected = [name for name in os.environ['KIT_CASES'].split(',') if name]
 assert 1 <= len(selected) <= int(os.environ.get('KIT_CASES_MAX', '15')) and len(selected) == len(set(selected))
 runner = kit / 'src/runner.rs'
 original = runner.read_text()
-needle = 'for (index, spec) in CASES.iter().enumerate() {'
-assert original.count(needle) == 1, 'case-loop anchor changed; refuse to run'
-filtered = 'const FILTERED_RESOURCE_CASES: &[&str] = &' + json.dumps(selected) + ';\n    '
-filtered += 'for (index, spec) in CASES.iter().filter(|spec| FILTERED_RESOURCE_CASES.contains(&spec.name)).enumerate() {'
+needle = '.filter(|spec| options.runs(spec.name))'
+assert original.count(needle) == 1, "the kit picks its cases elsewhere; refuse to run"
+filtered = '.filter(|spec| { const FILTERED_RESOURCE_CASES: &[&str] = &' + json.dumps(selected) + ';'
+filtered += ' FILTERED_RESOURCE_CASES.contains(&spec.name) })'
 runner.write_text(original.replace(needle, filtered))
-assert needle not in runner.read_text(), 'unfiltered loop remains; refuse to run'
 (evidence / 'selection.json').write_text(json.dumps(selected, indent=2) + '\n')
 (evidence / 'kit-source-proof.json').write_text(json.dumps({
     'version': package['version'], 'crate_sha256': package['checksum'],
