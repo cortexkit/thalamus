@@ -1240,7 +1240,7 @@ async fn import_install_pi_takes_a_deleted_chat_again_and_keeps_none_of_its_text
     }
 
     let vectors =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/thalamus-import-again-v1");
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/thalamus-import-samples-v2.4");
     for (name, body) in [
         (
             "first-install.request.json",
@@ -1258,7 +1258,7 @@ async fn import_install_pi_takes_a_deleted_chat_again_and_keeps_none_of_its_text
         ),
         ("second-install.reply.json", json!({"result": again})),
     ] {
-        if std::env::var_os("THALAMUS_PRINT_IMPORT_AGAIN_SAMPLES").is_some() {
+        if std::env::var_os("THALAMUS_PRINT_IMPORT_SAMPLES_V2_4").is_some() {
             println!("{name} {}", serde_json::to_string(&body).unwrap());
         } else {
             let checked: Value =
