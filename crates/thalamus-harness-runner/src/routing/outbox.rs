@@ -560,12 +560,21 @@ impl Outbox {
             .map(|publisher| publisher.delivery_changes())
     }
 
+    /// When a row stored now was stored, for [`Self::stream_deadline`] alone. This clock falls
+    /// behind the wall clock by all the time the computer sleeps, so never compare it with a time
+    /// that anyone else wrote.
     pub(super) fn now_ms(&self) -> u64 {
         // Anchor stored wall-clock timestamps to a monotonic clock so wall-clock
         // corrections cannot extend the unacknowledged-publish wait beyond 30 seconds.
         self.clock
             .0
             .saturating_add(self.clock.1.elapsed().as_millis() as u64)
+    }
+
+    /// Set this outbox's clock back, as a sleep of `ms` leaves it.
+    #[cfg(test)]
+    pub(super) fn sleep_for_test(&mut self, ms: u64) {
+        self.clock.0 -= ms;
     }
 
     pub(super) fn stream_deadline(&self, row: &Row) -> Option<tokio::time::Instant> {

@@ -1937,12 +1937,12 @@ fn record_describes(without: &Value, with: &Value) {
         (
             "without-sealed-history.json",
             without,
-            include_str!("../../../../test-vectors/thalamus-sealed-history-describe-v5.2/without-sealed-history.json"),
+            include_str!("../../../../test-vectors/thalamus-sealed-history-describe-v5.4/without-sealed-history.json"),
         ),
         (
             "with-sealed-history.json",
             with,
-            include_str!("../../../../test-vectors/thalamus-sealed-history-describe-v5.2/with-sealed-history.json"),
+            include_str!("../../../../test-vectors/thalamus-sealed-history-describe-v5.4/with-sealed-history.json"),
         ),
     ];
     for (name, answer, recorded) in samples {
@@ -2448,6 +2448,8 @@ async fn a_moved_chat_starts_under_its_name_and_the_harnesss_own_id() {
 #[path = "sealed_beside.rs"]
 mod beside;
 
+#[path = "sealed_carried.rs"]
+mod carried;
 #[path = "sealed_calls_elsewhere.rs"]
 mod elsewhere;
 #[path = "sealed_formats.rs"]

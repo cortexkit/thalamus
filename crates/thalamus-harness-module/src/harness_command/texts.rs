@@ -246,8 +246,7 @@ pub(super) fn why_failed(row: &Row) -> String {
     }
 }
 
-/// After a removal, or in place of one that would remove nothing. `before` and `after` are
-/// the program's rows around it.
+/// After a removal. `before` and `after` are the program's rows around it.
 pub(super) fn removed(before: &Row, after: &Row) -> String {
     if before.harness == pi::PI {
         return pi::removed(before, after);
@@ -274,9 +273,6 @@ pub(super) fn removed(before: &Row, after: &Row) -> String {
 }
 
 pub(super) fn nothing_to_remove(harness: &str) -> String {
-    if harness == pi::PI {
-        return pi::NOTHING_TO_REMOVE.into();
-    }
     format!(
         "There is nothing to remove: CortexKit hasn't installed {} on this computer.",
         name(harness)
@@ -289,6 +285,8 @@ pub(super) fn left(harness: &str) -> String {
         name(harness)
     )
 }
+
+pub(super) const WAITS_FOR_CONFIRMATION: &str = "CortexKit waits until you confirm on this computer that it's you. If nothing asks you, press Ctrl-C and run the command in a terminal.";
 
 pub(super) fn lost_sight(harness: &str) -> String {
     format!(

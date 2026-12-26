@@ -527,7 +527,7 @@ fn launch_host(
     }
     let mut inherited = Vec::new();
     if let (Some(link), Some((url, token))) = (&spec.plugin_link, &plugin) {
-        command.env(&link.url_variable, url);
+        command.envs(link.addresses(url));
         match &link.token_fd_variable {
             _ if link.withhold_token => {}
             Some(variable) => {
@@ -1687,7 +1687,9 @@ async fn serve(
         ops_changed: tokio::sync::Notify::new(),
     });
     if let Some((listener, token)) = plugin {
-        tokio::spawn(super::plugin::serve(listener, token, holder.clone()));
+        let list = spec.plugin_link.as_ref();
+        let list = list.and_then(|link| link.model_list.clone());
+        tokio::spawn(super::plugin::serve(listener, token, holder.clone(), list));
     }
     if let Some((listener, proxy)) = proxy {
         tokio::spawn(super::proxy::serve(listener, holder.clone(), proxy));

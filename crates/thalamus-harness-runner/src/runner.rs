@@ -61,6 +61,7 @@ pub mod host;
 pub(crate) mod host_drain;
 pub use host_drain::CALLS_SETTLE_WITHIN;
 mod ended_scope;
+pub mod from_backup;
 pub(crate) use send::newer_scope;
 pub mod host_journal;
 pub mod host_parts;
@@ -109,7 +110,7 @@ pub mod recovery_reads;
 pub mod request_rides;
 pub mod restored;
 pub mod retention;
-mod returning;
+pub(crate) mod returning;
 mod rich_ui;
 pub mod routing;
 pub mod run_params;
@@ -170,7 +171,11 @@ pub mod test_senders_refresh;
 #[cfg(any(test, feature = "test-seams"))]
 pub mod tests;
 #[cfg(test)]
+mod tests_folder_gone;
+#[cfg(test)]
 mod tests_idle_heads;
+#[cfg(any(test, feature = "test-seams"))]
+pub mod tests_intake_cost;
 #[cfg(test)]
 mod tests_isolation;
 #[cfg(test)]
@@ -182,7 +187,7 @@ pub mod tests_sweep_cost;
 #[cfg(test)]
 mod tests_sweep_sets;
 pub mod thinking;
-mod turn_events;
+pub(crate) mod turn_events;
 #[cfg(any(test, feature = "test-seams"))]
 pub use tests::fakes as test_fakes;
 /// Build the publisher's event bodies for comparison with the payer-runs-v1 rows.
@@ -233,6 +238,7 @@ mod tests_window_writer_cost;
 pub mod tool_calls;
 pub mod tool_result;
 pub mod turn_notes;
+mod unowned;
 pub mod usage;
 pub mod user_commands;
 mod window;
@@ -596,6 +602,9 @@ pub const GROUPS_PI: &[&str] = &[
     // Either message also lets go a call that its provider holds, for example until a person
     // approves it (`native_tools::held_release`).
     groups::HELD_RELEASE,
+    // A run whose session's scope has ended waits a minute for a later epoch of it, and then
+    // ends with a reason of its own (`crate::scope_epochs`).
+    groups::SCOPE_END_WAIT,
     // `session.stop_all` ends the turn as an immediate Stop does, then asks every tool
     // provider of the plan to stop what it runs for the session (`runner::stop_all`).
     groups::STOP_ALL,
@@ -625,6 +634,9 @@ pub const GROUPS_PI: &[&str] = &[
     // own request showed. A call's result is read from the entry Pi stored for it
     // (`runner::output_refs`).
     groups::OUTPUT_REFS,
+    // The runner cuts every result itself, whichever host runs, and saves what it cuts
+    // (`native_tools::saved_outputs`).
+    groups::SAVED_OUTPUT,
 ];
 /// `description` (a host's `role.describe`) with `restart_survival` declared. The
 /// contract accepts that capability only beside `interrupt_reason` and `live_events`,
@@ -848,6 +860,7 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // A reply's output references resolve once it is stored, against the part numbers
     // its own request showed the model, recorded when each part was first numbered.
     groups::OUTPUT_REFS,
+    groups::SAVED_OUTPUT,
     // Run limits: the plugin sets each request's output cap, a `tools: []` session is
     // offered no tools, and the module counts a run's stored steps, refuses a request
     // past the limit and doesn't run the last allowed step's tool calls.
@@ -925,6 +938,9 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // Either message also lets go a call that its provider holds, for example until a person
     // approves it (`native_tools::held_release`).
     groups::HELD_RELEASE,
+    // A run whose session's scope has ended waits a minute for a later epoch of it, and then
+    // ends with a reason of its own (`crate::scope_epochs`).
+    groups::SCOPE_END_WAIT,
     // `session.stop_all` ends the turn as an immediate Stop does, then asks every tool
     // provider of the plan to stop what it runs for the session (`runner::stop_all`).
     groups::STOP_ALL,
@@ -1014,6 +1030,9 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     // Either message also lets go a call that its provider holds, for example until a person
     // approves it (`native_tools::held_release`).
     groups::HELD_RELEASE,
+    // A run whose session's scope has ended waits a minute for a later epoch of it, and then
+    // ends with a reason of its own (`crate::scope_epochs`).
+    groups::SCOPE_END_WAIT,
     groups::STRUCTURED_OUTPUT,
     groups::SUBMIT_STREAMED_SIBLINGS,
     groups::PLANS,
@@ -1194,6 +1213,7 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     // own request showed. A call's result is read from the message after it in Claude Code's
     // session file (`runner::output_refs`).
     groups::OUTPUT_REFS,
+    groups::SAVED_OUTPUT,
 ];
 pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::ROLE_DESCRIBE,
@@ -1333,6 +1353,9 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     // Either message also lets go a call that its provider holds, for example until a person
     // approves it (`native_tools::held_release`).
     groups::HELD_RELEASE,
+    // A run whose session's scope has ended waits a minute for a later epoch of it, and then
+    // ends with a reason of its own (`crate::scope_epochs`).
+    groups::SCOPE_END_WAIT,
     groups::CLIENT_MESSAGE_ID,
     // The shared runner serves these on every host; each is proven on the real agent
     // (`antigravity::host::tests_real::parity`).
@@ -1418,6 +1441,7 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     // own request showed. A call's result is read from its own step, without the notes the
     // tool server put at its end (`runner::output_refs`).
     groups::OUTPUT_REFS,
+    groups::SAVED_OUTPUT,
 ];
 
 /// The delivery modes Antigravity sessions take. The agent has no place for a system text in
@@ -2041,7 +2065,7 @@ impl Binding {
 }
 
 pub fn route_session_ref(harness: &str, session: &str) -> String {
-    crate::move_sessions::session_ref(crate::runner_module(harness), harness, session)
+    crate::move_sessions::session_ref(crate::MODULE_ID, harness, session)
 }
 
 /// The project root as the daemon spells it on every route bind (`cortexkit-paths`'s
@@ -2619,7 +2643,7 @@ impl RunRecord {
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 pub struct Runner {
-    self_ref: std::sync::Weak<Runner>,
+    pub(crate) self_ref: std::sync::Weak<Runner>,
     pub store: Store,
     ledger: crate::management::SharedLedger,
     /// Delivery receipts, read without holding `ledger` or the store's writer: a plain
@@ -2647,6 +2671,8 @@ pub struct Runner {
     /// may; health names it instead ([`Runner::held_stall_reason`]).
     held_stalls: Mutex<BTreeMap<String, (Vec<String>, u64)>>,
     stalled_starters: Mutex<BTreeMap<String, delivery::StarterStall>>,
+    /// The sessions with a wait for their host that is past its time ([`host_wait`]).
+    overdue_waits: Mutex<BTreeMap<String, host_wait::Overdue>>,
     /// Sessions of a restored store whose repair waits until their host's history can be
     /// read ([`Runner::restore_lost`]); recovery repairs each ([`restored`]).
     restore_pending: Mutex<BTreeMap<String, restored::Pending>>,
@@ -2658,6 +2684,8 @@ pub struct Runner {
     clock: Clock,
     /// Set by a module start, and empty for an offline command ([`steady_clock`]).
     steady_clock: std::sync::OnceLock<steady_clock::SteadyClock>,
+    /// Set by a module start ([`Runner::save_outputs_below`]).
+    saved_outputs: std::sync::OnceLock<Arc<crate::native_tools::saved_outputs::Keeper>>,
     pub compaction: std::sync::RwLock<Option<Arc<Compacting>>>,
     pub recovery: Mutex<events::Recovery>,
     recovery_changed: tokio::sync::Notify,
@@ -2682,7 +2710,8 @@ pub struct Runner {
     command_tasks: user_commands::Tasks,
     /// What each running model can take as input, keyed by session, host session and
     /// model (see [`Runner::attachment_input`]).
-    model_inputs: Mutex<BTreeMap<String, cortexkit_role_llm_runner::read::HeadInput>>,
+    /// What a host said about a model's inputs, with the time until it is used.
+    model_inputs: Mutex<BTreeMap<String, (cortexkit_role_llm_runner::read::HeadInput, u64)>>,
     /// Unsupported operations already logged for each session, so a retrying caller
     /// leaves one useful warning rather than filling the log with the same refusal.
     unserved_ops: Mutex<std::collections::HashSet<(String, String)>>,
@@ -2720,7 +2749,7 @@ pub struct Runner {
     pub daemon_upgrade: Arc<daemon_upgrade::Upgrade>,
     shutdown_tools: Arc<shutdown_tools::Calls>,
     move_cover: std::sync::OnceLock<crate::agent_streams::producer::Cover>,
-    move_receiver: std::sync::OnceLock<crate::agent_data::receive::Receiver>,
+    pub(crate) move_receiver: std::sync::OnceLock<crate::agent_data::receive::Receiver>,
     harness_move_root: std::sync::OnceLock<std::path::PathBuf>,
     /// Reads the move packages of other modules.
     package_source: std::sync::OnceLock<Arc<dyn harness_move::PackageSource>>,
@@ -2738,6 +2767,7 @@ pub struct Runner {
     /// ([`Runner::rescoped`]).
     rescoped: Mutex<std::collections::BTreeSet<String>>,
     later_scopes: later_scope::LaterScopes,
+    owned: unowned::Owned,
     /// The providers whose auth plugin reads a session's cache policy, and each session's
     /// cache clock as that plugin reported it ([`cache_policy`]).
     effort_catalog: std::sync::OnceLock<Arc<effort_catalog::Catalog>>,
@@ -2782,6 +2812,7 @@ pub struct Runner {
     /// The exact output cap last answered to each session's host plugin, if any.
     answered_output_caps: Mutex<BTreeMap<String, Option<u64>>>,
     delivery_offers: Mutex<std::collections::BTreeSet<String>>,
+    stopping_everything: Mutex<stop_all::InProgress>,
     /// The parts each session's signed floor leaves out of a request rendered without a
     /// compaction view, kept while nothing they were read from can change
     /// ([`signed_floor::FloorDrops`]).
@@ -2799,6 +2830,13 @@ pub struct Runner {
     /// files. Not set: nothing is sealed.
     seals: closed::seal::Seals,
     closed_files: std::sync::OnceLock<closed::files::ClosedFiles>,
+    /// [`crate::agent_data::parts::MOVES_SEALED_PARTS`], which a test can turn on.
+    pub(crate) moves_sealed_parts: std::sync::atomic::AtomicBool,
+    /// Held while the container of a sealed part is discarded.
+    pub(crate) part_discards: tokio::sync::Mutex<()>,
+    folder_look: std::sync::RwLock<send::folder::FolderLook>,
+    #[cfg(any(test, feature = "test-seams"))]
+    pub part_stops: crate::agent_data::parts::stops::Stops,
     /// The provider reads refused because the store or the host couldn't be read, tried
     /// again in the background ([`compaction::read_retry`]).
     read_retries: compaction::read_retry::ReadRetries,
@@ -3151,6 +3189,7 @@ impl Runner {
             observation_errors: Mutex::new(BTreeMap::new()),
             held_stalls: Mutex::new(BTreeMap::new()),
             stalled_starters: Mutex::new(BTreeMap::new()),
+            overdue_waits: Mutex::new(BTreeMap::new()),
             restore_pending: Mutex::new(BTreeMap::new()),
             model_inputs: Mutex::new(BTreeMap::new()),
             unserved_ops: Default::default(),
@@ -3163,6 +3202,7 @@ impl Runner {
             returning: Default::default(),
             clock,
             steady_clock: Default::default(),
+            saved_outputs: Default::default(),
             compaction: std::sync::RwLock::new(None),
             recovery: Mutex::new(events::Recovery::default()),
             recovery_changed: tokio::sync::Notify::new(),
@@ -3202,6 +3242,7 @@ impl Runner {
             pi_move_versions: Default::default(),
             rescoped: Default::default(),
             later_scopes: Default::default(),
+            owned: Default::default(),
             effort_catalog: Default::default(),
             budget_release_worker: Default::default(),
             media_starts: Default::default(),
@@ -3233,12 +3274,18 @@ impl Runner {
             route_preflights: Mutex::new(std::collections::BTreeSet::new()),
             answered_output_caps: Mutex::default(),
             delivery_offers: Mutex::new(std::collections::BTreeSet::new()),
+            stopping_everything: Mutex::default(),
             floor_drops: Default::default(),
             message_numbers: Default::default(),
             hook_times: Default::default(),
             number_fill: Default::default(),
             seals: Default::default(),
             closed_files: std::sync::OnceLock::new(),
+            moves_sealed_parts: crate::agent_data::parts::MOVES_SEALED_PARTS.into(),
+            part_discards: Default::default(),
+            folder_look: std::sync::RwLock::new(send::folder::not_there),
+            #[cfg(any(test, feature = "test-seams"))]
+            part_stops: Default::default(),
             read_retries: Default::default(),
             #[cfg(any(test, feature = "test-seams"))]
             transcript_reads: std::sync::atomic::AtomicU64::new(0),
@@ -3948,8 +3995,9 @@ impl Runner {
         // Refuse a reasoning mode that the harness doesn't serve before recovery or send
         // replay can touch the store, even when the caller supplied no send_id.
         if method == ops::SESSION_SEND {
-            self.check_reasoning_mode(binding.harness(), &params)
-                .await?;
+            // Boxed: held in place, both would add to the stack of every request.
+            Box::pin(self.check_reasoning_mode(binding.harness(), &params)).await?;
+            Box::pin(self.check_owned(binding)).await?;
         }
         if matches!(
             method,

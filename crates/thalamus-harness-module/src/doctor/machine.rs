@@ -4,13 +4,12 @@ use crate::opencode2::machine_config::Paths;
 use crate::settings::Settings;
 use cortexkit_doctor::{Finding, PathCategory};
 use std::io;
-use std::path::Path;
 
 pub(super) fn check(settings: &Settings, out: &mut Vec<Finding>) {
     check_at(
         settings,
         Paths::system,
-        managed_settings::platform_path(),
+        managed_settings::check_computer,
         out,
     );
 }
@@ -18,7 +17,7 @@ pub(super) fn check(settings: &Settings, out: &mut Vec<Finding>) {
 pub(super) fn check_at(
     settings: &Settings,
     opencode: impl FnOnce() -> io::Result<Paths>,
-    claude: &Path,
+    claude: impl FnOnce() -> Result<(), String>,
     out: &mut Vec<Finding>,
 ) {
     if let Some(path) = settings
@@ -37,7 +36,7 @@ pub(super) fn check_at(
             ]),
         );
     }
-    if settings.claude_code.enabled && managed_settings::check(claude).is_err() {
+    if settings.claude_code.enabled && claude().is_err() {
         finding(
             out,
             "claude_code.managed_policy",

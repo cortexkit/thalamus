@@ -135,12 +135,6 @@ impl Tasks {
             .unwrap_or_else(|p| p.into_inner())
             .retain(|key, _| key.0 != session);
     }
-    pub(super) fn forget_call(&self, session: &str, key: &str) {
-        self.pulls
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&(session.into(), key.into()));
-    }
 }
 
 impl Flight {

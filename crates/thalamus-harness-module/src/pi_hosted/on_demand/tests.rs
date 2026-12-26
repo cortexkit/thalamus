@@ -265,7 +265,7 @@ impl Rig {
         let mut open = json!({
             "protocol_version": PROTOCOL_VERSION, "request_id": uuid::Uuid::new_v4(),
             "session_id": generation.native_id().unwrap_or_else(|| "native".into()), "session_file": generation.request.paths.session_file,
-            "cwd": cwd, "pi_version":crate::pi_head::open::SUPPORTED_PI_VERSIONS[0], "outbox":1,
+            "cwd": cwd, "pi_version":crate::harness_versions::OLDEST_PI, "outbox":1,
             "model":{"provider":"test", "id":"test", "context_window":10000, "max_output_tokens":1000},
         });
         if let Some(token) = token {

@@ -16,17 +16,10 @@ pub(crate) fn plugin_protocol() -> String {
     format!("pi-head/{PROTOCOL_VERSION}")
 }
 
-/// The Pi versions tested on real Pi: their session journal and extension interface. A
-/// newer 1.x attaches as well and is served like the newest one here; which versions attach
-/// is [`crate::harness_versions::pi_refusal`]. The extension keeps the same list
-/// (`SUPPORTED_VERSIONS` in pi-extension/thalamus/head/bootstrap.ts), and a test keeps the
-/// two equal.
-#[cfg(test)]
-pub(crate) const SUPPORTED_PI_VERSIONS: &[&str] = &[
-    "1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.0", "1.9.1", "1.10.0", "1.11.0",
-];
-/// The newest release tested, which a newer one is served like.
-pub(crate) const DEFAULT_PI_VERSION: &str = "1.11.0";
+/// The newest release tested on real Pi, which a newer one is served like. All tested ones are
+/// in pi-extension/thalamus/test/pi-versions.ts; which others attach is
+/// [`crate::harness_versions::pi_refusal`].
+pub(crate) const DEFAULT_PI_VERSION: &str = "1.12.0";
 /// How the module controls an attached Pi's turns, named in the attach reply. The
 /// extension attaches only when the reply names it (`RUN_CONTROL` in
 /// pi-extension/thalamus/head/bootstrap.ts), so an extension and a module that split
@@ -233,7 +226,6 @@ impl Endpoint {
             Some(host.clone() as Arc<dyn crate::runner::host::Host>),
         );
         tools.fence_interrupts(crate::pi_head::HARNESS);
-        host.set_interrupt_tools(&tools);
         Arc::new_cyclic(|this: &std::sync::Weak<Self>| {
             let endpoint = this.clone();
             let weak_host = Arc::downgrade(&host);
