@@ -3,10 +3,12 @@
 //! A release of an agent's head is not proof of retirement: a merge also releases the old
 //! session. Journal the check with the release, and persist the proof before fencing the
 //! writer. A session that is streamed because its starter asked for it has no agent to ask
-//! about ([`owe`]). Its stream goes once the session is erased here.
+//! about ([`owe`]). Its stream goes once the session is erased here, and only if Engram says
+//! that no other computer has the chat: a restored store can hold a chat that went on elsewhere
+//! after the store was copied.
 
 use super::{
-    door::{Door, DoorError, Transport},
+    door::{Door, DoorError, Place, Transport},
     producer::Cover,
     refusals::{self, Next},
     ContainerNaming,
@@ -29,6 +31,11 @@ const CLOSED_POLL_MS: u64 = 3_600_000;
 const MAX_FAILURES: u32 = 12;
 const FIRST_BACKOFF_MS: u64 = 5_000;
 const MAX_BACKOFF_MS: u64 = 300_000;
+/// How long a retired head's stream waits for the next try after [`MAX_FAILURES`].
+const LATE_RETRY_MS: u64 = 3_600_000;
+/// How a warning says that the tries go on. It goes once one succeeds; a warning of a refusal for
+/// good stays.
+const TRIES_GO_ON: &str = "still fails and is tried again every hour";
 
 fn retry_delay(failures: u32, stop: bool) -> Option<u64> {
     (!stop && failures < MAX_FAILURES)
@@ -82,10 +89,13 @@ pub(crate) fn enqueue_closed(
 /// retires the session, also when a removals journal is replayed onto an older copy of the
 /// store: a copy from before this table existed has no such stream.
 ///
-/// The row names no agent. It is confirmed from the start, so nobody is asked, and it is
-/// deleted with the stream's cursor once the container is empty: a session of the same
-/// name can be started again and is then streamed from its beginning.
-pub(crate) fn owe(tx: &Connection, session: &str, now: u64) -> rusqlite::Result<()> {
+/// The row names no agent, so none is asked about. It is deleted with the stream's cursor once
+/// the container is empty: a session of the same name can be started again and is then streamed
+/// from its beginning.
+///
+/// `ours` says that the container is known to be this computer's to empty. Otherwise the row
+/// waits, also over a restart, until Engram has said where the chat is ([`Worker::is_ours`]).
+pub(crate) fn owe(tx: &Connection, session: &str, ours: bool, now: u64) -> rusqlite::Result<()> {
     let known: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='harness_runner_stream_discard')",
         [],
@@ -95,13 +105,15 @@ pub(crate) fn owe(tx: &Connection, session: &str, now: u64) -> rusqlite::Result<
         tx.execute(
             "INSERT INTO harness_runner_stream_discard
                  (session_ref, agent_id, active_container, confirmed, due_at_ms)
-             VALUES (?1, '', ?2, 1, ?3)
+             VALUES (?1, '', ?2, ?3, ?4)
              ON CONFLICT(session_ref) DO UPDATE SET
-                 agent_id='', active_container=excluded.active_container, confirmed=1,
-                 due_at_ms=excluded.due_at_ms, failures=0, warning=NULL",
+                 agent_id='', active_container=excluded.active_container,
+                 confirmed=excluded.confirmed, due_at_ms=excluded.due_at_ms, failures=0,
+                 warning=NULL",
             params![
                 session,
                 ContainerNaming::SessionRef.container(session),
+                ours,
                 sql_time(now)
             ],
         )?;
@@ -109,12 +121,45 @@ pub(crate) fn owe(tx: &Connection, session: &str, now: u64) -> rusqlite::Result<
     Ok(())
 }
 
-/// The sessions whose container is still to be emptied.
+/// Take up again what an older build gave up: a row that names no agent, because that build asked
+/// Agents and Projects about it and stopped at the refusal, and one that failed for half an hour.
+/// The latter build took the container's name out of a confirmed row as if it were empty.
+pub(super) fn take_up_stopped(store: &SqliteStore) -> Result<(), crate::Error> {
+    store.with_conn_fenced(|tx| {
+        tx.execute(
+            "UPDATE harness_runner_stream_discard SET due_at_ms=0, failures=0, warning=NULL
+             WHERE agent_id='' AND confirmed=0 AND due_at_ms IS NULL",
+            [],
+        )?;
+        let given_up: Vec<String> = tx
+            .prepare(
+                "SELECT session_ref FROM harness_runner_stream_discard
+                 WHERE due_at_ms IS NULL AND warning LIKE '%retry limit reached%'",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for session in given_up {
+            tx.execute(
+                "UPDATE harness_runner_stream_discard SET due_at_ms=0, failures=0, warning=NULL,
+                     active_container=COALESCE(active_container,?2) WHERE session_ref=?1",
+                [
+                    &session,
+                    &crate::agent_data::STREAM_NAMING.container(&session),
+                ],
+            )?;
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// The sessions whose container is still to be emptied, also those of which Engram hasn't said
+/// yet whether they are this computer's.
 pub(super) fn owed(store: &SqliteStore) -> Result<BTreeSet<String>, crate::Error> {
     Ok(store.with_read(|conn| {
         conn.prepare(
             "SELECT session_ref FROM harness_runner_stream_discard
-             WHERE due_at_ms IS NOT NULL AND confirmed = 1",
+             WHERE due_at_ms IS NOT NULL AND (confirmed = 1 OR agent_id = '')",
         )?
         .query_map([], |row| row.get(0))?
         .collect()
@@ -248,7 +293,7 @@ impl Pending {
                     self.warning,
                 ],
             )?;
-            if self.confirmed {
+            if self.confirmed && !self.ends_with_session() {
                 tx.execute(
                     "UPDATE harness_runner_stream_discard SET confirmed=1, due_at_ms=?2, failures=0
                      WHERE agent_id=?1 AND confirmed=0 AND session_ref IN (
@@ -265,33 +310,48 @@ impl Pending {
     fn refused(&mut self, now: u64, op: &str, error: &DoorError, stop: bool) {
         self.failures += 1;
         let mut delay = retry_delay(self.failures, stop);
-        if delay.is_none() && !stop && self.ends_with_session() {
+        if delay.is_none() && !stop {
             // Nobody else would ever remove what the person deleted here.
-            delay = Some(MAX_BACKOFF_MS);
+            delay = Some(if self.ends_with_session() {
+                MAX_BACKOFF_MS
+            } else {
+                self.drop_retry_warning();
+                if self.warning.is_none() {
+                    self.warning = Some(format!(
+                        "{op} {TRIES_GO_ON} for {}: {}",
+                        self.session, error.code
+                    ));
+                }
+                LATE_RETRY_MS
+            });
         }
         if let Some(delay) = delay {
+            let delay = if error.code == refusals::RESTORE_RECOVERY_PENDING {
+                delay.max(refusals::RESTORE_RETRY_MS)
+            } else {
+                delay
+            };
             self.due = Some(now.saturating_add(delay));
             tracing::info!(target: "agent_streams", session = %self.session, op, code = %error.code, delay, "stream discard will retry");
         } else {
-            let reason = if stop {
-                "refused"
-            } else {
-                "retry limit reached"
-            };
-            if stop {
-                tracing::error!(target: "agent_streams", session = %self.session, op, code = %error.code, "stream discard stopped");
-            } else {
-                tracing::warn!(target: "agent_streams", session = %self.session, op, code = %error.code, "stream discard retry limit reached");
-            }
-            self.warning = Some(format!(
-                "{op} {reason} for {}: {}",
-                self.session, error.code
-            ));
+            tracing::error!(target: "agent_streams", session = %self.session, op, code = %error.code, "stream discard stopped");
+            self.warning = Some(format!("{op} refused for {}: {}", self.session, error.code));
             if self.confirmed {
                 self.finish_container(now);
             } else {
                 self.due = None;
             }
+        }
+    }
+
+    /// A try succeeded, or a newer failure is about to be told: the warning that tries fail goes.
+    fn drop_retry_warning(&mut self) {
+        if self
+            .warning
+            .as_ref()
+            .is_some_and(|warning| warning.contains(TRIES_GO_ON))
+        {
+            self.warning = None;
         }
     }
 
@@ -410,11 +470,16 @@ impl Worker {
             return Ok(Some(due - now));
         }
 
-        if pending.confirmed {
+        if pending.confirmed || pending.ends_with_session() {
             if pending.ends_with_session() && !self.erased(&pending.session)? {
                 // The harness's copy goes first; its removal wakes this worker.
                 pending.due = Some(now.saturating_add(CONFIRM_MS));
                 pending.save(&self.store)?;
+                return Ok(Some(0));
+            }
+            // The answer counts for this try alone, also when the module stops in the middle.
+            let asked = !pending.confirmed;
+            if asked && !self.is_ours(&mut pending).await? {
                 return Ok(Some(0));
             }
             if pending.closed {
@@ -435,7 +500,10 @@ impl Worker {
                     }
                 }
             }
+            pending.confirmed = true;
             self.discard(&mut pending).await?;
+            // Another computer can take the stream before the next try.
+            pending.confirmed = !asked || pending.active.is_none();
             if pending.ends_with_session() && pending.active.is_none() && pending.warning.is_none()
             {
                 self.forget(&pending.session)?;
@@ -445,6 +513,7 @@ impl Worker {
         } else {
             match self.resolver.resolve(&pending.agent).await {
                 Ok(Resolution::Deleted) => {
+                    pending.drop_retry_warning();
                     let now = (self.clock)();
                     let first = *pending.first_deleted_at.get_or_insert(now);
                     let ready_at = first.saturating_add(CONFIRM_MS);
@@ -457,6 +526,7 @@ impl Worker {
                     }
                 }
                 Ok(Resolution::Live | Resolution::Archived) if pending.closed => {
+                    pending.drop_retry_warning();
                     pending.first_deleted_at = None;
                     pending.failures = 0;
                     pending.due = Some(now.saturating_add(CLOSED_POLL_MS));
@@ -499,21 +569,59 @@ impl Worker {
         Ok(Some(0))
     }
 
-    /// Whether nothing of the retired session is left on this computer. A record that isn't
-    /// expired is a later session of the same name.
+    /// Whether nothing of the retired session is left on this computer that can be deleted now.
+    /// A record that isn't expired is a later session of the same name.
     fn erased(&self, session: &str) -> Result<bool, crate::Error> {
         let Some(runner) = self.runner.as_ref().and_then(std::sync::Weak::upgrade) else {
             return Ok(true);
         };
         match runner.session(session).map_err(|why| why.message)? {
             Some(record) if record.expired_at.is_some() => {
-                runner.cleanup_complete(session, &record.lineage)
+                runner.erased_as_far_as_possible(session, &record)
             }
             _ => Ok(true),
         }
     }
 
-    /// Forget a stream that ended with its session, now that its container is empty.
+    /// Whether the stream of a session that was deleted here is this computer's to discard, as
+    /// Engram knows it. Asked right before every try, because Engram discards a stream without
+    /// looking at who has it now. The stream of a chat that another computer has is forgotten
+    /// here and never discarded; without an answer the question is asked again later.
+    async fn is_ours(&self, pending: &mut Pending) -> Result<bool, crate::Error> {
+        let container = pending
+            .active
+            .as_ref()
+            .expect("an unconfirmed stream still has its container");
+        let place = match self.door.place(container).await {
+            // The computer that had the chat last still uses it.
+            Ok(status) if status.place == Place::Free && status.in_use => {
+                Ok(Place::AnotherComputer)
+            }
+            Ok(status) => Ok(status.place),
+            Err(error) => Err(error),
+        };
+        let error = match place {
+            Ok(Place::ThisComputer | Place::Free | Place::None) => {
+                return Ok(true);
+            }
+            Ok(Place::AnotherComputer | Place::MovedAway) => {
+                tracing::info!(target: "agent_streams", session = %pending.session, "the deleted chat is in use on another computer; keeping its stream");
+                self.forget(&pending.session)?;
+                return Ok(false);
+            }
+            Ok(Place::Unavailable) => DoorError::new(
+                "unavailable",
+                "Engram can't say yet which computer has the chat",
+            ),
+            Err(error) => error,
+        };
+        pending.refused((self.clock)(), "session.status", &error, false);
+        pending.save(&self.store)?;
+        Ok(false)
+    }
+
+    /// Forget a stream that ended with its session: its container is empty, or another
+    /// computer's.
     fn forget(&self, session: &str) -> Result<(), crate::Error> {
         Ok(self.store.with_conn_fenced(|tx| {
             for table in [
@@ -544,6 +652,21 @@ impl Worker {
             pending.finish_container((self.clock)());
             return Ok(());
         }
+        // A part's container is filled again when its chat moves again. The copy waits until a
+        // discard that is on its way has ended, and none begins before the move is over.
+        let runner = self.runner.as_ref().and_then(std::sync::Weak::upgrade);
+        let _alone = match &runner {
+            Some(runner) if pending.ends_with_session() => Some(runner.part_discards.lock().await),
+            _ => None,
+        };
+        if pending.ends_with_session()
+            && self
+                .store
+                .with_read(|conn| crate::agent_data::parts::is_sending(conn, container))?
+        {
+            pending.due = Some((self.clock)().saturating_add(CONFIRM_MS));
+            return Ok(());
+        }
         let result = match self.cover.quiesce(&pending.session).await {
             Ok(true) => self.door.discard(container).await,
             Ok(false) => Err(DoorError::new(
@@ -556,6 +679,7 @@ impl Worker {
         match result {
             Ok(floor) => {
                 tracing::info!(target: "agent_streams", session = %pending.session, floor, "retired head's stream discarded");
+                pending.drop_retry_warning();
                 pending.finish_container(now);
             }
             Err(error) => {

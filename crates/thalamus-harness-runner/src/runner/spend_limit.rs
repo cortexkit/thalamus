@@ -1,0 +1,117 @@
+//! A send can ask for its run to end instead of waiting for a spending limit.
+
+use super::*;
+use cortexkit_role_budget::SpendLimitReached;
+use cortexkit_role_llm_runner::run::RunError;
+
+pub(super) use cortexkit_role_llm_runner::{
+    errors::SPEND_LIMIT_REACHED as REASON, send::ON_SPEND_LIMIT_FIELD as FIELD,
+};
+/// What a send without the member asks for.
+pub(super) const WAIT: &str = "wait";
+const REFUSE: &str = "refuse";
+pub(crate) const ACCOUNT_FOR_CARD: &str = "account_for_card";
+
+pub(crate) fn no_card(question: &mut Value) {
+    question["card"] = json!("never");
+}
+
+pub(super) fn requested(send: &Map<String, Value>) -> Result<bool, Refusal> {
+    match send.get(FIELD) {
+        None => Ok(false),
+        Some(value) => match value.as_str() {
+            Some(WAIT) => Ok(false),
+            Some(REFUSE) => Ok(true),
+            _ => Err(Refusal::invalid(FIELD)),
+        },
+    }
+}
+
+impl Runner {
+    pub(super) fn check_on_spend_limit(&self, send: &Map<String, Value>) -> Result<(), Refusal> {
+        if send.contains_key(FIELD)
+            && !self
+                .spend_limit_refusals
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(Refusal::invalid(FIELD));
+        }
+        requested(send).map(|_| ())
+    }
+
+    pub fn set_spend_limit_refusals(&self, on: bool) {
+        self.spend_limit_refusals
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Retire the prompt and finish its run in one write. If the host already holds
+    /// the prompt, leave its delivery receipt alone: the words may be in host history.
+    pub(super) fn refuse_spend_before_handover(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        asked: &RunRecord,
+        detail: Option<&SpendLimitReached>,
+    ) -> Result<(), Refusal> {
+        let ledger = self
+            .ledger
+            .lock()
+            .map_err(|_| Refusal::transient("ledger unavailable"))?;
+        let now = self.now();
+        let retired = self.store.write(session_ref, |tx| {
+            let Some(mut run) = tx.run_state::<RunRecord>(&asked.run_id)? else {
+                return Ok(None);
+            };
+            if run.state != "pending" || run.cancel_requested {
+                return Ok(None);
+            }
+            let Some(mut send) = tx
+                .send::<SendRecord>(&run.send_id)?
+                .filter(|send| send.state == SendState::Accepted && send.delivered.is_none())
+            else {
+                return Ok(None);
+            };
+            let retired = match tx.delivery_receipt(&send.delivery_id)? {
+                Some(_) => tx.retire_unhanded(&ledger, &send.delivery_id, now)?,
+                None => match send
+                    .prompt
+                    .as_deref()
+                    .and_then(|prompt| self.delivery_request(session, &send, prompt))
+                {
+                    Some(request) => tx.retire_unadmitted(&ledger, request, now)?,
+                    None => store::Retired::Nothing,
+                },
+            };
+            if matches!(retired, store::Retired::Handed) {
+                return Ok(None);
+            }
+            super::events::mark_not_delivered(&mut send, REASON);
+            tx.put_send(&send.send_id, &send)?;
+            self.end_at_spend_limit_in(tx, &mut run, detail)?;
+            Ok(Some(retired))
+        })?;
+        drop(ledger);
+        if let Some(store::Retired::Now(notice)) = retired {
+            notice.publish();
+        }
+        Ok(())
+    }
+
+    pub(super) fn end_at_spend_limit_in(
+        &self,
+        tx: &mut store::Tx<'_>,
+        run: &mut RunRecord,
+        detail: Option<&SpendLimitReached>,
+    ) -> rusqlite::Result<()> {
+        let mut error = RunError::new("permanent", "the spending limit was reached", REASON);
+        error.detail = detail.map(|detail| json!(detail));
+        run.state = "error".into();
+        run.reason = None;
+        run.error = Some(json!(error));
+        run.restart = None;
+        run.ended_at = Some(self.now());
+        tx.put_run_state(&run.run_id, run)?;
+        tx.event(json!({"event": "run_ended", "run_id": run.run_id, "state": "error"}));
+        Ok(())
+    }
+}

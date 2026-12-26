@@ -108,6 +108,11 @@ impl<'a, W: Write> Transcript<'a, W> {
         !self.broca
     }
 
+    /// Whether the rows go to Model Runner instead of a session of this runner.
+    pub(super) fn is_for_broca(&self) -> bool {
+        self.broca
+    }
+
     pub fn push(&mut self, source: Source, row: Option<&Value>) -> io::Result<()> {
         self.push_counted(source, row, &SourceCuts::new())
     }

@@ -24,6 +24,8 @@ staged build and the rollback to report `runner_window` or `thalamus_ledger`.
 A harness move with sealed parts is another. A build without `thalamus_closed_parts` would start
 its destination numbering messages from 1 and lose the sealed ones, so an open move must be
 finished or aborted before such a build may run.
+An unfinished re-import or release of a never-started import likewise requires
+`thalamus_import_deletion`. Completed imports do not require it.
 A namespace only the store holds is a leftover of removed code, which the staged build
 ignores the same way. Both are listed rather than silently skipped.
 
@@ -52,7 +54,9 @@ so a caller can match an approved exception against exactly one refusal. The cod
 staged_below_store, rollback_below_staged, rollback_unknown (the staged build raises the
 chain and no measured rollback reaches it), removals_journal_missing, removals_journal_behind
 (namespace `removals`, version the applied removals sequence), staged_sealed_move_unsupported and
-rollback_sealed_move_unsupported (namespace `thalamus_closed_parts`, version 1), and
+rollback_sealed_move_unsupported (namespace `thalamus_closed_parts`, version 1),
+staged_import_work_unsupported and rollback_import_work_unsupported (namespace
+`thalamus_import_deletion`, version 1), and
 staged_runner_window_unsupported and rollback_runner_window_unsupported (namespace
 `runner_window`, version 1).
 
@@ -70,6 +74,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from pathlib import Path
 
 
 class CannotMeasure(Exception):
@@ -114,6 +119,12 @@ def binary_chains(binary: str) -> dict[str, int]:
     return chains
 
 
+def store_uri(path: str, more: str = "") -> str:
+    """The read-only SQLite URI of the file `path`. SQLite decodes `%20` in a URI and ends the
+    path at `?` or `#`, so a path put in as it is could name another file."""
+    return f"{Path(path).absolute().as_uri()}?mode=ro{more}"
+
+
 def read_versions(uri: str) -> list[tuple[str, int]]:
     return read_store(uri)[0]
 
@@ -142,7 +153,7 @@ def read_store(uri: str) -> tuple[list[tuple[str, int]], int]:
 def store_state(path: str) -> tuple[dict[str, int], int]:
     # Read-only URI: the live module holds this store, and the check must not write to it.
     try:
-        rows, applied = read_store(f"file:{path}?mode=ro")
+        rows, applied = read_store(store_uri(path))
     except sqlite3.Error as err:
         # A fresh `sqlite3 .backup` of the store keeps its WAL journal mode but has no
         # -shm file, and a read-only open cannot create one, so it fails with "unable
@@ -152,7 +163,7 @@ def store_state(path: str) -> tuple[dict[str, int], int]:
         if os.path.exists(f"{path}-wal"):
             raise CannotMeasure(f"{path}: {err}") from err
         try:
-            rows, applied = read_store(f"file:{path}?mode=ro&immutable=1")
+            rows, applied = read_store(store_uri(path, "&immutable=1"))
         except sqlite3.Error as retry_err:
             raise CannotMeasure(f"{path}: {err}; immutable read: {retry_err}") from retry_err
         print(f"{path}: read as immutable (WAL-mode copy with no -wal file)")
@@ -198,26 +209,44 @@ def open_sealed_moves(path: str) -> bool:
 
 def store_holds(path: str, table: str, query: str) -> bool:
     """The answer of `query`, False when the store has no `table`."""
-    def read(uri: str) -> bool:
+    row = store_row(path, table, query)
+    return bool(row and row[0])
+
+
+def store_row(path: str, table: str, query: str) -> tuple | None:
+    """One read-only query result, or None when the store predates the table."""
+    def read(uri: str) -> tuple | None:
         conn = sqlite3.connect(uri, uri=True)
         try:
             if not conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
             ).fetchone():
-                return False
-            return bool(conn.execute(query).fetchone()[0])
+                return None
+            return conn.execute(query).fetchone()
         finally:
             conn.close()
 
     try:
-        return read(f"file:{path}?mode=ro")
+        return read(store_uri(path))
     except sqlite3.Error as err:
         if os.path.exists(f"{path}-wal"):
             raise CannotMeasure(f"{path}: {err}") from err
         try:
-            return read(f"file:{path}?mode=ro&immutable=1")
+            return read(store_uri(path, "&immutable=1"))
         except sqlite3.Error as retry_err:
             raise CannotMeasure(f"{path}: {err}; immutable read: {retry_err}") from retry_err
+
+
+def open_import_work(path: str) -> tuple[int, int]:
+    """Count sources with an unfinished re-import, and installed chats awaiting release."""
+    return store_row(
+        path, "thalamus_import_deletion",
+        "SELECT (SELECT COUNT(*) FROM ("
+        " SELECT harness, session FROM thalamus_import_claim WHERE phase<>'installed'"
+        " UNION SELECT harness, session FROM thalamus_import_preparation WHERE state IN ('preparing','ready')"
+        ") JOIN thalamus_import_deletion USING (harness, session)),"
+        " (SELECT COUNT(*) FROM thalamus_import_pending_release)",
+    ) or (0, 0)
 
 
 def check_runner_window(
@@ -258,6 +287,24 @@ def check_sealed_moves(
         if chains is None or chains.get("thalamus_closed_parts", 0) < 1
     ]
     return ["  harness moves: one with sealed parts is open"], refusals
+
+
+def check_import_work(
+    open_work: tuple[int, int], staged: dict[str, int], rollback: dict[str, int] | None
+) -> tuple[list[str], list[Refusal]]:
+    reimports, releases = open_work
+    if not (reimports or releases):
+        return [], []
+    counts = f"{reimports} open re-import(s) and {releases} owed release(s)"
+    return [f"  imports: {counts}"], [
+        Refusal(
+            "thalamus_import_deletion", 1, f"{name}_import_work_unsupported",
+            f"{name}_import_work_unsupported: {counts}; keep the current module running "
+            "so unfinished imports and releases can finish, then retry the check",
+        )
+        for name, chains in (("staged", staged), ("rollback", rollback))
+        if chains is None or chains.get("thalamus_import_deletion", 0) < 1
+    ]
 
 
 def check_removals(applied: int, records: int | None) -> tuple[list[str], list[Refusal]]:
@@ -350,6 +397,7 @@ def main(argv: list[str]) -> int:
         records = journal_records(args.store)
         pruned = pruned_runner_sessions(args.store)
         moving = open_sealed_moves(args.store)
+        importing = open_import_work(args.store)
     except CannotMeasure as err:
         print(f"COULD NOT MEASURE: {err}")
         return 2
@@ -386,6 +434,9 @@ def main(argv: list[str]) -> int:
     move_lines, move_refusals = check_sealed_moves(moving, staged, rollback)
     lines += move_lines
     refusals += move_refusals
+    import_lines, import_refusals = check_import_work(importing, staged, rollback)
+    lines += import_lines
+    refusals += import_refusals
     print("\n".join(lines))
     if refusals:
         print("REFUSED:")

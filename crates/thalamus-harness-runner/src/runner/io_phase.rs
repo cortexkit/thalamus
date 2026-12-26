@@ -257,7 +257,7 @@ impl Runner {
                 "host":row.host,"parked":row.parked,"expired_at":row.expired_at,
                 "ended_reason":row.ended_reason,
                 "render_tags":row.render_tags});
-            Ok((session, tx.transport()?.0, entries, retired))
+            Ok((session, tx.transport_seq()?.unwrap_or(0), entries, retired))
         })?;
         Ok(Version {
             session,

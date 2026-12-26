@@ -87,24 +87,35 @@ async fn read_changes(
     let _ = timeout(CATALOG_BUDGET, consumer.close()).await;
 }
 
+const TRACKER: &str = "astrocyte";
+
+/// What the daemon's list says of the Spending Tracker, which is `listed` there or not.
+/// Records are deleted unread only where there is none, and a list without it says so only
+/// once the daemon calls it `complete`: while the daemon reads its settings again, a module
+/// can be missing for a moment.
+fn installation(listed: bool, complete: Option<bool>) -> TrackerInstallation {
+    match (listed, complete) {
+        (true, _) => TrackerInstallation::Installed,
+        (false, Some(true)) => TrackerInstallation::Absent,
+        (false, _) => TrackerInstallation::Unknown,
+    }
+}
+
 async fn list_on_change(consumer: &SubcConsumer, generation: u64, source: &watch::Sender<Listing>) {
     if let Ok(Ok(mut subscription)) = timeout(CATALOG_BUDGET, consumer.catalog_watch()).await {
         // The daemon pushes the initial generation as well as later changes. Never
         // continue using a previous absence while the new generation is unread.
         while let Ok(Some(_)) = subscription.next().await {
             source.send_replace((generation, TrackerInstallation::Unknown));
-            let Ok(Ok(listing)) = timeout(CATALOG_BUDGET, consumer.catalog_list()).await else {
+            let asked = consumer.catalog_snapshot(Some(TRACKER));
+            let Ok(Ok(listing)) = timeout(CATALOG_BUDGET, asked).await else {
                 break;
             };
-            let installation = if listing
+            let listed = listing
                 .modules
                 .iter()
-                .any(|entry| entry.module_id == "astrocyte")
-            {
-                TrackerInstallation::Installed
-            } else {
-                TrackerInstallation::Absent
-            };
+                .any(|entry| entry.module_id == TRACKER);
+            let installation = installation(listed, listing.catalog_complete);
             source.send_replace((generation, installation));
         }
     }

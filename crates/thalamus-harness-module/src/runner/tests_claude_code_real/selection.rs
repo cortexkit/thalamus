@@ -370,9 +370,9 @@ async fn real_claude_code_holds_a_request_that_doesnt_carry_its_runs_selection()
     }
 }
 
-/// A send's selection the module can't run is refused before anything is written, naming
-/// the member: a model named by one of Claude Code's aliases, an effort level Claude Code
-/// doesn't name, and, on a send joining a running run, another model or another effort
+/// A send's selection the module can't run is refused before anything is written: a model named
+/// by one of Claude Code's aliases as one that isn't available here, and by the member an effort
+/// level Claude Code doesn't name, and, on a send joining a running run, another model or another effort
 /// (the effort is the model's `variant`, so both are refused as `model`). A plan's model
 /// is refused the same way at `session.refresh`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -380,8 +380,16 @@ async fn real_claude_code_holds_a_request_that_doesnt_carry_its_runs_selection()
 async fn real_claude_code_refuses_a_selection_it_cant_run() {
     let rig = Rig::start("real-claude-code-selection-refused").await;
     let binding = rig.binding("cc-selection-refused");
+    let alias = json!({"prompt": "never sent", "send_id": "refused",
+        "model": selected("sonnet", None), "plan": plan()});
+    let refusal = refused(&rig, &binding, "session.send", alias).await;
+    assert_eq!(
+        refusal.code,
+        cortexkit_role_llm_runner::errors::MODEL_UNKNOWN,
+        "{refusal:?}"
+    );
+    assert_eq!(refusal.detail.unwrap()["model"], "sonnet");
     for (model, field) in [
-        (selected("sonnet", None), "model"),
         (selected("claude-haiku-5-5", Some("4000")), "model.variant"),
         (selected("claude-haiku-5-5", Some("turbo")), "model.variant"),
     ] {

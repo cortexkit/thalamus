@@ -32,6 +32,7 @@ pub(super) async fn start_antigravity(
         let deps = deps(runner, &host, upstream, Some(resolver))?;
         return start_antigravity_with_deps(runner, ledger, host, deps).await;
     }
+    host.set_logins(crate::listed_logins::ListedLogins::new(resolver.clone()).following(runner));
     let deps = deps(runner, &host, Upstream::Google, Some(resolver))?;
     start_antigravity_with_deps(runner, ledger, host, deps).await
 }
@@ -97,6 +98,7 @@ pub(super) async fn start_claude_code(
         url: tools.url.clone(),
         lane: mcp::ModuleLane::new(runner.clone(), ledger.clone()),
     });
+    host.set_logins(crate::listed_logins::ListedLogins::new(resolver.clone()).following(runner));
     let (upstream, vault) = claude_code_gateway_ends(resolver.clone())?;
     let gateway = gateway::Gateway::start(gateway::GatewayConfig {
         upstream,

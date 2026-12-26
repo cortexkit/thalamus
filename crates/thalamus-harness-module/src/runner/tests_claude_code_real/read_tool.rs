@@ -84,3 +84,23 @@ async fn real_claude_code_read_png_tool_media_refs() {
     )
     .await;
 }
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN; loopback stand-in model"]
+async fn real_claude_code_hands_on_the_webp_of_a_tool_as_it_is() {
+    use crate::tests::tool_media_refs;
+    let script = json!({"cc-read-webp": [
+        {"tools": [{"name": "mcp__thalamus__read", "input": tool_media_refs::image_input()}]},
+        {"text": read_tool::CLOSING}
+    ]});
+    let rig = Rig::start_with("real-claude-code-read-webp", None, &script).await;
+    let binding = rig.binding("cc-read-webp");
+    rig.provider.modules.lock().unwrap().insert("aft".into());
+    let plan = tool_media_refs::webp_plan(&rig.provider);
+    let send = json!({"prompt": "[[script:cc-read-webp]] Read the picture.",
+        "send_id": "read-webp", "model": model(), "plan": plan});
+    let status = rig.turn(&binding, send).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    tool_media_refs::check_webp_reached(&rig.requests());
+}

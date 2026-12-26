@@ -250,30 +250,25 @@ impl<'a> Rows<'a> {
     /// saved copy; the index proves that the copy is the original.
     async fn originals(&self, mids: Vec<String>) -> Result<HashMap<String, Value>, Unread> {
         let (runner, reference, session) = (self.runner, &self.history.reference, self.session);
-        if session.harness != ANTIGRAVITY && session.host.is_some() {
-            return runner
-                .held_host_messages(reference, session, &mids)
-                .await
-                .map_err(|why| Unread::Now(why.to_owned()));
+        if session.harness == ANTIGRAVITY || session.host.is_none() {
+            return self.saved(mids).await.map_err(Unread::Broken);
         }
-        self.saved(mids).await.map_err(Unread::Broken)
+        runner
+            .held_host_messages(reference, session, &mids)
+            .await
+            .map_err(|why| Unread::Now(why.to_owned()))
     }
 
     /// The messages `mids` as the files say that the harness, or its saved copy, keeps.
     async fn saved(&self, mids: Vec<String>) -> Result<HashMap<String, Value>, String> {
         let (runner, reference, session) = (self.runner, &self.history.reference, self.session);
+        if session.harness == CLAUDE_CODE {
+            return runner.session_file_rows(reference, mids).await;
+        }
         let reader = runner
             .store
             .read(reference, |tx| tx.content_reader())
             .map_err(|error| error.to_string())?;
-        if session.harness == CLAUDE_CODE {
-            return tokio::task::spawn_blocking(move || {
-                let mids: Vec<&str> = mids.iter().map(String::as_str).collect();
-                reader.transcript_rows(&mids, super::super::store::entries::MAX_ENTRY_BYTES)
-            })
-            .await
-            .map_err(|error| error.to_string())?;
-        }
         if session.harness == ANTIGRAVITY {
             return tokio::task::spawn_blocking(move || {
                 let mids: Vec<&str> = mids.iter().map(String::as_str).collect();
@@ -366,7 +361,12 @@ impl<'a> Rows<'a> {
         let mut facts = match row.indexed.as_ref() {
             Some(indexed) => {
                 let native = runner
-                    .closed_read_row(reference, self.session, indexed)
+                    .closed_read_row(
+                        reference,
+                        self.session,
+                        indexed,
+                        self.purpose != Purpose::Sealed,
+                    )
                     .await
                     .map_err(|error| refuse(&error.message))?;
                 let facts = serde_json::from_str(&native)
@@ -378,9 +378,14 @@ impl<'a> Rows<'a> {
         told_by_facts(&mut entry, &mut facts);
         let reasoning = reasoning_beside(harness, raw, &entry, &mut facts)
             .ok_or_else(|| refuse("the reasoning beside the message can't be placed"))?;
-        if self.purpose != Purpose::InUse && row.indexed.is_some() && harness == CLAUDE_CODE {
-            add_unreported_calls(runner, reference, mid, &mut facts)
+        if self.purpose != Purpose::InUse && row.indexed.is_some() {
+            // The harness that a call came from may not have reported it either.
+            add_unreported_brought_calls(runner, reference, mid, &mut facts)
                 .map_err(|error| refuse(&error.message))?;
+            if harness == CLAUDE_CODE {
+                add_unreported_calls(runner, reference, mid, &mut facts)
+                    .map_err(|error| refuse(&error.message))?;
+            }
         }
         if self.purpose == Purpose::Sealed && row.indexed.is_some() {
             name_carriers(&entry, &mut facts);
@@ -729,6 +734,40 @@ fn add_unreported_calls(
     }
     if times.len() > reported {
         facts.insert("tool_times".into(), Value::Array(times));
+    }
+    Ok(())
+}
+
+/// [`add_unreported_calls`] for the calls that a change of harness brought into the session: what
+/// the display entry of such a call shows was kept with it.
+fn add_unreported_brought_calls(
+    runner: &Runner,
+    reference: &str,
+    mid: &str,
+    facts: &mut Map<String, Value>,
+) -> Result<(), Refusal> {
+    let kept = runner.store.read(reference, |tx| tx.kept_calls(mid))?;
+    let unreported = kept
+        .into_calls()
+        .into_iter()
+        .filter(|kept| kept.time.is_none() && kept.shown.is_some() && kept.call.call_key.is_some());
+    let mut added = unreported
+        .map(|kept| {
+            let mut time = json!(kept.shown);
+            time["tool_call_id"] = json!(kept.call.tool_call_id);
+            time["call_key"] = json!(kept.call.call_key);
+            if let Some(carrier) = kept.call.call_carrier {
+                time["call_carrier"] = json!(carrier);
+            }
+            time
+        })
+        .collect::<Vec<_>>();
+    if added.is_empty() {
+        return Ok(());
+    }
+    let times = facts.entry("tool_times").or_insert_with(|| json!([]));
+    if let Some(times) = times.as_array_mut() {
+        times.append(&mut added);
     }
     Ok(())
 }
