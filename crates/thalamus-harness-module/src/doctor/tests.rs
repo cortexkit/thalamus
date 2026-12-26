@@ -63,7 +63,7 @@ fn every_summary_fits_the_wire_limit() {
         );
         finding(&mut findings, id, vec![]);
     }
-    assert_eq!(findings.len(), 19);
+    assert_eq!(findings.len(), FINDINGS.len());
     CheckOutput::new(findings).unwrap();
 }
 
@@ -323,7 +323,7 @@ fn machine_checks_reuse_launch_refusals_and_respect_enablement() {
             &settings,
             || Ok(crate::opencode2::machine_config::Paths::under(machine)),
             || crate::claude_code::host::managed_settings::check(&claude),
-            || crate::antigravity::company::check(&agent),
+            || crate::antigravity::company::blocking(&agent),
             &mut findings,
         );
         findings

@@ -710,6 +710,10 @@ mod tests {
                 .unwrap()
                 .answered(&mut json!("same"));
         }
+        assert!(matches!(
+            start(&loops, "161", json!(1)),
+            Err((_, ToolCycle { calls: 8, .. }))
+        ));
         assert_eq!(
             loops.0.lock().unwrap()["session"]
                 .1
@@ -719,9 +723,5 @@ mod tests {
                 .len(),
             160
         );
-        assert!(matches!(
-            start(&loops, "161", json!(1)),
-            Err((_, ToolCycle { calls: 8, .. }))
-        ));
     }
 }

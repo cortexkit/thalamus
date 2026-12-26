@@ -440,8 +440,12 @@ pub(crate) fn from_effective(value: &Value) -> Result<Settings, Problem> {
 /// would start programs that are switched off.
 pub(crate) fn usable(approved: &Value) -> Option<Settings> {
     let mut view = approved.clone();
+    let members = view.as_object_mut()?;
+    if members.is_empty() {
+        return None; // It says nothing that the person chose.
+    }
     // As in `from_effective`, an older view enables no host that it doesn't describe.
-    view.as_object_mut()?
+    members
         .entry("antigravity")
         .or_insert_with(|| json!({"enabled": false}));
     loop {

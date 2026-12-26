@@ -369,7 +369,8 @@ async fn antigravity_does_not_start_under_a_companys_proxy() {
         .call(
             &chat,
             "session.send",
-            json!({"send_id": "one", "prompt": "hi"}),
+            json!({"send_id": "one", "prompt": "hi",
+                "model": {"provider": "google", "model": ANTIGRAVITY}}),
         )
         .await
         .unwrap();

@@ -1561,18 +1561,24 @@ async fn describe_declares_archive_release_and_no_externally_shipped_data() {
 
 #[tokio::test]
 async fn describe_names_the_formats_this_build_writes_and_reads_only_those() {
-    use crate::agent_data::receive::Kind;
+    use crate::agent_data::receive::{read_formats, Kind};
     let f = fixture();
     let opencode = OpenCodeVersions::new(Ok("2.4.3"));
     describe_with(&f, Some(opencode.clone()), &[Kind::Pi, Kind::ClaudeCode]);
     let formats = |opencode: &str| {
+        let reads = [
+            read_formats(Kind::ClaudeCode, "2.1.335"),
+            vec![opencode.to_owned()],
+            read_formats(Kind::Pi, "1.8.0"),
+        ]
+        .concat();
         json!({
             "writes": {
                 "claude-code-session": "claude-code/2.1.335/1",
                 "opencode2-session": opencode,
                 "pi-session": "pi/1.8.0/1",
             },
-            "reads": ["claude-code/2.1.335/1", opencode, "pi/1.8.0/1"],
+            "reads": reads,
         })
     };
     // With no server running, the configured executable is asked once per module start.
@@ -1594,14 +1600,17 @@ async fn describe_names_the_formats_this_build_writes_and_reads_only_those() {
 
 #[tokio::test]
 async fn describe_leaves_out_every_ref_kind_whose_host_is_not_enabled_here() {
-    use crate::agent_data::receive::Kind;
+    use crate::agent_data::receive::{read_formats, Kind};
     let only_pi = fixture();
     describe_with(&only_pi, None, &[Kind::Pi]);
     let reply = describe(&only_pi).await.unwrap();
     assert_eq!(reply["ref_kinds"], json!(["pi-session"]));
     assert_eq!(
         reply["formats"],
-        json!({"writes": {"pi-session": "pi/1.8.0/1"}, "reads": ["pi/1.8.0/1"]})
+        json!({
+            "writes": {"pi-session": "pi/1.8.0/1"},
+            "reads": read_formats(Kind::Pi, "1.8.0"),
+        })
     );
 
     let opencode_and_claude = fixture();

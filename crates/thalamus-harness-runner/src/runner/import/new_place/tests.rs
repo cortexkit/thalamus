@@ -86,10 +86,11 @@ async fn an_imported_chat_starts_in_the_folder_that_the_first_start_names() {
 }
 
 #[tokio::test]
-async fn an_imported_chat_in_its_own_folder_asks_the_host_for_nothing() {
+async fn an_imported_chat_in_its_own_folder_stays_there() {
     let chat = waiting().await;
     begin(&chat, &from(&chat, OLD)).await.unwrap();
-    assert!(asked(&chat).is_empty());
+    // An earlier try can have moved the host's copy and stopped before the record said so.
+    assert_eq!(asked(&chat), [OLD]);
     assert_eq!(installed_in(&chat), OLD);
 }
 

@@ -126,6 +126,16 @@ struct Rig {
 
 impl Rig {
     async fn start(owner: Binding, decision: bool, held: bool) -> Self {
+        Self::start_on(owner, decision, held, |_| {}).await
+    }
+
+    /// `account` completes what routing says of the account before the run asks for one.
+    async fn start_on(
+        owner: Binding,
+        decision: bool,
+        held: bool,
+        account: impl FnOnce(&Fake),
+    ) -> Self {
         let f = match owner.identity.harness.as_str() {
             host::PI => stand_in::fixture_for(host::PI),
             host::CLAUDE_CODE => stand_in::fixture_for(host::CLAUDE_CODE),
@@ -134,6 +144,7 @@ impl Rig {
         let session = owner.session_ref().unwrap();
         let fake = Fake::new();
         select(&fake, "a", held.then_some("hold-a"));
+        account(&fake);
         let pricing = Arc::new(PricingCatalog::default());
         f.runner.set_routing(Relay::new(fake.clone()));
         f.runner.set_account_reuse(!decision);
@@ -357,8 +368,7 @@ async fn budget_check_cached_answers_check_only_main_steps_and_pause_without_rou
 #[tokio::test(start_paused = true)]
 async fn budget_check_holdless_paths_write_nothing_and_discover_nothing() {
     for decision in [false, true] {
-        let rig = Rig::start(stand_in::owner(), decision, false).await;
-        subscription(&rig.fake);
+        let rig = Rig::start_on(stand_in::owner(), decision, false, subscription).await;
         rig.first_step().await;
         let before = rig.f.runner.store.write_transactions();
         assert_eq!(rig.main("two").await["choice"]["credential_id"], "key-a");

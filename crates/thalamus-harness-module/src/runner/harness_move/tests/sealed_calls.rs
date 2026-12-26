@@ -1950,12 +1950,12 @@ fn record_describes(without: &Value, with: &Value) {
         (
             "without-sealed-history.json",
             without,
-            include_str!("../../../../test-vectors/thalamus-sealed-history-describe-v5.4/without-sealed-history.json"),
+            include_str!("../../../../test-vectors/thalamus-sealed-history-describe-v5.5/without-sealed-history.json"),
         ),
         (
             "with-sealed-history.json",
             with,
-            include_str!("../../../../test-vectors/thalamus-sealed-history-describe-v5.4/with-sealed-history.json"),
+            include_str!("../../../../test-vectors/thalamus-sealed-history-describe-v5.5/with-sealed-history.json"),
         ),
     ];
     for (name, answer, recorded) in samples {

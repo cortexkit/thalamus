@@ -464,7 +464,8 @@ async fn a_queued_event_survives_a_stop_before_its_publish() {
 #[tokio::test]
 async fn a_replay_after_a_restart_keeps_the_stored_order_when_the_clock_went_back() {
     let (_root, store, publisher) = fixture();
-    for (sequence, retained_at) in [(1, 200), (2, 190), (3, 195)] {
+    let now = crate::now().0 as i64;
+    for (sequence, retained_at) in [(1, now), (2, now - 10), (3, now - 5)] {
         let stored = idle(sequence);
         publisher.enqueue(stored.clone());
         store

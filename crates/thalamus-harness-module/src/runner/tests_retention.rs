@@ -216,10 +216,10 @@ async fn a_chat_with_a_replaced_line_is_deleted_after_another_chat() {
 #[tokio::test]
 async fn a_chat_that_began_again_is_deleted_again() {
     let f = fixture();
-    // The first life has to be gone whole, its billing read, before the second one begins.
-    f.runner
-        .enable_billing(f._dir.path(), Some(Arc::new(ReadEverything)))
-        .unwrap();
+    // The first life has to be gone whole before the second one begins, and without a Spending
+    // Tracker the host's copy waits for no reader.
+    let catalog = f.runner.watch_tracker_catalog_for_test();
+    catalog.send_replace((0, crate::runner::billing::TrackerInstallation::Absent));
     let reference = owner().session_ref().unwrap();
     for (words, at) in [("first life", 1_000), ("second life", 2_000)] {
         f.call(&owner(), "session.send", send(words, words))

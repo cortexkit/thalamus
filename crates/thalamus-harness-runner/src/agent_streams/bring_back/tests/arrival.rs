@@ -743,7 +743,8 @@ async fn a_late_answer_does_not_free_the_name_of_a_chat_that_was_deleted_meanwhi
         }));
         this.look(&worker).await;
         assert_eq!(this.code().await, ELSEWHERE_CODE, "{answer}");
-        assert_eq!(this.row().unwrap().due, PARKED as u64, "{answer}");
+        let parked = |conn: &Connection| is_parked(conn, &key);
+        assert!(this.rig.f.store.with_read(parked).unwrap(), "{answer}");
         assert!(!this.rig.file("pattern").exists(), "{answer}");
         this.restart();
         assert_eq!(
