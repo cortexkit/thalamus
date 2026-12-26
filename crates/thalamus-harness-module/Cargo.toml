@@ -146,7 +146,11 @@ cortexkit-windows-program-info = "0.1"
 broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "6909d6ea35af8fe1bc9afa6f2148c37898540ccb" }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+plist = "1.11"
+
 [dev-dependencies]
+plist = "1.11"
 rcgen = { workspace = true }
 tokio-rustls = { workspace = true }
 cortexkit-doctor-conformance = "=0.4.2"
