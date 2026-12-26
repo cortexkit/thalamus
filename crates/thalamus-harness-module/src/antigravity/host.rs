@@ -14,6 +14,7 @@ mod listing_tests;
 mod moved;
 mod notes;
 mod program;
+pub(super) use program::NoStart;
 #[cfg(test)]
 mod result_limits_tests;
 mod resume;

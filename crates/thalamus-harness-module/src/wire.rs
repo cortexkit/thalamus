@@ -6,7 +6,6 @@ use crate::{
     repair_hidden_pi_replies as pi_repair, runner::retention::apply as retention_apply, Error,
     MODULE_ID,
 };
-use cortexkit_role_routing::placement::HarnessCapability;
 use cortexkit_store::SqliteStore;
 use cortexkit_store_types::StorageDescriptor;
 use std::{
@@ -65,7 +64,7 @@ const DRAIN_DAEMON_SHUTDOWN_V2_CAPABILITY: &str = "drain-daemon-shutdown/v2";
 const DRAIN_READY_CORR: u64 = 5;
 
 pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
-    manifest_with_harnesses(nonce, ROUTED_HARNESSES)
+    manifest_with_harnesses(nonce, routing_declaration::ROUTED_HARNESSES)
 }
 
 pub(crate) fn manifest_with_harnesses(
@@ -303,7 +302,7 @@ pub(crate) fn manifest_with_harnesses(
                 optional: vec![],
             },
         }))
-        .role_declarations(routing_declarations(harnesses))
+        .role_declarations(routing_declaration::routing_declarations(harnesses))
         .provider_declarations(Some(vault_declaration()))
         .events(Some(
             crate::session_events::EVENT_NAMES
@@ -356,117 +355,6 @@ pub(crate) const DISPLAY_NAME: &str = "Third-Party Harnesses";
 
 /// The project's own name, shown under [`DISPLAY_NAME`] in the apps' Settings.
 pub(crate) const MODULE_NAME: &str = "Thalamus";
-
-/// What a harness can start when configured.
-struct HarnessLimit {
-    starts_sessions: bool,
-}
-
-const HARNESS_LIMITS: &[(&str, HarnessLimit)] = &[
-    (
-        crate::opencode2::HARNESS,
-        HarnessLimit {
-            starts_sessions: crate::opencode2::Opencode2Host::STARTS_SESSIONS,
-        },
-    ),
-    (
-        crate::pi_head::HARNESS,
-        HarnessLimit {
-            starts_sessions: crate::pi_head::PiHeadHost::STARTS_SESSIONS,
-        },
-    ),
-    (
-        crate::claude_code::HARNESS,
-        HarnessLimit {
-            starts_sessions: crate::claude_code::host::ClaudeCodeHost::STARTS_SESSIONS,
-        },
-    ),
-    (
-        crate::antigravity::HARNESS,
-        HarnessLimit {
-            starts_sessions: crate::antigravity::host::AntigravityHost::STARTS_SESSIONS,
-        },
-    ),
-];
-
-/// The harnesses routing may select this runner for: OpenCode 2, the default; Pi heads,
-/// whose relay lives in the Pi extension; Claude Code and Antigravity, whose gateways ask
-/// routing for each request's account. HELLO is sent before deployment settings are
-/// available, so this lists everything the build can host, not just the configured hosts.
-const ROUTED_HARNESSES: &[&str] = &[
-    crate::opencode2::HARNESS,
-    crate::pi_head::HARNESS,
-    crate::claude_code::HARNESS,
-    crate::antigravity::HARNESS,
-];
-
-/// This runner's entry in the manifest's `role_declarations["routing/v1"]` slot, which
-/// the routing provider reads from the daemon catalog. HELLO precedes configuration,
-/// so the entry describes this build's harnesses, start support and task capabilities.
-/// Routing asks `role.describe` separately for the providers and models each configured
-/// harness currently serves.
-fn routing_declarations(
-    harnesses: &[&str],
-) -> std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>> {
-    let limits = HARNESS_LIMITS
-        .iter()
-        .filter(|(harness, _)| harnesses.contains(harness));
-    let starts_sessions = limits.clone().any(|(_, limit)| limit.starts_sessions);
-    let harness_limits: serde_json::Map<String, serde_json::Value> = limits
-        .map(|(harness, limit)| {
-            let groups = crate::runner::declared_host_groups(harness);
-            let entry = serde_json::json!({
-                "starts_sessions": limit.starts_sessions,
-                "capabilities": routing_capabilities(&groups, limit.starts_sessions),
-            });
-            ((*harness).to_owned(), entry)
-        })
-        .collect();
-    let slot = serde_json::json!({"runner": {
-        "follows_account_choice": true,
-        "starts_sessions": starts_sessions,
-        "harnesses": harnesses,
-        "default_harness": harnesses.first(),
-    }});
-    let serde_json::Value::Object(mut slot) = slot else {
-        unreachable!("a JSON object literal")
-    };
-    if !harness_limits.is_empty() {
-        slot["runner"]["harness_limits"] = serde_json::Value::Object(harness_limits);
-    }
-    std::collections::BTreeMap::from([(
-        cortexkit_role_routing::ROLE_DECLARATIONS_KEY.to_owned(),
-        slot,
-    )])
-}
-
-fn routing_capabilities(groups: &[&str], starts_sessions: bool) -> Vec<HarnessCapability> {
-    use cortexkit_role_llm_runner::capabilities as runner;
-    use HarnessCapability::*;
-
-    let mut capabilities = Vec::new();
-    if groups.contains(&runner::PLANS) {
-        capabilities.push(Plans);
-    }
-    if groups.contains(&runner::FORK_ANSWER) {
-        capabilities.push(ForkAnswer);
-    }
-    if groups.contains(&runner::STRUCTURED_OUTPUT) {
-        capabilities.extend([SubmitTool, FinalText]);
-    }
-    if groups.contains(&runner::MAX_OUTPUT_TOKENS) {
-        capabilities.push(OutputCap);
-    }
-    // Routing's one-off task needs a new tool-free session, not just a turn on a session
-    // that has already attached to the runner.
-    if starts_sessions && groups.contains(&runner::NO_TOOLS) {
-        capabilities.push(OneOff);
-    }
-    capabilities
-}
-
-#[cfg(test)]
-mod routing_tests;
 
 /// The runner's compaction: each session's provider state and the routes to
 /// providers, attesting this module's id. Sessions a store restore affected move to
@@ -1373,6 +1261,9 @@ mod daemon_features;
 pub(crate) mod disabled_hosts;
 mod gateway_hosts;
 mod registration;
+mod routing_declaration;
+#[cfg(test)]
+mod routing_tests;
 mod scope_describe;
 pub(crate) mod start_hold;
 mod stream_services;

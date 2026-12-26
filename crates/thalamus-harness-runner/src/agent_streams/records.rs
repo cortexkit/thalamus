@@ -466,7 +466,7 @@ pub(crate) fn move_baseline(
     info: &[u8],
     expected: u64,
     mut include: impl FnMut(&Put) -> rusqlite::Result<bool>,
-) -> Result<Position, crate::Error> {
+) -> Result<Result<Position, &'static str>, crate::Error> {
     let reader = crate::host_db::open_readonly(database)?;
     let mut position = Position::records();
     let Position::Records {
@@ -498,17 +498,25 @@ pub(crate) fn move_baseline(
                 bytes: payload.len() as u64,
                 digest: super::hash::digest_hex(&payload),
             })? {
-                return Err("the rebuilt OpenCode database has a message outside the cut".into());
+                return Ok(Err(
+                    "the rebuilt OpenCode database has a message outside the cut",
+                ));
             }
             rows_seen += 1;
         }
-        Ok(rows_seen)
+        Ok(Ok(rows_seen))
     })?;
+    let rows_seen = match rows_seen {
+        Ok(rows_seen) => rows_seen,
+        Err(reason) => return Ok(Err(reason)),
+    };
     if rows_seen != expected {
-        return Err("the rebuilt OpenCode database is missing messages from the cut".into());
+        return Ok(Err(
+            "the rebuilt OpenCode database is missing messages from the cut",
+        ));
     }
     *count = rows_seen;
-    Ok(position)
+    Ok(Ok(position))
 }
 
 fn rows(

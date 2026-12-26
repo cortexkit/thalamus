@@ -39,7 +39,7 @@ pub fn list(hosts: &dyn MoveHosts, location: &Path, after: Cursor<'_>, limit: us
         }
         Err(_) => return Page::empty(location, State::Unreadable),
     };
-    let Ok((candidates, skipped)) = discover(hosts, folders) else {
+    let Ok((candidates, skipped)) = discover(folders, |path| hosts.pi_header(path)) else {
         return Page::empty(location, State::Unreadable);
     };
     let mut candidates: Vec<_> = candidates
@@ -59,15 +59,20 @@ pub fn list(hosts: &dyn MoveHosts, location: &Path, after: Cursor<'_>, limit: us
 }
 
 fn discover(
-    hosts: &dyn MoveHosts,
     folders: fs::ReadDir,
+    header: impl Fn(&Path) -> Option<Value>,
 ) -> io::Result<(HashMap<String, Candidate>, usize)> {
     let mut candidates = HashMap::<_, Candidate>::new();
     let mut skipped = 0;
     for folder in folders {
         let folder = folder?;
-        if !folder.file_type().is_ok_and(|kind| kind.is_dir()) {
-            continue;
+        match folder.file_type() {
+            Ok(kind) if kind.is_dir() => {}
+            Ok(_) => continue,
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
         }
         // One that can't be read, or that has just gone, hides its own chats and no others.
         let Ok(files) = fs::read_dir(folder.path()) else {
@@ -80,12 +85,18 @@ fn discover(
                 continue;
             };
             let path = file.path();
-            if !path.extension().is_some_and(|ext| ext == "jsonl")
-                || !file.file_type().is_ok_and(|kind| kind.is_file())
-            {
+            if !path.extension().is_some_and(|ext| ext == "jsonl") {
                 continue;
             }
-            let Some(mut candidate) = Candidate::read(hosts, path) else {
+            match file.file_type() {
+                Ok(kind) if kind.is_file() => {}
+                Ok(_) => continue,
+                Err(_) => {
+                    skipped += 1;
+                    continue;
+                }
+            }
+            let Some(mut candidate) = Candidate::read(&header, path) else {
                 skipped += 1;
                 continue;
             };
@@ -108,19 +119,30 @@ fn discover(
 }
 
 pub(in crate::runner::import) fn install_candidate(
-    hosts: &dyn MoveHosts,
     folders: fs::ReadDir,
     id: &str,
+    header: impl Fn(&Path) -> Option<Value>,
 ) -> io::Result<Option<Result<PathBuf, Unsupported>>> {
-    let (mut candidates, _) = discover(hosts, folders)?;
-    Ok(candidates.remove(id).map(|candidate| {
-        if let Some(unsupported) = candidate.row.unsupported {
-            Err(unsupported)
-        } else if candidate.version == Some(3) && candidate.size.is_none() {
-            Err(Unsupported::whole_session(Code::Unreadable))
+    let (mut candidates, skipped) = discover(folders, header)?;
+    let Some(candidate) = candidates.remove(id) else {
+        return if skipped == 0 {
+            Ok(None)
         } else {
-            Ok(candidate.path)
-        }
+            Err(io::Error::other(
+                "the Pi session search could not read every journal",
+            ))
+        };
+    };
+    if candidate.row.unsupported.is_none()
+        && candidate.version == Some(3)
+        && candidate.size.is_none()
+    {
+        return Err(io::Error::other("the Pi session journal could not be read"));
+    }
+    Ok(Some(if let Some(unsupported) = candidate.row.unsupported {
+        Err(unsupported)
+    } else {
+        Ok(candidate.path)
     }))
 }
 
@@ -133,9 +155,9 @@ struct Candidate {
 }
 
 impl Candidate {
-    fn read(hosts: &dyn MoveHosts, path: PathBuf) -> Option<Self> {
+    fn read(header: impl Fn(&Path) -> Option<Value>, path: PathBuf) -> Option<Self> {
         let metadata = path.metadata().ok();
-        let header = hosts.pi_header(&path)?;
+        let header = header(&path)?;
         let created_at_ms = timestamp(&header).unwrap_or_default();
         let tail = metadata
             .as_ref()
@@ -197,6 +219,24 @@ impl Candidate {
         }
         self.row
     }
+}
+
+#[cfg(test)]
+#[test]
+fn pi_import_cannot_report_absence_after_skipping_a_project_journal() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    fs::create_dir(&project).unwrap();
+    let check = || install_candidate(fs::read_dir(root.path()).unwrap(), "the-id", |_| None);
+    assert!(check().unwrap().is_none());
+    let journal = project.join("chat.jsonl");
+    fs::write(&journal, "not available to the header reader").unwrap();
+    assert!(check()
+        .unwrap_err()
+        .to_string()
+        .contains("could not read every journal"));
+    fs::remove_file(journal).unwrap();
+    assert!(check().unwrap().is_none());
 }
 
 fn timestamp(value: &Value) -> Option<u64> {
@@ -265,8 +305,11 @@ pub(crate) fn classify(
     header_id: &str,
     header_version: Option<u64>,
     size: u64,
-) -> JournalCheck {
-    classify_journal(path, header_id, header_version, size, None)
+) -> io::Result<JournalCheck> {
+    if header_version != Some(3) {
+        return Ok(JournalCheck::refused(Code::UnprovenVersion));
+    }
+    scan(path, header_id, size, None)
 }
 
 fn classify_journal(

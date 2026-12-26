@@ -571,13 +571,17 @@ impl Supervisor {
         &self.settings.data
     }
 
-    pub(crate) async fn move_version(&self) -> Result<String, String> {
+    pub(crate) async fn move_version(
+        &self,
+    ) -> Result<String, crate::runner::program_refusal::NoProgram> {
+        use crate::runner::program_refusal::NoProgram;
         use std::{process::Stdio, time::Duration};
         use tokio::io::AsyncReadExt;
         const STDOUT_LIMIT: u64 = 64 * 1024;
         let config = &hosted_for(&self.settings);
-        let scratch = tempfile::tempdir_in(&self.settings.data)
-            .map_err(|why| format!("Pi version probe needs a private folder: {why}"))?;
+        let scratch = tempfile::tempdir_in(&self.settings.data).map_err(|why| {
+            NoProgram::NoAnswer(format!("Pi version probe needs a private folder: {why}"))
+        })?;
         #[cfg(unix)]
         let mut command = tokio::process::Command::new(&config.pi);
         #[cfg(windows)]
@@ -601,30 +605,40 @@ impl Supervisor {
         #[cfg(windows)]
         command.envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)));
         let (status, bytes) = tokio::time::timeout(Duration::from_secs(10), async {
-            let io_error = |why| format!("pi --version: {why}");
-            let mut child = command.spawn().map_err(io_error)?;
+            let io_error = |why| NoProgram::NoAnswer(format!("pi --version: {why}"));
+            let mut child = command.spawn().map_err(|why| {
+                if why.kind() == std::io::ErrorKind::NotFound {
+                    NoProgram::NotInstalled
+                } else {
+                    io_error(why)
+                }
+            })?;
             let mut stdout = child
                 .stdout
                 .take()
-                .ok_or("pi --version has no stdout")?
+                .ok_or_else(|| NoProgram::Broken("pi --version has no stdout".into()))?
                 .take(STDOUT_LIMIT + 1);
             let mut bytes = Vec::new();
             let read = async {
                 stdout.read_to_end(&mut bytes).await.map_err(io_error)?;
                 if bytes.len() as u64 > STDOUT_LIMIT {
-                    return Err("pi --version exceeded 64 KiB of stdout".to_owned());
+                    return Err(NoProgram::Broken(
+                        "pi --version exceeded 64 KiB of stdout".into(),
+                    ));
                 }
                 Ok(())
             };
             let (status, ()) =
                 tokio::try_join!(async { child.wait().await.map_err(io_error) }, read)?;
-            Ok::<_, String>((status, bytes))
+            Ok::<_, NoProgram>((status, bytes))
         })
         .await
-        .map_err(|_| "pi --version did not answer".to_owned())??;
+        .map_err(|_| NoProgram::NoAnswer("pi --version did not answer".into()))??;
         let version = std::str::from_utf8(&bytes).unwrap_or_default().trim();
         if !status.success() || version.is_empty() || version.chars().any(char::is_whitespace) {
-            return Err("pi --version did not report a version".into());
+            return Err(NoProgram::Broken(
+                "pi --version did not report a version".into(),
+            ));
         }
         Ok(version.to_owned())
     }

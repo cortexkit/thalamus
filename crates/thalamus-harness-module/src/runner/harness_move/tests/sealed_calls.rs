@@ -136,7 +136,7 @@ impl MoveHosts for Moves {
     ) -> std::io::Result<crate::runner::host::PrivateHostPaths> {
         hosts().import_pi_host_paths(data, reference)
     }
-    fn import_pi_rows(&self, path: &Path, native: &str) -> Result<Vec<Value>, String> {
+    fn import_pi_rows(&self, path: &Path, native: &str) -> std::io::Result<Vec<Value>> {
         hosts().import_pi_rows(path, native)
     }
     fn pi_header(&self, path: &Path) -> Option<Value> {
@@ -1752,6 +1752,21 @@ async fn an_import_takes_only_what_the_source_exported() {
     assert!(state_of(&rig).is_none(), "nothing was staged");
     let _ = std::fs::remove_dir_all(&sealed);
     std::fs::rename(&kept, &sealed).unwrap();
+    let package_file = std::fs::read_dir(world.root().join("harness-moves"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("package/package.jsonl"))
+        .find(|path| path.is_file())
+        .unwrap();
+    let parked = package_file.with_extension("parked");
+    std::fs::rename(&package_file, &parked).unwrap();
+    std::fs::create_dir(&package_file).unwrap();
+    let refused = call(&runner, &route, import, good.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "unavailable");
+    assert!(state_of(&rig).is_none(), "nothing was staged");
+    std::fs::remove_dir(&package_file).unwrap();
+    std::fs::rename(parked, package_file).unwrap();
     call(&runner, &route, import, good).await.unwrap();
 }
 

@@ -160,21 +160,26 @@ pub(super) fn load(
     version: &str,
     releases: Releases,
     layouts: &Layouts,
-) -> Result<(String, Arc<Decoder>), String> {
+) -> std::io::Result<(String, Arc<Decoder>)> {
+    let invalid = |why| std::io::Error::new(std::io::ErrorKind::InvalidData, why);
     let pinned = pinned_linux_image(version);
     if releases == Releases::Known && pinned.is_none() {
-        return Err(format!("Antigravity version {version} is not supported"));
+        return Err(invalid(format!(
+            "Antigravity version {version} is not supported"
+        )));
     }
     let (hash, binary) = read(path)?;
     if releases == Releases::Known
         && cfg!(all(target_os = "linux", target_arch = "x86_64"))
         && pinned != Some(hash.as_str())
     {
-        return Err("Antigravity executable does not match the pinned Linux x64 release".into());
+        return Err(invalid(
+            "Antigravity executable does not match the pinned Linux x64 release".into(),
+        ));
     }
     let decoder = match cached(&hash) {
         Some(decoder) => decoder,
-        None => cache(&hash, Decoder::from_binary(&binary)?),
+        None => cache(&hash, Decoder::from_binary(&binary).map_err(invalid)?),
     };
     layouts.save_or_warn(&hash, version, &decoder);
     Ok((hash, decoder))
@@ -208,13 +213,18 @@ pub(super) fn recorded(
 }
 
 /// The executable's SHA-256 and its bytes.
-fn read(path: &Path) -> Result<(String, Vec<u8>), String> {
+fn read(path: &Path) -> std::io::Result<(String, Vec<u8>)> {
     let mut binary = Vec::new();
     std::fs::File::open(path)
         .and_then(|file| file.take(MAX_IMAGE + 1).read_to_end(&mut binary))
-        .map_err(|error| format!("Antigravity executable: {error}"))?;
+        .map_err(|error| {
+            std::io::Error::new(error.kind(), format!("Antigravity executable: {error}"))
+        })?;
     if binary.len() as u64 > MAX_IMAGE {
-        return Err("Antigravity executable exceeds the size limit".into());
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Antigravity executable exceeds the size limit",
+        ));
     }
     Ok((format!("{:x}", Sha256::digest(&binary)), binary))
 }

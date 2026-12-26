@@ -162,7 +162,7 @@ pub trait JournalHost: Send + Sync {
     fn data_root(&self) -> &Path;
 
     /// The host version moves are written and read in; `Err` names why it can't be read.
-    async fn move_version(&self) -> Result<String, String>;
+    async fn move_version(&self) -> Result<String, crate::runner::program_refusal::NoProgram>;
 
     /// The journal file of session `key` (native id `native`, project folder `project`)
     /// under `root`, the canonical data root. `stored` is the holder and session directory
@@ -248,14 +248,21 @@ impl Host for FileHost {
 
 impl FileHost {
     pub(super) async fn version(&self) -> Result<String, ErrorBody> {
-        match self {
+        use crate::runner::program_refusal::NoProgram;
+        let (kind, result) = match self {
             #[cfg(any(unix, windows))]
-            Self::Pi(host) => host.move_version().await,
-            Self::ClaudeCode(host) => host.move_version().await,
+            Self::Pi(host) => (Kind::Pi, host.move_version().await),
+            Self::ClaudeCode(host) => (Kind::ClaudeCode, host.move_version().await),
             #[cfg(any(test, feature = "test-seams"))]
-            Self::Fixture { version, .. } => Ok(version.clone()),
-        }
-        .map_err(|why| failed("receiver_host_version_unreadable", why))
+            Self::Fixture { kind, version, .. } => (*kind, Ok(version.clone())),
+        };
+        result.map_err(|why| {
+            let message = why.refusal(kind.harness()).message;
+            match why {
+                NoProgram::NoAnswer(_) => super::unavailable(message),
+                _ => failed("receiver_host_version_unreadable", message),
+            }
+        })
     }
 
     #[cfg(any(unix, windows))]

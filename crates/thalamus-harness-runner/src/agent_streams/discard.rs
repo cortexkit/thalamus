@@ -326,6 +326,11 @@ impl Pending {
             });
         }
         if let Some(delay) = delay {
+            let delay = if error.code == refusals::RESTORE_RECOVERY_PENDING {
+                delay.max(refusals::RESTORE_RETRY_MS)
+            } else {
+                delay
+            };
             self.due = Some(now.saturating_add(delay));
             tracing::info!(target: "agent_streams", session = %self.session, op, code = %error.code, delay, "stream discard will retry");
         } else {

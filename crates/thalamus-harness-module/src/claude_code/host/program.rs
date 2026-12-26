@@ -133,19 +133,16 @@ impl ClaudeCodeHost {
     }
 
     /// The version of the program that would run, for checking a moved chat's journal.
-    pub(crate) async fn move_version(&self) -> Result<String, String> {
-        self.check_managed_settings()?;
+    pub(crate) async fn move_version(&self) -> Result<String, NoProgram> {
+        self.check_managed_settings().map_err(NoProgram::Broken)?;
         if let Some(problem) = self.plugin_problem() {
-            return Err(problem);
+            return Err(NoProgram::Broken(problem));
         }
         match &self.source {
             Source::Configured(config) => {
                 process::move_version(&config.executable, &self.folder.join("version-check")).await
             }
-            Source::Installed(programs) => programs
-                .available(CLAUDE)
-                .await
-                .map_err(|missing| missing.refusal(super::super::HARNESS).message),
+            Source::Installed(programs) => programs.available(CLAUDE).await,
         }
     }
 

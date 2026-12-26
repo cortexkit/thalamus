@@ -130,8 +130,8 @@ impl Connection for DaemonConnection {
             .await
             .map_err(failure)
             .and_then(|list| {
-                // A daemon from before it could say so gives no answer here.
-                let complete = list.catalog_complete != Some(false);
+                // Without a word on it, nobody can say whether a module is missing.
+                let complete = list.catalog_complete == Some(true);
                 offering(&list.modules, complete, role)
             });
         let mut offered = self.offered.lock().unwrap_or_else(|p| p.into_inner());

@@ -207,7 +207,7 @@ impl MoveHosts for TestMoveHosts {
         unavailable("Pi's private host paths")
     }
 
-    fn import_pi_rows(&self, _path: &Path, _native: &str) -> Result<Vec<Value>, String> {
+    fn import_pi_rows(&self, _path: &Path, _native: &str) -> std::io::Result<Vec<Value>> {
         unavailable("a Pi journal's rows")
     }
 

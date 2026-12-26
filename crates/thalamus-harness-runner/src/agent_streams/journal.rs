@@ -88,7 +88,7 @@ pub trait JournalRules: Send + Sync {
     fn facts(&self) -> Result<Map<String, Json>, NoFacts>;
     /// How the step in `row` stands. A row that the agent emptied gets back what was saved of
     /// it.
-    fn stand(&self, row: &mut Row) -> Result<Stand, String>;
+    fn stand(&self, row: &mut Row) -> std::io::Result<Stand>;
     /// The row of `table`, which isn't the table of steps, without what the agent takes out of
     /// it as soon as it writes the next one. `None` when there is nothing to take out. Some
     /// agents keep a whole model request in their newest row and shorten that row at the next
@@ -140,7 +140,7 @@ pub trait ChatFolders: Send + Sync {
     /// The rules for the chat that `source` names. It can read a large file.
     fn rules(&self, source: &super::sources::Source) -> Result<Arc<dyn JournalRules>, String>;
     /// Get ready to take a chat in, once before [`Self::take_facts`].
-    async fn prepare(&self) -> Result<(), String> {
+    async fn prepare(&self) -> Result<(), cortexkit_role_agent_data::errors::ErrorBody> {
         Ok(())
     }
     /// The version of the program that a chat would be started with now; `None` when this
@@ -638,7 +638,7 @@ fn first_open(
             return Ok(None);
         };
         for mut row in rows {
-            if input.rules.stand(&mut row).map_err(unsupported)? == Stand::Open {
+            if input.rules.stand(&mut row).map_err(step_read_error)? == Stand::Open {
                 return Ok(Some(row.key));
             }
         }
@@ -683,7 +683,7 @@ fn compare(
             let known = held.get(&id);
             let mut stand = Stand::Finished;
             if steps {
-                stand = input.rules.stand(&mut row).map_err(unsupported)?;
+                stand = input.rules.stand(&mut row).map_err(step_read_error)?;
             } else if let Some(short) = input.rules.shorten(&table.name, &row) {
                 let whole = std::mem::replace(&mut row, short);
                 // Builds before `shorten` sent such a row whole. The stream then holds it, as a
@@ -753,12 +753,16 @@ fn put(
     Ok(())
 }
 
-/// Send the files of the step in `row` that the stream doesn't hold.
-fn files(rules: &dyn JournalRules, row: &Row, pass: &mut Pass<'_>) -> Result<(), SourceError> {
-    let files = rules.files(row).map_err(|error| match error.kind() {
+fn step_read_error(error: std::io::Error) -> SourceError {
+    match error.kind() {
         std::io::ErrorKind::InvalidData => unsupported(error.to_string()),
         _ => busy(error),
-    })?;
+    }
+}
+
+/// Send the files of the step in `row` that the stream doesn't hold.
+fn files(rules: &dyn JournalRules, row: &Row, pass: &mut Pass<'_>) -> Result<(), SourceError> {
+    let files = rules.files(row).map_err(step_read_error)?;
     for file in files {
         let bytes = match read_file(&file.path) {
             Ok(Some(bytes)) => bytes,

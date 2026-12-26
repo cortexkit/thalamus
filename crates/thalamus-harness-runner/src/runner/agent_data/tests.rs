@@ -24,8 +24,9 @@ mod registered_names;
 const CUT: &str = "0123456789abcdef0123456789abcdef";
 
 #[tokio::test]
-async fn file_move_versions_require_evidence_for_the_current_native_session() {
-    let f = fixture();
+async fn file_move_uses_installed_version_only_without_current_native_evidence() {
+    use crate::runner::program_refusal::NoProgram;
+    let f = crate::runner::stand_in::fixture_for(crate::runner::host::PI);
     let path = f._dir.path().join("native.jsonl");
     let mut head = Head {
         session_ref: "file-move-head".into(),
@@ -47,14 +48,18 @@ async fn file_move_versions_require_evidence_for_the_current_native_session() {
             .as_deref(),
         Some("source_host_version_unknown")
     );
-    f.runner
-        .note_pi_move_version(&head.session_ref, &head.native, "1.6.2");
+    *f.host.move_version.lock().unwrap() = Err(NoProgram::NoAnswer("probe timed out".into()));
     assert_eq!(
         f.runner.file_move_version(&head).await.unwrap_err().code,
-        RefusalCode::IncompatibleVersion
+        RefusalCode::Unavailable
+    );
+    *f.host.move_version.lock().unwrap() = Ok(Some("1.12.0".into()));
+    assert_eq!(
+        f.runner.file_move_version(&head).await.unwrap().as_deref(),
+        Some("1.12.0")
     );
     for version in [
-        "1.7.0", "1.8.0", "1.9.0", "1.9.1", "1.10.0", "1.11.0", "1.12.0",
+        "1.6.2", "1.7.0", "1.8.0", "1.9.0", "1.9.1", "1.10.0", "1.11.0", "1.12.0",
     ] {
         f.runner
             .note_pi_move_version(&head.session_ref, &head.native, version);
@@ -1069,6 +1074,19 @@ async fn a_restore_on_the_computer_that_wrote_the_archive_reopens_its_closed_cop
     };
     f.runner.restore_lost(&lost).unwrap();
     marked(1);
+    let offline = database.with_extension("offline");
+    std::fs::rename(&database, &offline).unwrap();
+    let refused = f
+        .runner
+        .agent_data(step("activate", Some(CUT)))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, RefusalCode::Unavailable);
+    assert!(f
+        .store
+        .with_read(|conn| cuts::is_closed(conn, key))
+        .unwrap());
+    std::fs::rename(offline, database).unwrap();
     assert_eq!(
         f.runner
             .agent_data(step("activate", Some(CUT)))

@@ -71,6 +71,7 @@ pub struct StandInHost {
     /// What a look for the program answers, for a host that looks for one. `not_installed`
     /// goes before it.
     pub program: Mutex<Option<Option<super::program_refusal::NoProgram>>>,
+    pub move_version: Mutex<Result<Option<String>, super::program_refusal::NoProgram>>,
     /// While set, nothing runs because nobody has asked for the program. The first work that
     /// needs it ends that.
     pub program_waits: AtomicBool,
@@ -310,6 +311,7 @@ impl StandInHost {
             refuse: Mutex::default(),
             not_installed: AtomicBool::new(false),
             program: Mutex::default(),
+            move_version: Mutex::new(Ok(None)),
             program_waits: AtomicBool::new(false),
             setup_trouble: Mutex::default(),
             program_needed: Default::default(),
@@ -549,6 +551,12 @@ fn finished(row: &Value) -> bool {
 
 #[async_trait::async_trait]
 impl host::Host for StandInHost {
+    async fn installed_move_version(
+        &self,
+    ) -> Result<Option<String>, super::program_refusal::NoProgram> {
+        self.move_version.lock().unwrap().clone()
+    }
+
     fn catalog_turn(
         &self,
         _key: &str,

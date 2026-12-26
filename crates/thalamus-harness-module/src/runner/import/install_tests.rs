@@ -177,7 +177,7 @@ impl MoveHosts for Hosts {
     ) -> io::Result<crate::runner::host::PrivateHostPaths> {
         crate::runner_assembly::test_move_hosts().import_pi_host_paths(data, reference)
     }
-    fn import_pi_rows(&self, path: &Path, native: &str) -> Result<Vec<Value>, String> {
+    fn import_pi_rows(&self, path: &Path, native: &str) -> std::io::Result<Vec<Value>> {
         crate::runner_assembly::test_move_hosts().import_pi_rows(path, native)
     }
     fn pi_header(&self, path: &Path) -> Option<Value> {

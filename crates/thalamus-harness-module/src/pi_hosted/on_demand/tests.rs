@@ -52,7 +52,9 @@ async fn pi_move_version_probe_rejects_more_than_64_kib() {
         } else {
             assert_eq!(
                 result.unwrap_err(),
-                "pi --version exceeded 64 KiB of stdout"
+                crate::runner::program_refusal::NoProgram::Broken(
+                    "pi --version exceeded 64 KiB of stdout".into()
+                )
             );
         }
     }

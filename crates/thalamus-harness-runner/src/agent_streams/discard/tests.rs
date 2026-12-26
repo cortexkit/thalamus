@@ -717,6 +717,29 @@ async fn discard_waits_for_in_flight_cover_and_stops_future_stream_writes() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn confirmed_discard_waits_for_engram_restore_recovery() {
+    let rig = Rig::new(
+        true,
+        [Ok(Resolution::Deleted), Ok(Resolution::Deleted)],
+        false,
+    )
+    .await;
+    let producer = rig.producer(crate::agent_data::STREAM_NAMING, None);
+    let worker = rig.worker(&producer);
+    confirm(&rig, &worker).await;
+    rig.door
+        .door
+        .refuse_next("session.discard", "restore_recovery_pending", Value::Null);
+    worker.one().await.unwrap();
+    assert_eq!(rig.discards(), [rig.container()]);
+    assert_eq!(worker.one().await.unwrap(), Some(300_000));
+    rig.advance(300_000);
+    worker.one().await.unwrap();
+    assert_eq!(rig.discards(), [rig.container(), rig.container()]);
+    assert_eq!(worker.one().await.unwrap(), None);
+}
+
+#[tokio::test(start_paused = true)]
 async fn discard_retries_transient_refusals_but_stops_on_permanent_ones() {
     for (code, retry) in [
         ("unavailable", true),

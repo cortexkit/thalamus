@@ -887,6 +887,28 @@ async fn the_cursor_moves_only_with_a_successful_admit() {
     assert_eq!(driver.cursor("s1").unwrap(), after);
 }
 
+#[tokio::test(start_paused = true)]
+async fn backup_waits_before_retrying_engram_restore_recovery() {
+    let rig = rig(StandInDoor::uploading());
+    let path = rig.file_head("s1", "s1.jsonl", 1);
+    append(&path, &["{\"n\":1}"]);
+    let mut driver = rig.driver(pacing(), false);
+    rig.door.refuse_next(
+        "session.admit",
+        "restore_recovery_pending",
+        serde_json::Value::Null,
+    );
+    driver.settle().await;
+    assert_eq!(driver.stopped("s1"), None);
+    assert_eq!(rig.door.calls("session.admit"), 1);
+    tokio::time::advance(Duration::from_secs(299)).await;
+    driver.settle().await;
+    assert_eq!(rig.door.calls("session.admit"), 1);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    driver.settle().await;
+    assert_eq!(rig.replay("s1").file, std::fs::read(path).unwrap());
+}
+
 /// Engram loses admitted bytes its cloud copy didn't hold. The producer checks Engram's
 /// digest at its end against the hash state recorded there, and derives the missing
 /// frames again from the file: the stream ends up holding the file exactly.

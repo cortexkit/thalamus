@@ -135,19 +135,21 @@ impl JournalRules for Rules {
         Ok(facts)
     }
 
-    fn stand(&self, row: &mut Row) -> Result<Stand, String> {
+    fn stand(&self, row: &mut Row) -> io::Result<Stand> {
+        let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
         let Key::Number(idx) = row.key else {
-            return Err("a step's key isn't a number".into());
+            return Err(invalid("a step's key isn't a number".to_owned()));
         };
-        let status = |payload: &[u8]| -> Result<u64, String> {
+        let status = |payload: &[u8]| -> io::Result<u64> {
             Ok(self
                 .decoder
-                .step(payload)?
+                .step(payload)
+                .map_err(invalid)?
                 .number("status")
                 .unwrap_or_default())
         };
         let Some(Column::Blob(payload)) = row.get(PAYLOAD) else {
-            return Err(format!("step {idx} has no payload"));
+            return Err(invalid(format!("step {idx} has no payload")));
         };
         let found = status(payload)?;
         if found != STEP_CLEARED {
@@ -161,14 +163,15 @@ impl JournalRules for Rules {
             .saved
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .payload(idx)?;
+            .payload(idx)
+            .map_err(io::Error::other)?;
         let Some(saved) = saved else {
             return Ok(Stand::Emptied);
         };
         // The agent keeps a step's metadata, error and status in columns of their own beside
         // the whole step, and shortens them with it.
         let (status, metadata, error) = {
-            let step = self.decoder.step(&saved)?;
+            let step = self.decoder.step(&saved).map_err(invalid)?;
             let blob = |name: &str| {
                 step.bytes(name)
                     .map_or(Column::Null, |b| Column::Blob(b.into()))
@@ -406,12 +409,22 @@ impl ChatFolders for AntigravityHost {
         Ok(Arc::new(Rules::open(source)?))
     }
 
-    async fn prepare(&self) -> Result<(), String> {
-        self.program().await.map(drop).map_err(String::from)
+    async fn prepare(&self) -> Result<(), cortexkit_role_agent_data::errors::ErrorBody> {
+        use super::host::NoStart;
+        use crate::runner::program_refusal::NoProgram;
+        self.program().await.map(drop).map_err(|why| match why {
+            NoStart::Unavailable(message) => crate::agent_data::unavailable(message),
+            why @ NoStart::Missing(NoProgram::NoAnswer(_)) => {
+                crate::agent_data::unavailable(String::from(why))
+            }
+            why => {
+                crate::agent_data::receive::failed("receiver_harness_missing", String::from(why))
+            }
+        })
     }
 
     async fn version(&self) -> Result<Option<String>, String> {
-        Ok(self.installed_version().await)
+        self.installed_version().await
     }
 }
 

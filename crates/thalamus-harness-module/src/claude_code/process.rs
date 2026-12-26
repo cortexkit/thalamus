@@ -420,7 +420,8 @@ pub async fn check_version(executable: &Path, folder: &Path) -> Result<&'static 
     prepare_folder(folder).map_err(|error| format!("Claude Code's folder: {error}"))?;
     let output = tokio::time::timeout(VERSION_GRACE, probe_version(executable, folder))
         .await
-        .map_err(|_| "claude --version didn't answer".to_owned())??;
+        .map_err(|_| "claude --version didn't answer".to_owned())?
+        .map_err(|error| error.to_string())?;
     let text = String::from_utf8_lossy(&output.1);
     match SUPPORTED_VERSIONS
         .iter()
@@ -437,22 +438,38 @@ pub async fn check_version(executable: &Path, folder: &Path) -> Result<&'static 
     }
 }
 
-pub(crate) async fn move_version(executable: &Path, folder: &Path) -> Result<String, String> {
-    prepare_folder(folder).map_err(|error| format!("Claude Code's folder: {error}"))?;
+pub(crate) async fn move_version(
+    executable: &Path,
+    folder: &Path,
+) -> Result<String, crate::runner::program_refusal::NoProgram> {
+    use crate::runner::program_refusal::NoProgram;
+    prepare_folder(folder)
+        .map_err(|error| NoProgram::NoAnswer(format!("Claude Code's folder: {error}")))?;
+    if executable.is_absolute()
+        && !executable
+            .try_exists()
+            .map_err(|error| NoProgram::NoAnswer(error.to_string()))?
+    {
+        return Err(NoProgram::NotInstalled);
+    }
     let (status, stdout) = tokio::time::timeout(VERSION_GRACE, probe_version(executable, folder))
         .await
-        .map_err(|_| "claude --version didn't answer".to_owned())??;
+        .map_err(|_| NoProgram::NoAnswer("claude --version didn't answer".into()))?
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::InvalidData => NoProgram::Broken(error.to_string()),
+            _ => NoProgram::NoAnswer(error.to_string()),
+        })?;
     parse_version(&String::from_utf8_lossy(&stdout))
         .filter(|version| status.success() && !version.is_empty())
         .map(str::to_owned)
-        .ok_or_else(|| "claude --version did not report a version".into())
+        .ok_or_else(|| NoProgram::Broken("claude --version did not report a version".into()))
 }
 
 #[cfg(unix)]
 async fn probe_version(
     executable: &Path,
     folder: &Path,
-) -> Result<(std::process::ExitStatus, Vec<u8>), String> {
+) -> std::io::Result<(std::process::ExitStatus, Vec<u8>)> {
     let mut probe = tokio::process::Command::new(executable);
     probe
         .arg("--version")
@@ -463,8 +480,11 @@ async fn probe_version(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let mut child = Child::spawn_watched_with(&mut probe, &[], identity::HostEnvironment::Clear)
-        .map_err(|error| error.to_string())?;
-    let mut stdout = child.stdout.take().ok_or("no stdout")?;
+        .map_err(std::io::Error::other)?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "no stdout"))?;
     read_version_output(child.wait(), &mut stdout).await
 }
 
@@ -472,7 +492,7 @@ async fn probe_version(
 async fn probe_version(
     executable: &Path,
     folder: &Path,
-) -> Result<(std::process::ExitStatus, Vec<u8>), String> {
+) -> std::io::Result<(std::process::ExitStatus, Vec<u8>)> {
     let (child, stdin, mut stdout) = windows::spawn(
         executable,
         ["--version"],
@@ -480,7 +500,7 @@ async fn probe_version(
         environment(folder),
         |_| Ok(()),
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(std::io::Error::other)?;
     drop(stdin);
     read_version_output(child.wait(), &mut stdout).await
 }
@@ -488,23 +508,22 @@ async fn probe_version(
 async fn read_version_output(
     wait: impl std::future::Future<Output = std::io::Result<std::process::ExitStatus>>,
     stdout: &mut ChildStdout,
-) -> Result<(std::process::ExitStatus, Vec<u8>), String> {
+) -> std::io::Result<(std::process::ExitStatus, Vec<u8>)> {
     let mut bytes = Vec::new();
     let read = async {
         stdout
             .take(VERSION_STDOUT_LIMIT + 1)
             .read_to_end(&mut bytes)
-            .await
-            .map_err(|error| error.to_string())?;
+            .await?;
         if bytes.len() as u64 > VERSION_STDOUT_LIMIT {
-            return Err("claude --version exceeded 64 KiB of stdout".into());
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "claude --version exceeded 64 KiB of stdout",
+            ));
         }
         Ok(())
     };
-    let (status, ()) = tokio::try_join!(
-        async { wait.await.map_err(|error| error.to_string()) },
-        read
-    )?;
+    let (status, ()) = tokio::try_join!(wait, read)?;
     Ok((status, bytes))
 }
 

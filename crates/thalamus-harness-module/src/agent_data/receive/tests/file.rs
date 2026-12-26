@@ -1,6 +1,7 @@
 use super::*;
 use crate::agent_data::value;
 use crate::agent_streams::door::Door;
+use crate::runner::program_refusal::NoProgram;
 use crate::runner_snapshot;
 use cortexkit_role_agent_data::errors::ErrorBody;
 use cortexkit_role_agent_data::errors::RefusalCode;
@@ -138,12 +139,16 @@ impl FileCut {
     }
 
     fn configure(&self, receiver: Option<&str>) {
+        self.configure_version(receiver.map(|version| Ok(version.to_owned())));
+    }
+
+    fn configure_version(&self, receiver: Option<Result<String, NoProgram>>) {
         let root = self.local._dir.path();
         let host = receiver.map(|version| {
             let host = Arc::new(crate::journal_hosts::FixtureHost {
                 kind: self.harness,
                 root: root.to_owned(),
-                version: version.into(),
+                version,
             });
             if self.harness == crate::agent_data::receive::Kind::Pi {
                 FileHost::Pi(host)
@@ -571,6 +576,31 @@ async fn file_move_rolls_forward_after_the_journal_is_written() {
         );
         assert_eq!(fs::read(&rig.target).unwrap(), rig.bytes);
         assert_eq!(rig.call("activate").await.unwrap(), json!({}));
+    }
+}
+
+#[tokio::test]
+async fn file_move_keeps_activation_pending_when_the_version_probe_cannot_answer() {
+    for (kind, pin, _) in CASES {
+        let mut rig = FileCut::new(kind, pin, Some(pin), false).await;
+        rig.call("import").await.unwrap();
+        rig.local.restart();
+        rig.configure_version(Some(Err(NoProgram::NoAnswer(
+            "version probe timed out".into(),
+        ))));
+        assert_eq!(
+            rig.call("activate").await.unwrap_err().code,
+            RefusalCode::Unavailable
+        );
+        assert_eq!(
+            rig.call("status").await.unwrap(),
+            json!({"step": "imported"})
+        );
+        assert!(!rig.target.exists());
+        rig.local.restart();
+        rig.configure(Some(pin));
+        rig.call("activate").await.unwrap();
+        assert_eq!(fs::read(&rig.target).unwrap(), rig.bytes);
     }
 }
 

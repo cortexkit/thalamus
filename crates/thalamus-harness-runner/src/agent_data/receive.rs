@@ -592,7 +592,7 @@ impl Receiver {
                         "the staged identity does not match the recorded cut",
                     ));
                 }
-                if !Path::new(&pending.folder.path).is_dir() {
+                if !folder::is_directory(Path::new(&pending.folder.path))? {
                     return Err(failed(
                         "receiver_folder_missing",
                         "the receiver's staged project folder is no longer on disk",
@@ -624,7 +624,7 @@ impl Receiver {
                     Some(Return::Reopen) if present => false,
                     Some(Return::Reopen) => return Err(held(&raw)),
                     Some(Return::Rebuild) if present => {
-                        if started && target.verify(&loaded, &pending).await.is_ok() {
+                        if started && matches_incoming(target.verify(&loaded, &pending).await)? {
                             false
                         } else {
                             self.verify_closed_prefix(cuts, id, &key, &raw, &pending, &target)
@@ -676,7 +676,7 @@ impl Receiver {
                             let bytes = loaded.journal().len();
                             stage::blocking(move || {
                                 host.advance_return_billing_cut(&path, &key, &native, bytes)
-                                    .map_err(|why| failed("return_billing_unavailable", why))
+                                    .map_err(unavailable)
                             })
                             .await?;
                             // No wait before the replacement: when Astrocyte finds a listed
@@ -749,7 +749,7 @@ impl Receiver {
                             } else {
                                 runner.publish_return_billing_cut(&key, &pending.native, seq)
                             };
-                            published.map_err(|why| failed("return_billing_unavailable", why.to_string()))?;
+                            published.map_err(|why| unavailable(why.to_string()))?;
                         }
                         Ok(())
                     }).await;
@@ -776,7 +776,7 @@ impl Receiver {
                         let native = pending.native.clone();
                         let (count, actual) = stage::blocking(move || {
                             crate::agent_streams::records::copied_rows(&database, &native)
-                                .map_err(|why| failed("stream_source_mismatch", why))
+                                .map_err(unavailable)
                         })
                         .await?;
                         if let Some(expected) = expected_seq.filter(|_| waits) {
@@ -1000,6 +1000,28 @@ impl Receiver {
     }
 }
 
+// Only evidence that the incoming copy differs permits checking the closed copy for replacement.
+fn matches_incoming(result: Result<(), ErrorBody>) -> Result<bool, ErrorBody> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if error.code == RefusalCode::DigestMismatch => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn returning_move_only_falls_back_to_the_closed_copy_on_a_proven_mismatch() {
+    assert!(matches_incoming(Ok(())).unwrap());
+    assert!(!matches_incoming(Err(digest_mismatch(
+        "native_digest_mismatch",
+        "different bytes"
+    )))
+    .unwrap());
+    let error = matches_incoming(Err(unavailable("the host restarted"))).unwrap_err();
+    assert_eq!(error.code, RefusalCode::Unavailable);
+}
+
 fn closed_pi_paths(
     runner: &crate::runner::Runner,
     key: &str,
@@ -1118,7 +1140,7 @@ async fn check_exact(
             }).transpose();
             Ok(state.map(|state| (state, source, pi_header, stamp)))
         }).map_err(cuts::store_error)??;
-        let native = cuts::NativeStamp::read(&head).map_err(|_| held(&raw))?;
+        let native = cuts::NativeStamp::read(&head).map_err(stage::io_error)?;
         if stamp != native {
             return Err(held(&raw));
         }

@@ -1018,6 +1018,16 @@ impl Runner {
             }
             _ => return Ok(None),
         };
+        let version = match (version, self.host_for_harness(&head.harness)) {
+            (None, Ok(host)) => host.installed_move_version().await.map_err(|why| {
+                let message = why.refusal(&head.harness).message;
+                match why {
+                    super::program_refusal::NoProgram::NoAnswer(_) => data::unavailable(message),
+                    _ => export_refusal("source_host_version_unknown", message),
+                }
+            })?,
+            (version, _) => version,
+        };
         let version = version.ok_or_else(|| {
             export_refusal(
                 "source_host_version_unknown",

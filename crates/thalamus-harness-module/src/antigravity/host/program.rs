@@ -52,6 +52,7 @@ pub(in crate::antigravity) enum NoStart {
     /// The person has to install or update the program first.
     Missing(NoProgram),
     Failed(String),
+    Unavailable(String),
 }
 
 impl NoStart {
@@ -59,7 +60,7 @@ impl NoStart {
     pub fn reply(self) -> Value {
         match self {
             Self::Missing(missing) => missing.launch_reply(HARNESS),
-            Self::Failed(why) => refused(why),
+            Self::Failed(why) | Self::Unavailable(why) => refused(why),
         }
     }
 }
@@ -68,7 +69,7 @@ impl From<NoStart> for String {
     fn from(why: NoStart) -> Self {
         match why {
             NoStart::Missing(missing) => missing.refusal(HARNESS).message,
-            NoStart::Failed(why) => why,
+            NoStart::Failed(why) | NoStart::Unavailable(why) => why,
         }
     }
 }
@@ -114,10 +115,14 @@ impl AntigravityHost {
     }
 
     /// The version of the program a process would be started from now, without reading it.
-    pub(in crate::antigravity) async fn installed_version(&self) -> Option<String> {
+    pub(in crate::antigravity) async fn installed_version(&self) -> Result<Option<String>, String> {
         match &self.source {
-            Source::Configured(config, _) => Some(config.version.clone()),
-            Source::Installed(programs, _) => programs.available(AGENT).await.ok(),
+            Source::Configured(config, _) => Ok(Some(config.version.clone())),
+            Source::Installed(programs, _) => match programs.available(AGENT).await {
+                Ok(version) => Ok(Some(version)),
+                Err(why @ NoProgram::NoAnswer(_)) => Err(why.refusal(HARNESS).message),
+                Err(_) => Ok(None),
+            },
         }
     }
 
@@ -162,10 +167,11 @@ impl AntigravityHost {
             Source::Installed(programs, last) => {
                 let found = programs.launch(AGENT).await.map_err(|why| match why {
                     NotStarted::Missing(missing) => NoStart::Missing(missing),
-                    NotStarted::Unanswered(why) => NoStart::Failed(why.reason),
+                    NotStarted::Unanswered(why) => NoStart::Unavailable(why.reason),
                 })?;
                 let stamp = |path: &Path| {
-                    FileStamp::read(path).map_err(|why| format!("{}: {why}", path.display()))
+                    FileStamp::read(path)
+                        .map_err(|why| NoStart::Unavailable(format!("{}: {why}", path.display())))
                 };
                 let _reading = last.reading.lock().await;
                 let before = stamp(&found.path)?;
@@ -183,7 +189,7 @@ impl AntigravityHost {
                                 .await?;
                         // An update can write over the file while it is read.
                         if stamp(&found.path)? != before {
-                            return Err(NoStart::Failed(
+                            return Err(NoStart::Unavailable(
                                 "Antigravity was replaced while it was read; try again".into(),
                             ));
                         }
@@ -275,10 +281,16 @@ async fn read(
     version: String,
     releases: Releases,
     layouts: Layouts,
-) -> Result<(String, Arc<Decoder>), String> {
+) -> Result<(String, Arc<Decoder>), NoStart> {
     tokio::task::spawn_blocking(move || descriptor::load(&path, &version, releases, &layouts))
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(|error| NoStart::Unavailable(error.to_string()))?
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::InvalidData | std::io::ErrorKind::NotFound => {
+                NoStart::Failed(error.to_string())
+            }
+            _ => NoStart::Unavailable(error.to_string()),
+        })
 }
 
 impl Session {

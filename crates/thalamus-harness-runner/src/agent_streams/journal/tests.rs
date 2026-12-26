@@ -130,17 +130,24 @@ impl JournalRules for Rules {
         .collect())
     }
 
-    fn stand(&self, row: &mut Row) -> Result<Stand, String> {
+    fn stand(&self, row: &mut Row) -> std::io::Result<Stand> {
         let Key::Number(idx) = row.key else {
-            return Err("not a number".into());
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "not a number",
+            ));
         };
         if let Some(looked) = self.0.looked.lock().unwrap().as_mut() {
             looked(idx);
         }
         let Some(Column::Blob(payload)) = row.get("payload") else {
-            return Err("no payload".into());
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "no payload",
+            ));
         };
         match payload.first() {
+            Some(b'!') => Err(std::io::Error::other("the saved steps are busy")),
             Some(b'~') => Ok(Stand::Open),
             Some(b'-') => match self.0.saved.lock().unwrap().get(&idx) {
                 Some(saved) => {
@@ -176,6 +183,20 @@ impl JournalRules for Rules {
             .into_iter()
             .collect())
     }
+}
+
+#[tokio::test]
+async fn journal_backup_retries_when_saved_steps_are_busy() {
+    let rig = rig();
+    let db = rig.agent.chat(1);
+    put(&db, 0, "! temporarily unreadable");
+    let mut driver = rig.driver();
+    driver.settle().await;
+    assert_eq!(driver.stopped(REF), None);
+    assert!(rig.door.stream(REF).1.is_empty());
+    put(&db, 0, "finished step");
+    driver.settle().await;
+    assert!(rig.streamed(0).is_some());
 }
 
 #[async_trait::async_trait]

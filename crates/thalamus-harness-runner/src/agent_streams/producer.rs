@@ -30,6 +30,14 @@ const OFFSET_BACKSTOP: Duration = Duration::from_secs(60);
 const WATCH_SLOT_LOG_INTERVAL: Duration = Duration::from_secs(60);
 const RECOVERY_READ_LIMIT: usize = 2;
 
+fn retry_pause(error: &DoorError, backoff: Duration) -> Duration {
+    if error.code == super::refusals::RESTORE_RECOVERY_PENDING {
+        backoff.max(Duration::from_millis(super::refusals::RESTORE_RETRY_MS))
+    } else {
+        backoff
+    }
+}
+
 /// The length and time of a chat's database and of its log: what tells a write to it without
 /// opening it.
 type Stamp = [Option<(u64, std::time::SystemTime)>; 2];
@@ -1174,7 +1182,8 @@ impl Task {
             } else {
                 (stream.watch_backoff * 2).min(self.pacing.backoff_max)
             };
-            stream.watch_retry_at = Some(Instant::now() + stream.watch_backoff);
+            stream.watch_retry_at =
+                Some(Instant::now() + retry_pause(&error, stream.watch_backoff));
         }
         let mut worked = false;
         for (key, error) in stopped {
@@ -1801,13 +1810,14 @@ impl Task {
                 } else {
                     (stream.backoff * 2).min(self.pacing.backoff_max)
                 };
-                stream.retry_at = Some(Instant::now() + stream.backoff);
+                let pause = retry_pause(&error, stream.backoff);
+                stream.retry_at = Some(Instant::now() + pause);
                 // The shared live door reports unavailable once per outage, not per stream.
                 if error.code != "unavailable" {
                     tracing::info!(target: "agent_streams", session = %key, code = %error.code, error_message = %error.message,
-                        backoff_ms = stream.backoff.as_millis() as u64, "stream paused; retrying later");
+                        backoff_ms = pause.as_millis() as u64, "stream paused; retrying later");
                 }
-                if self.filling.as_deref() == Some(key) && !stream.backoff.is_zero() {
+                if self.filling.as_deref() == Some(key) && !pause.is_zero() {
                     // Run another round before sleeping until this fill's retry.
                     self.filling = None;
                     true

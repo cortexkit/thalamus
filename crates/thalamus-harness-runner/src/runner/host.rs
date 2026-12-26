@@ -491,6 +491,13 @@ impl ToolPosition {
 
 #[async_trait]
 pub trait Host: std::any::Any + Send + Sync {
+    /// What would open an idle chat, for moves where no version was observed in this run.
+    async fn installed_move_version(
+        &self,
+    ) -> Result<Option<String>, super::program_refusal::NoProgram> {
+        Ok(None)
+    }
+
     /// The order the host observed for the plan in force, if it observes tool order.
     /// Reads only local state; the runner holds the session lock while calling it.
     fn plan_view_tool_order(

@@ -2654,6 +2654,19 @@ fn pi_model_route(models: &[Value], model: &OpenModel) -> Option<String> {
 
 #[async_trait]
 impl Host for PiHeadHost {
+    #[cfg(any(unix, windows))]
+    async fn installed_move_version(
+        &self,
+    ) -> Result<Option<String>, crate::runner::program_refusal::NoProgram> {
+        if let Some(programs) = self.programs.get() {
+            return programs.available(crate::pi_program::PI).await.map(Some);
+        }
+        match self.session_supervisor() {
+            Some(supervisor) => supervisor.move_version().await.map(Some),
+            None => Ok(None),
+        }
+    }
+
     fn plan_view_tool_order(
         &self,
         runner: &crate::runner::Runner,

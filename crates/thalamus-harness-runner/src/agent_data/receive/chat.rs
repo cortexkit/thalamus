@@ -15,10 +15,7 @@ pub struct ChatHost(pub Arc<dyn ChatFolders>);
 impl ChatHost {
     /// The version a chat would be started with now, when the computer has one.
     pub(super) async fn installed(&self) -> Result<Option<String>, ErrorBody> {
-        self.0
-            .version()
-            .await
-            .map_err(|why| failed("receiver_host_version_unreadable", why))
+        self.0.version().await.map_err(stage::io_error)
     }
 }
 
@@ -31,10 +28,7 @@ impl Host for ChatHost {
                 "the receiver has no program to start the chat's agent with",
             )
         })?;
-        self.0
-            .prepare()
-            .await
-            .map_err(|why| failed("receiver_harness_missing", why))?;
+        self.0.prepare().await?;
         Ok(Connected::Chat(Connection {
             host: self.0.clone(),
             version,
@@ -91,15 +85,28 @@ impl Chat {
             .map_err(|why| failed("invalid_cut_stream", why))
     }
 
-    fn occupied(&self) -> bool {
-        self.place.symlink_metadata().is_ok()
+    fn occupied(&self) -> Result<bool, ErrorBody> {
+        match self.place.symlink_metadata() {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(stage::io_error(error)),
+        }
     }
 
     /// Whether the chat is here: moved in, or still as this computer closed it.
     pub(crate) fn present(&self) -> Result<bool, ErrorBody> {
         self.place_file()?;
-        let closed = self.closed.as_ref().is_some_and(|file| file.is_file());
-        Ok(self.occupied() || closed)
+        if self.occupied()? {
+            return Ok(true);
+        }
+        let Some(file) = &self.closed else {
+            return Ok(false);
+        };
+        match file.metadata() {
+            Ok(metadata) => Ok(metadata.is_file()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(stage::io_error(error)),
+        }
     }
 
     pub(crate) fn write(
@@ -108,7 +115,7 @@ impl Chat {
         records: &spool::RecordSpool,
         replace: bool,
     ) -> Result<(), ErrorBody> {
-        if self.occupied() && !replace {
+        if self.occupied()? && !replace {
             return Err(super::journal::occupied());
         }
         let earlier = self
@@ -140,7 +147,7 @@ impl Chat {
         newest: Option<&str>,
     ) -> Result<(), ErrorBody> {
         let folder = match &self.closed {
-            Some(file) if !self.occupied() => self
+            Some(file) if !self.occupied()? => self
                 .host
                 .folder(file)
                 .ok_or_else(super::journal::occupied)?,
@@ -175,10 +182,10 @@ impl Chat {
     }
 }
 
-fn refused(why: write::Refused) -> ErrorBody {
-    if why.code == write::DIFFERS {
-        digest_mismatch("native_digest_mismatch", why.message)
-    } else {
-        failed(why.code, why.message)
+pub(super) fn refused(why: write::Refused) -> ErrorBody {
+    match why.code {
+        write::DIFFERS => digest_mismatch("native_digest_mismatch", why.message),
+        write::IO => stage::io_error(why.message),
+        _ => failed(why.code, why.message),
     }
 }

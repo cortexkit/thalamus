@@ -371,7 +371,7 @@ async fn check_round_trip(kind: Kind, snapshot: bool, count: usize) {
             Arc::new(crate::journal_hosts::FixtureHost {
                 kind,
                 root: PathBuf::new(),
-                version: String::new(),
+                version: Ok(String::new()),
             }),
         )
     };

@@ -43,7 +43,8 @@ pub async fn prepare(
                     let mut index = spool::lock(&records);
                     index
                         .native_baseline(&database, &native, &info)
-                        .map_err(|why| failed("stream_source_mismatch", why.to_string()))
+                        .map_err(stage::io_error)?
+                        .map_err(|why| failed("stream_source_mismatch", why))
                 }
             })
             .await?;
@@ -57,7 +58,7 @@ pub async fn prepare(
                 let records = records.clone();
                 move || {
                     crate::agent_streams::journal::write::position(&file, &info, &records)
-                        .map_err(|why| failed("stream_source_mismatch", why.message))
+                        .map_err(super::chat::refused)
                 }
             })
             .await?;

@@ -149,10 +149,10 @@ fn verified_with_hash(path: &Path, digest: &Digest) -> Result<(fs::File, hash::S
         )
     };
     let mut file = crate::private_fs::open_regular(path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::InvalidInput && error.raw_os_error().is_none() {
-            io_error(error)
-        } else {
+        if error.kind() == std::io::ErrorKind::NotFound {
             corrupt()
+        } else {
+            io_error(error)
         }
     })?;
     let mut state = hasher(digest)?;
@@ -510,6 +510,25 @@ mod tests {
             cortexkit_role_agent_data::errors::RefusalCode::Unavailable
         );
         assert!(error.message.contains("not a regular file"), "{error:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_staging_distinguishes_a_failed_open_from_a_missing_file() {
+        use cortexkit_role_agent_data::errors::RefusalCode;
+        let folder = tempfile::tempdir().unwrap();
+        let (_, digest) = cut();
+        let unreadable = folder.path().join("x".repeat(256));
+        assert_eq!(
+            verified(&unreadable, &digest).unwrap_err().code,
+            RefusalCode::Unavailable
+        );
+        assert_eq!(
+            verified(&folder.path().join("missing"), &digest)
+                .unwrap_err()
+                .code,
+            RefusalCode::DigestMismatch
+        );
     }
 
     #[test]

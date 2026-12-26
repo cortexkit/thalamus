@@ -1237,7 +1237,9 @@ impl Runner {
         {
             return Err(package_gone());
         }
-        files::verified(&file, &package.sha256).map_err(|_| package_invalid("digest_mismatch"))?;
+        files::verify(&file, &package.sha256, || {
+            package_invalid("digest_mismatch")
+        })?;
         let frozen = found.frozen.clone().ok_or_else(package_gone)?;
         Ok((source, package, found, frozen))
     }
@@ -1287,8 +1289,17 @@ impl Runner {
             .read("", |tx| sealed_moves::by_move(tx.tx, &request.move_id))?;
         for found in found {
             // Another owner's move can have the same id. It isn't this caller's business.
-            if self.movable(binding, &found.source).is_err() {
-                continue;
+            match self.movable(binding, &found.source) {
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.code.as_str(),
+                        errors::HARNESS_MOVE_NOT_PERMITTED | "session_not_found"
+                    ) =>
+                {
+                    continue
+                }
+                Err(error) => return Err(error),
             }
             self.undo_move(&found, found.source == route).await?;
         }
@@ -1395,6 +1406,29 @@ fn staged_list(staged: Value) -> Result<ImportReply, Refusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn abort_does_not_finish_if_the_move_sources_record_cannot_be_read() {
+        let (f, binding, reference) = crate::runner::agent_data::tests::idle_export().await;
+        let key = reference.r#ref.as_str();
+        f.store
+            .with_conn_fenced(|tx| {
+                sealed_moves::begin(tx, "test-cut", "test-move", key)?;
+                tx.execute(
+                    "UPDATE harness_runner_session SET record='{}' WHERE session_ref=?1",
+                    [key],
+                )
+            })
+            .unwrap();
+        let params = json!({"move_id": "test-move", "request_key": "abort"});
+        let refused = f.runner.abort_move(&binding, params).await.unwrap_err();
+        assert_eq!(refused.code, errors::TRANSIENT);
+        assert!(f
+            .store
+            .with_read(|conn| sealed_moves::at_source(conn, key))
+            .unwrap()
+            .is_some());
+    }
 
     #[test]
     fn a_refused_member_is_named() {

@@ -27,7 +27,7 @@ impl JournalHost for Journals {
     fn data_root(&self) -> &Path {
         &self.root
     }
-    async fn move_version(&self) -> Result<String, String> {
+    async fn move_version(&self) -> Result<String, crate::runner::program_refusal::NoProgram> {
         Ok(PI_VERSION.into())
     }
     fn target(

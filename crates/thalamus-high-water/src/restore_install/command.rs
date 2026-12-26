@@ -64,6 +64,7 @@ struct Located {
     store: PathBuf,
     backup: Backup,
     computer: Option<String>,
+    missing_closed_history: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +175,14 @@ pub fn run(
                 check,
             } => {
                 let mut located = locate(module, entries, folder)?;
+                if let Some(path) = &located.missing_closed_history {
+                    eprintln!(
+                        "{} restore: the backup names {}, but it has no folder there; the {} folder in the data directory stays as it is",
+                        module.binary,
+                        path.display(),
+                        super::CLOSED_HISTORY
+                    );
+                }
                 computer = located.computer.take();
                 located.backup.replace = *replace;
                 located.backup.check = *check;
@@ -324,7 +333,7 @@ fn locate(module: &Module<'_>, entries: &Entries<'_>, folder: &Path) -> Result<L
         )));
     }
     let description = describe(module, folder)?;
-    let entry = |id: &str| -> Result<Option<PathBuf>, Refusal> {
+    let entry_path = |id: &str| -> Result<Option<PathBuf>, Refusal> {
         let path = match &description {
             Some(description) => {
                 let Some(entry) = description.entries.iter().find(|entry| entry.id == id) else {
@@ -343,8 +352,9 @@ fn locate(module: &Module<'_>, entries: &Entries<'_>, folder: &Path) -> Result<L
             }
             None => folder.join(id.replace('/', "_")),
         };
-        Ok(path.exists().then_some(path))
+        Ok(Some(path))
     };
+    let entry = |id: &str| Ok::<_, Refusal>(entry_path(id)?.filter(|path| path.exists()));
     let missing =
         |what: &str| Refusal::BackupWithoutStore(format!("{} has no {what}", folder.display()));
     let store = entry(entries.store)?.ok_or_else(|| missing(entries.store))?;
@@ -355,17 +365,34 @@ fn locate(module: &Module<'_>, entries: &Entries<'_>, folder: &Path) -> Result<L
         }
         None => None,
     };
+    let (closed_history, missing_closed_history) = match entry_path(entries.closed_history)? {
+        Some(path) => match path.metadata() {
+            Ok(metadata) if metadata.is_dir() => (Some(path), None),
+            Ok(_) => (None, description.as_ref().map(|_| path)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                (None, description.as_ref().map(|_| path))
+            }
+            Err(error) => {
+                return Err(Refusal::BackupDescriptionUnreadable(format!(
+                    "{}: {error}",
+                    path.display()
+                )))
+            }
+        },
+        None => (None, None),
+    };
     Ok(Located {
         store,
         backup: Backup {
             removals: entry(entries.removals)?.filter(|path| path.join("journal").is_file()),
-            closed_history: entry(entries.closed_history)?.filter(|path| path.is_dir()),
+            closed_history,
             payer,
             ..Backup::default()
         },
         computer: description
             .and_then(|description| description.computer?.name)
             .filter(|name| !name.trim().is_empty()),
+        missing_closed_history,
     })
 }
 
@@ -602,6 +629,25 @@ mod tests {
         );
         touch(&root.path().join("demo_store/another/store.db"));
         assert_eq!(locate().unwrap_err().code(), "backup-without-store");
+    }
+
+    #[test]
+    fn restore_reports_a_named_closed_history_folder_that_is_missing() {
+        let root = tempfile::tempdir().unwrap();
+        touch(&root.path().join("0/store.db"));
+        let closed = root.path().join("1");
+        fs::write(root.path().join(DESCRIPTION_FILE), json!({
+            "format": DESCRIPTION_FORMAT,
+            "entries": [{"id": ENTRIES.store, "path": "0"}, {"id": ENTRIES.closed_history, "path": "1"}]
+        }).to_string()).unwrap();
+        let locate = || locate(&module(), &ENTRIES, root.path()).unwrap();
+        let missing = locate();
+        assert_eq!(missing.missing_closed_history.as_ref(), Some(&closed));
+        assert_eq!(missing.backup.closed_history, None);
+        fs::create_dir(&closed).unwrap();
+        let found = locate();
+        assert_eq!(found.missing_closed_history, None);
+        assert_eq!(found.backup.closed_history, Some(closed));
     }
 
     /// Members that this command doesn't know are the backup service's own.
