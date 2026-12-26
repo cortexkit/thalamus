@@ -1,0 +1,41 @@
+name: A program without SystemRoot on Windows
+# Not for main.
+on:
+  push:
+    branches: ['win-env-*']
+permissions:
+  contents: read
+jobs:
+  env:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-11-arm]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: |
+          T="$(cygpath -m "$RUNNER_TEMP")"
+          npm install -g --prefix "$T/npm" @earendil-works/pi-coding-agent@1.11.0
+          cat > "$T/try.py" <<'P'
+          import glob, os, subprocess, sys, tempfile, shutil
+          t = sys.argv[1]
+          node = shutil.which('node')
+          pkg = t + '/npm/node_modules/@earendil-works/pi-coding-agent'
+          import json
+          b = json.load(open(pkg + '/package.json'))['bin']
+          pi = pkg + '/' + (b if isinstance(b, str) else b['pi'])
+          home = tempfile.mkdtemp()
+          base = {'PATH': os.path.dirname(node), 'HOME': home, 'PI_CODING_AGENT_DIR': home}
+          for name, extra in (('without', {}), ('with', {'SystemRoot': os.environ['SystemRoot']})):
+              r = subprocess.run([node, pi, '--version'], env={**base, **extra}, capture_output=True, text=True, timeout=60)
+              print('###', name, r.returncode, r.stdout[:200], r.stderr[-600:])
+          P
+          python "$T/try.py" "$T"
