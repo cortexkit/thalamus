@@ -34,6 +34,9 @@ pub struct Upgrade {
     /// The scopes whose epoch the daemon refused. They are kept here because everything that
     /// opens a session's route already holds this value, to wait out an announced reconnect.
     pub scopes: std::sync::Arc<crate::scope_epochs::ScopeEpochs>,
+    /// The daemon's list of modules. It is kept here so that one watch follows it for the
+    /// whole module: the list has half a megabyte, and each watch loads it at each change.
+    pub(crate) catalog: crate::native_tools::subc_route::CatalogCache,
 }
 
 impl Upgrade {

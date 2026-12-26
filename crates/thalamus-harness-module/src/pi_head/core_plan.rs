@@ -27,7 +27,7 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(8);
 pub struct CorePlanSource {
     connection_file: PathBuf,
     attested: bool,
-    catalog: crate::native_tools::subc_route::CatalogCache,
+    catalog: Arc<crate::native_tools::SubcProvider>,
     options: CallOptions,
     consumer: tokio::sync::Mutex<Option<Arc<SubcConsumer>>>,
 }
@@ -35,11 +35,18 @@ pub struct CorePlanSource {
 impl CorePlanSource {
     /// Core admits the attach only from this module's own attested identity, so a
     /// module without a registration channel or launch nonce refuses every attach.
-    pub fn new(connection_file: PathBuf, nonce: Option<&subc_os::LaunchNonce>) -> Self {
+    pub fn new(
+        connection_file: PathBuf,
+        nonce: Option<&subc_os::LaunchNonce>,
+        upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
+    ) -> Self {
         Self {
+            catalog: crate::native_tools::SubcProvider::with_upgrade(
+                connection_file.clone(),
+                upgrade,
+            ),
             connection_file,
             attested: nonce.is_some() || subc_os::registration_channel::supervised(),
-            catalog: Default::default(),
             options: CallOptions {
                 timeout: CALL_TIMEOUT,
                 ..CallOptions::default()
@@ -71,7 +78,7 @@ impl HeadPlanSource for CorePlanSource {
         let consumer = self.consumer().await?;
         let catalog = self
             .catalog
-            .read(&self.connection_file)
+            .catalog()
             .await
             .map_err(|_| unavailable("the daemon catalog is unreachable"))?;
         let core = core_target(&catalog)?;

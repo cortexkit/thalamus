@@ -72,23 +72,22 @@ impl Tx<'_> {
 
     /// Note that reply `mid` owes `work`; a note already there is kept.
     pub(crate) fn owe_output_refs(&self, mid: &str, work: &Owed) -> rusqlite::Result<()> {
-        self.tx.execute(
-            "INSERT OR IGNORE INTO harness_runner_output_ref_request VALUES (?1,?2,?3)",
-            params![self.session_ref, mid, encode(work)?],
-        )?;
+        self.tx
+            .prepare_cached(
+                "INSERT OR IGNORE INTO harness_runner_output_ref_request VALUES (?1,?2,?3)",
+            )?
+            .execute(params![self.session_ref, mid, encode(work)?])?;
         Ok(())
     }
 
     /// Whether any message of the session still owes reference work.
     pub(crate) fn owes_output_refs(&self) -> rusqlite::Result<bool> {
-        self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_output_ref_request WHERE session_ref=?1 AND mid<>'')",
-            params![self.session_ref], |row| row.get(0))
+        self.tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM harness_runner_output_ref_request WHERE session_ref=?1 AND mid<>'')")?.query_row(params![self.session_ref], |row| row.get(0))
     }
 
     /// Whether message `mid` still owes reference work.
     pub fn owes_output_refs_for(&self, mid: &str) -> rusqlite::Result<bool> {
-        self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_output_ref_request WHERE session_ref=?1 AND mid=?2)",
-            params![self.session_ref, mid], |row| row.get(0))
+        self.tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM harness_runner_output_ref_request WHERE session_ref=?1 AND mid=?2)")?.query_row(params![self.session_ref, mid], |row| row.get(0))
     }
 
     /// The replies that owe reference work, by id, with what each owes.
@@ -112,10 +111,11 @@ impl Tx<'_> {
     }
 
     pub(crate) fn finish_output_ref_request(&self, mid: &str) -> rusqlite::Result<()> {
-        self.tx.execute(
-            "DELETE FROM harness_runner_output_ref_request WHERE session_ref=?1 AND mid=?2",
-            params![self.session_ref, mid],
-        )?;
+        self.tx
+            .prepare_cached(
+                "DELETE FROM harness_runner_output_ref_request WHERE session_ref=?1 AND mid=?2",
+            )?
+            .execute(params![self.session_ref, mid])?;
         Ok(())
     }
 
@@ -139,23 +139,26 @@ impl Tx<'_> {
         if !descriptor.check(&resolution.records) {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        let inserted = self.tx.execute(
-            "INSERT OR IGNORE INTO harness_runner_output_ref_set VALUES (?1,?2,?3,?4,?5,?6)",
-            params![
+        let inserted = self
+            .tx
+            .prepare_cached(
+                "INSERT OR IGNORE INTO harness_runner_output_ref_set VALUES (?1,?2,?3,?4,?5,?6)",
+            )?
+            .execute(params![
                 self.session_ref,
                 descriptor.set_id,
                 descriptor.mid,
                 descriptor.call_key.as_deref().unwrap_or(""),
                 encode(descriptor)?,
                 encode(&resolution.records)?
-            ],
-        )?;
+            ])?;
         if inserted != 0 {
             for (digest, content) in &resolution.snapshots {
-                self.tx.execute(
-                    "INSERT OR IGNORE INTO harness_runner_output_ref_content VALUES (?1,?2,?3)",
-                    params![self.session_ref, digest, content],
-                )?;
+                self.tx
+                    .prepare_cached(
+                        "INSERT OR IGNORE INTO harness_runner_output_ref_content VALUES (?1,?2,?3)",
+                    )?
+                    .execute(params![self.session_ref, digest, content])?;
             }
         }
         Ok(())

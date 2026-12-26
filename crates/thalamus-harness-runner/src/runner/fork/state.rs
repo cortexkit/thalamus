@@ -42,6 +42,8 @@ pub struct Flight {
     pub step: Value,
     /// The head's account the fork must be served on, when the head's was routed.
     pub account: Option<super::FrozenAccount>,
+    /// The provider and model that the fork's request goes to, as routing names them.
+    route: Option<(String, String)>,
     /// The head's system text and tools, which the child's sessions offer.
     pub tools: Value,
     pub effort_change: Option<super::effort::Change>,
@@ -67,6 +69,42 @@ pub struct Flight {
 }
 
 impl Flight {
+    /// The attempt `record` of the ask `ask_id` on `fork`, as every host makes it.
+    pub fn of(
+        fork: &super::ForkRecord,
+        ask_id: &str,
+        record: &super::FlightRecord,
+        step: Value,
+        tools: Value,
+    ) -> Self {
+        let fleet = crate::runner::provider_names::fleet_provider;
+        // A fork that an earlier build prepared can name the account's provider as Pi does.
+        let account = fork.account.clone().map(|mut account| {
+            account.provider = fleet(&account.provider).to_owned();
+            account
+        });
+        let mut flight = Self::new(
+            fork.fork_id.clone(),
+            ask_id.to_owned(),
+            record.attempt,
+            record.run_id.clone(),
+            fork.session_ref.clone(),
+            fork.child.clone(),
+            step,
+            account,
+            tools,
+        );
+        // The head's account names its provider and model itself, when the module knows it.
+        flight.route = flight.route.or_else(|| {
+            let provider = fork.model["providerID"].as_str()?;
+            let model = fork.model["id"].as_str()?;
+            Some((fleet(provider).to_owned(), model.to_owned()))
+        });
+        flight
+    }
+
+    /// An attempt without a stored fork, as tests need it. Hosts use [`Self::of`], which also
+    /// says what to ask routing for.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         fork_id: String,
@@ -87,6 +125,9 @@ impl Flight {
             session_ref,
             child,
             step,
+            route: account
+                .as_ref()
+                .map(|account| (account.provider.clone(), account.model.clone())),
             account,
             tools,
             effort_change: None,
@@ -105,6 +146,11 @@ impl Flight {
     pub fn with_effort(mut self, change: Option<super::effort::Change>) -> Self {
         self.effort_change = change;
         self
+    }
+
+    /// The provider and model to ask routing for.
+    pub fn route(&self) -> Option<(String, String)> {
+        self.route.clone()
     }
 
     pub fn effort_sent(&self) {

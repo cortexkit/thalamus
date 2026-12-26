@@ -260,3 +260,34 @@ async fn a_carried_over_server_without_a_digest_isnt_replaced() {
     assert!(!changing.drains());
     assert!(!proven_gone(&changing.process));
 }
+
+/// A newer OpenCode that nobody asked for is no reason to cut an answer off or to hold a
+/// message back. One that a person installed is replaced within the drain's time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_that_came_by_itself_waits_until_no_turn_runs() {
+    let supersede = |changing: &Changing, quietly| {
+        let change = crate::opencode2::installed::follow::Superseded {
+            why: "a newer version".into(),
+            quietly,
+        };
+        *changing.host().seams.superseded.lock().unwrap() = Some(change);
+    };
+    for role in [ServerRole::Heads, ServerRole::Workers] {
+        let changing = Changing::new(role, true).await;
+        supersede(&changing, true);
+        for running in [2, 1] {
+            changing.some_passes().await;
+            assert!(
+                !changing.drains(),
+                "{running} turns run on {}",
+                role.holder_id()
+            );
+            assert!(!proven_gone(&changing.process));
+            changing.set_run(running - 1, "completed", None);
+        }
+        changing.is_replaced().await;
+    }
+    let changing = Changing::new(ServerRole::Heads, true).await;
+    supersede(&changing, false);
+    until("the drain begins", || changing.drains()).await;
+}

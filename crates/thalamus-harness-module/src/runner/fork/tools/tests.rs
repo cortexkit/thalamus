@@ -328,6 +328,7 @@ impl Rig {
                 policy: policy.clone(),
                 attempts: 1,
                 answer: None,
+                written: None,
                 run_id: None,
                 flight: Some(FlightRecord {
                     attempt: 1,
@@ -661,6 +662,65 @@ async fn a_forks_results_pass_the_hooks_of_the_heads_plan_before_the_cut() {
         withheld["result"]["content"][0]["text"],
         "post_tool_unavailable: vault; the tool was executed, and its result was withheld"
     );
+}
+
+/// A side question's calls run on routes of the head's identity, so the whole text of a cut
+/// result goes to the head's folder. The identity is that of the catalog the question froze,
+/// also when the head's record says something else by then.
+#[tokio::test]
+async fn a_forks_cut_result_is_saved_for_the_identity_of_its_route() {
+    use cortexkit_role_llm_runner::saved_output::{opens, Opens};
+    let long = "a line\n".repeat(9_000);
+    let data = tempfile::tempdir().unwrap();
+    let folder = data.path().canonicalize().unwrap();
+    let saved = || -> Vec<std::path::PathBuf> {
+        let below = |folder: std::path::PathBuf| {
+            let entries = std::fs::read_dir(folder).into_iter().flatten();
+            entries.map(|entry| entry.unwrap().path())
+        };
+        let own = folder.join("tool-outputs").join(crate::MODULE_ID);
+        below(own).flat_map(below).collect()
+    };
+    for reads in [false, true] {
+        let rig = Rig::new(false).await;
+        rig.runner.save_outputs_below(folder.clone());
+        if reads {
+            let mut head = rig.head();
+            let tools = head.frozen.make_mut().get_mut(HOST_TOOLS).unwrap();
+            tools[1]["capabilities"] = json!(["output.read/v1"]);
+            rig.write_head(&head);
+        }
+        let reply = json!({"content": [{"type": "text", "text": long}]});
+        *rig.probe.reply.lock().unwrap() = Some(reply);
+        let (_claim, flight) = rig.with_tools("run-a");
+        rig.freeze(&flight, Some(GENERATION));
+        let mut head = rig.head();
+        head.session = "renamed".into();
+        rig.write_head(&head);
+        assert_eq!(rig.step(&flight).await["step"], 1);
+        let ran = rig.call(&flight, 1, "read", json!({})).await;
+        let ran = serde_json::to_value(ran).unwrap().to_string();
+        assert!(ran.contains("[The runner cut this result: "));
+        let files = saved();
+        if !reads {
+            assert!(files.is_empty() && !ran.contains(" is saved in "));
+            continue;
+        }
+        let [path] = files.as_slice() else {
+            panic!("{files:?}");
+        };
+        assert!(
+            ran.contains(json!(path).to_string().trim_matches('"')),
+            "the note names no file"
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), long);
+        let (_, bind, _) = rig.probe.opens.lock().unwrap()[0].clone();
+        assert_eq!(
+            opens(&folder, &bind.harness, &bind.session, path),
+            Opens::Yes
+        );
+        assert_ne!(bind.session, "renamed");
+    }
 }
 
 #[tokio::test]
@@ -1384,6 +1444,7 @@ fn legacy_in_flight(run_id: &str) -> AskRecord {
         policy: AskPolicy::default(),
         attempts: 1,
         answer: None,
+        written: None,
         run_id: None,
         flight: Some(FlightRecord {
             attempt: 1,

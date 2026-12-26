@@ -243,11 +243,11 @@ impl<'d> Message<'d> {
     }
 }
 
-fn key(out: &mut Vec<u8>, number: u32, wire: u8) {
+pub(super) fn key(out: &mut Vec<u8>, number: u32, wire: u8) {
     varint(out, (u64::from(number) << 3) | u64::from(wire));
 }
 
-fn varint(out: &mut Vec<u8>, mut value: u64) {
+pub(super) fn varint(out: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
         out.push((value as u8) | 0x80);
         value >>= 7;

@@ -167,6 +167,64 @@ async fn a_billing_burst_finishes_with_the_sequential_publication_bytes() {
     assert_eq!(coalesced, sequential);
 }
 
+/// When a move brings a chat here, a limit says up to which message its usage was counted
+/// already. For OpenCode that limit is a sequence number, and OpenCode gives a chat's messages new ones
+/// when they come back. A chat that waits for them isn't listed, or the old limit would hide
+/// messages or count some twice. It is listed while its messages are taken in, and before a move
+/// brings them, whose usage was counted where they come from.
+#[tokio::test]
+async fn a_waiting_chats_old_limit_is_listed_only_when_its_messages_come() {
+    use crate::agent_data::freeze::{Returning, Stage};
+    const CHAT: &str = "s0000";
+    const CUT: &str = "00000000000000000000000000000041";
+    for by_a_move in [false, true] {
+        let (f, session, _) = workload(1).await;
+        let native = session.host.as_ref().unwrap().native_id.0.clone();
+        f.store
+            .with_conn_fenced(|tx| {
+                tx.execute(
+                    "INSERT INTO runner_move_cut VALUES (?1,'[]','activated')",
+                    [CUT],
+                )?;
+                tx.execute(
+                    "INSERT INTO runner_move_receive VALUES (?1,?2,?3,?4,1)",
+                    [CHAT, CUT, &native, r#"{"billing_cut":{"seq":7}}"#],
+                )?;
+                tx.execute(
+                    "INSERT INTO harness_runner_bring_back(session_ref,state,used_at_ms)
+                     VALUES (?1,'waiting',1)",
+                    [CHAT],
+                )
+            })
+            .unwrap();
+        // The list is in no backup, so the new computer begins without one.
+        std::fs::remove_file(billing(&f).directory.join("roots.json")).unwrap();
+        f.runner.enable_billing(f._dir.path(), None).unwrap();
+        let gate = &f.runner.store.cuts.gate;
+        gate.wait_for_test(CHAT, Returning::Restoring);
+        let limit = || {
+            f.runner.publish_billing(None).unwrap();
+            let billing = billing(&f);
+            let published = billing.published.lock().unwrap();
+            let mut listed = published.document.shared_sessions();
+            listed
+                .find(|item| item.session_ref == CHAT)
+                .map(|item| item.imported_through_seq)
+        };
+        assert_eq!(limit(), None, "it waits");
+        let places = gate.write_return(CHAT, Stage::Places).unwrap();
+        assert_eq!(limit(), None, "it gets its places");
+        drop(places);
+        if by_a_move {
+            assert_eq!(gate.arrive("another-cut", CHAT), Some(true));
+            assert_eq!(limit(), Some(Some(7)), "a move brings it");
+        } else {
+            let _intake = gate.write_return(CHAT, Stage::Intake).unwrap();
+            assert_eq!(limit(), Some(Some(7)), "its messages are taken in");
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore = "measurement: run alone with --ignored --nocapture on Linux"]
 async fn billing_publication_workload() {

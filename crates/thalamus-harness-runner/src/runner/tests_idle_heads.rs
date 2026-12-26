@@ -129,6 +129,37 @@ async fn reading_a_stopped_chat_starts_no_process() {
     assert!(stopped(&rig, &chat), "a read started the process");
 }
 
+/// An open chat is read every second. Reads repeat a launch that was refused for good once a
+/// minute, and a message repeats it at once.
+#[tokio::test(start_paused = true)]
+async fn reads_seldom_repeat_a_launch_that_was_refused_for_good() {
+    let rig = rig();
+    let chat = idle(&rig, 1).await;
+    pass(&rig, 30 * MINUTE).await;
+    assert!(stopped(&rig, &chat));
+    let refuse =
+        || *rig.host.refuse.lock().unwrap() = Some(json!({"error": "project_root_missing"}));
+    // The stand-in takes the refusal back once a launch met it.
+    let tried = || rig.host.refuse.lock().unwrap().take().is_none();
+    let tries = async |reads: usize| {
+        let mut tries = 0;
+        for _ in 0..reads {
+            refuse();
+            let history = rig.call(&owner_of(1), "session.history", json!({})).await;
+            assert_eq!(history.unwrap()["messages"].as_array().unwrap().len(), 2);
+            tries += usize::from(tried());
+        }
+        tries
+    };
+    assert_eq!(tries(5).await, 1);
+    pass(&rig, MINUTE).await;
+    assert_eq!(tries(5).await, 1);
+    refuse();
+    let sent = tests::send("go on", "second");
+    rig.call(&owner_of(1), "session.send", sent).await.unwrap();
+    assert!(tried(), "a message waits for no pause");
+}
+
 /// After a restart only the chats used in the last half hour get their process back at once.
 #[tokio::test(start_paused = true)]
 async fn a_restart_starts_no_process_of_a_chat_idle_for_long() {

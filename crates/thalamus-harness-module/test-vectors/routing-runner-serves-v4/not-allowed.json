@@ -1,0 +1,1 @@
+{"absent":{"opencode2":"switched_off","pi":"not_allowed"},"generation":"d0519e849657bbb8f733511dad78da4c1d83f0678909b5d43977e04a91f26b1a","harnesses":{"antigravity":[{"models":"all","provider":"google-antigravity"}],"claude-code":[{"models":"all","provider":"anthropic"}],"opencode2":[],"pi":[]}}

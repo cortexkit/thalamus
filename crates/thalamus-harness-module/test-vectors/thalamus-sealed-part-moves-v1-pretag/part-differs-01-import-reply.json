@@ -1,0 +1,7 @@
+{
+  "code": "participant_failed",
+  "detail": {
+    "reason": "sealed_part_differs"
+  },
+  "message": "this computer has other old messages of the chat than the ones that arrive"
+}
