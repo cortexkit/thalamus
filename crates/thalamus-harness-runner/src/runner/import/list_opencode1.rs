@@ -260,16 +260,24 @@ pub(super) fn shared_sessions(
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<HashMap<String, i64>>>()
     };
-    let in_2 = times(TIMES_IN_2)?;
+    let (in_1, in_2) = (times(TIMES_IN_1)?, times(TIMES_IN_2)?);
+    let before = |at: &i64| time.is_none_or(|time| *at < time);
+    // The chats whose place in the list doesn't depend on where they are read from. They alone
+    // fill the page down to `last`, so nothing older is on it, and only a chat with another
+    // time in each program that can be on it has to be looked at here.
+    let fixed = in_1
+        .iter()
+        .filter(|(id, old)| in_2.get(*id).is_none_or(|new| new == *old))
+        .chain(in_2.iter().filter(|(id, _)| !in_1.contains_key(*id)));
+    let mut fixed: Vec<i64> = fixed.map(|(_, at)| *at).filter(before).collect();
+    fixed.sort_unstable_by(|a, b| b.cmp(a));
+    let last = fixed.get(usize::from(limit)).copied();
+    let on_page =
+        |at: i64| time.is_none_or(|time| at <= time) && last.is_none_or(|last| at >= last);
     let mut read_here = HashMap::new();
     let mut same_time = HashMap::new();
-    for (native, old) in times(TIMES_IN_1)? {
-        let new = in_2.get(&native).copied();
-        // Whichever state it has, the chat was on an earlier page.
-        if time.is_some_and(|time| old > time && new.is_none_or(|new| new > time)) {
-            continue;
-        }
-        match new {
+    for (native, old) in in_1 {
+        match in_2.get(&native).copied() {
             None => {
                 read_here.insert(native, Origin::OpenCode1);
             }
@@ -277,7 +285,7 @@ pub(super) fn shared_sessions(
                 same_time.insert(native, old);
             }
             Some(new) => {
-                if went_on(conn, &native, old, new)? {
+                if (on_page(old) || on_page(new)) && went_on(conn, &native, old, new)? {
                     read_here.insert(native, Origin::OpenCode1Later);
                 }
             }
@@ -289,8 +297,7 @@ pub(super) fn shared_sessions(
         .query_map((time, id, i64::from(limit) + 1, ids), decode_session_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for row in rows.iter_mut().take(usize::from(limit)) {
-        // With the same time in both, the chat's place in the list doesn't depend on where it
-        // is read from. Most chats are like that, and only the ones on the page are looked at.
+        // Most chats have the same time in both, and only the ones on the page are looked at.
         row.origin = match (read_here.get(&row.session), same_time.get(&row.session)) {
             (Some(origin), _) => *origin,
             (None, Some(&at)) if went_on(conn, &row.session, at, at)? => Origin::OpenCode1Later,
