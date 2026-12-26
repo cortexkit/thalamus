@@ -10,6 +10,20 @@ It serves them to CortexKit as an llm-runner, with Magic Context managing their 
 through the compaction contract. One binary, `ck-thalamus-harness`, runs under the
 subconscious daemon as one module, `thalamus-harness`, which hosts the sessions of all four.
 
+## Install
+
+It comes with CortexKit. On macOS and Linux:
+
+```sh
+curl -fsSL https://cortexkit.io/install | bash
+```
+
+On Windows, in PowerShell:
+
+```powershell
+irm https://cortexkit.io/install/win | iex
+```
+
 ## Build and test
 
 You need a stable Rust toolchain. For the plugin and extension tests, use Node 24 as CI
