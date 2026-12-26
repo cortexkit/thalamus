@@ -1,0 +1,17 @@
+{
+  "method": "agent_data.prepare",
+  "params": {
+    "cutId": "00000000000000000000000000000001",
+    "others": [],
+    "refs": [
+      {
+        "ref": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "ref_kind": "pi-session"
+      },
+      {
+        "ref": "p1.00000000000000c0.dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "ref_kind": "thalamus-sealed-part"
+      }
+    ]
+  }
+}

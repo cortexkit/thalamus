@@ -116,6 +116,50 @@ class RollbackFloorCheck(unittest.TestCase):
         code, out = self.run_probe("--staged", staged, "--rollback", rollback, "--store", store)
         self.assertEqual(code, 0, out)
 
+    def test_import_work_blocks_only_a_build_that_cannot_finish_it(self) -> None:
+        chain = "thalamus_import_deletion"
+        store = self.store({"thalamus": 1})
+        knows = self.binary("knows", {"thalamus": 1, chain: 1})
+        older = self.binary("older", {"thalamus": 1})
+
+        def place(staged: str, rollback: str) -> tuple[int, str]:
+            return self.run_probe("--staged", staged, "--rollback", rollback, "--store", store)
+
+        code, out = place(knows, older)
+        self.assertEqual(code, 0, out)
+        with sqlite3.connect(store) as conn:
+            conn.executescript("""
+                INSERT INTO cortexkit_schema_version VALUES ('thalamus_import_deletion',1);
+                CREATE TABLE thalamus_import_claim(harness TEXT, session TEXT, phase TEXT);
+                CREATE TABLE thalamus_import_preparation(harness TEXT, session TEXT, state TEXT);
+                CREATE TABLE thalamus_import_deletion(harness TEXT, session TEXT);
+                CREATE TABLE thalamus_import_pending_release(session_ref_new TEXT);
+                INSERT INTO thalamus_import_deletion VALUES ('pi','repeat'), ('opencode2','repeat');
+                INSERT INTO thalamus_import_claim VALUES ('pi','repeat','installed'), ('pi','first','claimed');
+                INSERT INTO thalamus_import_preparation VALUES ('pi','repeat','claimed');
+            """)
+        code, out = place(knows, older)
+        self.assertEqual(code, 0, out)
+        with sqlite3.connect(store) as conn:
+            conn.execute("UPDATE thalamus_import_claim SET phase='prepared' WHERE session='repeat'")
+            conn.execute("INSERT INTO thalamus_import_preparation VALUES ('opencode2','repeat','ready')")
+            conn.execute("INSERT INTO thalamus_import_pending_release VALUES ('released')")
+        code, out = place(knows, older)
+        self.assertEqual(code, 1, out)
+        self.assertIn("REFUSAL thalamus_import_deletion 1 rollback_import_work_unsupported", out)
+        self.assertIn("2 open re-import(s) and 1 owed release(s)", out)
+        code, out = place(older, knows)
+        self.assertEqual(code, 1, out)
+        self.assertIn("staged_import_work_unsupported", out)
+        code, out = place(knows, knows)
+        self.assertEqual(code, 0, out)
+
+        with sqlite3.connect(store) as conn:
+            conn.execute("DROP TABLE thalamus_import_pending_release")
+        code, out = place(knows, older)
+        self.assertEqual(code, 2, out)
+        self.assertIn("COULD NOT MEASURE", out)
+
     def test_a_pre_window_staged_build_cannot_open_pruned_sessions(self) -> None:
         store = self.store({"harness_runner": 7, "runner_window": 1})
         self.window(store, 10)
@@ -481,6 +525,21 @@ class RollbackFloorCheck(unittest.TestCase):
         self.assertEqual(os.stat(path).st_mtime_ns, before)
         self.assertFalse(Path(path + "-wal").exists())
 
+    def test_the_store_named_is_the_one_that_is_read(self) -> None:
+        # What each name means as a part of a URI, beside the file it names.
+        for name, other in (("copy%20one", "copy one"), ("copy#two", "copy")):
+            for folder, chains in ((name, {"mid": 9}), (other, {"mid": 4})):
+                (self.root / folder).mkdir(exist_ok=True)
+                os.replace(self.store(chains), self.root / folder / "store.db")
+            before = sorted(self.root.rglob("*"))
+            code, out = self.run_probe(
+                "--staged", self.binary("staged", {"mid": 4}),
+                "--store", str(self.root / name / "store.db"),
+            )
+            self.assertEqual(code, 1, out)
+            self.assertEqual(sorted(p for p in self.root.rglob("*") if p.name != "staged"),
+                             [p for p in before if p.name != "staged"])
+
     def wal_copy(self) -> str:
         """A store in WAL journal mode, closed so neither -wal nor -shm remains.
 
@@ -501,7 +560,7 @@ class RollbackFloorCheck(unittest.TestCase):
         # runner. Either way the probe must measure the copy; where the plain open
         # fails, it must have taken the immutable read.
         try:
-            probe.read_versions(f"file:{path}?mode=ro")
+            probe.read_versions(probe.store_uri(path))
             plain_open_fails = False
         except sqlite3.Error:
             plain_open_fails = True

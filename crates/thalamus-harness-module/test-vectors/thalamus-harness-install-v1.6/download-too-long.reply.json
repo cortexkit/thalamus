@@ -1,0 +1,45 @@
+{
+  "result": {
+    "harnesses": [
+      {
+        "can_install": true,
+        "download_bytes": 4,
+        "harness": "claude-code",
+        "label": "known_broken",
+        "newer_version": "2.1.10",
+        "path": "/fixture/bin/claude.exe",
+        "reason": "artifact body is longer than the size it may have",
+        "reason_code": "checksum_mismatch",
+        "received_bytes": 0,
+        "sign_ins": [
+          "oauth:anthropic"
+        ],
+        "source": "person",
+        "state": "failed",
+        "total_bytes": 5,
+        "update_available": true,
+        "version": "2.1.9"
+      },
+      {
+        "can_install": true,
+        "harness": "antigravity",
+        "sign_ins": [
+          "antigravity:google"
+        ],
+        "state": "not_installed"
+      },
+      {
+        "can_install": false,
+        "harness": "opencode",
+        "sign_ins": [],
+        "state": "not_installed"
+      },
+      {
+        "can_install": false,
+        "harness": "pi",
+        "sign_ins": [],
+        "state": "not_installed"
+      }
+    ]
+  }
+}

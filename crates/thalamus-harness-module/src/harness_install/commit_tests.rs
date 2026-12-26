@@ -131,7 +131,7 @@ enum Change {
 impl Change {
     fn reason(self) -> &'static str {
         match self {
-            Self::Expired => "valid_until has passed",
+            Self::Expired => "ran out on 2 January 2040",
             Self::Closed => "closed",
             Self::Broken => BROKEN,
             Self::Digest => "artifact identity changed",
@@ -247,7 +247,7 @@ async fn check_change(at: At, change: Change) {
     assert_eq!(ready_path(&rig.store, "1"), old_path);
 
     match change {
-        Change::Expired => context.lock().unwrap().1 = EXPIRES.parse().unwrap(),
+        Change::Expired => context.lock().unwrap().1 = TOO_OLD.parse().unwrap(),
         Change::Closed => context.lock().unwrap().0 = Arc::new(fixture_trust("retired")),
         Change::Damaged => fs::write(
             rig.temp.path().join("harness-versions.high-water.json"),
@@ -843,4 +843,44 @@ async fn install_job_broken_outgoing_selection_is_not_promoted_on_reselection() 
     restarted.recover(CC).unwrap();
     ready_path(&restarted, "2");
     assert!(!layout.child("1").exists());
+}
+
+/// A virus scanner on Windows opens each new file, and the folder can't be renamed meanwhile.
+#[tokio::test(start_paused = true)]
+async fn an_install_waits_for_a_file_in_use_and_holds_up_nobody() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let staged = |rig: &Rig| {
+        let two = target("2", String::new(), "tgz", ENTRY, b"two");
+        let mut job = rig.begin(CC, two.clone()).unwrap();
+        let entry = job.create_stage().unwrap().join(ENTRY);
+        fs::create_dir(entry.parent().unwrap()).unwrap();
+        fs::write(&entry, "two").unwrap();
+        job.record_placement(|| Ok(two)).unwrap();
+        job
+    };
+    let rig = Rig::new();
+    let mut job = staged(&rig);
+    rig.store.0.held.store(5, SeqCst);
+    let free = async {
+        loop {
+            assert!(rig.store.try_lock(CC).is_ok(), "a start would have to wait");
+            time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::select! {
+        published = job.publish_patiently() => published.unwrap(),
+        () = free => unreachable!(),
+    }
+    assert!(rig.store.layout(CC).child("2").join(ENTRY).is_file());
+    drop(job);
+
+    // It gives up after some seconds.
+    let rig = Rig::new();
+    let mut job = staged(&rig);
+    rig.store.0.held.store(usize::MAX, SeqCst);
+    let begun = time::Instant::now();
+    let refused = job.publish_patiently().await.unwrap_err();
+    assert_eq!(begun.elapsed().as_secs(), 5);
+    assert_eq!(refused.kind, ErrorCode::InstallFailed);
 }
