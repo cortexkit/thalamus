@@ -11,7 +11,6 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 const CUT: &str = "00000000000000000000000000000042";
-const EARLIER_CUT: &str = "00000000000000000000000000000041";
 /// The agent and the version that the test registry and the test host know.
 const MOVED_AGENT: &str = "agent-1";
 const PI_VERSION: &str = "1.11.0";
@@ -511,29 +510,7 @@ async fn only_a_chat_that_is_elsewhere_and_has_no_data_here_makes_way_for_a_move
 #[tokio::test]
 async fn a_move_that_does_not_happen_leaves_the_waiting_chat_as_it_was() {
     let mut this = Arrival::elsewhere().await;
-    this.rig
-        .f
-        .store
-        .with_conn_fenced(|tx| {
-            tx.execute(
-                "INSERT INTO runner_move_cut VALUES (?1,'[]','activated')",
-                [EARLIER_CUT],
-            )?;
-            tx.execute(
-                "INSERT INTO runner_move_receive VALUES (?1,?2,'native-pattern',?3,1)",
-                params![
-                    reference("pattern"),
-                    EARLIER_CUT,
-                    json!({"folder":{"project":"the-project","path":"/here"}, "kind":"pi",
-                        "native":"native-pattern", "agent":MOVED_AGENT, "version":PI_VERSION,
-                        "digest":{"end":1, "digest":"d", "floor":0,
-                            "midstate":{"chaining":"c", "tail":""}},
-                        "billing_cut":{"bytes":9}})
-                    .to_string()
-                ],
-            )
-        })
-        .unwrap();
+    this.rig.arrived_once("pattern");
     let before = this.records();
     let unchanged = async |this: &Arrival, why: &str| {
         assert_eq!(this.records(), before, "{why}");

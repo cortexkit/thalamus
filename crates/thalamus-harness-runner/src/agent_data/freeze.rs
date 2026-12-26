@@ -306,7 +306,7 @@ impl Gate {
     /// Keep the bring-back task away from `session`, because `cut` brings it. Called inside
     /// the store's writer. `None` while the chat's data are being written; else whether this
     /// call was the first of the cut.
-    pub(super) fn arrive(&self, cut: &str, session: &str) -> Option<bool> {
+    pub(crate) fn arrive(&self, cut: &str, session: &str) -> Option<bool> {
         let Some(mut state) = self.lock() else {
             return Some(false);
         };

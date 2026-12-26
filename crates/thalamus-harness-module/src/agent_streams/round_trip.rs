@@ -21,7 +21,8 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 const FILE_MOVE_CUT: &str = "3ca04221932c46e1bddce3c22c15ad97";
-/// The cut of a chat's second move. The store still knows the first one.
+/// The id of a chat's second move. The store still holds the first one's as finished, and takes
+/// no other move under it.
 const ONWARD_MOVE_CUT: &str = "3ca04221932c46e1bddce3c22c15ad98";
 
 pub(crate) const MOVE_RIDE: &str = "Clock note that moved with its tool result.";

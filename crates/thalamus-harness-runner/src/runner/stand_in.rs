@@ -282,6 +282,8 @@ pub struct StandInHost {
     pub fail_stored_history: AtomicBool,
     /// The chats that came back and were declared for billing.
     pub declared: Mutex<Vec<String>>,
+    /// Called while the store writes a chat's new places, or its first launch.
+    pub on_owner_asked: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 impl StandInHost {
@@ -375,6 +377,7 @@ impl StandInHost {
             stored_history: Mutex::default(),
             fail_stored_history: AtomicBool::new(false),
             declared: Mutex::default(),
+            on_owner_asked: Mutex::default(),
         })
     }
     /// The runner whose sessions this host reports to.
@@ -785,6 +788,13 @@ impl host::Host for StandInHost {
             content,
             private_host_paths: session.launch.private_host_paths.clone(),
         })
+    }
+
+    fn records_billing_owner(&self) -> bool {
+        if let Some(asked) = &*self.on_owner_asked.lock().unwrap() {
+            asked();
+        }
+        false
     }
 
     async fn take_in_stored(

@@ -11,9 +11,12 @@ use crate::test_assembly::StoreAssembly as _;
 use std::sync::atomic::Ordering::SeqCst;
 
 mod arrival;
+mod moved_stream;
 mod places;
 
 const AGENT: &str = "agent_example";
+/// The cut of a move that is long over.
+const EARLIER_CUT: &str = "00000000000000000000000000000041";
 
 /// Agents and Projects: what it answers for each session, `not_registered` for others.
 #[derive(Default)]
@@ -95,6 +98,33 @@ impl Rig {
         let mut record = self.f.runner.session(&reference(name)).unwrap().unwrap();
         change(&mut record);
         self.put(name, &record);
+    }
+
+    /// Chat `name` had come to its computer by a move, long ago.
+    fn arrived_once(&self, name: &str) {
+        let metadata = json!({"folder":{"project":"the-project","path":"/here"}, "kind":"pi",
+            "native":format!("native-{name}"), "agent":"agent-1", "version":"1.11.0",
+            "digest":{"end":1, "digest":"d", "floor":0, "midstate":{"chaining":"c", "tail":""}},
+            "billing_cut":{"bytes":9}});
+        let session = reference(name);
+        self.f
+            .store
+            .with_conn_fenced(|tx| {
+                tx.execute(
+                    "INSERT INTO runner_move_cut VALUES (?1,'[]','activated')",
+                    [EARLIER_CUT],
+                )?;
+                tx.execute(
+                    "INSERT INTO runner_move_receive VALUES (?1,?2,?3,?4,1)",
+                    params![
+                        session,
+                        EARLIER_CUT,
+                        format!("native-{name}"),
+                        metadata.to_string()
+                    ],
+                )
+            })
+            .unwrap();
     }
 
     /// The folder `name` of this computer, which is made if it isn't there.

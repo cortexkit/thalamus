@@ -381,6 +381,25 @@ async fn a_stop_between_the_new_places_and_the_data_is_made_good() {
     assert!(!there.old_home.exists());
 }
 
+/// A chat that gets its places has none of its messages here yet, so nobody may take it for one
+/// whose messages are being taken in.
+#[tokio::test]
+async fn a_chat_that_gets_its_places_is_not_being_taken_in_yet() {
+    let there = Elsewhere::new(&["a"]).await;
+    there.scope(&there.rig.folder("work"));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let runner = Arc::downgrade(&there.rig.f.runner);
+    let noted = seen.clone();
+    *there.rig.f.host.on_owner_asked.lock().unwrap() = Some(Box::new(move || {
+        let runner = runner.upgrade().unwrap();
+        let taken_in = runner.store.cuts.gate.settling(&reference("a"));
+        noted.lock().unwrap().push(taken_in);
+    }));
+    assert_eq!(there.rig.work(&there.rig.worker()).await, None);
+    *there.rig.f.host.on_owner_asked.lock().unwrap() = None;
+    assert_eq!(*seen.lock().unwrap(), [false]);
+}
+
 /// Only the data were lost: everything that is written about the chat stays as it was.
 #[tokio::test]
 async fn a_chat_that_comes_back_on_its_own_computer_keeps_every_row() {
