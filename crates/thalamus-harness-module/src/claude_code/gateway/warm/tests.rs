@@ -714,7 +714,7 @@ async fn a_start_resumes_the_warming_a_session_saved() {
         use std::os::unix::fs::PermissionsExt;
         let closed = rig.folder.path().join("closed");
         std::fs::create_dir(&closed).unwrap();
-        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
         closed
     };
 
