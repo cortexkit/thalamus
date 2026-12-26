@@ -109,10 +109,6 @@ versions as JSON, without opening a store.
 | `thalamus_import` | `thalamus-harness-module` | [Import receipts, claims, installed chats and numbered-part ranges](../crates/thalamus-harness-module/src/runner/import/store.rs) |
 | `thalamus_import_prepare` | `thalamus-harness-runner` | [Import preparations](../crates/thalamus-harness-runner/src/runner/import/prepare.sql): the metadata of each sealed source snapshot (request key and digest, source, floor, state, expiry and checksums), never message bodies. Rows stay as tombstones after a discard or expiry. Local to the store; older builds ignore the namespace. |
 | `thalamus_import_deletion` | `thalamus-harness-runner` | [Import deletions](../crates/thalamus-harness-runner/src/runner/import/deletion.sql): one persistent deletion count per source harness and session, with no text, title or folder. When the installed row goes, the count advances in the same transaction. The count and source determine the next session identity; request retries use that same identity. A separate local marker keeps a never-started release pending through restarts until its native copy and staging files are removed. |
-
-An import also skips and counts a deleted destination that an older build left without a
-count, but only if no live session, import claim or move still holds the route. The
-stored replies to past installs are not used to reconstruct old deletion counts.
 | `thalamus_budget_release` | `thalamus-harness-module` | [Pending budget releases](../crates/thalamus-harness-module/src/runner/store/budget_release.sql). A release commits with a run ending or hold replacement and survives run and session erasure. |
 | `thalamus_held_steps` | `thalamus-harness-module` | [Held model steps](../crates/thalamus-harness-module/src/runner/store/held_steps.sql). A held run's step facts and placement admission commit with the step and are removed by session erasure. Older builds ignore the namespace. |
 | `thalamus_payer_pending_run` | `thalamus-harness-runner` | [Pending payer matches](../crates/thalamus-harness-runner/src/runner/store/payer_pending_run.sql). A reply's run ID is kept until its pending match is removed. Older builds can still open the main store. |
@@ -133,6 +129,10 @@ stored replies to past installs are not used to reconstruct old deletion counts.
 | `thalamus_open_turn_notes` | `thalamus-harness-runner` | [Turn notes that no skip ended](../crates/thalamus-harness-runner/src/runner/store/open_turn_notes.sql), by the call each one follows. The auth plugin's report of a skipped note reads only the notes at that call. Older builds maintain the index on writes. |
 | `thalamus_ride_refs` | `thalamus-harness-runner` | [Sends on a tool result whose receipt names no message yet](../crates/thalamus-harness-runner/src/runner/store/ride_refs.sql), by the reply that made the call. The transaction that stores the message holding the result finds the sends that rode it here and adds the message's id to their receipts (`$.delivered.ref`), which takes them out of the index. Receipts of older builds always have a `ref`, so none of them is in it. Older builds maintain the index on writes, but add no id to a receipt that has none. |
 | `thalamus_tool_result` | `thalamus-harness-runner` | [Tool-result format proofs and cut facts](../crates/thalamus-harness-runner/src/runner/store/tool_result.sql) (`harness_runner_tool_result`, with its part index and the trigger that drops a format proof with its call record). See *Tool-result cut facts* below. Older builds ignore the namespace. |
+
+An import also skips and counts a deleted destination that an older build left without a
+count, but only if no live session, import claim or move still holds the route. The
+stored replies to past installs are not used to reconstruct old deletion counts.
 
 Version 1 of the first three chains reproduces the schema of the squash point: the 59 chains as builds `d298bf681`
 through `fed625f31` record them (`fed625f31` is the placed release of that chain set). An
