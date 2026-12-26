@@ -80,7 +80,7 @@ subc-os = { workspace = true }
 cortexkit-role-tool-provider = { workspace = true }
 cortexkit-paths = { workspace = true }
 # Inline events retain the content digest required by routing's durable reader.
-cortexkit-bus-client = "0.5"
+cortexkit-bus-client = "0.7"
 async-nats = "=0.50.0"
 futures-util = "0.3"
 base64 = "0.22"
