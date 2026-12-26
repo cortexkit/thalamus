@@ -419,7 +419,7 @@ impl Runner {
             Request::Abort(req) => {
                 self.finish_started_state_frames(req).await?;
                 if let Some(receiver) = self.move_receiver.get() {
-                    receiver.check_abort(cuts, cut_id).await?;
+                    receiver.check_abort(cuts, cut_id)?;
                 }
                 self.check_parts_abort(req)?;
                 let reply = data::value(EmptyReply::new());

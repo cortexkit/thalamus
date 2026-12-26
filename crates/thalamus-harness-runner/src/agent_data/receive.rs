@@ -923,14 +923,15 @@ impl Receiver {
         })
     }
 
-    pub(crate) async fn check_abort(&self, cuts: &Cuts, id: &str) -> Result<(), ErrorBody> {
-        let entries = staged(cuts, id)?;
-        if entries.iter().any(|entry| entry.started) {
+    /// An abort before the native data are written only drops what was staged. It needs nothing
+    /// from the staged files, so a missing or changed one doesn't hold it up.
+    pub(crate) fn check_abort(&self, cuts: &Cuts, id: &str) -> Result<(), ErrorBody> {
+        if staged(cuts, id)?.iter().any(|entry| entry.started) {
             return Err(unavailable(
                 "native activation has started; repeat activate to finish the move",
             ));
         }
-        self.check_files(id, &entries).await
+        Ok(())
     }
 
     async fn check_files<'a>(
