@@ -82,7 +82,7 @@ fn a_prompt_still_queued_is_not_ended_by_the_turn_before_it() {
     assert_eq!(state.prompts["waiting"].ending, None);
 }
 
-fn host() -> (tempfile::TempDir, Arc<ClaudeCodeHost>) {
+pub(super) fn host() -> (tempfile::TempDir, Arc<ClaudeCodeHost>) {
     let dir = tempfile::tempdir().unwrap();
     let (_store, ledger) = crate::tests::open(&dir.path().join("store.db"));
     let host = ClaudeCodeHost::new(

@@ -1,0 +1,117 @@
+{
+  "head": {
+    "session": "9a0e94e00a012eac",
+    "sub_index": 0,
+    "wal_seq": 9
+  },
+  "history_version": 0,
+  "incarnation": "inc_9feb4aacd76b4f8788402f1628057605",
+  "messages": [
+    {
+      "delivered_as": {
+        "mode": "idle_start"
+      },
+      "message": {
+        "content": "first question",
+        "role": "user"
+      },
+      "mid": "20ca8e4c1edfe4f875ad169c5851002eebe37d1187caea794ba546b05d40902b",
+      "ordinal": 1,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_0d9a9e92bd7693a3a2237a1e"
+      },
+      "send_id": "text-1",
+      "sender": "prefrontal-core",
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1798247505550
+    },
+    {
+      "message": {
+        "content": [],
+        "output_config": {
+          "effort": "medium"
+        },
+        "role": "system"
+      },
+      "mid": "d43ab0e0b8ec9db790a6459cb2f4bc4ffce02825ca05063162023be60912ced9",
+      "ordinal": 2,
+      "role": "system",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_0d9a9e92bd7693a3a2237a1e"
+      },
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1798247505550
+    },
+    {
+      "completed_at": 1798247505594,
+      "message": {
+        "content": [
+          {
+            "signature": "test-signature",
+            "thinking": "thinking it over",
+            "type": "thinking"
+          },
+          {
+            "text": "Before the stop.",
+            "type": "text"
+          }
+        ],
+        "role": "assistant"
+      },
+      "mid": "msg_text_1",
+      "ordinal": 3,
+      "part_orders": [
+        {
+          "order": 0,
+          "part": "0"
+        },
+        {
+          "order": 1,
+          "part": "1"
+        }
+      ],
+      "reply_model": {
+        "model": "claude-haiku-5-5",
+        "provider": "anthropic"
+      },
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": true,
+        "run_id": "run_0d9a9e92bd7693a3a2237a1e"
+      },
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1798247505603
+    },
+    {
+      "delivered_as": {
+        "mode": "idle_start"
+      },
+      "message": {
+        "content": "second question",
+        "role": "user"
+      },
+      "mid": "8d3f2c546c49034bdf38aab2db2d6f825548f2104fbbca9e48dba7c58def8fb9",
+      "ordinal": 4,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": true,
+        "run_id": "run_6b788645ab38af726a74e48d"
+      },
+      "send_id": "text-2",
+      "sender": "prefrontal-core",
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1798247505977
+    }
+  ]
+}

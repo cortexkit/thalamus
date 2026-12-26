@@ -85,9 +85,7 @@ pub(super) async fn forward_live(
                             && last["event"]["mid"] == message.as_str()
                             && last["event"]["part"] == part.as_str()
                     }) {
-                        let joined =
-                            format!("{}{text}", last["event"]["delta"].as_str().unwrap_or(""));
-                        last["event"]["delta"] = json!(joined);
+                        lengthen(last, &text);
                     } else {
                         batch.push(json!({"kind": "display", "event": {"type": kind,
                             "mid": message, "part": part, "delta": text}}));
@@ -107,9 +105,7 @@ pub(super) async fn forward_live(
                             && last["event"]["mid"] == message.as_str()
                             && last["event"]["part"] == part.as_str()
                     }) {
-                        let joined =
-                            format!("{}{text}", last["event"]["delta"].as_str().unwrap_or(""));
-                        last["event"]["delta"] = json!(joined);
+                        lengthen(last, &text);
                     } else {
                         // Every chunk names the tool; the runner keeps the name only on the
                         // first chunk a reader gets of the call.
@@ -145,6 +141,13 @@ pub(super) async fn forward_live(
             }
         }
         send_live(&runner, &session, batch).await;
+    }
+}
+
+/// Put `text` at the end of the words that `frame` carries.
+fn lengthen(frame: &mut Value, text: &str) {
+    if let Value::String(delta) = &mut frame["event"]["delta"] {
+        delta.push_str(text);
     }
 }
 

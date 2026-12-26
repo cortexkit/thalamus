@@ -100,7 +100,7 @@ impl SignIns {
 
 /// The list's `sign_ins` of `pi`: `[{"min_level": 3, "revision": …, "plugins": …}, …]`, with
 /// the plugins as OpenCode's. It stands beside Pi's `versions` and belongs to none of them,
-/// because CortexKit doesn't install Pi and the person can have any 1.x.
+/// because CortexKit doesn't install Pi and the person can have any version from 1.6.0 on.
 ///
 /// These are the sets that this build can read, in the list's order. The first one that the
 /// person's Pi can load is taken, so a set that needs a newer CortexKit can stand before the
