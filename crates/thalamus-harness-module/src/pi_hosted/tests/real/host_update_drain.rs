@@ -156,7 +156,7 @@ async fn real_hosted_pi_launch_update_replaces_idle_and_busy_heads_independently
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs Pi 1.11.0 in PI_BIN, THALAMUS_TEST_HOLDER_IMAGE, Node and python3"]
+#[ignore = "needs Pi 1.12.0 in PI_BIN, THALAMUS_TEST_HOLDER_IMAGE, Node and python3"]
 async fn real_hosted_pi_adopts_carried_head_with_older_model_facts() {
     use crate::{
         model_facts::{held, publish_test_version},
@@ -214,7 +214,10 @@ async fn real_hosted_pi_adopts_carried_head_with_older_model_facts() {
         Some(old.clone())
     );
     #[cfg(target_os = "linux")]
-    crate::model_facts::assert_process_paths(first.pid, &old);
+    crate::model_facts::assert_process_paths(
+        first.pid,
+        &crate::model_facts::server::pi_paths(&old),
+    );
 
     assert!(thalamus_harness::process_identity::signal_process(&first, libc::SIGKILL).unwrap());
     until("a new Pi to attach", 60, &rig.stderr, || {
@@ -227,14 +230,17 @@ async fn real_hosted_pi_adopts_carried_head_with_older_model_facts() {
     assert_ne!(fresh.launch_digest, before.launch_digest);
     assert_eq!(held::read(&holders, &fresh), Some(new.clone()));
     #[cfg(target_os = "linux")]
-    crate::model_facts::assert_process_paths(fresh.host.unwrap().identity.pid, &new);
+    crate::model_facts::assert_process_paths(
+        fresh.host.unwrap().identity.pid,
+        &crate::model_facts::server::pi_paths(&new),
+    );
     hosted.shutdown().await;
 }
 
 /// A listed Pi whose model catalog is withdrawn is stopped and not started again until the
 /// catalog is trusted under a new id, and then holds the facts read under that one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs Pi 1.10.0 in PI_BIN, THALAMUS_TEST_HOLDER_IMAGE, Node and python3"]
+#[ignore = "needs Pi 1.12.0 in PI_BIN, THALAMUS_TEST_HOLDER_IMAGE, Node and python3"]
 async fn real_hosted_pi_stays_stopped_while_its_model_catalog_is_withdrawn() {
     use crate::catalog_trust::tests::{recover, verified, withdrawn, write_trust};
     use crate::model_facts::{held, publish_trusted_version};
@@ -258,7 +264,10 @@ async fn real_hosted_pi_stays_stopped_while_its_model_catalog_is_withdrawn() {
     let first = before.host.as_ref().unwrap().identity.clone();
     assert_eq!(held::read(&holders, &before), Some(old.clone()));
     #[cfg(target_os = "linux")]
-    crate::model_facts::assert_process_paths(first.pid, &old);
+    crate::model_facts::assert_process_paths(
+        first.pid,
+        &crate::model_facts::server::pi_paths(&old),
+    );
 
     write_trust(&rig.data, &withdrawn());
     until(
@@ -283,7 +292,10 @@ async fn real_hosted_pi_stays_stopped_while_its_model_catalog_is_withdrawn() {
     let fresh = head_holder(&rig.data);
     assert_eq!(held::read(&holders, &fresh), Some(new.clone()));
     #[cfg(target_os = "linux")]
-    crate::model_facts::assert_process_paths(fresh.host.unwrap().identity.pid, &new);
+    crate::model_facts::assert_process_paths(
+        fresh.host.unwrap().identity.pid,
+        &crate::model_facts::server::pi_paths(&new),
+    );
     hosted.shutdown().await;
 }
 

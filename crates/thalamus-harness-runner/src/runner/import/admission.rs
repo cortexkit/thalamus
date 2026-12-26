@@ -22,6 +22,13 @@ pub(in crate::runner) struct Installed {
     pending: bool,
 }
 
+pub(super) struct NewPlace {
+    /// The chat's id on its host.
+    pub(super) native: NativeSessionId,
+    pub(super) from: String,
+    pub(super) to: String,
+}
+
 impl Runner {
     pub(in crate::runner) fn unadopted_import(
         &self,
@@ -164,7 +171,7 @@ impl Installed {
                 None,
             ));
         }
-        if !self.matches_head(binding) {
+        if !matches_head(binding) {
             return Err(session_moving());
         }
         if !self.has_view {
@@ -186,21 +193,21 @@ impl Installed {
             || !self.pending
             || !self.has_view
             || !is_prefrontal(binding)
-            || !self.matches_head(binding)
+            || !matches_head(binding)
         {
             return Err(session_moving());
         }
         Ok(NativeSessionId(self.native.clone()))
     }
 
-    fn matches_head(&self, binding: &Binding) -> bool {
-        binding
-            .stamp
-            .as_ref()
-            .is_some_and(|stamp| stamp.kind == ScopeKind::Head)
-            && binding
-                .project_root()
-                .is_some_and(|root| root == std::path::Path::new(&self.folder))
+    /// Where the chat goes with its first start from `binding`, when it waits for that start.
+    pub(super) fn new_place(&self, binding: &Binding) -> Option<NewPlace> {
+        let folder = binding.project_root()?.to_string_lossy();
+        self.pending.then(|| NewPlace {
+            native: NativeSessionId(self.native.clone()),
+            from: self.folder.clone(),
+            to: folder.into_owned(),
+        })
     }
 
     /// Apply the view in the admission transaction, after the pending snapshot has
@@ -284,6 +291,17 @@ impl Installed {
         )?;
         Ok(views)
     }
+}
+
+/// Whether `binding` comes from a head's scope that names a project folder. It needn't be the
+/// folder that the chat was in when it was imported: the first start puts the chat there
+/// (`super::new_place`).
+fn matches_head(binding: &Binding) -> bool {
+    binding
+        .stamp
+        .as_ref()
+        .is_some_and(|stamp| stamp.kind == ScopeKind::Head)
+        && binding.project_root().is_some()
 }
 
 fn is_prefrontal(binding: &Binding) -> bool {

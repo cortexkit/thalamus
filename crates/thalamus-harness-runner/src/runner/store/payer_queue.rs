@@ -28,6 +28,14 @@ use cortexkit_role_llm_runner::cache::{Chain, Report as CacheReport};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+/// The pauses between the tries to store what a request of the module's own cost.
+const STORE_AGAIN: [std::time::Duration; 5] = [
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(10),
+    std::time::Duration::from_secs(60),
+    std::time::Duration::from_secs(5 * 60),
+    std::time::Duration::from_secs(30 * 60),
+];
 /// The feed name the Pi host's rows carry.
 const PI: &str = "pi";
 /// The feed name the OpenCode 2 host's rows carry.
@@ -50,12 +58,11 @@ struct AwaitingOpenCode {
 
 /// What the payer match knew about a stored step's cache facts.
 ///
-/// Matching covers OpenCode 2 and Pi whenever the payer store is open. It is not limited
-/// to hosts in `payer.declare`: that list only declares sessions to Astrocyte. Cache facts
-/// are returned for a matched report whether or not the host is declared.
+/// Matching covers OpenCode 2 and Pi in the runner store even while the payer store is
+/// down. The `payer.declare` setting only declares sessions to Astrocyte.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StepCache {
-    /// Matching doesn't cover this step (no payer store, or a harness it doesn't match).
+    /// There is no session identity or the harness doesn't match reports to steps.
     Uncovered,
     /// No billing report was matched to the row.
     NoReport,
@@ -125,11 +132,17 @@ impl Tx<'_> {
         let Some(feed) = crate::payer::feed_name(&harness) else {
             return Ok(None);
         };
-        let session = native.filter(|id| !id.is_empty()).or_else(|| {
-            self.payer
-                .and_then(|payer| payer.known(self.session_ref))
-                .map(|known| known.session)
-        });
+        let session = native
+            .filter(|id| !id.is_empty())
+            .or_else(|| {
+                let observed = self.payer_observed.borrow();
+                observed.as_ref()?.session().map(str::to_owned)
+            })
+            .or_else(|| {
+                self.payer
+                    .and_then(|payer| payer.known(self.session_ref))
+                    .map(|known| known.session)
+            });
         Ok(session.map(|session| (feed, session)))
     }
 
@@ -191,8 +204,8 @@ impl Tx<'_> {
     ) -> rusqlite::Result<()> {
         let Some((harness, session)) = self.payer_host()? else {
             tracing::debug!(target: "payer", session = %self.session_ref,
-                "a billing report names no session the payer store covers; dropped");
-            return Ok(());
+                "a billing report names no session the payer store covers");
+            return Err(rusqlite::Error::QueryReturnedNoRows);
         };
         let Some(class) = report.class() else {
             tracing::warn!(target: "payer", session = %self.session_ref, kind = %report.request_kind,
@@ -479,9 +492,6 @@ impl Tx<'_> {
         harness: &str,
         step: &crate::runner::step_events::RecordedStep<'_>,
     ) -> rusqlite::Result<Option<Report>> {
-        if self.payer.is_none() {
-            return Ok(None);
-        }
         let row = step.row;
         let queued = self.payer_queued()?;
         Ok(match crate::payer::feed_name(harness) {
@@ -580,23 +590,20 @@ impl Tx<'_> {
     /// A finished step of this session was stored for the first time: give its payer row
     /// its `step_ref`, and return the cache facts of the report matched to it. Only
     /// OpenCode 2 and Pi steps are matched here; the gateway names Claude Code's itself.
-    /// Nothing is done while the payer store isn't open. Matching is not limited to hosts
-    /// in `payer.declare`.
+    /// Matching uses the runner store, including while the payer store is unavailable.
+    /// It is not limited to hosts in `payer.declare`.
     pub fn payer_on_step(
         &self,
         mid: &str,
         row: &Value,
         run_id: Option<&str>,
     ) -> rusqlite::Result<StepCache> {
-        let Some(payer) = self.payer else {
-            return Ok(StepCache::Uncovered);
-        };
         let Some((harness, _)) = self.payer_host()? else {
             return Ok(StepCache::Uncovered);
         };
         match harness {
-            OPENCODE => self.opencode2_step(payer, mid, row, run_id),
-            PI => self.pi_step(payer, mid, row, run_id),
+            OPENCODE => self.opencode2_step(mid, row, run_id),
+            PI => self.pi_step(mid, row, run_id),
             _ => Ok(StepCache::Uncovered),
         }
     }
@@ -605,7 +612,7 @@ impl Tx<'_> {
         &self,
         step: &crate::runner::step_events::RecordedStep<'_>,
     ) -> rusqlite::Result<StepCache> {
-        if self.payer.is_some() && step.facts.stopped.is_some() {
+        if step.facts.stopped.is_some() {
             if let Some((CLAUDE_CODE, session)) = self.payer_host()? {
                 if let Some(item) = Self::claude_report(self.payer_queued()?, step.facts) {
                     self.claude_cut_match(&item.report, &session)?;
@@ -745,7 +752,6 @@ impl Tx<'_> {
 
     fn opencode2_step(
         &self,
-        payer: &Payer,
         mid: &str,
         row: &Value,
         run_id: Option<&str>,
@@ -753,9 +759,9 @@ impl Tx<'_> {
         let groups = matching::groups(self.payer_queued()?);
         let (decision, row, response_id, reply_errored) = Self::opencode2_decision(&groups, row);
         if reply_errored && !row.is_zero() && !matches!(decision, Decision::Matched { .. }) {
-            self.opencode2_remember_error(mid, row, response_id, payer.now(), run_id)?;
+            self.opencode2_remember_error(mid, row, response_id, self.payer_now(), run_id)?;
         }
-        self.settle_opencode2_step(payer, mid, run_id, groups, decision, row, response_id)
+        self.settle_opencode2_step(mid, run_id, groups, decision, row, response_id)
     }
 
     fn opencode2_decision<'a>(
@@ -779,7 +785,6 @@ impl Tx<'_> {
     #[allow(clippy::too_many_arguments)]
     fn settle_opencode2_step(
         &self,
-        payer: &Payer,
         mid: &str,
         run_id: Option<&str>,
         groups: Vec<Vec<Queued>>,
@@ -826,7 +831,9 @@ impl Tx<'_> {
                     return Ok(StepCache::NoReport);
                 };
                 let last = members.len() - 1;
-                payer.count_mismatch();
+                if let Some(payer) = self.payer {
+                    payer.count_mismatch();
+                }
                 tracing::warn!(target: "payer", session = %self.session_ref, message_id = %mid,
                     attempt_id = %members[last].report.attempt_id,
                     report = ?members[last].report.total(), row = ?row,
@@ -837,13 +844,7 @@ impl Tx<'_> {
         }
     }
 
-    fn pi_step(
-        &self,
-        payer: &Payer,
-        mid: &str,
-        row: &Value,
-        run_id: Option<&str>,
-    ) -> rusqlite::Result<StepCache> {
+    fn pi_step(&self, mid: &str, row: &Value, run_id: Option<&str>) -> rusqlite::Result<StepCache> {
         let Some(response) = row["message"]["responseId"]
             .as_str()
             .filter(|id| !id.is_empty())
@@ -864,10 +865,15 @@ impl Tx<'_> {
         self.tx.execute(
             "INSERT OR REPLACE INTO harness_runner_payer_awaiting(session_ref,response_id,step_ref,stored_at_ms)
              VALUES (?1,?2,?3,?4)",
-            params![self.session_ref, response, step_ref, payer.now() as i64],
+            params![self.session_ref, response, step_ref, self.payer_now() as i64],
         )?;
         self.remember_payer_run(response, run_id)?;
         Ok(StepCache::NoReport)
+    }
+
+    fn payer_now(&self) -> u64 {
+        self.payer
+            .map_or_else(thalamus_high_water::now_ms, Payer::now)
     }
 
     /// Send the session's queued requests out as leftovers ([`crate::payer::matching`]):
@@ -939,7 +945,8 @@ impl Tx<'_> {
     /// When the oldest run of this session that hasn't ended began, if one is under way.
     fn payer_run_under_way_since(&self) -> rusqlite::Result<Option<u64>> {
         let since: Option<i64> = self.tx.query_row(
-            "SELECT MIN(json_extract(summary,'$.started_at')) FROM harness_runner_run
+            "SELECT MIN(json_extract(summary,'$.started_at'))
+             FROM harness_runner_run INDEXED BY harness_runner_live_run
              WHERE session_ref=?1 AND json_extract(summary,'$.state') IN ('active','pending')",
             [self.session_ref],
             |r| r.get(0),
@@ -951,12 +958,14 @@ impl Tx<'_> {
     /// those with a report or a waiting row older than `cutoff`, and those that are done
     /// or no longer recorded. A report whose run is still under way is not due for its
     /// age ([`Tx::payer_flush`]), so a session waiting only on such reports costs no
-    /// write at each round.
+    /// write at each round. Every report wakes a round, and an old chat has thousands of runs,
+    /// so only the runs that go on are looked at.
     pub fn payer_due(&self, cutoff: u64) -> rusqlite::Result<Vec<String>> {
-        let mut query = self.tx.prepare(
+        let mut query = self.tx.prepare_cached(
             "SELECT DISTINCT q.session_ref FROM (
                 SELECT p.session_ref, p.received_at_ms AS at, EXISTS(
-                    SELECT 1 FROM harness_runner_run r WHERE r.session_ref=p.session_ref
+                    SELECT 1 FROM harness_runner_run r INDEXED BY harness_runner_live_run
+                    WHERE r.session_ref=p.session_ref
                       AND json_extract(r.summary,'$.state') IN ('active','pending')
                       AND json_extract(r.summary,'$.started_at')<=p.received_at_ms) AS row_may_come
                 FROM harness_runner_payer_report p
@@ -1029,6 +1038,47 @@ impl Tx<'_> {
 }
 
 impl Runner {
+    /// Retry the payer database independently of the report queue in the runner store.
+    pub fn start_payer(
+        self: &Arc<Self>,
+        root: &std::path::Path,
+        astrocyte: Option<Arc<dyn crate::compaction::client::Transport>>,
+        declare: std::collections::BTreeSet<&'static str>,
+    ) {
+        use tokio::time::{Duration, Instant};
+        let root = root.to_owned();
+        let start = move |runner: &Arc<Self>| match Payer::open_declaring(
+            &root,
+            astrocyte.clone(),
+            declare.clone(),
+        )
+        .and_then(|payer| runner.enable_payer(payer))
+        {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(target: "payer", %error, "the payer store is unavailable; queued reports wait for it");
+                false
+            }
+        };
+        if start(self) {
+            return;
+        }
+        let runner = Arc::downgrade(self);
+        let mut next = Instant::now() + Duration::from_secs(15);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep_until(next).await;
+                let Some(runner) = runner.upgrade() else {
+                    return;
+                };
+                if start(&runner) {
+                    return;
+                }
+                next = Instant::now() + Duration::from_secs(60);
+            }
+        });
+    }
+
     /// A private Pi can report a new id before the runner records its replacement
     /// handle. Keep payer attribution current for the same owner before answering open.
     #[cfg(any(unix, windows))]
@@ -1069,13 +1119,13 @@ impl Runner {
     /// writing the runner's decided rows.
     pub fn enable_payer(self: &Arc<Self>, payer: Arc<Payer>) -> Result<(), Error> {
         for (session_ref, record) in self.store.read("", |tx| tx.payer_records())? {
-            payer.observe(&session_ref, &record);
+            payer.try_observe(&session_ref, &record)?;
         }
         for fork in self
             .store
             .read("", |tx| tx.all_forks::<crate::runner::fork::ForkRecord>())?
         {
-            payer.observe_fork(&fork);
+            payer.try_observe_fork(&fork)?;
         }
         *self.store.payer.write().unwrap_or_else(|p| p.into_inner()) = Some(payer.clone());
         match tokio::runtime::Handle::try_current() {
@@ -1098,10 +1148,65 @@ impl Runner {
             .clone()
     }
 
+    /// Queue the payer row of a request that the module itself sent and read the answer of. It
+    /// waits in the runner store until the payer store has it.
+    pub fn queue_payer_row(self: &Arc<Self>, row: Row) {
+        self.until_stored(move |runner| {
+            let queued = runner
+                .store
+                .write("", |tx| tx.payer_out(std::slice::from_ref(&row)));
+            if let Err(error) = &queued {
+                tracing::warn!(target: "payer", session = %row.session, attempt_id = %row.attempt_id, %error,
+                    "a payer row could not be queued");
+            }
+            queued.is_ok()
+        });
+    }
+
+    /// Take the billing report of a request that the module's own gateway sent for `run_id`.
+    pub fn take_gateway_report(
+        self: &Arc<Self>,
+        session_ref: &str,
+        report: Value,
+        run_id: Option<&str>,
+    ) {
+        let (session_ref, run_id) = (session_ref.to_owned(), run_id.map(str::to_owned));
+        self.until_stored(move |runner| {
+            runner
+                .take_billing_report_for_run(&session_ref, &report, run_id.as_deref())
+                .is_ok()
+        });
+    }
+
+    /// Do `store` now, and again after each pause of [`STORE_AGAIN`] while it says that it
+    /// couldn't store. A plugin sends its report again until it is taken. What the module's own
+    /// requests cost is known nowhere else, and a full disk or a busy database can last a while.
+    fn until_stored(self: &Arc<Self>, store: impl Fn(&Self) -> bool + Send + 'static) {
+        if store(self) {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let runner = Arc::downgrade(self);
+        runtime.spawn(async move {
+            for pause in STORE_AGAIN {
+                tokio::time::sleep(pause).await;
+                let Some(runner) = runner.upgrade() else {
+                    return;
+                };
+                if store(&runner) {
+                    return;
+                }
+            }
+        });
+    }
+
     /// Take a routing report of `session_ref` that is a billing report, and say whether it
     /// was one. A billing report is never handed on to routing, whatever becomes of it.
     pub fn take_billing_report(&self, session_ref: &str, report: &Value) -> bool {
         self.take_billing_report_for_run(session_ref, report, None)
+            .unwrap_or(false)
     }
 
     /// Only the in-process Claude Code gateway can pass a run here. The routing wire
@@ -1111,41 +1216,38 @@ impl Runner {
         session_ref: &str,
         report: &Value,
         gateway_run: Option<&str>,
-    ) -> bool {
+    ) -> Result<bool, &'static str> {
         // Every billing report taken is logged with its attempt id, also the ones that
         // write no row: when a request ends up without a payer row, these lines say
         // whether its report never arrived or arrived and was set aside.
         let report = match Report::read(report) {
-            Read::NotBilling => return false,
+            Read::NotBilling => return Ok(false),
             Read::Early => {
                 tracing::info!(target: "payer", session = %session_ref,
                     attempt_id = report[names::ATTEMPT_ID].as_str().unwrap_or_default(),
                     "a billing report without an outcome was taken as its request's early part; the part sent when the request ends writes the row");
-                return true;
+                return Ok(true);
             }
             Read::Malformed(member) => {
                 tracing::warn!(target: "payer", session = %session_ref, member,
                     attempt_id = report[names::ATTEMPT_ID].as_str().unwrap_or_default(),
                     "a billing report lacks a member its payer row needs, or has it in the wrong type; dropped");
-                return true;
+                return Ok(true);
             }
             Read::Billing(report) => report,
         };
+        // A request of a chat that is moving, or has moved since, was still made here.
+        if let Err(error) = self.store.write_past_gate(session_ref, |tx| {
+            tx.take_billing(&report, tx.payer_now(), gateway_run)
+        }) {
+            tracing::warn!(target: "payer", session = %session_ref, %error,
+                "a billing report could not be queued");
+            return Err("shim_unavailable");
+        }
         tracing::info!(target: "payer", session = %session_ref, attempt_id = %report.attempt_id,
             attempt = report.attempt, kind = %report.request_kind, outcome = %report.outcome,
-            "a billing report was taken");
-        let Some(payer) = self.payer() else {
-            return true;
-        };
-        let now = payer.now();
-        if let Err(error) = self
-            .store
-            .write(session_ref, |tx| tx.take_billing(&report, now, gateway_run))
-        {
-            tracing::warn!(target: "payer", session = %session_ref, %error,
-                "a billing report could not be queued; its request goes without a payer row");
-        }
-        true
+            "a billing report was stored in the queue");
+        Ok(true)
     }
 
     /// One round of the payer writer: send out the requests past [`crate::payer::WAIT_MS`]
@@ -1159,17 +1261,29 @@ impl Runner {
             payer.observe_fork(&fork);
         }
         let cutoff = payer.now().saturating_sub(crate::payer::WAIT_MS);
-        for session_ref in self.store.read("", |tx| tx.payer_due(cutoff))? {
-            self.store.write(&session_ref, |tx| {
-                let cutoff = (!tx.payer_session_done()?).then_some(cutoff);
-                tx.payer_flush(cutoff)
-            })?;
-        }
+        self.store.payer_settle_due(cutoff)?;
         self.store.payer_drain(payer)
     }
 }
 
 impl Store {
+    /// Decide the requests of every session that wait for a step no longer to be expected
+    /// ([`Tx::payer_due`]). This computer made them, so it bills them although the session has
+    /// moved away since. A session that can't be written doesn't hold up the others.
+    pub fn payer_settle_due(&self, cutoff: u64) -> Result<(), Error> {
+        for session_ref in self.read("", |tx| tx.payer_due(cutoff))? {
+            let settled = self.write_past_gate(&session_ref, |tx| {
+                let cutoff = (!tx.payer_session_done()?).then_some(cutoff);
+                tx.payer_flush(cutoff)
+            });
+            if let Err(error) = settled {
+                tracing::warn!(target: "payer", session = %session_ref, %error,
+                    "a session's waiting requests can't be billed yet");
+            }
+        }
+        Ok(())
+    }
+
     /// Write the outbox to the payer store in batches, oldest first, deleting each batch
     /// once the payer store has it. Returns how many rows were new there.
     pub fn payer_drain(&self, payer: &Payer) -> Result<usize, Error> {

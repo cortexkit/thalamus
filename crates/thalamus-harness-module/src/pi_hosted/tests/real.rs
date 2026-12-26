@@ -19,6 +19,8 @@ mod media_only;
 mod message_hooks;
 mod on_demand;
 mod on_demand_restart;
+#[cfg(unix)]
+mod online_models;
 mod ordered_pace;
 mod plan_view;
 mod post_tool;
@@ -214,7 +216,7 @@ async fn until(what: &str, seconds: u64, stderr: &Path, mut done: impl FnMut() -
                 std::fs::read_to_string(stderr).unwrap_or_default()
             );
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -602,6 +604,7 @@ impl Rig {
             serve_wait: Duration::from_secs(10),
             reask: Duration::from_secs(1),
             compat: Default::default(),
+            catalog_every: super::super::supervise::catalog::READ_AGAIN,
             update: Default::default(),
             end_runs: Some(super::super::supervise::runner_ends(
                 std::sync::Arc::downgrade(&open_tests::runner(&self.f)),
@@ -1617,8 +1620,7 @@ async fn real_hosted_pi_head_refused_at_attach_and_sent_nothing_is_started_again
     let rig = rig().await;
     let calls = open_tests::captures(rig.mock.1).len();
     open_tests::refuse_plans(&rig.f);
-    let host = open_tests::host(&rig.f);
-    let mut settings = rig.settings(host.clone());
+    let mut settings = rig.settings(open_tests::host(&rig.f));
     settings.attach_within = Duration::from_secs(600);
     crate::holder_launch::image().expect("the holder image");
     let hosted = start_with(settings);
@@ -1627,10 +1629,11 @@ async fn real_hosted_pi_head_refused_at_attach_and_sent_nothing_is_started_again
     })
     .await;
     let first = running_pid(&rig.data);
+    // Pi ends within a moment of the refusal, and its attach state goes with it. What stays is
+    // that its plan was asked for, which no provider answered.
     until("the Pi's attach to be refused", 30, &rig.stderr, || {
-        host.attach_states()
-            .iter()
-            .any(|state| matches!(state, crate::pi_head::AttachState::Refused(_)))
+        let asked = rig.f.provider.requests.lock().unwrap();
+        asked.iter().any(|(module, _)| module == "aft")
     })
     .await;
     until("the head to be started again", 60, &rig.stderr, || {
@@ -2103,7 +2106,7 @@ async fn real_hosted_pi_head_switches_to_a_sends_model_before_its_prompt() {
     )
     .await
     .unwrap_err();
-    assert_eq!(refused.code, "invalid_params", "{refused:?}");
+    assert_eq!(refused.code, "model_unknown", "{refused:?}");
 
     let selected = open_tests::went_out(
         &runner,

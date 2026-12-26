@@ -21,6 +21,9 @@ pub struct Translation<'a> {
     pub border: Option<AfterBorder>,
     /// What stands beside the moved messages, for a move after a border.
     pub messages: &'a [MovedMessage],
+    /// The run of each moved message, by the message's id here, for a move without a border.
+    /// The runs ended where the messages come from, and their records stay there.
+    pub runs: &'a [(String, String)],
 }
 
 /// Stage the destination's empty line and immutable move seed, in the same pending
@@ -40,6 +43,7 @@ pub fn stage_translation(tx: &Transaction<'_>, seed: Translation<'_>) -> Result<
         tables: BTreeMap::new(),
         source: None,
         landed_rides: Vec::new(),
+        sealed_history: None,
     };
     tx.execute_batch("SAVEPOINT translated_runner_seed")?;
     let staged = seed_tables(tx, &mut snapshot, seed);
@@ -72,6 +76,7 @@ pub fn stage_import(
         tables: BTreeMap::new(),
         source: None,
         landed_rides: Vec::new(),
+        sealed_history: None,
     };
     // Let SQLite supply the row defaults, without publishing any runner rows yet.
     tx.execute_batch("SAVEPOINT runner_import_seed")?;
@@ -241,6 +246,21 @@ fn seed_tables(
         if !data.rows.is_empty() {
             snapshot.tables.insert(table.into(), data);
         }
+    }
+    if !seed.runs.is_empty() {
+        // Not written and read back like the rows above: the store refuses such a row while its
+        // run has no record here. The start of the session puts them past that fence
+        // (`take_pending`), and until then an abort drops them with the rest of the seed.
+        let text = |text: &String| rows::Cell::Text(text.clone());
+        let owners = rows::Table {
+            columns: vec!["mid".into(), "run_id".into(), "delivered_as".into()],
+            rows: (seed.runs.iter())
+                .map(|(mid, run)| vec![text(mid), text(run), rows::Cell::Null])
+                .collect(),
+        };
+        snapshot
+            .tables
+            .insert("harness_runner_mid_owner".into(), owners);
     }
     Ok(())
 }

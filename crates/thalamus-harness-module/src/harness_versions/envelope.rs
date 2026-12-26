@@ -1,6 +1,5 @@
 use cortexkit_trust::{HistoryEvidence, Purpose, RefusalKind, VerifiedKeyList, VerifyingKey};
 use ed25519_dalek::Signature;
-use jiff::Timestamp;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -28,7 +27,7 @@ pub(super) struct VerifiedEnvelope {
 }
 
 impl VerifiedEnvelope {
-    pub fn read(bytes: &[u8], trust: Option<&Trust>, now: Timestamp) -> Result<Self, String> {
+    pub fn read(bytes: &[u8], trust: Option<&Trust>) -> Result<Self, String> {
         if bytes.len() > MAX_ENVELOPE_BYTES {
             return Err("list envelope is too large".into());
         }
@@ -50,7 +49,7 @@ impl VerifiedEnvelope {
         let digest = Sha256::digest(wire.document.as_bytes()).into();
         let (key, history_seq) = resolve_key(trust, &wire.key_id, &digest)?;
         verify_signature(&key, &digest, &signature)?;
-        let document = Document::parse(&wire.document, now)?;
+        let document = Document::parse(&wire.document)?;
         check_history_seq(history_seq, &document)?;
         Ok(Self {
             document,
@@ -61,14 +60,13 @@ impl VerifiedEnvelope {
         })
     }
 
-    pub fn revalidate(&self, trust: Option<&Trust>, now: Timestamp) -> Result<(), String> {
+    pub fn revalidate(&self, trust: Option<&Trust>) -> Result<(), String> {
         let (key, history_seq) = resolve_key(trust, &self.key_id, &self.digest)?;
         // The signed bytes are immutable; the signature only needs rechecking for a different key.
         if key != self.key {
             verify_signature(&key, &self.digest, &self.signature)?;
         }
-        check_history_seq(history_seq, &self.document)?;
-        self.document.check_current(now)
+        check_history_seq(history_seq, &self.document)
     }
 }
 

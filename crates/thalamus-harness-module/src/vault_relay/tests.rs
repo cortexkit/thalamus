@@ -364,7 +364,7 @@ mod relay {
             vault,
             Some(&on),
             &secrets,
-            &crate::health::Health::default(),
+            &Arc::new(crate::health::Health::default()),
         )
         .await
         .relay
@@ -383,8 +383,8 @@ mod relay {
     /// A relay that can't start leaves the module's start going: the cause
     /// is logged, and the server's plugins get the hosted marker with no relay and no
     /// vault connection, so each refuses vault reads instead of using its own enrollment.
-    #[tokio::test]
-    async fn a_relay_that_cant_start_leaves_the_module_serving_with_the_marker_alone() {
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_that_cant_start_is_retried_without_removing_the_hosted_marker() {
         let dir = tempfile::tempdir().unwrap();
         let (_, ledger) = crate::tests::open(&dir.path().join("store.db"));
         let configured: BTreeMap<String, String> = [
@@ -414,19 +414,21 @@ mod relay {
         // A file where the relay's folder goes: the socket can't be made.
         std::fs::write(dir.path().join("vault-relay"), "").unwrap();
         let (lines, _guard) = crate::logging::tests::Lines::of(&[
-            "the hosts' auth plugins get no vault until a module start opens the relay",
+            "the vault relay couldn't open; hosts launched without it need another launch for vault access",
         ]);
         let vault = || -> Arc<dyn Vault> { StandIn::new() };
+        let health = Arc::new(crate::health::Health::default());
         let opened = open_for_hosts(
             dir.path(),
             vault,
             Some(&host),
             &crate::module_secrets::Secrets::stand_in(),
-            &crate::health::Health::default(),
+            &health,
         )
         .await;
         assert!(opened.relay.is_none());
-        assert!(matches!(opened.hosts, HostVault::Unavailable));
+        let launch_vault = opened.hosts.clone();
+        assert!(launch_vault.relay().is_none());
         let logged = lines.taken();
         assert_eq!(logged.len(), 1, "{logged:?}");
         assert_eq!(logged[0].target, "vault_relay");
@@ -446,6 +448,32 @@ mod relay {
         .map(|(name, value)| (name.to_owned(), value.to_owned()))
         .collect();
         assert_eq!(host.host_env(), expected);
+
+        std::fs::remove_file(dir.path().join("vault-relay")).unwrap();
+        let relay = tokio::time::timeout(FIRST_OPEN_RETRY * 2, async {
+            loop {
+                if let Some(relay) = launch_vault.relay() {
+                    return relay;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the next launch gets a relay");
+        assert_eq!(host.host_env(), expected);
+        let (launch, _grant) = relay.temporary(vec![crate::vault_relay::share::Plugin::Anthropic]);
+        tokio::time::resume();
+        let mut client = Client::connect(&launch, "anthropic-auth").await;
+        assert!(client
+            .call("credential.list_scoped", json!({}))
+            .await
+            .is_ok());
+        let component = &health.report().2["components"]["vault_relay"];
+        assert_eq!(component["ready"], true);
+        assert!(component["warning"]
+            .as_str()
+            .unwrap()
+            .contains("another launch"));
     }
 
     #[tokio::test]
@@ -693,6 +721,65 @@ mod relay {
                 .iter()
                 .all(|method| method == "credential.list_scoped"),
             "{methods:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_undecided_vault_share_never_claims_a_credential_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (relay, vault) = start(dir.path());
+        let mut client = Client::connect(&relay.launch(), "anthropic-auth").await;
+        let refused = r#"{"result":{"error":{"class":"auth_required","code":"locked"}}}"#;
+        *vault.listing.lock().unwrap() = refused.into();
+        let id = json!({"credential_id": "oauth:anthropic"});
+        for (op, params) in [
+            ("credential.get_scoped", id.clone()),
+            ("usage.get", json!({})),
+            ("credential.list_scoped", json!({})),
+        ] {
+            assert_eq!(client.call(op, params).await, Ok(refused.into()));
+        }
+
+        let mut partial: Value = serde_json::from_str(&stand_in::listing()).unwrap();
+        for row in partial["result"]["credentials"].as_array_mut().unwrap() {
+            if row["id"] == "oauth:anthropic" {
+                row["account_id"] = json!(17);
+            }
+        }
+        *vault.listing.lock().unwrap() = partial.to_string();
+        let reply = client
+            .call("credential.get_scoped", id.clone())
+            .await
+            .unwrap();
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(
+            reply["result"]["error"],
+            json!({"class":"transient","code":"share_unavailable"})
+        );
+        assert!(vault
+            .sent(Service::Claustrum, "credential.get_scoped")
+            .is_empty());
+        assert!(vault.sent(Service::Insula, "usage.get").is_empty());
+
+        // A login that can't be read takes no other one away.
+        let mut other: Value = serde_json::from_str(&stand_in::listing()).unwrap();
+        for row in other["result"]["credentials"].as_array_mut().unwrap() {
+            if row["id"] != "oauth:anthropic" {
+                row["account_id"] = json!(17);
+            }
+        }
+        *vault.listing.lock().unwrap() = other.to_string();
+        let listed = client.call("credential.list_scoped", json!({})).await;
+        assert!(listed.unwrap().contains("oauth:anthropic"));
+
+        *vault.listing.lock().unwrap() = stand_in::listing();
+        let receipt = client.call("credential.get_scoped", id).await.unwrap();
+        assert!(receipt.contains("oauth:anthropic"), "{receipt}");
+        assert_eq!(
+            vault
+                .sent(Service::Claustrum, "credential.get_scoped")
+                .len(),
+            1
         );
     }
 
@@ -1659,7 +1746,10 @@ mod relay {
         let launch = hosted.mint();
         let mut record = holder_record("pi-retired");
         save_grant(&secrets, &record.host_id, &launch).await;
-        secrets.restore_relay(&record, TEST_HOLDER_SECRET).await;
+        secrets
+            .restore_relay(&record, TEST_HOLDER_SECRET)
+            .await
+            .unwrap();
         let mut client = Client::connect(&launch, "anthropic-auth").await;
         client.watch("auth.watch_scoped").await;
         eventually("it watches", || vault.open_watches(Service::Claustrum) == 1).await;
@@ -1697,7 +1787,10 @@ mod relay {
         assert_ne!(carried_launch.token, gone_launch.token);
         for (record, launch) in [(&survivor, &carried_launch), (&gone, &gone_launch)] {
             save_grant(&secrets, &record.host_id, launch).await;
-            secrets.restore_relay(record, TEST_HOLDER_SECRET).await;
+            secrets
+                .restore_relay(record, TEST_HOLDER_SECRET)
+                .await
+                .unwrap();
             Client::connect(launch, "anthropic-auth").await;
         }
         record_as_gone(dir.path(), &mut gone);
@@ -1709,9 +1802,13 @@ mod relay {
         refuses_bearer(&carried_launch).await;
         secrets
             .restore_relay(&survivor, "a different holder's control secret")
-            .await;
+            .await
+            .unwrap();
         refuses_bearer(&carried_launch).await;
-        secrets.restore_relay(&survivor, TEST_HOLDER_SECRET).await;
+        secrets
+            .restore_relay(&survivor, TEST_HOLDER_SECRET)
+            .await
+            .unwrap();
         let mut carried = Client::connect(&carried_launch, "anthropic-auth").await;
         assert!(carried
             .call("credential.list_scoped", json!({}))
@@ -1725,8 +1822,81 @@ mod relay {
                 .unwrap_err(),
             "plugin_not_allowed"
         );
-        secrets.restore_relay(&gone, TEST_HOLDER_SECRET).await;
+        secrets
+            .restore_relay(&gone, TEST_HOLDER_SECRET)
+            .await
+            .unwrap();
         refuses_bearer(&gone_launch).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unreadable_opencode_relay_grant_delays_the_drain_comparison() {
+        use crate::holder_launch::compat::{Compat, Digests, Verdict, READ_AGAIN_FOR};
+        use crate::module_secrets::{memory::Memory, relay_name, Secrets};
+        let dir = tempfile::tempdir().unwrap();
+        let id = crate::opencode2::held::HOST_ID;
+        let mut record = holder_record(id);
+        let digests = Digests {
+            algorithm: crate::holder_launch::digest::ALGORITHM.into(),
+            launch: "same-launch".into(),
+            plugin: "same-plugin".into(),
+        };
+        record.digest_algorithm = Some(digests.algorithm.clone());
+        record.launch_digest = digests.launch.clone();
+        record.plugin.digest = digests.plugin.clone();
+        let mut compat = Compat::this_build();
+        compat.digests.insert(id.into(), digests.into());
+        compat.source = Some(crate::holder_launch::digest::source(
+            dir.path(),
+            Arc::new(crate::config::LaunchConfig {
+                opencode2: Some(
+                    serde_json::from_value(json!({"executable":"opencode", "plugin":"plugin"}))
+                        .unwrap(),
+                ),
+                ..Default::default()
+            }),
+        ));
+        let memory = Arc::new(Memory::default());
+        let secrets = Secrets::new(memory.clone());
+        let relay = Relay::start(dir.path(), StandIn::new()).unwrap();
+        let hosted = relay.hosted();
+        let launch = hosted.mint();
+        secrets.set_relay(hosted);
+        save_grant(&secrets, id, &launch).await;
+
+        let check = || async {
+            compat.check_relay_read(
+                &record,
+                secrets.restore_relay(&record, TEST_HOLDER_SECRET).await,
+            )
+        };
+        *memory.damaged.lock().unwrap() = Some(relay_name(id));
+        assert!(check()
+            .await
+            .unwrap_err()
+            .contains("relay grant can't be read"));
+        assert!(secrets.relay_grant(id).is_none());
+        assert_eq!(
+            compat.verdict(&record),
+            Verdict::Adopt,
+            "no drain was recorded"
+        );
+
+        tokio::time::advance(READ_AGAIN_FOR / 2).await;
+        *memory.damaged.lock().unwrap() = None;
+        check().await.unwrap();
+        assert!(secrets.relay_grant(id).is_some());
+        assert_eq!(compat.verdict(&record), Verdict::Adopt);
+
+        secrets.revoke_relay(id);
+        *memory.damaged.lock().unwrap() = Some(relay_name(id));
+        assert!(check().await.is_err());
+        tokio::time::advance(READ_AGAIN_FOR).await;
+        check().await.unwrap();
+        assert!(secrets.relay_grant(id).is_none());
+        assert!(
+            matches!(compat.verdict(&record), Verdict::Drain(reason) if reason.contains("vault relay"))
+        );
     }
 
     #[tokio::test]
@@ -1748,7 +1918,7 @@ mod relay {
             || StandIn::new(),
             None,
             &secrets,
-            &crate::health::Health::default(),
+            &Arc::new(crate::health::Health::default()),
         )
         .await
         .relay
