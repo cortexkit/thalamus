@@ -27,12 +27,15 @@ mod live;
 mod model_retirement;
 pub(crate) use model_retirement::OPENCODE_GO;
 pub(crate) mod outbox;
+mod plan_block;
 pub(crate) mod request_reports;
 mod runless;
 mod spend_reask;
 pub(crate) use spend_reask::{Reasked, ReaskedChoice};
 #[cfg(any(test, feature = "test-seams"))]
 pub mod tests;
+
+pub(crate) use plan_block::PlanBlock;
 
 pub(crate) use outbox::ParkedSink;
 use outbox::{Next, Pushed};

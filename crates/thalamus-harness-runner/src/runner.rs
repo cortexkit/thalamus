@@ -86,6 +86,7 @@ pub mod pi_replay;
 pub mod plan;
 pub mod plan_notes;
 pub mod plan_view;
+mod plan_wait;
 pub mod program_refusal;
 pub mod promote;
 pub mod provider_names;
@@ -2441,7 +2442,10 @@ pub struct SendRecord {
     /// Kept across restarts so recovering a host cannot restart the five-minute wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_wait: Option<host_wait::HostWait>,
-    /// A pending send held for a host update or startup recovery.
+    /// Whether the send waits here while its plan's limit is used up ([`plan_wait`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wait_for_account: bool,
+    /// A pending send held for a host update, for startup recovery or for its plan's reset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_awaits: Option<Box<cortexkit_role_llm_runner::awaits::RunAwaits>>,
     /// The prompt, kept only until the host ledger holds it in a receipt, so a crash
@@ -2837,6 +2841,11 @@ pub struct Runner {
     carry_containment: std::sync::atomic::AtomicBool,
     deferred_drains: Mutex<std::collections::BTreeSet<String>>,
     route_preflights: Mutex<std::collections::BTreeSet<(String, String)>>,
+    /// When the chats that wait for their plan's reset are looked at next.
+    plan_looks: plan_wait::Looks,
+    /// Whether a send may ask for that wait. Off until the contract names the member: a runner
+    /// that takes a member which it doesn't declare misleads its callers.
+    plan_waits: std::sync::atomic::AtomicBool,
     /// The exact output cap last answered to each session's host plugin, if any.
     answered_output_caps: Mutex<BTreeMap<String, Option<u64>>>,
     delivery_offers: Mutex<std::collections::BTreeSet<String>>,
@@ -3299,6 +3308,8 @@ impl Runner {
             carry_containment: std::sync::atomic::AtomicBool::new(false),
             deferred_drains: Mutex::new(std::collections::BTreeSet::new()),
             route_preflights: Mutex::new(std::collections::BTreeSet::new()),
+            plan_looks: Default::default(),
+            plan_waits: Default::default(),
             answered_output_caps: Mutex::default(),
             delivery_offers: Mutex::new(std::collections::BTreeSet::new()),
             stopping_everything: Mutex::default(),

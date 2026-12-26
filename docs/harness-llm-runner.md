@@ -1262,6 +1262,36 @@ output cap or a refusal), nor about a reply that a restart or a lost connection 
 stopped reply that an earlier version stored stays too, since leaving it out now would
 change requests that already went out.
 
+### A message that waits for the plan's reset (`wait_for_account`)
+
+A send with `wait_for_account: true` doesn't start its turn while the plan's limit closes every
+path of the chat's model. It stays `pending`, and its `send_awaits` says so:
+
+```json
+{"party": "runner", "reason": "account_limit", "since_ms": 1000, "next_ms": 2000}
+```
+
+`next_ms` is the next reset that routing knows of. It isn't there when routing names none, and it
+is no promise: another limit can still stand in the way.
+
+The runner asks routing before it hands the message to the program (`route.pool_block`, on a
+router that names `pool_block_runner`), because nobody can take a message back out of the
+program's own history. Routing gives out no account for this. The program's own first request
+asks for the account as always, so the chat keeps the account whose prompt cache is warm.
+
+- The runner looks again once a minute, or when routing says to if that is sooner. It looks at
+  once after another message, after a plan change and after a restart.
+- The chat's later sends wait behind the first one, in their order. A `session.retract` takes a
+  waiting message back. One with `expires_at_ms` ends `expired` at that time.
+- When nobody can say whether the limit is over, a message that waits goes on waiting. One that
+  doesn't wait yet starts its turn as without the member.
+- After 14 days the message isn't sent any more, and its run ends `error` with
+  `account_limit_exhausted`.
+
+A send without the member starts its turn and ends with the limit's error, which suits a caller
+that wants to choose for itself. A limit that routing can't prove, or that is reached during the
+turn, ends the turn the same way.
+
 ### Runs cut by a restart
 
 A run whose model step is cut by a module restart, a daemon cut or its host ending

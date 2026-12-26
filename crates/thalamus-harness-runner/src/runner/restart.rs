@@ -11,7 +11,7 @@ pub(crate) const RESUME_AFTER_RESTART: bool = true;
 /// to, that covers a computer that was shut down over a weekend or a holiday. A job that some
 /// module started waits an hour: whoever wanted its answer has long given up after that.
 const MAX_PAUSE_MS: u64 = 60 * 60 * 1_000;
-const MAX_CHAT_PAUSE_MS: u64 = 14 * 24 * MAX_PAUSE_MS;
+pub(super) const MAX_CHAT_PAUSE_MS: u64 = 14 * 24 * MAX_PAUSE_MS;
 const MAX_CUTS: u8 = 3;
 pub(super) const REASON: &str = "restart";
 pub(super) const LOOP: &str = "restart_loop";

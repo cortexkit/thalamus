@@ -4362,6 +4362,7 @@ impl Runner {
         let work = state.as_ref().copied().unwrap_or_default();
         let (outstanding, commands) = (work.outstanding, work.commands);
         let unquiet = session.parked()
+            && work.plan_look.is_none()
             && !work
                 .quiescent
                 .unwrap_or_else(|| self.quiescent(session_ref));
@@ -4454,7 +4455,8 @@ impl Runner {
             .and(display)
             .and(reseal)
             .and(change)
-            .and(Next::At(work.send_expiry));
+            .and(Next::At(work.send_expiry))
+            .and(Next::At(work.plan_look));
         for (reason, need) in [
             ("now/media", backfill),
             ("now/reseal", reseal),
@@ -4470,7 +4472,9 @@ impl Runner {
         // `park_if_idle` stops an idle private host once the session has been quiet for
         // the idle wait; a host event since moves that time on, and an early visit only
         // finds it again. Past it, the host wasn't idle yet: ask again each tick.
-        let stop = (!session.parked() && live && session.host.is_some())
+        // While a message waits for the plan, its unstarted run keeps the host.
+        let may_stop = !session.parked() && live && session.host.is_some();
+        let stop = (may_stop && work.plan_look.is_none())
             .then(|| self.idle_stop(session_ref, &session.harness, session.head()))
             .flatten();
         if let Some(stop) = stop {
@@ -4551,6 +4555,12 @@ impl Runner {
                     }
                 }
             }
+            let plan_look = if outstanding && tx.deferred_interrupts()?.is_empty() {
+                self.next_plan_look(tx, &runs)?
+            } else {
+                None
+            };
+            outstanding &= plan_look.is_none();
             let commands = tx.commands_pending()?;
             let quiescent = if session.parked() {
                 self.cut_work_pending(session_ref).ok().and_then(|cut| {
@@ -4570,6 +4580,7 @@ impl Runner {
                 quiescent,
                 waiting_for_restart: runs.iter().any(RunRecord::is_waiting_for_restart),
                 spend_paused: runs.iter().any(RunRecord::is_spend_paused),
+                plan_look,
             })
         })
     }
@@ -4822,6 +4833,8 @@ struct SweepWork {
     quiescent: Option<bool>,
     waiting_for_restart: bool,
     spend_paused: bool,
+    /// The session has nothing to do but to wait for its plan, until this time.
+    plan_look: Option<u64>,
 }
 
 #[derive(Default)]

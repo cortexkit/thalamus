@@ -296,6 +296,39 @@ impl super::Runner {
     }
 }
 
+/// Give the session's new choice to the messages that wait for their turn: it governs every run
+/// that hasn't started. A message that names a model of its own keeps it, and so does one that
+/// was offered to the host already.
+pub(super) fn take_choice(
+    tx: &super::store::Tx<'_>,
+    session: &super::SessionRecord,
+) -> rusqlite::Result<()> {
+    let Some(choice) = session.head_selection.current.as_ref() else {
+        return Ok(());
+    };
+    for mut send in tx.live_sends_on::<super::SendRecord>(&session.lineage)? {
+        if send.state != super::SendState::Accepted
+            || send.model.is_none()
+            || send.fields.contains_key("model")
+            || tx.delivery_receipt(&send.delivery_id)?.is_some()
+        {
+            continue;
+        }
+        let run = tx.run::<super::RunRecord>(&send.run_id)?;
+        if run.as_ref().is_some_and(|run| run.state != "pending") {
+            continue;
+        }
+        send.model = Some(choice.run_model());
+        tx.put_send(&send.send_id, &send)?;
+        if let Some(mut run) = run.filter(|run| run.send_id == send.send_id) {
+            run.model.clone_from(&send.model);
+            run.requested_tier = super::service_tier::starting(&send, session);
+            tx.put_run(&run.run_id, &run)?;
+        }
+    }
+    Ok(())
+}
+
 /// The refusal for a `plan.model` the contract's check rejected.
 pub(crate) fn plan_refusal(problem: PlanModelProblem) -> Refusal {
     let message = match problem {

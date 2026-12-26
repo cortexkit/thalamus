@@ -95,6 +95,8 @@ pub struct Fake {
     pub calls: Mutex<Vec<(String, String, Value)>>,
     pub scoped_calls: Mutex<Vec<(SessionScope, String, Value)>>,
     pub answer: Mutex<Result<Value, Value>>,
+    /// What routing says about a used-up plan.
+    pub pool_block: Mutex<Result<Value, CallFailure>>,
     pub account_script: Mutex<VecDeque<AccountAnswer>>,
     pub module: Mutex<Option<String>>,
     pub capabilities: Mutex<Option<BTreeSet<String>>>,
@@ -131,6 +133,7 @@ impl Fake {
             answer: Mutex::new(Ok(
                 json!({"account":{"account_id":"a","credential_id":"c"}}),
             )),
+            pool_block: Mutex::new(Ok(json!({"blocked": false}))),
             account_script: Mutex::new(VecDeque::new()),
             module: Mutex::new(Some("router".into())),
             capabilities: Mutex::new(Some(BTreeSet::from(["account_warm_credential".into()]))),
@@ -256,7 +259,9 @@ impl Provider for Fake {
             .unwrap()
             .push((module.into(), method.into(), params.clone()));
         self.changed.notify_one();
-        if method == "budget.release" {
+        if method == "route.pool_block" {
+            self.pool_block.lock().unwrap().clone()
+        } else if method == "budget.release" {
             self.budget_release_reply.lock().unwrap().clone()
         } else if method == "budget.verdict" {
             let reply = self.verdict_reply.lock().unwrap().clone();

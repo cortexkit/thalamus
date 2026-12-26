@@ -41,6 +41,7 @@ impl Runner {
             self.forget_committed_submissions(&session);
         }
         self.message_numbers.forget(|session| unlisted(session));
+        self.plan_looks.forget(|session| unlisted(session));
     }
 
     /// Drop `answered_output_caps` and `pi_move_versions` of each session that is gone for

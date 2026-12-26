@@ -142,6 +142,7 @@ pub(super) fn forget_send_content(send: &mut SendRecord) {
         reconcile_deadline_ms: _,
         host_wait: _,
         send_awaits: _,
+        wait_for_account: _,
         changed_by: _,
         client_message_id: _,
         route_decision_id: _,

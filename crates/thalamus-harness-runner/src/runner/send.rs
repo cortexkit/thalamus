@@ -106,6 +106,19 @@ pub(super) fn can_start_run(ordered: Option<&delivery::OrderedSend>) -> bool {
     })
 }
 
+/// The provider and model that routing is asked about for a run that starts on `run_model`: that
+/// one, when the harness records one, and otherwise what the session was launched with.
+pub(super) fn asked_model(
+    session: &SessionRecord,
+    run_model: Option<&RunModel>,
+) -> Option<(String, String)> {
+    let launched = session.launch.model.as_ref();
+    let open = |model: &OpenModel| (model.provider.clone(), model.id.clone());
+    run_model
+        .map(|model| (model.provider.clone(), model.model.clone()))
+        .or_else(|| launched.or(session.host_model.as_ref()).map(open))
+}
+
 fn has_recorded_model(session: &SessionRecord) -> bool {
     session.head_selection.current.is_some()
         || session.head_selection.asked.is_some()
@@ -165,6 +178,7 @@ const ACCEPTED_FIELDS: &[&str] = &[
     "retention",
     "retention_policy",
     "route_decision_id",
+    super::plan_wait::FIELD,
     "service_tier",
     "reasoning_mode",
     "model",
@@ -442,6 +456,15 @@ fn route_decision_id(object: &Map<String, Value>) -> Result<Option<String>, Refu
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(id)) if !id.is_empty() => Ok(Some(id.clone())),
         Some(_) => Err(Refusal::invalid("route_decision_id")),
+    }
+}
+
+/// Whether the message waits here while the plan's limit is used up ([`super::plan_wait`]).
+fn wait_for_account(object: &Map<String, Value>) -> Result<bool, Refusal> {
+    match object.get(super::plan_wait::FIELD) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(waits)) => Ok(*waits),
+        Some(_) => Err(Refusal::invalid(super::plan_wait::FIELD)),
     }
 }
 
@@ -1218,6 +1241,10 @@ impl Runner {
         super::directives::requested(&object)?;
         client_message_id(&object)?;
         route_decision_id(&object)?;
+        if object.contains_key(super::plan_wait::FIELD) && !self.takes_plan_waits() {
+            return Err(Refusal::invalid(super::plan_wait::FIELD));
+        }
+        wait_for_account(&object)?;
         // A runner declaring `cache_policy` takes `cache`, checked above.
         let takes_cache = self.declares_cache_policy(binding.harness());
         if let Some(name) = REFUSED_FIELDS.iter().find(|f| {
@@ -3457,6 +3484,7 @@ impl Runner {
             agent_id,
             structured_request: structured_request.clone(),
             routing_checked: None,
+            wait_for_account: wait_for_account(&object)?,
             interrupt_target,
             interrupt_started: interrupting,
             model: (!joins).then(|| run_model.clone()).flatten(),
@@ -3699,6 +3727,7 @@ impl Runner {
         }
         self.publish_billing_change(base.as_deref().map(billing::declared_part), &session)
             .await?;
+        self.plan_looks.now(session_ref);
         super::send_clock::mark("write");
         // The conformance kit's Admitted and SendRecorded crash points both fire here:
         // after the transaction above has durably written the session, this send and its
@@ -4470,7 +4499,9 @@ impl Runner {
         session: &SessionRecord,
         send: &SendRecord,
     ) -> Result<bool, Refusal> {
-        if !self.starter_has_turn(session_ref, session, send)? {
+        if !self.starter_has_turn(session_ref, session, send)?
+            || self.waits_for_plan(session_ref, send)?
+        {
             return Ok(false);
         }
         if session.change.pending.is_some()
@@ -4481,6 +4512,7 @@ impl Runner {
         if !self
             .freeze_run_effort_fact(session_ref, guard, session, send)
             .await?
+            || !Box::pin(self.plan_lets_start(session_ref, guard, session, send)).await?
         {
             return Ok(false);
         }
@@ -4512,10 +4544,9 @@ impl Runner {
             return Ok(true);
         }
         let key = (session_ref.to_owned(), run.run_id.clone());
-        if !self.route_preflights.lock().unwrap().insert(key.clone()) {
+        let Some(_flight) = self.route_preflight(key) else {
             return Ok(false);
-        }
-        let _flight = RoutePreflight { runner: self, key };
+        };
         if self
             .route_decision_refused(
                 session_ref,
@@ -4543,6 +4574,14 @@ impl Runner {
             tx.put_send(&current.send_id, &current)?;
             Ok(true)
         })?)
+    }
+
+    /// Hold the run `key` while routing is asked about it before its start. `None` while another
+    /// pass asks.
+    pub(super) fn route_preflight(&self, key: (String, String)) -> Option<RoutePreflight<'_>> {
+        let first = self.route_preflights.lock().unwrap().insert(key.clone());
+        // Made only when it holds the run: dropping one frees it.
+        first.then(|| RoutePreflight { runner: self, key })
     }
 
     /// Before a run started under the caller's routing decision hands its prompt to the
@@ -4573,21 +4612,7 @@ impl Runner {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let model = run_model
-            .map(|m| (m.provider.clone(), m.model.clone()))
-            .or_else(|| {
-                session
-                    .launch
-                    .model
-                    .as_ref()
-                    .map(|m| (m.provider.clone(), m.id.clone()))
-            })
-            .or_else(|| {
-                session
-                    .host_model
-                    .as_ref()
-                    .map(|m| (m.provider.clone(), m.id.clone()))
-            });
+        let model = asked_model(session, run_model);
         let (Some(relay), Some((provider, model))) = (relay, model) else {
             return Ok(false);
         };
@@ -4675,7 +4700,7 @@ impl Runner {
     }
 }
 
-struct RoutePreflight<'a> {
+pub(super) struct RoutePreflight<'a> {
     runner: &'a Runner,
     key: (String, String),
 }
