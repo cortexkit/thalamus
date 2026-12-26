@@ -450,7 +450,7 @@ impl SessionRig {
     async fn open(&self, generation: &Generation, token: &str, id: &str) -> (u16, Value) {
         self.exchange(generation, id, PI_OPEN, json!({
             "launch":token, "session_file":generation.request.paths.session_file, "cwd":generation.working_dir,
-            "pi_version":crate::pi_head::open::SUPPORTED_PI_VERSIONS[0], "outbox":1,
+            "pi_version":crate::harness_versions::OLDEST_PI, "outbox":1,
             "model":{"provider":"mock", "id":"stand-in", "context_window":10000,"max_output_tokens":1000},
         })).await
     }
@@ -867,6 +867,53 @@ async fn pi_session_expiry_stops_the_holder_without_a_wake() {
         generation.request.paths.session_file.exists(),
         "unacknowledged journal was removed"
     );
+    rig.close().await;
+}
+
+/// A chat that is over came with the backup of another computer, whose folder its record names.
+/// Its clean-up ends, and leaves alone what lies there on this computer.
+#[tokio::test]
+async fn pi_session_of_another_computer_is_erased_without_touching_its_folder() {
+    let rig = SessionRig::new();
+    let (generation, _, _) = rig.first_prompt().await;
+    rig.journal_prompt(&generation, true).await;
+    let elsewhere = rig
+        .layout
+        .root
+        .join("another-computers-data/pi-sessions/chat");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("session.jsonl"), "not ours").unwrap();
+    let mut old = rig.runner.session(&rig.reference).unwrap().unwrap();
+    old.session = "over".into();
+    old.key = "over".into();
+    old.lineage = "lineage-over".into();
+    old.host = None;
+    old.parked = false;
+    old.retention = Some(1);
+    old.last_activity = rig.runner.now().saturating_sub(2_000);
+    let reference = crate::runner::route_session_ref("pi", "over");
+    old.launch.session_ref.clone_from(&reference);
+    let paths = old.launch.private_host_paths.as_mut().unwrap();
+    paths.session_dir.clone_from(&elsewhere);
+    old.content = Some(crate::runner::store::harness_content::ContentLocator::Pi {
+        file: elsewhere.join("session.jsonl"),
+        session: "native-over".into(),
+    });
+    crate::runner::store::Store::open(open_tests::sqlite(&rig.fixture))
+        .unwrap()
+        .write(&reference, |tx| tx.put_session(&old, rig.runner.now()))
+        .unwrap();
+    for _ in 0..3 {
+        rig.runner.sweep().await;
+    }
+    let over = rig.runner.session(&reference).unwrap().unwrap();
+    assert!(over.expired_at.is_some());
+    assert!(rig
+        .runner
+        .cleanup_complete(&reference, "lineage-over")
+        .unwrap());
+    let left = std::fs::read_to_string(elsewhere.join("session.jsonl")).unwrap();
+    assert_eq!(left, "not ours");
     rig.close().await;
 }
 
@@ -1418,6 +1465,41 @@ async fn pi_session_send_reports_the_start_rpc_refusal() {
     assert!(!refusal.message.contains("not a reason"), "{refusal:?}");
 }
 
+/// Trying again doesn't bring the folder back, so the refusal says which one is missing. A folder
+/// that can't be looked at may be there.
+#[tokio::test]
+async fn pi_session_first_message_is_refused_with_the_project_folder_that_is_not_there() {
+    let mut rig = SessionRig::new();
+    let project = rig.layout.root.canonicalize().unwrap().join("project");
+    rig.binding.set_folder(&project);
+    for file_in_its_place in [false, true] {
+        if file_in_its_place {
+            std::fs::write(&project, "not a folder").unwrap();
+        }
+        let refusal = rig
+            .send(json!({"prompt":"hello", "send_id":"first"}), None)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refusal.code, "invalid_params", "{refusal:?}");
+        assert_eq!(
+            refusal.detail,
+            Some(json!({"field":"scope", "problem":"workdir_missing", "path":project}))
+        );
+        assert!(rig.runner.session(&rig.reference).unwrap().is_none());
+        assert!(rig.supervisor.room.lock().unwrap().slots.is_empty());
+    }
+    rig.close().await;
+
+    let rig = Rig::new(true, WAIT);
+    let project = rig.layout.root.join("project");
+    std::os::unix::fs::symlink(&project, &project).unwrap();
+    let mut request = rig.request("behind-a-loop");
+    request.launch.project_root = project.to_str().unwrap().to_owned();
+    refused(rig.supervisor.start(request, || 1).await, "pi_start_failed");
+    rig.close().await;
+}
+
 async fn refuse_start(model: Value, thinking_response: Option<&str>) -> Refusal {
     let rig = SessionRig::new();
     if let Some(response) = thinking_response {
@@ -1538,7 +1620,7 @@ async fn pi_session_is_replaced_after_its_turn_when_its_catalog_is_withdrawn() {
         Some(facts.clone())
     );
     #[cfg(target_os = "linux")]
-    crate::model_facts::assert_process_paths(pid, &facts);
+    crate::model_facts::assert_process_paths(pid, &crate::model_facts::server::pi_paths(&facts));
     rig.supervisor.replace_outdated().await;
     assert!(alive(pid));
     rig.close().await;

@@ -19,6 +19,8 @@ mod media_only;
 mod message_hooks;
 mod on_demand;
 mod on_demand_restart;
+#[cfg(unix)]
+mod online_models;
 mod ordered_pace;
 mod plan_view;
 mod post_tool;
@@ -602,6 +604,7 @@ impl Rig {
             serve_wait: Duration::from_secs(10),
             reask: Duration::from_secs(1),
             compat: Default::default(),
+            catalog_every: super::super::supervise::catalog::READ_AGAIN,
             update: Default::default(),
             end_runs: Some(super::super::supervise::runner_ends(
                 std::sync::Arc::downgrade(&open_tests::runner(&self.f)),

@@ -237,7 +237,7 @@ impl HarnessContent for Opencode2 {
     }
 
     fn messages_later(
-        &self,
+        self: Arc<Self>,
         mids: Vec<String>,
     ) -> futures_util::future::BoxFuture<'static, Result<HashMap<String, Value>, String>> {
         let prepared = self.prepare_read(!mids.is_empty());
@@ -254,7 +254,7 @@ impl HarnessContent for Opencode2 {
     }
 
     fn messages_run_later(
-        &self,
+        self: Arc<Self>,
         mids: Vec<String>,
         previous: Option<String>,
         full_pages: bool,

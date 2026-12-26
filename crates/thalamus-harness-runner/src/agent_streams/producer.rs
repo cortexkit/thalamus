@@ -91,7 +91,8 @@ struct Stream {
     dirty: bool,
     /// Compare the session's record ids with the stream's on the next caught-up pass.
     removals: bool,
-    /// Look at every streamed record for edits, or the whole file prefix for changes.
+    /// Look at every streamed record for edits, or the whole file prefix for changes, before
+    /// the stream is caught up.
     full_scan: bool,
     /// Look at the ended run's records for edits.
     run_ended: bool,
@@ -295,7 +296,7 @@ impl Cover {
 
     /// A session of the same name may be streamed again: the container is empty and the
     /// earlier session's cursor is gone.
-    pub(super) async fn resume(&self, session: &str) {
+    pub(crate) async fn resume(&self, session: &str) {
         let _ = self.0.send(Request::Resume(session.to_owned())).await;
     }
 }
@@ -311,6 +312,14 @@ pub fn move_container(session_ref: &str) -> String {
 
 pub(crate) const STREAM_NOT_READY: &str = "stream_not_ready";
 pub(crate) const STREAM_SOURCE_MISSING: &str = "stream_source_missing";
+
+/// Whether `cursor` belongs to a chat that a move brought, and its stream isn't known to be
+/// complete. The part up to the cut came from the other computer, and an old build may have left
+/// a cursor from before the move, so nothing is sent at its end unseen.
+fn unfinished_after_move(journal: &Journal, key: &str, cursor: Option<&Cursor>) -> bool {
+    cursor.is_some_and(|cursor| cursor.first_fill_end.is_none())
+        && crate::agent_data::receive::handoff::arrived(&journal.0, key).unwrap_or(true)
+}
 
 fn stream_not_ready() -> DoorError {
     DoorError::new(
@@ -455,6 +464,7 @@ pub fn spawn(mut parts: Parts) -> Result<Producer, crate::Error> {
 
 fn task(parts: Parts) -> Result<Task, crate::Error> {
     let cursors = Arc::new(Cursors::for_naming(parts.store.clone(), parts.naming)?);
+    super::discard::take_up_stopped(&parts.store)?;
     let fenced = super::discard::fenced(&parts.store)?;
     let export_journal = Journal(parts.store);
     let suspended_exports = export_journal.suspended()?;
@@ -814,6 +824,9 @@ impl Task {
             .or_insert_with(|| Stream::new(head.clone()));
         if stream.cursor.is_none() {
             stream.cursor = self.cursors.load(&key)?;
+            if unfinished_after_move(&self.export_journal, &key, stream.cursor.as_ref()) {
+                self.recheck.insert(key.clone());
+            }
         }
         if stream
             .cursor
@@ -850,7 +863,7 @@ impl Task {
             let mut stream = Stream::new(head.clone());
             match self.cursors.load(&key) {
                 Ok(cursor) => {
-                    if self.restored && cursor.is_some() {
+                    if self.checks_first(&key, cursor.as_ref()) {
                         self.recheck.insert(key.clone());
                     }
                     stream.cursor = cursor;
@@ -952,6 +965,12 @@ impl Task {
         wait.max(Duration::from_millis(10))
     }
 
+    /// Whether a stored cursor is compared with Engram before anything is sent from it.
+    fn checks_first(&self, key: &str, cursor: Option<&Cursor>) -> bool {
+        self.restored && cursor.is_some()
+            || unfinished_after_move(&self.export_journal, key, cursor)
+    }
+
     fn check_stream_handoff(&self, key: &str) -> Result<(), DoorError> {
         if crate::agent_data::receive::handoff::fenced(
             &self.export_journal.0,
@@ -1020,7 +1039,7 @@ impl Task {
                     let mut stream = Stream::new(head);
                     match self.cursors.load(&key) {
                         Ok(cursor) => {
-                            if self.restored && cursor.is_some() {
+                            if self.checks_first(&key, cursor.as_ref()) {
                                 self.recheck.insert(key.clone());
                             }
                             stream.cursor = cursor;
@@ -1340,7 +1359,7 @@ impl Task {
             // Taken before the read, so a write during it is found by the next sweep.
             stream.stamp = Some(stamp(file));
         }
-        let produced = match self.derive(key, &cursor).await {
+        let produced = match self.derive(key, &cursor, room).await {
             Ok(produced) => produced,
             Err(SourceError::Busy(why)) => {
                 tracing::debug!(target: "agent_streams", session = %key, why, "harness data busy");
@@ -1484,10 +1503,12 @@ impl Task {
         }
     }
 
-    /// Derive the frames past the cursor's position, off this task's thread.
-    async fn derive(&self, key: &str, cursor: &Cursor) -> Result<Produced, SourceError> {
+    /// Derive the frames past the cursor's position, off this task's thread. A stream that
+    /// isn't covered is covered once it fills its `room`.
+    async fn derive(&self, key: &str, cursor: &Cursor, room: u64) -> Result<Produced, SourceError> {
         let stream = &self.streams[key];
         let budget = self.pacing.pass_budget;
+        let cover_at = if cursor.covered { u64::MAX } else { room };
         match stream.head.source.clone() {
             Source::File { path } => {
                 if cursor.partial.is_some() && stream.pending.is_some() {
@@ -1506,6 +1527,7 @@ impl Task {
                         path: &path,
                         position: &position,
                         full_check,
+                        cover_at,
                         missing_file,
                         budget,
                         partial: partial.as_ref(),
@@ -1528,7 +1550,13 @@ impl Task {
                 let cursors = self.cursors.clone();
                 let session_ref = key.to_owned();
                 let position = cursor.position.clone();
+                let partial = cursor.partial.clone();
+                let filling =
+                    stream.full_scan && (!cursor.covered || self.first_fill_pending(cursor));
                 let edits = match (stream.full_scan, stream.compared) {
+                    // No pass of this fill has compared yet, so the comparison leaves out no
+                    // row, however old its last edit is.
+                    (true, None) if filling => Edits::All { since: i64::MIN },
                     (true, last) => Edits::All {
                         // The module hasn't compared this session since it started. Before the
                         // restart it compared all rows at least once in this time, so older
@@ -1561,6 +1589,9 @@ impl Task {
                         message_bytes,
                         info: &info,
                         edits,
+                        filling,
+                        cover_at,
+                        partial: partial.as_ref(),
                         check_removals: removals,
                         budget,
                         snapshot_ratio: ratio,
@@ -1916,7 +1947,7 @@ impl Task {
 
 /// The runner's backed-up sessions, read from its store. A session record is decoded again only
 /// when its row changed.
-pub(crate) struct RunnerHeads {
+pub struct RunnerHeads {
     store: Arc<SqliteStore>,
     runner: Weak<crate::runner::Runner>,
     cache: Arc<Mutex<HeadCache>>,
@@ -1934,7 +1965,7 @@ struct HeadCache {
 }
 
 impl RunnerHeads {
-    pub(crate) fn new(store: Arc<SqliteStore>, runner: &Arc<crate::runner::Runner>) -> Self {
+    pub fn new(store: Arc<SqliteStore>, runner: &Arc<crate::runner::Runner>) -> Self {
         Self {
             store,
             runner: Arc::downgrade(runner),
