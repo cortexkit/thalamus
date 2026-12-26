@@ -381,7 +381,7 @@ async fn a_stop_whose_turn_doesnt_end_in_time_can_be_repeated() {
     let stopping = Stopping::started("cc-stop-all-late").await;
     let request = json!({"request_id": "cc-stop-late"});
     let refused = stopping.stop_all(&stopping.app, request.clone()).await;
-    assert_eq!(refused.unwrap_err().code, errors::TRANSIENT);
+    assert_eq!(refused.unwrap_err().code, errors::STOP_ALL_TURN_NOT_ENDED);
     assert!(stopping.stop_requests().is_empty());
     *stopping.reporting.ended.lock().unwrap() = Some(host::TurnEnding::Interrupted);
     stopping.reporting.busy.store(false, Ordering::SeqCst);
@@ -417,7 +417,7 @@ async fn repeated_stop_after_the_next_turn(over: bool) {
     };
     let request = json!({"request_id": "cc-stop-next"});
     let refused = stopping.stop_all(&stopping.app, request.clone()).await;
-    assert_eq!(refused.unwrap_err().code, errors::TRANSIENT);
+    assert_eq!(refused.unwrap_err().code, errors::STOP_ALL_TURN_NOT_ENDED);
     // The run that the stop is for is in the store, so a restart doesn't lose it.
     assert_eq!(rows(), 1);
     let interrupts = stopping.reporting.interrupts.load(Ordering::SeqCst);
