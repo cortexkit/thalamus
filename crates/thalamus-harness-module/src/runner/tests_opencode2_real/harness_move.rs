@@ -331,7 +331,7 @@ async fn assert_broca_export(runner: &Runner, source: &Binding, native: Option<&
 #[ignore = "needs OpenCode 2 and a move-proven Claude Code release; loopback model"]
 async fn real_harness_move_opencode_to_claude_and_abort() {
     forward_move("ses_1234567890abcdef1234567890abcdef", true, None).await;
-    forward_move("4c4cdc35-f155-43d8-a3a3-6dc94c5caf40", false, None).await;
+    forward_move("00000000-0000-4000-8000-0000000000aa", false, None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

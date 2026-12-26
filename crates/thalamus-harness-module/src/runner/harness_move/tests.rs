@@ -1794,7 +1794,7 @@ async fn harness_move_reverse_keeps_native_media_and_signed_thinking_and_names_r
 #[tokio::test]
 async fn harness_move_stages_claude_import_under_the_given_route_name() {
     let (f, _, mut request) = source(false).await;
-    let name = "4c4cdc35-f155-43d8-a3a3-6dc94c5caf40";
+    let name = "00000000-0000-4000-8000-0000000000aa";
     request.session_name = Some(name.into());
     let reference = route_session_ref(claude_code::HARNESS, name);
     let root = f._dir.path();
