@@ -668,6 +668,7 @@ fn a_start_resolves_this_builds_extension_and_anthropic_auth() {
                 "PI_ANTHROPIC_AUTH_FILE".to_owned(),
                 OsString::from(home.join(".pi/agent/anthropic-auth.json"))
             ),
+            (MODEL_LISTS_ENV.to_owned(), OsString::from("online")),
             (
                 "CLAUSTRUM_SUBC_CONNECTION".to_owned(),
                 OsString::from("/vault/connection.json")
