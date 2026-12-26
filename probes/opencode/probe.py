@@ -438,6 +438,11 @@ class Mock(BaseHTTPRequestHandler):
                     "name": "bash", "arguments": json.dumps({"command": f"printf LOAD_{step}",
                         "description": "Print a probe marker"})}}]}
             answer["choices"][0]["finish_reason"] = "tool_calls"
+        elif "DOTTED_TOOL_PROBE" in asked:
+            answer["choices"][0]["message"] = {"role": "assistant", "content": None,
+                "tool_calls": [{"id": "call_dotted", "type": "function", "function": {
+                    "name": "probe.search_code", "arguments": "{}"}}]}
+            answer["choices"][0]["finish_reason"] = "tool_calls"
         elif "NO_PROPERTIES_PROBE" in asked or "RESULT_STATUS_PROBE" in asked:
             answer["choices"][0]["message"] = {"role": "assistant", "content": None,
                 "tool_calls": [{"id": "call_no_properties", "type": "function", "function": {

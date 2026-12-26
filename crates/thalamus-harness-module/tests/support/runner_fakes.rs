@@ -161,6 +161,23 @@ pub struct FakeProvider {
 
 impl FakeProvider {
     pub fn no_argument_probes(&self, plan: &mut Value, module: &str) {
+        self.probe_tools(
+            plan,
+            module,
+            &["probe_empty_properties", "probe_no_properties"],
+        );
+        self.tool_schemas.lock().unwrap().insert(
+            (module.into(), "probe_empty_properties".into()),
+            json!({"type":"object","additionalProperties":false,"properties":{}}),
+        );
+        self.tool_replies.lock().unwrap().insert(
+            (module.into(), "probe_no_properties".into()),
+            json!({"content":[{"type":"text","text":"NO_ARGUMENT_TOOL_RAN"}]}),
+        );
+    }
+
+    /// Add tools without arguments, named `names`, to those `plan` takes from `module`.
+    pub fn probe_tools(&self, plan: &mut Value, module: &str, names: &[&str]) {
         let tools = plan["composition"]["providers"]
             .as_array_mut()
             .unwrap()
@@ -169,26 +186,15 @@ impl FakeProvider {
             .unwrap()["tools"]
             .as_array_mut()
             .unwrap();
-        tools.extend([
-            json!({"name":"probe_empty_properties","capabilities":[]}),
-            json!({"name":"probe_no_properties","capabilities":[]}),
-        ]);
+        for name in names {
+            tools.push(json!({"name":name,"capabilities":[]}));
+            self.tool_schemas.lock().unwrap().insert(
+                (module.into(), (*name).into()),
+                json!({"type":"object","additionalProperties":false}),
+            );
+        }
         tools.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
         plan["composition_digest"] = json!(digest(&plan["composition"]));
-        self.tool_schemas.lock().unwrap().extend([
-            (
-                (module.into(), "probe_no_properties".into()),
-                json!({"type":"object","additionalProperties":false}),
-            ),
-            (
-                (module.into(), "probe_empty_properties".into()),
-                json!({"type":"object","additionalProperties":false,"properties":{}}),
-            ),
-        ]);
-        self.tool_replies.lock().unwrap().insert(
-            (module.into(), "probe_no_properties".into()),
-            json!({"content":[{"type":"text","text":"NO_ARGUMENT_TOOL_RAN"}]}),
-        );
     }
 
     pub fn routed_tool(&self, plan: &mut Value, default: &str, tool: &str, caps: &[&str]) {

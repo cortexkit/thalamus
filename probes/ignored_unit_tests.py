@@ -228,6 +228,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::tool_routes::real_opencode2_plan_tool_output_alias_obeys_the_lane_limit",
     "thalamus-harness-module runner::tests_opencode2_real::tool_routes::real_opencode2_delivered_tool_result_errors",
     "thalamus-harness-module runner::tests_opencode2_real::tool_routes::real_opencode2_program_only_data_never_reaches_the_model",
+    "thalamus-harness-module runner::tests_opencode2_real::tool_routes::real_opencode2_runs_a_tool_with_a_dot_in_its_name",
     "thalamus-harness-module runner::tests_opencode2_real::tool_routes::real_opencode2_saves_the_cut_result_it_sends_and_keeps_it_after_a_restart",
     # A failed call's early live finish reports the byte size OpenCode stores for it.
     "thalamus-harness-module runner::tests_opencode2_real::tool_routes::real_opencode2_tool_finished_output_bytes_match_session_read",

@@ -166,9 +166,18 @@ const TOOL_OPTIONS = Object.freeze({ codemode: false });
 // registration (`session/model-request.ts`, the same in 2.3.2, 2.4.1 and 2.4.2). The plan name
 // is what the model, `execute.before` and the stored call see; only `execute.after`
 // sees the registry key.
+//
+// OpenCode keeps a tool under its name with `_` for every character outside
+// `[a-zA-Z0-9_-]` (`normalizedName`, `packages/core/src/tool/runtime.ts` in 2.6.7). A name
+// with such a character is written out in the characters it keeps, `_` as `__` and any
+// other as its code between two `_`, under a prefix of its own: so the plugin finds the tool
+// again, and `a.b`, `a_b` and `a/b` stay three tools.
 const REGISTRY_PREFIX = "thalamus_";
+const ESCAPED_REGISTRY_PREFIX = "thalamus-";
 export function registryKey(name: string) {
-  return REGISTRY_PREFIX + name;
+  if (/^[a-zA-Z0-9_-]*$/.test(name)) return REGISTRY_PREFIX + name;
+  return ESCAPED_REGISTRY_PREFIX + name.replace(/[^a-zA-Z0-9-]/gu, (character) =>
+    character === "_" ? "__" : `_${character.codePointAt(0)!.toString(16)}_`);
 }
 
 // A tool's definition as the provider is offered it.
@@ -2006,9 +2015,10 @@ export function createThalamus({
   // OpenCode formats schema failures with the registration name, not the name it offered.
   // Its after hook can correct the heading before OpenCode stores the failure.
   function namePlanTool(event: ToolAfterEvent) {
-    if (event.status !== "error" || !event.tool.startsWith(REGISTRY_PREFIX)) return;
-    const name = event.tool.slice(REGISTRY_PREFIX.length);
-    if (!allowed.get(event.sessionID)?.has(name) && !removedMidRun.get(event.sessionID)?.has(name)) return;
+    if (event.status !== "error") return;
+    const names = [...allowed.get(event.sessionID)?.keys() ?? [], ...removedMidRun.get(event.sessionID)?.keys() ?? []];
+    const name = names.find((name) => registryKey(name) === event.tool);
+    if (name === undefined) return;
     const heading = `Invalid arguments for tool "${event.tool}":\n`;
     const { message } = event.error;
     if (!message.startsWith(heading)) return;
