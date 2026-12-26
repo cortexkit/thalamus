@@ -1,0 +1,63 @@
+//! What routing hears, and when it is asked, after the computer slept: the wall clock went on, and
+//! the clock that the process counts with stood still.
+use super::*;
+
+/// Whoever reports a limit writes wall-clock times, and an account is chosen by the wall clock too.
+#[tokio::test]
+async fn a_usage_limit_after_a_sleep_reaches_routing() {
+    for gateway in [false, true] {
+        let fake = Fake::new();
+        let store = scratch_store("routing-after-sleep");
+        let mut outbox = outbox::Outbox::open(store.clone(), None).unwrap();
+        outbox.sleep_for_test(3_600_000);
+        let relay = Relay::with_outbox(fake.clone(), store, outbox).unwrap();
+        let sent = crate::now().0;
+        let chosen = relay
+            .select("s", "r", "anthropic", "opus", None, None, None, || sent)
+            .await;
+        relay.record_question("s", "r", Some("q"), &chosen);
+        relay.report(
+            "s",
+            1,
+            &json!({"outcome":"served", "account_id":"a", "credential_id":"c",
+                "request_id":"q", "started_at_ms":sent}),
+        );
+        if gateway {
+            relay.rate_limited_for(
+                "s",
+                2,
+                &RateLimited {
+                    account: Choice {
+                        account_id: "a".into(),
+                        credential_id: "c".into(),
+                        method: None,
+                        provider: None,
+                    },
+                    limit_window: Some("five_hour"),
+                    pool: None,
+                    resets_at: None,
+                    headers: BTreeMap::new(),
+                },
+                Some("q"),
+                Some(sent + 1),
+                Some(sent + 2),
+            );
+        } else {
+            relay.report(
+                "s",
+                2,
+                &json!({"outcome":"exhausted", "account_id":"a", "credential_id":"c",
+                    "window":"5h", "request_id":"q", "started_at_ms":sent + 1,
+                    "observed_at_ms":sent + 2}),
+            );
+        }
+        holding(&relay, 0).await;
+        let limits = fake
+            .observations(1)
+            .await
+            .iter()
+            .filter(|told| told["kind"] == "account_limit_exhausted")
+            .count();
+        assert_eq!(limits, 1, "gateway={gateway}");
+    }
+}

@@ -1441,7 +1441,16 @@ impl Relay {
         store: Arc<cortexkit_store::SqliteStore>,
         parked: Option<ParkedSink>,
     ) -> Result<Arc<Self>, crate::Error> {
-        let outbox = Arc::new(outbox::Outbox::open(store.clone(), parked)?);
+        let outbox = outbox::Outbox::open(store.clone(), parked)?;
+        Self::with_outbox(provider, store, outbox)
+    }
+
+    fn with_outbox(
+        provider: Arc<dyn Provider>,
+        store: Arc<cortexkit_store::SqliteStore>,
+        outbox: outbox::Outbox,
+    ) -> Result<Arc<Self>, crate::Error> {
+        let outbox = Arc::new(outbox);
         let open = admissions::OpenAdmissions::load(&store)?;
         let (stopping, deadline) = tokio::sync::watch::channel(None);
         let counters = Arc::new(Counters::default());
@@ -2869,7 +2878,9 @@ impl Relay {
         owned_gateway: bool,
         proof_run: Option<&str>,
     ) {
-        let now = self.outbox.now_ms();
+        // The times in a report are wall-clock times of whoever sent it. The outbox's clock
+        // stands still while the computer sleeps, so it can't judge them.
+        let now = crate::now().0;
         let _order = self.order();
         let id = request_reports::request_id(&report["request_id"]);
         let counters = &self.counters.reports;
@@ -3318,7 +3329,8 @@ impl Relay {
         started: Option<u64>,
         observed: Option<u64>,
     ) {
-        let now = self.outbox.now_ms();
+        // The wall clock, as for a plugin's report.
+        let now = crate::now().0;
         let _order = self.order();
         let counters = &self.counters.reports;
         counters.total.fetch_add(1, Ordering::Relaxed);
