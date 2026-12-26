@@ -46,6 +46,11 @@ fn assert_unpriced(rig: &Rig, body: &Value) {
 
 async fn granted(rig: &Rig) {
     *rig.fake.verdict_reply.lock().unwrap() = Ok(json!({"decision":"allow"}));
+    granted_with_the_present_answer(rig).await;
+}
+
+/// The paused run's question is asked again, allowed, and its turn is taken up.
+pub(super) async fn granted_with_the_present_answer(rig: &Rig) {
     rig.f.clock.fetch_add(30_000, SeqCst);
     reasked(rig, || !rig.stored().is_spend_paused()).await;
     let runner = &rig.f.runner;

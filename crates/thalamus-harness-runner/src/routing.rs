@@ -363,6 +363,10 @@ impl Choice {
 /// id is never listed in that limit.
 pub const GATEWAY_METHOD: &str = "gateway";
 
+/// The sign-ins that are paid by use. A subscription's requests don't count toward a spending
+/// limit.
+const PAID_METHODS: &[&str] = &["apikey", GATEWAY_METHOD];
+
 pub fn usable_provider_code(code: &str) -> bool {
     (1..=64).contains(&code.len())
         && code
@@ -1694,6 +1698,28 @@ impl Relay {
                 !admitted.side && admitted.provider == provider && admitted.model == model
             })
             .map(|admitted| (admitted.account.clone(), admitted.id.clone()))
+    }
+
+    /// The run's newest admission on `credential_id`, when that sign-in is paid by use.
+    pub(crate) fn paid_admission(
+        &self,
+        session: &str,
+        run: &str,
+        credential_id: &str,
+    ) -> Option<String> {
+        self.admissions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(session.to_owned(), run.to_owned()))?
+            .held
+            .iter()
+            .rev()
+            .find(|admitted| !admitted.side && admitted.account.credential_id == credential_id)
+            .filter(|admitted| {
+                let method = admitted.account.method.as_deref();
+                method.is_some_and(|method| PAID_METHODS.contains(&method))
+            })
+            .map(|admitted| admitted.id.clone())
     }
 
     /// A later request in this run can use the admission already handed to the host,

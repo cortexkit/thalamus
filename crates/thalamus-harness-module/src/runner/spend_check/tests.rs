@@ -24,6 +24,8 @@ mod resume;
 mod routing_pause;
 #[path = "tests/samples.rs"]
 mod samples;
+#[path = "tests/unheld.rs"]
+mod unheld;
 #[path = "tests/unpriced.rs"]
 mod unpriced;
 #[path = "tests/unpriced_rollback.rs"]
