@@ -1,0 +1,122 @@
+[
+  {
+    "cursor": {
+      "session": "9115659234f7bb7a",
+      "sub_index": 0,
+      "wal_seq": 6
+    },
+    "delivery": "queue",
+    "kind": "control",
+    "run_id": "run_36d6c8ecd42a4c4827b06ab4",
+    "runner_event": "send_accepted",
+    "send_id": "[\"prefrontal-core\",\"say-2\"]",
+    "seq": 1
+  },
+  {
+    "cursor": {
+      "session": "9115659234f7bb7a",
+      "sub_index": 0,
+      "wal_seq": 7
+    },
+    "event": {
+      "mid": "8d3f2c546c49034bdf38aab2db2d6f825548f2104fbbca9e48dba7c58def8fb9",
+      "type": "message_started"
+    },
+    "kind": "control",
+    "seq": 2
+  },
+  {
+    "cursor": {
+      "session": "9115659234f7bb7a",
+      "sub_index": 1,
+      "wal_seq": 7
+    },
+    "event": {
+      "mid": "8d3f2c546c49034bdf38aab2db2d6f825548f2104fbbca9e48dba7c58def8fb9",
+      "type": "message_finished"
+    },
+    "kind": "control",
+    "mid": "8d3f2c546c49034bdf38aab2db2d6f825548f2104fbbca9e48dba7c58def8fb9",
+    "ordinal": 4,
+    "role": "user",
+    "runner_event": "message",
+    "seq": 3
+  },
+  {
+    "as": "turn",
+    "cursor": {
+      "session": "9115659234f7bb7a",
+      "sub_index": 0,
+      "wal_seq": 8
+    },
+    "kind": "control",
+    "ref": "run_36d6c8ecd42a4c4827b06ab4",
+    "runner_event": "delivered",
+    "send_id": "[\"prefrontal-core\",\"say-2\"]",
+    "seq": 4
+  },
+  {
+    "cursor": {
+      "session": "9115659234f7bb7a",
+      "sub_index": 1,
+      "wal_seq": 8
+    },
+    "event": {
+      "run_id": "run_36d6c8ecd42a4c4827b06ab4",
+      "type": "run_started"
+    },
+    "kind": "control",
+    "run_id": "run_36d6c8ecd42a4c4827b06ab4",
+    "runner_event": "run_started",
+    "seq": 5
+  },
+  {
+    "event": {
+      "kind": "tool_call",
+      "mid": "msg_say_stopped",
+      "name": "say",
+      "order": 0,
+      "tool_call_id": "toolu_say",
+      "type": "block_started"
+    },
+    "kind": "display",
+    "seq": 6
+  },
+  {
+    "event": {
+      "delta": "{\"text\": \"The unfinished words",
+      "mid": "msg_say_stopped",
+      "order": 0,
+      "part": "0",
+      "tool_call_id": "toolu_say",
+      "tool_name": "say",
+      "type": "tool_input_delta"
+    },
+    "kind": "display",
+    "seq": 7
+  },
+  {
+    "event": {
+      "type": "display_reset"
+    },
+    "kind": "display",
+    "seq": 8
+  },
+  {
+    "cursor": {
+      "session": "9115659234f7bb7a",
+      "sub_index": 0,
+      "wal_seq": 9
+    },
+    "event": {
+      "reason": "cancelled",
+      "run_id": "run_36d6c8ecd42a4c4827b06ab4",
+      "type": "run_finished"
+    },
+    "kind": "control",
+    "run_id": "run_36d6c8ecd42a4c4827b06ab4",
+    "runner_event": "run_ended",
+    "seq": 9,
+    "state": "cancelled"
+  }
+]

@@ -18,7 +18,7 @@
 //! task) stays within Claude Code's limits. Claude Code 2.1.318 gives an HTTP server's
 //! request 60 seconds to its first byte, aborts a tool call that has sent neither its result
 //! nor a progress notification for five minutes (it looks every 30 seconds), and ends any
-//! call after about 28 hours.
+//! call after `MCP_TOOL_TIMEOUT`, which the module sets as long as it goes ([`ENVIRONMENT`]).
 //! The stream starts at once, and a progress notification follows every
 //! [`keepalive`](set_keepalive_for_test) while the call runs, under the progress token
 //! Claude Code puts on every call. A call the plan bounds is stopped at its bound, as the
@@ -63,8 +63,17 @@ pub const TOKEN_HEADER: &str = "x-thalamus-session-token";
 
 /// The environment a hosted `claude` process needs, beside [`config_for`], for the plan's
 /// tools to reach the model as the plan defines them: Claude Code 2.1.318 cuts an MCP
-/// tool's description at 4,096 characters unless told a longer limit.
-pub const ENVIRONMENT: &[(&str, &str)] = &[("CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH", "1000000")];
+/// tool's description at 4,096 characters unless told a longer limit. It also ends every call
+/// after about 28 hours, and a call can wait for a person's approval over a weekend or a
+/// holiday, so it gets the longest time that its timer takes, 24 days ([`HELD_CALL_FOR`]).
+pub const ENVIRONMENT: &[(&str, &str)] = &[
+    ("CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH", "1000000"),
+    ("MCP_TOOL_TIMEOUT", "2147483647"),
+];
+
+/// How long an agent waits for a held tool call at most. A provider may hold a call until a
+/// person approves it.
+pub(crate) const HELD_CALL_FOR: Duration = Duration::from_millis(i32::MAX as u64);
 
 /// The MCP revisions the server speaks, newest first. Claude Code 2.1.318 offers the newest
 /// of these; it first asks for a later revision with `server/discover`, which the server

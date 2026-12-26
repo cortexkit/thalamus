@@ -24,6 +24,20 @@ fn name() -> PartName {
     }
 }
 
+#[test]
+fn sealed_part_io_does_not_count_as_damage() {
+    let failed =
+        |kind: std::io::ErrorKind| storage(SessionError::Backend(BackendError::Io(kind.into())));
+    assert!(matches!(
+        failed(std::io::ErrorKind::StorageFull),
+        ArchiveError::Io(error) if error.kind() == std::io::ErrorKind::StorageFull
+    ));
+    assert!(matches!(
+        failed(std::io::ErrorKind::UnexpectedEof),
+        ArchiveError::Unreadable(_)
+    ));
+}
+
 /// Message `ordinal` of a chat of turns with three messages: a question, a reply that calls a
 /// tool, and the result. Each turn skips two part numbers, and the numbers of every seventh turn
 /// are lost.

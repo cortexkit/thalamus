@@ -731,6 +731,47 @@ fn an_answer_names_the_model_and_usage_its_response_ended_with() {
     );
 }
 
+/// Claude Code writes who made each call into the answer's row and leaves it out when it sends
+/// the answer back. The answer reads the same before and after that request.
+#[test]
+fn an_answer_with_calls_reads_the_same_once_it_is_sent_back() {
+    let user = json!({"role":"user","content":[{"type":"text","text":"look"}]});
+    let call = json!({"type":"tool_use","id":"toolu_1","name":"echo","input":{"text":"hi"}});
+    let mut written = call.clone();
+    written["caller"] = json!({"type":"direct"});
+    let sent = json!({"role":"assistant","content":[call]});
+    let result = json!({"role":"user","content":[
+        {"type":"tool_result","tool_use_id":"toolu_1","content":"hi"}]});
+    let first = [
+        json!({"type":"user","message":user}).to_string(),
+        request("r1", None, 0, &[&user]),
+        json!({"type":"assistant","requestRef":"r1","message":{"id":"msg_one","role":"assistant",
+            "model":"model","content":[written]}})
+        .to_string(),
+    ];
+    let next = [
+        json!({"type":"user","message":result}).to_string(),
+        blob(&sent),
+        request("r2", Some("r1"), 1, &[&sent, &result]),
+    ];
+    let text = |lines: &[String]| lines.join("\n") + "\n";
+    let dir = tempfile::tempdir().unwrap();
+    let journal = whole(&dir, &text(&first));
+    assert_eq!(journal.entries(true).unwrap()[1].mid, "msg_one");
+    assert_eq!(journal.bodies(&["msg_one"]).unwrap()["msg_one"], sent);
+    let journal = whole(&dir, &text(&[&first[..], &next[..]].concat()));
+    assert_eq!(journal.entries(true).unwrap()[1].mid, "msg_one");
+    assert_eq!(journal.bodies(&["msg_one"]).unwrap()["msg_one"], sent);
+}
+
+/// A call that code made, not the model, says so in what is served.
+#[test]
+fn a_call_from_code_keeps_its_caller() {
+    let message = json!({"role":"assistant","content":[{"type":"tool_use","id":"toolu_1",
+        "name":"echo","input":{},"caller":{"type":"code_execution_20250825","tool_id":"srv_1"}}]});
+    assert_eq!(served_form(&message), message);
+}
+
 #[test]
 fn assistant_identities_do_not_collapse_identical_bodies() {
     let user = json!({"role":"user","content":"one"});
