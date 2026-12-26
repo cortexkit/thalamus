@@ -13,6 +13,8 @@ use thalamus_harness::{
     read_surface::{ReadError, Usage},
 };
 
+pub use super::model_unavailable::ModelUnavailable;
+
 pub const CLAUDE_CODE: &str = "claude-code";
 pub const ANTIGRAVITY: &str = "antigravity";
 pub const OPENCODE2: &str = "opencode2";
@@ -102,6 +104,13 @@ pub async fn pause_admission(id: &str) {
     }
 }
 
+/// Where a host keeps a chat on this computer.
+pub struct ChatPlace {
+    pub content: super::store::harness_content::ContentLocator,
+    /// The chat's [`Launch::private_host_paths`] there.
+    pub private_host_paths: Option<PrivateHostPaths>,
+}
+
 /// Everything one host launch needs. It is stored with the session so a module restart
 /// can relaunch the same native session with the same frozen settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -177,8 +186,25 @@ pub struct Launch {
 /// report an invalid scope to the caller.
 pub fn canonicalize_project_root(project_root: &str) -> Result<std::path::PathBuf, Value> {
     std::fs::canonicalize(project_root).map_err(|error| {
-        serde_json::json!({"ok": false, "error": "project_root_missing", "message": error.to_string()})
+        serde_json::json!({"ok": false, "error": "project_root_missing", "folder": project_root,
+            "message": error.to_string()})
     })
+}
+
+/// Whether `a` and `b` name the same folder, also when one of them goes through a symbolic link.
+/// Folders that aren't there, or lie on a drive that doesn't answer in time, are the same only
+/// if they are written the same.
+pub async fn same_folder(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let (a, b) = (a.to_owned(), b.to_owned());
+    let compared = tokio::task::spawn_blocking(move || {
+        let real = |folder: &str| std::fs::canonicalize(folder).ok();
+        real(&a).is_some_and(|a| Some(a) == real(&b))
+    });
+    let waited = tokio::time::timeout(super::send::folder::LOOK_TIME, compared).await;
+    matches!(waited, Ok(Ok(true)))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -467,6 +493,13 @@ impl ToolPosition {
 
 #[async_trait]
 pub trait Host: std::any::Any + Send + Sync {
+    /// What would open an idle chat, for moves where no version was observed in this run.
+    async fn installed_move_version(
+        &self,
+    ) -> Result<Option<String>, super::program_refusal::NoProgram> {
+        Ok(None)
+    }
+
     /// The order the host observed for the plan in force, if it observes tool order.
     /// Reads only local state; the runner holds the session lock while calling it.
     fn plan_view_tool_order(
@@ -516,6 +549,78 @@ pub trait Host: std::any::Any + Send + Sync {
         _content: Option<&super::store::harness_content::ContentLocator>,
     ) -> Result<Option<&Arc<dyn Host>>, crate::Error> {
         Ok(None)
+    }
+
+    /// Where this host keeps the chat `session` on this computer, for a chat that comes back
+    /// from a backup without its data. Its record may name folders of the computer that the
+    /// backup is from, and nothing may be written there. `project` is the folder on this
+    /// computer that the chat works in from now on. Asked anew at each try, so the same
+    /// chat and folder always give the same place, and nothing is made or written. A place
+    /// that something else than this chat has taken is refused, with a code and why.
+    ///
+    /// By default the chat stays where its record says: the host's records name no folder.
+    async fn place_here(
+        &self,
+        _reference: &str,
+        session: &super::SessionRecord,
+        _project: &std::path::Path,
+    ) -> Result<ChatPlace, (String, String)> {
+        Ok(ChatPlace {
+            content: session.content.clone().ok_or_else(|| {
+                (
+                    "agent_stream_no_session_record".to_owned(),
+                    "the chat's record doesn't say where its data live".to_owned(),
+                )
+            })?,
+            private_host_paths: session.launch.private_host_paths.clone(),
+        })
+    }
+
+    /// Make `data`, a chat's stored data about to be written to the place that
+    /// [`Self::place_here`] gave, name `folder`, the folder the chat works in now.
+    ///
+    /// By default the data name no folder that the host goes by.
+    fn fit_to_folder(&self, _data: &mut Vec<u8>, _folder: &str) {}
+
+    /// Hand the runner the messages that this host's store holds of the chat `session` and
+    /// the runner's index doesn't, as [`Self::catch_up`] does for one that runs. The chat
+    /// isn't open: no process or turn is started for it, and it stays closed afterwards. It
+    /// returns once every stored message is taken in. A host whose store is reached through
+    /// a server that all its chats share may start that server.
+    ///
+    /// By default there is nothing to take in: the host's store holds no more than the runner.
+    async fn take_in_stored(
+        &self,
+        _runner: &super::Runner,
+        _reference: &str,
+        _session: &super::SessionRecord,
+    ) -> Result<(), crate::Error> {
+        Ok(())
+    }
+
+    /// Put the chat `session`, whose data came back, on the list by which the usage in this
+    /// host's store is read, as a start of the chat does. The list is no part of a backup. Its
+    /// reader knows a reply it has counted by the reply's own id, so all of the chat may lie
+    /// before it again, except what an earlier move of the chat put behind a limit: that was
+    /// never counted on the computer the backup is from. A chat on the list keeps its entry.
+    ///
+    /// By default there is no such list.
+    async fn declare_returned(
+        &self,
+        _runner: &super::Runner,
+        _reference: &str,
+        _session: &super::SessionRecord,
+    ) -> Result<(), crate::Error> {
+        Ok(())
+    }
+
+    /// Whether the place that the record `session` names isn't one of this host's: the record
+    /// came with the backup of another computer, and the chat was never brought back here. Its
+    /// clean-up then has nothing to stop, to wait for or to delete on this host.
+    ///
+    /// By default false: the host finds a chat's data by its id in its own folder.
+    fn names_nothing_here(&self, _session: &super::SessionRecord) -> bool {
+        false
     }
 
     /// Bind a dormant session or report readiness using local state only. By default,
@@ -772,10 +877,11 @@ pub trait Host: std::any::Any + Send + Sync {
     fn interrupts_before_delivery(&self) -> bool {
         false
     }
-    /// Whether interrupt delivery waits for the session's running module calls before
-    /// stopping its turn. While the stop is pending, the module fences new calls and
-    /// the turn's next model request so neither can start ahead of the stop.
-    fn interrupt_waits_for_calls(&self) -> bool {
+    /// Whether the turn that an interrupting send stops can still ask the module for tool
+    /// calls and model requests until the host reports that it ended. The module refuses
+    /// both from when the send is recorded until its stop is settled, also across a module
+    /// restart in between, so nothing new of the stopped turn starts.
+    fn fences_interrupted_turn(&self) -> bool {
         false
     }
     /// Whether the session the runner keeps under `content` runs on a host a holder keeps
@@ -786,6 +892,13 @@ pub trait Host: std::any::Any + Send + Sync {
         &self,
         _content: Option<&super::store::harness_content::ContentLocator>,
     ) -> bool {
+        false
+    }
+    /// Whether this host's programs stop at every stop of the module, also at a restart that
+    /// leaves the hosts a holder keeps running ([`Host::holder_managed`]). Such a restart
+    /// seals the active runs of this host's sessions before it stops the programs. `false`
+    /// from a host whose programs can go on without the module.
+    fn ends_with_module(&self) -> bool {
         false
     }
     /// Whether the session the runner keeps under `content` may turn out to run on a host a
@@ -1187,6 +1300,24 @@ pub trait Host: std::any::Any + Send + Sync {
     fn selects_variant(&self, _model: &OpenModel, _variant: &str) -> bool {
         true
     }
+    /// Why no turn could run on `model` now. Asked at every message, before anything of it is
+    /// stored, and again when its turn starts; the message is then refused, or ends undelivered.
+    ///
+    /// [`ModelUnavailable::NotSignedIn`] only when the credential vault answered just now and
+    /// holds no active login that the host would use for the provider. `None` in every doubt,
+    /// such as a vault that can't be asked: a wrong refusal stops a chat that works. An answer
+    /// that waits for the vault takes at most two seconds.
+    ///
+    /// By default the host can't tell. Whether the list of models published for its harness
+    /// ([`super::serves::State`]) lacks the model isn't the host's to answer.
+    async fn model_unavailable(&self, _model: &OpenModel) -> Option<ModelUnavailable> {
+        None
+    }
+    /// Whether a running program of this host offers `model`, for a host whose published list
+    /// can lag behind its programs or be read from another one. Such a model isn't unknown.
+    fn offers_model(&self, _model: &OpenModel) -> bool {
+        false
+    }
     /// The model the host has in use for the session now, when it keeps one on the
     /// session and can say; `None` otherwise. Read without changing anything.
     async fn current_model(
@@ -1224,6 +1355,26 @@ pub trait Host: std::any::Any + Send + Sync {
     fn reads_through_program(&self) -> bool {
         false
     }
+    /// Put the chat `native`, which was imported into this host's store, into `folder` before
+    /// its first start: the person's project folder was renamed or moved since the import's
+    /// source was written. `reference` is the runner's name for the chat. No turn of the chat
+    /// has run here, and none runs now. `folder` is there, the old one may be gone. The runner
+    /// asks without the session's lock and records the new folder afterwards.
+    ///
+    /// This has to be repeatable. A start that is cut off before the runner's record is
+    /// written asks again, and a chat that is in `folder` already must stay as it is. A failure
+    /// is answered as [`Self::launch`] answers one, and refuses the start.
+    ///
+    /// By default there is nothing to do: the host's store names no folder that a chat works in,
+    /// or no chat can be imported to the host.
+    async fn move_unstarted(
+        &self,
+        _reference: &str,
+        _native: &NativeSessionId,
+        _folder: &str,
+    ) -> Result<(), Value> {
+        Ok(())
+    }
     /// Launch (or relaunch, with `launch.native_id`) the private host. A refusal is the
     /// manager's `{"ok":false,...}` reply.
     async fn launch(
@@ -1233,6 +1384,9 @@ pub trait Host: std::any::Any + Send + Sync {
         stamp: Option<&subc_protocol::scope::ScopeStamp>,
     ) -> Result<Launched, Value>;
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError>;
+    /// The turn ended at an account limit but the run will resume later. A host whose
+    /// live process cannot continue that turn may stop the current process now.
+    fn plan_paused(&self, _key: &str, _session: &SessionId) {}
     /// Ask an idle replacement host to continue the existing run, not to take a new send.
     /// `Ok(false)` means no replacement is ready; an error is a permanent refusal.
     async fn restart_turn(
@@ -1407,6 +1561,15 @@ pub trait Host: std::any::Any + Send + Sync {
     /// supply the last generation's path.
     async fn delete_recorded(&self, key: &str, session: &SessionId, _launch: &Launch) -> bool {
         self.delete(key, session).await
+    }
+
+    /// Trim old native copies after a move's rebuilt chat has been verified and committed.
+    async fn prune_return_copies(
+        &self,
+        _native: &str,
+        _original_launch: Option<uuid::Uuid>,
+    ) -> Result<(), String> {
+        Ok(())
     }
     /// Publish that an idle session is due and query the host's reader without
     /// erasing anything. Until the reader permits retirement, history stays live.

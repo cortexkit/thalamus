@@ -1,5 +1,6 @@
-//! `ck-thalamus-harness restore-install`: the harness module's description of its
-//! store for the shared placement command in [`thalamus_high_water::restore_install`].
+//! `ck-thalamus-harness restore-install` and `restore`: the harness module's description of
+//! its store for the shared placement commands in [`thalamus_high_water::restore_install`],
+//! and what the first start after a restore from the backup still has to do.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -8,7 +9,7 @@ use std::sync::Arc;
 use cortexkit_store::SqliteStore;
 use serde::{Deserialize, Serialize};
 use thalamus_harness::ledger;
-use thalamus_high_water::restore_install::{self, Module, VerifyError};
+use thalamus_high_water::restore_install::{self, command, Companion, Module, VerifyError};
 
 use crate::MODULE_ID;
 
@@ -82,7 +83,72 @@ pub(crate) fn module(default_dir: PathBuf) -> Module<'static> {
         // before it is placed, so a backup taken before a removal does not bring the
         // content back.
         removals: Some(&crate::removals::REMOVALS),
+        chats: Some(count_chats),
+        payer: Some(Companion {
+            namespace: "thalamus-harness-payer",
+            identifying_namespaces: &[crate::payer::store::NAMESPACE],
+            chains: crate::payer::store::chain_versions()
+                .map(|(namespace, version)| (namespace.to_owned(), version))
+                .collect(),
+        }),
+        closed_history_local: CLOSED_HISTORY_LOCAL,
     }
+}
+
+/// The folder in which each computer says who writes the closed messages on it now.
+const CLOSED_HISTORY_LOCAL: &[&str] = &["leases"];
+
+/// This module's entries in the backup catalog (`engram_catalog`).
+const ENTRIES: command::Entries<'static> = command::Entries {
+    store: "thalamus-harness/store",
+    removals: "thalamus-harness/removals",
+    closed_history: "thalamus-harness/closed-history",
+    payer: "thalamus-harness/payer",
+};
+
+/// The sessions of a store that haven't expired. A session whose starter asked for no backup
+/// is in a backup's copy all the same, but the next start removes it.
+fn count_chats(conn: &rusqlite::Connection, from_backup: bool) -> rusqlite::Result<u64> {
+    if !has_sessions(conn)? {
+        return Ok(0);
+    }
+    let count: i64 = conn.query_row(
+        &format!(
+            "SELECT count(*) FROM harness_runner_session
+             WHERE json_extract(record, '$.expired_at') IS NULL AND NOT (?1 AND {NOT_BACKED_UP})"
+        ),
+        [from_backup],
+        |row| row.get(0),
+    )?;
+    Ok(count.unsigned_abs())
+}
+
+fn has_sessions(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='harness_runner_session' AND type='table')",
+        [],
+        |row| row.get(0),
+    )
+}
+
+/// The condition for a session whose starter's policy says `backup: false`.
+const NOT_BACKED_UP: &str = "(json_extract(record, '$.retention_policy.source') IS 'starter'
+     AND json_type(record, '$.retention_policy.policy.backup') IS 'false')";
+
+/// Run `ck-thalamus-harness restore <args>` and return the exit code.
+pub fn run_restore(args: impl IntoIterator<Item = OsString>) -> i32 {
+    let args: Vec<OsString> = args.into_iter().collect();
+    let usage = crate::cli::command_usage(command::RESTORE).unwrap_or_default();
+    if crate::cli::contains_help(&args) {
+        println!("{usage}");
+        return 0;
+    }
+    let module = module(PathBuf::from(cortexkit_store_types::module_data_dir(
+        MODULE_ID,
+    )));
+    command::run(&module, &ENTRIES, &usage, args, |incoming| {
+        backup_marker(incoming, Source::Backup)
+    })
 }
 
 /// Run `ck-thalamus-harness restore-install <args>` and return the exit code.
@@ -164,7 +230,7 @@ fn restored_closed_history(restored: &Path) -> Option<PathBuf> {
 /// store whose rows name them.
 fn stage_closed_history(restored: &Path, incoming: &Path) -> Result<(), restore_install::Refusal> {
     match restored_closed_history(restored) {
-        Some(from) => restore_install::stage_tree(incoming, &from, &["leases"]),
+        Some(from) => restore_install::stage_tree(incoming, &from, CLOSED_HISTORY_LOCAL),
         None => {
             println!(
                 "{BINARY} restore-install: no {RESTORED_CLOSED_HISTORY} folder beside {RESTORED_STORE}, so the {} folder in the data directory stays as it is",
@@ -207,23 +273,27 @@ fn backup_exclusions(incoming: &Path) -> Result<Vec<(String, String)>, crate::Er
         incoming,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
-    if !conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='harness_runner_session' AND type='table')", [], |row| row.get::<_, bool>(0))? {
+    if !has_sessions(&conn)? {
         return Ok(Vec::new());
     }
-    let mut query = conn.prepare(
+    let mut query = conn.prepare(&format!(
         "SELECT session_ref, json_extract(record, '$.lineage') FROM harness_runner_session
-         WHERE json_extract(record, '$.retention_policy.source') = 'starter'
-         AND json_type(record, '$.retention_policy.policy.backup') = 'false'
-         AND json_extract(record, '$.expired_at') IS NULL ORDER BY session_ref",
-    )?;
+         WHERE {NOT_BACKED_UP}
+         AND json_extract(record, '$.expired_at') IS NULL ORDER BY session_ref"
+    ))?;
     let sessions = query
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     Ok(sessions)
 }
 
-/// Check only a marker from explicit placement. A high-water restore finding by
-/// itself never authorizes any of these removals.
+/// Finish an explicit restore from the backup before anything is served or recovered: remove
+/// the sessions that were never to be backed up, and end what the store still had open, so
+/// that nothing runs a second time. Every step can be repeated, and the marker goes last, so
+/// a stop in between does them again.
+///
+/// Only the marker of an explicit placement authorizes this. That `store.high-water` shows
+/// an older store isn't enough: a power loss and a rollback look the same there.
 pub(crate) fn finish_backup_restore(
     store: &SqliteStore,
     store_path: &Path,
@@ -240,7 +310,11 @@ pub(crate) fn finish_backup_restore(
         Err(error) => return Err(error.into()),
     };
     let marker: BackupRestore = serde_json::from_slice(&raw)?;
-    if marker.file != restore_install::FileId::of(store_path)? {
+    let placed = restore_install::FileId::of(store_path)?;
+    // A Unix device number can change when the computer starts again, which may happen before
+    // the module's first start. The file is still the placed one then.
+    let same = marker.file.ino == placed.ino && (cfg!(unix) || marker.file.dev == placed.dev);
+    if !same {
         let mismatch = format!(
             "backup restore marker {} names a different store file; it was not applied",
             marker.placement
@@ -250,7 +324,7 @@ pub(crate) fn finish_backup_restore(
         return Ok(());
     }
     report(Some(format!(
-        "backup restore {} is removing sessions before serving",
+        "backup restore {} is ending what was open in the backup before serving",
         marker.placement
     )));
     for (reference, lineage) in marker.sessions {
@@ -261,6 +335,11 @@ pub(crate) fn finish_backup_restore(
             crate::now().0,
         )?;
     }
+    // The same whether the backup was made on this computer or on another one: it is older
+    // than what its computer did since.
+    crate::runner::from_backup::end_open_work(store, crate::now().0)?;
+    // While one of them can't be deleted, the marker stays, and so does the start.
+    crate::claude_code::gateway::forget_saved_warming(parent)?;
     std::fs::remove_file(&path)?;
     restore_install::sync_dir(parent)?;
     report(None);
@@ -274,3 +353,7 @@ mod holder_tests;
 #[cfg(test)]
 #[path = "restore_install_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "restore_install/round_tests.rs"]
+mod round_tests;

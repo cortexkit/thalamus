@@ -474,7 +474,7 @@ impl Records {
         database: &Path,
         native: &str,
         info: &[u8],
-    ) -> Result<crate::agent_streams::cursor::Position, crate::Error> {
+    ) -> Result<Result<crate::agent_streams::cursor::Position, &'static str>, crate::Error> {
         let expected = self.count()?;
         let tx = self.db.transaction()?;
         let position = {
@@ -484,7 +484,9 @@ impl Records {
                     .map(|rows| rows == 1)
             })?
         };
-        tx.commit()?;
+        if position.is_ok() {
+            tx.commit()?;
+        }
         Ok(position)
     }
 

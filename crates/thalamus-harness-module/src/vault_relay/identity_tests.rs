@@ -381,7 +381,7 @@ async fn opencode2_module() {
         || -> std::sync::Arc<dyn super::Vault> { StandIn::new() },
         Some(&host),
         &crate::module_secrets::Secrets::stand_in(),
-        &crate::health::Health::default(),
+        &std::sync::Arc::new(crate::health::Health::default()),
     )
     .await
     .relay

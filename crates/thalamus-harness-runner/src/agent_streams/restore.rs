@@ -7,10 +7,11 @@ use super::hash;
 use super::sources::{Source, SourceError};
 use super::version;
 use super::writer::{Outcome, Writer};
+use crate::runner::returning::Placed;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Seek, SeekFrom};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use tokio::time::Instant;
 
 /// A stream read back and verified against Engram's digest.
@@ -234,10 +235,18 @@ pub struct Replay {
     pub snapshot_at: Option<u64>,
     /// OpenCode 2: the newest server version that the stream says wrote it.
     version: Option<String>,
+    /// OpenCode 2: a stream offset, and the records that the stream held up to it, once a
+    /// frame behind it was applied.
+    counted: Option<(u64, Option<Vec<String>>)>,
 }
 
 impl Replay {
     pub fn apply(&mut self, frame: Frame) -> Result<(), String> {
+        if let Some((end, held @ None)) = &mut self.counted {
+            if frame.start >= *end {
+                *held = Some(self.records.iter().map(|(id, _)| id.clone()).collect());
+            }
+        }
         match frame.kind {
             Kind::Header => {
                 let header: Value = serde_json::from_slice(&frame.payload)
@@ -875,6 +884,10 @@ pub trait ImportHost: Send + Sync {
     async fn start(&self, server: &str) -> Result<(), String>;
     /// Delete session `native`.
     async fn remove(&self, server: &str, native: &str) -> Result<(), String>;
+    /// The folder that session `native` works in, `None` when the server doesn't say.
+    async fn folder(&self, _server: &str, _native: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
 }
 
 /// Why messages that the stream holds can't be read back from the server's database after an
@@ -907,6 +920,24 @@ fn lacking(
     }))
 }
 
+/// The newest sequence number that the server's database gives one of the messages `ids`.
+fn newest_seq(
+    database: &std::path::Path,
+    native: &str,
+    ids: &[String],
+) -> Result<Option<u64>, crate::Error> {
+    let ids = serde_json::to_string(ids)?;
+    crate::host_db::open_readonly(database)?.read(|conn| {
+        let seq: Option<i64> = conn.query_row(
+            "SELECT MAX(seq) FROM session_message
+             WHERE session_id=?1 AND id IN (SELECT value FROM json_each(?2))",
+            [native, &ids],
+            |row| row.get(0),
+        )?;
+        Ok(seq.map(|seq| seq.max(0) as u64))
+    })
+}
+
 /// `agent_streams.restore`: rebuild the harness data of streamed sessions whose data is
 /// missing, by replaying their streams. A dry run lists what would be rebuilt; a session
 /// whose harness data is present is left alone and said so.
@@ -918,9 +949,12 @@ pub struct Restorer {
     pub opencode2: Option<Arc<dyn ImportHost>>,
     /// The host that keeps each chat in a database of its own.
     pub journals: Option<Arc<dyn super::journal::ChatFolders>>,
+    /// Who says where an agent's chat lives, once the task that brings chats back has started.
+    pub residence: OnceLock<Arc<dyn super::bring_back::Residence>>,
 }
 
 /// Where each streamed session's harness data belongs, from the runner's records.
+#[async_trait::async_trait]
 pub trait RestoreHeads: Send + Sync {
     fn head(&self, session_ref: &str) -> Option<super::producer::Head>;
 
@@ -928,6 +962,14 @@ pub trait RestoreHeads: Send + Sync {
         &self,
         _session_ref: &str,
     ) -> Result<Option<crate::agent_data::freeze::Activity>, (String, String)> {
+        Ok(None)
+    }
+
+    /// The record of a session that waits for its data after a restore of the store.
+    fn waiting(
+        &self,
+        _session_ref: &str,
+    ) -> Result<Option<crate::runner::SessionRecord>, (String, String)> {
         Ok(None)
     }
 
@@ -945,11 +987,95 @@ pub trait RestoreHeads: Send + Sync {
     fn restored(&self, _session_ref: &str) -> Result<(), crate::Error> {
         Ok(())
     }
+
+    /// Give a chat that waits for its data its places on this computer. Any other chat's data
+    /// belong where its record says.
+    async fn place(&self, _session_ref: &str) -> Result<Placed, (String, String)> {
+        Ok(Placed::Here)
+    }
+
+    /// Take in what the data of a chat that waited for them hold beyond the runner's index.
+    async fn settle(&self, _session_ref: &str) -> Result<(), (String, String)> {
+        Ok(())
+    }
+
+    /// Make the data of a chat, about to be written, name the folder it works in.
+    fn fit_to_folder(&self, _session_ref: &str, _data: &mut Vec<u8>) {}
+
+    /// Up to which stream offset the usage of conversation `native` was counted on the
+    /// computer that a move brought the chat from, for a server whose usage is read by
+    /// sequence numbers.
+    fn counted_end(&self, _session_ref: &str, _native: &str) -> Result<Option<u64>, crate::Error> {
+        Ok(None)
+    }
+
+    /// The last message counted there has the sequence number `seq` now.
+    fn recount(&self, _session_ref: &str, _seq: u64) -> Result<(), crate::Error> {
+        Ok(())
+    }
 }
 
 pub struct RunnerRecords(pub Weak<crate::runner::Runner>);
 
+#[async_trait::async_trait]
 impl RestoreHeads for RunnerRecords {
+    async fn place(&self, session_ref: &str) -> Result<Placed, (String, String)> {
+        match self.0.upgrade() {
+            Some(runner) if runner.is_returning(session_ref) => {
+                runner.place_returning(session_ref).await
+            }
+            _ => Ok(Placed::Here),
+        }
+    }
+
+    fn waiting(
+        &self,
+        session_ref: &str,
+    ) -> Result<Option<crate::runner::SessionRecord>, (String, String)> {
+        match self.0.upgrade() {
+            Some(runner) if runner.is_returning(session_ref) => runner
+                .session(session_ref)
+                .map_err(|refusal| (refusal.code, refusal.message)),
+            _ => Ok(None),
+        }
+    }
+
+    async fn settle(&self, session_ref: &str) -> Result<(), (String, String)> {
+        match self.0.upgrade() {
+            Some(runner) if runner.is_returning(session_ref) => {
+                runner.settle_return(session_ref).await
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn fit_to_folder(&self, session_ref: &str, data: &mut Vec<u8>) {
+        if let Some(runner) = self.0.upgrade() {
+            if runner.is_returning(session_ref) {
+                runner.fit_to_folder(session_ref, data);
+            }
+        }
+    }
+
+    fn counted_end(&self, session_ref: &str, native: &str) -> Result<Option<u64>, crate::Error> {
+        let Some(runner) = self.0.upgrade() else {
+            return Ok(None);
+        };
+        let find = |conn: &rusqlite::Connection| {
+            crate::agent_data::receive::counted_end(conn, session_ref, native)
+        };
+        Ok(runner.db().with_read(find)?)
+    }
+
+    fn recount(&self, session_ref: &str, seq: u64) -> Result<(), crate::Error> {
+        if let Some(runner) = self.0.upgrade() {
+            runner
+                .db()
+                .with_conn_fenced(|tx| crate::agent_data::receive::recount(tx, session_ref, seq))?;
+        }
+        Ok(())
+    }
+
     fn begin_restore(
         &self,
         session_ref: &str,
@@ -975,7 +1101,7 @@ impl RestoreHeads for RunnerRecords {
 
     fn begin_import(&self, session_ref: &str) -> Result<(), crate::Error> {
         match self.0.upgrade() {
-            Some(runner) => super::bring_back::begin_import(runner.db(), session_ref),
+            Some(runner) => super::bring_back::begin_import(&runner, session_ref),
             None => Ok(()),
         }
     }
@@ -1003,6 +1129,9 @@ impl RestoreHeads for RunnerRecords {
         })
     }
 }
+
+/// The code of a chat that waits until its folder on this computer is known.
+pub(crate) const NEEDS_FOLDER: &str = "needs_folder";
 
 /// Why a chat couldn't be brought back.
 #[derive(Debug)]
@@ -1048,6 +1177,7 @@ impl Restorer {
             heads: Arc::new(RunnerRecords(Arc::downgrade(runner))),
             opencode2,
             journals: None,
+            residence: OnceLock::new(),
         })
     }
 
@@ -1116,12 +1246,11 @@ impl Restorer {
                 Some(aside) => with(entry, "set_aside", json!(aside)),
                 None => entry,
             };
-            let mut restored = self.one(&cursor, request.dry_run).await;
-            if restored.is_ok() && !request.dry_run {
-                if let Err(error) = self.heads.restored(&cursor.session_ref) {
-                    restored = Err(("unavailable".into(), error.to_string()));
-                }
-            }
+            let restored = if request.dry_run {
+                self.one(&cursor, true).await
+            } else {
+                self.bring_one(&cursor).await
+            };
             sessions.push(match restored {
                 Ok(action) => with(entry, "action", json!(action)),
                 Err((code, message)) => {
@@ -1130,6 +1259,54 @@ impl Restorer {
             });
         }
         Ok(json!({"dry_run": request.dry_run, "sessions": sessions}))
+    }
+
+    /// Rebuild the data of the cursor's session as an operator asked for it, also if it waits
+    /// for its data anyway. One that waits because its chat goes on elsewhere stays closed.
+    async fn bring_one(&self, cursor: &Cursor) -> Result<&'static str, (String, String)> {
+        let session = &cursor.session_ref;
+        if let Some(record) = self.heads.waiting(session)? {
+            super::bring_back::check_may_return(self, session, &record).await?;
+        }
+        if let Placed::NoFolder(folder) = self.heads.place(session).await? {
+            return Err((
+                NEEDS_FOLDER.to_owned(),
+                format!("the chat's folder isn't chosen on this computer yet; it was {folder}"),
+            ));
+        }
+        let action = self.one(cursor, false).await?;
+        self.heads.settle(session).await?;
+        self.heads
+            .restored(session)
+            .map_err(|error| ("unavailable".to_owned(), error.to_string()))?;
+        Ok(action)
+    }
+
+    /// Give the waiting chat its places on this computer ([`RestoreHeads::place`]).
+    pub(super) async fn place(&self, session_ref: &str) -> Result<Placed, Refused> {
+        let placed = self.heads.place(session_ref).await;
+        placed.map_err(|(code, message)| Refused::new(&code, message))
+    }
+
+    /// The chat's data are there: take in what they hold beyond the runner's index
+    /// ([`RestoreHeads::settle`]). They are read through the server they lie on, if any.
+    pub(super) async fn settle(&self, session_ref: &str) -> Result<(), Refused> {
+        let refuse = |(code, message): (String, String)| Refused::new(&code, message);
+        self.start_server(&self.stream_head(session_ref)?)
+            .await
+            .map_err(refuse)?;
+        self.heads.settle(session_ref).await.map_err(refuse)
+    }
+
+    /// Start the server that the chat's data belong on, if they belong on one.
+    async fn start_server(&self, head: &super::producer::Head) -> Result<(), (String, String)> {
+        let Source::Records { server, .. } = &head.source else {
+            return Ok(());
+        };
+        self.import_host()?
+            .start(server)
+            .await
+            .map_err(|why| ("opencode2_unavailable".to_owned(), why))
     }
 
     /// The streams that may hold one chat, the best one first, also when this computer has no
@@ -1178,14 +1355,9 @@ impl Restorer {
     }
 
     async fn bring_back_from(&self, cursor: &Cursor) -> Result<(), Refused> {
-        let refuse = |(code, message): (String, String)| Refused::new(&code, message);
-        let head = self.stream_head(&cursor.session_ref)?;
-        if let Source::Records { server, .. } = &head.source {
-            let host = self.import_host().map_err(refuse)?;
-            host.start(server)
-                .await
-                .map_err(|why| refuse(("opencode2_unavailable".into(), why)))?;
-        }
+        self.start_server(&self.stream_head(&cursor.session_ref)?)
+            .await
+            .map_err(|(code, message)| Refused::new(&code, message))?;
         match self.one(cursor, false).await {
             Ok(_) => Ok(()),
             Err((code, message)) => Err(Refused {
@@ -1258,6 +1430,13 @@ impl Restorer {
             return Ok("rebuilt");
         }
         let mut replay = Replay::default();
+        if let Source::Records { native, .. } = &head.source {
+            let end = self
+                .heads
+                .counted_end(&cursor.session_ref, native)
+                .map_err(unavailable)?;
+            replay.counted = end.map(|end| (end, None));
+        }
         read_backup(&self.door, &cursor.container, |frame| replay.apply(frame))
             .await
             .map_err(read_refusal)?;
@@ -1267,6 +1446,8 @@ impl Restorer {
                 if replay.file.is_empty() {
                     return Err(refuse(EMPTY, "the backup holds no message of it".into()));
                 }
+                self.heads
+                    .fit_to_folder(&cursor.session_ref, &mut replay.file);
                 write_journal(path, |file| std::io::Write::write_all(file, &replay.file))
                     .map_err(|error| refuse("agent_stream_write_failed", error.to_string()))?;
             }
@@ -1317,10 +1498,40 @@ impl Restorer {
                         .await
                         .map_err(|why| refuse("opencode2_unavailable", why))
                 };
+                // The import may number the messages otherwise than the old server did.
+                let counted = replay.counted.take().map(|(_, held)| {
+                    held.unwrap_or_else(|| records.iter().map(|(id, _)| id.clone()).collect())
+                });
+                let recount = || {
+                    let (database, native) = (database.clone(), native.clone());
+                    let counted = counted.clone().filter(|ids| !ids.is_empty());
+                    async move {
+                        let Some(ids) = counted else { return Ok(()) };
+                        let seq = blocking(move || {
+                            newest_seq(&database, &native, &ids)
+                                .map_err(|error| ("unavailable".to_owned(), error.to_string()))
+                        })
+                        .await?;
+                        match seq {
+                            Some(seq) => self
+                                .heads
+                                .recount(&cursor.session_ref, seq)
+                                .map_err(|error| ("unavailable".to_owned(), error.to_string())),
+                            None => Ok(()),
+                        }
+                    }
+                };
                 let mut records = records;
                 if half {
                     let (lacking, checked) = check(records).await?;
-                    if lacking.is_none() {
+                    // The folder may have been chosen anew since that import began.
+                    let folder = host
+                        .folder(server, native)
+                        .await
+                        .map_err(|why| refuse("opencode2_unavailable", why))?;
+                    let moved = folder.is_some_and(|folder| folder != head.project_root);
+                    if lacking.is_none() && !moved {
+                        recount().await?;
                         return Ok("rebuilt");
                     }
                     take_back().await?;
@@ -1346,6 +1557,7 @@ impl Restorer {
                     take_back().await?;
                     return Err(refuse("agent_stream_import_incomplete", why));
                 }
+                recount().await?;
             }
         }
         tracing::info!(target: "agent_streams", session = %cursor.session_ref, container = %cursor.container, harness = %cursor.harness,

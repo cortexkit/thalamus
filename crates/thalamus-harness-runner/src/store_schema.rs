@@ -107,6 +107,10 @@ const BRING_BACK_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("agent_streams/bring_back.sql"),
 }];
+const CHOSEN_FOLDER_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: include_str!("agent_streams/chosen_folder.sql"),
+}];
 const OPEN_TURN_NOTE_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("runner/store/open_turn_notes.sql"),
@@ -133,7 +137,7 @@ const AGENT_DATA_MIGRATIONS: &[Migration] = &[Migration {
 
 pub const LEGACY_LEDGER: &str = "harness_ledger";
 
-pub const CHAINS: [(&str, &[Migration]); 31] = [
+pub const CHAINS: [(&str, &[Migration]); 32] = [
     (
         thalamus_high_water::NAMESPACE,
         thalamus_high_water::MIGRATIONS,
@@ -175,6 +179,10 @@ pub const CHAINS: [(&str, &[Migration]); 31] = [
     ("thalamus_step_pictures", STEP_PICTURE_MIGRATIONS),
     ("thalamus_journal_position", JOURNAL_POSITION_MIGRATIONS),
     ("thalamus_bring_back", BRING_BACK_MIGRATIONS),
+    (
+        "thalamus_bring_back_chosen_folder",
+        CHOSEN_FOLDER_MIGRATIONS,
+    ),
     ("thalamus_open_turn_notes", OPEN_TURN_NOTE_MIGRATIONS),
     ("thalamus_ride_refs", RIDE_REF_MIGRATIONS),
 ];

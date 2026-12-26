@@ -107,26 +107,38 @@ pub(super) fn remove(dir: &Path) {
 }
 
 pub(super) fn remove_file(path: &Path) {
-    match fs::remove_file(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => {
-            tracing::warn!(target: "claude_code", path = %path.display(), %error,
-                "a saved warming state could not be deleted");
-        }
+    if let Err(error) = delete(path) {
+        tracing::warn!(target: "claude_code", path = %path.display(), %error,
+            "a saved warming state could not be deleted");
     }
 }
 
-/// Every warming state saved in a session folder under `root`. Folders reached through a
-/// link are left out.
-pub(super) fn find(root: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(root) else {
-        return Vec::new();
+/// Delete the saved state `path`; one that is already gone is no error.
+pub(super) fn delete(path: &Path) -> io::Result<()> {
+    gone_is_none(fs::remove_file(path)).map(drop)
+}
+
+fn gone_is_none<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(found) => Ok(Some(found)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Every warming state saved in a session folder under `root`, with an error for each folder
+/// that can't be searched. Folders reached through a link are left out.
+pub(super) fn find(root: &Path) -> io::Result<Vec<io::Result<PathBuf>>> {
+    let entries = gone_is_none(fs::read_dir(root))?;
+    let saved = |entry: io::Result<fs::DirEntry>| {
+        let entry = entry?;
+        let path = entry.path().join(FILE);
+        let found =
+            entry.file_type()?.is_dir() && gone_is_none(fs::symlink_metadata(&path))?.is_some();
+        Ok(found.then_some(path))
     };
-    entries
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .map(|entry| entry.path().join(FILE))
-        .filter(|path| fs::symlink_metadata(path).is_ok())
-        .collect()
+    let entries = entries.into_iter().flatten();
+    Ok(entries
+        .filter_map(|entry| saved(entry).transpose())
+        .collect())
 }

@@ -272,12 +272,11 @@ async fn pi_stored_marks_are_served_once_declared_and_nothing_else_moves() {
     stored_marks_are_served_once_declared_and_nothing_else_moves(Shape::Pi).await;
 }
 
-/// Every Setup reads the declaration again: after the provider restarts on a release
-/// without it, its entries go without agents; a Setup whose catalog read fails counts as
-/// no declaration, and still sets the provider up; the next Setup that reads it serves
-/// the agents again. What the last Setup read is kept in the session's stored state.
-#[tokio::test]
-async fn each_setup_reads_the_declaration_again() {
+/// A new Setup can read a changed provider's declaration. After an unreadable catalog,
+/// another step can recover the declaration without repeating Setup: attribution is an
+/// entry member, not part of the Setup request.
+#[tokio::test(start_paused = true)]
+async fn entry_attribution_can_recover_after_setup_without_repeating_it() {
     let (mut rig, [first, second]) = relayed(Shape::Opencode2, true).await;
     let (system, tools) = surface();
     let set_up_again = |rig: &mut Rig| {
@@ -310,7 +309,7 @@ async fn each_setup_reads_the_declaration_again() {
     assert!(speakers(&page(&rig, "full").await["entries"]).is_empty());
 
     rig.mc.catalog_down.store(false, Ordering::SeqCst);
-    set_up_again(&mut rig).await;
+    tokio::time::advance(std::time::Duration::from_secs(60)).await;
     rig.step(&system, &tools).await;
     assert_eq!(
         serde_json::to_value(&rig.stored().setup).unwrap(),
@@ -320,5 +319,5 @@ async fn each_setup_reads_the_declaration_again() {
         speakers(&page(&rig, "full").await["entries"]),
         marks(first, second)
     );
-    assert_eq!(rig.mc.calls_to("compaction.setup").len(), 4);
+    assert_eq!(rig.mc.calls_to("compaction.setup").len(), 3);
 }
