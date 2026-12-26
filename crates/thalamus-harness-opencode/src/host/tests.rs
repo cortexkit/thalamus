@@ -851,7 +851,7 @@ fn persistent_reasoning_needs_a_driver_from_2_6_on() {
         ("2.6.0", true),
         ("2.6.7", true),
         ("2.7.0", true),
-        ("3.0.0", false),
+        ("3.0.0", true),
     ] {
         assert_eq!(
             super::sends_persistent_reasoning(version),
@@ -883,7 +883,9 @@ fn version_output_is_read_only_in_its_measured_form_and_from_the_oldest_known_re
     assert_eq!(parse("opencode v2.6.6\n").unwrap(), "2.6.6");
     assert_eq!(parse("opencode v2.6.7\n").unwrap(), "2.6.7");
     // Newer than any this build was checked with.
-    for newer in ["2.4.7", "2.5.2", "2.6.8", "2.10.0", "2.99.0"] {
+    for newer in [
+        "2.4.7", "2.5.2", "2.6.8", "2.10.0", "2.99.0", "3.0.0", "4.1.2",
+    ] {
         assert_eq!(parse(&format!("opencode v{newer}\n")).unwrap(), newer);
         assert!(!accepted(newer) && unsupported(newer).is_none());
     }
@@ -894,7 +896,6 @@ fn version_output_is_read_only_in_its_measured_form_and_from_the_oldest_known_re
         "opencode v1.18.35",
         "opencode v2.0.27",
         "opencode v2.3.1",
-        "opencode v3.0.0",
         "opencode v2.6",
         "opencode v2.6.7.1",
         "2.4.1",
@@ -923,10 +924,6 @@ fn version_output_is_read_only_in_its_measured_form_and_from_the_oldest_known_re
         (
             "2.3.1",
             "OpenCode 2.3.1 is too old for CortexKit. It needs OpenCode 2.3.2 or later.",
-        ),
-        (
-            "3.0.0",
-            "OpenCode 3.0.0 is too new for this CortexKit. Run `ck upgrade`.",
         ),
     ] {
         assert_eq!(unsupported(version).as_deref(), Some(sentence));

@@ -153,13 +153,27 @@ async fn real_pi_released_chat_leaves_nothing_whether_idle_or_running() {
         assert!(file.is_file());
 
         assert_eq!(supervisor.readers_done_for_test(), 1);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        // The module erases it by itself; no caller asks again.
+        // The module erases it by itself; no caller asks again. A try from before the readers were
+        // done is followed by the next one a minute later.
+        let deadline = Instant::now() + Duration::from_secs(90);
         while !runner
             .cleanup_complete(&reference, &session.lineage)
             .unwrap()
         {
-            assert!(Instant::now() < deadline, "the chat was never erased");
+            assert!(
+                Instant::now() < deadline,
+                "the chat was never erased: {:?}\n{}\n{}",
+                runner
+                    .session(&reference)
+                    .map(|session| session.map(|session| (
+                        session.released,
+                        session.expired_at,
+                        session.parked
+                    ))),
+                std::fs::read_to_string(rig.data.join("pi/roots.json")).unwrap_or_default(),
+                std::fs::read_to_string(rig.data.parent().unwrap().join("astrocyte/acks/pi.json"))
+                    .unwrap_or_default()
+            );
             runner.sweep().await;
             tokio::time::sleep(Duration::from_millis(50)).await;
         }

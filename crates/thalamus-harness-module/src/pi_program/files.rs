@@ -2,11 +2,13 @@
 
 use std::{
     collections::BTreeSet,
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
+use thalamus_harness::files::retry_held;
 use thalamus_holder::record::{self, Absence};
 
 use super::own_copy::is_copy;
@@ -17,7 +19,7 @@ use crate::{private_fs, publish_new::publish_new};
 const NOTE: &str = "pi-files";
 /// Folders that aren't finished, or are being deleted. No Pi uses them.
 const UNFINISHED: &str = ".unfinished-";
-/// In a copy: how many files it has, and their size.
+/// In a copy or a set of plugins: how many files it has, and their size.
 const COUNT: &str = "copied.json";
 
 /// The folders a Pi runs from, by their names in `hosts/pi`.
@@ -82,7 +84,8 @@ pub(super) fn in_use(root: &Path, starting: Vec<String>) -> io::Result<Vec<Strin
     Ok(used.into_iter().collect())
 }
 
-/// Delete every folder in `folder` that this module made, except `keep`.
+/// Delete every folder in `folder` that this module made, except `keep`. One that can't be
+/// deleted doesn't keep the others; calling it again tries that one again.
 pub(super) fn delete_others(folder: &Path, keep: &[String]) -> io::Result<()> {
     let entries = match fs::read_dir(folder) {
         Ok(entries) => entries,
@@ -137,17 +140,24 @@ impl Stage {
         self.0.as_deref().expect("published once")
     }
 
-    /// Put the folder at `to`, in place of a damaged one that is there.
+    /// Its name in the folder of all the others.
+    pub fn name(&self) -> Option<String> {
+        Some(self.path().file_name()?.to_str()?.to_owned())
+    }
+
+    /// Put the folder at `to`, in place of a damaged one that is there. It can block for some
+    /// seconds: a virus scanner may still look at the new files.
     pub fn publish(mut self, to: &Path) -> io::Result<()> {
         let from = self.path();
-        if let Err(error) = publish_new(from, to) {
+        let publish = || retry_held(|| publish_new(from, to));
+        if let Err(error) = publish() {
             if error.kind() != io::ErrorKind::AlreadyExists {
                 return Err(error);
             }
             let damaged = unfinished_path(to.parent().expect("a folder of the module"));
-            fs::rename(to, &damaged)?;
-            publish_new(from, to)?;
-            let _ = fs::remove_dir_all(damaged);
+            retry_held(|| fs::rename(to, &damaged))?;
+            publish()?;
+            let _ = retry_held(|| fs::remove_dir_all(&damaged));
         }
         self.0 = None;
         Ok(())
@@ -155,6 +165,8 @@ impl Stage {
 }
 
 impl Drop for Stage {
+    // Tried once: it runs on whatever thread drops the stage, and the next clean-up deletes
+    // what is left.
     fn drop(&mut self) {
         if let Some(path) = self.0.take() {
             if let Err(error) = fs::remove_dir_all(&path) {
@@ -170,14 +182,31 @@ struct Count {
     bytes: u64,
 }
 
-/// Record in the copy `folder` how many files it has. Its files aren't flushed one by one,
-/// so a computer that loses power can leave some of them empty.
+/// Record in `folder` how many files it has. Its files aren't flushed one by one, so a
+/// computer that loses power can leave some of them empty. The record itself is flushed.
 pub(super) fn count(folder: &Path) -> io::Result<()> {
     let count = counted(folder)?;
-    fs::write(folder.join(COUNT), serde_json::to_vec(&count)?)
+    let mut file = fs::File::create(folder.join(COUNT))?;
+    file.write_all(&serde_json::to_vec(&count)?)?;
+    file.sync_all()
 }
 
-/// Whether the copy `folder` still has the files it was made with.
+/// Whether the set of sign-in plugins in `folder` still has the files it was made with. Earlier
+/// versions of CortexKit recorded no count. Such a set is used while each of `plugins`, the
+/// plugins' folders in it, has a readable `package.json`, because fetching it again needs the
+/// network.
+pub(super) fn is_complete_set(folder: &Path, plugins: &[PathBuf]) -> bool {
+    if folder.join(COUNT).exists() {
+        return is_complete(folder);
+    }
+    folder.is_dir()
+        && plugins.iter().all(|plugin| {
+            fs::read(folder.join(plugin).join("package.json"))
+                .is_ok_and(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).is_ok())
+        })
+}
+
+/// Whether `folder` still has the files it was made with.
 pub(super) fn is_complete(folder: &Path) -> bool {
     fs::read(folder.join(COUNT))
         .ok()
@@ -192,7 +221,9 @@ fn counted(folder: &Path) -> io::Result<Count> {
     while let Some(dir) = waiting.pop() {
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
-            if dir == folder && entry.file_name() == COUNT {
+            let name = entry.file_name();
+            // Finder adds its own file to a folder that somebody looks at.
+            if dir == folder && name == COUNT || name == ".DS_Store" {
                 continue;
             }
             let kind = entry.file_type()?;

@@ -119,7 +119,7 @@ impl Driver {
         let finished_reply = finished.then(|| rows[0].clone());
         let messages = rows
             .into_iter()
-            .map(message)
+            .map(|row| message(row).map(|(message, _)| message))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| stored(error.to_string()))?;
         let batch = Batch {

@@ -407,6 +407,7 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
     const matchesModel = (model: { provider: string; id: string } | undefined) =>
       model?.provider === take.model.provider && model?.id === take.model.id;
     let held = bases.get(forkId);
+    let unread = false;
     try {
       await checkFolder(file);
       stop.signal.throwIfAborted();
@@ -449,9 +450,14 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
       }
     } catch (error) {
       held = undefined;
+      // The system's errors have a code; a base that is damaged has none.
+      unread = typeof (error as NodeJS.ErrnoException).code === "string";
       if (!stop.signal.aborted) onError(error);
     }
     stop.signal.throwIfAborted();
+    if (unread) {
+      return answer(refused("fork_base_unavailable", "the starting point of this side question can't be read or written now; ask it again"));
+    }
     if (!held || !matchesModel(held.base.route)) {
       return answer(refused("fork_base_unavailable", "the head's request as of the fork's preparation isn't kept"));
     }

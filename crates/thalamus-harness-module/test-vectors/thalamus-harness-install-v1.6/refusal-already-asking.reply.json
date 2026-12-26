@@ -1,0 +1,7 @@
+{
+  "code": "busy",
+  "detail": {
+    "reason": "already_asking"
+  },
+  "message": "harness.install already waits for the person to confirm it; answer that question first"
+}
