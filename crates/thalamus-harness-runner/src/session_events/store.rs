@@ -40,11 +40,19 @@ impl Bodies {
     pub(super) fn store(&self) -> &SqliteStore {
         &self.0
     }
+    /// The body stored under `notice`'s key, storing `notice` first when there is none. The
+    /// write that raised a notice usually stored it already, so reading first keeps each
+    /// publish from waiting for the store's single writer.
     pub fn save(&self, notice: &Notice, now: u64) -> Result<Notice, Error> {
-        self.insert(notice, now)?;
-        let (mut stored, _) = self
-            .load(&notice.event_key, 0)?
-            .ok_or("body_not_retained")?;
+        let mut stored = match self.load(&notice.event_key, 0)? {
+            Some((stored, _)) => stored,
+            None => {
+                self.insert(notice, now)?;
+                self.load(&notice.event_key, 0)?
+                    .ok_or("body_not_retained")?
+                    .0
+            }
+        };
         // The event log, which a stored body's run is read from, can be erased meanwhile. After
         // that a key can come again, so only the same event names the run.
         if notice.run_id.is_some() && notice.digest == stored.digest {

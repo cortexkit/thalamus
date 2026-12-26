@@ -267,6 +267,25 @@ async fn republish_preserves_key_body_and_digest_header() {
     assert!(reply["published_at"].as_u64().is_some());
 }
 
+/// Publishing a notice whose body is stored reads it and never enters the store's writer.
+#[test]
+fn a_stored_body_is_published_without_another_write() {
+    let (_root, store, publisher) = fixture();
+    let stored = idle(1);
+    publisher.enqueue(stored.clone());
+    // A newer writer's fence makes the store refuse every fenced write from here on.
+    store
+        .with_conn_fenced(|db| {
+            db.execute("UPDATE cortexkit_fence SET epoch=epoch+1 WHERE id=0", [])
+        })
+        .unwrap();
+    assert!(publisher.bodies.save(&idle(2), crate::now().0).is_err());
+    assert_eq!(
+        publisher.bodies.save(&stored, crate::now().0).unwrap(),
+        stored
+    );
+}
+
 /// A bus that hangs never holds up the turn that raises an event, and an outage longer
 /// than the memory queue loses none of the events raised during it: they go out in
 /// order once the bus is back.
