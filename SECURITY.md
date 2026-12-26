@@ -88,7 +88,8 @@ below can tell its own caller from any other local process:
 
 Every endpoint binds `127.0.0.1` on a port the system picks. Loopback is not caller
 authentication, since any local process can connect, so each endpoint requires a token
-of its own:
+of its own. The one exception is the holder's list of models (`/models/api.json`), which
+holds nothing but public facts:
 
 | Endpoint | Caller | Authentication |
 |---|---|---|
@@ -223,8 +224,15 @@ data folder. The module's own store holds message indexes and digests, uploads,
 compaction views (which include summaries of the conversation), published event
 bodies and message bodies Pi reported before its journal held them. Import also writes
 module-owned copies: `imports/staging/` can contain a staged native image, and
-`imports/<list-id>.entries.json` contains mapped conversation parts. Keep all of
-them out of diagnostic bundles.
+`imports/<list-id>.entries.json` contains mapped conversation parts; both are deleted with
+the chat. Keep all of them out of diagnostic bundles.
+
+The whole text of a tool result that was cut for the model is written in plain text to
+`tool-outputs/thalamus-harness/` beside the module's data folder, also when the deployment
+keeps sealed history. It is owner-only, stays for up to seven days and is in no backup. Text
+that a `post_tool` hook removed isn't in it. The note in the result has the file's path, and
+with it the account's name, like any tool output that shows a path; the module's own logs and
+events have neither the text nor the path.
 
 OpenCode full transcript windows fail without returning a partial window after 256 MiB
 or 50,000 rows; intake catches up in resumable batches of at most 64 MiB or 10,000 rows.

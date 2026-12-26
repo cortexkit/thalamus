@@ -99,11 +99,22 @@ fn replace_endpoint(f: &mut Fixture, key: &str) -> Value {
     body
 }
 
+/// Attach again as the extension does: it asks once more while the module says that it is still
+/// recovering, which it also does when it read the chat itself in the same moment.
 async fn adopt(f: &mut Fixture, key: &str) -> (StatusCode, Value) {
     let body = replace_endpoint(f, key);
-    f.endpoint
-        .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, body)
-        .await
+    let mut asked = 0;
+    loop {
+        let (status, answer) = f
+            .endpoint
+            .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, body.clone())
+            .await;
+        asked += 1;
+        if status != StatusCode::SERVICE_UNAVAILABLE || asked == 5 {
+            return (status, answer);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
 }
 
 /// The extension's turn-end call: the module takes in what Pi wrote to its journal, where

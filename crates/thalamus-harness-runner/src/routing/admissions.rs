@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use cortexkit_store::SqliteStore;
 use rusqlite::{params, Connection};
 
-use super::{continuation::ExhaustedAccount, request_reports::Route, Admitted, Choice};
+use super::{continuation::ExhaustedAccount, request_reports::Route, Admitted, Choice, RunEnd};
 
 pub(super) type ByRun = BTreeMap<(String, String), RunAdmissions>;
 
@@ -55,6 +55,7 @@ pub(super) struct OpenAdmissions {
     pub latest: BTreeMap<String, Admitted>,
     pub limited: BTreeSet<String>,
     pub ended: BTreeSet<(String, String)>,
+    pub paused: BTreeMap<(String, String), RunEnd>,
 }
 
 impl OpenAdmissions {
@@ -63,7 +64,10 @@ impl OpenAdmissions {
             let mut statement = conn.prepare(
                 "SELECT a.session_ref,a.run_id,a.admission_id,a.module,a.provider,a.model,
                         a.account,a.head_turn,a.origin,a.limited,
-                        json_extract(r.summary,'$.state') NOT IN ('pending','active')
+                         json_extract(r.summary,'$.state') NOT IN ('pending','active'),
+                         json_extract(r.summary,'$.restart.plan.going_on') IS 0,
+                         json_extract(r.summary,'$.restart.plan.host_error'),
+                         json_extract(r.summary,'$.restart.plan.failed_at_ms')
                  FROM harness_runner_routing_admissions a LEFT JOIN harness_runner_run r
                  ON r.session_ref=a.session_ref AND r.run_id=a.run_id ORDER BY a.seq",
             )?;
@@ -101,6 +105,20 @@ impl OpenAdmissions {
                 let key = (session.clone(), admitted.run.clone());
                 if row.get::<_, Option<bool>>(10)?.unwrap_or(false) {
                     open.ended.insert(key.clone());
+                } else if row.get::<_, bool>(11)? {
+                    let error: Option<String> = row.get(12)?;
+                    open.paused.insert(
+                        key.clone(),
+                        RunEnd {
+                            state: "error".to_owned(),
+                            error: error
+                                .as_deref()
+                                .and_then(|error| serde_json::from_str(error).ok()),
+                            ended_at_ms: row
+                                .get::<_, Option<i64>>(13)?
+                                .and_then(|ms| u64::try_from(ms).ok()),
+                        },
+                    );
                 } else if !admitted.side {
                     open.latest.insert(session, admitted.clone());
                 }

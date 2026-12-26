@@ -1,6 +1,6 @@
 use super::{flags, refusal_frame, Error, ErrorBody, Frame, FrameType, WRITE_TIMEOUT};
 use crate::runner::{harness_move, Refusal};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     future::Future,
@@ -20,6 +20,12 @@ use tokio::sync::{mpsc, oneshot};
 mod tests;
 
 const TIMEOUT: Duration = Duration::from_secs(290);
+/// `detail.reason` when the question was shown and nobody answered it within [`TIMEOUT`].
+const NOT_ANSWERED: &str = "not_answered_in_time";
+/// `detail.reason` of a `busy` refusal: the same operation waits for its answer.
+const ALREADY_ASKING: &str = "already_asking";
+/// `detail.reason` of a `busy` refusal: too many other operations wait for theirs.
+const TOO_MANY_QUESTIONS: &str = "too_many_questions";
 // Small correlations are reserved for settings and drain; claims start at 1 << 63.
 static NEXT_CORRELATION: AtomicU64 = AtomicU64::new(1 << 62);
 
@@ -129,16 +135,20 @@ impl Confirmations {
 fn no_room(open: &HashMap<u64, Pending>, operation: &str) -> Option<Refusal> {
     // One that was answered is kept until its own task has read the answer.
     let waiting: Vec<_> = open.values().filter(|open| open.reply.is_some()).collect();
-    let why = if waiting.iter().any(|other| other.operation == operation) {
-        format!(
-            "{operation} already waits for the person to confirm it; answer that question first"
+    let (reason, why) = if waiting.iter().any(|other| other.operation == operation) {
+        (
+            ALREADY_ASKING,
+            format!("{operation} already waits for the person to confirm it; answer that question first"),
         )
     } else if waiting.len() >= MAX_OPEN {
-        format!("{MAX_OPEN} other operations already wait for the person to confirm them; answer one of those questions first")
+        (
+            TOO_MANY_QUESTIONS,
+            format!("{MAX_OPEN} other operations already wait for the person to confirm them; answer one of those questions first"),
+        )
     } else {
         return None;
     };
-    Some(Refusal::new("busy", &why, None))
+    Some(Refusal::new("busy", &why, Some(json!({"reason": reason}))))
 }
 
 pub(super) struct Question {
@@ -189,6 +199,11 @@ impl Question {
                 Err(unavailable())
             }
             Ok(None) => Err(cancelled()),
+            Err(_) if self.waiting_on_daemon => Err(Refusal::new(
+                OPERATOR_PRESENCE_UNAVAILABLE,
+                "Nobody answered the confirmation in time",
+                Some(json!({"reason": NOT_ANSWERED})),
+            )),
             Err(_) => Err(unavailable()),
         }
     }

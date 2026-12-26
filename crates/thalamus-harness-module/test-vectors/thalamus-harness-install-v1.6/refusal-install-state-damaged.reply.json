@@ -1,0 +1,4 @@
+{
+  "code": "install_state_damaged",
+  "message": "/fixture/harnesses/claude-code/.install-state.json: expected value at line 1 column 1"
+}
