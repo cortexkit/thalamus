@@ -8,7 +8,7 @@ fn request(account: &Choice) -> ForkAccountRequest<'_> {
         model: "synthetic-model",
         conversation_key: "synthetic-fork-session",
         admission_id: "synthetic-fork-admission",
-        requested: account,
+        requested: Some(account),
     }
 }
 
@@ -88,7 +88,7 @@ async fn fork_of_uses_the_newest_parent_and_inherits_its_head_turn() {
     *fake.answer.lock().unwrap() = Err(hold.clone());
     assert_eq!(
         relay.fork_account_for(request(&account)).await,
-        ForkAdmission::ParentRefused(hold.clone())
+        ForkAdmission::Refused(hold.clone())
     );
     if let Some(directory) = std::env::var_os("THALAMUS_ROUTE_FORK_SAMPLE_DIR") {
         use sha2::{Digest, Sha256};
@@ -193,7 +193,7 @@ async fn fork_of_invalid_parent_warns_with_the_fork_and_answer_code() {
     *fake.answer.lock().unwrap() = Err(refused.clone());
     assert_eq!(
         relay.fork_account_for(request(&account)).await,
-        ForkAdmission::ParentRefused(refused)
+        ForkAdmission::Refused(refused)
     );
     assert!(last_request(&fake).get("head_turn").is_none());
     let lines = log.0.lock().unwrap();

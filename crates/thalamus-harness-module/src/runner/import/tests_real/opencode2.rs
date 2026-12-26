@@ -11,6 +11,8 @@ use crate::{
 use std::{collections::BTreeMap, fs, net::TcpListener, path::PathBuf, sync::Arc};
 
 #[cfg(target_os = "linux")]
+mod both_programs;
+#[cfg(target_os = "linux")]
 mod converted;
 #[cfg(target_os = "linux")]
 mod from_opencode1;
@@ -20,6 +22,8 @@ mod installed;
 mod interrupted;
 #[cfg(target_os = "linux")]
 mod marked;
+#[cfg(target_os = "linux")]
+mod new_place;
 
 const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jA1sAAAAASUVORK5CYII=";
@@ -155,7 +159,7 @@ impl SourceServer {
             .curl(
                 "POST",
                 "/api/experimental/session/import",
-                Some(&json!({"info":info,"messages":messages})),
+                Some(&json!({"info":info,"messages":messages,"location":{"directory":folder}})),
             )
             .unwrap();
         assert_eq!(imported["data"]["id"], id, "{imported}");
@@ -228,6 +232,7 @@ struct Rig {
     config: Config,
     model: Model,
     mc: Arc<Mc>,
+    provider: Arc<FakeProvider>,
 }
 
 impl Rig {
@@ -257,6 +262,7 @@ impl Rig {
             config,
             model,
             mc: Arc::new(Mc::default()),
+            provider: FakeProvider::with_modules(&["prefrontal-core", "magic-context", "aft"]),
         }
     }
 
@@ -270,13 +276,12 @@ impl Rig {
         ));
         host.set_generation(store.epoch().max(1));
         host.set_secrets(crate::module_secrets::Secrets::stand_in());
-        let provider = FakeProvider::with_modules(&["prefrontal-core", "magic-context"]);
         let runner = Runner::with_hosts(
             store.clone(),
             crate::high_water::test_handle(&store),
             ledger,
             BTreeMap::from([("opencode2".into(), host.clone() as Arc<dyn Host>)]),
-            Some(Arc::new(ProviderHandle(provider))),
+            Some(Arc::new(ProviderHandle(self.provider.clone()))),
         )
         .unwrap();
         runner.set_harness_move_root(root.to_owned());
@@ -639,5 +644,93 @@ async fn real_opencode2_260_import_replays_signed_thinking_and_names_blob_refusa
     chat.start(&runner, &rig.mc, 0, None).await;
     let sent = chat.turn(&runner, &rig.model, "AFTER_SIGNED_IMPORT").await;
     assert!(sent.contains("SIG_PORTABLE"), "{sent}");
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.6.7 in THALAMUS_OPENCODE2_BIN and THALAMUS_TEST_HOLDER_IMAGE"]
+async fn real_opencode2_reimports_a_deleted_chat_under_a_new_session_id() {
+    let Some(source) = isolated("runner::import::tests_real::opencode2::real_opencode2_reimports_a_deleted_chat_under_a_new_session_id", "XDG_DATA_HOME") else { return };
+    let binary = fs::canonicalize(std::env::var_os("THALAMUS_OPENCODE2_BIN").unwrap()).unwrap();
+    let rig = Rig::new(binary.clone());
+    let folder = rig.root.path().join("project");
+    fs::create_dir(&folder).unwrap();
+    let native = "ses_delete_and_import_again";
+    let source_server =
+        SourceServer::start(&binary, &source, &folder, false, &rig.config.providers).await;
+    source_server.seed(&folder, native, vec![]);
+    let (asked, source_rows) = source_server.write_turn(native).await;
+    let answer = source_rows
+        .iter()
+        .find(|row| row["type"] == "assistant")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    drop(source_server);
+    let rows = [
+        Row {
+            mid: &asked,
+            numbered: &[(0, "THINK_USAGE")],
+        },
+        Row {
+            mid: answer,
+            numbered: &[(1, "Thought it through.")],
+        },
+    ];
+    let (runner, running) = rig.open().await;
+    let (first, original_list) =
+        Chat::install_with(&runner, &folder, "opencode2", native, &rows, 2, |_| {}).await;
+    assert_eq!(first.binding.identity.session, native);
+    assert_eq!(
+        call(&runner, &first.binding, "session.release", json!({})).await,
+        json!({"state":"released"})
+    );
+    let client = running.host().running_client().await.unwrap();
+    assert!(client.session(native).await.unwrap().is_none());
+    let listed = management(
+        &runner,
+        "magic-context",
+        app::LIST_SOURCES,
+        json!({"harness":"opencode2"}),
+    )
+    .await;
+    let source_row = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["session"] == native)
+        .unwrap();
+    assert_eq!(source_row["installed"], Value::Null);
+
+    let mut params = json!({"request_key":"again-prepare", "import_id":"real-host-import",
+        "tag_floor":FLOOR,"source":{"harness":"opencode2","session":native}});
+    let ready = management(&runner, "prefrontal-core", app::PREPARE, params.clone()).await;
+    params["request_key"] = json!("again-install");
+    params["prepare_id"] = ready["prepared"]["prepare_id"].clone();
+    let second = management(&runner, "prefrontal-core", app::INSTALL, params.clone()).await;
+    let installed = &second["installed"];
+    let destination = installed["session_id_new"].as_str().unwrap();
+    assert_ne!(destination, native);
+    assert_ne!(installed["session_ref_new"], first.reference);
+    assert_eq!(
+        management(&runner, "prefrontal-core", app::INSTALL, params).await,
+        second
+    );
+    assert_eq!(list_page(&runner, &installed["list"]).await, original_list);
+    let (landed, _) = client.messages(destination, "asc", None, 10).await.unwrap();
+    // OpenCode stores the end of a turn as a row of its own, which comes along.
+    assert_eq!(
+        landed
+            .iter()
+            .filter(|row| row["type"] != "idle")
+            .map(|row| row["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [&asked, answer]
+    );
+    assert!(
+        landed.iter().find(|row| row["id"] == answer).unwrap()["content"]
+            .to_string()
+            .contains("Thought it through.")
+    );
     running.shutdown().await;
 }

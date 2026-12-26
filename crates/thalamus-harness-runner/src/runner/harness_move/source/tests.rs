@@ -413,6 +413,16 @@ fn a_package_that_isnt_this_moves_own_is_refused() {
     assert_eq!(refused(&package), "digest_mismatch");
 }
 
+#[test]
+fn a_package_that_cannot_be_opened_can_be_read_again() {
+    let (_root, package) = write(&[text(2, "assistant", "A dot.")]);
+    let parked = package.file.with_extension("parked");
+    std::fs::rename(&package.file, &parked).unwrap();
+    assert_eq!(read(&package).unwrap_err().code, "unavailable");
+    std::fs::rename(parked, &package.file).unwrap();
+    assert_eq!(read(&package).unwrap().len(), 1);
+}
+
 /// A package whose header names an earlier newest message than it holds contradicts itself,
 /// even with the digest that was recorded for it.
 #[test]
