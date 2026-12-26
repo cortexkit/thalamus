@@ -195,9 +195,10 @@ continue the turn without honoring the new pause.
 
 Add the next version of the owning crate's chain; never edit a version that shipped.
 A store never reruns a recorded version. The schema-baseline test starts a copy of
-`test-vectors/store-schema-baseline.sql` and a fresh store and compares their stored
-schema text. Run it with `THALAMUS_WRITE_SCHEMA_BASELINE=1` only to move the baseline
-on deliberately. Raising a chain version also raises the rollback floor (§5).
+`test-vectors/store-schema-baseline.sql`, one of `store-schema-0.1.0.sql` (the first
+public version, never rewritten) and a fresh store, and compares their stored schema
+text. Run it with `THALAMUS_WRITE_SCHEMA_BASELINE=1` only to move the first of these on
+deliberately. Raising a chain version also raises the rollback floor (§5).
 
 ## 3. Removals journal
 
