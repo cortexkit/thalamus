@@ -3,9 +3,9 @@ use super::dispatched_calls::DispatchMark;
 use super::host_journal::PiHostFacts;
 use super::window::unreadable;
 use super::{store, Runner};
-use crate::bridge::shim_v4::{Assigned, Batch, BatchAck, Step};
+use crate::bridge::shim_v4::{Assigned, Batch, BatchAck, Step, StepFacts};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod opencode_steers;
 pub use opencode_steers::OpencodeOrder;
@@ -371,16 +371,15 @@ impl Runner {
                 store::entry_codec::decode_with_id(codec, &message.message, &message.mid)
             })
             .collect();
-        for facts in batch.steps.iter().flat_map(|step| &step.step_facts) {
-            for (message, entry) in batch.messages.iter().zip(&mut decoded) {
-                if message.mid == facts.mid {
-                    fill_step_facts(&mut entry.run_facts, facts);
-                    if facts.continues_turn {
-                        entry.turn = false;
-                    }
-                    if facts.pictures.is_some() {
-                        entry.pictures.clone_from(&facts.pictures);
-                    }
+        let facts_of = facts_by_mid(&batch.steps);
+        for (message, entry) in batch.messages.iter().zip(&mut decoded) {
+            for facts in facts_of.get(message.mid.as_str()).into_iter().flatten() {
+                fill_step_facts(&mut entry.run_facts, facts);
+                if facts.continues_turn {
+                    entry.turn = false;
+                }
+                if facts.pictures.is_some() {
+                    entry.pictures.clone_from(&facts.pictures);
                 }
             }
         }
@@ -884,13 +883,15 @@ impl Runner {
                     })
                     .collect::<rusqlite::Result<_>>()?;
                 let assigned = tx.ingest_decoded_window(&session, &inputs, &decoded, None)?;
+                let assigned_mids: BTreeSet<&str> =
+                    assigned.iter().map(|entry| entry.mid.as_str()).collect();
                 if moving.is_some() {
                     super::lineage::rewrite_step(session_ref, super::lineage::RewriteStep::Stored)?;
                 }
                 for (at, message) in batch.messages.iter().enumerate() {
                     if decoded[at].run_facts.errored
                         && session.harness == crate::runner::host::CLAUDE_CODE
-                        && assigned.iter().any(|entry| entry.mid == message.mid)
+                        && assigned_mids.contains(message.mid.as_str())
                     {
                         if let Some(owner) = &owners[at] {
                             if let Some(mut run) = tx.run_state::<super::RunRecord>(owner)? {
@@ -942,7 +943,7 @@ impl Runner {
                 }
                 let mut fresh = fresh;
                 for (at, message) in batch.messages.iter().enumerate() {
-                    if !assigned.iter().any(|entry| entry.mid == message.mid) {
+                    if !assigned_mids.contains(message.mid.as_str()) {
                         fresh[at] = false;
                     }
                 }
@@ -951,9 +952,9 @@ impl Runner {
                 let stored: Vec<_> = deferred
                     .iter()
                     .filter(|turn| {
-                        assigned
-                            .iter()
-                            .any(|entry| turn["mid"] == entry.mid.as_str())
+                        turn["mid"]
+                            .as_str()
+                            .is_some_and(|mid| assigned_mids.contains(mid))
                     })
                     .collect();
                 if !stored.is_empty() {
@@ -999,11 +1000,9 @@ impl Runner {
                                 mid: &message.mid,
                                 owner: owner.as_deref(),
                                 order: stored_order,
-                                facts: batch
-                                    .steps
-                                    .iter()
-                                    .flat_map(|step| &step.step_facts)
-                                    .find(|facts| facts.mid == message.mid),
+                                facts: facts_of
+                                    .get(message.mid.as_str())
+                                    .and_then(|facts| facts.first().copied()),
                             };
                             super::subscribe::record_anthropic(tx, &message.message, &entry)?;
                         } else if antigravity {
@@ -1070,11 +1069,9 @@ impl Runner {
                     if !fresh {
                         continue;
                     }
-                    if let Some(step) = batch
-                        .steps
-                        .iter()
-                        .flat_map(|step| &step.step_facts)
-                        .find(|facts| facts.mid == message.mid)
+                    if let Some(step) = facts_of
+                        .get(message.mid.as_str())
+                        .and_then(|facts| facts.first())
                         .and_then(|facts| facts.submit_step.as_ref())
                     {
                         super::structured::finish_split_step(tx, step, &session.lineage, now)?;
@@ -1580,6 +1577,18 @@ impl Runner {
     }
 }
 
+/// The facts reported with a batch by the message they are about, in the order the host gave
+/// them. A host that rewrote a long history sends one batch of thousands of messages with
+/// facts for each, and part of the batch is written while no other session can write, so no
+/// message may search all the facts for its own.
+fn facts_by_mid(steps: &[Step]) -> BTreeMap<&str, Vec<&StepFacts>> {
+    let mut found: BTreeMap<&str, Vec<&StepFacts>> = BTreeMap::new();
+    for facts in steps.iter().flat_map(|step| &step.step_facts) {
+        found.entry(facts.mid.as_str()).or_default().push(facts);
+    }
+    found
+}
+
 /// Lay the facts a host reported about the model step that wrote a message (see
 /// [`crate::bridge::shim_v4::StepFacts`]) over what the message's codec read from its body,
 /// filling only what the body didn't say: a body that names its provider or model keeps
@@ -1645,8 +1654,35 @@ pub fn fill_step_facts(
 #[cfg(test)]
 mod step_facts_tests {
     use super::*;
-    use crate::bridge::shim_v4::StepFacts;
     use cortexkit_role_llm_runner::run::StepUsage;
+
+    /// A message's facts are found without searching the batch's. More than one report about
+    /// a message keeps the host's order, also across the batch's steps: the first one counts
+    /// where a single one is asked for.
+    #[test]
+    fn a_batchs_facts_are_kept_by_message_in_the_hosts_order() {
+        let facts = |mid: &str, model: &str| StepFacts {
+            mid: mid.into(),
+            model: model.into(),
+            ..Default::default()
+        };
+        let step = |step_facts| Step {
+            step_facts,
+            ..Default::default()
+        };
+        let steps = [
+            step(vec![facts("a", "first"), facts("b", "only")]),
+            step(vec![facts("a", "second")]),
+        ];
+        let found = facts_by_mid(&steps);
+        let models = |mid: &str| -> Vec<&str> {
+            let facts = found.get(mid).into_iter().flatten();
+            facts.map(|facts| facts.model.as_str()).collect()
+        };
+        assert_eq!(models("a"), ["first", "second"]);
+        assert_eq!(models("b"), ["only"]);
+        assert!(models("c").is_empty());
+    }
 
     /// Facts a host reports for message `m`, each unlike what any body below says.
     fn reported() -> StepFacts {
