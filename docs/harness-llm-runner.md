@@ -1148,7 +1148,9 @@ there is one, and otherwise places the note according to the provider's message-
   upstreams](claude-code-gateway-upstreams.md#forwarding-errors-and-pricing)). A refused
   subscription sign-in (`oauth`, `chatgpt`,
   `antigravity`) needs signing in again and sends nothing, and so does an admission whose
-  answer named no method, since its kind can't be told. The run's end then releases each
+  answer named no method, since its kind can't be told. The run's error says the same to
+  apps: a refused key, also a company gateway's, has `cause: "key_refused"` beside
+  `auth_required`, because the person has no sign-in to renew. The run's end then releases each
   of its admissions with `run_finished`. A run routing admitted nothing for sends nothing.
   A committed start survives module restart. The module treats a recovered admission as
   used, since it cannot know whether the request went out. If the run already ended, the

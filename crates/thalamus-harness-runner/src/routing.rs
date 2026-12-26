@@ -612,14 +612,21 @@ impl RunEnd {
         if self.state != "error" {
             return false;
         }
-        let Some(error) = self.error.clone().and_then(|error| {
-            serde_json::from_value::<cortexkit_role_llm_runner::run::RunError>(error).ok()
-        }) else {
-            return false;
-        };
+        self.error.as_ref().is_some_and(refuses_credential)
+    }
+}
+
+/// The `cause` of a run error when the provider or a company's gateway refused a saved key, for
+/// good as far as anybody can tell. Without it `auth_required` is about a sign-in.
+pub(crate) const KEY_REFUSED: &str = "key_refused";
+
+/// Whether a run error says that the provider refused the credential.
+pub(crate) fn refuses_credential(error: &Value) -> bool {
+    let error = serde_json::from_value::<cortexkit_role_llm_runner::run::RunError>(error.clone());
+    error.is_ok_and(|error| {
         error.class == "auth_required"
             && (matches!(error.status, Some(401 | 403)) || error.provider_code == "provider.auth")
-    }
+    })
 }
 
 /// Whether a run error is the provider's rate limit: an HTTP 429, or OpenCode 2's own
@@ -1698,6 +1705,16 @@ impl Relay {
                 !admitted.side && admitted.provider == provider && admitted.model == model
             })
             .map(|admitted| (admitted.account.clone(), admitted.id.clone()))
+    }
+
+    /// Whether the run's newest request of its own went out on a key.
+    pub(crate) fn pays_by_use(&self, session: &str, run: &str) -> bool {
+        let admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
+        admissions
+            .get(&(session.to_owned(), run.to_owned()))
+            .and_then(|run| run.held.iter().rev().find(|admitted| !admitted.side))
+            .and_then(|admitted| admitted.account.method.as_deref())
+            .is_some_and(|method| PAID_METHODS.contains(&method))
     }
 
     /// The run's newest admission on `credential_id`, when that sign-in is paid by use.

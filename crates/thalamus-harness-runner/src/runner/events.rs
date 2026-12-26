@@ -3566,6 +3566,15 @@ impl Runner {
                 .iter_mut()
                 .filter(|run| run.state == "error" && host_failed.contains(&run.run_id))
             {
+                // Somebody who saved a key has nothing to sign in to again.
+                if let Some(error) = run.error.as_mut() {
+                    if crate::routing::refuses_credential(error)
+                        && error["cause"].is_null()
+                        && relay.pays_by_use(session_ref, &run.run_id)
+                    {
+                        error["cause"] = json!(crate::routing::KEY_REFUSED);
+                    }
+                }
                 let Some(event) = relay.account_wait(session_ref, &run.run_id) else {
                     continue;
                 };
