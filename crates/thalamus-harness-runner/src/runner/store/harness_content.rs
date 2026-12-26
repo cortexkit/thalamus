@@ -653,6 +653,17 @@ pub(crate) fn served_with_seal(
     digest: &str,
 ) -> Result<Option<(Value, Sealed)>, String> {
     let full = match_seal(profile, cleans_replies, host, digest)?;
+    if full.is_none() {
+        if let Some(named) = with_direct_callers(profile, host) {
+            // The form is served as it is now: readers never showed the member.
+            if match_seal(profile, cleans_replies, &named, digest)?.is_some() {
+                return Ok(Some((
+                    served_message(profile, cleans_replies, host)?,
+                    Sealed::Earlier { retexted: false },
+                )));
+            }
+        }
+    }
     if full.is_some()
         || profile != crate::compaction::OPENCODE2_SERIALIZER_PROFILE
         || host["type"] != "assistant"
@@ -664,6 +675,24 @@ pub(crate) fn served_with_seal(
     let mut without_retry = host.clone();
     omit_opencode2_retry(&mut without_retry);
     match_seal(profile, cleans_replies, &without_retry, digest)
+}
+
+/// A Messages API answer with calls as builds up to 0.1.0 served it until the answer was sent
+/// back: each call named the model as its caller. `None` for any other message. Never served: it
+/// exists to recognise the digest of an answer that was stored in that form.
+fn with_direct_callers(profile: &str, host: &Value) -> Option<Value> {
+    if profile != crate::compaction::ANTHROPIC_SERIALIZER_PROFILE || host["role"] != "assistant" {
+        return None;
+    }
+    let mut named = host.clone();
+    let mut calls = 0;
+    for block in named["content"].as_array_mut()? {
+        if block["type"] == "tool_use" && block.get("caller").is_none() {
+            block["caller"] = serde_json::json!({"type": "direct"});
+            calls += 1;
+        }
+    }
+    (calls > 0).then_some(named)
 }
 
 fn match_seal(
@@ -1433,6 +1462,39 @@ mod tests {
                 .unwrap()
                 .map(|(_, sealed)| sealed),
             Some(Sealed::Earlier { retexted: false })
+        );
+    }
+
+    /// An answer with calls that a build up to 0.1.0 stored before it was sent back carries the
+    /// digest of a form that named the model as each call's caller. It is still that answer,
+    /// and it is served as answers are now.
+    #[test]
+    fn an_answer_stored_with_its_calls_callers_is_still_read() {
+        let now = json!({"role": "assistant", "content": [
+            {"type": "text", "text": "Looking."},
+            {"type": "tool_use", "id": "toolu_1", "name": "echo", "input": {"text": "hi"}},
+            {"type": "tool_use", "id": "toolu_2", "name": "echo", "input": {"text": "ho"}},
+        ]});
+        let mut before = now.clone();
+        for call in [1, 2] {
+            before["content"][call]["caller"] = json!({"type": "direct"});
+        }
+        let profile = crate::compaction::ANTHROPIC_SERIALIZER_PROFILE;
+        for cleans in [false, true] {
+            assert_eq!(
+                served_with_seal(profile, cleans, &now, &entry_digest(&before)).unwrap(),
+                Some((now.clone(), Sealed::Earlier { retexted: false }))
+            );
+            assert_eq!(
+                served_with_seal(profile, cleans, &now, &entry_digest(&now)).unwrap(),
+                Some((now.clone(), Sealed::Current))
+            );
+        }
+        // Another change is still a change.
+        before["content"][1]["input"] = json!({"text": "other"});
+        assert_eq!(
+            served_with_seal(profile, true, &now, &entry_digest(&before)).unwrap(),
+            None
         );
     }
 }

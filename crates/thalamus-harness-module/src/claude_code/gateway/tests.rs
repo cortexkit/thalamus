@@ -817,7 +817,7 @@ pub(crate) fn thinking_updates_reply(id: &str) -> Reply {
         json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}}),
         json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"standin-updates-signature"}}),
         json!({"type":"content_block_stop","index":0}),
-        json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_updates","name":"echo","input":{}}}),
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_updates","name":"echo","input":{},"caller":{"type":"direct"}}}),
         json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"text\":\"hi\"}"}}),
         json!({"type":"content_block_stop","index":1}),
         json!({"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":5}}),
