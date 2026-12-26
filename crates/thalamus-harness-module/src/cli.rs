@@ -537,6 +537,59 @@ pub fn try_help(command: &str) -> String {
     format!("Try 'ck-thalamus-harness {command} --help' for usage.")
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct MoveInstallArgs {
+    pub(crate) data: PathBuf,
+    pub(crate) session: String,
+    pub(crate) from: PathBuf,
+}
+
+pub(crate) fn parse_move_install(
+    args: Vec<OsString>,
+    command: &str,
+    from_placeholder: &str,
+) -> Result<MoveInstallArgs, String> {
+    let try_here = || try_help(command);
+    let (mut data, mut session, mut from) = (None, None, None);
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let mut value = |name: &str| {
+            args.next()
+                .filter(|v| !v.is_empty())
+                .ok_or(format!("{name} requires a value\n{}", try_here()))
+        };
+        match arg.to_str() {
+            Some("--data") if data.is_none() => data = Some(PathBuf::from(value("--data")?)),
+            Some("--session") if session.is_none() => {
+                session = Some(
+                    value("--session")?
+                        .into_string()
+                        .map_err(|_| format!("--session must be text\n{}", try_here()))?,
+                )
+            }
+            Some("--from") if from.is_none() => from = Some(PathBuf::from(value("--from")?)),
+            _ => {
+                return Err(format!(
+                    "unknown argument: {}\n{}",
+                    arg.to_string_lossy(),
+                    try_here()
+                ))
+            }
+        }
+    }
+    Ok(MoveInstallArgs {
+        data: data.ok_or(format!(
+            "--data <module data folder> is required\n{}",
+            try_here()
+        ))?,
+        session: session.ok_or(format!("--session <id> is required\n{}", try_here()))?,
+        from: from.ok_or(format!(
+            "--from {from_placeholder} is required\n{}",
+            try_here()
+        ))?,
+    })
+}
+
 pub fn try_subcommand(command: &str, sub: &str) -> String {
     format!("Try 'ck-thalamus-harness {command} {sub} --help' for usage.")
 }
@@ -744,6 +797,72 @@ pub fn provenance(nonce: Option<subc_os::LaunchNonceSource>) -> ManifestProvenan
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn move_install_arguments_are_checked_with_command_specific_hints() {
+        let parse = |args: &[&str]| {
+            parse_move_install(
+                args.iter().map(OsString::from).collect(),
+                crate::moved_rows::SUBCOMMAND,
+                "<rows.jsonl>",
+            )
+        };
+        assert_eq!(
+            parse(&["--data", "d", "--session", "ses_1", "--from", "r.jsonl"]).unwrap(),
+            MoveInstallArgs {
+                data: "d".into(),
+                session: "ses_1".into(),
+                from: "r.jsonl".into(),
+            }
+        );
+        let rejected: &[(&[&str], &str)] = &[
+            (
+                &["--bad", "--data", "d", "--session", "s", "--from", "f"],
+                "unknown argument: --bad",
+            ),
+            (
+                &["--data", "d", "--session", "s", "--from", "f", "--bad"],
+                "unknown argument: --bad",
+            ),
+            (
+                &[
+                    "--data",
+                    "d",
+                    "--data",
+                    "e",
+                    "--session",
+                    "s",
+                    "--from",
+                    "f",
+                ],
+                "unknown argument: --data",
+            ),
+            (
+                &["--data", "", "--session", "s", "--from", "f"],
+                "--data requires a value",
+            ),
+            (
+                &["--data", "d", "--session", "s"],
+                "--from <rows.jsonl> is required",
+            ),
+        ];
+        for &(args, error) in rejected {
+            assert_eq!(
+                parse(args).unwrap_err(),
+                format!("{error}\nTry 'ck-thalamus-harness install-moved-rows --help' for usage.")
+            );
+        }
+        assert_eq!(
+            parse_move_install(
+                ["--data", "d", "--session", "s"].map(OsString::from).to_vec(),
+                crate::moved_view::SUBCOMMAND,
+                "<file>",
+            )
+            .unwrap_err(),
+            "--from <file> is required\nTry 'ck-thalamus-harness install-moved-view --help' for usage."
+        );
+    }
+
     #[test]
     fn cli_is_closed_even_with_an_informational_flag() {
         for args in [
