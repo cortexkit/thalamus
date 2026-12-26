@@ -9,6 +9,7 @@
 use super::read::outcome;
 use super::send::delivered_for;
 use super::*;
+use std::{future::Future, pin::Pin};
 use thalamus_harness::{
     contract::DeliveryId,
     ledger::{NotSentReason, Receipt, ReceiptState, Timestamp},
@@ -542,22 +543,25 @@ impl Runner {
     }
 
     /// Bring `session_ref`'s records up to date. Callers hold its lock.
-    pub(super) async fn observe_locked(
-        &self,
-        session_ref: &str,
-        guard: &mut Option<super::session_lock::SessionGuard>,
-    ) {
-        self.observe_locked_inner(session_ref, guard, false).await;
+    ///
+    /// Boxed here, in a frame of its own: the future takes 16 KiB, and a debug build would set
+    /// room aside for it in every caller's frame at each place that awaits it.
+    pub(super) fn observe_locked<'a>(
+        &'a self,
+        session_ref: &'a str,
+        guard: &'a mut Option<super::session_lock::SessionGuard>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(self.observe_locked_inner(session_ref, guard, false))
     }
 
     /// The accepted hand-over task already holds the send gate, including for ordered
     /// sends whose delivery the observation chooses.
-    pub(super) async fn observe_locked_at_send(
-        &self,
-        session_ref: &str,
-        guard: &mut Option<super::session_lock::SessionGuard>,
-    ) {
-        self.observe_locked_inner(session_ref, guard, true).await;
+    pub(super) fn observe_locked_at_send<'a>(
+        &'a self,
+        session_ref: &'a str,
+        guard: &'a mut Option<super::session_lock::SessionGuard>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(self.observe_locked_inner(session_ref, guard, true))
     }
 
     async fn observe_locked_inner(

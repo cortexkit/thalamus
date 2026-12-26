@@ -4,6 +4,7 @@ use super::pi_attach::{Model, OpenRequest, PiAttachment};
 use super::record_patch::RecordPatch;
 use super::*;
 use std::collections::BTreeSet;
+use std::{future::Future, pin::Pin};
 
 const IDLE_MS: u64 = 60_000;
 const RUN_IDLE_MS: u64 = 300_000;
@@ -715,7 +716,16 @@ impl Runner {
         Ok(Some(session))
     }
 
-    pub(super) async fn awaken_guarded(
+    /// Boxed in a frame of its own, like [`Runner::observe_locked`].
+    pub(super) fn awaken_guarded<'a>(
+        &'a self,
+        reference: &'a str,
+        guard: &'a mut Option<super::session_lock::SessionGuard>,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<SessionRecord>, Refusal>> + Send + 'a>> {
+        Box::pin(self.awaken_locked(reference, guard))
+    }
+
+    async fn awaken_locked(
         &self,
         reference: &str,
         guard: &mut Option<super::session_lock::SessionGuard>,

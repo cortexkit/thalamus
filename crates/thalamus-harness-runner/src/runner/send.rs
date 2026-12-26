@@ -1006,10 +1006,7 @@ impl Runner {
             && !super::recovery_reads::local_only()
             && params.get("template").is_none_or(Value::is_null)
         {
-            if let Some(reply) = self
-                .replay_recorded_send(binding, &params, catch_up)
-                .await?
-            {
+            if let Some(reply) = self.replay_boxed(binding, &params, catch_up).await? {
                 return Ok(reply);
             }
         }
@@ -1488,6 +1485,16 @@ impl Runner {
         }
     }
 
+    /// [`Self::replay_recorded_send`], boxed for the same reason as [`Self::admit_boxed`].
+    fn replay_boxed<'a>(
+        &'a self,
+        binding: &'a Binding,
+        params: &'a Value,
+        catch_up: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Value>, Refusal>> + Send + 'a>> {
+        Box::pin(self.replay_recorded_send(binding, params, catch_up))
+    }
+
     /// An accepted prompt can be waiting in the hand-over task while that task owns
     /// the send gate. Repeating its key reads the receipt, never queues another hand-over.
     /// A replay can also report acceptance while the original call checks routing:
@@ -1592,7 +1599,16 @@ impl Runner {
         Ok(Some(self.recorded_reply(&session_ref, &existing.send_id)?))
     }
 
-    async fn catch_up_send(
+    /// [`Self::catch_up_now`], boxed for the same reason as [`Self::admit_boxed`].
+    fn catch_up_send<'a>(
+        &'a self,
+        session_ref: &'a str,
+        guard: &'a mut Option<super::session_lock::SessionGuard>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), Refusal>> + Send + 'a>> {
+        Box::pin(self.catch_up_now(session_ref, guard))
+    }
+
+    async fn catch_up_now(
         &self,
         session_ref: &str,
         guard: &mut Option<super::session_lock::SessionGuard>,
