@@ -42,6 +42,14 @@ pub struct ListState {
     observed: Option<Watermark>,
     damaged: AtomicBool,
     current: Option<CachedEnvelope>,
+    /// The last list that was refused only for its time, for the refusal of an install while
+    /// none is held.
+    untimely: Option<Document>,
+    /// The files weren't read at the start, because the high-water record couldn't be.
+    unread: bool,
+    /// Lets a read of the high-water record fail as a faulty disk does.
+    #[cfg(test)]
+    pub(super) unreadable: AtomicBool,
 }
 
 #[derive(Clone, Copy)]
@@ -74,25 +82,50 @@ impl ListState {
             observed: None,
             damaged: AtomicBool::new(false),
             current: None,
+            untimely: None,
+            unread: true,
+            #[cfg(test)]
+            unreadable: AtomicBool::new(false),
         };
-        match state.read_high_water() {
-            Ok(floor) => state.observed = floor,
+        state.read_files(trust, now);
+        if let Some(bytes) = bundled_test_envelope.filter(|_| !state.unread) {
+            let _ = state.consider(bytes, trust, now, Source::Bundle);
+        }
+        state
+    }
+
+    /// As after a start at which the high-water record couldn't be read.
+    #[cfg(test)]
+    pub(super) fn forget_as_unread(&mut self) {
+        self.observed = None;
+        self.current = None;
+        self.unread = true;
+    }
+
+    /// Whether [`Self::read_files`] is still to be done.
+    pub(super) fn unread(&self) -> bool {
+        self.unread
+    }
+
+    /// Read the high-water record, and then the list that was accepted last. Until the record
+    /// has been read, no list is used, and the next refresh calls this again.
+    pub(super) fn read_files(&mut self, trust: Option<&Trust>, now: Timestamp) {
+        match self.read_high_water() {
+            Ok(floor) => self.observed = floor,
             Err(error) => {
                 warn("startup", &error);
-                return state;
+                self.unread = matches!(error, ListError::Storage(_));
+                return;
             }
         }
-        match read_file(data_dir, CACHE_FILE, MAX_ENVELOPE_BYTES) {
+        self.unread = false;
+        match read_file(&self.data_dir, CACHE_FILE, MAX_ENVELOPE_BYTES) {
             Ok(Some(bytes)) => {
-                let _ = state.consider(&bytes, trust, now, Source::Cache);
+                let _ = self.consider(&bytes, trust, now, Source::Cache);
             }
             Ok(None) => (),
             Err(error) => warn(Source::Cache.name(), &error),
         }
-        if let Some(bytes) = bundled_test_envelope {
-            let _ = state.consider(bytes, trust, now, Source::Bundle);
-        }
-        state
     }
 
     pub fn accept(
@@ -111,27 +144,34 @@ impl ListState {
     }
 
     /// Recheck the list without network or writes; this also handles a 304 response.
-    pub fn revalidate(
-        &self,
-        trust: Option<&Trust>,
-        now: Timestamp,
-    ) -> Result<Option<u64>, ListError> {
-        Ok(self.current(trust, now)?.map(Document::seq))
+    pub fn revalidate(&self, trust: Option<&Trust>) -> Result<Option<u64>, ListError> {
+        Ok(self.current(trust)?.map(Document::seq))
     }
 
-    pub fn label(
-        &self,
-        harness: Harness,
-        version: &str,
-        trust: Option<&Trust>,
-        now: Timestamp,
-    ) -> Label<'_> {
-        self.current(trust, now)
+    pub fn label(&self, harness: Harness, version: &str, trust: Option<&Trust>) -> Label<'_> {
+        self.current(trust)
             .ok()
             .flatten()
-            .map_or(Label::NotVerifiedYet, |doc| {
-                doc.label(harness, version, now)
-            })
+            .map_or(Label::NotVerifiedYet, |doc| doc.label(harness, version))
+    }
+
+    /// The list that something may be installed from now, or why there is none.
+    pub fn offers(
+        &self,
+        trust: Option<&Trust>,
+        now: Timestamp,
+    ) -> Result<&Document, DefaultRefusal> {
+        let list = self.current(trust).map_err(|why| match why {
+            ListError::Damaged(_) => DefaultRefusal::ListDamaged,
+            _ => DefaultRefusal::NoList,
+        })?;
+        let Some(list) = list else {
+            let untimely = self.untimely.as_ref();
+            return Err(untimely
+                .and_then(|list| list.refused_for_its_time(now))
+                .unwrap_or(DefaultRefusal::NoList));
+        };
+        list.check_offers(now).map(|()| list)
     }
 
     pub fn eligible_default(
@@ -141,12 +181,7 @@ impl ListState {
         trust: Option<&Trust>,
         now: Timestamp,
     ) -> Result<EligibleDefault<'_>, DefaultRefusal> {
-        self.current(trust, now)
-            .map_err(|why| match why {
-                ListError::Damaged(_) => DefaultRefusal::ListDamaged,
-                _ => DefaultRefusal::NoList,
-            })?
-            .ok_or(DefaultRefusal::NoList)?
+        self.offers(trust, now)?
             .eligible_default(harness, platform, now)
     }
 
@@ -157,13 +192,7 @@ impl ListState {
         trust: Option<&Trust>,
         now: Timestamp,
     ) -> Result<ListedSignIns<'_>, DefaultRefusal> {
-        self.current(trust, now)
-            .map_err(|why| match why {
-                ListError::Damaged(_) => DefaultRefusal::ListDamaged,
-                _ => DefaultRefusal::NoList,
-            })?
-            .ok_or(DefaultRefusal::NoList)?
-            .sign_ins_for(version, now)
+        self.offers(trust, now)?.sign_ins_for(version, now)
     }
 
     pub fn update_available(
@@ -174,26 +203,22 @@ impl ListState {
         trust: Option<&Trust>,
         now: Timestamp,
     ) -> Option<bool> {
-        self.current(trust, now)
+        self.current(trust)
             .ok()
             .flatten()?
             .update_available(harness, platform, probed, now)
     }
 
     /// Keep a validated document while doing async work without holding the list lock.
-    pub(crate) fn snapshot(&self, trust: Option<&Trust>, now: Timestamp) -> Option<Document> {
-        self.current(trust, now).ok().flatten().cloned()
+    pub(crate) fn snapshot(&self, trust: Option<&Trust>) -> Option<Document> {
+        self.current(trust).ok().flatten().cloned()
     }
 
-    fn current(
-        &self,
-        trust: Option<&Trust>,
-        now: Timestamp,
-    ) -> Result<Option<&Document>, ListError> {
+    fn current(&self, trust: Option<&Trust>) -> Result<Option<&Document>, ListError> {
         let Some(list) = self.held()? else {
             return Ok(None);
         };
-        list.revalidate(trust, now)
+        list.revalidate(trust)
             .map_err(ListError::Rejected)
             .inspect_err(|error| warn("list use", error))?;
         Ok(Some(&list.document))
@@ -221,17 +246,31 @@ impl ListState {
                 "a previous read found an invalid record".into(),
             ));
         }
-        let result = Watermark::read(&self.data_dir)
-            .map_err(|error| error.to_string())
-            .and_then(|floor| {
-                if let Some(previous) = self.observed {
-                    floor
-                        .ok_or("the previously accepted record is missing")
-                        .map_err(String::from)
-                        .and_then(|observed| previous.allows(observed))?;
-                }
-                Ok(floor)
-            });
+        let read = Watermark::read(&self.data_dir);
+        #[cfg(test)]
+        let read = match self.unreadable.load(Ordering::Relaxed) {
+            // On Unix, the error of a disk that fails while it is read.
+            true => Err(std::io::Error::from_raw_os_error(5)),
+            false => read,
+        };
+        let result = match read {
+            // The system couldn't read it now, which says nothing about what it holds.
+            Err(error) if error.raw_os_error().is_some() => {
+                return Err(ListError::Storage(format!(
+                    "cannot read list high-water: {error}"
+                )));
+            }
+            read => read.map_err(|error| error.to_string()),
+        };
+        let result = result.and_then(|floor| {
+            if let Some(previous) = self.observed {
+                floor
+                    .ok_or("the previously accepted record is missing")
+                    .map_err(String::from)
+                    .and_then(|observed| previous.allows(observed))?;
+            }
+            Ok(floor)
+        });
         result.map_err(|why| {
             self.damaged.store(true, Ordering::Relaxed);
             ListError::Damaged(why)
@@ -257,10 +296,19 @@ impl ListState {
         source: Source,
     ) -> Result<u64, ListError> {
         let floor = self.read_high_water()?;
-        let verified = VerifiedEnvelope::read(bytes, trust, now).map_err(ListError::Rejected)?;
+        let verified = VerifiedEnvelope::read(bytes, trust).map_err(ListError::Rejected)?;
         let next = verified.watermark();
         if let Some(floor) = floor {
             floor.allows(next).map_err(ListError::Rejected)?;
+        }
+        // The list that was accepted last stays accepted after its end. Any other one has to be
+        // current: whoever stands between this computer and the server could hand out an old
+        // one, and with it a version that was found to be broken since.
+        if floor != Some(next) {
+            if let Err(why) = verified.document.check_current(now) {
+                self.untimely = Some(verified.document);
+                return Err(ListError::Rejected(why));
+            }
         }
         if floor != Some(next) {
             // Advance the durable floor before publishing anything. Losing power between the
@@ -270,6 +318,7 @@ impl ListState {
             })?;
         }
         self.observed = Some(next);
+        self.untimely = None;
         if !matches!(source, Source::Cache) {
             replace_file(&self.data_dir, CACHE_FILE, bytes)
                 .map_err(|why| ListError::Storage(format!("cannot persist list cache: {why}")))?;

@@ -15,7 +15,7 @@ import type { MediaLimits } from "./media.ts";
 import { capPayload } from "./output-cap.ts";
 import { temperaturePayload } from "./temperature.ts";
 import { copyCachePolicy, installRouting, validCachePolicy, validOutputCap, validTurnNotes } from "./routing.ts";
-import { clearChosenTier, tierPayload } from "./service-tier.ts";
+import { clearChosenTier, fastHeaders, tierPayload } from "./service-tier.ts";
 import { createStep, loadPiHelpers, renderRestored } from "./step.ts";
 import type { Clean, PiHelpers } from "./step.ts";
 import { createTrustCheck } from "./catalog-trust.ts";
@@ -111,6 +111,8 @@ export function registerManagedHead(pi: ExtensionAPI, {
   const exactCaps = new Set<string>();
   // Each session's run temperature, from the same answers. Most runs have none.
   const temperatures = new Map<string, number>();
+  // The sessions whose run asked for Fast on an Anthropic API key, from the same answers.
+  const fastClaude = new Set<string>();
   const keepLimits = (id: string, limits: unknown) => {
     const cap = validOutputCap(limits);
     if (cap === null) outputCaps.delete(id);
@@ -120,6 +122,8 @@ export function registerManagedHead(pi: ExtensionAPI, {
     const temperature = (limits as { temperature?: unknown } | null | undefined)?.temperature;
     if (typeof temperature === "number" && Number.isFinite(temperature)) temperatures.set(id, temperature);
     else temperatures.delete(id);
+    if ((limits as { service_tier?: unknown } | null | undefined)?.service_tier === "fast") fastClaude.add(id);
+    else fastClaude.delete(id);
   };
   // Each session's media limits (head/media.ts), from the module's answer at the run's
   // start and to each request it answered in full. An answer naming none clears them.
@@ -231,6 +235,10 @@ export function registerManagedHead(pi: ExtensionAPI, {
     const warmed = temperature === undefined ? undefined : temperaturePayload(capped ?? event.payload, temperature);
     const changed = warmed ?? capped;
     return tierPayload(id, ctx.model, changed ?? event.payload) ?? changed;
+  });
+  pi.on("before_provider_headers", (event, ctx) => {
+    const id = ctx?.sessionManager?.getSessionId?.();
+    if (id && managed.session(id) && fastClaude.has(id)) fastHeaders(ctx.model, event.headers);
   });
 
   const untrusted = createTrustCheck({ env: headOptions?.env ?? process.env });
@@ -426,6 +434,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
     clearChosenTier(id);
     outputCaps.delete(id);
     temperatures.delete(id);
+    fastClaude.delete(id);
     exactCaps.delete(id);
     mediaLimits.delete(id);
     asks.forget(id);

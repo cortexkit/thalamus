@@ -1,0 +1,13 @@
+{
+  "result": {
+    "can_install": true,
+    "download_bytes": 16000000,
+    "harness": "pi",
+    "label": "verified",
+    "path": "/fixture/npm/bin/pi",
+    "sign_ins": [],
+    "source": "person",
+    "state": "not_installed",
+    "version": "1.11.0"
+  }
+}

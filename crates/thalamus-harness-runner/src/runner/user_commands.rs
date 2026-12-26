@@ -116,8 +116,25 @@ impl Invocation {
         }
         self.finish(reply, now);
     }
-    fn cutoff(&mut self, now: u64) {
-        self.uncertain("No result arrived within one hour. The command may have run; the job may still be running.",now);
+    /// The store came back from the backup with this command open. The computer that the
+    /// backup is from may have forwarded it since, also one that this copy says wasn't, so
+    /// nobody can tell whether it ran.
+    pub(super) fn came_from_backup(&mut self, now: u64) {
+        let reply = UserCommandReply::new(
+            OUTCOME_UNKNOWN,
+            "This command was still open when the backup was made. It may have run, and it will not be sent again.",
+        );
+        self.first.get_or_insert_with(|| reply.clone());
+        self.finish(reply, now);
+    }
+    /// End the wait for a result. `looked` says whether the results could be read.
+    fn cutoff(&mut self, looked: bool, now: u64) {
+        let message = if looked {
+            "No result arrived within one hour. The command may have run; the job may still be running."
+        } else {
+            "The command ran for longer than one hour, and its result can't be read. It may have finished; the job may still be running."
+        };
+        self.uncertain(message, now);
     }
     fn active(&self) -> bool {
         self.first.is_some() && self.terminal_ms.is_none()
@@ -278,16 +295,6 @@ impl Runner {
                     .write(session_ref, |tx| tx.put_user_command(&record))?;
                 continue;
             }
-            // Runner CONTRACT §9.10: stop pulling after an
-            // hour and say no result arrived. It does not establish failure.
-            if now.saturating_sub(record.started_ms) >= HOUR_MS {
-                record.cutoff(now);
-                self.store
-                    .write(session_ref, |tx| tx.put_user_command(&record))?;
-                self.command_tasks
-                    .forget_call(session_ref, &record.call_key);
-                continue;
-            }
             if now < self.command_tasks.started_ms.saturating_add(PULL_MS) {
                 continue;
             }
@@ -385,6 +392,7 @@ impl Runner {
     }
 
     async fn pull_user_command(&self, session_ref: &str, key: &str) -> Result<bool, Refusal> {
+        let began = self.now();
         let (record, route) = {
             let _guard = self.lock(session_ref).await;
             let Some(session) = self.session(session_ref)? else {
@@ -402,19 +410,13 @@ impl Runner {
             if !record.active() {
                 return Ok(false);
             }
-            if self.now().saturating_sub(record.started_ms) >= HOUR_MS {
-                let mut record = record;
-                record.cutoff(self.now());
-                self.store
-                    .write(session_ref, |tx| tx.put_user_command(&record))?;
-                return Ok(false);
-            }
             (record, CommandRoute::from(&session))
         };
         // The provider's feed holds every session's late results. The module's one poller
         // for the provider reads it and stores each entry; the pull asks it for a read
         // that starts now, waits for that read (at most one pull interval), and then
         // takes the command's own entries.
+        let mut looked = true;
         if let (Some(plans), Some(scope)) = (self.plans.clone(), route.scope.clone()) {
             let source = crate::native_tools::RouteSource::opening(
                 plans,
@@ -423,7 +425,7 @@ impl Runner {
                 Some(&route.bind),
                 scope,
             );
-            crate::native_tools::read_late_once(
+            looked = crate::native_tools::read_late_once(
                 &self.ledger,
                 &record.provider,
                 Arc::new(source),
@@ -431,12 +433,17 @@ impl Runner {
             )
             .await;
         }
-        let stored: Vec<Value> = self
+        let stored = self
             .ledger
             .lock()
-            .ok()
-            .and_then(|ledger| ledger.late_entries(&record.provider, &record.call_key).ok())
-            .unwrap_or_default()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .late_entries(&record.provider, &record.call_key)
+            .unwrap_or_else(|error| {
+                tracing::warn!(target: "runner", %error, "a command's stored results can't be read");
+                looked = false;
+                Vec::new()
+            });
+        let stored: Vec<Value> = stored
             .iter()
             .filter_map(|entry| serde_json::from_str(entry).ok())
             .collect();
@@ -458,10 +465,16 @@ impl Runner {
             return Ok(false);
         }
         let before = latest.clone();
-        if received.saturating_sub(latest.started_ms) >= HOUR_MS {
-            latest.cutoff(received);
-        } else {
-            latest.apply_late(&stored, received);
+        latest.apply_late(&stored, received);
+        // Runner CONTRACT §9.10: stop pulling after an hour and say no result arrived. It does
+        // not establish failure. The hour can pass in a sleep, with the result in the feed since
+        // before it, so a pull that began after the hour comes first. One that couldn't read
+        // the feed doesn't count, up to a limit: the provider may just be coming back.
+        if latest.active()
+            && began.saturating_sub(latest.started_ms) >= HOUR_MS
+            && (looked || self.command_tasks.missed(session_ref, key))
+        {
+            latest.cutoff(looked, received);
         }
         if latest != before {
             self.store

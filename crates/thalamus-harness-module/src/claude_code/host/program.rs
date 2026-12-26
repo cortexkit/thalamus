@@ -5,6 +5,7 @@ use super::*;
 use crate::harness_discovery::DiscoverableHarness;
 use crate::harness_programs::{earlier_gone, NotStarted, Program, Programs};
 use crate::runner::program_refusal::{NoProgram, ProgramCheck};
+use crate::runner::serves::{Absent, NoList};
 use crate::runtime_trees::RuntimeTree;
 
 const CLAUDE: DiscoverableHarness = DiscoverableHarness::ClaudeCode;
@@ -65,7 +66,7 @@ impl ClaudeCodeHost {
                     let reason = missing.refusal(super::super::HARNESS).message;
                     LaunchPrerequisite::Program(missing.code()).start_error(reason)
                 }
-                NotStarted::Unanswered(why) => StartError::Failed(why),
+                NotStarted::Unanswered(why) => StartError::Failed(why.reason),
             }),
         }
     }
@@ -117,32 +118,36 @@ impl ClaudeCodeHost {
         ))
     }
 
-    /// The models left out of what this host serves, or `None` while nothing can run. A
+    /// The models left out of what this host serves, or what to say while nothing can run. A
     /// configured program is served whatever its state, as its operator set it up.
-    pub(crate) async fn unserved_models(&self) -> Option<Vec<String>> {
+    pub(crate) async fn unserved_models(&self) -> Result<Vec<String>, NoList> {
         match &self.source {
-            Source::Configured(_) => Some(self.excluded_models().await),
+            Source::Configured(_) => Ok(self.excluded_models().await),
             Source::Installed(programs) => {
-                let version = programs.available(CLAUDE).await.ok()?;
-                Some(excluded_by(&version))
+                let found = match programs.available(CLAUDE).await {
+                    Err(why @ NoProgram::NoAnswer(_)) => programs.last(CLAUDE).unwrap_or(Err(why)),
+                    found => found,
+                };
+                let version = found.map_err(|why| NoList::from(&why))?;
+                // Every start would be refused, so routing shouldn't choose Claude Code.
+                self.check_managed_settings()
+                    .map_err(|_| NoList::Absent(Absent::NotAllowed))?;
+                Ok(excluded_by(&version))
             }
         }
     }
 
     /// The version of the program that would run, for checking a moved chat's journal.
-    pub(crate) async fn move_version(&self) -> Result<String, String> {
-        self.check_managed_settings()?;
+    pub(crate) async fn move_version(&self) -> Result<String, NoProgram> {
+        self.check_managed_settings().map_err(NoProgram::Broken)?;
         if let Some(problem) = self.plugin_problem() {
-            return Err(problem);
+            return Err(NoProgram::Broken(problem));
         }
         match &self.source {
             Source::Configured(config) => {
                 process::move_version(&config.executable, &self.folder.join("version-check")).await
             }
-            Source::Installed(programs) => programs
-                .available(CLAUDE)
-                .await
-                .map_err(|missing| missing.refusal(super::super::HARNESS).message),
+            Source::Installed(programs) => programs.available(CLAUDE).await,
         }
     }
 

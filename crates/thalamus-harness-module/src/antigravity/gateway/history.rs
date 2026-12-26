@@ -935,10 +935,15 @@ pub fn run_error() -> cortexkit_role_llm_runner::run::RunError {
 /// How long a planner request waits for its newest steps to be stored.
 const NEWEST_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How many sessions' pairings are kept, those that asked last. Another session's next request
+/// is paired from the journal again.
+const PAIRED_SESSIONS: usize = 64;
+
 /// What a session's previous planner request was paired with: its digest, each item's
 /// steps, the steps passed over, and the newest step paired. A request that starts with
 /// that request's items pairs only the items after them.
 struct Paired {
+    kept_at: std::time::Instant,
     digest: [u8; 32],
     cut: Option<i64>,
     known: Vec<Known>,
@@ -952,6 +957,8 @@ pub struct HistoryRender {
     paired: std::sync::Mutex<HashMap<String, Paired>>,
     /// The plan tools each session's newest planner request lacked, when it lacked any.
     missing: std::sync::Mutex<HashMap<String, Vec<String>>>,
+    /// The agent's tools that were taken out of a request, each told once.
+    unknown: std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl HistoryRender {
@@ -960,6 +967,7 @@ impl HistoryRender {
             compaction,
             paired: std::sync::Mutex::default(),
             missing: std::sync::Mutex::default(),
+            unknown: std::sync::Mutex::default(),
         }
     }
 
@@ -1033,19 +1041,24 @@ impl HistoryRender {
             .unwrap_or(after);
         if !items.is_empty() {
             let digest = tail::digest(items);
-            self.paired
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(
-                    session.session_ref.clone(),
-                    Paired {
-                        digest,
-                        cut,
-                        known: known.clone(),
-                        unsent: unsent.clone(),
-                        after,
-                    },
-                );
+            let mut paired = self.paired.lock().unwrap_or_else(|p| p.into_inner());
+            if paired.len() >= PAIRED_SESSIONS {
+                let oldest = paired.iter().min_by_key(|(_, kept)| kept.kept_at);
+                if let Some(oldest) = oldest.map(|(session, _)| session.clone()) {
+                    paired.remove(&oldest);
+                }
+            }
+            paired.insert(
+                session.session_ref.clone(),
+                Paired {
+                    kept_at: std::time::Instant::now(),
+                    digest,
+                    cut,
+                    known: known.clone(),
+                    unsent: unsent.clone(),
+                    after,
+                },
+            );
         }
         Ok((known, unsent))
     }
@@ -1244,8 +1257,18 @@ impl super::Render for HistoryRender {
             self.describe_tools(&mut request.body, class, session).await;
             let only = self.compaction.only_tools(session).await;
             let only = only.map_err(|why| super::generate::record_unread(session, &why))?;
-            if let Some(names) = only {
-                super::run_limits::keep_only_tools(&mut request.body, &names);
+            match only {
+                Some(names) => super::run_limits::keep_only_tools(&mut request.body, &names),
+                None => {
+                    let mut told = self.unknown.lock().unwrap_or_else(|p| p.into_inner());
+                    for tool in super::run_limits::drop_unknown_tools(&mut request.body) {
+                        if !told.contains(&tool) {
+                            tracing::warn!(target: "antigravity", session = %session.session_ref, %tool,
+                                "Antigravity offers a tool of its own that this version doesn't know; the model doesn't get it");
+                            told.insert(tool);
+                        }
+                    }
+                }
             }
         }
         if class != super::RequestClass::Planner {

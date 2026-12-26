@@ -413,16 +413,32 @@ export function createHeadConnector({
     // turn for another outage bound; past that bound it still makes one attempt.
     const report = path === "/pi/step/refused" || path === "/pi/step/rendered";
     const requestDeadline = () => (report ? outage!.since : failedAt!) + outageMs;
+    let tried = false;
     for (let pause = retryMs; ; pause = Math.min(pause * 2, RETRY_MAX_MS)) {
       if (closed) throw failure("closed");
       // After an attach or an outage, the session's report queue reaches the module
       // before any other request, a request sent again included.
-      if (queue && needsDrain && path !== "/pi/outbox" && path !== "/pi/open") await before(drain().catch(() => {}), budget);
+      if (queue && needsDrain && path !== "/pi/outbox" && path !== "/pi/open") {
+        const began = now();
+        let unsent = false;
+        const sent = drain().catch(() => { unsent = true; });
+        const until = failedAt === undefined ? Infinity : failedAt + outageMs;
+        // The queue waits out an outage of its own, which can have begun later than this
+        // request's. Past this request's bound it goes on without the queue.
+        if (until < (budget ?? Infinity)) await within(sent, until);
+        else await before(sent, budget);
+        // A queue that couldn't be sent has already waited for the module, for this request
+        // as well.
+        if (unsent) failedAt ??= began;
+      }
       const since = report ? outage?.since : failedAt;
       const left = Math.min(since === undefined ? Infinity : requestDeadline() - now(), budget === undefined ? Infinity : budget - now());
       if (budget !== undefined && left <= 0) throw failure("deadline");
+      // A request that was sent before looks only once more past the bound, briefly.
+      const wait = Math.min(deadline, left > 0 ? left : tried ? RETRY_MAX_MS : deadline);
+      tried = true;
       try {
-        return await post(credentials!, request, { fetchImpl, deadlineMs: left > 0 ? Math.min(deadline, left) : deadline, answered, headers, observe }, path);
+        return await post(credentials!, request, { fetchImpl, deadlineMs: wait, answered, headers, observe }, path);
       } catch (error) {
         if (!isOutage(error)) throw error;
         failedAt ??= now();
@@ -438,25 +454,26 @@ export function createHeadConnector({
       }
     }
   }
-  // Waits for `pending` (which must not reject), but with `budget` no longer than that:
-  // a request bounded by its caller's deadline doesn't wait out an open or a queue send
-  // that the outage holds. The bound is a real timer, so a send that is quick to answer
-  // is never cut short by a test's stand-in clock.
-  async function before(pending: Promise<unknown>, budget: number | undefined): Promise<void> {
-    if (budget === undefined) {
-      await pending;
-      return;
-    }
-    const left = budget - now();
-    if (left <= 0) throw failure("deadline");
+  // Whether `pending` (which must not reject) ended before `until`, a time on this
+  // connector's clock. The bound is a real timer, so a send that is quick to answer is never
+  // cut short by a test's stand-in clock.
+  async function within(pending: Promise<unknown>, until: number): Promise<boolean> {
+    const left = until - now();
+    if (left <= 0) return false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const done = await Promise.race([pending.then(() => true),
+      return await Promise.race([pending.then(() => true),
         new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), left); })]);
-      if (!done) throw failure("deadline");
     } finally {
       clearTimeout(timer);
     }
+  }
+  // Waits for `pending` (which must not reject), but with `budget` no longer than that:
+  // a request bounded by its caller's deadline doesn't wait out an open or a queue send
+  // that the outage holds.
+  async function before(pending: Promise<unknown>, budget: number | undefined): Promise<void> {
+    if (budget === undefined) await pending;
+    else if (!await within(pending, budget)) throw failure("deadline");
   }
   async function attach(): Promise<OpenState> {
     if (!link) throw failure("holder_link_unavailable");
@@ -523,21 +540,27 @@ export function createHeadConnector({
     }
     clearTimeout(drainRetry);
     drainRetry = undefined;
+    // Sends the queue again later, also if Pi is idle until then.
+    const later = () => {
+      if (closed || drainRetry) return;
+      drainRetry = setTimeout(() => void drain().catch(() => {}), drainPause);
+      drainRetry.unref();
+      drainPause = Math.min(drainPause * 2, RETRY_MAX_MS);
+    };
     draining = (async () => {
+      // `draining` holds this promise before the queue is read, so that a failed read clears it.
+      await undefined;
       try {
         const entries = queue!.entries();
         const reply = await send("/pi/outbox", prepare({ session_id: session, entries }), deadlineMs);
         queue!.settle(entries, reply?.acks);
         needsDrain = false;
-        if (!closed && Array.isArray(reply?.acks) && reply.acks.some((ack: { refused?: string } | null) => ack?.refused === "shim_unavailable")) {
-          // A transport answer doesn't mean the module could persist the report.
-          // Retry even if Pi is idle, without spinning on a failing store.
-          drainRetry = setTimeout(() => void drain().catch(() => {}), drainPause);
-          drainRetry.unref();
-          drainPause = Math.min(drainPause * 2, RETRY_MAX_MS);
-        } else {
-          drainPause = retryMs;
-        }
+        // A transport answer doesn't mean the module could persist the report.
+        if (Array.isArray(reply?.acks) && reply.acks.some((ack: { refused?: string } | null) => ack?.refused === "shim_unavailable")) later();
+        else drainPause = retryMs;
+      } catch (error) {
+        later();
+        throw error;
       } finally {
         draining = undefined;
         if (drainAgain) {
@@ -559,7 +582,12 @@ export function createHeadConnector({
     else if (stepAnswered) key = { run_id: run.id, step: run.steps, attempt: 0 };
     else key = { run_id: "", step: made, attempt: 0 };
     if (kind === "refused") {
-      key.attempt = queue!.refusals(key);
+      try {
+        key.attempt = queue!.refusals(key);
+      } catch {
+        // How many there are can't be read now. The time keeps this one's key its own.
+        key.attempt = made;
+      }
     }
     queue!.add({ ...JSON.parse(encode(payload)), kind, key, store_epoch: storeEpoch, made_at_ms: made });
     if (!drainRetry) void drain().catch(() => {});
