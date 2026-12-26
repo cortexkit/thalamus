@@ -195,7 +195,7 @@ pub fn notice_with_switches(
             return None;
         }
     };
-    let runner = crate::runner_module(&session.harness);
+    let runner = crate::MODULE_ID;
     let session_ref =
         cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
             runner,

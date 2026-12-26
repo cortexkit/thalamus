@@ -257,7 +257,7 @@ impl DeclaredPart {
     }
 }
 
-type MoveCuts = BTreeMap<String, (String, u64)>;
+pub(crate) type MoveCuts = BTreeMap<String, (String, u64)>;
 
 pub(crate) type BillingSnapshot = (
     Vec<(String, SessionRecord)>,
@@ -265,6 +265,8 @@ pub(crate) type BillingSnapshot = (
     Vec<super::store::scenario_copies::Copy>,
     MoveCuts,
     MoveCuts,
+    // The chats that a move once brought and whose data are missing here now.
+    std::collections::BTreeSet<String>,
 );
 
 impl Billing {
@@ -374,7 +376,7 @@ impl Billing {
         clock: &dyn Fn() -> u64,
     ) -> Result<Option<u64>, Error> {
         let _publication = self.publication.lock().unwrap_or_else(|p| p.into_inner());
-        let (sessions, forks, copies, received, pending_returns) = read()?;
+        let (sessions, forks, copies, received, pending_returns, awaited) = read()?;
         #[cfg(any(test, feature = "test-seams"))]
         if let Some(hook) = self.after_read.lock().unwrap().take() {
             hook();
@@ -428,6 +430,11 @@ impl Billing {
                     continue;
                 };
                 let previous = previous_shared.get(&(path, reference.as_str()));
+                // The limit of what was counted where the chat came from is a sequence number,
+                // and the server gives its messages new ones when they come back.
+                if previous.is_none() && awaited.contains(reference) {
+                    continue;
+                }
                 // OpenCode's own id: the live handle's, else the one published before
                 // (a host being relaunched has no handle until it is back).
                 let Some(native) = session

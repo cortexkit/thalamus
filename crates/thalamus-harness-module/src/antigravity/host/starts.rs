@@ -39,7 +39,7 @@ impl Starts {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(super) mod tests {
     use super::super::*;
 
     /// One chat's start hangs, here while it reads the program from a pipe that nothing is
@@ -97,7 +97,7 @@ mod tests {
     }
 
     /// A chat this host holds without a running agent.
-    fn open_chat(root: &Path) -> Arc<Session> {
+    pub(in crate::antigravity::host) fn open_chat(root: &Path) -> Arc<Session> {
         let native = Uuid::new_v4();
         let folder = root.join(native.to_string());
         let decoder = Arc::new(descriptor::synthetic_decoder());

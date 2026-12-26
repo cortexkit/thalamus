@@ -676,13 +676,18 @@ fn hand_over_withdrawn(
         // `not_forwarded` handling), applied here so that no later send can be handed over
         // ahead of it. It goes again once; a second time it reads `not_delivered`.
         Some(index) if runs[index].state == "pending" => {
-            if send.redelivered {
+            let stopped = super::events::stopped_before_start(send, runs);
+            if send.redelivered || stopped {
                 let mut events = Vec::new();
                 let mut changed = BTreeSet::new();
                 super::events::not_delivered(
                     send,
                     runs,
-                    cortexkit_role_llm_runner::send::REASON_HANDOVER_FAILED,
+                    if stopped {
+                        cortexkit_role_llm_runner::send::REASON_WITHDRAWN
+                    } else {
+                        cortexkit_role_llm_runner::send::REASON_HANDOVER_FAILED
+                    },
                     Some(thalamus_harness::ledger::not_forwarded_causes::NOT_FORWARDED),
                     now,
                     &mut events,
@@ -695,8 +700,8 @@ fn hand_over_withdrawn(
                     tx.event(event);
                 }
                 tx.put_send(&send.send_id, send)?;
-                tracing::warn!(target: "runner", session_ref, send = %send.send_id,
-                    "a prompt handed over again was withdrawn from an ended host too; it reads not_delivered");
+                tracing::warn!(target: "runner", session_ref, send = %send.send_id, stopped,
+                    "a prompt withdrawn from an ended host isn't handed over again; it reads not_delivered");
                 return Ok(());
             }
             let earlier = super::send::hand_over_again(send, text);
@@ -735,6 +740,7 @@ fn hand_over_withdrawn(
                     agent_id: send.agent_id.clone(),
                     budget_hold: None,
                     spend_checks: None,
+                    refuses_limit: send.refuses_limit,
                     state: "pending".into(),
                     reason: None,
                     error: None,
