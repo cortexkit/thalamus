@@ -43,8 +43,12 @@ fn a_store_that_does_not_open_is_named_by_its_cause() {
     );
     for full in [
         StoreError::StorageFull("database or disk is full".into()),
-        #[cfg(unix)]
-        StoreError::Io(io::Error::from_raw_os_error(28)),
+        // The system's own number for a full disk.
+        StoreError::Io(io::Error::from_raw_os_error(if cfg!(windows) {
+            112
+        } else {
+            28
+        })),
     ] {
         assert_eq!(person_reads(not_opened(full)), DISK_FULL);
     }
@@ -82,6 +86,7 @@ fn a_settings_problem_names_the_setting_first_and_never_a_value() {
     assert!(settings_sentence(&refused(None).into()).contains("(value_invalid): x"));
     for reason in ["r".repeat(300), "settings at \"/pi/env\": no".into()] {
         assert!(relayed(&approved_sentence(&reason)));
+        assert!(relayed(&partly_approved_sentence(&reason)));
     }
 }
 
@@ -115,4 +120,56 @@ async fn a_wait_ends_early_for_a_changed_file_or_a_drain() {
         accepting: false,
     });
     assert!(!hold.wait(every).await);
+}
+
+/// The power went while a restore exchanged the store's files. A start that made an empty store
+/// in the gap would show no chats, and the restore would refuse to go on over it.
+#[test]
+fn a_restore_that_was_cut_off_holds_the_start_and_makes_no_store() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("store.db");
+    let undo = folder.path().join("restore-undo/2026-12-26T10-00-00Z");
+    std::fs::create_dir_all(&undo).unwrap();
+    std::fs::write(undo.join("PLACING"), "{}").unwrap();
+    let ack = crate::tests::ack(&path);
+    let error = crate::wire::open_ledger(&ack)
+        .err()
+        .expect("the start is held");
+    assert_eq!(person_reads(error), RESTORE_CUT_OFF);
+    assert!(!path.exists());
+
+    // The restore has settled it.
+    std::fs::rename(undo.join("PLACING"), undo.join("PLACED")).unwrap();
+    crate::wire::open_ledger(&ack).unwrap();
+    assert!(path.exists());
+}
+
+#[test]
+fn unreadable_store_high_water_holds_the_start() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("store.db");
+    let ack = crate::tests::ack(&path);
+    let sidecar = thalamus_high_water::sidecar_path(&path);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(folder.path(), &sidecar).unwrap();
+    #[cfg(windows)]
+    std::fs::create_dir(&sidecar).unwrap();
+    let error = crate::wire::open_ledger(&ack)
+        .err()
+        .expect("the start is held");
+    let said = person_reads(error);
+    assert!(
+        said.starts_with("Third-Party Harnesses can't read store.high-water:"),
+        "{said}"
+    );
+    #[cfg(unix)]
+    {
+        assert_eq!(std::fs::read_link(&sidecar).unwrap(), folder.path());
+        std::fs::remove_file(&sidecar).unwrap();
+    }
+    #[cfg(windows)]
+    std::fs::remove_dir(&sidecar).unwrap();
+    std::fs::write(&sidecar, b"broken contents").unwrap();
+    crate::wire::open_ledger(&ack).unwrap();
+    assert_ne!(std::fs::read(&sidecar).unwrap(), b"broken contents");
 }
