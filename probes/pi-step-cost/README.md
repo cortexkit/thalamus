@@ -15,9 +15,9 @@ The Pi step cost itself is covered by two separate checks.
 The module's row counters are checked by a Rust test that compares a 1,000-entry
 session with a 20,000-entry one over twelve steps that append 1–3 messages, using a
 cut to keep 1,000 messages in the larger case. Every step must write exactly the
-appended rows, read at most four more rows than it appends, and read no host
-history; both sessions must read the same number of rows. It runs in an isolated
-child process so unrelated tests cannot contaminate the process-wide recorder:
+appended store rows and read at most four more store rows than it appends. Both
+sessions must read the same number of store rows. The test runs in an isolated
+child process so unrelated tests cannot affect its process-wide counters:
 
 ```sh
 cargo test --locked -p thalamus-harness-module --features test-support --lib \

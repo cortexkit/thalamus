@@ -1,0 +1,12 @@
+{
+  "result": {
+    "can_install": true,
+    "harness": "pi",
+    "label": "verified",
+    "path": "/fixture/npm/bin/pi",
+    "sign_ins": [],
+    "source": "person",
+    "state": "ready",
+    "version": "1.11.0"
+  }
+}

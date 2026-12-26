@@ -214,6 +214,8 @@ enum Reply {
         stays_open: bool,
     },
     Error(StatusCode, Value),
+    /// A refusal whose body breaks off.
+    Broken(StatusCode),
 }
 
 fn success() -> Reply {
@@ -289,6 +291,16 @@ impl Upstream {
                     .headers_mut()
                     .insert("retry-after", "0".parse().unwrap());
                 reply
+            }
+            Some(Reply::Broken(status)) => {
+                let frames = futures_util::stream::iter([
+                    Ok(Frame::data(Bytes::from_static(b"{\"error\":"))),
+                    Err("the connection broke".into()),
+                ]);
+                Response::builder()
+                    .status(status)
+                    .body(http_body_util::StreamBody::new(frames).boxed_unsync())
+                    .unwrap()
             }
             None => json_response(
                 StatusCode::INTERNAL_SERVER_ERROR,

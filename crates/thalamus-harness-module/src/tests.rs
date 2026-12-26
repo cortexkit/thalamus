@@ -163,6 +163,8 @@ pub(crate) fn started_schema(path: &Path) -> Vec<(String, String, String)> {
 /// versions and the rows migrations seed) a fresh store had when the file was written,
 /// as SQL that recreates them.
 pub(crate) const SCHEMA_BASELINE: &str = "test-vectors/store-schema-baseline.sql";
+/// The same, of the first public version: every table in it is on people's computers.
+const RELEASED_SCHEMA: &str = "test-vectors/store-schema-0.1.0.sql";
 
 /// A store never reruns a migration version it recorded, so an edit to a version that
 /// has already shipped reaches only stores created after it: every store created
@@ -242,11 +244,21 @@ async fn a_store_from_the_schema_baseline_starts_into_the_fresh_schema() {
         std::fs::write(&baseline, sql).unwrap();
         return;
     }
-    let old_path = root.join("old").join("store.db");
+    let released = Path::new(env!("CARGO_MANIFEST_DIR")).join(RELEASED_SCHEMA);
+    for baseline in [&baseline, &released] {
+        starts_into(&root, &fresh, baseline);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Require that a store recreated from `baseline` starts into the schema `fresh`.
+fn starts_into(root: &Path, fresh: &[(String, String, String)], baseline: &Path) {
+    let name = baseline.file_stem().unwrap();
+    let old_path = root.join(name).join("store.db");
     std::fs::create_dir_all(old_path.parent().unwrap()).unwrap();
     rusqlite::Connection::open(&old_path)
         .unwrap()
-        .execute_batch(&std::fs::read_to_string(&baseline).unwrap())
+        .execute_batch(&std::fs::read_to_string(baseline).unwrap())
         .unwrap();
     // The squash-point dump predates the three new records. Treat version 1 as
     // already applied, so a change to this shipped DDL reaches only the fresh store.
@@ -262,11 +274,10 @@ async fn a_store_from_the_schema_baseline_starts_into_the_fresh_schema() {
     let extra: Vec<_> = started.iter().filter(|o| !fresh.contains(o)).collect();
     assert!(
         missing.is_empty() && extra.is_empty(),
-        "a store from the baseline starts into a different schema than a fresh one, so a \
+        "a store from {name:?} starts into a different schema than a fresh one, so a \
          shipped migration was edited: add a new version instead.\n\
          only in a fresh store: {missing:#?}\nonly in the baseline's: {extra:#?}"
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

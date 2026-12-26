@@ -15,6 +15,12 @@ use super::*;
 /// questions a session can have open together on its routing route.
 pub(crate) const KEPT_PER_ROUTE: u32 = 8;
 
+/// How many answers to an OpenCode session's model requests are kept, instead of
+/// [`KEPT_PER_ROUTE`]. A session has one such request at a time, and each answer holds the whole
+/// plan, about 50 KB for a chat with many tools. The questions about a request's pictures come
+/// on the same route, and are kept beside them.
+const KEPT_STEPS: u32 = 2;
+
 /// The route `caller`'s `session.promote` answers are kept under. Plugin routes are plain
 /// names, so a JSON array never collides with one.
 fn promote_route(caller: &str) -> String {
@@ -62,7 +68,8 @@ impl Tx<'_> {
 
     /// Keep `answer` as the session's answer to request `request_id` on `route`, under
     /// restore epoch `epoch` and plan generation `plan`, in place of any kept before; only
-    /// the newest [`KEPT_PER_ROUTE`] of the session's answers on `route` are kept.
+    /// the newest [`KEPT_PER_ROUTE`] of the session's answers on `route` are kept, or
+    /// [`KEPT_STEPS`] of its model requests'.
     pub fn keep_request_answer(
         &self,
         route: &str,
@@ -72,7 +79,8 @@ impl Tx<'_> {
         plan: Option<&str>,
         now: u64,
     ) -> rusqlite::Result<()> {
-        if route == crate::runner::store::entry_codec::opencode2_protocol::SURFACE {
+        use crate::runner::store::entry_codec::opencode2_protocol::SURFACE;
+        if route == SURFACE {
             self.keep_run_request_facts(answer, now)?;
         } else if route == crate::runner::store::entry_codec::opencode2_protocol::PRE_USER {
             self.clear_final_request_fact()?;
@@ -81,10 +89,26 @@ impl Tx<'_> {
             "INSERT OR REPLACE INTO harness_runner_request_answers(session_ref,route,request_id,answer,restore_epoch,plan_identity,stored_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
             params![self.session_ref, route, request_id, answer.to_string(), epoch, plan, now as i64],
         )?;
-        self.tx.execute(
-            "DELETE FROM harness_runner_request_answers WHERE session_ref=?1 AND route=?2 AND request_id NOT IN (SELECT request_id FROM harness_runner_request_answers WHERE session_ref=?1 AND route=?2 ORDER BY stored_at DESC, request_id DESC LIMIT ?3)",
-            params![self.session_ref, route, KEPT_PER_ROUTE],
-        )?;
+        // Only the answer to a model request names the run it counts for.
+        let sorts: &[(&str, u32)] = match route == SURFACE {
+            true => &[
+                (
+                    " AND json_extract(answer,'$.report.run_id') IS NOT NULL",
+                    KEPT_STEPS,
+                ),
+                (
+                    " AND json_extract(answer,'$.report.run_id') IS NULL",
+                    KEPT_PER_ROUTE,
+                ),
+            ],
+            false => &[("", KEPT_PER_ROUTE)],
+        };
+        for (sort, kept) in sorts {
+            self.tx.execute(
+                &format!("DELETE FROM harness_runner_request_answers WHERE session_ref=?1 AND route=?2{sort} AND request_id NOT IN (SELECT request_id FROM harness_runner_request_answers WHERE session_ref=?1 AND route=?2{sort} ORDER BY stored_at DESC, request_id DESC LIMIT ?3)"),
+                params![self.session_ref, route, kept],
+            )?;
+        }
         Ok(())
     }
 

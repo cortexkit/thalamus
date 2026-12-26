@@ -152,6 +152,16 @@ pub(in crate::runner) struct Seal {
     error: Option<String>,
 }
 
+/// What the rows of one window write are to the readers of the session's display.
+#[derive(Clone, Copy)]
+pub(in crate::runner) enum WindowRows {
+    /// Rows of the running conversation, whose replies may still be streaming to readers.
+    Live,
+    /// Rows of the history a session came with, taken in for the first time. With `more`,
+    /// the rows after them are stored next.
+    History { more: bool },
+}
+
 type WindowSeals = Vec<(String, Option<String>, WindowBlocks)>;
 
 impl Ordered {
@@ -376,12 +386,20 @@ impl Runner {
     /// display queue. Hold the display lock only from the last writes through publish,
     /// which happens right after the commit (`Store::write_then`), before anything can
     /// take the store again.
+    ///
+    /// A reply of a history the runner takes in for the first time ([`WindowRows::History`])
+    /// that other rows follow was over before the runner looked, so no display of it can
+    /// still end: one never shown here is recorded as having no orders at once, as it would
+    /// be a minute after its run ended ([`Self::expire_ordered_display`]). Waiting for that
+    /// end would keep an entry for each of thousands of replies in the session's transport
+    /// state, which is read and written whole.
     #[track_caller]
     pub(in crate::runner) fn write_sealed_window<T>(
         &self,
         session: &str,
         harness: &str,
         at: Option<u64>,
+        rows: WindowRows,
         write: impl FnOnce(&mut store::Tx<'_>) -> rusqlite::Result<(T, WindowSeals)>,
     ) -> Result<T, Error> {
         let Some(at) = at else {
@@ -407,7 +425,10 @@ impl Runner {
                         }
                     }
                     let mut seals = Vec::new();
-                    for (mid, run, WindowBlocks { parts, error }) in messages {
+                    let newest = messages.len() - 1;
+                    for (nth, (mid, run, WindowBlocks { parts, error })) in
+                        messages.into_iter().enumerate()
+                    {
                         // A reply with no transcript owner can still belong to a turn whose
                         // prompt reached the host. Without such a turn or display evidence,
                         // the reply is unordered history and needs neither a seal nor a
@@ -416,10 +437,17 @@ impl Runner {
                             Some(id) => able_to_stream.contains(id.as_str()),
                             None => !able_to_stream.is_empty(),
                         };
-                        if !live
-                            && !pending.contains_key(&mid)
-                            && !state.ordered.messages.contains_key(&mid)
-                        {
+                        let shown =
+                            pending.contains_key(&mid) || state.ordered.messages.contains_key(&mid);
+                        if !live && !shown {
+                            continue;
+                        }
+                        let followed = match rows {
+                            WindowRows::Live => false,
+                            WindowRows::History { more } => more || nth < newest,
+                        };
+                        if followed && !shown {
+                            tx.seal_block_orders(&mid, &[], &parts)?;
                             continue;
                         }
                         let evidence = pending.entry(mid.clone()).or_default();
