@@ -132,6 +132,11 @@ pub enum Error {
         path: PathBuf,
         source: std::io::Error,
     },
+    /// The sidecar could not be read, so it is not known whether the store rewound.
+    SidecarRead {
+        path: PathBuf,
+        source: std::io::Error,
+    },
     /// `store.db` could not be examined.
     StoreFile {
         path: PathBuf,
@@ -165,6 +170,13 @@ impl fmt::Display for Error {
             }
             Self::StoreFile { path, source } => {
                 write!(f, "store file {} not readable: {source}", path.display())
+            }
+            Self::SidecarRead { path, source } => {
+                write!(
+                    f,
+                    "high-water sidecar {} not readable: {source}",
+                    path.display()
+                )
             }
             Self::UnknownFamily(name) => write!(f, "high-water family {name} is not registered"),
             Self::Closed => write!(f, "high-water handle is closed"),

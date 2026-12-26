@@ -126,6 +126,36 @@ async fn an_image_send_switching_to_a_text_only_model_is_refused_without_writing
     }
 }
 
+/// Right after a start the host doesn't know its models yet, and a model list can change later.
+#[tokio::test]
+async fn what_a_model_takes_is_asked_again_once_it_can_have_changed() {
+    let (f, binding) = model_fixture(crate::runner::host::OPENCODE2, "text", true).await;
+    let model = ("test".to_owned(), "text".to_owned());
+    let set = |attachments: &str| {
+        let input = cortexkit_role_llm_runner::read::HeadInput::new(attachments);
+        f.host
+            .model_inputs
+            .lock()
+            .unwrap()
+            .insert(model.clone(), input);
+    };
+    let taken = async || {
+        let head = f.call(&binding, "session.head", json!({})).await.unwrap();
+        head["input"]["attachments"].as_str().unwrap().to_owned()
+    };
+    set("unknown");
+    f.clock
+        .fetch_add(300_000, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(taken().await, "unknown");
+    set("no");
+    assert_eq!(taken().await, "no");
+    set("yes");
+    assert_eq!(taken().await, "no", "a host isn't asked at every read");
+    f.clock
+        .fetch_add(300_000, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(taken().await, "yes");
+}
+
 #[tokio::test]
 async fn an_image_send_switching_from_a_text_only_model_is_accepted() {
     for harness in DISTINCT_INPUT_MODELS {
@@ -175,6 +205,45 @@ async fn an_image_steer_checks_the_frozen_model_after_the_session_model_changes(
             refuses_photo_without_writing(&f, &binding, photo).await;
         }
     }
+}
+
+/// "Send now" on a photo that waits for a turn on a model that can see. The model of the turn
+/// that runs can't, so the message keeps its place in the queue.
+#[tokio::test]
+async fn a_queued_photo_is_not_moved_into_a_turn_whose_model_cannot_see() {
+    let (f, binding) = model_fixture(crate::runner::host::OPENCODE2, "text", false).await;
+    let key = binding.session_ref().unwrap();
+    let mut photo = model_photo(&f, &binding).await;
+    photo["delivery"] = json!(["idle_start"]);
+    photo["model"] = json!({"provider":"test", "model":"vision"});
+    let queued = f.call(&binding, "session.send", photo).await.unwrap();
+    assert!(queued["run_id"].is_null(), "{queued}");
+    let promote = |request: &str, send: &str| {
+        let params = json!({"request_id": request, "send_id": send});
+        f.call(&binding, "session.promote", params)
+    };
+    let refused = promote("now", "photo").await.unwrap();
+    let kept = json!({"outcome":"not_promoted", "reason":"media_unsupported"});
+    assert_eq!(refused, kept);
+    let handed = f
+        .host
+        .session(|session| format!("{:?}{:?}", session.rows, session.inbox));
+    assert!(!handed.contains("\"look\""), "{handed}");
+
+    // Words alone still go into the turn.
+    let words = json!({"send_id":"words", "prompt":"and this", "delivery":["idle_start"]});
+    f.call(&binding, "session.send", words).await.unwrap();
+    let moved = promote("words now", "words").await.unwrap();
+    assert_eq!(moved, json!({"outcome":"promoted"}));
+
+    f.host.answer(&f.host.only(), "done");
+    f.observe(&key).await;
+    f.handover_finished(&key).await;
+    let sent = json!(["prefrontal-core", "photo"]).to_string();
+    let send = f.runner.store.read(&key, |tx| tx.send::<SendRecord>(&sent));
+    let run_id = send.unwrap().unwrap().run_id;
+    let run = f.runner.store.read(&key, |tx| tx.run::<RunRecord>(&run_id));
+    assert_eq!(run.unwrap().unwrap().model.unwrap().model, "vision");
 }
 
 #[tokio::test]
@@ -537,6 +606,13 @@ fn uploads_a_data_url_range_decodes_only_its_bytes() {
 struct Opencode2Server {
     messages: std::sync::Mutex<std::collections::HashMap<String, Value>>,
     asked: std::sync::Mutex<Vec<String>>,
+    /// Makes the next read say that it started, then wait until it may answer.
+    pause: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    >,
 }
 
 impl store::harness_content::HarnessContent for Opencode2Server {
@@ -545,6 +621,13 @@ impl store::harness_content::HarnessContent for Opencode2Server {
             .lock()
             .unwrap()
             .extend(mids.iter().map(|mid| (*mid).to_owned()));
+        let pause = self.pause.lock().unwrap().take();
+        if let Some((entered, released)) = pause {
+            let _ = entered.send(());
+            released
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .map_err(|error| error.to_string())?;
+        }
         let held = self.messages.lock().unwrap();
         Ok(mids
             .iter()
@@ -1022,4 +1105,84 @@ async fn a_read_describes_an_opencode2_entry_without_a_record_by_its_own_codec()
         .unwrap()["data"],
         PIXEL
     );
+}
+
+/// A `session.media_read` asks the host for the picture's message with the session's lock
+/// released, so a slow host holds up nothing else in the chat. Words that a running reply
+/// adds meanwhile don't disturb the read. A picture whose message was cut from the history
+/// meanwhile is not served, though the host still answered with its bytes.
+#[tokio::test]
+async fn a_media_read_waits_for_the_host_without_the_lock_and_serves_only_media_still_there() {
+    use store::truncate::{CutOutcome, LineCut};
+    for cut in [false, true] {
+        let f = fixture();
+        admit(&f, &owner()).await;
+        let folder = tempfile::tempdir().unwrap();
+        let server = Arc::new(Opencode2Server::default());
+        let key = on_opencode2(
+            &f,
+            &owner(),
+            folder.path(),
+            "ses_image",
+            &server,
+            &[tool_image_reply("msg_image", 5_000)],
+        );
+        server.asked.lock().unwrap().clear();
+        let (entered, reading) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        *server.pause.lock().unwrap() = Some((entered, released));
+        let png = STANDARD.decode(PIXEL).unwrap();
+        let params = json!({"sha256": sha256_hex(&png), "offset": 0, "length": png.len()});
+        let runner = f.runner.clone();
+        let read = tokio::spawn(async move { runner.media_read(&owner(), &params).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), reading)
+            .await
+            .expect("the read asks the host for the message")
+            .unwrap();
+
+        let guard = f.runner.try_lock(&key);
+        assert!(
+            guard.is_some(),
+            "the session's lock was held while the host was asked"
+        );
+        let lineage = f.runner.session(&key).unwrap().unwrap().lineage;
+        f.runner
+            .store
+            .write(&key, |tx| {
+                if cut {
+                    let end = tx.entry_catalog(&lineage)?.end;
+                    let cut = LineCut {
+                        lineage: lineage.clone(),
+                        end,
+                        keep_end: end - 1,
+                    };
+                    let outcome = tx.cut_current_line(&cut, 1_000_000)?;
+                    assert_eq!(outcome, CutOutcome::Cut(vec!["msg_image".to_owned()]));
+                } else {
+                    tx.event(json!({"event": "written_elsewhere"}));
+                }
+                Ok(())
+            })
+            .unwrap();
+        drop(guard);
+        release.send(()).unwrap();
+
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(10), read)
+            .await
+            .expect("the read finishes once the host answered")
+            .unwrap();
+        if cut {
+            assert_eq!(answer.unwrap_err().code, errors::UNKNOWN_MEDIA);
+        } else {
+            assert_eq!(
+                answer.unwrap(),
+                json!({"size": png.len(), "mime": "image/png", "data": PIXEL})
+            );
+        }
+        assert_eq!(
+            *server.asked.lock().unwrap(),
+            ["msg_image"],
+            "the host was asked for the message more than once"
+        );
+    }
 }
