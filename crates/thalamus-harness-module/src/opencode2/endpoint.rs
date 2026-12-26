@@ -19,6 +19,9 @@
 //!   auth plugin's reports (turn notes and cache touches go to the runner).
 //! - `/oc2/step/rendered`: how long a model request's render took, logged once per
 //!   request.
+mod kept_texts;
+
+use self::kept_texts::{same_message, KeptTexts};
 use super::Opencode2Host;
 use crate::bridge::shim_v4::{self, Transport};
 use crate::runner::request_rides::RidePlan;
@@ -98,34 +101,6 @@ struct Planned {
 
 fn plan_of(planned: &Option<Planned>) -> Option<&crate::neutral::plan::HostPlan> {
     planned.as_ref().map(|planned| &planned.plan)
-}
-
-/// The JSON text OpenCode wrote for each row one session keeps below compaction marker
-/// `marker`, by message id.
-#[derive(Default)]
-struct KeptTexts {
-    marker: String,
-    texts: std::collections::HashMap<String, String>,
-}
-
-impl KeptTexts {
-    /// For each of `rows`, its kept text while that text still decodes to the row, and
-    /// `None` for a row to read afresh: one not kept yet, or one OpenCode rewrote since
-    /// its text was kept. Every text is taken out; the caller keeps the current ones again.
-    fn reuse(&mut self, rows: &[Value]) -> Vec<Option<String>> {
-        let mut texts = std::mem::take(&mut self.texts);
-        rows.iter()
-            .map(|row| {
-                let text = texts.remove(row["id"].as_str()?)?;
-                decodes_to(&text, row).then_some(text)
-            })
-            .collect()
-    }
-}
-
-/// Whether JSON `text` decodes to `row`.
-fn decodes_to(text: &str, row: &Value) -> bool {
-    serde_json::from_str::<Value>(text).is_ok_and(|decoded| decoded == *row)
 }
 
 /// How many rows' texts the endpoint read from the server, by OpenCode session id, for
@@ -2014,7 +1989,7 @@ impl Endpoint {
                 // OpenCode rewrote the row since the runner last read it: what it serves
                 // now is what it would build the request from without the marker, and the
                 // runner reads the rewrite at its next pass.
-                if decoded != rows[at] {
+                if !same_message(&decoded, &rows[at]) {
                     tracing::warn!(target: "opencode2", session = %native, message_id = %rows[at]["id"],
                         "a row below the compaction marker differs from the runner's copy");
                 }
