@@ -45,6 +45,8 @@ pub const KEY_CONFLICT: &str = "call_key_conflict";
 /// before it is sent again: a result the provider kept for the earlier sending is used
 /// instead.
 const LATE_CHECK: Duration = Duration::from_secs(5);
+/// The pause before a provider that couldn't be asked is asked again.
+const ASK_LATE_AGAIN: Duration = Duration::from_secs(5);
 
 /// Retry a failed outcome write briefly, never the provider call.
 const OUTCOME_COMMIT_RETRY: Duration = Duration::from_millis(250);
@@ -139,6 +141,33 @@ pub(super) type Modes = Vec<(String, String, ExecutionMode)>;
 
 /// Keyed calls this instance waits on, by session reference and call key.
 pub(super) type Keyed = Arc<Mutex<BTreeMap<(String, String), KeyedEntry>>>;
+
+/// The cancels, by session reference and call key, that found no call: the host gave the call
+/// up before this instance could take it. The call can still come, because a host's plugin
+/// repeats one that got no answer; it is answered as stopped then and never sent. Only the
+/// newest are kept.
+#[derive(Default)]
+pub(super) struct CancelledUnseen(Mutex<std::collections::VecDeque<(String, String)>>);
+
+impl CancelledUnseen {
+    const KEPT: usize = 512;
+
+    fn add(&self, call: (String, String)) {
+        let mut calls = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if calls.contains(&call) {
+            return;
+        }
+        if calls.len() == Self::KEPT {
+            calls.pop_front();
+        }
+        calls.push_back(call);
+    }
+
+    fn has(&self, call: &(String, String)) -> bool {
+        let calls = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        calls.contains(call)
+    }
+}
 
 /// A keyed call this instance waits on.
 pub(super) struct KeyedEntry {
@@ -276,8 +305,19 @@ fn late_source(
     sent_under: &SessionScope,
     use_sent_scope: bool,
 ) -> Option<Arc<dyn LateSource>> {
-    let plans = runner.plan_provider()?;
     let session = runner.session(reference).ok().flatten()?;
+    late_source_of(runner, &session, provider, sent_under, use_sent_scope)
+}
+
+/// [`late_source`] for a session whose record was read already.
+fn late_source_of(
+    runner: &Runner,
+    session: &SessionRecord,
+    provider: &str,
+    sent_under: &SessionScope,
+    use_sent_scope: bool,
+) -> Option<Arc<dyn LateSource>> {
+    let plans = runner.plan_provider()?;
     let host = session.host.as_ref()?;
     let scope = session
         .launch
@@ -445,7 +485,7 @@ struct Sending {
 impl Sending {
     fn cut_settings(&self, runner: &Runner) -> crate::native_tools::result_intake::CutSettings {
         runner
-            .cut_settings(&self.reference)
+            .cut_settings(&self.reference, Some(&self.key))
             .for_route(self.remote.as_ref().map(|(_, route)| route))
     }
 }
@@ -648,7 +688,11 @@ impl HeadTools {
                 return Ok(self.answer_of_wait(&map_key, already, until).await);
             }
         };
-        if let Some(reply) = self.interrupt_tool_answer(reference) {
+        let stopped = self.stopped_before_sent(reference).or_else(|| {
+            let cancelled = self.cancelled_unseen.has(&map_key);
+            cancelled.then(checks::turn_stopped)
+        });
+        if let Some(reply) = stopped {
             self.unclaim_keyed(&map_key, settled, &answer, Some(reply.clone()));
             return Ok(Some(reply));
         }
@@ -1099,16 +1143,6 @@ impl HeadTools {
         Ok((settled, answer, cancelled))
     }
 
-    pub(super) fn keyed_answers_of(&self, reference: &str) -> Vec<watch::Receiver<Option<Value>>> {
-        self.keyed
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|((found, _), _)| found == reference)
-            .map(|(_, call)| call.answer.clone())
-            .collect()
-    }
-
     /// Stop waiting on `answer` for the call `map_key` names.
     fn release(&self, map_key: &(String, String), answer: &watch::Receiver<Option<Value>>) {
         let mut keyed = self.keyed.lock().unwrap();
@@ -1340,9 +1374,9 @@ impl HeadTools {
             if let Some(ticket) = loop_ticket {
                 // Include guidance in the outcome itself, so a replay gives the host
                 // the same answer without rebuilding the in-memory streak.
-                let settings = runner.cut_settings(&sent.reference);
+                let settings = runner.cut_settings(&sent.reference, None);
                 let route = sent.remote.as_ref().map(|(_, route)| route);
-                ticket.answered_within(&mut outcome, |noted| {
+                ticket.answered_within(&mut outcome, intake.unnamed_digest(), |noted| {
                     let mut shown = noted.clone();
                     crate::native_tools::tool_routes::annotate(&mut shown, route);
                     settings.host_passes(&shown)
@@ -1606,7 +1640,7 @@ impl HeadTools {
         let policy = Policy::with(
             self.runner.result_dispatch_format(&reference, &record),
             self.runner
-                .cut_settings(&reference)
+                .cut_settings(&reference, Some(&record.call_key))
                 .for_route(record.remote_route()),
         );
         let hooks = self.runner.result_hooks(&reference, &record.call_key);
@@ -1885,7 +1919,7 @@ impl HeadTools {
             let policy = Policy::with(
                 prior_format,
                 self.runner
-                    .cut_settings(reference)
+                    .cut_settings(reference, Some(&record.call_key))
                     .for_route(record.remote_route()),
             );
             let intake = result.settle(policy, &hooks, ResultKind::Result).await;
@@ -1985,11 +2019,17 @@ impl HeadTools {
             .runner
             .tool_call_record(reference, key)
             .map_err(|_| "shim_unavailable")?;
+        let call = (reference.to_owned(), key.to_owned());
+        if record.is_none() {
+            // Before the look for a claim: a call that is claimed after that look finds this.
+            // A claimed call can also be given up unsent and come once more.
+            self.cancelled_unseen.add(call.clone());
+        }
         let claimed = self
             .keyed
             .lock()
             .unwrap()
-            .get(&(reference.to_owned(), key.to_owned()))
+            .get(&call)
             .map(|entry| {
                 *entry.cancelled.lock().unwrap() = true;
             })
@@ -2175,13 +2215,31 @@ impl HeadTools {
         Some(waiting)
     }
 
+    /// Whether the provider of `record`'s call keeps late results. A withdrawal ends the call,
+    /// so a provider that can't be asked yet (it is starting, say) is asked until the call's
+    /// deadline is near.
     async fn inherited_late_results(&self, reference: &str, record: &ToolCallRecord) -> bool {
-        let (Some(provider), Ok(Some(session)), Ok(scope)) = (
+        let until = instant_at(record.deadline_at.saturating_sub(RELAY_MARGIN_MS));
+        loop {
+            if let Some(kept) = self.ask_late_results(reference, record).await {
+                return kept;
+            }
+            let next = tokio::time::Instant::now() + ASK_LATE_AGAIN;
+            if next >= until {
+                return false;
+            }
+            tokio::time::sleep_until(next).await;
+        }
+    }
+
+    async fn ask_late_results(&self, reference: &str, record: &ToolCallRecord) -> Option<bool> {
+        let session = self.runner.session(reference).ok()?;
+        let (Some(provider), Some(session), Ok(scope)) = (
             self.runner.plan_provider(),
-            self.runner.session(reference),
+            session,
             serde_json::from_str::<SessionScope>(&record.scope),
         ) else {
-            return false;
+            return Some(false);
         };
         // A routed tool uses its owning selection's preset and parameters, but the
         // catalog request goes to the provider that actually received the call.
@@ -2232,13 +2290,12 @@ impl HeadTools {
             }
             // A session that can no longer be reached is tried again at the next start;
             // a retired one's rows go with its other rows.
-            let Some(source) = late_source(
-                &self.runner,
-                &waiting.session_ref,
-                &waiting.call.provider,
-                &waiting.call.scope,
-                false,
-            ) else {
+            let session = self.runner.session(&waiting.session_ref).ok().flatten();
+            let Some((session, source)) = session.and_then(|session| {
+                let (provider, scope) = (&waiting.call.provider, &waiting.call.scope);
+                let source = late_source_of(&self.runner, &session, provider, scope, false)?;
+                Some((session, source))
+            }) else {
                 continue;
             };
             let target = self.notice_target(&waiting.session_ref);
@@ -2251,6 +2308,11 @@ impl HeadTools {
             let hooks = self
                 .runner
                 .result_hooks(&waiting.session_ref, &waiting.call_key);
+            let policy = Policy::with(
+                waiting.format,
+                self.runner
+                    .notice_cut_settings(Some(&session), &waiting.call_key),
+            );
             let key = (waiting.session_ref, waiting.call_key);
             let flights = self.restart_notices.clone();
             if self.runner.resume_after_restart()
@@ -2267,7 +2329,7 @@ impl HeadTools {
                 source,
                 target,
                 Some(done),
-                Policy::with(waiting.format, self.runner.notice_cut_settings()),
+                policy,
                 hooks,
             );
             tokio::spawn(async move {
@@ -2438,7 +2500,7 @@ pub async fn await_late(
             let policy = Policy::with(
                 runner.result_dispatch_format(&reference, &record),
                 runner
-                    .cut_settings(&reference)
+                    .cut_settings(&reference, Some(&record.call_key))
                     .for_route(record.remote_route()),
             );
             let hooks = runner.result_hooks(&reference, &record.call_key);
@@ -2523,7 +2585,10 @@ fn watch_recovered_late(
     let Ok(scope) = serde_json::from_str::<SessionScope>(&record.scope) else {
         return;
     };
-    let source = late_source(runner, reference, &record.provider, &scope, false);
+    let session = runner.session(reference).ok().flatten();
+    let source = session
+        .as_ref()
+        .and_then(|session| late_source_of(runner, session, &record.provider, &scope, false));
     let call = HandedBack {
         call: cortexkit_role_llm_runner::call_yield::YieldedCall::new(
             carrier,
@@ -2542,7 +2607,7 @@ fn watch_recovered_late(
         withdrawal,
         Policy::with(
             runner.result_dispatch_format(reference, record),
-            runner.notice_cut_settings(),
+            runner.notice_cut_settings(session.as_ref(), &record.call_key),
         ),
         runner.result_hooks(reference, &record.call_key),
     ));

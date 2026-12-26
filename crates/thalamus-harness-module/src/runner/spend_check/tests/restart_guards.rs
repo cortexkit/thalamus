@@ -129,7 +129,7 @@ while_paused!(
 );
 
 while_paused!(budget_check_spend_pause_does_not_expire, rig, {
-    assert!(!rig.stored().restart.unwrap().expired(9_000_000));
+    assert!(!rig.stored().restart.unwrap().expired(9_000_000, false));
 });
 
 while_paused!(
@@ -201,7 +201,7 @@ while_paused!(
     }
 );
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn budget_check_watcher_and_restart_leave_pause_and_pending_send_untouched() {
     let mut rig = Rig::start(stand_in::owner(), false, true).await;
     rig.pause().await;

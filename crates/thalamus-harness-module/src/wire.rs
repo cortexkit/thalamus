@@ -6,7 +6,6 @@ use crate::{
     repair_hidden_pi_replies as pi_repair, runner::retention::apply as retention_apply, Error,
     MODULE_ID,
 };
-use cortexkit_role_routing::placement::HarnessCapability;
 use cortexkit_store::SqliteStore;
 use cortexkit_store_types::StorageDescriptor;
 use std::{
@@ -65,7 +64,7 @@ const DRAIN_DAEMON_SHUTDOWN_V2_CAPABILITY: &str = "drain-daemon-shutdown/v2";
 const DRAIN_READY_CORR: u64 = 5;
 
 pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
-    manifest_with_harnesses(nonce, ROUTED_HARNESSES)
+    manifest_with_harnesses(nonce, routing_declaration::ROUTED_HARNESSES)
 }
 
 pub(crate) fn manifest_with_harnesses(
@@ -215,6 +214,11 @@ pub(crate) fn manifest_with_harnesses(
                     description: Some("Remove a harness's private Thalamus copies.".into()),
                 },
                 ManagementOperation {
+                    name: harness_ops::CHOOSE_FOLDER.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Choose a folder for a chat waiting to be brought back from backup.".into()),
+                },
+                ManagementOperation {
                     name: chat_import::LIST_SOURCES.into(),
                     kind: ManagementOperationKind::Query,
                     description: Some("List existing OpenCode and Pi chats without changing them.".into()),
@@ -278,6 +282,8 @@ pub(crate) fn manifest_with_harnesses(
         .expect("harness install has a declared operation and a valid title")
         .operation_title(harness_ops::REMOVE, "Remove a private harness")
         .expect("harness removal has a declared operation and a valid title")
+        .operation_title(harness_ops::CHOOSE_FOLDER, "Choose a folder for a returning chat")
+        .expect("choosing a folder has a declared operation and a valid title")
         .operation_title(chat_import::LIST_SOURCES, "List chats for import")
         .expect("import listing has a declared operation and a valid title")
         .operation_title(chat_import::PREPARE, "Prepare an existing chat for install")
@@ -303,14 +309,19 @@ pub(crate) fn manifest_with_harnesses(
                 optional: vec![],
             },
         }))
-        .role_declarations(routing_declarations(harnesses))
+        .role_declarations(routing_declaration::routing_declarations(harnesses))
+        .provider_declarations(Some(vault_declaration()))
         .events(Some(
             crate::session_events::EVENT_NAMES
                 .iter()
                 .zip(crate::session_events::EVENT_SUMMARIES)
                 .map(|(name, summary)| {
+                    let mut headers = vec!["session_ref".into(), "agent".into()];
+                    if crate::session_events::TURN_EVENTS.contains(name) {
+                        headers.push(crate::session_events::RUN_HEADER.into());
+                    }
                     EventDeclaration::new(*name, 1)
-                        .with_headers(vec!["session_ref".into(), "agent".into()])
+                        .with_headers(headers)
                         .with_summary(Some(summary.into()))
                 })
                 .collect(),
@@ -331,123 +342,26 @@ pub(crate) fn manifest_with_harnesses(
         .build()
 }
 
+/// What this module reads from the Credential Vault: people's model logins, company gateways,
+/// and the key of the encrypted chat files, which it shares with Model Runner. The vault takes
+/// the declaration from a module that the daemon marks as CortexKit's own. Without it the module
+/// would depend on rows that Setup writes, and a person can remove those on the Permissions page.
+fn vault_declaration() -> subc_protocol::provider_declarations::ProviderDeclarations {
+    let grants = ["llm-provider", "llm-gateway", "llm-runner"]
+        .map(|category| serde_json::json!({"category": category, "operation": "read"}));
+    let entry = [
+        ("v".to_owned(), 1.into()),
+        ("grants".to_owned(), grants.to_vec().into()),
+    ];
+    [("claustrum".to_owned(), entry.into_iter().collect())].into()
+}
+
 /// The module's name as people see it in the CortexKit apps and `ck`: what it does, since
 /// the apps hide internal module names.
 pub(crate) const DISPLAY_NAME: &str = "Third-Party Harnesses";
 
 /// The project's own name, shown under [`DISPLAY_NAME`] in the apps' Settings.
 pub(crate) const MODULE_NAME: &str = "Thalamus";
-
-/// What a harness can start when configured.
-struct HarnessLimit {
-    starts_sessions: bool,
-}
-
-const HARNESS_LIMITS: &[(&str, HarnessLimit)] = &[
-    (
-        crate::opencode2::HARNESS,
-        HarnessLimit {
-            starts_sessions: crate::opencode2::Opencode2Host::STARTS_SESSIONS,
-        },
-    ),
-    (
-        crate::pi_head::HARNESS,
-        HarnessLimit {
-            starts_sessions: crate::pi_head::PiHeadHost::STARTS_SESSIONS,
-        },
-    ),
-    (
-        crate::claude_code::HARNESS,
-        HarnessLimit {
-            starts_sessions: crate::claude_code::host::ClaudeCodeHost::STARTS_SESSIONS,
-        },
-    ),
-    (
-        crate::antigravity::HARNESS,
-        HarnessLimit {
-            starts_sessions: crate::antigravity::host::AntigravityHost::STARTS_SESSIONS,
-        },
-    ),
-];
-
-/// The harnesses routing may select this runner for: OpenCode 2, the default; Pi heads,
-/// whose relay lives in the Pi extension; Claude Code and Antigravity, whose gateways ask
-/// routing for each request's account. HELLO is sent before deployment settings are
-/// available, so this lists everything the build can host, not just the configured hosts.
-const ROUTED_HARNESSES: &[&str] = &[
-    crate::opencode2::HARNESS,
-    crate::pi_head::HARNESS,
-    crate::claude_code::HARNESS,
-    crate::antigravity::HARNESS,
-];
-
-/// This runner's entry in the manifest's `role_declarations["routing/v1"]` slot, which
-/// the routing provider reads from the daemon catalog. HELLO precedes configuration,
-/// so the entry describes this build's harnesses, start support and task capabilities.
-/// Routing asks `role.describe` separately for the providers and models each configured
-/// harness currently serves.
-fn routing_declarations(
-    harnesses: &[&str],
-) -> std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>> {
-    let limits = HARNESS_LIMITS
-        .iter()
-        .filter(|(harness, _)| harnesses.contains(harness));
-    let starts_sessions = limits.clone().any(|(_, limit)| limit.starts_sessions);
-    let harness_limits: serde_json::Map<String, serde_json::Value> = limits
-        .map(|(harness, limit)| {
-            let groups = crate::runner::declared_host_groups(harness);
-            let entry = serde_json::json!({
-                "starts_sessions": limit.starts_sessions,
-                "capabilities": routing_capabilities(&groups, limit.starts_sessions),
-            });
-            ((*harness).to_owned(), entry)
-        })
-        .collect();
-    let slot = serde_json::json!({"runner": {
-        "follows_account_choice": true,
-        "starts_sessions": starts_sessions,
-        "harnesses": harnesses,
-        "default_harness": harnesses.first(),
-    }});
-    let serde_json::Value::Object(mut slot) = slot else {
-        unreachable!("a JSON object literal")
-    };
-    if !harness_limits.is_empty() {
-        slot["runner"]["harness_limits"] = serde_json::Value::Object(harness_limits);
-    }
-    std::collections::BTreeMap::from([(
-        cortexkit_role_routing::ROLE_DECLARATIONS_KEY.to_owned(),
-        slot,
-    )])
-}
-
-fn routing_capabilities(groups: &[&str], starts_sessions: bool) -> Vec<HarnessCapability> {
-    use cortexkit_role_llm_runner::capabilities as runner;
-    use HarnessCapability::*;
-
-    let mut capabilities = Vec::new();
-    if groups.contains(&runner::PLANS) {
-        capabilities.push(Plans);
-    }
-    if groups.contains(&runner::FORK_ANSWER) {
-        capabilities.push(ForkAnswer);
-    }
-    if groups.contains(&runner::STRUCTURED_OUTPUT) {
-        capabilities.extend([SubmitTool, FinalText]);
-    }
-    if groups.contains(&runner::MAX_OUTPUT_TOKENS) {
-        capabilities.push(OutputCap);
-    }
-    // Routing's one-off task needs a new tool-free session, not just a turn on a session
-    // that has already attached to the runner.
-    if starts_sessions && groups.contains(&runner::NO_TOOLS) {
-        capabilities.push(OneOff);
-    }
-    capabilities
-}
-
-#[cfg(test)]
-mod routing_tests;
 
 /// The runner's compaction: each session's provider state and the routes to
 /// providers, attesting this module's id. Sessions a store restore affected move to
@@ -620,6 +534,23 @@ impl ModuleStorage {
         let root = module_data_root(&descriptor)?;
         Ok(Self { descriptor, root })
     }
+
+    /// The CortexKit data folder, which holds each module's own folder. Taken from the path
+    /// that the daemon gave, because this module's folder can be a link to another place.
+    fn data_folder(&self) -> Option<PathBuf> {
+        let cortexkit_store_types::StorageBackend::Sqlite { path } = &self.descriptor.backend
+        else {
+            return None;
+        };
+        // Models and other programs read paths below this folder, so they get the spelling
+        // that every Windows program understands, with one kind of separator.
+        #[cfg(windows)]
+        let path = crate::claude_code::process::ordinary_windows_path(path);
+        #[cfg(windows)]
+        let path: &str = &path;
+        let folder = Path::new(path).parent()?.parent()?;
+        Some(folder.components().collect())
+    }
 }
 
 pub fn open_ledger(
@@ -632,6 +563,9 @@ fn open_ledger_reporting(
     ModuleStorage { descriptor, root }: ModuleStorage,
     restore_status: impl Fn(Option<String>),
 ) -> Result<(Arc<SqliteStore>, SharedLedger, PathBuf), Error> {
+    if thalamus_high_water::restore_install::is_interrupted(&root) {
+        return Err(start_hold::RestoreCutOff.into());
+    }
     // Opened with the removals journal, which replays every deletion the database has
     // not applied (a restored older copy) before anything reads it. A journal error
     // stops the start with its reason name on the storage health detail.
@@ -828,6 +762,7 @@ pub(crate) fn open_runner(
         config.hosts_antigravity() && config.settings.antigravity.fork_tools,
     );
     runner.set_harness_move_root(root.to_path_buf());
+    runner.set_switched_off(crate::runner_assembly::switched_off(&config.settings));
     runner.set_package_source(Arc::new(
         crate::runner::harness_move::package_route::Daemon::new(
             connection_file_path.to_path_buf(),
@@ -878,9 +813,7 @@ pub(crate) fn open_runner(
             let folder = root.join("opencode-sessions");
             format!("the folder {} can't be used: {error}", folder.display())
         })?;
-    // The payer store Astrocyte reads who paid for each request from. One that can't open
-    // costs only the payer rows: every session is served as before, and its calls are
-    // recorded without their payer.
+    // The separate payer store can come up after the runner has started serving chats.
     let declare = config
         .settings
         .payer
@@ -888,20 +821,11 @@ pub(crate) fn open_runner(
         .iter()
         .map(|host| host.feed())
         .collect();
-    match crate::payer::Payer::open_declaring(
+    runner.start_payer(
         root,
         Some(routes.management_transport("astrocyte")),
         declare,
-    ) {
-        Ok(payer) => {
-            if let Err(error) = runner.enable_payer(payer) {
-                tracing::error!(target: "payer", %error, "the payer store didn't start; requests go without payer rows");
-            }
-        }
-        Err(error) => {
-            tracing::error!(target: "payer", %error, "the payer store didn't open; requests go without payer rows");
-        }
-    }
+    );
     open_compaction(
         &runner,
         store,
@@ -983,6 +907,7 @@ async fn start_pi(
         Arc::new(crate::pi_head::core_plan::CorePlanSource::new(
             connection_file_path.to_path_buf(),
             nonce,
+            runner.daemon_upgrade.clone(),
         )),
         Arc::new(crate::pi_head::open::HealthLiveness(health.clone())),
     );
@@ -1333,6 +1258,9 @@ mod daemon_features;
 pub(crate) mod disabled_hosts;
 mod gateway_hosts;
 mod registration;
+mod routing_declaration;
+#[cfg(test)]
+mod routing_tests;
 mod scope_describe;
 pub(crate) mod start_hold;
 mod stream_services;
@@ -1528,6 +1456,7 @@ async fn run_inner(
         );
     };
     let config = Arc::new(loaded.config);
+    management.set_switched_off(config.settings.switched_off().collect());
     let warnings = config.warnings.iter().map(|warning| {
         tracing::warn!(target: "settings", pointer = %warning.pointer, reason = warning.reason, "settings warning");
         format!("{}: {}", warning.pointer, warning.reason)
@@ -1698,6 +1627,9 @@ async fn run_inner(
             hold.over();
             runner.set_carry_containment(carry_containment);
             runner.wait_for_steady_clock();
+            if let Some(folder) = storage.data_folder() {
+                runner.save_outputs_below(folder);
+            }
             if config.closed_history.enabled {
                 let keys = crate::archive_key::ArchiveKeys::new(resolver.clone());
                 let files = crate::runner::closed::files::ClosedFiles::new(&root, Arc::new(keys));
@@ -1713,11 +1645,16 @@ async fn run_inner(
             // An earlier instance could start servers until its lease ended.
             let opencode = programs.hold_carried();
             let own = programs.own_opencode().clone();
-            tokio::task::spawn_blocking(move || {
+            let cleaned = tokio::task::spawn_blocking(move || {
                 installs.recover_at_start(opencode);
                 if opencode {
                     own.all_held();
                 }
+            });
+            let updated = Arc::downgrade(&management);
+            tokio::spawn(async move {
+                let _ = cleaned.await;
+                harness_ops::updates::keep(updated).await;
             });
             let persons_pi = programs.pi.clone();
             tokio::spawn(async move { persons_pi.clean_up_from_now().await });
@@ -2167,10 +2104,9 @@ async fn run_inner(
             if let Some(claude_code) = &claude_code {
                 claude_code.host.shutdown().await;
             }
+        },
+        async {
             if let Some(antigravity) = &antigravity {
-                if let Some(runner) = &runner {
-                    let _ = runner.shutdown_harness(crate::antigravity::HARNESS).await;
-                }
                 antigravity.host.shutdown().await;
             }
         },
@@ -2239,8 +2175,9 @@ async fn run_inner(
 /// `close_pi` closes the Pi heads' routes, `stop_held` stops the hosts the daemon can
 /// carry to the next instance (the hosted Pi heads and the OpenCode 2 server),
 /// `release_held` lets those hosts go to their holders for the next instance to adopt,
-/// and `stop_claude_code` stops every `claude`. Only one of `stop_held` and
-/// `release_held` runs.
+/// `stop_claude_code` stops every `claude`, and `stop_antigravity` stops Antigravity's
+/// agent. Only one of `stop_held` and `release_held` runs. This seals the runs that the
+/// row ends, once and before any of the stops starts, so none of them seals anything.
 pub(crate) async fn stop_for(
     row: crate::drain::Row,
     runner: Option<&crate::runner::Runner>,
@@ -2248,20 +2185,21 @@ pub(crate) async fn stop_for(
     stop_held: impl std::future::Future<Output = ()>,
     release_held: impl std::future::Future<Output = ()>,
     stop_claude_code: impl std::future::Future<Output = ()>,
+    stop_antigravity: impl std::future::Future<Output = ()>,
 ) {
     match row {
         // The daemon keeps this module's containment for the next instance, so the module
         // neither seals the held hosts' runs nor stops those hosts: it lets each go to its
-        // holder, which keeps it running for the next instance. Claude Code never survives
-        // a restart: its sessions' active runs are sealed, and only then is each `claude`
-        // stopped.
+        // holder, which keeps it running for the next instance. Claude Code and Antigravity
+        // never survive a restart: their sessions' active runs are sealed, and only then are
+        // their programs stopped, together, so that neither waits for the other.
         crate::drain::Row::KeepHosts => {
             if let Some(runner) = runner {
-                if let Err(error) = runner.shutdown_harness(crate::claude_code::HARNESS).await {
-                    tracing::warn!(%error, "runner shutdown did not close every Claude Code run");
+                if let Err(error) = runner.shutdown_ending_hosts().await {
+                    tracing::warn!(%error, "runner shutdown did not close every run of the hosts this restart stops");
                 }
             }
-            tokio::join!(biased; stop_claude_code, release_held);
+            tokio::join!(biased; stop_claude_code, stop_antigravity, release_held);
         }
         // The Pi heads are closed to new runs and dispatch first, so a head that sends
         // while the runner seals starts nothing. Then every active run is sealed, and only
@@ -2269,7 +2207,7 @@ pub(crate) async fn stop_for(
         crate::drain::Row::StopHosts => {
             close_pi();
             shutdown_with_hosts(runner, async {
-                tokio::join!(biased; stop_held, stop_claude_code);
+                tokio::join!(biased; stop_held, stop_claude_code, stop_antigravity);
             })
             .await;
         }
@@ -2845,7 +2783,10 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         });
                         continue;
                     }
-                    if let Some(event_name) = event_operation(&frame) {
+                    // Each of the module's own operations below reads the body to find its name.
+                    // A session's call is none of them.
+                    let own = !session_call(&frame.body);
+                    if let Some(event_name) = own.then(|| event_operation(&frame)).flatten() {
                         let principal = binding
                             .as_ref()
                             .and_then(|(principal, _, _, _)| principal.as_ref());
@@ -2883,7 +2824,8 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         });
                         continue;
                     }
-                    if frame.body.len() <= MAX_REQUEST_BYTES
+                    if own
+                        && frame.body.len() <= MAX_REQUEST_BYTES
                         && diagnostics_findings::is_request(&frame.body)
                     {
                         let (principal, stamp) = binding
@@ -2920,7 +2862,8 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         continue;
                     }
                     // The operator's restore from agent streams, a management request.
-                    if frame.body.len() <= MAX_REQUEST_BYTES
+                    if own
+                        && frame.body.len() <= MAX_REQUEST_BYTES
                         && crate::agent_streams::is_restore(&frame.body)
                     {
                         let principal = binding
@@ -2973,7 +2916,8 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         });
                         continue;
                     }
-                    if !frame.header.flags.is_binary()
+                    if own
+                        && !frame.header.flags.is_binary()
                         && frame.body.len() <= MAX_REQUEST_BYTES
                         && retention_apply::is_request(&frame.body)
                     {
@@ -3017,7 +2961,8 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         });
                         continue;
                     }
-                    if !frame.header.flags.is_binary()
+                    if own
+                        && !frame.header.flags.is_binary()
                         && frame.body.len() <= MAX_REQUEST_BYTES
                         && pi_repair::is_request(&frame.body)
                     {
@@ -3065,7 +3010,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         });
                         continue;
                     }
-                    if let Some(op) = (!frame.header.flags.is_binary())
+                    if let Some(op) = (own && !frame.header.flags.is_binary())
                         .then(|| chat_import::operation(&frame.body))
                         .flatten()
                         .filter(|op| frame.body.len() <= MAX_REQUEST_BYTES || *op == chat_import::Op::InstallView)
@@ -3112,7 +3057,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         });
                         continue;
                     }
-                    if let Some(operation) = (!frame.header.flags.is_binary())
+                    if let Some(operation) = (own && !frame.header.flags.is_binary())
                         .then(|| crate::runner::harness_move::operation(&frame.body))
                         .flatten()
                         .filter(|op| frame.body.len() <= MAX_REQUEST_BYTES || *op == crate::runner::harness_move::INSTALL_VIEW)
@@ -3177,7 +3122,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                     // The move calls of a deployment that keeps sealed history. Only the runner
                     // knows whether it does; without it the answer is the one for an operation
                     // that this module doesn't know.
-                    if let Some(operation) = (!frame.header.flags.is_binary())
+                    if let Some(operation) = (own && !frame.header.flags.is_binary())
                         .then(|| crate::runner::harness_move::calls::operation(&frame.body))
                         .flatten()
                     {
@@ -3221,7 +3166,8 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         });
                         continue;
                     }
-                    if frame.body.len() <= MAX_REQUEST_BYTES
+                    if own
+                        && frame.body.len() <= MAX_REQUEST_BYTES
                         && crate::scenario_copy::is_copy(&frame.body)
                     {
                         while event_jobs.try_join_next().is_some() {}
@@ -3265,7 +3211,8 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         });
                         continue;
                     }
-                    if let Some(request) = (!frame.header.flags.is_binary()
+                    if let Some(request) = (own
+                        && !frame.header.flags.is_binary()
                         && frame.body.len() <= MAX_REQUEST_BYTES)
                         .then(|| harness_ops::WireRequest::parse(&frame.body))
                         .flatten()
@@ -3288,11 +3235,12 @@ async fn serve_control<R: AsyncRead + Unpin>(
                             send(tx, error(&frame, "busy", "bounded query queue full")?).await?;
                             continue;
                         }
-                        let Some(management) = management.clone() else {
+                        let management = management.clone();
+                        if !request.needs_runner() && management.is_none() {
                             send(tx, error(&frame, "unavailable", "harness management has no module data directory")?).await?;
                             continue;
-                        };
-                        let question = request.confirmation(&management).map(|summary| {
+                        }
+                        let question = request.confirmation(management.as_deref()).map(|summary| {
                             summary.map(|summary| confirmations.ask(tx, &frame, op, summary))
                         });
                         let question = match question {
@@ -3307,9 +3255,18 @@ async fn serve_control<R: AsyncRead + Unpin>(
                             }
                         };
                         let egress = tx.clone();
+                        let serving = serving.clone();
                         event_jobs.spawn(async move {
                             let response = operator_confirm::then(&frame, question, async {
-                                match request.serve(&management).await {
+                                let runner = if request.needs_runner() {
+                                    match served_once_started(serving).await {
+                                        Ok((runner, _, _)) => Some(runner),
+                                        Err(why) => return error(&frame, "unavailable", &why),
+                                    }
+                                } else {
+                                    None
+                                };
+                                match request.serve(management.as_deref(), runner.as_deref()).await {
                                     Ok(value) => reply(&frame, FrameType::Response, value?),
                                     Err(refusal) => refusal_frame(&frame, &refusal),
                                 }
@@ -3763,6 +3720,18 @@ impl Drop for StreamLog {
     }
 }
 
+/// Whether `body` calls an operation of a session, such as `session.send`.
+fn session_call(body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Method<'a> {
+        #[serde(borrow)]
+        method: std::borrow::Cow<'a, str>,
+    }
+    serde_json::from_slice::<Method<'_>>(body).is_ok_and(|body| {
+        body.method.starts_with("session.") && crate::runner::serves(&body.method, None)
+    })
+}
+
 fn event_operation(frame: &Frame) -> Option<&'static str> {
     if frame.body.len() > MAX_REQUEST_BYTES {
         return None;
@@ -3883,9 +3852,12 @@ async fn control(frame: &Frame, health: &Arc<Health>) -> Result<Frame, Error> {
     if body.get("op").and_then(|op| op.as_str()) == Some("route.bind") {
         // The scope field is daemon-supplied caller metadata, retained by the dispatch router.
         // Remove it before parsing the closed route-bind DTO so new metadata attributes from
-        // a newer daemon do not prevent an otherwise valid connection.
-        if let Some(object) = body.as_object_mut() {
-            object.remove("scope");
+        // a newer daemon do not prevent an otherwise valid connection. A scope that can't be
+        // read at all refuses the bind: a route without one has more rights than a scoped one.
+        let scope = body.as_object_mut().and_then(|bind| bind.remove("scope"));
+        if let Some(scope) = scope.filter(|scope| !scope.is_null()) {
+            serde_json::from_value::<subc_protocol::scope::ScopeStamp>(scope)
+                .map_err(|_| "the route's scope can't be read")?;
         }
     }
     let request: ModuleControlRequest = serde_json::from_value(body)?;
@@ -4386,6 +4358,33 @@ mod runner_wire_tests {
         task.await.unwrap().unwrap();
     }
 
+    /// A route without a scope may do more than a scoped one, so a scope that can't be read
+    /// refuses the bind. A member that a newer service adds to a scope doesn't.
+    #[tokio::test]
+    async fn a_bind_whose_scope_cannot_be_read_is_refused() {
+        let health = Arc::new(Health::default());
+        let scope = json!({"owner": {"kind": "reserved", "module_id": "prefrontal-core"},
+            "ref": "scope-1", "scope_epoch": 1, "kind": "head", "owner_authorized": false});
+        let mut newer = scope.clone();
+        newer["added_later"] = json!({"any": "thing"});
+        let mut unknown = scope.clone();
+        unknown["kind"] = json!("added-later");
+        for (scope, bound) in [
+            (json!(null), true),
+            (scope, true),
+            (newer, true),
+            (unknown, false),
+            (json!("scope-1"), false),
+        ] {
+            let bind = json!({"op": "route.bind", "route_channel": 7, "epoch": 1, "scope": scope,
+                "principal": {"kind": "direct"}, "identity": {"harness": "desktop", "session": ""},
+                "target": {"kind": "management_surface", "module_id": crate::MODULE_ID}});
+            let body = serde_json::to_vec(&bind).unwrap();
+            let frame = Frame::build(FrameType::Request, flags(), 0, 0, 1, body).unwrap();
+            assert_eq!(control(&frame, &health).await.is_ok(), bound, "{bind}");
+        }
+    }
+
     async fn import_wire_frame(
         client: &mut tokio::io::DuplexStream,
         replies: &mut mpsc::Receiver<Frame>,
@@ -4709,10 +4708,11 @@ mod runner_wire_tests {
         let task = tokio::spawn(async move {
             serve_with_runner(&mut server, &tx, Arc::new(Health::default()), None, None).await
         });
-        let hosts: [(&str, &[&str]); 3] = [
+        let hosts: [(&str, &[&str]); 4] = [
             ("opencode2", crate::runner::OPS_OPENCODE2),
             (crate::pi_head::HARNESS, crate::runner::OPS_PI),
             ("claude-code", crate::runner::OPS_CLAUDE_CODE),
+            ("antigravity", crate::runner::OPS_ANTIGRAVITY),
         ];
         for (channel, (harness, ops)) in (7u16..).zip(hosts) {
             assert!(!ops.is_empty(), "{harness}");
@@ -4755,6 +4755,33 @@ mod runner_wire_tests {
         }
         drop(client);
         task.await.unwrap().unwrap();
+    }
+
+    /// A call that the frame loop takes for a session's passes over the module's own operations.
+    #[test]
+    fn no_operation_of_the_modules_own_is_taken_for_a_sessions() {
+        let called = |method: &str| {
+            session_call(&serde_json::to_vec(&json!({"method": method, "params": {}})).unwrap())
+        };
+        assert!(called("session.send") && called("session.entries"));
+        for own in [
+            "events_get",
+            diagnostics_findings::OPERATION,
+            crate::agent_streams::RESTORE_OPERATION,
+            retention_apply::OPERATION,
+            pi_repair::OPERATION,
+            chat_import::LIST_SOURCES,
+            crate::runner::harness_move::LIST_PAGE,
+            // The first view after a change of harness (`harness_move::calls`).
+            "session.install_view",
+            crate::scenario_copy::OPERATION,
+            "harness.status",
+        ] {
+            assert!(!called(own), "{own}");
+        }
+        assert!(!session_call(
+            br#"{"method":"session.send","method":"events_get"}"#
+        ));
     }
 
     /// The member names of a RESPONSE body, which must be a JSON object.

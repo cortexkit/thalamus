@@ -104,7 +104,8 @@ impl RuntimeTree {
             if directory_id(&partial)? != staged {
                 return Err(at(&partial, "staging directory was replaced"));
             }
-            publish_new(&partial, &destination).map_err(|error| at(&destination, error))?;
+            files::retry_held(|| publish_new(&partial, &destination))
+                .map_err(|error| at(&destination, error))?;
             files::sync_dir(&plugins)
         })();
 

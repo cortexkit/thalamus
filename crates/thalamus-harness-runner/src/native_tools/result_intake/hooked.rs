@@ -4,7 +4,7 @@
 //! The contract's [`HookedResult`] holds the text and the structured data, bounds what a hook
 //! is sent, and makes the final cut. This module puts a provider's reply into one, whatever
 //! form the reply came in, and puts the finished result back into the reply.
-use super::{HostErrorLimit, HostFailedResults, Outcome};
+use super::{HostErrorLimit, HostFailedResults, Outcome, Save};
 use crate::tool_result;
 use cortexkit_role_llm_runner::tool_result_limit::{
     self as limit, AddedTextTooLong, FinishedResult, HookBlocks, HookedResult, ResultCut,
@@ -34,6 +34,7 @@ const KEPT_WHEN_DATA_CHANGED: &[&str] = &[
 ];
 
 /// A reply on its way through its hooks.
+#[derive(Clone)]
 pub(crate) struct HookedReply {
     held: HookedResult,
     /// The reply's pictures as they came. [`HookedResult`] holds a stand-in for each, since an
@@ -134,34 +135,27 @@ impl HookedReply {
         failed: Option<&HostErrorLimit>,
         succeeded: Option<&HostErrorLimit>,
     ) -> (Value, Option<ResultCut>) {
-        let was_failed = tool_result::failed(&body);
         let finished = self.held.finish_for_host(failed, succeeded);
         if !finished.fits_host {
             tracing::warn!(target: "native_tools",
                 "what a result's hooks added is over the host's own limit by itself; the host will shorten it");
         }
-        let cut = finished.cut;
-        let mut members = kept_members(body, &finished, was_failed);
-        // Hosts prefer an older reply's `output` string to its content.
-        if self.has_text {
-            if members.get("output").is_some_and(Value::is_string) {
-                members.remove("output");
-            }
-            let mut pictures = self.pictures.into_iter();
-            let content = finished.result.content.into_iter().map(|part| match part {
-                ContentPart::Image(_) => {
-                    let picture = pictures.next().unwrap_or_default();
-                    if finished.replaced {
-                        only(picture, KEPT_OF_PICTURE)
-                    } else {
-                        picture
-                    }
-                }
-                part => json!(part),
-            });
-            members.insert("content".into(), content.collect());
-        }
-        (Value::Object(members), cut)
+        put_back(body, finished, self.pictures, self.has_text)
+    }
+
+    /// [`Self::finish`] with a note that names the file from `save`. `None` when the note
+    /// can't name one: not all of the text may be saved, `save` has no file, or the host's
+    /// limit has no room for the name.
+    pub(super) fn finish_named(
+        self,
+        body: Value,
+        failed: Option<&HostErrorLimit>,
+        succeeded: Option<&HostErrorLimit>,
+        save: Save<'_>,
+    ) -> Option<(Value, Option<ResultCut>)> {
+        let finished = self.held.finish_for_host_saving(failed, succeeded, save);
+        finished.saved.as_ref()?;
+        Some(put_back(body, finished, self.pictures, self.has_text))
     }
 
     /// The refusal `code` with this text as its message, cut to the shared limits and to what
@@ -208,6 +202,64 @@ impl HookedReply {
         let cut = finished.cut;
         (refusal(&finished.into_message(), &detail), cut)
     }
+
+    /// The refusal that [`Self::finish_refusal`] gave, whose detail is `detail`, with a note
+    /// that names the file from `save`, or `None` as in [`Self::finish_named`].
+    pub(super) fn finish_refusal_named(
+        self,
+        code: String,
+        detail: Value,
+        host: Option<(HostFailedResults, HostErrorLimit)>,
+        save: Save<'_>,
+    ) -> Option<(Outcome, Option<ResultCut>)> {
+        let refusal = |message: &str| Outcome::ProviderError {
+            code: code.clone(),
+            message: message.to_owned(),
+            detail: detail.clone(),
+        };
+        let finished = match host {
+            None => self.held.finish_saving(save),
+            Some((host, max)) => {
+                let render = |text: &str| (host.refusal_text)(&refusal(text));
+                self.held.finish_refusal_rendered_saving(&max, render, save)
+            }
+        };
+        finished.saved.as_ref()?;
+        let cut = finished.cut;
+        Some((refusal(&finished.into_message()), cut))
+    }
+}
+
+/// `finished` put into `body`, the reply that it came from, with what may be kept beside it.
+fn put_back(
+    body: Value,
+    finished: FinishedResult,
+    pictures: Vec<Value>,
+    has_text: bool,
+) -> (Value, Option<ResultCut>) {
+    let cut = finished.cut;
+    let was_failed = tool_result::failed(&body);
+    let mut members = kept_members(body, &finished, was_failed);
+    // Hosts prefer an older reply's `output` string to its content.
+    if has_text {
+        if members.get("output").is_some_and(Value::is_string) {
+            members.remove("output");
+        }
+        let mut pictures = pictures.into_iter();
+        let content = finished.result.content.into_iter().map(|part| match part {
+            ContentPart::Image(_) => {
+                let picture = pictures.next().unwrap_or_default();
+                if finished.replaced {
+                    only(picture, KEPT_OF_PICTURE)
+                } else {
+                    picture
+                }
+            }
+            part => json!(part),
+        });
+        members.insert("content".into(), content.collect());
+    }
+    (Value::Object(members), cut)
 }
 
 /// The parts of an older provider's reply that a model gets, with each picture's own part in

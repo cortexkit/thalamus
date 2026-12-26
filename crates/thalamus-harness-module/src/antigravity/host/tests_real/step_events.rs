@@ -19,7 +19,7 @@ async fn events(publisher: &crate::session_events::Publisher) -> Vec<(StepFinish
 
 /// The billing rows of the run's planner requests, oldest first, as (attempt id, counts).
 fn billed(module: &Module, run: &str) -> Vec<(String, Value)> {
-    let payer = module.runner.payer().unwrap();
+    let payer = module.payer();
     payer
         .store()
         .with_read(|db| {
