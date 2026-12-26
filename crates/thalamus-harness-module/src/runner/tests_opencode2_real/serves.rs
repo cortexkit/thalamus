@@ -74,7 +74,7 @@ async fn real_opencode2_serves_uses_the_catalog_and_excludes_an_unsupported_driv
     let rows = if answer.is_ok() {
         let host = running.host();
         let client = host.fork_client().await.unwrap();
-        let (directory, _) = host.settle_served_models(&client).await.unwrap();
+        let (directory, ..) = host.settle_served_models(&client).await.unwrap();
         client.models(directory).await.unwrap()
     } else {
         vec![]
@@ -113,7 +113,7 @@ async fn real_opencode2_serves_uses_the_catalog_and_excludes_an_unsupported_driv
     assert_eq!(
         answer["serves"]["harnesses"],
         json!({
-            "claude-code": [], "pi": [],
+            "antigravity": [], "claude-code": [], "pi": [],
             "opencode2": [{"provider": "opencode-go", "models": expected}],
         })
     );

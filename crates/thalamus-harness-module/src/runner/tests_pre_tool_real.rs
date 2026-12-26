@@ -163,6 +163,21 @@ pub(crate) async fn a_denied_and_a_rewritten_call(mut chat: Chat<'_>) {
     assert_eq!(ends[0]["reason"], "pre_tool_denied", "{ends:?}");
     assert_eq!(ends[1]["outcome"], "ok", "{ends:?}");
     assert!(ends[1].get("reason").is_none(), "{ends:?}");
+    // The refused call ran under no definition, so nothing names one for it. The call that
+    // was sent is told live with the pin its display row shows.
+    let shown_pin = |event: &Value| {
+        let parts = display["messages"].as_array().unwrap().iter();
+        let mut parts =
+            parts.flat_map(|entry| entry["row"]["parts"].as_array().into_iter().flatten());
+        let part = parts
+            .find(|part| part["type"] == "tool_call" && part["call_key"] == event["call_key"])
+            .unwrap_or_else(|| panic!("no display row for {event}: {display}"));
+        part["schema_pin"].clone()
+    };
+    assert!(ends[0].get("schema_pin").is_none(), "{ends:?}");
+    assert!(shown_pin(ends[0]).is_null(), "{display}");
+    assert!(ends[1]["schema_pin"].is_string(), "{ends:?}");
+    assert_eq!(ends[1]["schema_pin"], shown_pin(ends[1]), "{display}");
 
     let describe = read(&chat, chat.owner, "role.describe", json!({})).await;
     let offered = describe["step_hooks"].as_array().unwrap();

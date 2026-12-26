@@ -1090,9 +1090,7 @@ async fn dispatch_sample(runner: &crate::runner::Runner, request: &Value) -> Val
 #[cfg(feature = "test-support")]
 #[tokio::test]
 async fn import_record_prepare_samples_v1() {
-    use thalamus_harness_runner::test_assembly::{
-        use_module_assembly, ModuleAssembly, TEST_MOVE_FALLBACKS,
-    };
+    use thalamus_harness_runner::test_assembly::{use_module_assembly, ModuleAssembly};
 
     const CHILD: &str = "THALAMUS_TEST_IMPORT_PREPARE_SAMPLES_CHILD";
     let Some(output) = std::env::var_os("THALAMUS_TEST_IMPORT_PREPARE_SAMPLES_DIR") else {
@@ -1162,7 +1160,6 @@ async fn import_record_prepare_samples_v1() {
     use_module_assembly(ModuleAssembly {
         adapters: crate::runner_assembly::adapters(),
         move_hosts: |_| Box::new(Hosts::default()),
-        fallbacks: TEST_MOVE_FALLBACKS,
     });
     let f = fixture_for("pi");
     f.runner.set_harness_move_root(f._dir.path().to_owned());

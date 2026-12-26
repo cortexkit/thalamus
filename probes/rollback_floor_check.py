@@ -70,6 +70,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from pathlib import Path
 
 
 class CannotMeasure(Exception):
@@ -114,6 +115,12 @@ def binary_chains(binary: str) -> dict[str, int]:
     return chains
 
 
+def store_uri(path: str, more: str = "") -> str:
+    """The read-only SQLite URI of the file `path`. SQLite decodes `%20` in a URI and ends the
+    path at `?` or `#`, so a path put in as it is could name another file."""
+    return f"{Path(path).absolute().as_uri()}?mode=ro{more}"
+
+
 def read_versions(uri: str) -> list[tuple[str, int]]:
     return read_store(uri)[0]
 
@@ -142,7 +149,7 @@ def read_store(uri: str) -> tuple[list[tuple[str, int]], int]:
 def store_state(path: str) -> tuple[dict[str, int], int]:
     # Read-only URI: the live module holds this store, and the check must not write to it.
     try:
-        rows, applied = read_store(f"file:{path}?mode=ro")
+        rows, applied = read_store(store_uri(path))
     except sqlite3.Error as err:
         # A fresh `sqlite3 .backup` of the store keeps its WAL journal mode but has no
         # -shm file, and a read-only open cannot create one, so it fails with "unable
@@ -152,7 +159,7 @@ def store_state(path: str) -> tuple[dict[str, int], int]:
         if os.path.exists(f"{path}-wal"):
             raise CannotMeasure(f"{path}: {err}") from err
         try:
-            rows, applied = read_store(f"file:{path}?mode=ro&immutable=1")
+            rows, applied = read_store(store_uri(path, "&immutable=1"))
         except sqlite3.Error as retry_err:
             raise CannotMeasure(f"{path}: {err}; immutable read: {retry_err}") from retry_err
         print(f"{path}: read as immutable (WAL-mode copy with no -wal file)")
@@ -210,12 +217,12 @@ def store_holds(path: str, table: str, query: str) -> bool:
             conn.close()
 
     try:
-        return read(f"file:{path}?mode=ro")
+        return read(store_uri(path))
     except sqlite3.Error as err:
         if os.path.exists(f"{path}-wal"):
             raise CannotMeasure(f"{path}: {err}") from err
         try:
-            return read(f"file:{path}?mode=ro&immutable=1")
+            return read(store_uri(path, "&immutable=1"))
         except sqlite3.Error as retry_err:
             raise CannotMeasure(f"{path}: {err}; immutable read: {retry_err}") from retry_err
 

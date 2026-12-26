@@ -49,12 +49,11 @@ required-features = ["restart-survival-real"]
 
 [dependencies]
 # Verifies the signed harness version list.
-cortexkit-trust = "=0.1.0"
+cortexkit-trust = { version = "=0.1.4", features = ["file-store"] }
 ed25519-dalek = "2.2"
 cortexkit-doctor = "=0.4.2"
 cortexkit-role-agent-data = { workspace = true }
 cortexkit-role-compaction = { workspace = true }
-cortexkit-tokens = { workspace = true }
 cortexkit-compaction-view = { workspace = true }
 thalamus-host-supervisor = { path = "../thalamus-host-supervisor" }
 thalamus-holder = { path = "../thalamus-holder" }
@@ -79,12 +78,9 @@ subc-jsonc = { workspace = true }
 tempfile = { workspace = true }
 subc-os = { workspace = true }
 cortexkit-role-tool-provider = { workspace = true }
-cortexkit-role-step-transform-provider = { workspace = true }
 cortexkit-paths = { workspace = true }
 # Inline events retain the content digest required by routing's durable reader.
-cortexkit-bus-client = "0.5"
-cortexkit-bus-naming = "=0.5.29"
-cortexkit-bus-nats = "=0.5.9"
+cortexkit-bus-client = "0.7"
 async-nats = "=0.50.0"
 futures-util = "0.3"
 base64 = "0.22"
@@ -118,7 +114,6 @@ zeroize = "1.9"
 # The vault supplies subscriptions and explicitly routed gateway credentials. The
 # shared Anthropic policy supplies OAuth headers and distinguishes quota from throttle.
 cortexkit-anthropic-policy = { workspace = true }
-cortexkit-length-refusal = { workspace = true }
 cortexkit-claustrum-client = { workspace = true }
 # The manifest and gateway share routing's auth spelling; declaration tests use its parser.
 cortexkit-role-routing = "=0.9.2"
@@ -151,7 +146,11 @@ cortexkit-windows-program-info = "0.1"
 broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "6909d6ea35af8fe1bc9afa6f2148c37898540ccb" }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+plist = "1.11"
+
 [dev-dependencies]
+plist = "1.11"
 rcgen = { workspace = true }
 tokio-rustls = { workspace = true }
 cortexkit-doctor-conformance = "=0.4.2"
