@@ -9,7 +9,8 @@ import type { OpenBody, OpenState, ReportedModel } from "../wire.ts";
 const OLDEST_VERSION = "1.6.0";
 
 // Why a head doesn't attach from Pi `version`, in the words the module uses too
-// (`pi_refusal` in its harness_versions/pi.rs). Undefined for 1.6.0 and every later 1.x.
+// (`pi_refusal` in its harness_versions/pi.rs). Undefined for 1.6.0 and every
+// later one: whether a newer one works is for the module, which reads the signed version list.
 export function versionRefusal(version: unknown): string | undefined {
   const parts = typeof version === "string" ? /^(\d+)\.(\d+)\.(\d+)(-.+)?(?:\+.*)?$/.exec(version) : null;
   if (!parts) {
@@ -20,9 +21,6 @@ export function versionRefusal(version: unknown): string | undefined {
   // A pre-release comes before the release it is named after.
   if (at === -1 ? parts[4] !== undefined : Number(parts[at + 1]) < oldest[at]!) {
     return `Pi ${version} is too old for CortexKit. It needs Pi ${OLDEST_VERSION} or newer.`;
-  }
-  if (Number(parts[1]) > oldest[0]!) {
-    return `Pi ${version} is too new for this CortexKit. It needs a Pi ${oldest[0]}.x, ${OLDEST_VERSION} or newer.`;
   }
   return undefined;
 }

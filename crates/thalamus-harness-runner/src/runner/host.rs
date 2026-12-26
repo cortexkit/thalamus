@@ -13,6 +13,8 @@ use thalamus_harness::{
     read_surface::{ReadError, Usage},
 };
 
+pub use super::model_unavailable::ModelUnavailable;
+
 pub const CLAUDE_CODE: &str = "claude-code";
 pub const ANTIGRAVITY: &str = "antigravity";
 pub const OPENCODE2: &str = "opencode2";
@@ -1297,6 +1299,24 @@ pub trait Host: std::any::Any + Send + Sync {
     /// otherwise. Every variant by default.
     fn selects_variant(&self, _model: &OpenModel, _variant: &str) -> bool {
         true
+    }
+    /// Why no turn could run on `model` now. Asked at every message, before anything of it is
+    /// stored, and again when its turn starts; the message is then refused, or ends undelivered.
+    ///
+    /// [`ModelUnavailable::NotSignedIn`] only when the credential vault answered just now and
+    /// holds no active login that the host would use for the provider. `None` in every doubt,
+    /// such as a vault that can't be asked: a wrong refusal stops a chat that works. An answer
+    /// that waits for the vault takes at most two seconds.
+    ///
+    /// By default the host can't tell. Whether the list of models published for its harness
+    /// ([`super::serves::State`]) lacks the model isn't the host's to answer.
+    async fn model_unavailable(&self, _model: &OpenModel) -> Option<ModelUnavailable> {
+        None
+    }
+    /// Whether a running program of this host offers `model`, for a host whose published list
+    /// can lag behind its programs or be read from another one. Such a model isn't unknown.
+    fn offers_model(&self, _model: &OpenModel) -> bool {
+        false
     }
     /// The model the host has in use for the session now, when it keeps one on the
     /// session and can say; `None` otherwise. Read without changing anything.

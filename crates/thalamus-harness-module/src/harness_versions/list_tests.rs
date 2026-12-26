@@ -97,6 +97,11 @@ pub(crate) fn expired() -> Timestamp {
     "2040-01-02T00:00:00Z".parse().unwrap()
 }
 
+/// When nothing is installed from [`BUNDLE`] any more.
+pub(crate) fn too_old() -> Timestamp {
+    "2040-04-01T00:00:00Z".parse().unwrap()
+}
+
 /// A list with `harnesses`, signed by the key that [`active`] trusts.
 pub(crate) fn signed_bundle(harnesses: Value) -> Vec<u8> {
     signed_list(1, harnesses)
@@ -230,7 +235,7 @@ fn bundled_list_starts_offline_and_persists_exact_document_digest() {
     let list = boot(dir.path(), &trust);
     assert_eq!(list.held_seq(), Some(1));
     assert_eq!(
-        list.label(Harness::ClaudeCode, "2.1.9", Some(&trust), now()),
+        list.label(Harness::ClaudeCode, "2.1.9", Some(&trust)),
         Label::KnownBroken {
             reason: "Exits while reading café"
         }
@@ -245,7 +250,7 @@ fn bundled_list_starts_offline_and_persists_exact_document_digest() {
     drop(list);
 
     let reopened = ListState::open(dir.path(), Some(&trust), now(), None);
-    assert_eq!(reopened.revalidate(Some(&trust), now()).unwrap(), Some(1));
+    assert_eq!(reopened.revalidate(Some(&trust)).unwrap(), Some(1));
     assert_eq!(default(&reopened, &trust, now()).as_deref(), Ok("2.1.10"));
 }
 
@@ -330,7 +335,7 @@ fn signed_invalid_documents_never_advance_or_replace_the_list() {
             "valid_until",
         ),
         (
-            seq_two.replace("2040-01-01T00:00:00Z", "2040-01-01T00:00:01Z"),
+            seq_two.replace("2040-01-01T00:00:00Z", "2040-01-02T00:00:01Z"),
             "issued_at",
         ),
         (
@@ -385,7 +390,7 @@ fn restart_never_uses_older_or_conflicting_cache_or_bundle_and_can_recover() {
         let restarted = ListState::open(dir.path(), Some(&trust), now(), Some(bundle));
         assert_eq!(restarted.held_seq(), None);
         assert_eq!(
-            restarted.label(Harness::ClaudeCode, "2.1.10", Some(&trust), now()),
+            restarted.label(Harness::ClaudeCode, "2.1.10", Some(&trust)),
             Label::NotVerifiedYet
         );
         assert_eq!(
@@ -412,54 +417,103 @@ fn restart_never_uses_older_or_conflicting_cache_or_bundle_and_can_recover() {
 }
 
 #[test]
-fn list_use_rechecks_freshness_and_key_state_even_with_a_held_body() {
+fn list_use_rechecks_the_key_state_and_outlives_the_lists_end() {
     let active = active();
     let closed = trust("harness-versions", "retired", None);
     let with_history = trust("harness-versions", "compromised", Some((1, BUNDLE_DIGEST)));
     let dir = data_dir();
     let list = boot(dir.path(), &active);
     assert_eq!(default(&list, &active, now()).as_deref(), Ok("2.1.10"));
-    for (trust, time) in [
-        (&closed, now()),
-        (&active, expired()),
-        (&with_history, expired()),
-    ] {
-        assert_eq!(list.held_seq(), Some(1));
-        assert!(matches!(
-            list.revalidate(Some(trust), time),
-            Err(ListError::Rejected(_))
-        ));
+    assert_eq!(list.held_seq(), Some(1));
+    assert!(matches!(
+        list.revalidate(Some(&closed)),
+        Err(ListError::Rejected(_))
+    ));
+    assert_eq!(
+        list.label(Harness::ClaudeCode, "2.1.10", Some(&closed)),
+        Label::NotVerifiedYet
+    );
+    assert_eq!(default(&list, &closed, now()), Err(DefaultRefusal::NoList));
+    let update = |trust, time| {
+        list.update_available(
+            Harness::ClaudeCode,
+            "linux-x64",
+            Some("2.1.9"),
+            Some(trust),
+            time,
+        )
+    };
+    assert_eq!(update(&closed, now()), None);
+    for trust in [&active, &with_history] {
+        assert_eq!(default(&list, trust, expired()).as_deref(), Ok("2.1.10"));
+        assert_eq!(update(trust, expired()), Some(true));
         assert_eq!(
-            list.label(Harness::ClaudeCode, "2.1.10", Some(trust), time),
-            Label::NotVerifiedYet
+            default(&list, trust, too_old()),
+            Err(DefaultRefusal::ListExpired(expired()))
         );
-        assert_eq!(default(&list, trust, time), Err(DefaultRefusal::NoList));
-        assert_eq!(
-            list.update_available(
-                Harness::ClaudeCode,
-                "linux-x64",
-                Some("2.1.9"),
-                Some(trust),
-                time
-            ),
-            None
-        );
+        assert_eq!(update(trust, too_old()), None);
     }
     assert_eq!(
         default(&list, &with_history, now()).as_deref(),
         Ok("2.1.10")
     );
     assert_eq!(
-        list.label(Harness::ClaudeCode, "2.1.10", Some(&with_history), now()),
+        list.label(Harness::ClaudeCode, "2.1.10", Some(&with_history)),
         Label::Verified
     );
 
     let floor = files(dir.path()).0;
     fs::remove_file(dir.path().join(CACHE_FILE)).unwrap();
+    // The record says that it was accepted, so it is taken again after its end.
     let reopened = ListState::open(dir.path(), Some(&active), expired(), Some(BUNDLE));
-    assert_eq!(reopened.held_seq(), None);
+    assert_eq!(reopened.held_seq(), Some(1));
     assert_eq!(fs::read(dir.path().join(HIGH_WATER_FILE)).unwrap(), floor);
+}
+
+/// Whether a version is known to be broken doesn't depend on the list's age, or on a restart.
+#[test]
+fn the_last_accepted_list_keeps_its_judgements_after_its_end() {
+    let active = active();
+    let dir = data_dir();
+    drop(boot(dir.path(), &active));
+    let restarted = ListState::open(dir.path(), Some(&active), too_old(), None);
+    assert_eq!(restarted.held_seq(), Some(1));
+    assert_eq!(
+        restarted.label(Harness::ClaudeCode, "2.1.10", Some(&active)),
+        Label::Verified
+    );
+    assert!(matches!(
+        restarted.label(Harness::ClaudeCode, "2.1.9", Some(&active)),
+        Label::KnownBroken { .. }
+    ));
+}
+
+/// Somebody between this computer and the server could hand out a list that ran out long ago.
+#[test]
+fn a_list_that_was_never_accepted_is_refused_for_its_time_and_says_so() {
+    let active = active();
+    let dir = data_dir();
+    let mut list = ListState::open(dir.path(), Some(&active), expired(), None);
+    assert_eq!(
+        default(&list, &active, expired()),
+        Err(DefaultRefusal::NoList)
+    );
+    let days = |days: i64| jiff::SignedDuration::from_hours(24 * days);
+    let early = now().checked_sub(days(2)).unwrap();
+    for (time, refusal) in [
+        (expired(), DefaultRefusal::ListExpired(expired())),
+        (early, DefaultRefusal::ClockWrong(early)),
+    ] {
+        assert!(list.accept(BUNDLE, Some(&active), time).is_err());
+        assert_eq!(list.held_seq(), None);
+        assert_eq!(default(&list, &active, time), Err(refusal));
+    }
     assert!(!dir.path().join(CACHE_FILE).exists());
+
+    // A clock that is a few hours behind gets the list.
+    let behind = now().checked_sub(days(1)).unwrap();
+    list.accept(BUNDLE, Some(&active), behind).unwrap();
+    assert_eq!(default(&list, &active, behind).as_deref(), Ok("2.1.10"));
 }
 
 #[test]
@@ -502,10 +556,7 @@ fn closed_key_requires_the_exact_granted_sequence_and_raw_signed_digest() {
     assert!(!dir.path().join(CACHE_FILE).exists());
 
     assert_eq!(list.accept(BUNDLE, Some(&with_history), now()).unwrap(), 1);
-    assert_eq!(
-        list.revalidate(Some(&with_history), now()).unwrap(),
-        Some(1)
-    );
+    assert_eq!(list.revalidate(Some(&with_history)).unwrap(), Some(1));
     let active = active();
     list.accept(&envelope(&product_seq("2")), Some(&active), now())
         .unwrap();
@@ -526,7 +577,7 @@ fn damaged_high_water_is_never_repaired_and_install_gets_list_damaged() {
         let held = boot(dir.path(), &active);
         fs::write(dir.path().join(HIGH_WATER_FILE), damaged).unwrap();
         assert_eq!(
-            held.label(Harness::ClaudeCode, "2.1.10", Some(&active), now()),
+            held.label(Harness::ClaudeCode, "2.1.10", Some(&active)),
             Label::NotVerifiedYet
         );
         assert_eq!(
@@ -556,6 +607,36 @@ fn damaged_high_water_is_never_repaired_and_install_gets_list_damaged() {
     );
     assert!(dir.path().join(HIGH_WATER_FILE).is_dir());
     assert!(!dir.path().join(CACHE_FILE).exists());
+}
+
+/// A disk that fails for a moment says nothing about the record, but a damaged one stays refused.
+#[test]
+fn a_high_water_that_cant_be_read_now_is_read_again() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let active = active();
+    let dir = data_dir();
+    let mut list = boot(dir.path(), &active);
+    let (high_water, _) = files(dir.path());
+    list.unreadable.store(true, Relaxed);
+    assert!(matches!(
+        list.revalidate(Some(&active)),
+        Err(ListError::Storage(_))
+    ));
+    assert_eq!(default(&list, &active, now()), Err(DefaultRefusal::NoList));
+    assert!(list.accept(BUNDLE, Some(&active), now()).is_err());
+    list.unreadable.store(false, Relaxed);
+    assert_eq!(default(&list, &active, now()).as_deref(), Ok("2.1.10"));
+
+    fs::write(dir.path().join(HIGH_WATER_FILE), "bad").unwrap();
+    assert!(matches!(
+        list.revalidate(Some(&active)),
+        Err(ListError::Damaged(_))
+    ));
+    fs::write(dir.path().join(HIGH_WATER_FILE), high_water).unwrap();
+    assert!(matches!(
+        list.revalidate(Some(&active)),
+        Err(ListError::Damaged(_))
+    ));
 }
 
 #[test]
@@ -620,10 +701,8 @@ fn rejected_lists_warn_with_the_reason() {
         Some(&trust),
         "invalid list signature",
     );
-    assert_eq!(
-        default(&list, &trust, expired()),
-        Err(DefaultRefusal::NoList)
-    );
+    let mut empty = ListState::open(data_dir().path(), Some(&trust), expired(), None);
+    assert!(empty.accept(BUNDLE, Some(&trust), expired()).is_err());
     assert_eq!(
         *warnings.0.lock().unwrap(),
         ["invalid list signature", "list valid_until has passed"]

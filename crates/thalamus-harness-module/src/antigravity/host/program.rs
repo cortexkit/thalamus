@@ -7,6 +7,7 @@ use crate::harness_install::VersionPin;
 use crate::harness_ops::FileStamp;
 use crate::harness_programs::{Following, NotStarted, Programs};
 use crate::runner::program_refusal::{NoProgram, ProgramCheck};
+use crate::runner::serves::{Absent, NoList};
 
 const AGENT: DiscoverableHarness = DiscoverableHarness::Antigravity;
 
@@ -266,9 +267,14 @@ impl AntigravityHost {
             }
             Source::Installed(programs, _) => {
                 let serves = runner.serves.clone();
-                let publish = programs.on_change(AGENT, move |found| {
-                    let models = found.as_deref().map(list).unwrap_or_default();
-                    serves.replace(HARNESS, Some(models));
+                let company = self.company_settings_path();
+                let publish = programs.on_change(AGENT, move |found| match found {
+                    // Every start would be refused, so routing shouldn't choose Antigravity.
+                    Ok(_) if crate::antigravity::company::check(&company).is_err() => {
+                        serves.withdraw(HARNESS, NoList::Absent(Absent::NotAllowed))
+                    }
+                    Ok(version) => serves.replace(HARNESS, Some(list(version))),
+                    Err(why) => serves.withdraw(HARNESS, why.into()),
                 });
                 Some([publish, programs.follow(AGENT)])
             }

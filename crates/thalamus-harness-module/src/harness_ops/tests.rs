@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     fs,
     os::unix::fs::{symlink, MetadataExt},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::Mutex,
     time::Duration,
 };
 
@@ -29,11 +29,13 @@ pub(crate) mod opencode;
 mod opencode_real;
 #[path = "pi_tests.rs"]
 mod pi;
+#[path = "update_tests.rs"]
+mod update;
 
 pub(crate) struct Rig {
     temp: tempfile::TempDir,
     pub(crate) reader: Arc<StatusReader>,
-    expired: Arc<AtomicBool>,
+    clock: Arc<Mutex<Timestamp>>,
 }
 
 impl Rig {
@@ -42,25 +44,29 @@ impl Rig {
     }
 
     fn with_bundle(bundle: &[u8]) -> Self {
+        Self::open(Some(bundle))
+    }
+
+    /// A computer that never got a version list.
+    pub(crate) fn without_list() -> Self {
+        Self::open(None).isolate_wire()
+    }
+
+    fn open(bundle: Option<&[u8]>) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let trust = Arc::new(fixture::active());
-        let list = ListState::open(&root, Some(&trust), fixture::now(), Some(bundle));
-        let expired = Arc::new(AtomicBool::new(false));
-        let clock = expired.clone();
+        let list = ListState::open(&root, Some(&trust), fixture::now(), bundle);
+        let clock = Arc::new(Mutex::new(fixture::now()));
+        let time = clock.clone();
         let list = Arc::new(ListClient::new(list, move || {
-            let now = if clock.load(Ordering::SeqCst) {
-                fixture::expired()
-            } else {
-                fixture::now()
-            };
-            (Some(trust.clone()), now)
+            (Some(trust.clone()), *time.lock().unwrap())
         }));
         let store = InstallStore::new(root.clone());
         Self {
             temp,
             reader: Arc::new(StatusReader::new(root, store, list)),
-            expired,
+            clock,
         }
     }
 
@@ -128,8 +134,13 @@ impl Rig {
         self.reader = Arc::new(reader);
     }
 
+    /// Let so much time pass that nothing is installed from the list any more.
     pub(crate) fn expire_list(&self) {
-        self.expired.store(true, Ordering::SeqCst);
+        self.set_clock(fixture::too_old());
+    }
+
+    pub(crate) fn set_clock(&self, time: Timestamp) {
+        *self.clock.lock().unwrap() = time;
     }
 
     pub(crate) fn store(&self) -> &InstallStore {
@@ -365,7 +376,8 @@ async fn status_rows_prefer_first_usable_copy_and_do_not_probe_unsafe_private_pa
     assert_eq!(
         first,
         &json!({"harness":"claude-code", "state":"needs_update", "source":"person",
-        "path":broken, "version":"2.1.9", "label":"known_broken", "reason":"Exits while reading café", "update_available":true})
+        "path":broken, "version":"2.1.9", "label":"known_broken", "reason":"Exits while reading café", "update_available":true,
+        "newer_version":"2.1.10"})
     );
     let later = rig.script("later/claude.exe", "echo '2.1.400 (Claude Code)'");
     let ready = &rig.rows(&config).await[0];
@@ -433,11 +445,12 @@ pub(crate) async fn until(mut condition: impl FnMut() -> bool) {
 
 #[tokio::test]
 async fn status_rows_share_a_probe_and_recheck_the_list_after_it_finishes() {
-    let list = json!({"claude-code": {"default": "2.1.401", "versions": [
+    let broken = json!({"claude-code": {"default": "2.1.401", "versions": [
         {"version": "2.1.401", "label": "verified"},
         {"version": "2.1.400", "label": "known_broken", "reason": "test"},
     ]}});
-    let rig = Rig::with_bundle(&decisions::signed_bundle(list));
+    let rig = Rig::with_bundle(&decisions::signed_bundle(broken.clone()));
+    let take = |seq, list| rig.reader.list.take(&decisions::signed_list(seq, list));
     let log = rig.path("runs");
     let release = rig.path("release");
     let executable = rig.script(
@@ -450,7 +463,7 @@ async fn status_rows_share_a_probe_and_recheck_the_list_after_it_finishes() {
         .config(json!({"format": 2, "claude_code": {"executable":executable, "version":"2.1.10"}}));
     let read = tokio::join!(rig.rows(&config), rig.rows(&config), async {
         until(|| log.is_file()).await;
-        rig.expired.store(true, Ordering::SeqCst);
+        take(2, decisions::listed("2.1.401", 1, json!({})));
         fs::write(release, "").unwrap();
     });
     for row in [&read.0[0], &read.1[0], &rig.rows(&config).await[0]] {
@@ -460,7 +473,7 @@ async fn status_rows_share_a_probe_and_recheck_the_list_after_it_finishes() {
         assert!(row.get("update_available").is_none());
     }
     assert_eq!(fs::read_to_string(&log).unwrap(), "run\n");
-    rig.expired.store(false, Ordering::SeqCst);
+    take(3, broken);
     assert_eq!(rig.rows(&config).await[0]["state"], "needs_update");
     assert_eq!(fs::read_to_string(log).unwrap(), "run\n");
 }
@@ -578,7 +591,8 @@ async fn status_rows_overlay_real_job_counts_and_failures_without_losing_baselin
     assert_eq!(
         row,
         json!({"harness":"claude-code", "state":"installing", "source":"person",
-        "path":executable, "version":"2.1.9", "label":"known_broken", "update_available":true, "received_bytes":0})
+        "path":executable, "version":"2.1.9", "label":"known_broken", "update_available":true, "newer_version":"2.1.10",
+        "received_bytes":0})
     );
 
     transport
@@ -700,7 +714,7 @@ async fn a_data_folder_behind_a_link_is_read_like_any_other() {
     assert_eq!(reader.root, folder);
     assert!(reader
         .list
-        .read(|state, trust, now| state.revalidate(trust, now).is_ok()));
+        .read(|state, trust, _| state.revalidate(trust).is_ok()));
     assert_eq!(
         reader
             .store

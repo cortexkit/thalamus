@@ -113,7 +113,7 @@ async fn real_opencode2_serves_uses_the_catalog_and_excludes_an_unsupported_driv
     assert_eq!(
         answer["serves"]["harnesses"],
         json!({
-            "claude-code": [], "pi": [],
+            "antigravity": [], "claude-code": [], "pi": [],
             "opencode2": [{"provider": "opencode-go", "models": expected}],
         })
     );

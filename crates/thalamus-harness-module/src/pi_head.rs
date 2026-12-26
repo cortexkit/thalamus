@@ -15,7 +15,7 @@ use crate::{
         export::ExportFile,
         host::{
             ChatPlace, ExportCount, ExportError, Host, HostExport, HostState, Launch, Launched,
-            ModelsUnknown, TurnEnding,
+            ModelUnavailable, ModelsUnknown, TurnEnding,
         },
         store::{harness_content::ContentLocator, Store},
         SessionRecord,
@@ -312,6 +312,7 @@ pub(crate) use moved::ModelNames;
 #[cfg(any(unix, windows))]
 mod on_demand;
 pub mod open;
+mod sign_ins;
 pub(crate) mod structured;
 pub(crate) mod turn_end;
 #[cfg(any(unix, windows))]
@@ -499,6 +500,7 @@ pub struct PiHeadHost {
     /// is checked against them while that Pi is starting again.
     models: Arc<Mutex<BTreeMap<String, ModelRoster>>>,
     catalog: moved::Catalog,
+    sign_ins: sign_ins::SignIns,
     replays_closed: Arc<std::sync::atomic::AtomicBool>,
     /// The questions forks of this host's heads are asking now (`runner::fork::pi`).
     forks: Arc<crate::runner::fork::Forks>,
@@ -654,6 +656,7 @@ impl PiHeadHost {
             retry_runner: Default::default(),
             models: Arc::new(Mutex::new(BTreeMap::new())),
             catalog: Default::default(),
+            sign_ins: Default::default(),
             replays_closed: Arc::default(),
             forks: Arc::default(),
             releases: Default::default(),
@@ -3490,6 +3493,15 @@ impl Host for PiHeadHost {
             .refused
             .get(message)
             .cloned()
+    }
+
+    async fn model_unavailable(&self, model: &OpenModel) -> Option<ModelUnavailable> {
+        self.signed_out(model).await
+    }
+
+    /// Each Pi learns models of its own, and the published list is one Pi's.
+    fn offers_model(&self, model: &OpenModel) -> bool {
+        self.has_learned(model)
     }
 
     /// Pi can select `model` for a session in `directory` when the Pi of a head attached

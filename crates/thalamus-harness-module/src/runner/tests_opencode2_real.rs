@@ -12565,7 +12565,7 @@ async fn real_opencode2_head_selection() {
             "model": {"provider": "probe", "model": "missing"}}),
     )
     .await;
-    assert!(by_send.contains("unsupported_model"), "{by_send}");
+    assert!(by_send.contains("model_unknown"), "{by_send}");
     assert_eq!(
         head_model().await,
         json!({"provider": "probe", "model": "probe"})

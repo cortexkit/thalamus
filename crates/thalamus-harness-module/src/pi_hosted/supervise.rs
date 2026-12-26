@@ -353,6 +353,9 @@ pub(in crate::pi_hosted) fn start_with_catalog(
         stopped.clone(),
     ));
     settings.host.set_session_supervisor(&sessions);
+    if let Some(pi) = &settings.persons {
+        pi.set_sessions(&sessions);
+    }
     let task = tokio::spawn(async move {
         let catalog = serves
             .map(|serves| tokio::spawn(catalog::watch(settings.clone(), serves, stopped.clone())));

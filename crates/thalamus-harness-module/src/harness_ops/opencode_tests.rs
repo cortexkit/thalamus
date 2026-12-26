@@ -362,21 +362,28 @@ async fn an_older_build_keeps_the_newest_opencode_it_can_run() {
     assert_eq!(refused.code, "update_required");
 }
 
-/// After a step back to an older build, the copy a newer one installed is there and can't be
-/// launched.
+/// After a step back to an older build, the copy that a newer one installed is there. It goes
+/// on running, and one that is too old is replaced.
 #[tokio::test]
-async fn a_copy_that_only_a_newer_build_can_run_is_replaced() {
+async fn a_copy_that_another_build_installed_runs_unless_it_is_too_old() {
     let npm = Registry::start().await;
-    let rig = rig(only(vec![npm.opencode("2.6.7", "20261224-1")]));
-    rig.selected_copy(
-        "opencode",
-        "99.0.0+20270101-1",
-        "package/bin/opencode",
-        b"#!/bin/sh\necho 'opencode v99.0.0'\n",
-    );
+    let copy = |version: &str| {
+        let rig = rig(only(vec![npm.opencode("2.6.7", "20261224-1")]));
+        let bytes = format!("#!/bin/sh\necho 'opencode v{version}'\n");
+        let folder = format!("{version}+20270101-1");
+        let entry = "package/bin/opencode";
+        rig.selected_copy("opencode", &folder, entry, bytes.as_bytes());
+        rig
+    };
+    let newer = row(&copy("99.0.0")).await;
+    assert_eq!(newer["state"], "ready", "{newer}");
+    assert_eq!(newer["label"], "not_verified_yet");
+
+    let rig = copy("2.3.1");
     let left = row(&rig).await;
     assert_eq!(left["state"], "needs_update", "{left}");
-    assert_eq!(left["version"], "99.0.0");
+    assert_eq!(left["version"], "2.3.1");
+    assert_eq!(left["newer_version"], "2.6.7");
     let ready = installed(&rig).await;
     assert_eq!(
         (&ready["state"], &ready["version"]),
@@ -419,7 +426,7 @@ async fn a_persons_own_opencode_only_needs_the_sign_in_plugins() {
     let program = listed["artifacts"]["linux-x64"]["bytes"].as_u64().unwrap();
     let rig = rig(only(vec![listed]));
     let nothing = row(&rig).await;
-    // An OpenCode 1 under the first name doesn't hide it, and an unknown 2.x runs.
+    // An OpenCode 1 under the first name doesn't hide it, and an unknown newer one runs.
     own(&rig, "opencode", "1.19.5");
     let path = own(&rig, "opencode2", "2.99.0");
     let theirs = contents(&rig.path("bin"));

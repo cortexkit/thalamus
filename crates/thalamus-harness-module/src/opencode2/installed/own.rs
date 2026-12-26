@@ -258,6 +258,7 @@ impl Programs {
     async fn own_sign_ins(&self, version: &str) -> Result<(Vec<SignInPlugin>, VersionPin), String> {
         let store = self.store();
         let failed = |why: &str| {
+            let why = why.trim_end_matches('.');
             format!(
                 "OpenCode's sign-in plugins couldn't be downloaded: {why}. CortexKit tries again."
             )

@@ -78,6 +78,7 @@ pub(crate) use thalamus_harness_runner::host_db;
 mod catalog_trust;
 mod journal_hosts;
 mod kept_requests;
+mod listed_logins;
 pub mod model_facts;
 pub mod module_secrets;
 pub mod move_sessions;

@@ -364,7 +364,7 @@ async fn fresh_install_describes_without_waiting_for_the_server_or_its_catalog()
     let describe: Value = serde_json::from_str(&describe).unwrap();
     assert_eq!(
         describe["serves"]["harnesses"],
-        json!({"claude-code":[], "pi":[]})
+        json!({"antigravity":[], "claude-code":[], "pi":[]})
     );
     release.send(()).unwrap();
 }

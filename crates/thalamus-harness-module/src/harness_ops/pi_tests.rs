@@ -89,7 +89,8 @@ async fn a_pi_that_cant_run_is_passed_over_and_its_reason_kept_when_none_can() {
     assert_eq!(
         row,
         json!({"harness":"pi", "state":"needs_update", "source":"person", "path":old,
-            "version":"1.5.2", "label":"known_broken", "reason":sentence})
+            "version":"1.5.2", "label":"known_broken", "reason":sentence,
+            "newer_version":"1.10.0"})
     );
     assert_eq!(rig.asked(), 0, "a version that can't run needs no start");
     rig.npm_pi("lame", "1.11.0", "v20.11.0");
@@ -106,6 +107,7 @@ async fn a_pi_that_cant_run_is_passed_over_and_its_reason_kept_when_none_can() {
         row["reason"],
         "Pi 1.11.0 needs Node.js 99.0.0 or newer, and this computer has Node.js 20.11.0."
     );
+    assert_eq!(row.get("reason_code"), None, "nothing was downloaded");
     assert_eq!(rig.pi_row(&["old", "lame"]).await["reason"], sentence);
 
     let good = rig.npm_pi("good", "1.11.0", "v99.1.0");

@@ -8,6 +8,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use thalamus_harness::files::retry_held;
 use thalamus_holder::record::{self, Absence};
 
 use super::own_copy::is_copy;
@@ -83,7 +84,8 @@ pub(super) fn in_use(root: &Path, starting: Vec<String>) -> io::Result<Vec<Strin
     Ok(used.into_iter().collect())
 }
 
-/// Delete every folder in `folder` that this module made, except `keep`.
+/// Delete every folder in `folder` that this module made, except `keep`. One that can't be
+/// deleted doesn't keep the others; calling it again tries that one again.
 pub(super) fn delete_others(folder: &Path, keep: &[String]) -> io::Result<()> {
     let entries = match fs::read_dir(folder) {
         Ok(entries) => entries,
@@ -138,17 +140,24 @@ impl Stage {
         self.0.as_deref().expect("published once")
     }
 
-    /// Put the folder at `to`, in place of a damaged one that is there.
+    /// Its name in the folder of all the others.
+    pub fn name(&self) -> Option<String> {
+        Some(self.path().file_name()?.to_str()?.to_owned())
+    }
+
+    /// Put the folder at `to`, in place of a damaged one that is there. It can block for some
+    /// seconds: a virus scanner may still look at the new files.
     pub fn publish(mut self, to: &Path) -> io::Result<()> {
         let from = self.path();
-        if let Err(error) = publish_new(from, to) {
+        let publish = || retry_held(|| publish_new(from, to));
+        if let Err(error) = publish() {
             if error.kind() != io::ErrorKind::AlreadyExists {
                 return Err(error);
             }
             let damaged = unfinished_path(to.parent().expect("a folder of the module"));
-            fs::rename(to, &damaged)?;
-            publish_new(from, to)?;
-            let _ = fs::remove_dir_all(damaged);
+            retry_held(|| fs::rename(to, &damaged))?;
+            publish()?;
+            let _ = retry_held(|| fs::remove_dir_all(&damaged));
         }
         self.0 = None;
         Ok(())
@@ -156,6 +165,8 @@ impl Stage {
 }
 
 impl Drop for Stage {
+    // Tried once: it runs on whatever thread drops the stage, and the next clean-up deletes
+    // what is left.
     fn drop(&mut self) {
         if let Some(path) = self.0.take() {
             if let Err(error) = fs::remove_dir_all(&path) {

@@ -74,7 +74,9 @@ wiring are in `crates/thalamus-harness-module/`. `src/` paths below are in one o
   update check gets its own token, limited to the plugin families it loads. Adopted
   hosts keep their access across module restarts; once a host is proven gone, the relay
   revokes its token and closes its connections. If the relay cannot open, hosts start
-  without relay access to the vault, and health reports the relay unavailable.
+  without relay access to the vault. The module retries opening the relay in the
+  background; later launches get access, and health says that hosts started without the
+  relay need another launch.
 - **Agent streams and moves** (`src/agent_streams/`, `src/agent_data/`): back up every
   agent head's harness history to Engram's `session-door`, with its session reference
   as the container name. The internal `agent-data/v1` service lets Entorhinal move

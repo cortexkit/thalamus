@@ -17,9 +17,9 @@ use crate::{
     private_fs,
 };
 
-mod opencode_entry;
+mod program_entry;
 #[cfg(all(test, unix))]
-pub(crate) use opencode_entry::STAND_IN;
+pub(crate) use program_entry::STAND_IN;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiscoverableHarness {
@@ -84,7 +84,8 @@ impl SearchPaths<'_> {
         let windows = self.platform == SearchPlatform::Windows;
         let names: &[&str] = match (harness, windows) {
             (DiscoverableHarness::ClaudeCode, false) => &["claude"],
-            (DiscoverableHarness::ClaudeCode, true) => &["claude.exe"],
+            // Claude Code's own installer puts a program there, and npm a script.
+            (DiscoverableHarness::ClaudeCode, true) => &["claude.exe", "claude.cmd"],
             (DiscoverableHarness::Antigravity, false) => &["agy", "antigravity"],
             (DiscoverableHarness::Antigravity, true) => &["agy.exe", "antigravity.exe"],
             (DiscoverableHarness::OpenCodeSignIns, _) => &[],
@@ -113,11 +114,14 @@ impl SearchPaths<'_> {
                 .filter(|home| home.is_absolute())
                 .map(|home| home.join(".local").join("bin"));
             let fallback = if windows {
-                self.local_app_data
+                let programs = self
+                    .local_app_data
                     .filter(|dir| dir.is_absolute())
-                    .map(|dir| dir.join("Programs").join(Harness::from(harness).as_str()))
-                    .into_iter()
-                    .collect()
+                    .map(|dir| dir.join("Programs").join(Harness::from(harness).as_str()));
+                let volta = (harness == DiscoverableHarness::ClaudeCode)
+                    .then(|| self.volta("@anthropic-ai/claude-code"))
+                    .flatten();
+                programs.into_iter().chain(volta).collect()
             } else {
                 self.shared_dirs.to_vec()
             };
@@ -167,8 +171,8 @@ impl SearchPaths<'_> {
         let shared = self.shared_dirs.iter().filter(|_| !windows);
         let of_package_managers = [
             below(self.home, ".npm-global/bin").filter(|_| !windows),
-            volta(self.home, find::PACKAGE).filter(|_| !windows),
             below(self.app_data, "npm").filter(|_| windows),
+            self.volta(find::PACKAGE),
         ];
         let person = of_the_person.into_iter().flatten();
         person
@@ -197,19 +201,40 @@ impl SearchPaths<'_> {
             let npm = self.app_data.filter(|dir| dir.is_absolute());
             folders.extend(npm.map(|dir| dir.join("npm")));
             folders.extend(home.map(|home| home.join("scoop").join("shims")));
+            folders.extend(self.volta("@opencode/cli"));
             return folders;
         }
         // The usual prefix for a global npm folder that needs no administrator.
         in_home(&[".npm-global", "bin"]);
-        folders.extend(volta(home, "@opencode/cli"));
+        folders.extend(self.volta("@opencode/cli"));
         folders.extend(self.shared_dirs.iter().cloned());
         folders
+    }
+
+    /// Where Volta puts the commands of npm's `package`. What it has in PATH under their names
+    /// starts Volta, which then starts them.
+    fn volta(&self, package: &str) -> Option<PathBuf> {
+        let absolute =
+            |folder: Option<&Path>| folder.filter(|it| it.is_absolute()).map(Path::to_owned);
+        let packages = |volta: PathBuf| {
+            ["tools", "image", "packages"]
+                .into_iter()
+                .chain(package.split('/'))
+                .fold(volta, |path, name| path.join(name))
+        };
+        match self.platform {
+            SearchPlatform::Unix => Some(packages(absolute(self.home)?.join(".volta")).join("bin")),
+            // There npm puts a package's commands beside its `node_modules`.
+            SearchPlatform::Windows => Some(packages(absolute(self.local_app_data)?.join("Volta"))),
+        }
     }
 
     /// Whether a file stands where a copy of `harness` would, without starting it.
     pub(crate) fn any_copy(&self, harness: DiscoverableHarness) -> bool {
         self.candidates(harness).any(|path| match harness {
-            DiscoverableHarness::OpenCode => opencode_entry::program(&path).is_some(),
+            DiscoverableHarness::OpenCode | DiscoverableHarness::ClaudeCode => {
+                behind(harness, path).is_some_and(|program| program.is_file())
+            }
             // What a package manager put there says its version without being started.
             DiscoverableHarness::Pi => {
                 path.is_file()
@@ -220,12 +245,16 @@ impl SearchPaths<'_> {
     }
 }
 
-/// Where Volta puts the commands of npm's `package`. What it has in PATH under their names is
-/// a program of its own, which starts them.
-fn volta(home: Option<&Path>, package: &str) -> Option<PathBuf> {
-    let home = home.filter(|home| home.is_absolute())?;
-    let packages = home.join(".volta/tools/image/packages");
-    Some(packages.join(package).join("bin"))
+/// The program that `entry` starts, where a package manager can have put a script or a launcher
+/// there; every other entry is the program itself. `None` when it can't be told.
+fn behind(harness: DiscoverableHarness, entry: PathBuf) -> Option<PathBuf> {
+    match harness {
+        DiscoverableHarness::OpenCode => program_entry::opencode(&entry),
+        DiscoverableHarness::ClaudeCode if entry.extension().is_some_and(|kind| kind == "cmd") => {
+            program_entry::claude_code(&entry)
+        }
+        _ => Some(entry),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -369,15 +398,17 @@ pub async fn select<'list, G, P: Future<Output = Result<String, Unusable>>>(
 
     let mut first_failure = None;
     let mut looked_at = HashSet::new();
-    for mut path in request.paths.candidates(request.harness) {
+    for entry in request.paths.candidates(request.harness) {
         let source = Source::Person;
-        if request.harness == DiscoverableHarness::OpenCode {
-            // Two entries, or a folder that is in PATH and among the usual ones, can lead to
-            // the same program, and each one is asked for its version.
-            match opencode_entry::program(&path) {
-                Some(program) if looked_at.insert(program.canonicalize().ok()) => path = program,
-                _ => continue,
-            }
+        let Some(path) = behind(request.harness, entry) else {
+            continue;
+        };
+        // Two entries, or a folder that is in PATH and among the usual ones, can lead to the
+        // same program, and each one is asked for its version.
+        if request.harness == DiscoverableHarness::OpenCode
+            && !looked_at.insert(path.canonicalize().ok())
+        {
+            continue;
         }
         let result = match external_file(&managed, source, &path) {
             Ok(true) => {
@@ -767,7 +798,7 @@ mod tests {
                     DiscoverableHarness::ClaudeCode,
                     "claude-code",
                     &["claude"][..],
-                    &["claude.exe"][..],
+                    &["claude.exe", "claude.cmd"][..],
                 ),
                 (
                     DiscoverableHarness::Antigravity,
@@ -788,6 +819,10 @@ mod tests {
                     }
                     SearchPlatform::Windows => {
                         dirs.push(local.join("Programs").join(key));
+                        if harness == DiscoverableHarness::ClaudeCode {
+                            let volta = local.join("Volta/tools/image/packages");
+                            dirs.push(volta.join("@anthropic-ai/claude-code"));
+                        }
                         win_names
                     }
                 };
@@ -810,6 +845,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");
         let app_data = temp.path().join("roaming");
+        let local = temp.path().join("local");
         // A folder that is in PATH as well is looked at once, at its place in PATH.
         let path_dirs = [temp.path().join("first"), home.join(".bun/bin")];
         let login_dirs = [home.join(".nvm/versions/node/v24.1.0/bin")];
@@ -818,7 +854,7 @@ mod tests {
                 platform,
                 path_dirs: &path_dirs,
                 home: Some(&home),
-                local_app_data: None,
+                local_app_data: Some(&local),
                 app_data: Some(&app_data),
                 program_files: None,
                 data_home: None,
@@ -850,6 +886,7 @@ mod tests {
             home.join(".local/bin"),
             home.join(".pi/agent/bin"),
             app_data.join("npm"),
+            local.join("Volta/tools/image/packages/@earendil-works/pi-coding-agent"),
             login_dirs[0].clone(),
         ];
         let expected: Vec<_> = folders
@@ -866,12 +903,13 @@ mod tests {
         let path_dirs = [temp.path().join("path"), "relative".into()];
         let home = temp.path().join("home");
         let app_data = temp.path().join("roaming");
+        let local = temp.path().join("local");
         let login_dirs = [temp.path().join("terminal")];
         let paths = |platform| SearchPaths {
             platform,
             path_dirs: &path_dirs,
             home: Some(&home),
-            local_app_data: None,
+            local_app_data: Some(&local),
             app_data: Some(&app_data),
             program_files: None,
             data_home: None,
@@ -904,6 +942,7 @@ mod tests {
                     home.join(".bun/bin"),
                     app_data.join("npm"),
                     home.join("scoop/shims"),
+                    local.join("Volta/tools/image/packages/@opencode/cli"),
                     login_dirs[0].clone(),
                 ],
                 &[
@@ -922,6 +961,39 @@ mod tests {
             let found = paths.candidates(DiscoverableHarness::OpenCode);
             assert_eq!(found.collect::<Vec<_>>(), expected);
         }
+    }
+
+    /// npm puts a script into the PATH on Windows, and the program into its package.
+    #[tokio::test]
+    async fn a_claude_code_of_npm_is_found_behind_its_script() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let folders = [root.join("shims"), root.join("npm")];
+        // Volta's own script says nothing of the program.
+        file(&folders[0], "claude.cmd");
+        fs::write(
+            file(&folders[1], "claude.cmd"),
+            "@ECHO off\r\nSET dp0=%~dp0\r\n\"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\"   %*\r\n",
+        )
+        .unwrap();
+        let search = async || {
+            let probe = |path: &Path| {
+                assert!(path.ends_with("claude.exe"), "{}", path.display());
+                ready(Ok(GOOD.to_owned()))
+            };
+            select(request(&root, &folders), absent, probe, label).await
+        };
+        assert_eq!(search().await, Selection::NotInstalled);
+        let program = folders[1].join("node_modules/@anthropic-ai/claude-code/bin/claude.exe");
+        fs::create_dir_all(program.parent().unwrap()).unwrap();
+        fs::write(&program, b"MZ and more").unwrap();
+        let Selection::Ready(found) = search().await else {
+            panic!("not found")
+        };
+        assert_eq!((found.path, found.source), (program, Source::Person));
+        assert!(request(&root, &folders)
+            .paths
+            .any_copy(DiscoverableHarness::ClaudeCode));
     }
 
     /// A program of one's own for each of the entries `(path, version)`, found through PATH.
@@ -971,7 +1043,7 @@ mod tests {
                 "2.6.6" => Label::KnownBroken {
                     reason: "2.6.6 loses replies",
                 },
-                "2.6.7" | "3.0.0" => Label::Verified,
+                "2.3.0" | "2.6.7" => Label::Verified,
                 _ => Label::NotVerifiedYet,
             },
         )
@@ -986,6 +1058,7 @@ mod tests {
             [("a/opencode", "1.19.5"), ("b/opencode", "2.3.2")],
             [("a/opencode", "2.6.6"), ("b/opencode2", "2.99.0")],
             [("a/opencode", "silent"), ("b/opencode2", "2.99.0")],
+            [("a/opencode", "1.19.5"), ("b/opencode2", "3.0.0")],
         ] {
             let (found, _) = opencode(&entries).await;
             let Selection::Ready(copy) = found else {
@@ -1010,9 +1083,9 @@ mod tests {
                 "OpenCode 1.19.5 is too old for CortexKit. It needs OpenCode 2.",
             ),
             (
-                // Whatever a later list says of it.
-                [("a/opencode", "3.0.0"), ("b/opencode", "1.19.5")],
-                "OpenCode 3.0.0 is too new for this CortexKit. Run `ck upgrade`.",
+                // Whatever a list says of it.
+                [("a/opencode", "2.3.0"), ("b/opencode", "1.19.5")],
+                "OpenCode 2.3.0 is too old for CortexKit. It needs OpenCode 2.3.2 or later.",
             ),
         ] {
             let (found, asked) = opencode(&entries).await;

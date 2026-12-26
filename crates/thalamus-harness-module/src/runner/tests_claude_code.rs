@@ -26,6 +26,7 @@ mod retention;
 mod sealed_idle;
 mod step_cost;
 mod stop_all;
+mod switched_off;
 mod tool_calls;
 mod tools;
 mod turn_receipt;

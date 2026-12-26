@@ -1335,6 +1335,62 @@ impl Supervisor {
         }
     }
 
+    fn generations(&self) -> Vec<Arc<Generation>> {
+        let room = self.room.lock().unwrap();
+        let slots = room.slots.values();
+        slots.map(|slot| slot.generation.clone()).collect()
+    }
+
+    /// Whether the end of these Pis would cut something off: a chat works in one, or one is
+    /// being started for a chat.
+    pub(crate) fn in_use(&self) -> bool {
+        let runner = self.runner();
+        self.generations().iter().any(|generation| {
+            let phase = generation.state.borrow().phase;
+            match phase {
+                Phase::Retired => false,
+                // One of an earlier module instance that hasn't come back yet isn't at work as
+                // far as anybody knows.
+                Phase::Reserved | Phase::Committing => generation.reopen.is_none(),
+                Phase::Active => runner.as_ref().is_some_and(|runner| {
+                    let request = &generation.request;
+                    runner.generation_has_work(
+                        &request.launch.session_ref,
+                        &request.key,
+                        generation.id(),
+                    )
+                }),
+            }
+        })
+    }
+
+    /// Stop every Pi whose chat has nothing to do, however short it has been idle, because the
+    /// program is about to be removed. The chat's next message starts another.
+    pub(crate) async fn stop_idle(&self) {
+        let Some(runner) = self.runner() else { return };
+        let stops = self
+            .generations()
+            .into_iter()
+            .filter(|generation| generation.is_active())
+            .map(|generation| {
+                let runner = &runner;
+                async move {
+                    let request = &generation.request;
+                    let stopped = runner
+                        .end_generation_for_removal(
+                            &request.launch.session_ref,
+                            &request.key,
+                            generation.id(),
+                        )
+                        .await;
+                    if let Err(error) = stopped {
+                        tracing::warn!(target: "pi_hosted", key = %request.key, %error, "an idle Pi could not be stopped for a removal");
+                    }
+                }
+            });
+        futures_util::future::join_all(stops).await;
+    }
+
     fn forget(&self, generation: &Arc<Generation>, clean_secret: bool) {
         self.settings.host.forget_on_demand_binding(generation);
         self.settings

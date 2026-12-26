@@ -1,6 +1,7 @@
 //! The fork operations themselves, and what the plugin's calls for a fork's child session
 //! are answered with.
 use super::*;
+use crate::runner::program_refusal::Wanted;
 
 impl Runner {
     /// `session.fork_prepare {}`: name the fork's base, create the fork's child session
@@ -30,7 +31,10 @@ impl Runner {
         if !listed(&callers, &principal) {
             return refused(&principal);
         }
-        let host = self.fork_host(binding.harness()).ok_or_else(unsupported)?;
+        let host = self.fork_host(binding.harness()).ok_or_else(|| {
+            self.switched_off(binding.harness(), Wanted::Other)
+                .unwrap_or_else(unsupported)
+        })?;
         let forks = host.forks();
         self.recover_restored(&session_ref).await?;
         let session = self
@@ -248,6 +252,12 @@ impl Runner {
     /// a new attempt, whose base and account are checked when its model request is asked
     /// for.
     pub async fn fork_ask(&self, binding: &Binding, params: &Value) -> Result<Value, Refusal> {
+        if let Some(off) = self.switched_off(binding.harness(), Wanted::Other) {
+            // Only the fork's own caller is told. A repeated question is refused too, although
+            // its answer is stored: which tools it may name is known only with the harness on.
+            self.fork_of_caller(binding, params["fork_id"].as_str().unwrap_or_default())?;
+            return Err(off);
+        }
         let (request, policy) = tools::decode(
             params,
             self.fork_effort_declared(binding.harness()),

@@ -3,9 +3,15 @@ use std::{
     fs::File,
     io::{self, Seek},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
+#[cfg(test)]
+use std::sync::atomic::Ordering::SeqCst;
+
+use tokio::sync::{oneshot, Notify};
+
+use thalamus_harness::files::Retry;
 use thalamus_harness_support::private_fs;
 
 use crate::harness_versions::{EligibleDefault, Label, ListClient, ListedSignIns, SignIns};
@@ -167,7 +173,20 @@ impl InstallTarget {
 pub(super) enum OutgoingSelection<'a> {
     None,
     Usable(&'a str),
+    /// Its files aren't the recorded ones.
     Unusable(&'a str),
+    /// Its files are right, but its program didn't say its version this time, which a busy
+    /// computer can cause. It isn't kept as the way back, and it isn't deleted either.
+    Unanswered(&'a str),
+}
+
+/// What the version that is selected before an install said.
+enum Asked {
+    Answered(String),
+    /// Its program couldn't be started, or gave no version.
+    Silent,
+    /// Its files aren't the recorded ones, or there is nothing to ask.
+    Skipped,
 }
 
 struct Stage {
@@ -210,9 +229,31 @@ fn validate_target(target: &InstallTarget) -> Result<()> {
     Ok(())
 }
 
+/// The job that runs without anybody having asked for it. There is one at most, and it runs
+/// alone: it makes room for whatever a person asks.
+pub(super) struct Background {
+    pub harness: Harness,
+    pub stop: Arc<Notify>,
+    /// A person asked for the same program meanwhile, and watches the job. It ends like one
+    /// they started.
+    pub asked: bool,
+    /// What the last job left to be told, which this one's failure doesn't replace.
+    before: Option<JobState>,
+}
+
+/// How a job ended that nobody asked for.
+#[derive(Debug)]
+pub(crate) enum Ended {
+    Done(Result<()>),
+    /// It stopped for something that a person asked.
+    MadeRoom,
+}
+
 struct Lease {
     store: InstallStore,
     harness: Harness,
+    /// Whether this is the lease of [`Background`].
+    background: bool,
     outcome: Mutex<Option<Result<()>>>,
 }
 
@@ -226,6 +267,13 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
+        // Taken before the state, as everywhere.
+        let mut background = self.store.background();
+        let unasked = self
+            .background
+            .then(|| background.take())
+            .flatten()
+            .filter(|job| !job.asked);
         let Ok(mut state) = self.store.jobs(self.harness) else {
             return;
         };
@@ -234,19 +282,16 @@ impl Drop for Lease {
         };
         *state = match self.outcome.get_mut().ok().and_then(Option::take) {
             Some(Ok(())) => None,
+            _ if unasked.is_some() => unasked.and_then(|job| job.before),
             outcome => {
-                let (reason, cause) = match outcome {
-                    Some(Err(error)) => (error.reason, error.cause),
-                    _ => (
-                        "private install job stopped before completion".into(),
+                let error = match outcome {
+                    Some(Err(error)) => error,
+                    _ => InstallError::failed(
                         FailureCause::Internal,
+                        "private install job stopped before completion",
                     ),
                 };
-                Some(JobState::Failed {
-                    reason,
-                    cause,
-                    progress,
-                })
+                Some(JobState::failed(error, progress))
             }
         };
     }
@@ -264,18 +309,16 @@ pub(super) async fn as_job<T>(
     let lease = Lease {
         store: store.clone(),
         harness,
+        background: false,
         outcome: Mutex::new(None),
     };
     {
+        let _alone = store.make_room(harness);
         let mut state = store.idle(harness)?;
         *state = Some(JobState::Running(progress));
     }
     let result = work.await;
-    let outcome = result.as_ref().map(drop).map_err(|error| InstallError {
-        kind: error.kind,
-        cause: error.cause,
-        reason: error.reason.clone(),
-    });
+    let outcome = result.as_ref().map(drop).map_err(InstallError::copied);
     *lease.outcome.lock().expect("job outcome lock poisoned") = Some(outcome);
     result
 }
@@ -287,21 +330,13 @@ pub(super) fn start_or_join(
     list: Arc<ListClient>,
     #[cfg(test)] hook: Option<Hook>,
 ) -> Result<DownloadProgress> {
-    let mut state = store.jobs(harness)?;
+    let _alone = store.make_room(harness);
+    let state = store.jobs(harness)?;
     if let Some(JobState::Running(progress)) = *state {
         return Ok(progress);
     }
-    validate_target(&target)?;
-    let runtime = tokio::runtime::Handle::try_current().map_err(|error| {
-        InstallError::new(
-            ErrorCode::InstallFailed,
-            format!("install job requires Tokio: {error}"),
-        )
-    })?;
     let progress = target.progress();
-    let job = InstallJob::new(store, harness, target);
-    *state = Some(JobState::Running(progress));
-    drop(state);
+    let (job, runtime) = reserve(store, harness, target, state, false)?;
     runtime.spawn(async move {
         // The worker and any blocking extractor share ownership of the job slot.
         // A cancelled waiter cannot free it while the extractor is still writing.
@@ -318,6 +353,72 @@ pub(super) fn start_or_join(
     Ok(progress)
 }
 
+/// Take the free job slot of `harness`, whose `state` is held.
+fn reserve(
+    store: &InstallStore,
+    harness: Harness,
+    target: InstallTarget,
+    mut state: MutexGuard<'_, Option<JobState>>,
+    background: bool,
+) -> Result<(InstallJob, tokio::runtime::Handle)> {
+    validate_target(&target)?;
+    let runtime = tokio::runtime::Handle::try_current().map_err(|error| {
+        InstallError::new(
+            ErrorCode::InstallFailed,
+            format!("install job requires Tokio: {error}"),
+        )
+    })?;
+    *state = Some(JobState::Running(target.progress()));
+    drop(state);
+    Ok((InstallJob::new(store, harness, target, background), runtime))
+}
+
+/// Install `target` without anybody having asked for it. `None` while any job runs.
+pub(super) fn start_in_background(
+    store: &InstallStore,
+    harness: Harness,
+    target: InstallTarget,
+    list: Arc<ListClient>,
+) -> Result<Option<oneshot::Receiver<Ended>>> {
+    // Held until the slot is taken, so that no other job starts in between.
+    let mut background = store.background();
+    if background.is_some() || store.any_job()? {
+        return Ok(None);
+    }
+    let state = store.jobs(harness)?;
+    let before = state.clone();
+    let (job, runtime) = reserve(store, harness, target, state, true)?;
+    let stop = Arc::new(Notify::new());
+    *background = Some(Background {
+        harness,
+        stop: stop.clone(),
+        asked: false,
+        before,
+    });
+    drop(background);
+    let (tell, ended) = oneshot::channel();
+    runtime.spawn(async move {
+        let lease = job.lease.clone();
+        let result = tokio::select! {
+            biased;
+            () = stop.notified() => None,
+            result = job.run(&list, #[cfg(test)] None) => Some(result),
+        };
+        let ended = match result {
+            None => Ended::MadeRoom,
+            Some(result) => {
+                let told = result.as_ref().map(drop).map_err(InstallError::copied);
+                *lease.outcome.lock().expect("job outcome lock poisoned") = Some(told);
+                Ended::Done(result)
+            }
+        };
+        // Whoever waits for the end finds the slot free.
+        drop(lease);
+        let _ = tell.send(ended);
+    });
+    Ok(Some(ended))
+}
+
 #[cfg(test)]
 pub(super) fn begin(
     store: &InstallStore,
@@ -328,7 +429,7 @@ pub(super) fn begin(
     let mut state = store.idle(harness)?;
     store.check_paths(harness)?;
     *state = Some(JobState::Running(DownloadProgress::default()));
-    Ok(InstallJob::new(store, harness, target))
+    Ok(InstallJob::new(store, harness, target, false))
 }
 
 #[cfg(test)]
@@ -371,14 +472,14 @@ impl Authorization<'_> {
                     list.read(|state, trust, now| {
                         let failed = |why: String| InstallError::new(ErrorCode::InstallFailed, why);
                         if state
-                            .revalidate(trust, now)
+                            .revalidate(trust)
                             .map_err(|why| failed(why.to_string()))?
                             .is_none()
                         {
                             return Err(failed("no current verified harness version list".into()));
                         }
                         if let Label::KnownBroken { reason } =
-                            state.label(harness, &job.target.version, trust, now)
+                            state.label(harness, &job.target.version, trust)
                         {
                             return Err(failed(format!(
                                 "{} is known broken: {reason}",
@@ -397,7 +498,7 @@ impl Authorization<'_> {
                         job.check_target(&current.map_err(|why| failed(why.to_string()))?)?;
                         let previous_allowed = previous.is_some_and(|version| {
                             !matches!(
-                                state.label(harness, version, trust, now),
+                                state.label(harness, version, trust),
                                 Label::KnownBroken { .. }
                             )
                         });
@@ -421,7 +522,12 @@ impl Authorization<'_> {
 }
 
 impl InstallJob {
-    fn new(store: &InstallStore, harness: Harness, target: InstallTarget) -> Self {
+    fn new(
+        store: &InstallStore,
+        harness: Harness,
+        target: InstallTarget,
+        background: bool,
+    ) -> Self {
         Self {
             store: store.clone(),
             harness,
@@ -433,6 +539,7 @@ impl InstallJob {
             lease: Arc::new(Lease {
                 store: store.clone(),
                 harness,
+                background,
                 outcome: Mutex::new(None),
             }),
         }
@@ -483,7 +590,7 @@ impl InstallJob {
             *identity
         } else {
             self.record_checked(Authorization::List(list))?;
-            self.publish_placement()?;
+            self.publish_patiently().await?;
             self.pending.expect("published job has a placed record")
         };
         #[cfg(test)]
@@ -495,14 +602,21 @@ impl InstallJob {
             };
             hook(boundary).await;
         }
-        let outgoing = match previous.as_ref() {
-            Some((name, Some(_))) => OutgoingSelection::Usable(name),
-            Some((name, None)) => OutgoingSelection::Unusable(name),
-            None => OutgoingSelection::None,
+        let (outgoing, reported) = match &previous {
+            Some((name, Asked::Answered(version))) => {
+                (OutgoingSelection::Usable(name), Some(version.as_str()))
+            }
+            // The folder's name begins with the version that the program would say.
+            Some((name, Asked::Silent)) => (
+                OutgoingSelection::Unanswered(name),
+                match self.harness {
+                    Harness::OpenCode => name.split('+').next(),
+                    _ => Some(name.as_str()),
+                },
+            ),
+            Some((name, Asked::Skipped)) => (OutgoingSelection::Unusable(name), None),
+            None => (OutgoingSelection::None, None),
         };
-        let reported = previous
-            .as_ref()
-            .and_then(|(_, version)| version.as_deref());
         self.commit_checked(
             Some(identity),
             outgoing,
@@ -511,26 +625,34 @@ impl InstallJob {
         )
     }
 
-    async fn probe_previous(&mut self) -> Result<Option<(String, Option<String>)>> {
+    async fn probe_previous(&mut self) -> Result<Option<(String, Asked)>> {
         let layout = self.store.layout(self.harness);
         let Some((version, record)) = layout.read()?.into_selected() else {
             return Ok(None);
         };
         if version == self.target.folder || !self.has_program() {
-            return Ok(Some((version, None)));
+            return Ok(Some((version, Asked::Skipped)));
         }
         match layout.agree(&version, &record) {
             Ok(_) => (),
-            Err(error) if error.kind == ErrorCode::Conflict => return Ok(Some((version, None))),
+            Err(error) if error.kind == ErrorCode::Conflict => {
+                return Ok(Some((version, Asked::Skipped)))
+            }
             Err(error) => return Err(error),
         }
         self.scratch = Some(new_stage(&layout, ".install-work")?);
         let scratch = self.checked_stage(self.scratch.as_ref())?;
         let entry = layout.child(&version).join(&record.artifact.entry);
         layout.agree(&version, &record)?;
-        let reported = probe::reported(self.harness, &entry, &scratch).await.ok();
+        let asked = match probe::reported(self.harness, &entry, &scratch).await {
+            Ok(reported) => Asked::Answered(reported),
+            Err(error) => {
+                tracing::warn!(%error, version, "the version before an install didn't answer");
+                Asked::Silent
+            }
+        };
         self.clear_scratch()?;
-        Ok(Some((version, reported)))
+        Ok(Some((version, asked)))
     }
 
     /// Fetch and probe a native candidate only if its destination is vacant.
@@ -776,10 +898,46 @@ impl InstallJob {
         authorization.apply(self, None, |_| layout.write(&state))
     }
 
+    /// [`Self::publish_placement`], again while a virus scanner still looks at the new files.
+    /// Between the tries nobody has to wait for the install state's lock.
+    pub(super) async fn publish_patiently(&mut self) -> Result<()> {
+        #[cfg(not(test))]
+        let mut retry = Retry::default();
+        #[cfg(test)]
+        let mut retry = Retry::on(true);
+        loop {
+            let error = match self.place()? {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
+            match retry.after(&error) {
+                Some(pause) => tokio::time::sleep(pause).await,
+                None => return Err(self.not_placed(error)),
+            }
+        }
+    }
+
     /// Publish without replacing even an empty directory that appears after recording.
     /// The selection stays unchanged until `commit`. If publication fails, abort or drop
     /// the job to discard its pending record and clean its staging directory.
+    #[cfg(test)]
     pub(super) fn publish_placement(&mut self) -> Result<()> {
+        self.place()?.map_err(|error| self.not_placed(error))
+    }
+
+    fn not_placed(&self, error: io::Error) -> InstallError {
+        let code = if error.kind() == io::ErrorKind::AlreadyExists {
+            ErrorCode::Conflict
+        } else {
+            ErrorCode::InstallFailed
+        };
+        let layout = self.store.layout(self.harness);
+        InstallError::io(code, &layout.child(&self.target.folder), error)
+    }
+
+    /// One try to publish. The inner error is the rename's own: nothing has changed then, and
+    /// another try starts from the same state.
+    fn place(&mut self) -> Result<io::Result<()>> {
         let _active = self.store.lock(self.harness)?;
         let layout = self.store.layout(self.harness);
         let state = layout.read()?;
@@ -814,16 +972,21 @@ impl InstallJob {
                 "version path is occupied",
             ));
         }
-        publish_new(&stage.path, &path).map_err(|error| {
-            let code = if error.kind() == io::ErrorKind::AlreadyExists {
-                ErrorCode::Conflict
-            } else {
-                ErrorCode::InstallFailed
-            };
-            InstallError::io(code, &path, error)
-        })?;
+        #[cfg(test)]
+        if self
+            .store
+            .0
+            .held
+            .try_update(SeqCst, SeqCst, |held| held.checked_sub(1))
+            .is_ok()
+        {
+            return Ok(Err(io::Error::from_raw_os_error(32)));
+        }
+        if let Err(error) = publish_new(&stage.path, &path) {
+            return Ok(Err(error));
+        }
         self.stage = None;
-        layout.sync_publication()
+        layout.sync_publication().map(Ok)
     }
 
     #[cfg(test)]
@@ -886,13 +1049,13 @@ impl InstallJob {
         }
         layout.check_owned(&state)?;
         let changing = state.selected.as_ref() != Some(version);
-        let mut usable = None;
+        let mut intact = None;
         if changing {
             let expected = match outgoing {
                 OutgoingSelection::None => None,
-                OutgoingSelection::Usable(version) | OutgoingSelection::Unusable(version) => {
-                    Some(version)
-                }
+                OutgoingSelection::Usable(version)
+                | OutgoingSelection::Unusable(version)
+                | OutgoingSelection::Unanswered(version) => Some(version),
             };
             if expected != state.selected.as_deref() {
                 return Err(InstallError::new(
@@ -900,9 +1063,11 @@ impl InstallJob {
                     "outgoing selection changed",
                 ));
             }
-            if let OutgoingSelection::Usable(previous) = outgoing {
+            if let OutgoingSelection::Usable(previous) | OutgoingSelection::Unanswered(previous) =
+                outgoing
+            {
                 match layout.agree(previous, &state.versions[previous]) {
-                    Ok(_) => usable = Some(previous),
+                    Ok(directory) => intact = Some((previous, directory)),
                     Err(error) if error.kind == ErrorCode::Conflict => (),
                     Err(error) => return Err(error),
                 }
@@ -910,7 +1075,7 @@ impl InstallJob {
         }
         authorization.apply(
             self,
-            reported_previous.filter(|_| usable.is_some()),
+            reported_previous.filter(|_| intact.is_some()),
             |previous_allowed| {
                 if !self.occupied(&layout)? || layout.child_id(version)? != Some(identity) {
                     return Err(InstallError::at(
@@ -920,7 +1085,9 @@ impl InstallJob {
                     ));
                 }
                 if changing {
-                    if let Some(previous) = usable.filter(|_| previous_allowed) {
+                    let previous = intact.filter(|_| previous_allowed);
+                    let answered = matches!(outgoing, OutgoingSelection::Usable(_));
+                    if let Some((previous, _)) = previous.filter(|_| answered) {
                         state.rollback = Some(previous.to_owned());
                     } else if state.rollback.as_ref() == Some(version) {
                         state.rollback = None;
@@ -930,6 +1097,14 @@ impl InstallJob {
                         if name != version && record.phase == Phase::Placed {
                             record.phase = Phase::Retired;
                         }
+                    }
+                    if let Some((previous, directory)) = previous.filter(|_| !answered) {
+                        // Like a published version that was never selected: it stays until
+                        // another one is, and an install that selects it asks it first.
+                        let record = state.versions.get_mut(previous);
+                        let record = record.expect("the outgoing version is recorded");
+                        record.phase = Phase::Placed;
+                        record.directory = directory;
                     }
                 }
                 let record = state

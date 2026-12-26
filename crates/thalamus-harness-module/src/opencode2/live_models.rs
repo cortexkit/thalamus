@@ -49,35 +49,37 @@ impl Opencode2Host {
             server::write(&folder, &paths, enabled.as_ref())
         });
         let written = written.await.map_err(std::io::Error::other);
-        // One attempt per version of the list: the next comes with the catalog's next change.
-        *self.own_models.lock().unwrap() = Some(latest);
         written
             .and_then(|written| written)
+            .inspect(|_| *self.own_models.lock().unwrap() = Some(latest))
             .inspect_err(|error| {
                 tracing::warn!(target: "opencode2", %error, server = self.role.holder_id(),
-                    "a server's own model list couldn't be written; its models stay as they are");
+                    "a server's own model list couldn't be updated");
             })
             .ok()
     }
 
     /// Bring the running server's files up to the catalog's newest. A server that an earlier
     /// version launched has none, and one launched in another trust period is replaced.
-    pub(super) async fn follow_models(&self) {
+    pub(super) async fn follow_models(&self) -> bool {
         let Some(latest) = self.compat().model_paths() else {
-            return;
+            return true;
         };
-        if self.own_models.lock().unwrap().as_ref() == Some(&latest)
-            || !self.state_dir.join(server::MODELS).exists()
-        {
-            return;
+        if self.own_models.lock().unwrap().as_ref() == Some(&latest) {
+            return true;
+        }
+        match self.state_dir.join(server::MODELS).try_exists() {
+            Ok(true) => {}
+            Ok(false) => return true,
+            Err(_) => return false,
         }
         let launched = match self.holder_record() {
             Ok(Some(record)) => held::read(&self.holders_dir, &record),
-            _ => None,
+            Ok(None) => None,
+            Err(_) => return false,
         };
-        if launched.is_some_and(|launched| launched.trust_id == latest.trust_id) {
-            self.write_own_models(latest).await;
-        }
+        !launched.is_some_and(|launched| launched.trust_id == latest.trust_id)
+            || self.write_own_models(latest).await.is_some()
     }
 
     /// The files that a server started from the shared `latest` is given.
@@ -103,4 +105,22 @@ impl Opencode2Host {
             self.forget_models();
         }
     }
+}
+
+#[tokio::test]
+async fn an_opencode_model_version_counts_only_after_both_writes() {
+    let root = tempfile::tempdir().unwrap();
+    let host = super::prompt_tests::host(root.path(), false);
+    let latest = crate::model_facts::publish_test_version(root.path(), 42, true);
+    std::fs::create_dir_all(&host.state_dir).unwrap();
+    std::fs::write(host.state_dir.join("opencode.json"), "{}").unwrap();
+    let list = host.state_dir.join(server::MODELS);
+    std::fs::create_dir(&list).unwrap();
+    assert!(host.write_own_models(latest.clone()).await.is_none());
+    assert!(host.state_dir.join(server::FACTS).is_file());
+    assert!(host.own_models.lock().unwrap().is_none());
+    std::fs::remove_dir(&list).unwrap();
+    assert!(host.write_own_models(latest.clone()).await.is_some());
+    assert!(list.is_file());
+    assert_eq!(host.own_models.lock().unwrap().as_ref(), Some(&latest));
 }

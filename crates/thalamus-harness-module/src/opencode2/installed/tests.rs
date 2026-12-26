@@ -10,7 +10,7 @@ use crate::{
     holder_launch::{compat::Verdict, digest},
     management::SharedLedger,
     opencode2::{launch_facts, Opencode2Host},
-    runner::{host::Host, Runner},
+    runner::{host::Host, serves::NoList, Runner},
     RunnerAssembly,
 };
 use std::fs;
@@ -167,17 +167,55 @@ async fn each_start_takes_the_version_installed_then_and_a_missing_one_is_named(
     assert_ne!(first.executable, second.executable);
 }
 
+/// After a module restart too: the launch digest of the running server differs from the one a
+/// start now would have, but only by the version that nobody asked for.
+#[tokio::test]
+async fn a_server_before_an_update_that_came_by_itself_is_left_alone() {
+    let rig = Rig::new();
+    let store = rig.programs.store();
+    stand_in(store, "2.6.6+1", "2.6.6", "first");
+    let spec = rig.started().await;
+    let source = rig.host.installed.as_ref().unwrap();
+    let first = source.launch(&rig.host.config).await.unwrap();
+    let holder = Arc::new(first.pin.unwrap());
+    let running = &rig.programs.opencode;
+    running.hold(&rig.root, "opencode2", holder).unwrap();
+    let held = rig.running(&spec);
+    rig.host.installed_changed().await;
+    assert_eq!(rig.host.superseded(), None);
+    assert!(!rig.host.waits_for_idle());
+
+    stand_in(store, "2.6.7+1", "2.6.7", "second");
+    rig.host.installed_changed().await;
+    let drains = || matches!(rig.host.compat().verdict(&held), Verdict::Drain(_));
+    assert!(drains());
+    // Installed by hand, it replaces the server within the drain's time.
+    assert!(!rig.host.superseded().unwrap().quietly);
+    assert!(!rig.host.only_updated_quietly(&held).await);
+
+    let reader = rig.programs.reader();
+    reader.came_by_itself(OPENCODE, "2.6.7+1");
+    assert!(rig.host.superseded().unwrap().quietly);
+    assert!(rig.host.waits_for_idle());
+    assert!(rig.host.only_updated_quietly(&held).await);
+
+    // Something else about the server's launch has changed as well.
+    let mut other = held.clone();
+    other.launch_digest = "0".repeat(64);
+    assert!(!rig.host.only_updated_quietly(&other).await);
+}
+
 #[tokio::test]
 async fn a_version_this_build_does_not_start_is_named_broken() {
     let rig = Rig::new();
-    stand_in(rig.programs.store(), "3.0.0+1", "3.0.0", "x");
+    stand_in(rig.programs.store(), "2.3.1+1", "2.3.1", "x");
     let refusal = rig.host.start_server().await.unwrap_err();
     harness_refusal(&refusal, "harness_broken");
     assert!(
         refusal["message"]
             .as_str()
             .unwrap()
-            .contains("too new for this CortexKit"),
+            .contains("too old for CortexKit"),
         "{refusal}"
     );
     let source = rig.host.installed.as_ref().unwrap();
@@ -486,10 +524,7 @@ async fn a_persons_own_opencode_starts_nothing_until_somebody_needs_it() {
         "harness_not_installed",
     );
     assert!(rig.host.program_waits());
-    assert!(
-        rig.host.module.installed.program_missing(),
-        "it serves nothing"
-    );
+    assert_eq!(rig.host.module.installed.no_list(), NoList::Empty);
     for untouched in ["hosts/opencode/own.json", "opencode2-server", "harnesses"] {
         assert!(!rig.root.join(untouched).exists(), "{untouched}");
     }

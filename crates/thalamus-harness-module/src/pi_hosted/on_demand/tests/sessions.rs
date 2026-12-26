@@ -619,6 +619,58 @@ async fn pi_session_idle_stop_keeps_busy_holders_and_wakes_on_its_same_file() {
 }
 
 #[tokio::test]
+async fn a_removal_ends_an_idle_pi_also_an_agents_own_and_no_working_one() {
+    let rig = SessionRig::new();
+    let folder = tempfile::tempdir().unwrap();
+    let programs = crate::harness_programs::Programs::stand_in(folder.path());
+    let pi = &programs.pi;
+    pi.set_sessions(&rig.supervisor);
+    let (first, pid, _) = rig.first_prompt().await;
+    rig.journal_prompt(&first, false).await;
+    let run = rig.status("first").await["run_id"].clone();
+    let refused = pi.remove().await.unwrap_err();
+    assert_eq!(
+        (refused.code(), &*refused.reason),
+        ("busy", crate::pi_program::Kept::Working.reason())
+    );
+    assert!(alive(pid));
+
+    rig.journal_prompt(&first, true).await;
+    let end = open_tests::run_end(&rig.runner, &rig.binding, &run).await;
+    assert_eq!(end["state"], "completed", "{end}");
+    let mut session = rig.runner.session(&rig.reference).unwrap().unwrap();
+    session.head = true;
+    let store = open_tests::store(&rig.fixture);
+    let store = crate::runner::store::Store::open(store.clone())
+        .unwrap()
+        .with_high_water(crate::high_water::test_handle(&store));
+    store
+        .write(&rig.reference, |tx| {
+            tx.put_session(&session, rig.runner.now())
+        })
+        .unwrap();
+    rig.supervisor.park_idle(Duration::ZERO).await;
+    assert!(alive(pid), "an agent's Pi isn't stopped for being idle");
+    pi.remove().await.unwrap();
+    assert!(!alive(pid));
+    assert!(rig.runner.session(&rig.reference).unwrap().unwrap().parked);
+
+    // The chat goes on with its next message.
+    let (second, pid, _) = rig
+        .attach_send(
+            rig.send(json!({"send_id":"next", "prompt":"wake"}), None),
+            Some(first.id()),
+        )
+        .await;
+    assert_eq!(
+        second.request.paths.session_file,
+        first.request.paths.session_file
+    );
+    assert!(alive(pid));
+    rig.close().await;
+}
+
+#[tokio::test]
 async fn pi_session_program_update_parks_at_next_idle_and_uses_new_program() {
     let rig = SessionRig::new();
     let (first, pid, _) = rig.first_prompt().await;

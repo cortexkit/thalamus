@@ -6,7 +6,7 @@ use super::PiHeadHost;
 use crate::{
     management::OpenModel,
     pi_hosted::rpc::{ModelRoster, PiRpc},
-    runner::{host::ModelsUnknown, pi_model},
+    runner::{host::ModelsUnknown, pi_model, provider_names::fleet_provider},
 };
 use serde_json::{json, Value};
 use std::{
@@ -94,6 +94,13 @@ impl PiHeadHost {
     /// Every model that a running Pi offered after it learned others.
     pub(crate) fn learned_models(&self) -> watch::Receiver<ModelNames> {
         self.catalog.learned.subscribe()
+    }
+
+    /// Whether a running Pi offered `model` after it learned others.
+    pub(super) fn has_learned(&self, model: &OpenModel) -> bool {
+        let same = |provider: &str| fleet_provider(provider) == fleet_provider(&model.provider);
+        let learned = self.catalog.learned.borrow();
+        learned.iter().any(|(p, id)| *id == model.id && same(p))
     }
 
     /// Whether the kept list has all of `wanted`.

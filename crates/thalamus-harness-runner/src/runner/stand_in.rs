@@ -267,6 +267,12 @@ pub struct StandInHost {
     /// Whether its program can ask for persistent reasoning.
     pub persistent_reasoning: std::sync::atomic::AtomicBool,
     pub configured_model: AtomicBool,
+    /// The models, by provider and id, that no turn can run on (`Host::model_unavailable`).
+    pub unavailable_models: Mutex<BTreeMap<(String, String), host::ModelUnavailable>>,
+    /// While set, the host has to ask somebody before it answers that.
+    pub asks_for_unavailable: AtomicBool,
+    /// The providers whose models this host doesn't have. None by default.
+    pub unserved_providers: Mutex<BTreeSet<String>>,
     pub model_inputs: Mutex<BTreeMap<(String, String), cortexkit_role_llm_runner::read::HeadInput>>,
     /// Why the session's program can't start a turn for the model catalog's trust state
     /// (`Host::catalog_turn`), and the trust period runs are admitted in on a host whose
@@ -378,6 +384,9 @@ impl StandInHost {
             persistent_reasoning: std::sync::atomic::AtomicBool::new(false),
             // Fixtures unrelated to model selection run with a deployment default.
             configured_model: AtomicBool::new(true),
+            unavailable_models: Mutex::default(),
+            asks_for_unavailable: AtomicBool::new(false),
+            unserved_providers: Mutex::default(),
             model_inputs: Mutex::default(),
             catalog_turn: Mutex::default(),
             catalog_period: Mutex::default(),
@@ -873,7 +882,12 @@ impl host::Host for StandInHost {
         self.cold_models.load(Ordering::SeqCst)
     }
 
-    /// Every model is selectable in the stand-in. Return a fixed route for each of the
+    fn serves_provider(&self, provider: &str) -> bool {
+        !self.unserved_providers.lock().unwrap().contains(provider)
+    }
+
+    /// Every model is selectable in the stand-in, but for those of `unserved_providers`.
+    /// Return a fixed route for each of the
     /// providers the tests distinguish.
     async fn model_route(
         &self,
@@ -882,6 +896,9 @@ impl host::Host for StandInHost {
     ) -> Result<Option<String>, host::ModelsUnknown> {
         if self.cold_models.load(Ordering::SeqCst) && self.live_session_count() == 0 {
             return Err(host::ModelsUnknown::Unavailable);
+        }
+        if !self.serves_provider(&model.provider) {
+            return Ok(None);
         }
         Ok(Some(
             match model.provider.as_str() {
@@ -892,6 +909,14 @@ impl host::Host for StandInHost {
             }
             .to_owned(),
         ))
+    }
+
+    async fn model_unavailable(&self, model: &OpenModel) -> Option<host::ModelUnavailable> {
+        if self.asks_for_unavailable.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        let model = (model.provider.clone(), model.id.clone());
+        self.unavailable_models.lock().unwrap().get(&model).copied()
     }
 
     async fn model_input(

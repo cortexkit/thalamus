@@ -1421,7 +1421,9 @@ fn look_at_live(
         }
     }
     let id = match crate::sidecar::read(&dir.join(SIDECAR_FILE), module.high_water_module_id) {
-        crate::sidecar::Found::Usable(body) => Some((body.store_uuid, SIDECAR_FILE.to_string())),
+        Ok(crate::sidecar::Found::Usable(body)) => {
+            Some((body.store_uuid, SIDECAR_FILE.to_string()))
+        }
         _ => live
             .and_then(|(_, id)| id)
             .map(|id| (id, "the live store".to_string())),

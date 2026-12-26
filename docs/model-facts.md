@@ -137,8 +137,10 @@ not part of the launch digest.
   file or a restart.
 - **Launches.** A program gets the newest saved facts of the current trust period. The first
   launch after Thalamus starts gives the first read of the catalog up to five seconds, because
-  the saved facts can come from an earlier version that wrote less of a new model. If only
-  others are saved, Thalamus reads the catalog first, for up to five seconds, and launches
+  an earlier version may have saved fewer facts about a new model. If the read fails, later
+  launches retry after a growing pause, using the saved facts while those facts are still
+  trusted. If only facts from another trust period are saved, Thalamus reads the catalog
+  first, for up to five seconds, and launches
   nothing if that fails (`model_list_refresh_failed`). Nothing is launched while the catalog
   is withdrawn. Before a first release (`first_release_pending`), programs start without facts.
 - **Running programs.** An OpenCode 2 server or Pi whose facts are no longer trusted takes

@@ -225,6 +225,10 @@ what it can have reached. The payer store has a file of its own for this, and ge
 incarnation the same way. It also notes when that was (`restored_at_ms` in `payer_meta`): a
 reader's watermark from before then deletes none of its rows.
 
+A failed read of `store.high-water` holds the start and is tried again, without rewriting
+the file or treating the store as restored. If the file can be read but its contents are
+invalid, the module repairs the store as it does when the file is missing.
+
 The same repair runs after the computer stopped without a clean stop of the module and
 then started again, because the last numbers may not have reached the disk. In both cases
 a session with an unfinished run or message is recovered at the start. The repair starts no

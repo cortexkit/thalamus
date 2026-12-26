@@ -377,7 +377,13 @@ catalog is using. Without a running Pi there is no such refresh signal; the cata
 not start a Pi periodically to check for changes. Claude Code lists `anthropic` plus each
 active vault gateway account that serves Anthropic models. It excludes Opus and Sonnet
 5.6 until the executable reports Claude Code 2.1.354 or later. A harness left out of
-the answer is not read yet; an empty list means it serves nothing. For OpenCode 2, after its plugins
+the answer is not read yet; an empty list means it serves nothing. `absent` stands beside
+the lists, also when it is empty, and says why no program can run for a harness (llm-runner
+0.10.82): `not_installed`, `switched_off` (the settings switch it off, or the deployment
+file), `broken` (a program is there and can't be used on this computer; `harness.status`
+has the reason) or `not_allowed` (a company's settings on this computer keep CortexKit from
+running it; a message to such a chat is refused with what they say). An empty list without a reason there means that the harness runs and no
+login fits it, or that it waits until somebody needs it. For OpenCode 2, after its plugins
 settle, the runner waits up to a minute for all enabled, supported providers to list
 models, except a provider whose sign-in plugin the vault holds no login for. It can publish a partial list at that point if a catalog read succeeded, or
 retry a failed read later. The answer's `generation` changes whenever a list does. A
@@ -486,6 +492,29 @@ Reader samples: [`thalamus-tag-read-history-v1`](../crates/thalamus-harness-modu
   the chat's folder isn't there. Nothing of the message is kept, and it can be sent again once
   the folder is back. A message that joins a running turn goes out, and a send that was
   recorded before is answered from its record.
+- **A model that no turn can run on** (llm-runner §12.1, every host). A message is refused as
+  `provider_not_signed_in {provider, model}` when the credential vault answered and holds no
+  active key or sign-in that the host would use for the provider, and as
+  `model_unknown {provider, model}` when the host doesn't have the model. It is judged by the
+  model that its turn would run on: its own, else the session's. As with the folder, nothing of
+  it is kept, the same `send_id` works later, a message that joins a running turn goes out, and
+  a recorded send is answered from its record.
+
+  The vault's listing answers for a minute when it shows a login. When it is older, was
+  overtaken by a notice of the vault, or shows none, the vault is asked again before the message
+  is judged, for at most two seconds. A vault that doesn't answer refuses nothing. A model is
+  unknown when the harness's `serves` list names its provider without it, when the host can't
+  select it, or when the host says so at the launch. A list that is missing or doesn't name the
+  provider says nothing, and neither does one that lacks a model which a running Pi offers.
+
+  A message that waited is judged again when its turn starts. If no turn can run on its model
+  then, its run ends `error` before anything reaches the host, with class `permanent`, the same
+  code as `provider_code`, and the same `detail`. The messages behind it go on. A plan that is
+  being admitted is judged before the message and keeps
+  `invalid_params {field: "plan.model", reason: "unsupported_model"}` in all these cases: at
+  `harness.host_start`, at `session.refresh`, and on a send that creates a session.
+
+  Reader samples: [`thalamus-model-unavailable-v1`](../crates/thalamus-harness-module/test-vectors/thalamus-model-unavailable-v1/).
 - **A scope that ends** (`scope_end_wait`, every host). A scope can end and be registered
   again under a later epoch, and the daemon opens no route under the earlier one. The
   session and its live runs take the later epoch from any call of the owner. They also take
@@ -2891,6 +2920,7 @@ The codes are the contract's. The ones this runner gives most often:
 | `plan_stale`, `tool_name_collision` | The fetched tools or digests disagree with the plan, or two providers offer the same tool name. |
 | `plan_drift`, `generation_stale` | A later plan differs from the frozen one, or a plan change names an old generation. |
 | `pre_user_unavailable` | A `pre_user` hook could not answer and its item refuses on that. |
+| `provider_not_signed_in`, `model_unknown` | No turn can run on the model of a send: no active key or sign-in is left for its provider, or the host doesn't have it. `detail` is `{provider, model}`. Nothing was recorded. Not retried: the person adds a sign-in or takes another model. |
 | `unknown_mid`, `unknown_run`, `cursor_expired` | A read names a message, run or cursor the session does not hold. |
 | `reply_too_large` | One message does not fit a 4 MiB frame. |
 | `expired` | The session is past its retention. |

@@ -130,11 +130,15 @@ impl Module {
     }
 
     fn served(&self) -> Value {
+        self.serves("harnesses")
+    }
+
+    fn serves(&self, member: &str) -> Value {
         let mut description = json!({});
         self.runner
             .serves
             .describe(&json!({"serves": true}), &mut description);
-        description["serves"]["harnesses"][HARNESS].clone()
+        description["serves"][member][HARNESS].clone()
     }
 }
 
@@ -350,6 +354,10 @@ async fn antigravity_does_not_start_under_a_companys_proxy() {
     assert!(refusal.message.contains("through a proxy"), "{refusal:?}");
     assert!(module.runner.session(&reference).unwrap().is_none());
     assert_eq!(starts(), "");
+    let models = module.host.publish_models(&module.runner);
+    until(|| module.serves("absent") == "not_allowed").await;
+    assert_eq!(module.served(), json!([]));
+    drop(models);
 
     // A chat from before the company's settings came, whose agent has to start again.
     fs::remove_file(&settings).unwrap();

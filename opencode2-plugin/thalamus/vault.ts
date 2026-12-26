@@ -49,6 +49,8 @@ export const CONNECT_DEADLINE_MS = 5_000;
 // How long a read or a watch keeps trying to reach the relay, from the first failure of an
 // outage: a module restarting comes back well within it.
 export const OUTAGE_DEADLINE_MS = 300_000;
+// How long a read that the vault refuses for now is tried again.
+const REFUSED_READ_MS = 10_000;
 // The wait before the first try again, doubled after each failure up to `RETRY_MAX_MS`.
 export const RETRY_FIRST_MS = 100;
 const RETRY_MAX_MS = 2_000;
@@ -543,6 +545,7 @@ export type RelayOptions = {
   deadlineMs?: number;
   // The outage deadline and the first wait before trying again; tests shorten them.
   outageMs?: number;
+  refusedMs?: number;
   retryMs?: number;
 };
 
@@ -559,7 +562,7 @@ function within<T>(promise: Promise<T>, ms: number): Promise<T> {
 }
 
 export function createVaultClient({ address, token, plugin, deadlineMs = CALL_DEADLINE_MS,
-  outageMs = OUTAGE_DEADLINE_MS, retryMs = RETRY_FIRST_MS }: RelayOptions): VaultClient {
+  outageMs = OUTAGE_DEADLINE_MS, refusedMs = REFUSED_READ_MS, retryMs = RETRY_FIRST_MS }: RelayOptions): VaultClient {
   let link: Link | undefined;
   let nextId = 1;
   let closed = false;
@@ -669,9 +672,9 @@ export function createVaultClient({ address, token, plugin, deadlineMs = CALL_DE
     });
   }
 
-  // `op`, tried again on the same socket and token while the relay is away, until the
-  // outage deadline from its first failure, then `vault_unavailable`. With `once`, a
-  // request already written is never sent again, and its loss is the caller's error.
+  // Retry a lost connection or a read refused temporarily, with bounded backoff. A refused
+  // read is given up much sooner: the vault is there, and the plugin may have another login.
+  // With `once`, a request already written is never sent again.
   async function call(op: string, params: Record<string, unknown>, once = false): Promise<unknown> {
     let since: number | undefined;
     let wait = retryMs;
@@ -679,12 +682,16 @@ export function createVaultClient({ address, token, plugin, deadlineMs = CALL_DE
       const sent = { written: false };
       const left = since === undefined ? deadlineMs : Math.min(deadlineMs, since + outageMs - Date.now());
       try {
-        return await attempt(op, params, sent, Math.max(1, left));
+        const reply = await attempt(op, params, sent, Math.max(1, left));
+        if (hasRefusal(reply)) throw refusal(reply);
+        return reply;
       } catch (error) {
-        if (closed || !relayAway(error) || (once && sent.written)) throw error;
+        const retryRead = !once && (error as VaultError | undefined)?.class === "transient";
+        if (closed || (!relayAway(error) && !retryRead) || (once && sent.written)) throw error;
         since ??= Date.now();
-        const remaining = since + outageMs - Date.now();
-        if (remaining <= 0) throw vaultUnavailable();
+        const limit = retryRead ? Math.min(outageMs, refusedMs) : outageMs;
+        const remaining = since + limit - Date.now();
+        if (remaining <= 0) throw retryRead ? error : vaultUnavailable();
         await sleep(Math.min(wait, remaining));
         wait = Math.min(wait * 2, RETRY_MAX_MS);
         if (closed) throw clientClosed();

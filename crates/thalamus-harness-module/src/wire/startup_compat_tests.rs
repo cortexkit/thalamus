@@ -735,6 +735,21 @@ async fn a_start_goes_on_by_itself_once_the_settings_are_corrected_and_the_vault
     assert!(!root.join("store.db").exists());
     let vault = vault(listener, key, daemon_id, version);
     serves(&mut control, Duration::from_secs(20)).await;
+    // The programs' rows name the switches of the settings this start took.
+    let bind = serde_json::json!({
+        "op":"route.bind", "route_channel":2, "epoch":0, "principal":subc_protocol::Principal::Direct,
+        "identity":{"harness":"claude-code", "session":""},
+        "target":{"kind":"management_surface", "module_id":crate::MODULE_ID},
+    });
+    ask(&mut control, 0, bind).await;
+    let status = serde_json::json!({"method":"harness.status", "params":{}});
+    let status = ask(&mut control, 2, status).await;
+    let rows = status["result"]["harnesses"].as_array().unwrap();
+    assert_eq!(rows.len(), 4, "{status}");
+    assert!(
+        rows.iter().all(|row| row["switched_off"] == true),
+        "{status}"
+    );
     drop(control);
     task.await.unwrap().unwrap();
     vault.abort();

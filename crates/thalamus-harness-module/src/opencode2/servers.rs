@@ -323,6 +323,8 @@ pub(super) struct Module {
     pub(super) compat: Mutex<Arc<Compat>>,
     pub(super) secrets: Mutex<Option<crate::module_secrets::Secrets>>,
     pub(super) vault_relay: OnceLock<crate::vault_relay::HostVault>,
+    /// The providers that the running key plugin serves, once a server's models were listed.
+    pub(super) keys: Mutex<Option<crate::runner::key_providers::KeyProviders>>,
     pub(super) health: OnceLock<Arc<crate::health::Health>>,
     health_reasons: Mutex<HealthReasons>,
     pub(super) installed: installed::follow::State,
@@ -353,6 +355,7 @@ impl Module {
                 }
             }),
             vault_relay: OnceLock::new(),
+            keys: Mutex::default(),
             health: OnceLock::new(),
             health_reasons: Mutex::default(),
             installed: Default::default(),

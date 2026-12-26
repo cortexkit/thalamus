@@ -322,6 +322,13 @@ pub(crate) fn start_sentence(error: &Error) -> String {
     if error.is::<RestoreCutOff>() {
         return RESTORE_CUT_OFF.into();
     }
+    if let Some(thalamus_high_water::Error::SidecarRead { source, .. }) = error.downcast_ref() {
+        return sentence(
+            "Third-Party Harnesses can't read store.high-water: ",
+            &source.to_string(),
+            ". It starts by itself once the file can be read.",
+        );
+    }
     if let Some(store) = error.downcast_ref::<StoreNotOpened>() {
         if text.contains("held by a live writer") {
             return STORE_IN_USE.into();

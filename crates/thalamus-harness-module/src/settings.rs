@@ -7,6 +7,8 @@ use std::sync::LazyLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::harness_versions::Harness;
+
 pub(crate) mod review;
 
 pub(crate) type Env = BTreeMap<String, String>;
@@ -132,6 +134,21 @@ settings_object!(Settings {
         "Configure how CortexKit runs Antigravity sessions.",
     ), "simple"),
 });
+
+impl Settings {
+    /// The harnesses that the person switched off.
+    pub(crate) fn switched_off(&self) -> impl Iterator<Item = Harness> {
+        [
+            (Harness::ClaudeCode, self.claude_code.enabled),
+            (Harness::Antigravity, self.antigravity.enabled),
+            (Harness::OpenCode, self.opencode2.enabled),
+            (Harness::Pi, self.pi.enabled),
+        ]
+        .into_iter()
+        .filter_map(|(harness, on)| (!on).then_some(harness))
+    }
+}
+
 settings_object!(Payer {
     // No tag: this setting inherits the payer group's expert level.
     declare: Vec<PayerHost> = PayerHost::DEFAULT.to_vec() => |value| titled(json!({

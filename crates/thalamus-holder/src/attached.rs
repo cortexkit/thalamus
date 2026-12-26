@@ -21,7 +21,11 @@ use std::sync::{Arc, Mutex};
 pub trait AttachmentSecrets: Sync {
     async fn credentials(&self, record: &HolderRecord) -> Result<holders::Credentials, String>;
     async fn delete_holder(&self, host_id: &str) -> bool;
-    async fn restore_relay(&self, record: &HolderRecord, secret: &str) -> Option<bool>;
+    async fn restore_relay(
+        &self,
+        record: &HolderRecord,
+        secret: &str,
+    ) -> Result<Option<bool>, String>;
     fn relay_revocation(&self, host_id: &str) -> Option<Box<dyn Fn() + Send>>;
     fn revoke_relay(&self, host_id: &str);
 }
@@ -305,6 +309,12 @@ impl Attached {
         let proxy = attachment.proxy.clone();
         let generation = attachment.generation;
         let record = attachment.record.clone();
+        if !to_replace {
+            compat.check_relay_read(
+                &record,
+                secrets.restore_relay(&record, &credentials.secret).await,
+            )?;
+        }
         let handed_ops = attachment.ops.clone();
         let (reader, mut writer) = attachment.split();
         // Every event from a full catch-up on: a new attachment knows nothing yet.
@@ -315,9 +325,6 @@ impl Attached {
         let writer = Arc::new(tokio::sync::Mutex::new(writer));
         let replies = Arc::new(Mutex::new(Replies::default()));
         let (ended_sender, ended) = tokio::sync::watch::channel(None);
-        if !to_replace && secrets.restore_relay(&record, &credentials.secret).await == Some(false) {
-            compat.note_missing_relay(&record);
-        }
         let reader = tokio::spawn(read(
             reader,
             writer.clone(),

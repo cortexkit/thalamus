@@ -1,4 +1,4 @@
-use super::*;
+use super::{opencode as program, *};
 use std::os::unix::fs::symlink;
 
 fn write(path: &Path, bytes: &[u8]) {
@@ -200,4 +200,35 @@ fn the_platform_packages_are_tried_in_the_order_of_opencodes_install_script() {
     ] {
         assert_eq!(found, expected);
     }
+}
+
+#[test]
+fn a_claude_code_without_npms_install_script_is_the_platform_packages() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().canonicalize().unwrap();
+    let script = folder.join("claude.cmd");
+    write(
+        &script,
+        b"\"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\"   %*\r\n",
+    );
+    let modules = folder.join("node_modules");
+    let package = modules.join("@anthropic-ai/claude-code");
+    let machine = Machine::this();
+    let platform = format!(
+        "@anthropic-ai/claude-code-{}-{}",
+        machine.system, machine.arch
+    );
+    let manifest = |name: &str| {
+        serde_json::json!({"name": name, "version": "2.1.358",
+            "optionalDependencies": {&platform: "2.1.358"}})
+        .to_string()
+    };
+    let name = "@anthropic-ai/claude-code";
+    write(&package.join("package.json"), manifest(name).as_bytes());
+    write(&package.join("bin/claude.exe"), b"echo not installed");
+    assert_eq!(claude_code(&script), None);
+    let inside = package.join("node_modules").join(&platform);
+    write(&inside.join("package.json"), manifest(&platform).as_bytes());
+    let program = native(inside.join("claude"));
+    assert_eq!(claude_code(&script), Some(program));
 }

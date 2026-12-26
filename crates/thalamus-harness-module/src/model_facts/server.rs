@@ -93,16 +93,21 @@ pub(crate) fn pi_paths(latest: &Paths) -> Paths {
 
 /// As [`write_pi_facts`], once a Pi was given the file.
 pub(super) fn follow_pi_facts(latest: &Path) -> io::Result<()> {
-    if latest.with_file_name(PI_FACTS).exists() {
-        write_pi_facts(latest)?;
+    match std::fs::symlink_metadata(latest.with_file_name(PI_FACTS)) {
+        Ok(_) => write_pi_facts(latest).map(drop),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
-    Ok(())
 }
 
 /// Replace the facts in `file` unless they are the same, or newer: a launch that began before
 /// a refresh can end after it.
 fn write_facts(file: &Path, facts: &FactsFile) -> io::Result<()> {
-    let before = read(file).ok();
+    let before = match read(file) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
     let before = before.and_then(|bytes| serde_json::from_slice::<FactsFile>(&bytes).ok());
     let keep = before.is_some_and(|before| {
         before.same_facts(facts)
@@ -254,6 +259,26 @@ mod tests {
         std::fs::write(&next, text.replace("\"t\"", "\"next\"")).unwrap();
         follow_pi_facts(&next).unwrap();
         assert_eq!(limit(&file), 10);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_late_pi_launch_does_not_replace_unreadable_facts() {
+        let shared = tempfile::tempdir().unwrap();
+        let old = publish(shared.path(), "1", 10, json!({}), json!({}));
+        let new = publish(shared.path(), "2", 20, json!({}), json!({}));
+        let file = shared.path().join(PI_FACTS);
+        // The private reader refuses a final symlink, but atomic rename could replace it.
+        std::os::unix::fs::symlink(&new.facts, &file).unwrap();
+        assert!(write_pi_facts(&old.facts).is_err());
+        assert_eq!(std::fs::read_link(&file).unwrap(), new.facts);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::copy(&new.facts, &file).unwrap();
+        write_pi_facts(&old.facts).unwrap();
+        assert_eq!(
+            std::fs::read(file).unwrap(),
+            std::fs::read(new.facts).unwrap()
+        );
     }
 
     #[test]

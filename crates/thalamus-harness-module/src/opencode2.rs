@@ -412,7 +412,7 @@ pub async fn start(
     let module = host.module.clone();
     let serves = runner.serves.watch_catalog_with(
         host.catalog_client.subscribe(),
-        move || module.installed.program_missing(),
+        move || module.installed.no_list(),
         move |client| {
             let host = catalog_host.clone();
             async move { served::read_catalog(&host, &client).await }
@@ -554,6 +554,8 @@ struct TestSeams {
     machine_config: OnceLock<machine_config::Paths>,
     /// Capture the exact spec before a holder is started.
     launch_spec: OnceLock<Mutex<Option<thalamus_holder::LaunchSpec>>>,
+    /// What the server is told about a newer version, in place of what is installed.
+    superseded: Mutex<Option<installed::follow::Superseded>>,
     /// How many times a caller started waiting for another caller's ending.
     waits: std::sync::atomic::AtomicUsize,
     /// How long a stop waits for the server to be proven gone, in place of [`STOP_WITHIN`].
@@ -710,6 +712,7 @@ enum Seen {
 async fn watch(host: std::sync::Weak<Opencode2Host>) {
     let mut liveness = Liveness::default();
     let mut retry = Retry::default();
+    let mut model_retry = Retry::default();
     // The server the liveness record is about, and when it is probed next.
     let mut probed: Option<Arc<Client>> = None;
     let mut next_probe = tokio::time::Instant::now();
@@ -780,6 +783,7 @@ async fn watch(host: std::sync::Weak<Opencode2Host>) {
             // settled.
             probed = Some(client.clone());
             liveness = Liveness::default();
+            model_retry = Retry::default();
             next_probe = now + watch.probe_every;
         }
         if now < next_probe {
@@ -791,7 +795,13 @@ async fn watch(host: std::sync::Weak<Opencode2Host>) {
         );
         let now = tokio::time::Instant::now();
         next_probe = now + watch.probe_every;
-        host.follow_models().await;
+        if model_retry.due(now) {
+            if host.follow_models().await {
+                model_retry = Retry::default();
+            } else {
+                model_retry.failed(tokio::time::Instant::now(), &watch);
+            }
+        }
         // A probe can finish after a different server attached. Check under the same
         // lock that publishes the replacement, so an old answer can't change its health.
         let server = host.server.lock().await;
@@ -2668,9 +2678,11 @@ impl Opencode2Host {
                 attached.note_version(version);
             }
         }
+        self.begin_drain(&attached.record)
+            .await
+            .map_err(|why| self.mark_unknown(why))?;
         tracing::info!(target: "opencode2", holder,
             "adopted the OpenCode 2 server an earlier module instance left under its holder");
-        self.begin_drain(&attached.record);
         let client = self.attached(server, attached);
         if self.role == ServerRole::Heads {
             self.update_auth_plugins(&server.as_ref().expect("the server is attached").held.record);
@@ -4071,6 +4083,13 @@ impl Host for Opencode2Host {
 
     fn selects_variant(&self, _model: &OpenModel, variant: &str) -> bool {
         selectable_variant(variant)
+    }
+
+    async fn model_unavailable(
+        &self,
+        model: &OpenModel,
+    ) -> Option<crate::runner::host::ModelUnavailable> {
+        self.signed_out(model).await
     }
 
     /// A model the server lists for `directory` can be selected there: the server lists

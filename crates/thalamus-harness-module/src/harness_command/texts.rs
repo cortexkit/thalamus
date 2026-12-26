@@ -1,10 +1,12 @@
 //! Every sentence `ck harness` prints for a person. A refusal or a failure says what
-//! happened and what to do next, never a code or the module's own message, which is
-//! written for whoever reads logs.
+//! happened and what to do next, never a code, and only rarely the module's own message,
+//! which is mostly written for whoever reads logs.
 
 use subc_protocol::ErrorBody;
 
-use super::{confirmation, flow::Row, pi, Failed};
+use super::{confirmation, flow::Row, pi, versions, Failed};
+
+pub(super) const OPENCODE: &str = "opencode";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Asked<'a> {
@@ -79,7 +81,12 @@ pub(super) fn status(row: &Row) -> String {
     let install = Asked::Install(&row.harness).command();
     let named = row.source.as_deref() == Some("config");
     match row.state.as_str() {
-        "ready" => format!("{title}: {}", whence(row)),
+        "ready" => format!(
+            "{title}: {}{}{}",
+            whence(row),
+            versions::mark(row),
+            versions::newer(row)
+        ),
         "installing" => {
             let far = amount(row).map(|amount| format!(" ({amount})"));
             let doing = if is_own(row) {
@@ -94,7 +101,8 @@ pub(super) fn status(row: &Row) -> String {
             )
         }
         "not_installed" if is_own(row) => format!(
-            "{title}: found on this computer, but CortexKit doesn't use it yet. To set it up, run {install}."
+            "{title}: found on this computer{}, but CortexKit doesn't use it yet. To set it up, run {install}.",
+            versions::mark(row)
         ),
         "not_installed" if installable(&row.harness) => {
             format!("{title}: not installed. To install it, run {install}.")
@@ -119,6 +127,11 @@ pub(super) fn status(row: &Row) -> String {
             "{}: the last install didn't work. {}",
             name(&row.harness),
             why_failed(row)
+        ),
+        "failed" if row.reason_code.as_deref() == Some("took_too_long") => format!(
+            "{title}: {}, but it took too long to start. Close other programs, then run {} again.",
+            whence(row),
+            Asked::Status.command()
         ),
         "failed" => {
             let place = row.path.as_ref().map(|path| format!(" ({path})"));
@@ -227,6 +240,9 @@ pub(super) const SEND_REPORT: &str =
 pub(super) fn why_failed(row: &Row) -> String {
     let again = Asked::Install(&row.harness).command();
     match row.reason_code.as_deref() {
+        Some("download_failed") if row.connection.is_some() => {
+            no_connection(row.connection.as_deref().unwrap_or_default(), &again)
+        }
         Some("download_failed") => format!(
             "The download was cut off or refused. Check this computer's internet connection, then run {again} again."
         ),
@@ -239,10 +255,43 @@ pub(super) fn why_failed(row: &Row) -> String {
         Some("doesnt_start") => format!(
             "The downloaded program doesn't start on this computer. {SEND_REPORT}"
         ),
+        Some("took_too_long") => format!(
+            "The program took too long to start. Close other programs, then run {again} again."
+        ),
         Some("unsafe_path") => format!(
             "Something else changed the folder where CortexKit keeps it, so CortexKit left it alone. {SEND_REPORT}"
         ),
         _ => format!("Something went wrong inside CortexKit. {SEND_REPORT}"),
+    }
+}
+
+/// Why the download found no connection, and what helps. The page
+/// `docs/module/thalamus-harness.md` says the same of a chat.
+fn no_connection(connection: &str, again: &str) -> String {
+    const CHECK: &str = "Check the proxy's address where it is set: in CortexKit's own proxy setting, in the variables `HTTPS_PROXY` and `HTTP_PROXY`, or in the network settings of macOS or Windows.";
+    match connection {
+        "proxy_unreachable" => format!(
+            "The proxy that is set on this computer can't be reached. {CHECK} If it is right, ask whoever manages the network. Then run {again} again."
+        ),
+        "proxy_refused" => format!(
+            "The proxy refused the connection. {CHECK} If it is right, ask whoever manages the network to let CortexKit download its programs. Then run {again} again."
+        ),
+        "proxy_wants_sign_in" => format!(
+            "The proxy wants a sign-in. Ask whoever manages the network for a name and password for the proxy, or to let CortexKit through without them. Then run {again} again."
+        ),
+        "tls_untrusted" => format!(
+            "This computer doesn't trust the certificate that came with the connection. Usually an antivirus program or a company network looks into encrypted connections with a certificate of its own. CortexKit accepts it once it is on this computer's own list of trusted certificates, where whoever manages the network can put it. Then run {again} again."
+        ),
+        "tls_expired" => format!(
+            "The certificate that came with the connection has expired or isn't valid yet. Check this computer's clock, then run {again} again."
+        ),
+        "tls_wrong_host" => format!(
+            "The certificate that came with the connection belongs to another address. You may be on a Wi-Fi that wants a sign-in in the browser first. Open a page in the browser, then run {again} again."
+        ),
+        // A newer service can know more causes than this command.
+        _ => format!(
+            "The download found no connection. Check this computer's internet connection, then run {again} again."
+        ),
     }
 }
 
@@ -335,14 +384,40 @@ fn refused(asked: Asked<'_>, body: &ErrorBody) -> String {
     };
     let found = " If you install it yourself, CortexKit finds it.";
     if let Some(sentence) = confirmation::sentence(body.detail.as_ref()) {
-        return sentence.into();
+        return sentence;
     }
-    if asked == Asked::Install(pi::PI) {
-        if let Some(sentence) = pi::refused(&body.code, &body.message) {
-            return sentence;
+    let of_pi = match asked {
+        Asked::Install(pi::PI) => pi::refused(&body.code, &body.message),
+        Asked::Remove(pi::PI) => pi::not_removed(&body.code, &body.message),
+        _ => None,
+    };
+    if let Some(sentence) = of_pi {
+        return sentence;
+    }
+    let reason = body
+        .detail
+        .as_ref()
+        .and_then(|detail| detail["reason"].as_str());
+    match reason {
+        Some("not_answered_in_time") => {
+            return format!("Nobody confirmed within five minutes, {nothing_done}. Run {again} again.")
         }
+        Some("already_asking") => {
+            return "CortexKit is already asking you to confirm this. Answer that question first."
+                .into()
+        }
+        Some("too_many_questions") => {
+            return "CortexKit is already asking you to confirm several other things. Answer one of those questions first."
+                .into()
+        }
+        _ => {}
     }
     match (body.code.as_str(), asked) {
+        // The module writes these two for the person, with the date.
+        ("list_expired", _) => body.message.clone(),
+        ("clock_wrong", _) => {
+            format!("{} Set it right, then run {again} again.", body.message)
+        }
         ("operator_declined", _) => format!("It wasn't confirmed that it's you, {nothing_done}."),
         ("operator_presence_unavailable" | "operator_verification_unavailable", _) => {
             format!("This computer couldn't ask whether it's you, {nothing_done}.")
@@ -376,4 +451,29 @@ fn refused(asked: Asked<'_>, body: &ErrorBody) -> String {
         ),
         _ => format!("Something went wrong inside CortexKit, {nothing_done}. {SEND_REPORT}"),
     }
+}
+
+/// [`status`], with the switch in the settings: a program that is there and fine still answers no
+/// chat while it is switched off.
+pub(super) fn status_with_switch(row: &Row) -> String {
+    if !row.switched_off {
+        return status(row);
+    }
+    if row.state == "ready" {
+        return format!(
+            "{}: installed, but switched off in Alfonso's settings",
+            title(row)
+        );
+    }
+    let line = status(row);
+    let end = if line.ends_with('.') { "" } else { "." };
+    format!("{line}{end} It is switched off in Alfonso's settings.")
+}
+
+/// The last line of an install of a program that no chat may use yet.
+pub(super) fn switched_off(row: &Row) -> String {
+    format!(
+        "{} is switched off, so no chat can run in it. Switch it on in Alfonso's settings, under Third-Party Harnesses.",
+        name(&row.harness)
+    )
 }

@@ -436,3 +436,48 @@ async fn real_pi_started_for_its_list_offers_a_model_released_after_it() {
     assert!(online.join("asked").exists());
     eprintln!("listed after {:?}", started.elapsed());
 }
+
+/// The Pi started for the list has ended, so nothing keeps the person's Pi from being removed,
+/// and the reader of the list doesn't bring it back.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_persons_pi_can_be_removed_while_its_list_holds() {
+    use crate::{
+        config::HostedHeadsConfig, harness_install::download_tests::Registry,
+        harness_ops::tests::Rig as Person, harness_programs::Programs,
+    };
+
+    let npm = Registry::start().await;
+    let person = Person::searching(
+        json!({"pi": {"default": "1.11.0", "sign_ins": [npm.pi_sign_ins("1", "*")],
+            "versions": [{"version": "1.11.0", "label": "verified"}]}}),
+        &["bin"],
+    );
+    person.npm_pi(".", "1.11.0", "v24.1.0");
+    let programs = Programs::new(person.reader.clone());
+    let layout = Layout::new("demo");
+    let (_home, home) = home_with(json!([]));
+    let mut settings = settings(&layout, &home, None);
+    settings.catalog_every = READ_AGAIN;
+    settings.data = programs.root().to_owned();
+    settings.persons = Some(programs.pi.clone());
+    settings.hosted = HostedHeadsConfig {
+        found: Some(Default::default()),
+        plugins: Some(Vec::new()),
+        ..Default::default()
+    };
+    let (halt, halted) = watch::channel(Halt::Run);
+    let state = Arc::new(State::new(|harness| harness == HARNESS));
+    programs.pi.need().unwrap();
+    let watching = tokio::spawn(super::watch(Arc::new(settings), state, halted));
+    tokio::time::timeout(WAIT, programs.pi.list_read())
+        .await
+        .unwrap();
+    assert!(programs.pi.is_set_up());
+    programs.pi.remove().await.unwrap();
+    // It looks again at once after a removal.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!programs.pi.needed() && !programs.pi.is_set_up());
+    halt.send_replace(Halt::Stop);
+    tokio::time::timeout(WAIT, watching).await.unwrap().unwrap();
+}

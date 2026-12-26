@@ -441,10 +441,7 @@ async fn worker_server_does_not_fall_back_for_a_model_only_heads_loaded() {
     let workers = serve(rig.workers(), "another-model").await;
     let binding = binding(&rig, "unsupported", ScopeKind::Worker);
     let error = send(&rig, &binding, "unsupported", true).await.unwrap_err();
-    assert_eq!(
-        error.message,
-        "the send's model can't be selected on this host"
-    );
+    assert_eq!(error.code, "model_unknown");
     assert!(rig
         .runner
         .session(&binding.session_ref().unwrap())

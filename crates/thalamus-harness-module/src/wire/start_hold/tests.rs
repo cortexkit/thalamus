@@ -143,3 +143,33 @@ fn a_restore_that_was_cut_off_holds_the_start_and_makes_no_store() {
     crate::wire::open_ledger(&ack).unwrap();
     assert!(path.exists());
 }
+
+#[test]
+fn unreadable_store_high_water_holds_the_start() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("store.db");
+    let ack = crate::tests::ack(&path);
+    let sidecar = thalamus_high_water::sidecar_path(&path);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(folder.path(), &sidecar).unwrap();
+    #[cfg(windows)]
+    std::fs::create_dir(&sidecar).unwrap();
+    let error = crate::wire::open_ledger(&ack)
+        .err()
+        .expect("the start is held");
+    let said = person_reads(error);
+    assert!(
+        said.starts_with("Third-Party Harnesses can't read store.high-water:"),
+        "{said}"
+    );
+    #[cfg(unix)]
+    {
+        assert_eq!(std::fs::read_link(&sidecar).unwrap(), folder.path());
+        std::fs::remove_file(&sidecar).unwrap();
+    }
+    #[cfg(windows)]
+    std::fs::remove_dir(&sidecar).unwrap();
+    std::fs::write(&sidecar, b"broken contents").unwrap();
+    crate::wire::open_ledger(&ack).unwrap();
+    assert_ne!(std::fs::read(&sidecar).unwrap(), b"broken contents");
+}

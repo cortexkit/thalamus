@@ -6,6 +6,7 @@ mod confirmation;
 mod flow;
 mod pi;
 mod texts;
+mod versions;
 
 use std::{
     ffi::OsString,

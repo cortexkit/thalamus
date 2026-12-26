@@ -279,9 +279,12 @@ async fn the_served_models_follow_the_program_at_once() {
     let _serves = module.runner.serves.watch_vault(
         Arc::new(cortexkit_claustrum_client::UnavailableCredentialResolver),
         programs.changes(CLAUDE),
-        move || {
+        {
             let host = host.clone();
-            async move { host.unserved_models().await }
+            move || {
+                let host = host.clone();
+                async move { host.unserved_models().await }
+            }
         },
         |_| {},
     );
@@ -289,6 +292,8 @@ async fn the_served_models_follow_the_program_at_once() {
     let list = || served(&module.runner)["harnesses"][CLAUDE_CODE].clone();
     let all = json!([{"provider": "anthropic", "models": "all"}]);
     soon("no program, no models", || list() == json!([])).await;
+    let why = || served(&module.runner)["absent"][CLAUDE_CODE].clone();
+    assert_eq!(why(), json!("not_installed"));
     let mut capture = Samples::default();
     capture.body("serves-without-program", &served(&module.runner));
 
@@ -336,12 +341,33 @@ async fn the_served_models_follow_the_program_at_once() {
             .unwrap();
     }
 
-    // The person installs their own copy, and someone looks at the settings page.
+    // The person has a copy that is known to be broken, and someone looks at the settings page.
+    rig.script("bin/claude.exe", &says("2.1.400"));
+    rig.reader.status(b"{}").await.unwrap();
+    soon("a copy that can't run is no reason to install", || {
+        why() == json!("broken")
+    })
+    .await;
+    assert_eq!(list(), json!([]));
+    capture.body("serves-with-broken-program", &served(&module.runner));
+
+    // They update it, and look again.
     let own = rig.script("bin/claude.exe", &says("3.0.0"));
     rig.reader.status(b"{}").await.unwrap();
     soon("a found copy serves", || list() == all).await;
+    assert_eq!(why(), json!(null));
     capture.body("serves-with-program", &served(&module.runner));
     capture.finish(&["serves-"]);
+
+    // Under a company's settings every start would be refused.
+    let policy = rig.path("managed-settings.json");
+    fs::write(&policy, r#"{"disableAllHooks":true}"#).unwrap();
+    host.set_managed_settings_path(policy.clone());
+    rig.script("bin/claude.exe", &says("3.0.1"));
+    rig.reader.status(b"{}").await.unwrap();
+    soon("a company's settings", || why() == json!("not_allowed")).await;
+    assert_eq!(list(), json!([]));
+    fs::remove_file(policy).unwrap();
 
     // It goes, and the next message meets that first.
     fs::remove_file(own).unwrap();
@@ -354,8 +380,9 @@ async fn the_served_models_follow_the_program_at_once() {
     rig.script("bin/claude.exe", &says("2.1.400"));
     rig.reader.status(b"{}").await.unwrap();
     assert!(programs.available(CLAUDE).await.is_err());
-    rig.expire_list();
-    rig.reader.list().announce();
+    let newer = crate::harness_ops::tests::listed("2.1.10", 1, json!({}));
+    let newer = crate::harness_versions::list_tests::signed_list(2, newer);
+    rig.reader.list().take(&newer);
     soon("a new list wakes the follower", || list() != json!([])).await;
 }
 
@@ -408,7 +435,7 @@ async fn the_plugin_is_written_from_the_program_and_other_builds_plugins_are_rem
     assert!(foreign.is_dir() && current.is_dir());
 }
 
-const VECTORS: &str = "test-vectors/thalamus-harness-not-installed-v1.1";
+const VECTORS: &str = "test-vectors/thalamus-harness-not-installed-v1.2";
 const OUTPUT: &str = "THALAMUS_HARNESS_NOT_INSTALLED_VECTOR_OUTPUT";
 
 /// The bodies the apps see, compared with the recorded set, or written when `OUTPUT` names

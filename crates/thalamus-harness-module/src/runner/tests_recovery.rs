@@ -992,6 +992,81 @@ async fn a_seal_past_its_budget_still_stops_the_hosts_within_the_stop_bound() {
     );
 }
 
+/// Record that the chat `key` runs on the OpenCode server that keeps `folder` in the data folder,
+/// or, without one, on the stand-in host again.
+#[cfg(target_os = "linux")]
+fn set_server(f: &Fixture, key: &str, folder: Option<&str>) {
+    let mut session = f.runner.session(key).unwrap().unwrap();
+    session.content =
+        folder.map(
+            |folder| crate::runner::store::harness_content::ContentLocator::Opencode2 {
+                server: f._dir.path().join(folder).to_str().unwrap().to_owned(),
+                session: f.host.only(),
+            },
+        );
+    let now = f.runner.now();
+    f.runner
+        .store
+        .write(key, |tx| tx.put_session(&session, now))
+        .unwrap();
+    if folder.is_none() {
+        let forget = "DELETE FROM harness_runner_content_source WHERE session_ref=?1";
+        f.store.with_conn(|c| c.execute(forget, [key])).unwrap();
+    }
+}
+
+/// The service applies a changed setting with a restart, which keeps both OpenCode servers. The
+/// start after it stops each one that runs, and ends the runs of that server only: another
+/// server may still work on its own.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn switching_opencode_off_stops_each_server_and_ends_that_servers_runs() {
+    use crate::opencode2::held::{HOST_ID, WORKERS_HOST_ID};
+    let restart = Some(&subc_client_rs::RouteCloseReason::Restart);
+    assert_eq!(
+        crate::drain::row(restart, true),
+        crate::drain::Row::KeepHosts
+    );
+
+    for (running, runs_on, ends) in [
+        (HOST_ID, "opencode2-server", true),
+        (WORKERS_HOST_ID, "opencode2-worker-server", true),
+        (HOST_ID, "opencode2-worker-server", false),
+    ] {
+        let f = fixture();
+        let root = f._dir.path();
+        f.call(&owner(), "session.send", send("hello", "before-restart"))
+            .await
+            .unwrap();
+        let key = owner().session_ref().unwrap();
+        f.handover_finished(&key).await;
+        f.observe(&key).await;
+        set_server(&f, &key, Some(runs_on));
+
+        let mut launched = crate::preflight::tests::held(root, running, &[]);
+        let path = thalamus_holder::record::record_path(&launched.dir, running);
+        let secrets = crate::module_secrets::Secrets::stand_in_for(&[&launched]);
+        let reaper = tokio::task::spawn_blocking(move || launched.child.wait());
+        let settings = r#"{"opencode2":{"enabled":false}}"#;
+        std::fs::write(root.join("config.json"), r#"{"format":2}"#).unwrap();
+        std::fs::write(root.join("user.jsonc"), settings).unwrap();
+        let config = crate::config::tests::at(root);
+        let compat = crate::wire::start_compat(root, config.clone());
+        let health = crate::health::Health::default();
+        crate::wire::disabled_hosts::stop(root, &config, &compat, 2, &secrets, &f.runner, &health)
+            .await;
+
+        assert!(!path.exists(), "{running} still has its record");
+        assert!(reaper.await.unwrap().unwrap().success());
+        let runs: Vec<RunRecord> = f.runner.store.read(&key, |tx| tx.runs()).unwrap();
+        assert_eq!(
+            runs[0].is_waiting_for_restart(),
+            ends,
+            "{running} stopped, and the run is on {runs_on}"
+        );
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disabled_carried_opencode_is_stopped_and_removed_and_its_run_waits_for_restart() {
@@ -1054,14 +1129,20 @@ async fn disabled_carried_opencode_is_stopped_and_removed_and_its_run_waits_for_
         .host_for_harness(crate::runner::host::OPENCODE2)
         .err()
         .unwrap();
+    assert_eq!(refused.code, "harness_broken");
     assert_eq!(
-        refused.code,
-        cortexkit_role_llm_runner::errors::INVALID_PARAMS
+        refused.message,
+        "OpenCode is switched off. Switch it on in Alfonso's settings, under Third-Party Harnesses, then try again."
     );
-    assert!(refused.message.contains("this module hosts no harness"));
+    assert_eq!(
+        refused.detail,
+        Some(json!({"subject": {"harness": "opencode2"}, "cause": "switched_off"}))
+    );
+    set_server(&f, &key, Some("opencode2-server"));
     crate::wire::disabled_hosts::stop(root, &config, &compat, 2, &secrets, &opened.runner, &health)
         .await;
     assert!(!path.exists(), "the retired holder record survived");
+    set_server(&f, &key, None);
     let paused = f
         .call(&owner(), "run.status", json!({"run_id": sent["run_id"]}))
         .await

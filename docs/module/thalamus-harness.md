@@ -33,6 +33,11 @@ Antigravity: not installed. To install it, run `ck harness install antigravity`.
 OpenCode: not installed. To install it, run `ck harness install opencode`.
 ```
 
+A line can also say:
+
+- **"not verified yet"**: CortexKit hasn't tested this version. It runs all the same. Only a version that is known not to work is refused.
+- **"Version … is newer and tested"**: the line names the command that gets it.
+
 **Install a program:**
 
 ```sh
@@ -46,6 +51,8 @@ CortexKit asks you to confirm that it's you, then downloads the program and show
 
 OpenCode here runs with your sign-ins and keys, so it needs at least one of them. OpenCode's own free models, the ones that need no key, aren't offered: OpenCode's service answers them only in its own app. The free models of an OpenCode Go plan are offered as long as OpenCode has them.
 
+CortexKit keeps the copies that it installed up to date by itself, in the background and without asking again. An answer that is running is never cut off for that: a chat takes the new version the next time its program starts, and OpenCode changes over when none of its chats is working. Copies that you installed yourself are never touched.
+
 If you press Ctrl-C, only the command ends. The install goes on, and `ck harness status` shows how far it is.
 
 **Remove the copy that CortexKit installed:**
@@ -57,7 +64,7 @@ ck harness remove opencode
 ck harness remove pi
 ```
 
-A copy you installed yourself stays. If chats are still using CortexKit's copy, end them first. You can still read old chats after the program is gone, except those of OpenCode: they can be read again once OpenCode is installed.
+A copy you installed yourself stays. If chats are still using CortexKit's copy, end them first. OpenCode and Pi stop by themselves when they do nothing; there you only wait until no chat is working. You can still read old chats after the program is gone, except those of OpenCode: they can be read again once OpenCode is installed.
 
 ## Use the OpenCode or Pi you have
 
@@ -91,16 +98,19 @@ You don't need to sign in again inside Claude Code or Antigravity. If you forget
 
 Your message wasn't sent, and your chat is still there. Run `ck harness status` and do what its line says:
 
-- **"not installed"**: install the program with the command in the line. If it is installed, but CortexKit doesn't see it: a program that starts in your terminal by its name is found, also one from nvm, fnm, Volta or an npm folder of your own. CortexKit asks your shell for its folders at most every five minutes, so wait that long after an install and run `ck harness status` again.
+- **"not installed"**: install the program with the command in the line. If it is installed, but CortexKit doesn't see it: a program that starts in your terminal by its name is found, also one from nvm, fnm, Volta or an npm folder of your own. CortexKit looks up the folders of your terminal at most every five minutes: on macOS and Linux it asks your shell, on Windows it reads the `Path` of your account and of the computer. So wait that long after an install and run `ck harness status` again. One case can't be found on Windows: fnm gives each PowerShell window a folder of its own, which no other program sees. Put the folder of the Node you use into the `Path` of your account (search for "Edit environment variables for your account" in the Start menu).
 - **"it can't be used"** or **"is too old for CortexKit"**, for Pi: the line says what your Pi needs, for example a newer Node.js. Update Pi with the program you installed it with.
 - **"it can't be started"** or **"this version doesn't work with CortexKit"**: run the command in the line. CortexKit then installs a copy of its own and uses it while yours doesn't work. If the line has no command, install or update that program yourself.
 - **"the last install didn't work"**: the line says why, for example that the disk is full, and what to do.
+- **"switched off in Alfonso's settings"**: switch the program on in the Alfonso app, in Settings, then Third-Party Harnesses. Installing it again doesn't help.
 
 Then send the message again. The chat goes on where it was.
 
 ## Settings
 
 In the Alfonso app: Settings, then Third-Party Harnesses. Every setting has a default that works, so you don't have to change anything. A change applies when Third-Party Harnesses restarts, which the CortexKit service does after you save it. If your computer asks you to approve changes to settings, the change waits for your approval.
+
+**If you switch a program off**, an answer it is writing stops, and new messages to its chats are refused until you switch it on again. Your old chats stay. You can still read them, except those of OpenCode: they can be read again once OpenCode is switched on. If you delete a chat while its program is off, CortexKit deletes its own records and the chat's backup at once, and the program's copy of the chat as soon as you switch the program on again.
 
 The name in each heading is the setting's name in the settings file. [For developers](#for-developers) says where that file is.
 
@@ -240,15 +250,15 @@ It checks CortexKit and says what is wrong and what to do. It also works while C
 - **The disk is full, or your account can't open its data:** free some space, or give your account the rights to the folder.
 - **A newer version last used this computer's chats:** update CortexKit again.
 
-**A chat says that a certificate isn't trusted, has expired or belongs to another address.** Your message wasn't sent. Usually an antivirus program or a company network looks into encrypted connections with a certificate of its own. CortexKit accepts it once it is on this computer's own list of trusted certificates, where whoever manages the network can put it. If the certificate has expired, check this computer's clock. If it belongs to another address, you may be on a Wi-Fi that wants a sign-in in the browser first.
+**A chat or a download says that a certificate isn't trusted, has expired or belongs to another address.** Your message wasn't sent, or nothing was downloaded. Usually an antivirus program or a company network looks into encrypted connections with a certificate of its own. CortexKit accepts it once it is on this computer's own list of trusted certificates, where whoever manages the network can put it. If the certificate has expired, check this computer's clock. If it belongs to another address, you may be on a Wi-Fi that wants a sign-in in the browser first.
 
-**A chat says that the proxy can't be reached, refuses the connection or wants a sign-in.** Your message wasn't sent. Check the proxy's address in the variables or in this computer's network settings. If it is right, ask whoever manages the network to let CortexKit reach the provider of the model, or to give you a name and password for the proxy. For OpenCode and Pi, a proxy that can't be reached sometimes looks like a provider that can't be reached. See [Behind a proxy](#behind-a-proxy).
+**A chat or a download says that the proxy can't be reached, refuses the connection or wants a sign-in.** Your message wasn't sent, or nothing was downloaded. Check the proxy's address where it is set: in CortexKit's own proxy setting, in the variables `HTTPS_PROXY` and `HTTP_PROXY`, or in the network settings of macOS or Windows. If it is right, ask whoever manages the network to let CortexKit reach the provider of the model or download its programs, or to give you a name and password for the proxy. For OpenCode and Pi, a proxy that can't be reached sometimes looks like a provider that can't be reached. See [Behind a proxy](#behind-a-proxy).
 
 **A chat asks you to sign in.** The account's sign-in has ended. Sign in again in the Alfonso app, then send the message again. If you use a key instead of a sign-in, the provider or your company's gateway doesn't accept it any more: save a new one in the Alfonso app.
 
 **An answer stopped when CortexKit restarted.** The chat waits, then goes on by itself. If it was just using a tool, or if the wait lasts longer than two weeks, the answer ends instead. Send your message again.
 
-**Installing a program doesn't work.** The command says why. For a failed download, check the internet connection and run it again. For a full disk, free some space first.
+**Installing a program doesn't work.** The command says why. For a failed download, check the internet connection and run it again. If the network checks each file before it lets it through, nothing seems to happen for up to five minutes. For a full disk, free some space first. If the program took too long to start, close other programs and run the command again. If CortexKit's list of tested versions ran out, no newer list could be fetched for a long time: check the internet connection, and if it works, try again later. If this computer's clock is wrong, set it right first.
 
 **Claude Code, OpenCode or Antigravity is refused on a computer that a company manages.** The company's own rules for these programs can prevent what CortexKit needs, or send your chats to the company's own address or proxy instead of the account you chose. `ck doctor` says so, and whoever manages the computer can change it. If your company only watches how Claude Code is used, your chats work, and the company can see them as well.
 
@@ -273,14 +283,14 @@ CortexKit decides what each session sees (its system text, tools, model and cont
 
 A harness runs only if its `enabled` setting is `true` and there is a program for it. A section in the deployment file, `config.json` in the module's data folder, can name one. It is optional. A section that is there wins, and has to name a supported version.
 
-Without a section, each start of a process takes the first usable copy: the person's own, on `PATH`, then in `~/.local/bin`, then in Homebrew's folders and `/usr/local/bin` (on Windows `%LOCALAPPDATA%\Programs\claude-code` or `\antigravity`), then the one that `ck harness install` put into the module's data folder. For OpenCode, both `opencode` and `opencode2` are looked for on `PATH`, then in `~/.opencode/bin`, `~/.local/bin`, `~/.bun/bin`, `~/.npm-global/bin` and Homebrew's folders (on Windows also in npm's and Scoop's). If a program isn't found there, CortexKit asks your login shell for the `PATH` of your terminal and looks in its folders, too (not on Windows). A copy that the signed version list calls broken, or that is too old, is skipped. With no usable copy, a message is refused with `harness_not_installed` or `harness_broken`, before anything is recorded.
+Without a section, each start of a process takes the first usable copy: the person's own, on `PATH`, then in `~/.local/bin`, then in Homebrew's folders and `/usr/local/bin` (on Windows `%LOCALAPPDATA%\Programs\claude-code` or `\antigravity`, and Volta's folder for Claude Code), then the one that `ck harness install` put into the module's data folder. For OpenCode, both `opencode` and `opencode2` are looked for on `PATH`, then in `~/.opencode/bin`, `~/.local/bin`, `~/.bun/bin`, `~/.npm-global/bin` and Homebrew's folders (on Windows also in npm's, Scoop's and Volta's). On Windows, npm's `claude.cmd` leads to the program in its package, as OpenCode's scripts do. If a program isn't found there, CortexKit looks in the folders of your terminal's `PATH`, too: your login shell tells them, on Windows the registry. A copy that the signed version list calls broken, or that is too old, is skipped. With no usable copy, a message is refused with `harness_not_installed` or `harness_broken`, before anything is recorded.
 
-Pi is looked for in the same way, in these folders after `PATH`: `~/.local/bin`, `~/.pi/agent/bin`, `~/.bun/bin`, Homebrew's folders, `/usr/local/bin` and `~/.npm-global/bin` (on Windows the first three and `%APPDATA%\npm`). The module never runs the `pi` it finds, which can be a script. It finds the npm package behind it and starts that package's entry with Node. Pi's finished program from its GitHub releases has no such package and can't be used. How a found Pi is set up and copied is in the [module surface](https://github.com/cortexkit/thalamus/blob/main/docs/module-surface.md#35-a-persons-own-pi).
+Pi is looked for in the same way, in these folders after `PATH`: `~/.local/bin`, `~/.pi/agent/bin`, `~/.bun/bin`, Homebrew's folders, `/usr/local/bin` and `~/.npm-global/bin` (on Windows the first three, `%APPDATA%\npm` and Volta's folder). The module never runs the `pi` it finds, which can be a script. It finds the npm package behind it and starts that package's entry with Node. Pi's finished program from its GitHub releases has no such package and can't be used. How a found Pi is set up and copied is in the [module surface](https://github.com/cortexkit/thalamus/blob/main/docs/module-surface.md#35-a-persons-own-pi).
 
 ### Supported versions
 
-- **OpenCode 2:** 2.5.1 for new Linux deployments and rollback. 2.6.0 to 2.6.7 can be staged explicitly.
-- **Pi:** 1.6.0 and every later 1.x. Tested are 1.6.0, 1.6.1, 1.7.0, 1.8.0, 1.9.0, 1.9.1, 1.10.0, 1.11.0 and 1.12.0; a newer one runs and is labelled `not_verified_yet`, unless the signed version list calls it broken. Pi 1.12.0 needs Node 22.19 or newer.
+- **OpenCode 2:** 2.5.1 for new Linux deployments and rollback. 2.6.0 to 2.6.7 can be staged explicitly. Of the person's own, 2.3.2 and every later one runs, whatever its main version; one this build wasn't checked with is labelled `not_verified_yet`.
+- **Pi:** 1.6.0 and every later one, whatever its main version. Tested are 1.6.0, 1.6.1, 1.7.0, 1.8.0, 1.9.0, 1.9.1, 1.10.0, 1.11.0 and 1.12.0; a newer one runs and is labelled `not_verified_yet`, unless the signed version list calls it broken. Pi 1.12.0 needs Node 22.19 or newer.
 - **Claude Code:** the pin is 2.1.358, with 2.1.357 for rollback. A deployment can also name one of the older releases that this build lists, back to 2.1.330.
 - **Antigravity:** a deployment names 1.6.1, or 1.5.32 or 1.5.29 for rollback.
 

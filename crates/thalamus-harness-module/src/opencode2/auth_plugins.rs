@@ -131,44 +131,53 @@ fn unavailable<T>(root: &Path, reason: &'static str) -> Option<T> {
     None
 }
 
-pub(crate) fn read(root: &Path, record: &HolderRecord) -> Option<Facts> {
+pub(crate) fn read(root: &Path, record: &HolderRecord) -> std::io::Result<Option<Facts>> {
     if record.host_id != held::HOST_ID {
-        return unavailable(root, "not_opencode2_holder");
+        return Ok(unavailable(root, "not_opencode2_holder"));
     }
-    read_any_server(root, record)
+    read_server(root, record)
 }
 
 // Compatibility uses `read` for heads only: workers pick up auth updates at their
 // next launch. Database backup still needs the old executable's facts for either server.
 pub(super) fn read_any_server(root: &Path, record: &HolderRecord) -> Option<Facts> {
+    read_server(root, record).ok().flatten()
+}
+
+fn read_server(root: &Path, record: &HolderRecord) -> std::io::Result<Option<Facts>> {
     if !matches!(
         record.host_id.as_str(),
         held::HOST_ID | held::WORKERS_HOST_ID
     ) {
-        return unavailable(root, "not_opencode2_holder");
+        return Ok(unavailable(root, "not_opencode2_holder"));
     }
-    let facts = load(root, &path(root, &record.host_id))?;
+    let Some(facts) = load(root, &path(root, &record.host_id))? else {
+        return Ok(None);
+    };
     if facts.holder != record.holder.identity {
-        return unavailable(root, "sidecar_holder_identity_mismatch");
+        return Ok(unavailable(root, "sidecar_holder_identity_mismatch"));
     }
-    Some(facts)
+    Ok(Some(facts))
 }
 
-fn load(root: &Path, sidecar: &Path) -> Option<Facts> {
+fn load(root: &Path, sidecar: &Path) -> std::io::Result<Option<Facts>> {
     let bytes = match std::fs::read(sidecar) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return unavailable(root, "sidecar_not_found");
+            return Ok(unavailable(root, "sidecar_not_found"));
         }
-        Err(_) => return unavailable(root, "sidecar_unreadable"),
+        Err(error) => {
+            unavailable::<()>(root, "sidecar_unreadable");
+            return Err(error);
+        }
     };
     let Ok(mut facts) = serde_json::from_slice::<Facts>(&bytes) else {
         retire_invalid(root, sidecar);
-        return unavailable(root, "sidecar_invalid");
+        return Ok(unavailable(root, "sidecar_invalid"));
     };
     if facts.digest != crate::holder_launch::digest::launch_digest(&facts.facts) {
         retire_invalid(root, sidecar);
-        return unavailable(root, "sidecar_digest_mismatch");
+        return Ok(unavailable(root, "sidecar_digest_mismatch"));
     }
     if facts.launch_digest.is_none() {
         facts.redact();
@@ -177,7 +186,7 @@ fn load(root: &Path, sidecar: &Path) -> Option<Facts> {
             unavailable::<()>(root, "sidecar_redaction_write_failed");
         }
     }
-    Some(facts)
+    Ok(Some(facts))
 }
 
 fn retire_invalid(root: &Path, sidecar: &Path) {
@@ -261,7 +270,7 @@ impl Opencode2Host {
         match tokio::task::spawn_blocking(move || {
             // Retire both old sidecars even if neither server will be adopted.
             for id in [held::HOST_ID, held::WORKERS_HOST_ID] {
-                load(&root, &path(&root, id));
+                let _ = load(&root, &path(&root, id));
             }
             abandoned::reap(&root)
         })
@@ -316,7 +325,9 @@ impl Opencode2Host {
             return;
         }
         let latest = self.compat().model_paths();
-        let old = read(&self.data_root, record);
+        let Ok(old) = read(&self.data_root, record) else {
+            return;
+        };
         // The live server keeps its launch environment. Test and record the plugin
         // update with those paths, even if a newer catalog is ready for its next launch.
         let held_paths = if old.is_some() && latest.is_some() {

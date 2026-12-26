@@ -28,7 +28,7 @@ use crate::{
     pi_head::{ModelNames, HARNESS},
     pi_hosted::rpc::{ModelRevision, ModelRoster, RpcError},
     private_fs,
-    runner::serves::{bounded_list, explicit_models, State},
+    runner::serves::{bounded_list, explicit_models, Absent, NoList, State},
     vault_relay::{logins::Known, share::Plugin, HostVault, HostedRelay},
 };
 
@@ -124,26 +124,32 @@ pub(super) async fn watch(
     let mut other_logins = false;
     'scan: while *stop.borrow_and_update() == Halt::Run {
         // Keeps the files of a Pi that is started below.
-        let mut _hold = None;
+        let mut hold = None;
         if let Some(pi) = &settings.persons {
             let wait = if !pi.needed() {
                 // Nothing copies or starts a Pi that is only there.
-                state.replace(HARNESS, None);
+                let why = match pi.found().await {
+                    Err(NotStarted::Missing(why)) => (&why).into(),
+                    _ => NoList::NotReady,
+                };
+                state.withdraw(HARNESS, why);
                 Some(CHECK_INPUTS)
             } else {
                 let launched = tokio::select! {
                     biased;
                     _ = stop.changed() => return,
-                    launched = pi.launch(&settings.hosted) => launched,
+                    launched = pi.launch_if_needed(&settings.hosted) => launched,
                 };
+                // Removed while this waited.
+                let Some(launched) = launched else { continue };
                 match launched {
-                    Ok((_, hold)) => {
-                        _hold = Some(hold);
+                    Ok((_, held)) => {
+                        hold = Some(held);
                         None
                     }
-                    Err(NotStarted::Missing(_)) => {
+                    Err(NotStarted::Missing(why)) => {
                         // No Pi can start, so none of its models can be used.
-                        state.replace(HARNESS, Some(Vec::new()));
+                        state.withdraw(HARNESS, (&why).into());
                         Some(CHECK_INPUTS)
                     }
                     Err(NotStarted::Unanswered(why)) => {
@@ -203,6 +209,7 @@ pub(super) async fn watch(
             warned = false;
             retry = Retry::default();
             plugins = relay_plugins(&hosted);
+            settings.host.set_sign_ins(relay.clone(), plugins.clone());
         }
         let mut refresh = changed
             || new_head
@@ -259,6 +266,8 @@ pub(super) async fn watch(
             }
         }
         previous = Some(inputs);
+        // No Pi of this list runs any more. Held on, it would keep a removal waiting.
+        drop(hold);
 
         let alone = selected.is_none();
         let tick = tokio::time::sleep(retry.pause().min(CHECK_INPUTS));
@@ -330,7 +339,7 @@ fn forget_other_pis_list(state: &State, before: Option<&Inputs>, now: &Inputs) {
     let same = before.is_some_and(|before| before.0 == now.0 && trust(before) == trust(now));
     if now.0.is_err() {
         // No Pi can start, so none of its models can be used.
-        state.replace(HARNESS, Some(Vec::new()));
+        state.withdraw(HARNESS, NoList::Absent(Absent::Broken));
     } else if !same {
         // Unknown isn't empty: routing refuses every chat on a harness that lists no model,
         // and keeps the last list of one that is left out for now.

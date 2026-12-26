@@ -855,6 +855,7 @@ pub struct ClaudeCodeHost {
     clock: Mutex<Option<u64>>,
     ledger: SharedLedger,
     gateway: RwLock<Option<String>>,
+    logins: OnceLock<crate::listed_logins::ListedLogins>,
     tools: RwLock<Option<Tools>>,
     runner: OnceLock<Weak<Runner>>,
     version_checked: tokio::sync::OnceCell<&'static str>,
@@ -915,6 +916,7 @@ impl ClaudeCodeHost {
             clock: Mutex::new(None),
             ledger,
             gateway: RwLock::new(None),
+            logins: OnceLock::new(),
             tools: RwLock::new(None),
             runner: OnceLock::new(),
             version_checked: tokio::sync::OnceCell::new(),
@@ -4255,6 +4257,13 @@ impl Host for ClaudeCodeHost {
             (takes && full_model_id(&model.id) && self.supports_id(&model.id).await)
                 .then(|| ROUTE.to_owned()),
         )
+    }
+
+    async fn model_unavailable(
+        &self,
+        model: &crate::management::OpenModel,
+    ) -> Option<crate::runner::host::ModelUnavailable> {
+        self.signed_out(&model.provider).await
     }
 
     /// A selection's variant is the run's effort level, which must be one Claude Code

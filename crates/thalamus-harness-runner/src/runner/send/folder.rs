@@ -53,15 +53,14 @@ impl Runner {
         *self.folder_look.write().unwrap() = look;
     }
 
-    /// The folder of the chat that `binding` names, if this runner has the chat and the folder is
-    /// gone. A drive can take its time to answer, so this is asked without the chat's lock.
-    pub(super) async fn gone_folder(&self, binding: &Binding) -> Result<Option<String>, Refusal> {
-        let session = self.session(&binding.session_ref()?)?;
-        let folder = session.map(|session| session.launch.project_root.clone());
-        let Some(folder) = folder.filter(|folder| !folder.is_empty()) else {
-            return Ok(None);
-        };
-        Ok(self.folder_is_gone(&folder).await.then_some(folder))
+    /// The folder of the chat `session`, if there is a chat and its folder is gone. A drive can
+    /// take its time to answer, so this is asked without the chat's lock.
+    pub(super) async fn gone_folder(&self, session: Option<&SessionRecord>) -> Option<String> {
+        let folder = &session?.launch.project_root;
+        if folder.is_empty() {
+            return None;
+        }
+        self.folder_is_gone(folder).await.then(|| folder.clone())
     }
 
     /// Whether `folder` isn't on this computer, or is no folder. Asked without a chat's lock too.
@@ -69,34 +68,21 @@ impl Runner {
         let look = *self.folder_look.read().unwrap_or_else(|p| p.into_inner());
         is_gone(folder, look).await
     }
+}
 
-    /// Refuse a new message to `session` when its folder is `gone`, unless it steers a turn that
-    /// runs (`active`): that turn started in the folder. One that only may ride on that turn's
-    /// tool results starts a turn of its own when there are none.
-    ///
-    /// A chat's first message is left to its launch, which looks for the folder too.
-    pub(super) fn check_folder(
-        &self,
-        reference: &str,
-        session: &SessionRecord,
-        gone: Option<&str>,
-        active: bool,
-        delivery: &str,
-        ordered: Option<&delivery::OrderedSend>,
-    ) -> Result<(), Refusal> {
-        let folder = &session.launch.project_root;
-        if gone != Some(folder) {
-            return Ok(());
-        }
-        use cortexkit_role_llm_runner::delivery_order::Mode;
-        let steers = ordered.map_or(delivery == "steer", |order| {
-            order.modes.contains(&Mode::Steer)
-        });
-        if active && steers {
-            return Ok(());
-        }
-        tracing::info!(target: "runner", session = %reference, folder = %folder,
-            "a message is refused: the chat's folder isn't on this computer");
-        Err(chat_folder_missing(folder))
+/// Refuse a new message to `session` when its folder is `gone`.
+///
+/// A chat's first message is left to its launch, which looks for the folder too.
+pub(super) fn check(
+    reference: &str,
+    session: &SessionRecord,
+    gone: Option<&str>,
+) -> Result<(), Refusal> {
+    let folder = &session.launch.project_root;
+    if gone != Some(folder) {
+        return Ok(());
     }
+    tracing::info!(target: "runner", session = %reference, folder = %folder,
+        "a message is refused: the chat's folder isn't on this computer");
+    Err(chat_folder_missing(folder))
 }

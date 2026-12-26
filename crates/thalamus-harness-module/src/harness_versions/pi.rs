@@ -9,8 +9,8 @@ use super::compare_versions;
 pub const OLDEST_PI: &str = "1.6.0";
 
 /// Why Pi `version` doesn't run, in the words a person reads. `None` for 1.6.0 and every
-/// later 1.x, tested or not: within a major version Pi keeps its journal and its extension
-/// interface readable, and a Pi that did break them is listed as known broken.
+/// later one, tested or not and of whatever main version: a Pi that broke its journal or its
+/// extension interface is listed as known broken.
 pub fn pi_refusal(version: &str) -> Option<String> {
     let (numbers, pre_release) = match version.split_once('-') {
         Some((numbers, rest)) => (numbers, !rest.is_empty()),
@@ -24,15 +24,8 @@ pub fn pi_refusal(version: &str) -> Option<String> {
         ));
     };
     // A pre-release comes before the release it is named after.
-    if order == Ordering::Less || order == Ordering::Equal && pre_release {
-        return Some(format!(
-            "Pi {version} is too old for CortexKit. It needs Pi {OLDEST_PI} or newer."
-        ));
-    }
-    (compare_versions(numbers, "2") != Some(Ordering::Less)).then(|| {
-        format!(
-            "Pi {version} is too new for this CortexKit. It needs a Pi 1.x, {OLDEST_PI} or newer."
-        )
+    (order == Ordering::Less || order == Ordering::Equal && pre_release).then(|| {
+        format!("Pi {version} is too old for CortexKit. It needs Pi {OLDEST_PI} or newer.")
     })
 }
 
@@ -41,7 +34,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_newer_1_x_runs_and_an_older_or_another_major_version_says_why_not() {
+    fn every_newer_version_runs_and_an_older_or_unreadable_one_says_why_not() {
         for version in [
             "1.6.0",
             "1.6.2",
@@ -51,6 +44,9 @@ mod tests {
             "1.12.3",
             "1.100.0",
             "1.12.0-beta.1",
+            "2.0.0",
+            "2.0.0-beta.1",
+            "10.0.0",
         ] {
             assert_eq!(pi_refusal(version), None, "{version}");
         }
@@ -58,12 +54,6 @@ mod tests {
             assert_eq!(
                 pi_refusal(version).unwrap(),
                 format!("Pi {version} is too old for CortexKit. It needs Pi 1.6.0 or newer.")
-            );
-        }
-        for version in ["2.0.0", "2.0.0-beta.1", "10.0.0"] {
-            assert!(
-                pi_refusal(version).unwrap().contains("too new"),
-                "{version}"
             );
         }
         for version in ["", "1.7", "latest", "1.7.x", "1.7.0.1"] {

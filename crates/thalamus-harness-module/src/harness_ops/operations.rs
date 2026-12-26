@@ -68,7 +68,7 @@ impl StatusReader {
         use cortexkit_role_llm_runner::errors::{HARNESS_BROKEN, HARNESS_NOT_INSTALLED};
 
         let mut search = self.search_environment();
-        let reply = self.install_with(params, &search.paths()).await;
+        let mut reply = self.install_with(params, &search.paths()).await;
         // CortexKit installs no Pi of its own, so one that the person has just installed has to
         // be found: perhaps only the PATH of their terminal leads to it.
         let no_pi = decode_mutation(params)? == DiscoverableHarness::Pi
@@ -76,9 +76,9 @@ impl StatusReader {
                 matches!(why.code.as_str(), HARNESS_BROKEN | HARNESS_NOT_INSTALLED)
             });
         if no_pi && self.ask_shell(&mut search, Ask::Again).await {
-            return self.install_with(params, &search.paths()).await;
+            reply = self.install_with(params, &search.paths()).await;
         }
-        reply
+        reply.map(|reply| self.marked(reply))
     }
 
     pub(super) async fn install_with(
@@ -173,20 +173,21 @@ impl StatusReader {
                 return Err(why);
             }
 
-            let default = document
-                .as_ref()
-                .ok_or(DefaultRefusal::NoList)
-                .and_then(|doc| {
-                    let platform = ArtifactPlatform::native().map_or("", ArtifactPlatform::as_str);
-                    doc.eligible_default(harness.into(), platform, now)
-                });
             // Right after the module's first start, or a start without a network, there is no
-            // list yet. The person is waiting for this install, so ask for it now.
-            if matches!(default, Err(DefaultRefusal::NoList)) && !fetched {
+            // list yet, or one that has run out. The person is waiting for this install, so ask
+            // for a newer one now.
+            if !fetched && self.wants_newer_list() {
                 fetched = true;
                 self.list.fetch_now(LIST_WAIT).await;
                 continue;
             }
+            let default = match &document {
+                Some(list) => {
+                    let platform = ArtifactPlatform::native().map_or("", ArtifactPlatform::as_str);
+                    list.eligible_default(harness.into(), platform, now)
+                }
+                None => Err(self.no_offers()),
+            };
             if row.state == State::Ready {
                 let installed = row
                     .version
@@ -207,6 +208,7 @@ impl StatusReader {
             }
             let target = InstallTarget::from(&default.map_err(default_refusal)?);
             self.clear_damaged(harness, harness, &target).await?;
+            self.installs_by_hand(harness);
             let progress = self
                 .store
                 .start_or_join(harness, target, self.list.clone())
@@ -337,26 +339,24 @@ impl StatusReader {
     /// Download the listed sign-in plugins for a person's own OpenCode `version`, or join the
     /// download that runs.
     pub(crate) async fn fetch_sign_ins(&self, version: &str) -> Result<DownloadProgress, Refusal> {
-        let mut fetched = false;
-        loop {
-            match self.listed_sign_ins(version) {
-                Err(DefaultRefusal::NoList) if !fetched => {
-                    fetched = true;
-                    self.list.fetch_now(LIST_WAIT).await;
-                }
-                Err(why) => return Err(default_refusal(why)),
-                Ok(target) => {
-                    return self
-                        .store
-                        .clear_damaged(SIGN_INS, &target)
-                        .and_then(|()| {
-                            self.store
-                                .start_or_join(SIGN_INS, target, self.list.clone())
-                        })
-                        .map_err(store_refusal)
-                }
-            }
+        if self.wants_newer_list() {
+            self.list.fetch_now(LIST_WAIT).await;
         }
+        let target = self.listed_sign_ins(version).map_err(default_refusal)?;
+        self.store
+            .clear_damaged(SIGN_INS, &target)
+            .and_then(|()| {
+                self.store
+                    .start_or_join(SIGN_INS, target, self.list.clone())
+            })
+            .map_err(store_refusal)
+    }
+
+    /// Why nothing can be installed while no list is held.
+    fn no_offers(&self) -> DefaultRefusal {
+        self.list
+            .read(|state, trust, now| state.offers(trust, now).err())
+            .unwrap_or(DefaultRefusal::NoList)
     }
 
     fn listed_sign_ins(&self, version: &str) -> Result<InstallTarget, DefaultRefusal> {
@@ -407,6 +407,13 @@ impl StatusReader {
     }
 
     fn check_unused(&self, harness: DiscoverableHarness) -> Result<(), Refusal> {
+        if let Some(pi) = self
+            .pi_set_up()
+            .filter(|_| harness == DiscoverableHarness::Pi)
+        {
+            // Idle Pis stop for a removal, too.
+            return pi.check_unused().map_err(store_refusal);
+        }
         match self.servers(harness) {
             Some(host) if host.in_use() => Err(InstallError::busy()),
             // Idle servers stop for a removal, so what they hold doesn't count.
@@ -421,7 +428,7 @@ impl StatusReader {
     }
 
     /// The host whose servers run `harness`'s program on between turns.
-    fn servers(
+    pub(super) fn servers(
         &self,
         harness: DiscoverableHarness,
     ) -> Option<std::sync::Arc<crate::opencode2::Opencode2Host>> {
@@ -435,6 +442,12 @@ impl StatusReader {
     pub async fn remove(&self, params: &[u8]) -> Result<Reply<StatusRow>, Refusal> {
         self.remove_with(params, &self.search_environment().paths())
             .await
+            .map(|reply| self.marked(reply))
+    }
+
+    fn marked(&self, mut reply: Reply<StatusRow>) -> Reply<StatusRow> {
+        self.mark_switched_off(&mut reply.result);
+        reply
     }
 
     pub(super) async fn remove_with(
@@ -461,6 +474,9 @@ impl StatusReader {
         let config = self
             .config_paths()
             .map_err(|why| refusal("unavailable", &why))?;
+        for store in stores(harness) {
+            self.store.stop_background(*store).await;
+        }
         // Kept until the files are gone or the removal failed: no server starts before.
         let _let_go = match self.servers(harness) {
             Some(host) => Some(
@@ -485,10 +501,15 @@ impl StatusReader {
         Ok(Reply { result })
     }
 
+    /// The job that a person's install of `harness` joins.
     fn running(&self, harness: DiscoverableHarness) -> Result<Option<DownloadProgress>, Refusal> {
         Ok(
             match self.store.job_state(harness).map_err(store_refusal)? {
-                Some(JobState::Running(progress)) => Some(progress),
+                Some(JobState::Running(progress)) => {
+                    self.store.asked_for(harness);
+                    self.installs_by_hand(harness);
+                    Some(progress)
+                }
                 _ => None,
             },
         )
@@ -521,7 +542,7 @@ impl StatusReader {
     }
 }
 
-fn explicit_path(config: &HarnessPaths, harness: DiscoverableHarness) -> Option<&Path> {
+pub(super) fn explicit_path(config: &HarnessPaths, harness: DiscoverableHarness) -> Option<&Path> {
     match harness {
         DiscoverableHarness::ClaudeCode => config.claude_code.as_deref(),
         DiscoverableHarness::Antigravity => config.antigravity.as_deref(),

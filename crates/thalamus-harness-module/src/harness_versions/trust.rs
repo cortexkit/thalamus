@@ -118,7 +118,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_computer_takes_the_published_list_until_it_ends() {
+    fn a_new_computer_takes_the_published_list_until_it_is_too_old() {
         let (_folder, root) = root();
         let trust = Trust::of_this_build(&root);
         let now = at("2026-12-24T12:00:00Z");
@@ -127,11 +127,12 @@ mod tests {
         let default = list.eligible_default(Harness::ClaudeCode, "linux-x64", trust.as_ref(), now);
         assert_eq!(default.unwrap().version, "2.1.353");
         assert_eq!(
-            list.label(Harness::ClaudeCode, "2.1.352", trust.as_ref(), now),
+            list.label(Harness::ClaudeCode, "2.1.352", trust.as_ref()),
             Label::Verified
         );
-        // The list says itself until when it counts, and the built-in key changes nothing there.
-        let ended = at("2027-01-02T15:51:28Z");
+        // The list says itself until when it is offered, and the built-in key changes nothing
+        // there.
+        let ended = at("2027-04-02T15:51:28Z");
         assert!(list
             .eligible_default(Harness::ClaudeCode, "linux-x64", trust.as_ref(), ended)
             .is_err());

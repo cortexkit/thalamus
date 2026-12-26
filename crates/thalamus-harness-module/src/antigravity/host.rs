@@ -19,6 +19,8 @@ pub(super) use program::NoStart;
 mod result_limits_tests;
 mod resume;
 mod run_start;
+#[cfg(test)]
+mod signed_out_tests;
 mod starts;
 mod steers;
 #[cfg(all(test, any(target_os = "linux", windows)))]
@@ -35,8 +37,8 @@ use crate::native_tools::HostFailedResults;
 use crate::neutral::antigravity::StepNames;
 use crate::runner::{
     host::{
-        ChatPlace, Host, HostState, Launch, LaunchCommit, LaunchLease, Launched, SteerHandoff,
-        TurnEnding, UntakenSteers,
+        ChatPlace, Host, HostState, Launch, LaunchCommit, LaunchLease, Launched, ModelUnavailable,
+        SteerHandoff, TurnEnding, UntakenSteers,
     },
     store::harness_content::ContentLocator,
     Runner, SessionRecord,
@@ -81,6 +83,7 @@ pub(crate) struct AntigravityHost {
     runner: OnceLock<Weak<Runner>>,
     pub(crate) catalog_trust: crate::catalog_trust::Gate,
     services: Mutex<Option<Arc<Services>>>,
+    logins: OnceLock<crate::listed_logins::ListedLogins>,
     forks: Arc<crate::runner::fork::Forks>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     starts: starts::Starts,
@@ -279,6 +282,7 @@ impl AntigravityHost {
             runner: OnceLock::new(),
             catalog_trust: Default::default(),
             services: Mutex::default(),
+            logins: OnceLock::new(),
             forks: Arc::default(),
             sessions: Mutex::default(),
             starts: Default::default(),
@@ -292,9 +296,7 @@ impl AntigravityHost {
         })
     }
 
-    /// Whether a company's settings on this computer leave the agent's requests and tools to
-    /// the module ([`super::company`]).
-    fn check_company_settings(&self) -> Result<(), String> {
+    fn company_settings_path(&self) -> PathBuf {
         let path = super::company::platform_path();
         #[cfg(test)]
         let path = self
@@ -303,7 +305,14 @@ impl AntigravityHost {
             .unwrap()
             .clone()
             .unwrap_or(path);
-        super::company::check(&path).map_err(|why| format!("{HOST_POLICY_REFUSED}: {why}"))
+        path
+    }
+
+    /// Whether a company's settings on this computer leave the agent's requests and tools to
+    /// the module ([`super::company`]).
+    fn check_company_settings(&self) -> Result<(), String> {
+        super::company::check(&self.company_settings_path())
+            .map_err(|why| format!("{HOST_POLICY_REFUSED}: {why}"))
     }
 
     pub fn attach_runner(&self, runner: &Arc<Runner>) {
@@ -320,6 +329,11 @@ impl AntigravityHost {
             gateway: Some(gateway),
             tools,
         }));
+    }
+
+    /// The vault that the gateway reads its logins from.
+    pub(crate) fn set_logins(&self, logins: crate::listed_logins::ListedLogins) {
+        let _ = self.logins.set(logins);
     }
 
     /// The gateway's part for forks, while the gateway runs.
@@ -1396,6 +1410,16 @@ impl Host for AntigravityHost {
             .get(&model.provider)
             .is_some_and(|models| models.contains(&model.id))
             .then(|| "google.code_assist".to_owned()))
+    }
+    /// The gateway sends with an Antigravity login alone. Routing chooses which one, so any
+    /// that is active counts.
+    async fn model_unavailable(&self, model: &OpenModel) -> Option<ModelUnavailable> {
+        let logins = self.logins.get()?;
+        let lack = self.serves_provider(&model.provider)
+            && logins
+                .lack(crate::harness_sign_ins::is_antigravity_login)
+                .await;
+        lack.then_some(ModelUnavailable::NotSignedIn)
     }
     /// A variant is the effort, and each effort of a model is a route of its own.
     fn selects_variant(&self, model: &crate::management::OpenModel, variant: &str) -> bool {

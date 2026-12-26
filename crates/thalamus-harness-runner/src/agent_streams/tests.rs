@@ -1150,7 +1150,7 @@ async fn a_snapshot_is_checkpointed_then_trimmed_once_the_cloud_holds_it() {
     assert_eq!(rig.replay("s1").file, std::fs::read(&path).unwrap());
 }
 
-/// A Stop is never retried. Expected ownership changes stop without reporting an error;
+/// A Stop isn't retried in a loop. Expected ownership changes stop without reporting an error;
 /// unexpected stops still name the affected stream on health.
 #[tokio::test]
 async fn stop_codes_are_never_retried() {
@@ -1205,6 +1205,103 @@ async fn stop_codes_are_never_retried() {
             "{code}"
         );
     }
+}
+
+/// Another computer's hold on a stream can end, and then the chat that goes on here has to be
+/// backed up again without a restart of the module.
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_another_computer_held_is_asked_about_again() {
+    for (code, first) in [
+        (
+            "lease_held_elsewhere",
+            Some("agent stream stopped: s1: lease_held_elsewhere"),
+        ),
+        // The usual answer after a move, so health is silent until it comes again.
+        ("container_handed_off", None),
+    ] {
+        let rig = rig(StandInDoor::uploading());
+        let path = rig.file_head("s1", "s1.jsonl", 1);
+        append(&path, &["{\"a\":1}"]);
+        let told = || rig.stops.lock().unwrap().last().cloned().flatten();
+        let refuse = || {
+            rig.door
+                .refuse_next("session.admit", code, serde_json::Value::Null)
+        };
+        let mut driver = rig.driver(pacing(), false);
+        refuse();
+        driver.round().await;
+        assert_eq!(told().as_deref(), first);
+        tokio::time::advance(Duration::from_secs(299)).await;
+        driver.settle().await;
+        assert_eq!(rig.door.calls("session.admit"), 1, "{code}");
+
+        refuse();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        driver.settle().await;
+        assert_eq!(rig.door.calls("session.admit"), 2, "{code}");
+        let named = format!("agent stream stopped: s1: {code}");
+        assert_eq!(told(), Some(named));
+
+        tokio::time::advance(Duration::from_secs(300)).await;
+        driver.settle().await;
+        assert_eq!(told(), None, "{code}");
+        assert_eq!(rig.replay("s1").file, std::fs::read(&path).unwrap());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_chat_that_moved_away_is_not_asked_about_again() {
+    let rig = rig(StandInDoor::uploading());
+    let path = rig.file_head("s1", "s1.jsonl", 1);
+    append(&path, &["{\"a\":1}"]);
+    rig.door.refuse_next(
+        "session.admit",
+        "container_handed_off",
+        serde_json::Value::Null,
+    );
+    let mut driver = rig.driver(pacing(), false);
+    driver.round().await;
+    rig.store
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                 INSERT INTO runner_move_freeze VALUES ('s1', 'cut', 's1', 's1');",
+            )
+        })
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(3_600)).await;
+    driver.settle().await;
+    assert_eq!(rig.door.calls("session.admit"), 1);
+    assert_eq!(rig.stops.lock().unwrap().last().cloned().flatten(), None);
+}
+
+/// Engram is there and takes nothing of a chat, so what is written meanwhile isn't backed up.
+#[tokio::test(start_paused = true)]
+async fn a_backup_that_waits_for_over_an_hour_is_told_until_it_goes_on() {
+    let rig = rig(StandInDoor::uploading());
+    let path = rig.file_head("s1", "s1.jsonl", 1);
+    append(&path, &["{\"a\":1}"]);
+    let told = || rig.stops.lock().unwrap().last().cloned().flatten();
+    let mut driver = rig.driver(pacing(), false);
+    for (minutes, health) in [
+        (0, None),
+        (59, None),
+        (
+            2,
+            Some("not backed up for over an hour: s1: lease_acquiring"),
+        ),
+    ] {
+        tokio::time::advance(std::time::Duration::from_secs(minutes * 60)).await;
+        rig.door
+            .refuse_next("session.admit", "lease_acquiring", serde_json::Value::Null);
+        driver.round().await;
+        assert_eq!(told().as_deref(), health, "{minutes}");
+    }
+    tokio::time::advance(std::time::Duration::from_secs(120)).await;
+    driver.settle().await;
+    driver.settle().await;
+    assert_eq!(told(), None);
+    assert_eq!(rig.replay("s1").file, std::fs::read(&path).unwrap());
 }
 
 #[tokio::test(start_paused = true)]

@@ -93,9 +93,10 @@ pub fn follows_a_model_list(version: &str) -> bool {
     since(version, (2, 6, 7))
 }
 
-/// Whether this module starts `version`: any OpenCode 2 from [`OLDEST`] on.
+/// Whether this module starts `version`: any OpenCode from [`OLDEST`] on, also one of a later
+/// main version. One that turned out not to work is refused by the signed version list.
 pub fn runs(version: &str) -> bool {
-    accepted(version) || since(version, OLDEST) && !since(version, (3, 0, 0))
+    accepted(version) || since(version, OLDEST)
 }
 
 /// Whether `version` is an OpenCode 1.
@@ -109,9 +110,6 @@ pub fn unsupported(version: &str) -> Option<String> {
         return None;
     }
     Some(match release(version) {
-        Some((major, ..)) if major > 2 => {
-            format!("OpenCode {version} is too new for this CortexKit. Run `ck upgrade`.")
-        }
         Some((2, ..)) => format!(
             "OpenCode {version} is too old for CortexKit. It needs OpenCode 2.3.2 or later."
         ),

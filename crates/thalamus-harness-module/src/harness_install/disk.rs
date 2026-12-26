@@ -390,14 +390,15 @@ impl<'a> Layout<'a> {
 
     /// The version's folder, when it is ours: the directory this module renamed into place,
     /// or a selected version's exact files in another directory. Restoring a backup or
-    /// moving to another computer gives every directory a new number.
+    /// moving to another computer gives every directory a new number. Fails when the files
+    /// can't be compared: a folder nobody could look into isn't somebody else's.
     pub fn owned(&self, version: &str, record: &Record) -> Result<Option<DirectoryId>> {
-        let current = self.child_id(version)?;
-        Ok(current.filter(|current| {
-            *current == record.directory
-                || record.phase == Phase::Committed
-                    && self.holds(&self.child(version), record).unwrap_or(false)
-        }))
+        let Some(current) = self.child_id(version)? else {
+            return Ok(None);
+        };
+        let ours = current == record.directory
+            || record.phase == Phase::Committed && self.holds(&self.child(version), record)?;
+        Ok(ours.then_some(current))
     }
 
     pub fn check_owned(&self, state: &State) -> Result<()> {

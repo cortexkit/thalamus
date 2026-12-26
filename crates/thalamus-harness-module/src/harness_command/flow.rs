@@ -20,7 +20,7 @@ const SILENCE: Duration = Duration::from_secs(30);
 const PATIENCE: Duration = Duration::from_secs(3);
 
 /// The members of a status row that this command reads. The samples in
-/// `test-vectors/thalamus-harness-install-v1.3` show whole ones.
+/// `test-vectors/thalamus-harness-install-v1.6` show complete rows.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub(super) struct Row {
     pub harness: String,
@@ -28,11 +28,20 @@ pub(super) struct Row {
     pub source: Option<String>,
     pub path: Option<String>,
     pub version: Option<String>,
+    pub label: Option<String>,
+    /// The version that an update brings.
+    pub newer_version: Option<String>,
+    pub update_available: Option<bool>,
+    #[serde(default)]
+    pub waits_for_idle: bool,
     pub reason: Option<String>,
     pub reason_code: Option<String>,
+    pub connection: Option<String>,
     pub download_bytes: Option<u64>,
     pub received_bytes: Option<u64>,
     pub total_bytes: Option<u64>,
+    #[serde(default)]
+    pub switched_off: bool,
 }
 
 /// Where a command writes. With `json`, `out` gets the module's replies and nothing else.
@@ -125,7 +134,7 @@ pub(super) async fn status(service: &dyn Service, screen: &mut Screen<'_>) -> i3
     match rows {
         Ok(rows) => {
             for row in &rows {
-                screen.line(&texts::status(row));
+                screen.line(&texts::status_with_switch(row));
             }
             0
         }
@@ -159,6 +168,7 @@ pub(super) async fn install<F: Future<Output = ()>>(
     match first.state.as_str() {
         "ready" => {
             screen.line(&texts::already_installed(&first));
+            say_switched_off(&first, screen);
             return 0;
         }
         "installing" => {}
@@ -239,9 +249,16 @@ async fn follow(
 /// A state of this command's own: the install is gone and left the program as it was.
 const STOPPED: &str = "stopped";
 
+fn say_switched_off(row: &Row, screen: &mut Screen<'_>) {
+    if row.switched_off {
+        screen.line(&texts::switched_off(row));
+    }
+}
+
 fn ended(row: &Row, screen: &mut Screen<'_>) -> i32 {
     if row.state == "ready" {
         screen.line(&texts::installed(row));
+        say_switched_off(row, screen);
         return 0;
     }
     // With `--json` the row that says so has been printed.

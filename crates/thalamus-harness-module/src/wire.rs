@@ -755,6 +755,7 @@ pub(crate) fn open_runner(
         config.hosts_antigravity() && config.settings.antigravity.fork_tools,
     );
     runner.set_harness_move_root(root.to_path_buf());
+    runner.set_switched_off(crate::runner_assembly::switched_off(&config.settings));
     runner.set_package_source(Arc::new(
         crate::runner::harness_move::package_route::Daemon::new(
             connection_file_path.to_path_buf(),
@@ -1459,6 +1460,7 @@ async fn run_inner(
         );
     };
     let config = Arc::new(loaded.config);
+    management.set_switched_off(config.settings.switched_off().collect());
     let warnings = config.warnings.iter().map(|warning| {
         tracing::warn!(target: "settings", pointer = %warning.pointer, reason = warning.reason, "settings warning");
         format!("{}: {}", warning.pointer, warning.reason)
@@ -1647,11 +1649,16 @@ async fn run_inner(
             // An earlier instance could start servers until its lease ended.
             let opencode = programs.hold_carried();
             let own = programs.own_opencode().clone();
-            tokio::task::spawn_blocking(move || {
+            let cleaned = tokio::task::spawn_blocking(move || {
                 installs.recover_at_start(opencode);
                 if opencode {
                     own.all_held();
                 }
+            });
+            let updated = Arc::downgrade(&management);
+            tokio::spawn(async move {
+                let _ = cleaned.await;
+                harness_ops::updates::keep(updated).await;
             });
             let persons_pi = programs.pi.clone();
             tokio::spawn(async move { persons_pi.clean_up_from_now().await });

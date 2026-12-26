@@ -5,6 +5,7 @@ use super::*;
 use crate::harness_discovery::DiscoverableHarness;
 use crate::harness_programs::{earlier_gone, NotStarted, Program, Programs};
 use crate::runner::program_refusal::{NoProgram, ProgramCheck};
+use crate::runner::serves::{Absent, NoList};
 use crate::runtime_trees::RuntimeTree;
 
 const CLAUDE: DiscoverableHarness = DiscoverableHarness::ClaudeCode;
@@ -117,17 +118,21 @@ impl ClaudeCodeHost {
         ))
     }
 
-    /// The models left out of what this host serves, or `None` while nothing can run. A
+    /// The models left out of what this host serves, or what to say while nothing can run. A
     /// configured program is served whatever its state, as its operator set it up.
-    pub(crate) async fn unserved_models(&self) -> Option<Vec<String>> {
+    pub(crate) async fn unserved_models(&self) -> Result<Vec<String>, NoList> {
         match &self.source {
-            Source::Configured(_) => Some(self.excluded_models().await),
+            Source::Configured(_) => Ok(self.excluded_models().await),
             Source::Installed(programs) => {
                 let found = match programs.available(CLAUDE).await {
-                    Err(NoProgram::NoAnswer(_)) => programs.last(CLAUDE)?,
+                    Err(why @ NoProgram::NoAnswer(_)) => programs.last(CLAUDE).unwrap_or(Err(why)),
                     found => found,
                 };
-                Some(excluded_by(&found.ok()?))
+                let version = found.map_err(|why| NoList::from(&why))?;
+                // Every start would be refused, so routing shouldn't choose Claude Code.
+                self.check_managed_settings()
+                    .map_err(|_| NoList::Absent(Absent::NotAllowed))?;
+                Ok(excluded_by(&version))
             }
         }
     }

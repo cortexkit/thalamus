@@ -1,5 +1,6 @@
 //! `session.send` (admission and the three delivery modes), `session.adopt`,
 //! `session.retract` and `run.cancel`.
+use super::model_unavailable::{open_model, selected, NamedBy};
 use super::record_patch::RecordPatch;
 use super::step_transform::pre_user::Prompt;
 use super::*;
@@ -18,6 +19,7 @@ use cortexkit_role_llm_runner::{
     send::{delivered_as, SendReply},
 };
 use cortexkit_role_tool_provider::catalog::composition_digest;
+use looks::Looks;
 use sha2::{Digest, Sha256};
 use std::{future::Future, pin::Pin};
 use thalamus_harness::{
@@ -606,7 +608,7 @@ pub(super) fn launch_refusal(reply: Value, offered: &[(String, Vec<String>)]) ->
             "this host runs a session only under a model, and neither the request nor its plan names one",
             Some(json!({"field": "model"})),
         ),
-        "unsupported_model" => super::head_selection::send_model_refusal(),
+        "unsupported_model" => super::head_selection::start_model_refusal(),
         "models_unknown" => super::head_selection::models_unknown(host::ModelsUnknown::Unavailable),
         code if OPERATOR_FAULTS.contains(&code) => Refusal::new(
             errors::HOST_UNAVAILABLE,
@@ -1012,10 +1014,10 @@ impl Runner {
             }
         }
         // A provider's notice belongs to a turn that has run, and waits for the chat's next one.
-        let gone_folder = if provider_notice || super::recovery_reads::local_only() {
-            None
+        let looks = if provider_notice || super::recovery_reads::local_only() {
+            Looks::default()
         } else {
-            self.gone_folder(binding).await?
+            self.look_boxed(binding, &params).await?
         };
         let mut send_gate = Some(self.send_gate(&session_ref).await);
         // The send gate serializes intake even while host I/O releases the session lock.
@@ -1218,12 +1220,14 @@ impl Runner {
                 super::structured::check_follow(&object, run.structured_request.as_ref())?;
             }
         }
-        if let Some(session) = live.filter(|_| gone_folder.is_some()) {
+        if let Some(session) = live.filter(|_| !looks.found_nothing()) {
             let active = self.send_run_boundary(&session_ref, session)?.active;
-            self.check_folder(
+            let (named, _) = parse_model(object.get("model"))?;
+            self.check_looks(
                 &session_ref,
                 session,
-                gone_folder.as_deref(),
+                &looks,
+                named.or_else(|| selected(session)).as_ref(),
                 active.is_some(),
                 &preflight.1,
                 preflight.2.as_ref(),
@@ -1420,6 +1424,7 @@ impl Runner {
                     fields,
                     ordered,
                     None,
+                    &looks,
                     &mut _guard,
                     &mut send_gate,
                 )
@@ -1455,7 +1460,7 @@ impl Runner {
                         fields,
                         ordered,
                         policy,
-                        gone_folder.as_deref(),
+                        &looks,
                         &mut _guard,
                         &mut send_gate,
                     )
@@ -1737,6 +1742,7 @@ impl Runner {
         fields: BTreeMap<String, String>,
         ordered: Option<delivery::OrderedSend>,
         head: Option<NativeSessionId>,
+        looks: &'a Looks,
         guard: &'a mut Option<super::session_lock::SessionGuard>,
         send_gate: &'a mut Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Pin<Box<dyn Future<Output = Result<Value, Refusal>> + Send + 'a>> {
@@ -1751,6 +1757,7 @@ impl Runner {
             fields,
             ordered,
             head,
+            looks,
             guard,
             send_gate,
         ))
@@ -1769,6 +1776,7 @@ impl Runner {
         fields: BTreeMap<String, String>,
         ordered: Option<delivery::OrderedSend>,
         head: Option<NativeSessionId>,
+        looks: &Looks,
         guard: &mut Option<super::session_lock::SessionGuard>,
         send_gate: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<Value, Refusal> {
@@ -1776,19 +1784,12 @@ impl Runner {
         let selected_host = self.host_for_harness(binding.harness())?;
         let (mut model, mut variant) = parse_model(object.get("model"))?;
         let head_selection = self.declares_head_selection(binding.harness());
-        if let Some(model) = model
-            .as_ref()
-            .filter(|model| !selected_host.serves_provider(&model.provider))
-        {
-            return Err(Refusal::new(
-                errors::INVALID_PARAMS,
-                &format!(
-                    "this runner's hosts don't load the provider {}",
-                    model.provider
-                ),
-                Some(json!({"field": "model", "provider": model.provider})),
-            ));
-        }
+        let mut named_by = match model.clone().filter(|_| head.is_none()) {
+            Some(model) => NamedBy::Send(model),
+            None => NamedBy::Other,
+        };
+        // Answered only below: a plan that comes with the model is judged first.
+        let own_model = self.check_first_model(&**selected_host, &named_by, model.as_ref(), looks);
         let mut bootstrap = bootstrap(&object)?;
         let plan = match object.get("plan") {
             None | Some(Value::Null) => None,
@@ -2016,7 +2017,10 @@ impl Runner {
         }
         clock.step("root_check");
         let (admitted, plan_identity) = match &plan {
-            None => (None, None),
+            None => {
+                own_model?;
+                (None, None)
+            }
             Some(plan) => {
                 // A plan carries the session's system text and tools; a send must not
                 // carry them beside it.
@@ -2059,6 +2063,7 @@ impl Runner {
                         project_root,
                     )
                     .await?;
+                own_model?;
                 clock.step("plan_model");
                 if let Some((provider, model)) =
                     super::head_selection::named(&Value::Object(plan.clone()))
@@ -2148,7 +2153,7 @@ impl Runner {
                         .map_err(super::head_selection::models_unknown)?
                         .is_none()
                 {
-                    return Err(super::head_selection::send_model_refusal());
+                    return Err(named_by.unsupported());
                 }
                 if let Some(variant) = variant.as_deref() {
                     super::head_selection::check_variant(&**selected_host, named, variant)?;
@@ -2159,6 +2164,7 @@ impl Runner {
                     id: planned.model.clone(),
                 });
                 variant = planned.variant.clone();
+                named_by = NamedBy::Plan;
             }
         }
         let first_model = head_selection
@@ -2304,7 +2310,7 @@ impl Runner {
             .await;
         let launched = match (launching, outcome) {
             (Ok(()), Some(launched)) => {
-                launched.map_err(|reply| launch_refusal(reply, &offered))?
+                launched.map_err(|reply| named_by.launch_refusal(reply, &offered))?
             }
             (Err(error), Some(Ok(launched))) => {
                 self.abandon_launch(session_ref, guard, selected_host, &key, &launched)
@@ -2695,7 +2701,8 @@ impl Runner {
                 super::groups_for_harness(binding.harness()),
                 &object,
             )?,
-            None,
+            // Its model is judged above, and its folder at the launch.
+            &Looks::default(),
             guard,
             send_gate,
         )
@@ -2717,7 +2724,7 @@ impl Runner {
         fields: BTreeMap<String, String>,
         ordered: Option<delivery::OrderedSend>,
         policy: Box<delivery::PreparedPolicy>,
-        gone_folder: Option<&'a str>,
+        looks: &'a Looks,
         guard: &'a mut Option<super::session_lock::SessionGuard>,
         send_gate: &'a mut Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Pin<Box<dyn Future<Output = Result<Value, Refusal>> + Send + 'a>> {
@@ -2733,7 +2740,7 @@ impl Runner {
             fields,
             ordered,
             policy,
-            gone_folder,
+            looks,
             guard,
             send_gate,
         ))
@@ -2823,7 +2830,7 @@ impl Runner {
         fields: BTreeMap<String, String>,
         ordered: Option<delivery::OrderedSend>,
         policy: Box<delivery::PreparedPolicy>,
-        gone_folder: Option<&str>,
+        looks: &Looks,
         guard: &mut Option<super::session_lock::SessionGuard>,
         send_gate: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<Value, Refusal> {
@@ -2912,7 +2919,7 @@ impl Runner {
                 super::groups_for_harness(binding.harness()),
                 &object,
             )?,
-            gone_folder,
+            looks,
             guard,
             send_gate,
         )
@@ -2944,7 +2951,7 @@ impl Runner {
         plan_catalogs: Option<AdmissionCatalogs>,
         uploads: Vec<String>,
         marks: cortexkit_role_llm_runner::message_marks::MessageMarks,
-        gone_folder: Option<&'a str>,
+        looks: &'a Looks,
         guard: &'a mut Option<super::session_lock::SessionGuard>,
         send_gate: &'a mut Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Pin<Box<dyn Future<Output = Result<Value, Refusal>> + Send + 'a>> {
@@ -2970,7 +2977,7 @@ impl Runner {
             plan_catalogs,
             uploads,
             marks,
-            gone_folder,
+            looks,
             guard,
             send_gate,
         ))
@@ -3185,7 +3192,7 @@ impl Runner {
         plan_catalogs: Option<AdmissionCatalogs>,
         uploads: Vec<String>,
         marks: cortexkit_role_llm_runner::message_marks::MessageMarks,
-        gone_folder: Option<&str>,
+        looks: &Looks,
         guard: &mut Option<super::session_lock::SessionGuard>,
         send_gate: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<Value, Refusal> {
@@ -3324,10 +3331,15 @@ impl Runner {
         };
         let joins = delivery == "steer" && active.is_some();
         // The turn that the message was to join can have ended since it was looked at first.
-        self.check_folder(
+        let model = send_model
+            .as_ref()
+            .map(open_model)
+            .or_else(|| selected(&session));
+        self.check_looks(
             session_ref,
             &session,
-            gone_folder,
+            looks,
+            model.as_ref(),
             active.is_some(),
             &delivery,
             ordered.as_ref(),
@@ -4223,6 +4235,7 @@ impl Runner {
             BTreeMap::new(),
             None,
             Some(native),
+            &Looks::default(),
             &mut guard,
             &mut send_gate,
         )
@@ -4387,6 +4400,7 @@ impl Runner {
 mod again;
 mod cancel;
 pub(super) mod folder;
+mod looks;
 mod repeated;
 
 pub use again::redeliver_aborted;
@@ -4492,6 +4506,12 @@ impl Runner {
     ) -> Result<bool, Refusal> {
         if !self.starter_has_turn(session_ref, session, send)?
             || self.waits_for_plan(session_ref, send)?
+        {
+            return Ok(false);
+        }
+        if !self
+            .model_at_run_start_boxed(session_ref, guard, session, send)
+            .await?
         {
             return Ok(false);
         }

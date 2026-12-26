@@ -246,6 +246,11 @@ impl Store {
 fn storage(error: SessionError) -> ArchiveError {
     match error {
         SessionError::Backend(BackendError::Fenced) => ArchiveError::Fenced,
+        SessionError::Backend(BackendError::Io(error))
+            if error.kind() != std::io::ErrorKind::UnexpectedEof =>
+        {
+            ArchiveError::Io(error)
+        }
         SessionError::Head(HeadError::NotLoaded | HeadError::NoKey) => ArchiveError::KeyUnavailable,
         other => unreadable(format!("{other:?}")),
     }

@@ -1,0 +1,8 @@
+{
+  "generation": "e15d143fbb945761bb20a83d26a81e1a8bb468fe2da47a9cabe748d93270fdb8",
+  "harnesses": {
+    "claude-code": [],
+    "opencode2": [],
+    "pi": []
+  }
+}

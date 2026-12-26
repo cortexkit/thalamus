@@ -5,7 +5,9 @@
 use super::{
     flow::Row,
     texts::{self, Asked, SEND_REPORT},
+    versions,
 };
+use crate::pi_program::Kept;
 
 pub(super) const PI: &str = "pi";
 
@@ -32,7 +34,8 @@ pub(super) fn status(row: &Row) -> Option<String> {
             None => "Pi: being set up now".into(),
         },
         "not_installed" if row.version.is_some() => format!(
-            "{title}: found on this computer, but CortexKit doesn't use it yet. To set it up, run {}.",
+            "{title}: found on this computer{}, but CortexKit doesn't use it yet. To set it up, run {}.",
+            versions::mark(row),
             Asked::Install(PI).command()
         ),
         "not_installed" => format!(
@@ -50,14 +53,19 @@ pub(super) fn status(row: &Row) -> Option<String> {
                 reason(row)
             )
         }
-        _ => format!("{title}: found on this computer"),
+        _ => format!(
+            "{title}: found on this computer{}{}",
+            versions::mark(row),
+            versions::newer(row)
+        ),
     })
 }
 
 fn why_failed(row: &Row) -> String {
     match row.reason_code.as_deref() {
-        // Here it isn't a downloaded program that doesn't start, but the person's own.
-        Some("doesnt_start") => reason(row),
+        // No program was downloaded: the person's own can't be used, and the reason says why.
+        // An earlier service names a cause for that, too.
+        None | Some("doesnt_start") => reason(row),
         _ => texts::why_failed(row),
     }
 }
@@ -110,4 +118,21 @@ pub(super) fn refused(code: &str, message: &str) -> Option<String> {
         "harness_broken" => Some(format!("CortexKit can't use the Pi on this computer. {message}")),
         _ => None,
     }
+}
+
+/// The refusal of a removal.
+pub(super) fn not_removed(code: &str, message: &str) -> Option<String> {
+    let again = Asked::Remove(PI).command();
+    if code != "busy" {
+        return None;
+    }
+    Some(if message == Kept::Working.reason() {
+        format!("A chat is working in Pi right now, so nothing was removed. Wait until it is done or stop it, then run {again} again.")
+    } else if message == Kept::Running.reason() {
+        format!(
+            "A Pi is still running, so nothing was removed. Wait a minute, then run {again} again."
+        )
+    } else {
+        format!("Pi is being set up right now, so nothing was removed. Wait until that is done, then run {again} again.")
+    })
 }

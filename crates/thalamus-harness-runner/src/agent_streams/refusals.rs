@@ -29,6 +29,14 @@ pub(super) const RESTORE_RECOVERY_PENDING: &str = "restore_recovery_pending";
 /// Engram may need an operator to finish its restore before it can read or update backups.
 pub(super) const RESTORE_RETRY_MS: u64 = 300_000;
 
+/// A stop that says that another computer has the stream. For a chat that goes on here it can end
+/// by itself: a lease runs out, and an interrupted takeover is undone.
+pub(super) fn held_elsewhere(code: &str) -> bool {
+    matches!(code, "lease_held_elsewhere" | "container_handed_off")
+}
+/// How long a stream stays stopped by [`held_elsewhere`] before Engram is asked again.
+pub(super) const HELD_ELSEWHERE_RETRY: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// One row of Engram's table: a code, the methods that can return it, and what to do.
 pub struct Row {
     pub code: &'static str,

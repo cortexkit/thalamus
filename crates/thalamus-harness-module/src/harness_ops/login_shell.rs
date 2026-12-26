@@ -1,7 +1,7 @@
 //! The folders of the PATH that a person has in their terminal. Version managers such as nvm
 //! and fnm, and npm with a prefix of the person's own, put programs where no list of usual
 //! folders finds them, and a background service doesn't get that PATH. So the person's shell
-//! is asked for it, once a program isn't found anywhere else.
+//! is asked for it, once a program isn't found anywhere else. On Windows the registry has it.
 
 use std::{
     path::{Path, PathBuf},
@@ -28,6 +28,8 @@ pub(super) struct LoginShell {
     asked: tokio::sync::Mutex<Option<Instant>>,
     #[cfg(all(unix, test))]
     pub(super) shells: Option<Vec<PathBuf>>,
+    #[cfg(all(windows, test))]
+    path: Option<std::ffi::OsString>,
 }
 
 /// Whether an earlier answer of this module process is enough.
@@ -47,6 +49,8 @@ impl LoginShell {
             asked: Default::default(),
             #[cfg(all(unix, test))]
             shells: None,
+            #[cfg(all(windows, test))]
+            path: None,
         }
     }
 
@@ -102,19 +106,26 @@ impl LoginShell {
         unix::answer(unix::shells()).await
     }
 
-    /// On Windows a person's PATH isn't their shell's: a service has it since they signed in.
-    #[cfg(windows)]
+    #[cfg(all(windows, test))]
     async fn answer(&self) -> Option<Vec<PathBuf>> {
-        None
+        // The registry of the computer that runs the tests isn't read.
+        let path = self.path.clone()?;
+        windows::answer(move || path).await
+    }
+
+    #[cfg(all(windows, not(test)))]
+    async fn answer(&self) -> Option<Vec<PathBuf>> {
+        windows::answer(windows::path).await
     }
 }
 
-/// The folders of `path` that exist, each once. fnm gives every shell a folder of its own,
-/// a link that doesn't stay; what it leads to does.
-#[cfg_attr(windows, allow(dead_code))]
+/// The folders of `path` that exist, each once.
 fn folders_of(path: &Path) -> Vec<PathBuf> {
     let mut folders = Vec::new();
     for folder in std::env::split_paths(path).filter(|folder| folder.is_absolute()) {
+        // fnm gives every shell a folder of its own, a link that doesn't stay; what it leads to
+        // does.
+        #[cfg(unix)]
         let Ok(folder) = folder.canonicalize() else {
             continue;
         };
@@ -123,6 +134,55 @@ fn folders_of(path: &Path) -> Vec<PathBuf> {
         }
     }
     folders
+}
+
+/// A new terminal on Windows gets the PATH that the registry has at that moment. A service has
+/// the one of the moment it started, so it misses each folder that was added later.
+#[cfg(windows)]
+mod windows {
+    use std::{ffi::OsString, path::PathBuf, time::Duration};
+
+    use thalamus_harness::registry::{text, Hive};
+
+    use super::folders_of;
+
+    /// A folder on a network drive that is away can take long to answer.
+    const LIMIT: Duration = Duration::from_secs(3);
+    /// Where Windows keeps the computer's PATH and the person's, in the order in which it puts
+    /// the two together.
+    const PLACES: [(Hive, &str); 2] = [
+        (
+            Hive::Computer,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ),
+        (Hive::User, "Environment"),
+    ];
+
+    #[cfg_attr(test, allow(dead_code))]
+    pub(super) fn path() -> OsString {
+        let mut parts = Vec::new();
+        for (hive, key) in PLACES {
+            match text(hive, key, "Path") {
+                Ok(part) => parts.extend(part.filter(|part| !part.is_empty())),
+                Err(error) => tracing::info!(target: "lifecycle", hive = hive.name(), %error,
+                    "the registry didn't say which PATH the person has"),
+            }
+        }
+        parts.join(";").into()
+    }
+
+    pub(super) async fn answer(
+        read: impl FnOnce() -> OsString + Send + 'static,
+    ) -> Option<Vec<PathBuf>> {
+        let reading = tokio::task::spawn_blocking(move || folders_of(read().as_ref()));
+        match tokio::time::timeout(LIMIT, reading).await {
+            Ok(folders) => folders.ok(),
+            Err(_) => {
+                tracing::info!(target: "lifecycle", "a folder of the person's PATH didn't answer in time");
+                None
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -369,5 +429,38 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("a started program outlived its shell");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_folders_of_the_registrys_path_are_known_as_they_are_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let (node, npm) = (dir.path().join("node js"), dir.path().join("npm"));
+        std::fs::create_dir(&node).unwrap();
+        std::fs::create_dir(&npm).unwrap();
+        let path = [&node, &dir.path().join("gone"), &npm, &node];
+        let mut shell = LoginShell::new(dir.path().to_owned());
+        shell.path = Some(std::env::join_paths(path).unwrap());
+        let folders = shell.ask(&[], Ask::Once).await.unwrap();
+        assert_eq!(folders, [node, npm]);
+        assert!(shell.ask(&folders, Ask::Again).await.is_none(), "too soon");
+    }
+
+    #[tokio::test]
+    async fn the_registry_has_the_folder_of_windows_itself() {
+        let folders = windows::answer(windows::path).await.unwrap();
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let same = |folder: &PathBuf| {
+            folder
+                .to_string_lossy()
+                .trim_end_matches('\\')
+                .to_lowercase()
+                == system.to_string_lossy().to_lowercase()
+        };
+        assert!(folders.iter().any(same), "{folders:?}");
     }
 }

@@ -764,7 +764,12 @@ pub trait AttachPolicy: Sync + Send {
     async fn measured_again(&self, record: &HolderRecord) -> Option<Box<dyn AttachPolicy>>;
     fn admit(&self, record: &HolderRecord, replacing: bool) -> Result<(), String>;
     fn take_silent(&self, record: &HolderRecord) -> bool;
-    fn note_missing_relay(&self, record: &HolderRecord);
+    /// Check whether an attachment can go on with this result of restoring the grant.
+    fn check_relay_read(
+        &self,
+        record: &HolderRecord,
+        restored: Result<Option<bool>, String>,
+    ) -> Result<(), String>;
     fn execute_routes(&self) -> &'static [&'static str];
 }
 

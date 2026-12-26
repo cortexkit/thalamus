@@ -169,6 +169,26 @@ impl StoreAssembly for Store {
     }
 }
 
+/// The harnesses that `settings` switch off, by the name their chats are stored under. One that
+/// `config.json` switches off isn't among them: the person's settings can't bring it back.
+pub(crate) fn switched_off(
+    settings: &crate::settings::Settings,
+) -> crate::runner::program_refusal::SwitchedOff {
+    use crate::harness_versions::Harness;
+    settings
+        .switched_off()
+        .map(|harness| {
+            let id = match harness {
+                Harness::ClaudeCode => crate::claude_code::HARNESS,
+                Harness::Antigravity => crate::antigravity::HARNESS,
+                Harness::OpenCode => crate::opencode2::HARNESS,
+                Harness::Pi => crate::pi_head::HARNESS,
+            };
+            (id.to_owned(), harness.name().to_owned())
+        })
+        .collect()
+}
+
 /// Build a runner on the module's hosts: the module's content adapters and the move
 /// adapters for the registered hosts. The runner crate's
 /// `Runner` is assembled here, where the module's hosts are known.

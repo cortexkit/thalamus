@@ -41,7 +41,7 @@ successful reply is `{"result": ...}`; a refusal is an error frame whose body is
 | `ck-thalamus-harness harness-move translate --subc <connection-file> --session-ref <ref> --to <harness> --model <[provider/]id> [--session-name <name>] [--through-mid <mid>] [--dry-run]` | Translate an idle head on the running module (§4). `<harness>` is `claude-code` or `opencode2`; an unqualified model id uses `anthropic`. Pass prefrontal's prepared `session_id` as `--session-name` for Claude Code only. For a real move, pass the newest source message id recorded at `/ctx-wrapup` as `--through-mid`; a preview may omit it. |
 | `ck-thalamus-harness harness-move abort --subc <connection-file> --session-ref <ref>` | Ask the running module to remove the pending translation and lift the source freeze (§4). |
 | `ck-thalamus-harness harness-move reset-destination --subc <connection-file> --session-ref <destination-ref> --source-ref <source-ref>` | Set aside an unused Claude Code destination admitted after its move was canceled (§4). |
-| `ck-thalamus-harness harness status [--json] [--subc <connection-file>]` | Print one line per agent program: its version, whether CortexKit installed it or it was found on this computer, and for a missing one the command that installs it. |
+| `ck-thalamus-harness harness status [--json] [--subc <connection-file>]` | Print one line per agent program: its version, whether CortexKit installed it or it was found on this computer, "not verified yet" for a version that the signed version list doesn't name, the version that the list has when that is newer, with the command that gets it, and for a missing program the command that installs it. |
 | `ck-thalamus-harness harness install claude-code\|antigravity\|opencode [--json] [--subc <connection-file>]` | Have the running module install a program, after the person confirmed it, and show the progress until it is done. A program that is there already is left as it is, unless it is CortexKit's own copy and its files changed: that one is downloaded again. An install that runs already is joined. |
 | `ck-thalamus-harness harness remove claude-code\|antigravity\|opencode [--json] [--subc <connection-file>]` | Have the running module remove the copies it installed itself. A person's own copy stays. |
 | `ck-thalamus-harness --manifest` | Print the registration manifest as JSON, with the built-in defaults and without starting a host. Only here it also has `cli_faces`: the names under which `ck` runs this program. |
@@ -191,6 +191,16 @@ Which sessions are streamed, on OpenCode 2, Pi, Claude Code and Antigravity:
   accepted by the same check; `backup: true` on another harness is refused
   `backup_unsupported`.
 
+A chat goes on whatever Engram answers about its stream. After `lease_acquiring` and other
+answers that end by themselves the module asks again, at most a minute apart. When another
+computer has the stream (`lease_held_elsewhere`, `container_handed_off`), the chat's backup
+stands still and Engram is asked again every five minutes, unless a move took the chat away
+from here. Any other refusal stops the stream until the module's next start. Health names a
+stopped stream (`agent stream stopped: <session>: <code>`), and one that Engram has taken
+nothing of for over an hour (`not backed up for over an hour: <session>: <code>`), and drops
+it when the backup goes on. `container_handed_off` is named only from the second time, because
+it is also the usual answer right after a move.
+
 The stream of a session without an agent ends with the session. Once the session was
 released or has expired and is erased here, the module discards its container
 (`session.discard`), at once and without asking Agents and Projects. Before each try it asks Engram
@@ -279,9 +289,17 @@ deployment file describes what is installed. A harness runs only when its `enabl
 is `true`. A section in the deployment file is optional: without one, the module runs the
 copy it finds on this computer, the person's own or, except for Pi, one it installed. HELLO
 still advertises all supported
-harnesses, but a send naming a harness that is disabled, or that has neither a section nor
-this search, is refused as `invalid_params {field: "harness"}`. When the search finds no
-usable copy, the send is refused as `harness_not_installed` or `harness_broken`.
+harnesses, but a send naming a harness that the user settings switch off is refused as
+`harness_broken`, with the detail `{"subject": {"harness": ...}, "cause": "switched_off"}`
+and a message that says where to switch it on. So is all other work that needs the harness:
+starting a session, a side question, an import, and a read that only the running program can
+answer (OpenCode's). What the module has stored, or can read from the harness's files, is
+still served, and a repeated send that was accepted before gets its answer. A name that this
+module doesn't know, or a harness that only the deployment file switches off, is refused as
+`invalid_params {field: "harness"}`. When the search finds no usable copy, the send is
+refused as `harness_not_installed` or `harness_broken`. A send whose model has no sign-in left
+in the vault, or is gone, is refused as `provider_not_signed_in` or `model_unknown`
+([sessions](harness-llm-runner.md#sessions)).
 
 #### User settings
 
@@ -347,9 +365,10 @@ dispatched call with no journaled result keeps the run `interrupted`. After seal
 the runs, the hosted Pi heads and the shared OpenCode 2 servers are asked to stop at
 the same time, so one that does not answer cannot
 use up another's opportunity to stop. The deadline a drain notice names is for the
-daemon's wait, not the module's stop. At the next start, a carried host that is now
-disabled is stopped through its holder, ending its runs `interrupted`/`runner_shutdown`
-and accepting no new sends.
+daemon's wait, not the module's stop. A changed setting comes as a `restart`, too. At the
+next start, a carried host that is now disabled is stopped through its holder and takes no
+new sends, and its runs end as cut. Each of the two OpenCode 2 servers ends only the runs of
+its own sessions.
 A change to a carried host's loaded plugin or loader folder replaces it at once.
 Changed launch settings generally drain and replace it; a sign-in-only OpenCode 2
 update can apply in place after a trial launch, as described in the [placement
@@ -376,10 +395,48 @@ Without an `opencode2` section in the deployment file, the module looks for Open
 server it starts, and runs it with four sign-in plugins that CortexKit brings. It takes the
 person's own first: `opencode` or `opencode2` in the folders of `PATH`, then in those that
 OpenCode's installers use, then in those of the [person's terminal](#programs-that-only-the-persons-terminal-finds). An entry that is a script or a launcher is followed to its program
-and never run. OpenCode 2.3.2 and every later 2.x runs. One this build wasn't checked with is
+and never run. OpenCode 2.3.2 and every later one runs, whatever its main version. One this build wasn't checked with is
 labelled `not_verified_yet`. A version that can't run doesn't end the search. With none of
 the person's that can run, the module takes the one that `ck harness install opencode`
 installed.
+
+##### The version list and its age
+
+Which versions are tested, which ones are broken and where an install comes from is in a
+signed list that the module fetches about once an hour. It ends 30 days after it was signed
+(`valid_until`). A list that was never accepted here has to be current. The last accepted one
+stays in force after its end:
+
+- What it says of versions (`label`) and which program starts goes on following it, however
+  old it is. A version that was found to be broken stays refused.
+- An install, and the first set-up of a person's own OpenCode or Pi, can use it for 90 days
+  more. Each file is named with its SHA-256, so only an older version can come, never a wrong
+  file. After that they are refused with `list_expired`, because an old list doesn't know
+  which version was found to be harmful since.
+
+Before an install uses a list that ran out, the module asks for a newer one.
+
+##### Updates of CortexKit's own copies
+
+After each check of the list, and one program at a time, the module installs a newer default
+version of each program that runs from a copy of CortexKit's own. Another set of sign-in
+plugins counts as another version of OpenCode. It asks nobody: the person agreed to the
+program when they installed it. A person's own copy, a program that isn't installed or was
+removed, and one that `config.json` names are left alone, and so is everything while the list
+has run out.
+
+- `harness.status` shows a running update like an install (`installing`). An install or a
+  removal that a person asks for goes first: one of the same program joins the update, any
+  other one ends it, and the next check begins it again.
+- The new version counts from the next start of a process, as after an install by hand. A
+  running OpenCode server is replaced only at a moment when no turn runs on it. Nothing is
+  held back or cut off for the update, unlike after an install by hand, which replaces the
+  server after `opencode2.drain_max_minutes` at the latest. Until then `harness.status` has
+  `waits_for_idle: true`.
+- An update that fails leaves the old copy in use. It is logged once per cause, shown neither
+  by `harness.status` nor by health, and tried again after pauses that double from about an
+  hour to a day. A version that doesn't start on this computer is tried again only once the
+  list changes.
 
 ##### Programs that only the person's terminal finds
 
@@ -391,8 +448,12 @@ files differ, and ended after 3 seconds. It gets the usual names of the environm
 the module's own. The folders are kept in `login-path.json` and searched last, so an answer
 changes nothing that is found without it. The module asks once per start, and again, at
 most every five minutes, when somebody reads `harness.status` while a harness is missing or
-calls `harness.install` for a Pi that isn't found or can't be used. On Windows nothing is
-asked: there a service has the person's `PATH` as it was when they signed in.
+calls `harness.install` for a Pi that isn't found or can't be used.
+
+On Windows a new terminal gets its `PATH` from the registry, while a service keeps the one it
+started with. So there no shell is asked: at the same moments the module reads `Path` from
+`HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment` and
+`HKCU\Environment`. The folder that fnm makes for a single PowerShell window is in neither.
 
 ##### A person's own OpenCode
 
@@ -490,8 +551,10 @@ daemon marks as CortexKit's own, so removing a row on the Permissions page doesn
 The module starts the vault relay without a configuration switch. The relay gives hosted
 auth plugins access to their accounts through the module's vault grant, without giving a
 plugin a direct vault connection.
-If the relay cannot open, hosts still start without relay access to the vault and
-health reports the relay unavailable. There is no direct-connection fallback.
+If the relay cannot open, hosts still start without relay access to the vault. Health
+reports the outage while the module retries opening it with a growing delay. Once the
+relay opens, future launches get it. Hosts already running without it are left running
+and need another launch for vault access. There is no direct-connection fallback.
 A socket's path can hold about 100 characters. If the data folder's path is longer, the
 socket lies in a private folder with a short path instead ([data folder](#22-data-folder)).
 If that isn't possible either, health says that the folder's path is too long.
@@ -551,6 +614,7 @@ The store's folder, which the daemon's storage descriptor names; by default
 | `closed-history-arriving/` | The sealed parts of chats that are moving here from another computer, in a folder for each move, until `agent_data.activate` puts them into `closed-history/`. A move that ends or is refused deletes its folder, and a start deletes the ones that no move owns. No backup holds it. |
 | `engram-catalog.json` | What Engram backs up: `store.db`, `payer/payer.db`, `removals/` and `closed-history/`. |
 | `harness-sign-ins.json` | For `ck doctor`: whether the vault holds a login that Claude Code, Antigravity or OpenCode would run on; see [data model](data-model.md#7-which-programs-the-sign-ins-need). |
+| `harness-updates.json` | Which versions of CortexKit's own copies came by themselves, and which update failed and when; see [updates](#updates-of-cortexkits-own-copies). |
 | `login-path.json` | The folders of the `PATH` that the person has in their terminal; see [programs that only the terminal finds](#programs-that-only-the-persons-terminal-finds). |
 | `hosts/opencode/` | `own.json` says whether a person's own OpenCode is needed, and which program was copied. `own-<version>-<digest>/` is that copy. |
 | `harnesses/` | The programs that `harness.install` installed, and in `opencode-sign-ins/` the sign-in plugins for a person's own OpenCode. |
@@ -636,7 +700,7 @@ attests `thalamus-harness`.
 
 Every head attaches to the module through the holder process that runs Pi; there is no
 discovery file or direct attach listener. A Pi without a connection to its holder stays
-unattached. Pi 1.6.0 and every later 1.x attaches; tested are 1.6.0, 1.6.1, 1.7.0, 1.8.0,
+unattached. Pi 1.6.0 and every later one attaches, whatever its main version; tested are 1.6.0, 1.6.1, 1.7.0, 1.8.0,
 1.9.0, 1.9.1, 1.10.0, 1.11.0 and 1.12.0. The extension and the module refuse any other version
 alike.
 Pi's compaction and cache warming must be switched off in every admitted version.
@@ -906,7 +970,7 @@ running it on the live store.
 Without a `pi` section in the deployment file, Pi runs from the copy a person installed.
 The module looks for `pi` (`pi.cmd` and `pi.exe` on Windows) in the folders of `PATH`, then
 in `~/.local/bin`, `~/.pi/agent/bin`, `~/.bun/bin`, `/opt/homebrew/bin`, `/usr/local/bin`,
-`/home/linuxbrew/.linuxbrew/bin`, `~/.npm-global/bin`, Volta's folder for Pi's package and, on Windows, `%APPDATA%\npm`, and last
+`/home/linuxbrew/.linuxbrew/bin`, `~/.npm-global/bin`, on Windows `%APPDATA%\npm`, Volta's folder for Pi's package, and last
 in those of the [person's terminal](#programs-that-only-the-persons-terminal-finds). It never
 runs the file it finds, but
 the npm package `@earendil-works/pi-coding-agent` behind it: an npm link or `.cmd`, or the
@@ -928,15 +992,23 @@ names Pi, or `harness.install` is called for `pi`. The module then
   size and time of the files of Pi's own program, so files changed by hand elsewhere in a
   package go unnoticed. Node isn't copied;
 - downloads the four sign-in plugins that the signed version list names for Pi. It takes
-  the first listed set that it can read and whose plugins say they load in that Pi. If
-  none does, Pi isn't started and the refusal says which version it needs;
+  the first listed set that it can read and whose plugins name that Pi, else the first one
+  that asks for no later Pi: nobody has tested it with a newer one, and it is tried. If
+  each set asks for a later Pi, Pi isn't started and the refusal says which version it needs;
 - asks that Pi once for its models, which the served list then has at every start.
 
-Each new process looks again, so an updated Pi or a newer set counts from the next one on.
-A running Pi keeps its files until it stops, also across a module restart, and what no Pi
+Each new process looks again, so an updated Pi counts from the next one on. A newer set of
+plugins never holds up a chat: a start waits for a download only while no set here can be
+used. Otherwise it takes the first listed set that is here, else the last one that worked, and
+the newer one is downloaded in the background, at most every 15 minutes while that fails. It
+serves from the next start on. `harness.status` tells nothing of such a download.
+`set-up.json` notes the listed sets that this version of Pi can't load, so that they aren't
+downloaded again for it. A running Pi keeps its files until it stops, also across a module restart, and what no Pi
 uses is deleted. `harness.remove` deletes all of it, also once the person's own Pi is gone,
-so `ck harness remove pi` asks the module even when no Pi is found. It is refused as `busy`
-while a Pi runs, and leaves the person's own Pi as it is. Stored chats don't bring it back
+so `ck harness remove pi` asks the module even when no Pi is found. It first stops the Pis
+that do nothing, an agent's own included, and is refused as `busy` only while a chat works in
+one, while Pi is being set up, or when a Pi doesn't end within half a minute. The person's
+own Pi stays as it is. Stored chats don't bring it back
 after that; new work does.
 
 Its settings, sessions and sign-ins are the module's own ([data folder](#22-data-folder)).
@@ -983,11 +1055,54 @@ install on the phone, as the computer's safety level says: with a tap, or with "
 you". `harness.remove` stays with the computer, and every other paired device or app gets
 `caller_forbidden`.
 
+A row of these three operations has `switched_off: true` while the user settings switch that
+harness off, and lacks the member otherwise. `state` still says what is on the computer, and
+an install still installs. The
+[samples](../crates/thalamus-harness-module/test-vectors/thalamus-harness-switched-off-v1/)
+hold such rows.
+
+`harness.install` has two refusals about the version list whose messages are written for the
+person:
+
+| Code | When |
+|---|---|
+| `list_expired` | The last list ran out more than 90 days ago, or the only one offered has run out, and no newer one could be fetched. The message names the day. |
+| `clock_wrong` | The list was signed more than a day after the time of this computer's clock. The message names the day that the clock shows. |
+
+A row of `harness.status` has these members about versions besides `version` and `label`:
+
+| Member | Meaning |
+|---|---|
+| `update_available` | Whether an install would bring something newer. Never for Pi, which CortexKit doesn't install. |
+| `newer_version` | The version that the list advises, when it is newer than `version`; for a person's own Pi, too. When `update_available` is `true` without it, only OpenCode's sign-in plugins are newer. |
+| `waits_for_idle` | `true` when `version` came by itself and the running OpenCode still uses the one before it. |
+
+A `failed` row has the `reason_code` `took_too_long` for a program that was started and didn't
+answer in time. A program that was just downloaded gets two minutes for its first start, and
+20 seconds later on.
+
 At most one question for each operation, and four in all, wait for the person at a time. A
-further request is refused `busy`, and its message says which question to answer first.
+further request is refused `busy`, and its message says which question to answer first. Its
+`detail.reason` is `already_asking` when the same operation waits for its answer, and
+`too_many_questions` when others take every place.
+
+A row of `harness.status`, which `harness.install` and `harness.remove` answer too, has the
+members that the [samples](../crates/thalamus-harness-module/test-vectors/thalamus-harness-install-v1.6/)
+show. On a `failed` row, `reason_code` is the cause for an app's own text: `download_failed`,
+`checksum_mismatch`, `disk_full`, `doesnt_start`, `took_too_long`, `unsafe_path` or
+`internal`. `reason` is
+for logs then, and no contract. A `failed` row of Pi **without `reason_code`** means that the
+person's own Pi can't be used, or was changed while it was copied. Nothing was downloaded
+that doesn't start, and there `reason` is the sentence to show. Beside `download_failed`,
+`connection` says why no connection came to stand, when it was the server's certificate
+(`tls_untrusted`, `tls_expired`, `tls_wrong_host`) or the computer's proxy
+(`proxy_unreachable`, `proxy_refused`, `proxy_wants_sign_in`), in the words of a run's
+`provider_code`. An app that doesn't know a cause or a word treats it like a missing one.
 
 A decline (`operator_declined`) or an unavailable prompt (`operator_presence_unavailable`)
-leaves the operation undone. Where required, confirmation applies to one request,
+leaves the operation undone. The person has 290 seconds. When the question was shown and
+nobody answered it by then, the refusal is `operator_presence_unavailable` with
+`detail.reason` `not_answered_in_time`. Where required, confirmation applies to one request,
 including previews; an approval does not carry over to a subsequent write. The session-bound
 module routes for `harness_move.freeze`, `harness_move.translate`, `harness_move.list_page`
 and `harness_move.abort` keep their existing admission and do not ask for confirmation.

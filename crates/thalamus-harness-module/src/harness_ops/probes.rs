@@ -148,7 +148,7 @@ impl Probes {
                     } else {
                         let changed = found.entry.display();
                         Err(Unusable::new(
-                            FailureCause::NoAnswer,
+                            FailureCause::TookTooLong,
                             format!("{changed} changed during the version probe"),
                         ))
                     };
@@ -187,7 +187,7 @@ impl Slot {
             Some((Err(why), completed)) => {
                 completed.elapsed()
                     < match why.cause {
-                        FailureCause::NoAnswer => NO_ANSWER_TTL,
+                        FailureCause::TookTooLong => NO_ANSWER_TTL,
                         _ => FAILURE_TTL,
                     }
             }

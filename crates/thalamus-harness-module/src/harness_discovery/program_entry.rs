@@ -1,6 +1,6 @@
-//! The program behind an entry called `opencode` or `opencode2`. Package managers put a
-//! link, a script or a small launcher there. The program itself is what gets copied and
-//! started, so it's looked up from the files, and no script is ever run.
+//! The program behind an entry called `opencode`, `opencode2` or, on Windows, `claude.cmd`.
+//! Package managers put a link, a script or a small launcher there. The program itself is
+//! what gets copied and started, so it's looked up from the files, and no script is ever run.
 
 use std::{
     collections::BTreeMap,
@@ -11,15 +11,42 @@ use std::{
 
 use serde::Deserialize;
 
-/// The npm packages of OpenCode 2 and 1. The older one is found too, so that the person can
-/// be told that it's too old.
-const PACKAGES: [&str; 2] = ["@opencode/cli", "opencode-ai"];
+/// How a program comes with npm: a package whose install script puts the program into it, and
+/// one more package for each system, which has the program alone.
+struct Npm {
+    packages: &'static [&'static str],
+    /// The program in the first kind of package. A text stands there until the install script
+    /// has run.
+    own: &'static str,
+    /// The program in the second kind, on whatever system.
+    of_a_system: &'static [&'static str],
+    /// What the names of the second kind call Windows.
+    windows: &'static str,
+}
+
+/// OpenCode 2 and 1. The older one is found too, so that the person can be told that it's too
+/// old.
+const OPENCODE: Npm = Npm {
+    packages: &["@opencode/cli", "opencode-ai"],
+    own: "bin/opencode.exe",
+    of_a_system: &["bin/opencode", "bin/opencode.exe"],
+    windows: "windows",
+};
+
+/// Old versions had a script for Node in place of the program. They are too old to run here, and
+/// aren't found.
+const CLAUDE_CODE: Npm = Npm {
+    packages: &["@anthropic-ai/claude-code"],
+    own: "bin/claude.exe",
+    of_a_system: &["claude", "claude.exe"],
+    windows: "win32",
+};
 
 /// A launcher script is a few hundred bytes long.
 const SCRIPT_LIMIT: u64 = 64 * 1024;
 
-/// The program that `entry` starts. `None` when it can't be told from the files.
-pub(super) fn program(entry: &Path) -> Option<PathBuf> {
+/// The OpenCode that `entry` starts. `None` when it can't be told from the files.
+pub(super) fn opencode(entry: &Path) -> Option<PathBuf> {
     // Scoop and Bun put a launcher of their own there, which finds the program by a file
     // beside it and would find nothing from another folder.
     let scoop = entry.with_extension("shim");
@@ -31,9 +58,10 @@ pub(super) fn program(entry: &Path) -> Option<PathBuf> {
             .parent()?
             .parent()?
             .join("install/global/node_modules");
-        return PACKAGES
+        return OPENCODE
+            .packages
             .iter()
-            .find_map(|package| packaged(&modules.join(package)));
+            .find_map(|package| OPENCODE.packaged(&modules.join(package)));
     }
     let real = plain(entry.canonicalize().ok()?);
     if is_native(&real) {
@@ -42,14 +70,16 @@ pub(super) fn program(entry: &Path) -> Option<PathBuf> {
         return is_named_opencode(&real).then(|| entry.to_owned());
     }
     // Without its install script, the npm package has a text in the program's place.
-    if let Some(program) = real.parent().and_then(Path::parent).and_then(packaged) {
-        return Some(program);
-    }
-    let target = script_target(&real)?;
-    if is_native(&target) {
-        return Some(target);
-    }
-    packaged(target.parent()?.parent()?)
+    let package = real.parent().and_then(Path::parent);
+    package
+        .and_then(|package| OPENCODE.packaged(package))
+        .or_else(|| OPENCODE.behind_script(&real))
+}
+
+/// The Claude Code that `script` starts, the `claude.cmd` of npm or of a package manager that
+/// follows it.
+pub(super) fn claude_code(script: &Path) -> Option<PathBuf> {
+    CLAUDE_CODE.behind_script(&plain(script.canonicalize().ok()?))
 }
 
 fn is_named_opencode(program: &Path) -> bool {
@@ -100,29 +130,80 @@ fn scoop_target(shim: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(path)).filter(|path| path.is_absolute())
 }
 
-/// The file in OpenCode's npm package that a script written by npm, pnpm or yarn starts. The
-/// script names it relative to its own folder.
-fn script_target(script: &Path) -> Option<PathBuf> {
-    let text = small_text(script)?;
-    let folder = script.parent()?;
-    text.split('"').find_map(|part| {
-        let relative = ["$basedir", "%~dp0", "%dp0%"]
-            .iter()
-            .find_map(|folder| part.strip_prefix(folder))?;
-        let mut names: Vec<_> = relative
-            .split(['/', '\\'])
-            .filter(|name| !name.is_empty())
-            .collect();
-        let inside = names.join("/");
-        PACKAGES
-            .iter()
-            .any(|package| inside.contains(&format!("node_modules/{package}/bin/")))
-            .then(|| {
-                names
-                    .drain(..)
-                    .fold(folder.to_owned(), |path, name| path.join(name))
+impl Npm {
+    /// The program that `script` starts, written by npm, pnpm or yarn.
+    fn behind_script(&self, script: &Path) -> Option<PathBuf> {
+        let target = self.script_target(script)?;
+        if is_native(&target) {
+            return Some(target);
+        }
+        self.packaged(target.parent()?.parent()?)
+    }
+
+    /// The file of the package that `script` names, relative to its own folder.
+    fn script_target(&self, script: &Path) -> Option<PathBuf> {
+        let text = small_text(script)?;
+        let folder = script.parent()?;
+        text.split('"').find_map(|part| {
+            let relative = ["$basedir", "%~dp0", "%dp0%"]
+                .iter()
+                .find_map(|folder| part.strip_prefix(folder))?;
+            let mut names: Vec<_> = relative
+                .split(['/', '\\'])
+                .filter(|name| !name.is_empty())
+                .collect();
+            let inside = names.join("/");
+            self.packages
+                .iter()
+                .any(|package| inside.contains(&format!("node_modules/{package}/bin/")))
+                .then(|| {
+                    names
+                        .drain(..)
+                        .fold(folder.to_owned(), |path, name| path.join(name))
+                })
+        })
+    }
+
+    /// The program of the npm package in folder `package`: its own, or the one of the platform
+    /// package that npm installed inside or beside it.
+    fn packaged(&self, package: &Path) -> Option<PathBuf> {
+        let manifest = Manifest::read(package)?;
+        if !self.packages.contains(&manifest.name.as_str()) {
+            return None;
+        }
+        let own = below(package, self.own);
+        if is_native(&own) {
+            return Some(own);
+        }
+        // A link in a package manager's store leads away from where its neighbours are.
+        let real = plain(package.canonicalize().ok()?);
+        let mut machine = Machine::this();
+        if machine.system == "windows" {
+            machine.system = self.windows;
+        }
+        machine
+            .packages(manifest.optional.keys())
+            .into_iter()
+            .find_map(|name| {
+                real.ancestors().find_map(|folder| {
+                    let found = folder.join("node_modules").join(name);
+                    // A package manager can keep the platform package of an older release.
+                    if Manifest::read(&found)?.version != manifest.optional[name] {
+                        return None;
+                    }
+                    self.of_a_system
+                        .iter()
+                        .map(|file| below(&found, file))
+                        .find(|program| is_native(program))
+                })
             })
-    })
+    }
+}
+
+/// `file`, whose parts are separated by `/`, in `folder`.
+fn below(folder: &Path, file: &str) -> PathBuf {
+    file.split('/')
+        .fold(folder.to_owned(), |path, name| path.join(name))
 }
 
 fn small_text(path: &Path) -> Option<String> {
@@ -147,37 +228,6 @@ impl Manifest {
     fn read(package: &Path) -> Option<Self> {
         serde_json::from_slice(&fs::read(package.join("package.json")).ok()?).ok()
     }
-}
-
-/// The program of the npm package in folder `package`: its own, or the one of the platform
-/// package that npm installed inside or beside it.
-fn packaged(package: &Path) -> Option<PathBuf> {
-    let manifest = Manifest::read(package)?;
-    if !PACKAGES.contains(&manifest.name.as_str()) {
-        return None;
-    }
-    let own = package.join("bin").join("opencode.exe");
-    if is_native(&own) {
-        return Some(own);
-    }
-    // A link in a package manager's store leads away from where its neighbours are.
-    let real = plain(package.canonicalize().ok()?);
-    Machine::this()
-        .packages(manifest.optional.keys())
-        .into_iter()
-        .find_map(|name| {
-            real.ancestors().find_map(|folder| {
-                let found = folder.join("node_modules").join(name);
-                // A package manager can keep the platform package of an older release.
-                if Manifest::read(&found)?.version != manifest.optional[name] {
-                    return None;
-                }
-                ["opencode", "opencode.exe"]
-                    .map(|file| found.join("bin").join(file))
-                    .into_iter()
-                    .find(|program| is_native(program))
-            })
-        })
 }
 
 /// What decides which platform package runs here.
@@ -228,9 +278,9 @@ impl Machine {
                 wanted.push(format!("-{system}-{arch}{baseline}{musl}"));
             }
         }
-        if system == "windows" && arch == "arm64" {
+        if matches!(system, "windows" | "win32") && arch == "arm64" {
             // Windows runs these under emulation.
-            wanted.extend(["-windows-x64-baseline".into(), "-windows-x64".into()]);
+            wanted.extend(["-baseline", ""].map(|end| format!("-{system}-x64{end}")));
         }
         wanted
             .iter()

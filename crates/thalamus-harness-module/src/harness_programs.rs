@@ -81,7 +81,7 @@ fn found(result: &Result<Program, NotStarted>) -> Found {
         Ok(program) => Ok(program.version.clone()),
         Err(NotStarted::Missing(missing)) => Err(missing.clone()),
         Err(NotStarted::Unanswered(why)) => Err(match why.cause {
-            FailureCause::NoAnswer => NoProgram::NoAnswer(why.reason.clone()),
+            FailureCause::TookTooLong => NoProgram::NoAnswer(why.reason.clone()),
             _ => NoProgram::Broken(why.reason.clone()),
         }),
     }

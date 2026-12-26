@@ -166,8 +166,20 @@ impl super::Runner {
                     .session_io_host(session_ref, guard, host.model_route(&model, directory))
                     .await?
                     .map_err(models_unknown)?;
-                // A variant the host can't run the model in can't be selected either.
-                route.filter(|_| {
+                // A model that no turn could run on, because its provider has no sign-in, say,
+                // can't be selected.
+                let unavailable = route.is_some()
+                    && Box::pin(self.model_unavailable_locked(
+                        session_ref,
+                        guard,
+                        &**host,
+                        harness,
+                        &model,
+                    ))
+                    .await?
+                    .is_some();
+                // Neither can a variant the host can't run the model in.
+                route.filter(|_| !unavailable).filter(|_| {
                     named_variant(plan).is_none_or(|variant| host.selects_variant(&model, variant))
                 })
             }
@@ -203,15 +215,7 @@ impl super::Runner {
         else {
             return Ok(());
         };
-        // Until a run asked for a model, the host runs the one the session started with.
-        let asked = session.head_selection.asked.clone().or_else(|| {
-            session.launch.model.as_ref().map(|model| RunModel {
-                provider: model.provider.clone(),
-                model: model.id.clone(),
-                variant: session.launch.variant.clone(),
-            })
-        });
-        if asked.as_ref() == Some(&current) {
+        if asked_model(session).as_ref() == Some(&current) {
             return Ok(());
         }
         // `asked` is written when a send is admitted, which can be before its run reaches
@@ -260,6 +264,37 @@ impl super::Runner {
         Ok(())
     }
 
+    /// The model the host switched to on its own that [`Self::note_host_switch`] would record
+    /// now, between runs. Only reads.
+    pub(super) async fn unnoted_switch(
+        &self,
+        reference: &str,
+        session: &super::SessionRecord,
+    ) -> Result<Option<RunModel>, Refusal> {
+        let Some(handle) = &session.host else {
+            return Ok(None);
+        };
+        if !self.declares_head_selection(&session.harness)
+            || !self
+                .store
+                .snapshot(reference, |tx| tx.live_runs::<Value>())?
+                .is_empty()
+        {
+            return Ok(None);
+        }
+        let host = self.host_for(session).map_err(Refusal::from)?;
+        let Some(current) = host.current_model(&session.key, &handle.id).await else {
+            return Ok(None);
+        };
+        if asked_model(session).as_ref() == Some(&current) {
+            return Ok(None);
+        }
+        let last_started = self.store.snapshot(reference, |tx| {
+            tx.newest_started_run_model(&session.lineage)
+        })?;
+        Ok((last_started.as_ref() != Some(&current)).then_some(current))
+    }
+
     /// The model a send names for the run it starts, on a harness with head selection,
     /// once the host confirms it can select it in the session's folder.
     pub(super) async fn send_model(
@@ -283,7 +318,7 @@ impl super::Runner {
             .await?
             .map_err(models_unknown)?;
         if route.is_none() {
-            return Err(send_model_refusal());
+            return Err(super::host::ModelUnavailable::Unknown.refusal(&model));
         }
         if let Some(variant) = variant.as_deref() {
             check_variant(&**host, &model, variant)?;
@@ -329,6 +364,18 @@ pub(super) fn take_choice(
     Ok(())
 }
 
+/// The model the runner last asked the host to run `session` on. Until a run asked for one,
+/// the host runs the one the session started with.
+fn asked_model(session: &super::SessionRecord) -> Option<RunModel> {
+    session.head_selection.asked.clone().or_else(|| {
+        session.launch.model.as_ref().map(|model| RunModel {
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            variant: session.launch.variant.clone(),
+        })
+    })
+}
+
 /// The refusal for a `plan.model` the contract's check rejected.
 pub(crate) fn plan_refusal(problem: PlanModelProblem) -> Refusal {
     let message = match problem {
@@ -352,11 +399,11 @@ pub(crate) fn models_unknown(error: super::host::ModelsUnknown) -> Refusal {
     )
 }
 
-/// The refusal for a send naming a model the host can't select.
-pub(crate) fn send_model_refusal() -> Refusal {
+/// The refusal for a head's start naming a model the host can't select.
+pub(crate) fn start_model_refusal() -> Refusal {
     Refusal::new(
         errors::INVALID_PARAMS,
-        "the send's model can't be selected on this host",
+        "the model can't be selected on this host",
         Some(
             serde_json::json!({"field": "model", "reason": cortexkit_role_llm_runner::head_selection::UNSUPPORTED_MODEL}),
         ),

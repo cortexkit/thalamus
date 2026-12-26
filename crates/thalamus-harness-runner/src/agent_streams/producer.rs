@@ -91,6 +91,10 @@ pub trait Hosts: Send + Sync {
 /// Reports which streams are stopped, for the module's health: `None` when none is.
 pub(crate) type StopSink = Arc<dyn Fn(Option<String>) + Send + Sync>;
 
+/// How long a refusal that ends by itself, such as Engram taking a stream's lease, may keep a
+/// stream waiting before health names it.
+const HELD_UP_LONG: Duration = Duration::from_secs(60 * 60);
+
 /// A stream's state in this run of the producer.
 struct Stream {
     head: Head,
@@ -112,7 +116,14 @@ struct Stream {
     stamp: Option<Stamp>,
     retry_at: Option<Instant>,
     backoff: Duration,
+    /// Since when Engram, which is there, takes nothing more of the stream for now, and the
+    /// code of its first refusal.
+    held_up: Option<(Instant, String)>,
     stopped: Option<(String, String)>,
+    /// When Engram is asked again about a stream that another computer held.
+    ask_again: Option<Instant>,
+    /// Engram was asked again, and the stream hasn't gone on since.
+    asked_again: bool,
     pending: Option<PendingFrame>,
     /// A cover, export, or cursor check owns the cursor until its result is applied.
     covering: bool,
@@ -150,7 +161,10 @@ impl Stream {
             stamp: None,
             retry_at: None,
             backoff: Duration::ZERO,
+            held_up: None,
             stopped: None,
+            ask_again: None,
+            asked_again: false,
             pending: None,
             covering: false,
             recovery: None,
@@ -161,6 +175,13 @@ impl Stream {
             watch_backoff: Duration::ZERO,
             waiting_for_watch_slot: false,
         }
+    }
+
+    /// The code of a refusal that has kept the stream waiting for so long that a person should
+    /// know: what they write meanwhile isn't backed up.
+    fn held_up_long(&self) -> Option<&str> {
+        let (since, code) = self.held_up.as_ref()?;
+        (since.elapsed() >= HELD_UP_LONG).then_some(code)
     }
 
     fn ahead(&self) -> u64 {
@@ -1022,6 +1043,19 @@ impl Task {
                 return;
             }
         };
+        let now = Instant::now();
+        let due = |stream: &Stream| stream.ask_again.is_some_and(|at| at <= now);
+        let left = if self.streams.values().any(due) {
+            match crate::agent_data::receive::handoff::moved_away(&self.export_journal.0) {
+                Ok(keys) => Some(keys),
+                Err(error) => {
+                    tracing::warn!(target: "agent_streams", %error, "couldn't read which chats moved away");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         for head in heads {
             if self.fenced.contains(&head.session_ref)
                 || moving.contains(&head.session_ref)
@@ -1041,6 +1075,16 @@ impl Task {
                     }
                     stream.head.last_activity = head.last_activity;
                     stream.head.source = head.source;
+                    if due(stream)
+                        && left
+                            .as_ref()
+                            .is_some_and(|left| !left.contains(&head.session_ref))
+                    {
+                        stream.ask_again = None;
+                        stream.asked_again = true;
+                        stream.stopped = None;
+                        stream.dirty = true;
+                    }
                 }
                 None => {
                     let key = head.session_ref.clone();
@@ -1801,6 +1845,12 @@ impl Task {
             Outcome::Done => {
                 stream.retry_at = None;
                 stream.backoff = Duration::ZERO;
+                let told = stream.held_up_long().is_some() || stream.asked_again;
+                stream.held_up = None;
+                stream.asked_again = false;
+                if told {
+                    self.report_stops();
+                }
                 false
             }
             Outcome::Waiting => false,
@@ -1816,6 +1866,12 @@ impl Task {
                 if error.code != "unavailable" {
                     tracing::info!(target: "agent_streams", session = %key, code = %error.code, error_message = %error.message,
                         backoff_ms = pause.as_millis() as u64, "stream paused; retrying later");
+                    stream
+                        .held_up
+                        .get_or_insert_with(|| (Instant::now(), error.code.clone()));
+                }
+                if stream.held_up_long().is_some() {
+                    self.report_stops();
                 }
                 if self.filling.as_deref() == Some(key) && !pause.is_zero() {
                     // Run another round before sleeping until this fill's retry.
@@ -1830,7 +1886,7 @@ impl Task {
                     let cut =
                         crate::agent_data::receive::handoff::cut_id(&self.export_journal.0, key);
                     tracing::warn!(target: "agent_streams", session = %key, ?cut, %code, error_message = %message, "stream stopped while Engram hands off the cut");
-                } else if super::refusals::ownership_stop(&code) {
+                } else if super::refusals::ownership_stop(&code) || stream.asked_again {
                     tracing::debug!(target: "agent_streams", session = %key, %code, "stream handed off");
                 } else {
                     tracing::error!(target: "agent_streams", session = %key, %code, error_message = %message, "stream stopped");
@@ -1838,6 +1894,8 @@ impl Task {
                 for waiter in self.move_covers.remove(key).unwrap_or_default() {
                     let _ = waiter.send(Err(DoorError::new(&code, message.clone())));
                 }
+                stream.ask_again = super::refusals::held_elsewhere(&code)
+                    .then(|| Instant::now() + super::refusals::HELD_ELSEWHERE_RETRY);
                 stream.stopped = Some((code, message));
                 stream.retry_at = None;
                 self.report_stops();
@@ -1865,21 +1923,22 @@ impl Task {
         let stopped: Vec<String> = self
             .streams
             .iter()
-            .filter_map(|(key, stream)| {
-                stream
-                    .stopped
-                    .as_ref()
-                    .filter(|(code, _)| !super::refusals::ownership_stop(code))
-                    .map(|(code, _)| format!("{key}: {code}"))
+            .filter_map(|(key, stream)| match &stream.stopped {
+                // After a move this is the usual answer. A chat that Engram was asked about
+                // again still lives here.
+                Some((code, _)) if super::refusals::ownership_stop(code) && !stream.asked_again => {
+                    None
+                }
+                Some((code, _)) => Some(format!("agent stream stopped: {key}: {code}")),
+                None => stream
+                    .held_up_long()
+                    .map(|code| format!("not backed up for over an hour: {key}: {code}")),
             })
             .collect();
         (self.stops)(match stopped.as_slice() {
             [] => None,
-            [one] => Some(format!("agent stream stopped: {one}")),
-            [first, rest @ ..] => Some(format!(
-                "agent stream stopped: {first}; and {} more",
-                rest.len()
-            )),
+            [one] => Some(one.clone()),
+            [first, rest @ ..] => Some(format!("{first}; and {} more", rest.len())),
         });
     }
 

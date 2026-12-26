@@ -214,6 +214,15 @@ pub(crate) fn fenced(
     })?)
 }
 
+/// The chats that a move is taking or has taken away from here.
+pub(crate) fn moved_away(db: &SqliteStore) -> Result<BTreeSet<String>, crate::Error> {
+    Ok(db.with_read(|conn| {
+        conn.prepare("SELECT session_ref FROM runner_move_freeze")?
+            .query_map([], |row| row.get(0))?
+            .collect()
+    })?)
+}
+
 /// Whether a move once brought the chat here.
 pub(crate) fn arrived(db: &SqliteStore, key: &str) -> Result<bool, crate::Error> {
     Ok(db.with_read(|conn| {

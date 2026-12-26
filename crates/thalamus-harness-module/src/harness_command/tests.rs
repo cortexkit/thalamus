@@ -264,6 +264,64 @@ async fn status_says_where_each_program_comes_from_and_how_to_get_a_missing_one(
     }
 }
 
+/// Whether a version is tested, what the list has that is newer, and how to get it.
+#[tokio::test]
+async fn status_marks_an_untested_version_and_names_a_newer_tested_one() {
+    let with = |mut row: Value, members: Value| {
+        for (name, value) in members.as_object().unwrap() {
+            row[name] = value.clone();
+        }
+        row
+    };
+    let unknown = json!({"label": "not_verified_yet"});
+    let newer = json!({"label": "not_verified_yet", "newer_version": "2.1.360"});
+    let known = json!({"label": "verified", "newer_version": "2.1.360"});
+    let npm = "/usr/lib/node_modules/@anthropic-ai/claude-code/claude";
+    let npm = with(newer.clone(), json!({"path": npm}));
+    for (row, expected) in [
+        (with(ready("person"), unknown), "found on this computer (not verified yet)"),
+        (
+            with(ready("person"), newer.clone()),
+            "found on this computer (not verified yet). Version 2.1.360 is newer and tested. Update it the way you installed it.",
+        ),
+        (
+            with(ready("person"), npm),
+            "found on this computer (not verified yet). Version 2.1.360 is newer and tested. To update yours, run `npm install -g @anthropic-ai/claude-code@latest`.",
+        ),
+        (
+            with(ready("thalamus"), known),
+            "installed by CortexKit. Version 2.1.360 is newer and tested. To get it now, run `ck harness install claude-code`.",
+        ),
+        (
+            with(ready("thalamus"), json!({"label": "verified", "update_available": true})),
+            "installed by CortexKit. Newer sign-in plugins for it are there. To get them now, run `ck harness install claude-code`.",
+        ),
+        (
+            with(ready("thalamus"), json!({"label": "verified", "waits_for_idle": true})),
+            "installed by CortexKit. The running chats still use the version before it. CortexKit changes over when none of them is working.",
+        ),
+        (
+            json!({"state": "failed", "source": "person", "version": null, "reason": "slow",
+                "reason_code": "took_too_long"}),
+            "",
+        ),
+    ] {
+        let shown = ran(Action::Status, How::Plain, [status(row)], None).await;
+        let line = shown.out.lines().next().unwrap();
+        if expected.is_empty() {
+            assert_eq!(line, "Claude Code: found on this computer, but it took too long to start. Close other programs, then run `ck harness status` again.");
+        } else {
+            assert_eq!(line, format!("Claude Code 2.1.358: {expected}"));
+        }
+    }
+    let shown = pi_status(with(pi_in("ready"), newer));
+    let shown = ran(Action::Status, How::Plain, [shown], None).await;
+    assert_eq!(
+        shown.out.lines().nth(3),
+        Some("Pi 1.11.0: found on this computer (not verified yet). Version 2.1.360 is newer and tested. Update it the way you installed it.")
+    );
+}
+
 /// The person's own OpenCode, as each step of its set-up shows it.
 #[tokio::test(start_paused = true)]
 async fn a_persons_own_opencode_is_set_up_and_not_installed() {
@@ -381,6 +439,26 @@ async fn a_refused_confirmation_ends_at_once_with_a_sentence() {
         ("operator_presence_unavailable", Some("queue_full"), nobody),
         ("operator_presence_unavailable", None, nobody),
         (
+            "operator_presence_unavailable",
+            Some("not_answered_in_time"),
+            "Nobody confirmed within five minutes, so nothing was installed. Run `ck harness install claude-code` again.\n",
+        ),
+        (
+            "busy",
+            Some("already_asking"),
+            "CortexKit is already asking you to confirm this. Answer that question first.\n",
+        ),
+        (
+            "busy",
+            Some("too_many_questions"),
+            "CortexKit is already asking you to confirm several other things. Answer one of those questions first.\n",
+        ),
+        (
+            "busy",
+            None,
+            "CortexKit has too much to do at the moment, so nothing was installed. Wait a minute, then run `ck harness install claude-code` again.\n",
+        ),
+        (
             "operator_declined",
             None,
             "It wasn't confirmed that it's you, so nothing was installed.\n",
@@ -390,6 +468,18 @@ async fn a_refused_confirmation_ends_at_once_with_a_sentence() {
         assert_eq!((refused.code, &*refused.err), (1, sentence));
         assert_eq!(refused.out, "");
         assert_eq!(refused.methods(), [INSTALL], "it isn't asked again");
+    }
+    for (code, sentence) in [
+        ("list_expired", "It ran out.\n"),
+        (
+            "clock_wrong",
+            "It ran out. Set it right, then run `ck harness install claude-code` again.\n",
+        ),
+    ] {
+        let body = json!({"code": code, "message": "It ran out."});
+        let refused = Err(Failed::Refused(serde_json::from_value(body).unwrap()));
+        let refused = ran(INSTALL_CLAUDE, How::Terminal, [refused], None).await;
+        assert_eq!((refused.code, &*refused.err), (1, sentence));
     }
     let answers = [
         status(ready("thalamus")),
@@ -401,6 +491,33 @@ async fn a_refused_confirmation_ends_at_once_with_a_sentence() {
         refused.err,
         "This computer couldn't ask whether it's you, so nothing was removed.\n"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_question_that_didnt_come_up_is_explained() {
+    let refused = async |code: &str, detail: Value| {
+        let body = json!({"code": code, "message": "private", "detail": detail});
+        let refusal = Err(Failed::Refused(serde_json::from_value(body).unwrap()));
+        let ended = ran(INSTALL_CLAUDE, How::Terminal, [refusal], None).await;
+        assert_eq!((ended.code, &*ended.out), (1, ""));
+        ended.err
+    };
+    let stuck = json!({"reason": "provider_stuck"});
+    assert_eq!(
+        refused("operator_presence_unavailable", stuck).await,
+        "An earlier \"Verify it's you\" question is still open on this computer's screen, maybe behind another window. Close it there, then run this command again.\n"
+    );
+    for (wait, words) in [
+        (json!(29_001), "Wait 30 seconds,"),
+        (json!(1), "Wait one second,"),
+        (json!(600_000), "Wait 10 minutes,"),
+        (Value::Null, "Wait a minute,"),
+    ] {
+        let detail = json!({"reason": "backoff", "retry_after_ms": wait});
+        let said = refused("operator_declined", detail).await;
+        assert!(said.starts_with("You weren't asked this time:"), "{said}");
+        assert!(said.contains(words), "{said}");
+    }
 }
 
 /// Whatever the module refuses with, a person reads a sentence, not its code or message.
@@ -449,11 +566,58 @@ async fn an_install_that_fails_says_why_and_what_to_do() {
         ended.err,
         "Claude Code wasn't installed. The download was cut off or refused. Check this computer's internet connection, then run `ck harness install claude-code` again.\n"
     );
+    let slow = [start(), failed("took_too_long")];
+    let slow = ran(INSTALL_CLAUDE, How::Plain, slow, None).await;
+    assert_eq!(
+        slow.err,
+        "Claude Code wasn't installed. The program took too long to start. Close other programs, then run `ck harness install claude-code` again.\n"
+    );
     for cause in ["checksum_mismatch", "doesnt_start", "internal", "new_cause"] {
         let ended = ran(INSTALL_CLAUDE, How::Plain, [start(), failed(cause)], None).await;
         assert_eq!(ended.code, 1);
         assert!(ended.err.contains("`ck doctor`"), "{}", ended.err);
         assert!(!ended.err.contains("503") && !ended.err.contains(cause));
+    }
+
+    for (connection, words) in [
+        (
+            "proxy_unreachable",
+            "The proxy that is set on this computer can't be reached. Check the proxy's address",
+        ),
+        (
+            "proxy_refused",
+            "The proxy refused the connection. Check the proxy's address",
+        ),
+        (
+            "proxy_wants_sign_in",
+            "The proxy wants a sign-in. Ask whoever manages the network",
+        ),
+        (
+            "tls_untrusted",
+            "This computer doesn't trust the certificate",
+        ),
+        (
+            "tls_expired",
+            "has expired or isn't valid yet. Check this computer's clock",
+        ),
+        (
+            "tls_wrong_host",
+            "belongs to another address. You may be on a Wi-Fi",
+        ),
+        (
+            "a_new_one",
+            "The download found no connection. Check this computer's internet",
+        ),
+    ] {
+        let Ok(mut row) = failed("download_failed") else {
+            unreachable!("a reply")
+        };
+        row["result"]["harnesses"][0]["connection"] = json!(connection);
+        let ended = ran(INSTALL_CLAUDE, How::Plain, [start(), Ok(row)], None).await;
+        assert!(ended.err.contains(words), "{}", ended.err);
+        let again = "run `ck harness install claude-code` again.\n";
+        assert!(ended.err.ends_with(again), "{}", ended.err);
+        assert!(!ended.err.contains(connection) && !ended.err.contains("503"));
     }
 
     // One look can miss an install that ends just then. Two of them mean it is gone.
@@ -622,6 +786,8 @@ fn pi_in(state: &str) -> Value {
     json!({"state": state, "source": "person", "path": "/p/pi", "version": "1.11.0"})
 }
 
+use crate::pi_program::Kept;
+
 const INSTALL_PI: Action = Action::Install("pi");
 const TOO_OLD: &str = "Pi 1.5.2 is too old for CortexKit. It needs Pi 1.6.0 or newer.";
 
@@ -649,9 +815,13 @@ async fn status_says_whether_cortexkit_uses_the_persons_own_pi() {
         ),
         (
             json!({"state": "failed", "source": "person", "path": "/p/pi",
-                "reason": "Pi 1.11.0 needs Node.js 22.19.0 or newer, and this computer has none.",
-                "reason_code": "doesnt_start"}),
+                "reason": "Pi 1.11.0 needs Node.js 22.19.0 or newer, and this computer has none."}),
             "Pi: found on this computer (/p/pi), but it can't be used. Pi 1.11.0 needs Node.js 22.19.0 or newer, and this computer has none.",
+        ),
+        (
+            json!({"state": "failed", "source": "person", "path": "/p/pi", "version": "1.11.0",
+                "received_bytes": 0, "reason": "Pi was changed while CortexKit copied it"}),
+            "Pi 1.11.0: the last set-up didn't work. Pi was changed while CortexKit copied it.",
         ),
     ] {
         let shown = ran(Action::Status, How::Plain, [pi_status(row)], None).await;
@@ -691,6 +861,27 @@ async fn pi_is_set_up_and_given_back() {
             "CortexKit doesn't use Pi any more. Pi 1.11.0 stays: CortexKit didn't install that copy.\n"
         )
     );
+    for (kept, words) in [
+        (
+            Kept::Working,
+            "A chat is working in Pi right now, so nothing was removed.",
+        ),
+        (
+            Kept::Running,
+            "A Pi is still running, so nothing was removed. Wait a minute,",
+        ),
+        (
+            Kept::SettingUp,
+            "Pi is being set up right now, so nothing was removed.",
+        ),
+    ] {
+        let body = json!({"code": "busy", "message": kept.reason()});
+        let refused = Err(Failed::Refused(serde_json::from_value(body).unwrap()));
+        let answers = [pi_status(pi_in("ready")), refused];
+        let ended = ran(Action::Remove("pi"), How::Plain, answers, None).await;
+        assert!(ended.err.starts_with(words), "{}", ended.err);
+        assert!(ended.err.ends_with("run `ck harness remove pi` again.\n"));
+    }
     // Without the person's Pi only the service knows whether a copy of CortexKit's is left.
     let answers = [pi_status(json!({})), pi_reply(json!({}))];
     let ended = ran(Action::Remove("pi"), How::Plain, answers, None).await;
@@ -835,4 +1026,47 @@ async fn without_a_terminal_a_command_says_that_it_waits_for_the_person() {
             "{shown}"
         );
     }
+}
+
+/// Such a program is there and fine, and still no chat runs in it: both commands say why.
+#[tokio::test(start_paused = true)]
+async fn a_program_that_is_switched_off_is_said_to_be() {
+    let off = |mut row: Value| {
+        row["switched_off"] = json!(true);
+        row
+    };
+    for (row, line) in [
+        (
+            off(ready("person")),
+            "Claude Code 2.1.358: installed, but switched off in Alfonso's settings\n",
+        ),
+        (
+            off(json!({})),
+            "Claude Code: not installed. To install it, run `ck harness install claude-code`. It is switched off in Alfonso's settings.\n",
+        ),
+        (
+            off(loading(34_000_000)),
+            "Claude Code: being installed now (34 of 210 MB). It is switched off in Alfonso's settings.\n",
+        ),
+    ] {
+        let shown = ran(Action::Status, How::Plain, [status(row)], None).await;
+        assert_eq!(shown.out.split_inclusive('\n').next(), Some(line));
+        assert_eq!(shown.code, 0);
+    }
+
+    let switch = "Claude Code is switched off, so no chat can run in it. Switch it on in Alfonso's settings, under Third-Party Harnesses.\n";
+    for answers in [
+        vec![reply(off(ready("thalamus")))],
+        vec![
+            reply(off(loading(0))),
+            status(off(loading(210_000_000))),
+            status(off(ready("thalamus"))),
+        ],
+    ] {
+        let installed = ran(INSTALL_CLAUDE, How::Plain, answers, None).await;
+        assert_eq!(installed.code, 0, "{}", installed.err);
+        assert!(installed.out.ends_with(switch), "{}", installed.out);
+    }
+    let on = ran(INSTALL_CLAUDE, How::Plain, [reply(ready("person"))], None).await;
+    assert_eq!(on.out, "Claude Code 2.1.358 is already installed.\n");
 }

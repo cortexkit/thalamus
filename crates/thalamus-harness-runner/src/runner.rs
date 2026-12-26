@@ -76,6 +76,7 @@ pub mod lineage;
 mod live_waits;
 pub mod media;
 pub mod media_limits;
+mod model_unavailable;
 pub mod move_hosts;
 mod notices;
 pub mod outbox;
@@ -188,6 +189,8 @@ mod tests_runner_costs;
 pub mod tests_sweep_cost;
 #[cfg(test)]
 mod tests_sweep_sets;
+#[cfg(test)]
+mod tests_switched_off;
 pub mod thinking;
 pub(crate) mod turn_events;
 #[cfg(any(test, feature = "test-seams"))]
@@ -207,6 +210,8 @@ mod tests_hooks_at_acceptance;
 mod tests_live_waits;
 #[cfg(test)]
 mod tests_message_marks;
+#[cfg(test)]
+mod tests_model_unavailable;
 #[cfg(test)]
 mod tests_notices;
 #[cfg(test)]
@@ -2872,6 +2877,7 @@ pub struct Runner {
     /// Held while the container of a sealed part is discarded.
     pub(crate) part_discards: tokio::sync::Mutex<()>,
     folder_look: std::sync::RwLock<send::folder::FolderLook>,
+    switched_off: std::sync::OnceLock<program_refusal::SwitchedOff>,
     #[cfg(any(test, feature = "test-seams"))]
     pub part_stops: crate::agent_data::parts::stops::Stops,
     /// The provider reads refused because the store or the host couldn't be read, tried
@@ -3321,6 +3327,7 @@ impl Runner {
             moves_sealed_parts: crate::agent_data::parts::MOVES_SEALED_PARTS.into(),
             part_discards: Default::default(),
             folder_look: std::sync::RwLock::new(send::folder::not_there),
+            switched_off: Default::default(),
             #[cfg(any(test, feature = "test-seams"))]
             part_stops: Default::default(),
             read_retries: Default::default(),
@@ -3627,6 +3634,9 @@ impl Runner {
 
     pub fn host_for_harness(&self, harness: &str) -> Result<&Arc<dyn host::Host>, Refusal> {
         self.hosts.get(harness).ok_or_else(|| {
+            if let Some(off) = self.switched_off(harness, program_refusal::Wanted::Other) {
+                return off;
+            }
             // The name goes in the message as well as the detail: a caller's log often
             // keeps only the message, and a stale or mistyped harness is then visible there.
             Refusal::new(
@@ -4030,6 +4040,28 @@ impl Runner {
         if method != ops::ROLE_DESCRIBE {
             self.follow_later_scope(&binding.session_ref()?).await?;
         }
+        // Nothing of a harness that is switched off comes back by itself, so nothing waits for it
+        // here. What is stored still answers: a read, and the repeat of a message that was
+        // accepted before.
+        if (method == ops::SESSION_SEND && !provider_notice)
+            || program_refusal::Wanted::of(method) == program_refusal::Wanted::Read
+            || recovery_reads::command_replay(method)
+        {
+            if let Some(off) = self.method_switched_off(binding, method)? {
+                let stored = self.stored_during_recovery(binding, method, &params, deadline);
+                return match Box::pin(stored).await {
+                    Err(refusal)
+                        if program_refusal::host_may_be_missing(&refusal)
+                            || refusal.code == off.code =>
+                    {
+                        tracing::info!(target: "runner", session = ?binding.session_ref().ok(), method,
+                            "refused: the harness is switched off");
+                        Err(off)
+                    }
+                    answered => answered,
+                };
+            }
+        }
         // Refuse a reasoning mode that the harness doesn't serve before recovery or send
         // replay can touch the store, even when the caller supplied no send_id.
         if method == ops::SESSION_SEND {
@@ -4088,14 +4120,14 @@ impl Runner {
                 return match Box::pin(stored).await {
                     // A host without its program isn't on its way back.
                     Err(refusal) if program_refusal::host_may_be_missing(&refusal) => {
-                        Err(self.explain_missing_program(binding, refusal).await)
+                        Err(self.explain_missing_program(binding, method, refusal).await)
                     }
                     answered => answered,
                 };
             }
             if method != ops::RUN_CANCEL && method != ops::SESSION_STOP_ALL {
                 let refusal = recovery_reads::recovering();
-                return Err(self.explain_missing_program(binding, refusal).await);
+                return Err(self.explain_missing_program(binding, method, refusal).await);
             }
         }
         if method != ops::ROLE_DESCRIBE
@@ -4203,7 +4235,13 @@ impl Runner {
             .await;
         let answered = match answered {
             Err(refusal) if program_refusal::host_may_be_missing(&refusal) => {
-                Err(self.explain_missing_program(binding, refusal).await)
+                // A provider's notice keeps the refusal that lets it be tried again: nobody
+                // reads there that the harness is switched off.
+                let off = self.method_switched_off(binding, method)?.is_some();
+                if provider_notice && off {
+                    return Err(refusal);
+                }
+                Err(self.explain_missing_program(binding, method, refusal).await)
             }
             answered => answered,
         };
