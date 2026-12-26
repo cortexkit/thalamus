@@ -2,7 +2,7 @@
 //! headers that go upstream, and the client that sends them.
 
 use super::{credential::Token, Refusal, Unreached};
-use crate::upload::{self, Patience, Progress, Reached, Upload};
+use crate::upload::{self, Awake, Patience, Progress, Reached, Upload};
 use bytes::Bytes;
 use hyper::{
     body::Incoming,
@@ -255,10 +255,13 @@ pub(super) struct Sender {
     limits: Limits,
 }
 
-type TlsClient = Client<crate::upstream_tls::Connector, Upload>;
+type TlsClient = Awake<crate::upstream_tls::Connector>;
 
 fn tls_client() -> std::io::Result<TlsClient> {
-    Ok(Client::builder(TokioExecutor::new()).build(crate::upstream_tls::connector()?))
+    let connector = crate::upstream_tls::connector()?;
+    Ok(Awake::new(move || {
+        Client::builder(TokioExecutor::new()).build(connector.clone())
+    }))
 }
 
 impl Sender {
@@ -349,7 +352,7 @@ impl Sender {
                 .map_err(|error| {
                     Refusal::upstream(&format!("TLS could not be prepared: {error}"))
                 })?;
-            upload::send(client, request, body, &patience, &wait.progress).await
+            upload::send(&client.client(), request, body, &patience, &wait.progress).await
         };
         sent.map_err(|ended| {
             let sent = ended.reached != Reached::Nothing;

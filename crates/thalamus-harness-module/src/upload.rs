@@ -7,7 +7,7 @@
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -49,6 +49,51 @@ pub(crate) struct Ended {
     pub reached: Reached,
     /// `None` when nothing went wrong, but the wait was over.
     pub error: Option<Error>,
+}
+
+/// How far the wall clock may run ahead of the monotonic one before the connections kept so far
+/// are forgotten.
+const SLEPT_MS: u64 = 30_000;
+
+/// A client that keeps its connections, but none across a sleep of the computer. The server
+/// closed those meanwhile, and on macOS and Linux the pool measures how long one was idle by a
+/// clock that stands still during the sleep. So the first request after it would go out on a
+/// dead connection, and wait there until it is given up.
+pub(crate) struct Awake<C> {
+    build: Box<dyn Fn() -> Client<C, Upload> + Send + Sync>,
+    began: std::time::Instant,
+    /// The client, and how far the wall clock was ahead of `began` when it was built.
+    kept: Mutex<(Client<C, Upload>, i64)>,
+}
+
+impl<C: Clone> Awake<C> {
+    pub(crate) fn new(build: impl Fn() -> Client<C, Upload> + Send + Sync + 'static) -> Self {
+        let began = std::time::Instant::now();
+        Self {
+            kept: Mutex::new((build(), ahead_of(began))),
+            build: Box::new(build),
+            began,
+        }
+    }
+
+    pub(crate) fn client(&self) -> Client<C, Upload> {
+        self.client_at(ahead_of(self.began))
+    }
+
+    fn client_at(&self, ahead: i64) -> Client<C, Upload> {
+        let mut kept = self.kept.lock().unwrap_or_else(|p| p.into_inner());
+        // A clock that somebody set looks the same, and costs one new connection.
+        if kept.1.abs_diff(ahead) >= SLEPT_MS {
+            *kept = ((self.build)(), ahead);
+        }
+        kept.0.clone()
+    }
+}
+
+/// How many milliseconds more the wall clock shows than have passed since `began`.
+fn ahead_of(began: std::time::Instant) -> i64 {
+    let passed = began.elapsed().as_millis() as i64;
+    (crate::now().0 as i64).saturating_sub(passed)
 }
 
 /// How far a request has come, also for whoever drops the wait for its answer.
@@ -142,5 +187,40 @@ pub(crate) async fn send<C: Connect + Clone + Send + Sync + 'static>(
             reached: progress.reached(),
             error,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hyper_util::{client::legacy::connect::HttpConnector, rt::TokioExecutor};
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn kept_connections_are_forgotten_only_after_the_computer_slept() {
+        let built = Arc::new(AtomicUsize::new(0));
+        let count = built.clone();
+        let awake = Awake::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            Client::builder(TokioExecutor::new()).build(HttpConnector::new())
+        });
+        let ahead = awake.kept.lock().unwrap().1;
+        for (later, clients) in [
+            (0, 1),
+            (SLEPT_MS as i64 - 1, 1),
+            (3_600_000, 2),
+            (3_600_000, 2),
+            // Somebody set the clock back.
+            (0, 3),
+        ] {
+            awake.client_at(ahead + later);
+            assert_eq!(built.load(Ordering::SeqCst), clients, "{later}");
+        }
+        awake.client();
+        assert_eq!(
+            built.load(Ordering::SeqCst),
+            3,
+            "no time passed by either clock"
+        );
     }
 }

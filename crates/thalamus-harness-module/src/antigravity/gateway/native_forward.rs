@@ -32,8 +32,9 @@ use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 use super::native::{self, Conversation, Step};
-use super::upload::{self, Patience, Upload};
+use super::upload::{self, Patience};
 use super::{Account, Body, BoxError, ForkCall, Forward, ForwardCall, Refusal};
+use crate::upload::Awake;
 
 mod fork;
 
@@ -90,7 +91,7 @@ type ModelLists = HashMap<String, (Instant, HashMap<String, String>)>;
 pub struct NativeForward<C = crate::upstream_tls::Connector> {
     tokens: std::sync::Arc<dyn TokenVault>,
     hosts: Vec<Uri>,
-    client: Client<C, Upload>,
+    client: Awake<C>,
     patience: Patience,
     models: Mutex<ModelLists>,
     /// Per session: the step its last request took.
@@ -132,10 +133,12 @@ impl NativeForward<HttpConnector> {
 
 impl<C: Connect + Clone + Send + Sync + 'static> NativeForward<C> {
     fn with(tokens: std::sync::Arc<dyn TokenVault>, hosts: Vec<Uri>, connector: C) -> Self {
-        let client = Client::builder(TokioExecutor::new())
-            .retry_canceled_requests(false)
-            .http1_title_case_headers(true)
-            .build(connector);
+        let client = Awake::new(move || {
+            Client::builder(TokioExecutor::new())
+                .retry_canceled_requests(false)
+                .http1_title_case_headers(true)
+                .build(connector.clone())
+        });
         Self {
             tokens,
             hosts,
@@ -205,7 +208,7 @@ impl<C: Connect + Clone + Send + Sync + 'static> NativeForward<C> {
             if let Some(catalog) = catalog {
                 catalog.clear().await?;
             }
-            match upload::send(&self.client, request, body.clone(), &self.patience).await {
+            match upload::send(&self.client.client(), request, body.clone(), &self.patience).await {
                 Err(refusal) if upload::is_about_this_host(&refusal) => unreached = refusal,
                 answer => return answer,
             }
