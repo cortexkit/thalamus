@@ -664,18 +664,11 @@ impl InstallJob {
         if self.occupied(&layout)? {
             return Ok(());
         }
-        let Some(record) = state.versions.remove(version) else {
+        let Some(record) = state.forget(version) else {
             return Ok(());
         };
         if let Some(name) = &record.staging_name {
             layout.delete_owned_tree(name, record.directory)?;
-        }
-        if state.selected.as_ref() == Some(version) {
-            // A state without a selection can't name a rollback either.
-            state.selected = None;
-            state.rollback = None;
-        } else if state.rollback.as_ref() == Some(version) {
-            state.rollback = None;
         }
         layout.write(&state)
     }

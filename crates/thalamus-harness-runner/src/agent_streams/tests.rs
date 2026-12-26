@@ -352,6 +352,7 @@ async fn restore_prefers_the_new_backup_only_after_the_first_fill() {
         heads: rig.heads.clone(),
         journals: None,
         opencode2: None,
+        residence: Default::default(),
     }
     .with_move_cursors(rig.store.clone())
     .unwrap();
@@ -1529,6 +1530,7 @@ async fn restore_rebuilds_a_missing_file_and_leaves_present_data_alone() {
         heads: Arc::new(Known(rig.heads.0.lock().unwrap().clone())),
         journals: None,
         opencode2: None,
+        residence: Default::default(),
     };
     let plan = restorer
         .run(RestoreRequest {
@@ -2309,6 +2311,56 @@ async fn a_steady_records_pass_only_reads_digests_for_rows_under_review() {
     assert_eq!(index.byte_total_scans.load(Ordering::Relaxed), 0);
 }
 
+/// A first fill compares the rows it sent once, not on each of its passes. It does so before
+/// the stream is covered, also when that happens early because the window is full.
+#[tokio::test]
+async fn a_first_fill_compares_the_rows_it_sent_once_before_it_is_covered() {
+    use std::sync::atomic::Ordering;
+
+    const ROWS: i64 = 256;
+    let session = "record-fill-work";
+    let whole = Pacing::default().first_fill_window;
+    for first_fill_window in [whole, 64 * 1024] {
+        let (rig, db) = record_rig_with(StandInDoor::new(), session);
+        let rest = "x".repeat(1000);
+        let message = |text: &str| format!(r#"{{"time":{{"created":1}},"text":"{text}{rest}"}}"#);
+        for seq in 1..=ROWS {
+            db.put(&format!("msg_{seq}"), "user", seq, seq, &message("first"));
+        }
+        let paced = Pacing {
+            pass_budget: 16 * 1024,
+            first_fill_window,
+            ..pacing()
+        };
+        let mut driver = rig.driver(paced, false);
+        driver.round().await;
+        driver.round().await;
+        let begun = rig.stored(session);
+        assert!(begun.end > 0 && !begun.covered);
+        db.put("msg_1", "user", 1, 1000, &message("edited"));
+        db.0.execute("DELETE FROM session_message WHERE id = 'msg_2'", [])
+            .unwrap();
+        let mut edit_held = false;
+        let mut rounds = 0;
+        while !rig.stored(session).covered {
+            assert!(rounds < 64, "the fill was never covered");
+            // The round that ends the cover sends more, so look at the stream before it.
+            edit_held = rig.replay(session).records[0] == db.expected()[0];
+            driver.round().await;
+            rounds += 1;
+        }
+        assert!(edit_held, "the stream was covered without the edit");
+        if first_fill_window == whole {
+            assert!(rig.replay(session).records == db.expected());
+            let reads = driver.cursors().digest_rows_read.load(Ordering::Relaxed);
+            assert!(
+                reads <= 2 * ROWS as usize,
+                "filling {ROWS} rows compared {reads} of them"
+            );
+        }
+    }
+}
+
 /// An OpenCode 2 server that takes imports into the rig's database.
 struct Server {
     database: std::path::PathBuf,
@@ -2399,6 +2451,7 @@ fn server(rig: &Rig, version: &str) -> (Arc<Server>, Restorer) {
         heads: server.clone(),
         journals: None,
         opencode2: Some(server.clone()),
+        residence: Default::default(),
     }
     .with_move_cursors(rig.store.clone())
     .unwrap();
@@ -2441,6 +2494,119 @@ async fn half_an_import_is_taken_back_and_made_whole() {
     assert!(server.ids().is_empty(), "half a chat was left");
     restorer.bring_back(&streams).await.unwrap();
     assert_eq!(server.ids(), whole);
+}
+
+/// [`Server`], whose answer to the first import is lost.
+struct Unheard(Arc<Server>, std::sync::atomic::AtomicBool);
+
+#[async_trait::async_trait]
+impl restore::ImportHost for Unheard {
+    async fn holds(&self, server: &str, native: &str) -> Result<bool, String> {
+        self.0.holds(server, native).await
+    }
+    async fn version(&self, server: &str) -> Result<String, String> {
+        self.0.version(server).await
+    }
+    async fn import(&self, server: &str, body: Vec<u8>) -> Result<Value, String> {
+        let answer = self.0.import(server, body).await;
+        match self.1.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            true => Err("the server stopped".into()),
+            false => answer,
+        }
+    }
+    async fn start(&self, server: &str) -> Result<(), String> {
+        self.0.start(server).await
+    }
+    async fn remove(&self, server: &str, native: &str) -> Result<(), String> {
+        self.0.remove(server, native).await
+    }
+}
+
+/// The operator restores a chat whose data were lost while the store stayed whole. The import
+/// stops half way. Nobody can go on in the half chat, and the next restore must not take it for
+/// the whole one.
+#[tokio::test]
+async fn an_operators_import_that_stopped_half_way_is_made_whole_by_the_next() {
+    use crate::runner::host::OPENCODE2;
+    use crate::runner::{stand_in, store::harness_content::ContentLocator};
+    use crate::test_assembly::StoreAssembly as _;
+    let f = stand_in::fixture_for(OPENCODE2);
+    let owner = stand_in::owner();
+    let first = json!({"prompt":"hello", "send_id":"first"});
+    f.call(&owner, "session.send", first).await.unwrap();
+    let key = owner.session_ref().unwrap();
+    f.handover_finished(&key).await;
+
+    let (rig, db) = record_rig_with(StandInDoor::uploading(), &key);
+    for seq in 1..=3 {
+        db.put(&format!("msg_{seq}"), "user", seq, seq, TEXT);
+    }
+    let naming = ContainerNaming::SessionRef;
+    let mut driver = rig.driver_with_naming(rig.door.clone(), pacing(), false, naming);
+    driver.settle().await;
+    drop(driver);
+
+    // The runner's record names another server, whose database is empty.
+    let folder = f._dir.path().join("server").display().to_string();
+    let database = sources::opencode2_database(&folder);
+    std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let empty = rusqlite::Connection::open(&database).unwrap();
+    empty.execute_batch(OPENCODE2_SCHEMA).unwrap();
+    let mut record = f.runner.session(&key).unwrap().unwrap();
+    record.content = Some(ContentLocator::Opencode2 {
+        session: "ses_1".into(),
+        server: folder,
+    });
+    record.project_root = f._dir.path().display().to_string();
+    record.launch.project_root = record.project_root.clone();
+    crate::runner::store::Store::open(f.store.clone())
+        .unwrap()
+        .write(&key, |tx| tx.put_session(&record, 1))
+        .unwrap();
+
+    let server = Arc::new(Server {
+        database,
+        version: Mutex::new("test-1".into()),
+        loses: 1.into(),
+        // The marks that count here are the store's.
+        importing: true.into(),
+        heads: rig.heads.clone(),
+    });
+    let host = Arc::new(Unheard(server.clone(), true.into()));
+    // The store of the rig holds the streams' cursors, and the runner's the chat's records.
+    let restorer = Restorer::new(rig.store.clone(), rig.door.clone(), &f.runner, Some(host))
+        .unwrap()
+        .with_move_cursors(rig.store.clone())
+        .unwrap();
+    let restore = async || {
+        let request = RestoreRequest {
+            dry_run: false,
+            sessions: Some(vec![key.clone()]),
+        };
+        restorer.run(request).await.unwrap()["sessions"][0].clone()
+    };
+    let importing = || bring_back::importing(&f.store, &key).unwrap();
+
+    let stopped = restore().await;
+    assert_eq!(
+        stopped["refused"]["code"], "opencode2_import_refused",
+        "{stopped}"
+    );
+    assert_eq!(server.ids(), ["msg_1", "msg_2"]);
+    assert!(importing());
+    // A start would finish the import by itself.
+    assert!(bring_back::waiting(&f.store).unwrap().contains_key(&key));
+    let next = json!({"prompt":"go on", "send_id":"next"});
+    let refused = f.call(&owner, "session.send", next).await.unwrap_err();
+    assert_eq!(refused.code, "session_restoring");
+
+    let whole = restore().await;
+    assert_eq!(whole["action"], "rebuilt", "{whole}");
+    assert_eq!(server.ids(), ["msg_1", "msg_2", "msg_3"]);
+    assert!(!importing());
+    assert!(bring_back::waiting(&f.store).unwrap().is_empty());
+    assert!(!f.runner.is_returning(&key));
+    assert_eq!(restore().await["action"], "present");
 }
 
 struct Versioned(Arc<FixedHosts>, Mutex<&'static str>);

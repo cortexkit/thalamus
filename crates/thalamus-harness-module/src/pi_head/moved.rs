@@ -1,30 +1,114 @@
-//! What a chat that moves to Pi needs from the Pi host before a Pi runs for it: the limits of
-//! the model it goes on with, and the certainty that nobody writes its journal any more.
+//! What a chat needs from the Pi host while no Pi runs for it. A chat that moves to Pi needs the
+//! limits of the model it goes on with, and the certainty that nobody writes its journal any
+//! more. One whose Pi has stopped needs to know which models it can change to.
 
 use super::PiHeadHost;
 use crate::{
     management::OpenModel,
+    pi_hosted::rpc::{ModelRoster, PiRpc},
     runner::{host::ModelsUnknown, pi_model},
 };
 use serde_json::{json, Value};
-use std::sync::Mutex;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+};
+use tokio::sync::watch;
 
-/// The models Pi last listed for this deployment, with their limits. `None` until the catalog
-/// was read once.
+/// Models by Pi's own provider name and model id.
+pub(crate) type ModelNames = BTreeSet<(String, String)>;
+
 #[derive(Default)]
-pub(super) struct Catalog(Mutex<Option<Vec<Value>>>);
+pub(super) struct Catalog {
+    /// The models Pi last listed for this deployment, with their limits and wire APIs. `None`
+    /// until the catalog was read once.
+    rows: Mutex<Option<Vec<Value>>>,
+    /// Every model that a running Pi offered after it learned others.
+    learned: watch::Sender<ModelNames>,
+}
+
+fn names(rows: &[Value]) -> impl Iterator<Item = (String, String)> + '_ {
+    rows.iter().filter_map(|row| {
+        let name = |field: &str| row[field].as_str().map(str::to_owned);
+        name("provider").zip(name("id"))
+    })
+}
+
+/// Read the models of the Pi behind `rpc` and keep them for chats in `folder`. Answers their
+/// names, `None` when they couldn't be read or changed meanwhile.
+pub(super) async fn read_models(
+    models: &Mutex<BTreeMap<String, ModelRoster>>,
+    rpc: &PiRpc,
+    session: &str,
+    folder: String,
+) -> Option<ModelNames> {
+    match rpc.model_roster().await {
+        Ok(listed) => {
+            let mut models = models.lock().unwrap();
+            let found = listed.while_current(|rows| names(rows).collect())?;
+            models.insert(folder, listed);
+            Some(found)
+        }
+        Err(error) => {
+            tracing::warn!(target: "pi_head", %session, %error, "the attached Pi head's models could not be read");
+            None
+        }
+    }
+}
 
 impl PiHeadHost {
-    /// Keep the limits of the models in Pi's own list `rows`.
+    /// Keep what a chat without a Pi needs of the models in Pi's own list `rows`.
     pub(crate) fn note_catalog(&self, rows: &[Value]) {
-        let limits = rows
+        let kept = rows
             .iter()
             .map(|row| {
-                json!({"provider": row["provider"], "id": row["id"],
+                json!({"provider": row["provider"], "id": row["id"], "api": row["api"],
                     "contextWindow": row["contextWindow"], "maxTokens": row["maxTokens"]})
             })
             .collect();
-        *self.catalog.0.lock().unwrap() = Some(limits);
+        *self.catalog.rows.lock().unwrap() = Some(kept);
+    }
+
+    /// Read the models of a Pi again each time it learned others, so that the chats in its
+    /// folder and the catalog's reader know them too.
+    pub(super) fn follow_models(self: &Arc<Self>, rpc: &Arc<PiRpc>, session: &str, folder: &str) {
+        let (host, pipe) = (Arc::downgrade(self), Arc::downgrade(rpc));
+        let (session, folder) = (session.to_owned(), folder.to_owned());
+        rpc.on_learned(Arc::new(move || {
+            let (Some(host), Some(pipe)) = (host.upgrade(), pipe.upgrade()) else {
+                return;
+            };
+            let (session, folder) = (session.clone(), folder.clone());
+            tokio::spawn(async move {
+                if let Some(found) = read_models(&host.models, &pipe, &session, folder).await {
+                    host.catalog.learned.send_if_modified(|learned| {
+                        let before = learned.len();
+                        learned.extend(found);
+                        learned.len() != before
+                    });
+                }
+            });
+        }));
+    }
+
+    /// Every model that a running Pi offered after it learned others.
+    pub(crate) fn learned_models(&self) -> watch::Receiver<ModelNames> {
+        self.catalog.learned.subscribe()
+    }
+
+    /// Whether the kept list has all of `wanted`.
+    pub(crate) fn catalog_has<'a>(
+        &self,
+        mut wanted: impl Iterator<Item = &'a (String, String)>,
+    ) -> bool {
+        let listed = self.catalog.rows.lock().unwrap();
+        let listed: ModelNames = listed.as_deref().map(names).into_iter().flatten().collect();
+        wanted.all(|model| listed.contains(model))
+    }
+
+    /// The route of `model` by the kept list. `None` says only that the list doesn't have it.
+    pub(super) fn catalog_route(&self, model: &OpenModel) -> Option<String> {
+        super::pi_model_route(self.catalog.rows.lock().unwrap().as_deref()?, model)
     }
 
     /// The context window and output limit of `model`, `None` when Pi lists no such model or
@@ -33,7 +117,7 @@ impl PiHeadHost {
         &self,
         model: &OpenModel,
     ) -> Result<Option<(u64, u64)>, ModelsUnknown> {
-        let catalog = self.catalog.0.lock().unwrap();
+        let catalog = self.catalog.rows.lock().unwrap();
         let rows = catalog.as_ref().ok_or(ModelsUnknown::Unavailable)?;
         Ok(
             pi_model::available(rows, &model.provider, &model.id).and_then(|row| {

@@ -153,7 +153,7 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 pub fn session_file(folder: &Path, project: &Path, session: uuid::Uuid) -> PathBuf {
     let project = project.to_string_lossy();
     #[cfg(windows)]
-    let project = windows_project_for_journal(&project);
+    let project = ordinary_windows_path(&project);
     config_dir(folder)
         .join("projects")
         .join(project_slug(&project))
@@ -161,19 +161,19 @@ pub fn session_file(folder: &Path, project: &Path, session: uuid::Uuid) -> PathB
 }
 
 #[cfg(any(test, windows))]
-fn windows_project_for_journal(project: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn ordinary_windows_path(path: &str) -> std::borrow::Cow<'_, str> {
     // Rust canonicalizes Windows paths to the verbatim spelling. Claude Code
     // names its journal from the ordinary drive or UNC spelling of the working directory.
-    if let Some(unc) = project.strip_prefix(r"\\?\UNC\") {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
         return format!(r"\\{unc}").into();
     }
-    let ordinary = project.strip_prefix(r"\\?\").filter(|path| {
+    let ordinary = path.strip_prefix(r"\\?\").filter(|path| {
         matches!(
             path.as_bytes(),
             [b'A'..=b'Z' | b'a'..=b'z', b':', b'\\', ..]
         )
     });
-    ordinary.unwrap_or(project).into()
+    ordinary.unwrap_or(path).into()
 }
 
 fn project_slug(project: &str) -> String {
@@ -328,7 +328,17 @@ pub fn environment(folder: &Path) -> BTreeMap<String, String> {
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_owned(),
             "1".to_owned(),
         ),
+        // A company's policy for Claude Code counts before this environment. With this
+        // switch Claude Code takes no provider, address or key from it, so a policy that
+        // the module's own check doesn't find can't send a chat elsewhere.
+        (
+            "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST".to_owned(),
+            "1".to_owned(),
+        ),
     ]);
+    // A policy may also name a proxy for the company's network. The module's gateway and MCP
+    // server are on this computer, and the gateway uses the proxy itself where one is needed.
+    env.extend(["NO_PROXY", "no_proxy"].map(|name| (name.to_owned(), "127.0.0.1".to_owned())));
     #[cfg(unix)]
     env.extend([
         ("PATH".to_owned(), "/usr/local/bin:/usr/bin:/bin".to_owned()),
@@ -873,6 +883,14 @@ pub(crate) mod tests {
                 "{name}"
             );
         }
+        // What keeps a company's policy from sending the session's requests elsewhere.
+        for (name, value) in [
+            ("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1"),
+            ("NO_PROXY", "127.0.0.1"),
+            ("no_proxy", "127.0.0.1"),
+        ] {
+            assert_eq!(env[name], value, "{name}");
+        }
         #[cfg(unix)]
         assert!(Path::new(&env["XDG_CONFIG_HOME"]).starts_with("/data/claude-code/sessions/s/home"));
         assert_eq!(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:4100");
@@ -1205,12 +1223,12 @@ pub(crate) mod tests {
             (r"C:\Work Folder\repo", "C--Work-Folder-repo"),
             (r"\\?\UNC\host\share\repo", "--host-share-repo"),
         ] {
-            assert_eq!(project_slug(&windows_project_for_journal(project)), slug);
+            assert_eq!(project_slug(&ordinary_windows_path(project)), slug);
         }
         let project = format!(r"C:\{}repo", "deep\\".repeat(45));
         let verbatim = format!(r"\\?\{project}");
         assert_eq!(
-            project_slug(&windows_project_for_journal(&verbatim)),
+            project_slug(&ordinary_windows_path(&verbatim)),
             project_slug(&project),
             "the prefix is removed before truncating and hashing long project names"
         );

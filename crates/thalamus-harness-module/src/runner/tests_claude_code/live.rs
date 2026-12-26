@@ -75,7 +75,7 @@ pub(super) async fn follow(rig: &Rig, subscription: &mut Subscription, seen: &mu
 }
 
 /// Follow `subscription` until `done` holds for what it has sent.
-async fn until(
+pub(super) async fn until(
     rig: &Rig,
     subscription: &mut Subscription,
     seen: &mut Vec<Value>,

@@ -374,6 +374,28 @@ async fn a_provider_that_never_answers_leaves_the_others_answered() {
     );
 }
 
+/// A turn that hasn't ended within the budget: no provider is asked, and nothing is kept, so
+/// the same request asks them once the turn has ended.
+#[tokio::test]
+async fn a_stop_whose_turn_doesnt_end_in_time_can_be_repeated() {
+    let stopping = Stopping::started("cc-stop-all-late").await;
+    let request = json!({"request_id": "cc-stop-late"});
+    let refused = stopping.stop_all(&stopping.app, request.clone()).await;
+    assert_eq!(refused.unwrap_err().code, errors::TRANSIENT);
+    assert!(stopping.stop_requests().is_empty());
+    *stopping.reporting.ended.lock().unwrap() = Some(host::TurnEnding::Interrupted);
+    stopping.reporting.busy.store(false, Ordering::SeqCst);
+    let reply = stopping.stop_all(&stopping.app, request).await.unwrap();
+    assert_eq!(
+        reply["providers"],
+        json!([answered("aft"), answered("prefrontal-core")])
+    );
+    assert_eq!(
+        stopping.state(&stopping.owner, &stopping.run).await,
+        "cancelled"
+    );
+}
+
 /// Kit case `stop_all_interrupt_grant_required`: a sender the plan names without the
 /// `interrupt` grant, and a module it doesn't name, are refused `scope_owner_mismatch`
 /// before anything is written: the turn runs on, the host is never asked to stop it, and

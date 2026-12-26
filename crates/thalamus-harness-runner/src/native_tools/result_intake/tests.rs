@@ -149,6 +149,7 @@ fn policy(cut: bool, format: Format) -> Policy {
         failed: None,
         succeeded: None,
         reserve: 0,
+        saving: None,
     }
 }
 
@@ -244,7 +245,11 @@ fn legacy_host_success_cuts_a_string_above_the_inclusive_byte_limit() {
     assert_eq!(completed(intake.outcome), json!(within));
 
     let body = json!(format!("{within}!"));
-    let off = Policy { cut: false, ..host }.payload(body.clone());
+    let off = Policy {
+        cut: false,
+        ..host.clone()
+    }
+    .payload(body.clone());
     assert_eq!(off.cut, None);
     assert_eq!(completed(off.outcome), body);
 
@@ -458,13 +463,13 @@ fn tool_result_controls_are_not_cut_and_only_provider_errors_are_refusals() {
     let on = policy(true, Format::Legacy);
     let body = json!({"code":"a_data_field","message":"data",
         "content":[{"type":"text","text":"x".repeat(51_201)}]});
-    let data = TerminalReply::payload(body).without_hooks(on);
+    let data = TerminalReply::payload(body).without_hooks(on.clone());
     assert!(data.cut.is_some());
     assert!(matches!(data.outcome, Outcome::Completed { .. }));
     let status = TerminalReply::status(Outcome::Completed {
         result: json!("x".repeat(65_537)),
     });
-    assert_eq!(status.without_hooks(on).cut, None);
+    assert_eq!(status.without_hooks(on.clone()).cut, None);
     let refusal = Outcome::ProviderError {
         code: "own_code".into(),
         message: "x".repeat(51_201),
@@ -511,7 +516,7 @@ async fn withdrawal_tool_result_cuts_only_a_retained_payload() {
             "result":{"code":"data","content":[{"type":"text","text":"x".repeat(51_201)}]}
         }})),
         None,
-        on,
+        on.clone(),
         &hooks,
     )
     .await;
@@ -547,6 +552,7 @@ fn claude_code(format: Format) -> Policy {
         failed: Some(claude_code_failed_results()),
         succeeded: None,
         reserve: 0,
+        saving: None,
     }
 }
 
@@ -722,6 +728,7 @@ fn a_refusal_no_cut_fits_is_replaced_and_keeps_its_code() {
         }),
         succeeded: None,
         reserve: 0,
+        saving: None,
     };
     // The detail alone leaves no room for any message, even the note by itself.
     let message = "\u{1}".repeat(3_000);
@@ -851,8 +858,9 @@ fn a_call_on_another_computer_leaves_room_for_the_line_naming_it() {
         failed: Some(claude_code_failed_results()),
         succeeded: None,
         reserve: 0,
+        saving: None,
     };
-    let policy = Policy::with(Format::Legacy, settings.for_route(Some(&route)));
+    let policy = Policy::with(Format::Legacy, settings.clone().for_route(Some(&route)));
     for size in [10_900, 11_010, 11_024, 20_000] {
         let intake = policy.payload(json!({"isError":true,"output":"a".repeat(size)}));
         let mut shown = intake.recorded();
@@ -913,6 +921,7 @@ fn a_host_limit_is_known_only_for_text() {
         failed: Some(claude_code_failed_results()),
         succeeded: None,
         reserve: 0,
+        saving: None,
     };
     let failed = |content: Value| {
         settings.host_passes(
@@ -929,3 +938,5 @@ fn a_host_limit_is_known_only_for_text() {
         settings.host_passes(&json!({"outcome":"completed","result":{"content":[text(20_000)]}}))
     );
 }
+
+mod saved;

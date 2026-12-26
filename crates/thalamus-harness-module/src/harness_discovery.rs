@@ -50,6 +50,14 @@ pub enum SearchPlatform {
     Windows,
 }
 
+/// Where Homebrew and Node's own installer put programs for every user of a Mac or a Linux
+/// computer: Homebrew on Macs with Apple's processors, on other Macs, and on Linux.
+pub const SHARED_DIRS: [&str; 3] = [
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/home/linuxbrew/.linuxbrew/bin",
+];
+
 /// Native paths supplied by the caller. Split PATH with the platform's path-list rules.
 pub struct SearchPaths<'a> {
     pub platform: SearchPlatform,
@@ -63,6 +71,8 @@ pub struct SearchPaths<'a> {
     pub program_files: Option<&'a Path>,
     /// XDG_DATA_HOME, when it is set.
     pub data_home: Option<&'a Path>,
+    /// The folders for everybody's programs on this computer ([`SHARED_DIRS`]).
+    pub shared_dirs: &'a [PathBuf],
     /// The folders of the PATH that the person has in their terminal, once their shell was
     /// asked. They come last, so that asking changes nothing that is found without them.
     pub login_dirs: &'a [PathBuf],
@@ -109,10 +119,7 @@ impl SearchPaths<'_> {
                     .into_iter()
                     .collect()
             } else {
-                vec![
-                    PathBuf::from("/opt/homebrew/bin"),
-                    PathBuf::from("/usr/local/bin"),
-                ]
+                self.shared_dirs.to_vec()
             };
             home_bin.into_iter().chain(fallback).collect()
         };
@@ -151,21 +158,23 @@ impl SearchPaths<'_> {
                     .fold(base.to_owned(), |at, part| at.join(part))
             })
         };
-        let on_unix = |folder: &str| (!windows).then(|| PathBuf::from(folder));
-        [
+        let of_the_person = [
             below(self.home, ".local/bin"),
             // Where Pi's own installer puts it.
             below(self.home, ".pi/agent/bin"),
             below(self.home, ".bun/bin"),
-            on_unix("/opt/homebrew/bin"),
-            on_unix("/usr/local/bin"),
+        ];
+        let shared = self.shared_dirs.iter().filter(|_| !windows);
+        let of_package_managers = [
             below(self.home, ".npm-global/bin").filter(|_| !windows),
             volta(self.home, find::PACKAGE).filter(|_| !windows),
             below(self.app_data, "npm").filter(|_| windows),
-        ]
-        .into_iter()
-        .flatten()
-        .collect()
+        ];
+        let person = of_the_person.into_iter().flatten();
+        person
+            .chain(shared.cloned())
+            .chain(of_package_managers.into_iter().flatten())
+            .collect()
     }
 
     /// Where OpenCode's ways to install it put its entry. A background service gets a short
@@ -193,17 +202,7 @@ impl SearchPaths<'_> {
         // The usual prefix for a global npm folder that needs no administrator.
         in_home(&[".npm-global", "bin"]);
         folders.extend(volta(home, "@opencode/cli"));
-        folders.extend(
-            [
-                // Homebrew on Apple computers with their own processors.
-                "/opt/homebrew/bin",
-                // Homebrew on other Apple computers, and npm with Node's own installer.
-                "/usr/local/bin",
-                // Homebrew on Linux.
-                "/home/linuxbrew/.linuxbrew/bin",
-            ]
-            .map(PathBuf::from),
-        );
+        folders.extend(self.shared_dirs.iter().cloned());
         folders
     }
 
@@ -705,6 +704,7 @@ mod tests {
                 app_data: None,
                 program_files: None,
                 data_home: None,
+                shared_dirs: &[],
                 login_dirs: &[],
             },
             data_root: root,
@@ -733,6 +733,7 @@ mod tests {
 
     #[test]
     fn discovery_paths_follow_the_platform_search_order() {
+        let shared_dirs = SHARED_DIRS.map(PathBuf::from);
         let temp = tempfile::tempdir().unwrap();
         let path_dirs = [
             temp.path().join("z"),
@@ -758,6 +759,7 @@ mod tests {
                 app_data: None,
                 program_files: None,
                 data_home: None,
+                shared_dirs: &shared_dirs,
                 login_dirs: &[],
             };
             for (harness, key, unix_names, win_names) in [
@@ -781,10 +783,7 @@ mod tests {
                 ];
                 let names = match platform {
                     SearchPlatform::Unix => {
-                        dirs.extend([
-                            PathBuf::from("/opt/homebrew/bin"),
-                            PathBuf::from("/usr/local/bin"),
-                        ]);
+                        dirs.extend(shared_dirs.clone());
                         unix_names
                     }
                     SearchPlatform::Windows => {
@@ -807,6 +806,7 @@ mod tests {
 
     #[test]
     fn pi_is_looked_for_in_path_and_then_where_package_managers_put_it() {
+        let shared_dirs = SHARED_DIRS.map(PathBuf::from);
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");
         let app_data = temp.path().join("roaming");
@@ -822,6 +822,7 @@ mod tests {
                 app_data: Some(&app_data),
                 program_files: None,
                 data_home: None,
+                shared_dirs: &shared_dirs,
                 login_dirs: &login_dirs,
             }
             .candidates(DiscoverableHarness::Pi)
@@ -835,8 +836,9 @@ mod tests {
                 path_dirs[1].join("pi"),
                 home.join(".local/bin/pi"),
                 home.join(".pi/agent/bin/pi"),
-                "/opt/homebrew/bin/pi".into(),
-                "/usr/local/bin/pi".into(),
+                shared_dirs[0].join("pi"),
+                shared_dirs[1].join("pi"),
+                shared_dirs[2].join("pi"),
                 home.join(".npm-global/bin/pi"),
                 home.join(".volta/tools/image/packages/@earendil-works/pi-coding-agent/bin/pi"),
                 login_dirs[0].join("pi"),
@@ -859,6 +861,7 @@ mod tests {
 
     #[test]
     fn opencode_is_looked_for_where_its_installers_put_it() {
+        let shared_dirs = SHARED_DIRS.map(PathBuf::from);
         let temp = tempfile::tempdir().unwrap();
         let path_dirs = [temp.path().join("path"), "relative".into()];
         let home = temp.path().join("home");
@@ -872,6 +875,7 @@ mod tests {
             app_data: Some(&app_data),
             program_files: None,
             data_home: None,
+            shared_dirs: &shared_dirs,
             login_dirs: &login_dirs,
         };
         for (platform, folders, names) in [
@@ -884,9 +888,9 @@ mod tests {
                     home.join(".bun/bin"),
                     home.join(".npm-global/bin"),
                     home.join(".volta/tools/image/packages/@opencode/cli/bin"),
-                    "/opt/homebrew/bin".into(),
-                    "/usr/local/bin".into(),
-                    "/home/linuxbrew/.linuxbrew/bin".into(),
+                    shared_dirs[0].clone(),
+                    shared_dirs[1].clone(),
+                    shared_dirs[2].clone(),
                     login_dirs[0].clone(),
                 ],
                 &["opencode", "opencode2"][..],
@@ -947,6 +951,7 @@ mod tests {
                     app_data: None,
                     program_files: None,
                     data_home: None,
+                    shared_dirs: &[],
                     login_dirs: &[],
                 },
                 ..request(temp.path(), &dirs)

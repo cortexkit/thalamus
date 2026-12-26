@@ -1,0 +1,29 @@
+name: A company's Antigravity
+# Not for main.
+on:
+  push:
+    branches: ['agycompany-*']
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_TERM_COLOR: never
+  RUST_MIN_STACK: '16777216'
+concurrency:
+  group: agycompany-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  tests:
+    name: Antigravity and doctor tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: cargo nextest run --locked -p thalamus-harness-module --features test-support --lib --no-fail-fast --status-level none --final-status-level fail --failure-output final -E 'test(antigravity) | test(doctor) | test(machine_checks) | test(company) | test(managed_settings) | test(claude_code::process) | test(start_hold) | test(policy)' 2>&1 | cut -c1-2500
+      - if: ${{ !cancelled() }}
+        run: cargo nextest run --locked -p thalamus-harness-module --features test-support --test cli --no-fail-fast --final-status-level fail 2>&1 | cut -c1-1500
