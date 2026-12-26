@@ -149,11 +149,11 @@ fn a_staged_file_is_owner_only_hashed_and_gone_unless_published() {
 
 #[test]
 fn an_export_name_is_unique_and_safe_on_every_file_system() {
-    let first = export_name(crate::runner::host::OPENCODE2, "ses_a/b:c");
-    let second = export_name(crate::runner::host::OPENCODE2, "ses_a/b:c");
+    let first = export_name("ses_a/b:c");
+    let second = export_name("ses_a/b:c");
     assert_ne!(first, second);
     assert!(first.starts_with("thalamus-harness-ses_a_b_c-"), "{first}");
-    assert!(export_name("pi", "0190-pi").starts_with("thalamus-harness-0190-pi-"));
+    assert!(export_name("0190-pi").starts_with("thalamus-harness-0190-pi-"));
 }
 
 #[test]

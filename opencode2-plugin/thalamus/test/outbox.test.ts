@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -67,7 +67,7 @@ async function until(what: string, done: () => boolean) {
 }
 
 test("the plugin keeps its queues in the server's state folder, and none without one", () => {
-  assert.equal(outboxDirOf({ XDG_STATE_HOME: "/data/opencode2-server/state" }), "/data/opencode2-server/state/thalamus-outbox");
+  assert.equal(outboxDirOf({ XDG_STATE_HOME: "/data/opencode2-server/state" }), join("/data/opencode2-server/state", "thalamus-outbox"));
   assert.equal(outboxDirOf({}), undefined);
   assert.equal(outboxDirOf({ XDG_STATE_HOME: "state" }), undefined);
 });
@@ -176,6 +176,39 @@ test("a non-empty queue retries after the outage bound without another model req
   const drains = module.drains().length;
   await new Promise((resolve) => setTimeout(resolve, 1_100));
   assert.equal(module.drains().length, drains, "an empty queue kept its retry timer");
+});
+
+// The module's answer to one report arrives while another one was added, and the file can't be
+// read in that moment (no file descriptor is left, say).
+test("a queue that can't be read keeps its reports", { skip: process.getuid?.() === 0 || process.platform === "win32" }, (t) => {
+  const file = join(folder(t), "reports.jsonl");
+  const entry = (step: number): QueuedReport => ({ kind: "rendered", key: { run_id: "run-1", step, attempt: 0 }, made_at_ms: step });
+  const queue = fileQueue(file);
+  queue.add(entry(1));
+  // Another part of the plugin adds the second one.
+  fileQueue(file).add(entry(2));
+  chmodSync(file, 0);
+  assert.throws(() => queue.settle([entry(1)], [{ acked: true }]), { code: "EACCES" });
+  assert.throws(() => queue.entries(), { code: "EACCES" });
+  chmodSync(file, 0o600);
+  assert.deepEqual(queue.entries(), [entry(1), entry(2)]);
+  queue.settle([entry(1)], [{ acked: true }]);
+  assert.deepEqual(fileQueue(file).entries(), [entry(2)]);
+});
+
+test("a queue that couldn't be read once is sent as soon as it can be", { skip: process.getuid?.() === 0 || process.platform === "win32" }, async (t) => {
+  const module = await holder(t);
+  const dir = folder(t), file = join(dir, "ses_1.jsonl");
+  const entry: QueuedReport = { kind: "rendered", key: { run_id: "run-1", step: 1, attempt: 0 }, made_at_ms: 1 };
+  fileQueue(file).add(entry);
+  chmodSync(file, 0);
+  const call = createClient({ url: module.url, token: TOKEN }, fetch, { ...fast, outageMs: 2_000, outboxDir: dir });
+  await call("/oc2/surface", { session_id: "ses_1" }).catch(() => {});
+  assert.deepEqual(module.drains(), []);
+  chmodSync(file, 0o600);
+  // The session is idle now: nothing else asks for the queue to be sent.
+  await until("the report", () => !existsSync(file));
+  assert.deepEqual(module.drains(), [[entry]]);
 });
 
 // A transient store refusal leaves the plugin responsible for the report.

@@ -40,6 +40,7 @@ use crate::runner::{
     host::{ToolPosition, ANTIGRAVITY},
     Refusal, Runner, SessionRecord,
 };
+use crate::upload::Reached;
 use cortexkit_role_llm_runner::usage::{RunUsage, StepUsage};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -217,17 +218,8 @@ impl ForkHost for AntigravityHost {
         _question: &str,
         record: &FlightRecord,
     ) -> Arc<Flight> {
-        Arc::new(Flight::new(
-            fork.fork_id.clone(),
-            ask_id.to_owned(),
-            record.attempt,
-            record.run_id.clone(),
-            fork.session_ref.clone(),
-            fork.child.clone(),
-            json!({"at": fork.at, "based_at_ms": fork.based_at_ms}),
-            fork.account.clone(),
-            Value::Null,
-        ))
+        let step = json!({"at": fork.at, "based_at_ms": fork.based_at_ms});
+        Arc::new(Flight::of(fork, ask_id, record, step, Value::Null))
     }
 
     /// Read the fork's base, have routing admit the chat's account, and send the question
@@ -511,15 +503,16 @@ fn payer_row(fork: &ForkRecord, run_id: &str, sent: &ForkSent) -> Row {
     )
 }
 
-/// The row, when the payer store is open and Google answered the request. A request that
-/// never reached Google is not billed.
+/// The row, when the payer store is open and Google got at least some of the request.
 fn payer_row_of(
     runner: &Runner,
     fork: &ForkRecord,
     flight: &Flight,
     sent: &ForkSent,
 ) -> Option<Row> {
-    sent.status?;
+    if sent.status.is_none() && sent.progress.reached() == Reached::Nothing {
+        return None;
+    }
     let payer = runner.payer()?;
     // Declared before its first row, should the prepare's declaration have failed.
     payer.observe_fork(fork);

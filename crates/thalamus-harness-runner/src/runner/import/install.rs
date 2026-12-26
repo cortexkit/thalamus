@@ -30,6 +30,10 @@ use std::{
 
 #[path = "install_cleanup.rs"]
 mod cleanup;
+#[path = "install_deleted.rs"]
+mod deleted;
+pub(crate) use deleted::is_gone;
+pub(in crate::runner) use deleted::GONE;
 #[path = "older_opencode2.rs"]
 mod older_opencode2;
 #[path = "install_opencode1.rs"]
@@ -67,6 +71,21 @@ impl Gate {
             admission: None,
         })
     }
+
+    fn for_request(runner: &Runner, source: &Source) -> Result<Self, Refusal> {
+        match Self::take(runner, source.harness.name(), &source.session) {
+            Ok(gate) => Ok(gate),
+            Err(busy) => {
+                let removing = runner
+                    .store
+                    .read("", |tx| {
+                        store::source_deleted(tx.tx, source.harness.name(), &source.session)
+                    })
+                    .map_err(internal)?;
+                Err(if removing { deleted::busy() } else { busy })
+            }
+        }
+    }
 }
 
 impl Drop for Gate {
@@ -80,6 +99,9 @@ pub struct Destination {
     pub harness: &'static str,
     pub route: String,
     pub reference: String,
+    native: String,
+    source: Source,
+    deletions: u64,
     imports: PathBuf,
     pub staging: PathBuf,
     list_id: String,
@@ -88,8 +110,8 @@ pub struct Destination {
 impl Destination {
     /// An install's destination. An install of a preparation publishes the snapshot
     /// sealed in that preparation's staging folder.
-    pub fn new(root: &Path, request: &Install, digest: &str) -> Self {
-        let dest = Self::at(root, &request.source, digest);
+    pub fn new(root: &Path, request: &Install, digest: &str, deletions: u64) -> Self {
+        let dest = Self::at(root, &request.source, digest, deletions);
         match &request.prepare_id {
             Some(id) => dest.staged_as(id),
             None => dest,
@@ -97,8 +119,8 @@ impl Destination {
     }
 
     /// A preparation's destination: only its staging folder is written.
-    fn preparing(root: &Path, source: &Source, id: &str) -> Self {
-        Self::at(root, source, id).staged_as(id)
+    fn preparing(root: &Path, source: &Source, id: &str, deletions: u64) -> Self {
+        Self::at(root, source, id, deletions).staged_as(id)
     }
 
     fn staged_as(mut self, id: &str) -> Self {
@@ -107,19 +129,19 @@ impl Destination {
         self
     }
 
-    fn at(root: &Path, source: &Source, digest: &str) -> Self {
-        let native = &source.session;
-        let (harness, route) = match source.harness {
-            Harness::Opencode2 => ("opencode2", native.clone()),
-            // An invalid UUID is still a source key, but cannot be installed.
-            Harness::Pi => ("pi", pi::route(native).unwrap_or_else(|| native.clone())),
-        };
+    fn at(root: &Path, source: &Source, digest: &str, deletions: u64) -> Self {
+        let native = native_at(source, deletions);
+        let harness = source.harness.name();
+        let route = route_for(source.harness, &native);
         let reference = session_ref(MODULE_ID, harness, &route);
         let imports = root.join("imports");
         Self {
             harness,
             route,
             reference,
+            native,
+            source: source.clone(),
+            deletions,
             staging: imports.join("staging").join(digest),
             imports,
             list_id: format!("imp_{digest}"),
@@ -137,6 +159,70 @@ impl Destination {
     pub fn image(&self) -> PathBuf {
         self.staging.join("image")
     }
+}
+
+fn route_for(harness: Harness, native: &str) -> String {
+    match harness {
+        Harness::Opencode2 => native.to_owned(),
+        // An invalid UUID is still a source key, but cannot be installed.
+        Harness::Pi => pi::route(native).unwrap_or_else(|| native.to_owned()),
+    }
+}
+
+fn native_at(source: &Source, deletions: u64) -> String {
+    if deletions == 0 {
+        return source.session.clone();
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"thalamus.import.destination.v1\0");
+    hash.update(source.harness.name().as_bytes());
+    hash.update([0]);
+    hash.update(deletions.to_be_bytes());
+    hash.update(source.session.as_bytes());
+    let digest = hash.finalize();
+    match source.harness {
+        // OpenCode 2.6.7 uses `ses_` followed by 12 hex and 14 base-62 characters.
+        Harness::Opencode2 => format!("ses_{:x}", digest)[..30].to_owned(),
+        Harness::Pi => uuid::Builder::from_custom_bytes(digest[..16].try_into().unwrap())
+            .into_uuid()
+            .to_string(),
+    }
+}
+
+/// Start with the recorded deletion count, then skip any unclaimed route that an older
+/// build already retired. The caller holds the source's gate throughout.
+fn deletions(runner: &Runner, source: &Source) -> Result<u64, Refusal> {
+    let harness = source.harness.name();
+    let spent = |conn: &Connection, count| {
+        let route = route_for(source.harness, &native_at(source, count));
+        store::spent_destination(conn, &session_ref(MODULE_ID, harness, &route))
+    };
+    let (count, skip) = runner
+        .store
+        .read("", |tx| {
+            let count = store::deletions(tx.tx, harness, &source.session)?;
+            Ok((count, spent(tx.tx, count)?))
+        })
+        .map_err(internal)?;
+    if !skip {
+        return Ok(count);
+    }
+    runner
+        .store
+        .write("", |tx| {
+            let prior = store::deletions(tx.tx, harness, &source.session)?;
+            let mut next = prior;
+            while spent(tx.tx, next)? {
+                next += 1;
+                sql_i64(next)?;
+            }
+            if next != prior {
+                store::remember_deletions(tx.tx, harness, &source.session, next)?;
+                prepared::invalidate(tx.tx, harness, &source.session)?;
+            }
+            Ok(next)
+        })
+        .map_err(internal)
 }
 
 pub struct Digests {
@@ -208,16 +294,32 @@ pub async fn serve_from(
     let root = runner.harness_move_root.get().ok_or_else(unavailable)?;
     root.to_str().ok_or_else(unavailable)?;
     let digest = request_digest(&request)?;
-    let dest = Destination::new(root, &request, &digest);
-    let gate = Gate::take(runner, dest.harness, &request.source.session)?;
-    if let Err(missing) = runner.check_import_program(dest.harness).await {
+    let gate = Gate::for_request(runner, &request.source)?;
+    let harness = request.source.harness.name();
+    if let Some(reply) = runner
+        .store
+        .read("", |tx| key_reply(tx.tx, &request.request_key, &digest))
+        .map_err(internal)?
+    {
+        return reply;
+    }
+    if let Err(missing) = runner.check_import_program(harness).await {
         // A repeat of a request that was answered before the program went gets its answer.
         let answered = runner
             .store
-            .read("", |tx| key_reply(tx.tx, &request.request_key, &digest))
+            .read("", |tx| {
+                if let Some(reply) = key_reply(tx.tx, &request.request_key, &digest)? {
+                    return Ok(Some(reply));
+                }
+                Ok(
+                    store::source_deleted(tx.tx, harness, &request.source.session)?
+                        .then(|| Err(deleted::busy())),
+                )
+            })
             .map_err(internal)?;
         return answered.unwrap_or(Err(missing));
     }
+    let dest = Destination::new(root, &request, &digest, deletions(runner, &request.source)?);
     let now = runner.now();
     let claim = runner
         .store
@@ -240,7 +342,7 @@ pub async fn serve_from(
             let prepared = prepared?;
             // An existing destination doesn't show that this preparation was installed:
             // the install is refused and the preparation stays unused.
-            if let Err(refusal) = preflight(runner, hosts.as_ref(), root, &dest, native).await {
+            if let Err(refusal) = preflight(runner, hosts.as_ref(), root, &dest).await {
                 return refuse_unclaimed(runner, &request, &digest, refusal);
             }
             if let Some(reply) = prepared::transfer(
@@ -268,7 +370,7 @@ pub async fn serve_from(
                     return abandon(runner, &request, &dest, &digest, refusal);
                 }
             }
-            if let Err(refusal) = preflight(runner, hosts.as_ref(), root, &dest, native).await {
+            if let Err(refusal) = preflight(runner, hosts.as_ref(), root, &dest).await {
                 return abandon(runner, &request, &dest, &digest, refusal);
             }
             let (stage, root, hosts, native, floor) = (
@@ -312,7 +414,7 @@ pub async fn serve_from(
         return give_up(runner, &request, &dest, &digest, gate, destination_exists()).await;
     }
     let prepared = Arc::new(prepared);
-    let (gate, outcome) = install_image(hosts, root, &dest, native, gate, &prepared, retry).await?;
+    let (gate, outcome) = install_image(hosts, root, &dest, gate, &prepared, retry).await?;
     if let Err(refusal) = outcome {
         // A Pi collision can be decided even after preparation. Every uncertain host
         // outcome keeps the prepared image, so retries never use newer source bytes.
@@ -404,6 +506,9 @@ pub fn claim(
     let key = &request.request_key;
     if let Some(reply) = key_reply(conn, key, digest)? {
         return Ok(Claim::Answer(reply));
+    }
+    if store::source_deleted(conn, dest.harness, &request.source.session)? {
+        return Ok(Claim::Answer(Err(deleted::busy())));
     }
     let prior = conn.query_row(
         "SELECT request_key, session_ref_new, phase, image_sha256, list_sha256, entries_sha256, ranges_sha256
@@ -563,13 +668,17 @@ fn refuse_unclaimed(runner: &Runner, request: &Install, digest: &str, refusal: R
         .map_err(internal)?
 }
 
+/// A session reference already held by a chat, a tombstone or a move cannot be installed.
 fn occupied(conn: &Connection, reference: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM harness_runner_session WHERE session_ref=?1
-                        UNION ALL SELECT 1 FROM harness_runner_pending_import WHERE session_ref=?1
-                        UNION ALL SELECT 1 FROM runner_move_receive WHERE session_ref=?1
-                        UNION ALL SELECT 1 FROM thalamus_import_installed WHERE session_ref_new=?1)",
-        [reference], |row| row.get(0),
+                            UNION ALL SELECT 1 FROM runner_retention WHERE session=?1 AND retired=1
+                            UNION ALL SELECT 1 FROM harness_runner_pending_import WHERE session_ref=?1
+                            UNION ALL SELECT 1 FROM runner_move_receive WHERE session_ref=?1
+                            UNION ALL SELECT 1 FROM runner_move_freeze WHERE session_ref=?1
+                            UNION ALL SELECT 1 FROM thalamus_import_installed WHERE session_ref_new=?1)",
+        [reference],
+        |row| row.get(0),
     )
 }
 
@@ -578,7 +687,6 @@ async fn preflight(
     hosts: &dyn MoveHosts,
     root: &Path,
     dest: &Destination,
-    native: &str,
 ) -> Result<(), Refusal> {
     if runner
         .store
@@ -593,13 +701,28 @@ async fn preflight(
                 .import_pi_path(root, &dest.reference)
                 .map_err(host_unavailable)?,
         )?,
-        _ => hosts.opencode_session(native).await?.is_some(),
+        _ => {
+            check_previous_opencode(hosts, dest).await?;
+            hosts.opencode_session(&dest.native).await?.is_some()
+        }
     };
     if exists {
         Err(destination_exists())
     } else {
         Ok(())
     }
+}
+
+async fn check_previous_opencode(hosts: &dyn MoveHosts, dest: &Destination) -> Result<(), Refusal> {
+    // The usual case is the most recent copy. Check older identities too: a restored
+    // OpenCode database can bring back rows from an earlier import.
+    for generation in (0..dest.deletions).rev() {
+        let previous = native_at(&dest.source, generation);
+        if hosts.import_destination_has_rows(&previous).await? {
+            return Err(deleted::busy());
+        }
+    }
+    Ok(())
 }
 
 pub fn mark_prepared(
@@ -691,10 +814,10 @@ fn commit(
             "INSERT INTO thalamus_import_installed
              (session_ref_new, harness, session, native_session, folder, list_id, list_path,
               entries_path, bytes, sha256, tag_floor, tag_highest, installed_at_ms)
-             VALUES (?1,?2,?3,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+              VALUES (?1,?2,?3,?13,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
             params![dest.reference, dest.harness, native, folder, dest.list_id, list_path,
                 entries_path, sql_i64(*list_bytes)?, prepared.digests.list, sql_i64(request.tag_floor)?,
-                highest.map(sql_i64).transpose()?, sql_i64(installed_at)?],
+                highest.map(sql_i64).transpose()?, sql_i64(installed_at)?, dest.native],
         )?;
         let mut insert = tx.tx.prepare(
             "INSERT INTO thalamus_import_range (session_ref_new, mid, low, high) VALUES (?1,?2,?3,?4)",
@@ -920,10 +1043,10 @@ fn seal(
         check,
         opencode_marker,
     } = match dest.harness {
-        "pi" => pi::snapshot(hosts, location, native, &image)?,
+        "pi" => pi::snapshot(hosts, location, native, &dest.native, &image)?,
         // Numbered parts are sealed from the source snapshot. Only admit shapes that
         // the destination preserves without normalizing their part contents.
-        _ => opencode2::snapshot(hosts, location, root, native, &image)?,
+        _ => opencode2::snapshot(hosts, location, root, native, &dest.native, &image)?,
     };
     let known = import_known(dest.harness, &mut rows.values).map_err(map_error)?;
     let (mut entries, ranges) =
@@ -994,7 +1117,6 @@ async fn install_image(
     hosts: Arc<dyn MoveHosts>,
     root: &Path,
     dest: &Destination,
-    native: &str,
     gate: Gate,
     prepared: &Arc<Prepared>,
     retry: bool,
@@ -1006,6 +1128,7 @@ async fn install_image(
         return publish(gate, dest, prepared, Some(path), retry).await;
     }
 
+    let native = dest.native.as_str();
     let marker = prepared.manifest.opencode_marker.as_ref();
     let existing = if retry {
         hosts.opencode_session(native).await?
@@ -1020,6 +1143,7 @@ async fn install_image(
         }
         gate
     } else {
+        check_previous_opencode(hosts.as_ref(), dest).await?;
         let (gate, body) = if retry {
             let path = dest.image();
             let hash = prepared.digests.image.clone();

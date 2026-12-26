@@ -446,8 +446,23 @@ export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
       throw error instanceof SyntaxError ? error : outageFailure(error);
     }
   }
-  // `text` is sent as it is on every attempt: a request sent again is the same bytes.
-  async function send(path: Route, text: string, ms: number, retry: Retry, session?: string): Promise<any> {
+  // Waits for `pending` (which must not reject), but no longer than until `budget`.
+  async function before(pending: Promise<unknown>, budget: number | undefined): Promise<void> {
+    if (budget === undefined) return void await pending;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(failure("deadline")), Math.max(0, budget - now()));
+    });
+    try {
+      await Promise.race([pending, late]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  // `text` is sent as it is on every attempt: a request sent again is the same bytes. With
+  // `budget` (a time on this client's clock) nothing waits past it, the queue and an outage's
+  // retries included, and no attempt starts after it: the caller has stopped waiting then.
+  async function send(path: Route, text: string, ms: number, retry: Retry, session?: string, budget?: number): Promise<any> {
     // Successful drains and other sessions' replies prove link reachability, not
     // progress on these fixed request bytes. They cannot renew this request's budget.
     let failedAt: number | undefined;
@@ -456,18 +471,23 @@ export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
     // turn for another outage bound; past that bound it still makes one attempt.
     const report = path === "/oc2/step/refused" || path === "/oc2/step/rendered";
     const deadline = () => (report ? outage!.since : failedAt!) + outageMs;
+    let tried = false;
     for (let pause = retryMs; ; pause = Math.min(pause * 2, RETRY_MAX_MS)) {
       // A session's report queue reaches the module before any other request of that
       // session after the plugin loads and after each outage, a request sent again
       // included.
-      if (session !== undefined && !drained.has(session)) await drain(session).catch(() => {});
+      if (session !== undefined && !drained.has(session)) await before(drain(session).catch(() => {}), budget);
       const since = report ? outage?.since : failedAt;
       const left = since === undefined ? Infinity : deadline() - now();
+      if (budget !== undefined && now() >= budget) throw failure("deadline");
       try {
         // During an outage an attempt waits at most what is left of it; past its deadline
-        // a request still makes one attempt, which is how the module's return is found.
-        // Either way it waits at least `attemptMinMs`.
-        return await attempt(path, text, Math.max(attemptMinMs, left > 0 ? Math.min(ms, left) : ms));
+        // a request still makes one attempt, which is how the module's return is found. A
+        // request that was sent before only looks once more, briefly.
+        // Either way it waits at least `attemptMinMs`, unless its caller stops waiting before.
+        const wait = Math.max(attemptMinMs, Math.min(ms, left > 0 ? left : tried ? RETRY_MAX_MS : ms));
+        tried = true;
+        return await attempt(path, text, budget === undefined ? wait : budget - now());
       } catch (error) {
         if (!isOutage(error)) throw error;
         failedAt ??= now();
@@ -483,7 +503,7 @@ export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
         }
         if (retry === "once") throw error;
         if (now() >= deadline()) throw outageFailure(failure("thalamus_unavailable"));
-        await sleep(Math.min(pause, Math.max(0, deadline() - now())));
+        await sleep(Math.min(pause, Math.max(0, deadline() - now()), Math.max(0, (budget ?? Infinity) - now())));
       }
     }
   }
@@ -523,6 +543,8 @@ export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
       return running;
     }
     running = (async () => {
+      // `draining` holds this promise before the queue is read, so that a failed read clears it.
+      await undefined;
       try {
         const queue = queueOf(session);
         const entries = queue.entries();
@@ -539,11 +561,19 @@ export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
     draining.set(session, running);
     return running;
   }
+  // A queue that can't be read now can hold reports.
+  function isEmpty(queue: ReportQueue) {
+    try {
+      return queue.entries().length === 0;
+    } catch {
+      return false;
+    }
+  }
   // A turn can finish without asking for another model step. Keep its durable reports
   // moving after an outage even then, and stop polling once every report is acknowledged.
   function retryDrain(session: string) {
     const retry = drainRetries.get(session);
-    if (queueOf(session).entries().length === 0) {
+    if (isEmpty(queueOf(session))) {
       if (retry?.timer) clearTimeout(retry.timer);
       drainRetries.delete(session);
       return;
@@ -571,8 +601,13 @@ export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
     else if (seen.answered) key = { run_id: seen.run, step: seen.steps, attempt: 0 };
     else key = { run_id: "", step: made, attempt: 0 };
     if (kind === "refused") {
-      key.attempt = queue.entries().filter((entry) => entry.kind === kind
-        && entry.key?.run_id === key.run_id && entry.key?.step === key.step).length;
+      try {
+        key.attempt = queue.entries().filter((entry) => entry.kind === kind
+          && entry.key?.run_id === key.run_id && entry.key?.step === key.step).length;
+      } catch {
+        // How many there are can't be read now. The time keeps this one's key its own.
+        key.attempt = made;
+      }
     }
     const { session_id: _session, ...fields } = body;
     queue.add({ ...fields, kind, key, store_epoch: seen.epoch, made_at_ms: made });
@@ -588,6 +623,9 @@ export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
     const id = typeof fields?.session_id === "string" ? fields.session_id : undefined;
     const session = outboxDir !== undefined ? id : undefined;
     const step = path === "/oc2/surface" && fields?.step === true;
+    // The provider request waits behind an account choice, so its caller's deadline bounds
+    // all of it. A report waits an outage out like most routes.
+    const budget = path === "/oc2/routing" && fields?.op === "account_for" ? now() + ms : undefined;
     // A media ask (media.ts) is a second exchange about the request the last step
     // answered: it leaves that step's run key in place, so a refusal that follows still
     // names the run whose request it refuses.
@@ -602,12 +640,12 @@ export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
       // answered last, when one was.
       const seen = id === undefined ? undefined : named.get(id);
       const sent = path === "/oc2/step/refused" && seen?.answered && fields!.run_id === undefined ? { ...fields, run_id: seen.run } : body;
-      answer = await send(path, JSON.stringify(withRequestId(sent)), ms, retryOf(path, sent));
+      answer = await send(path, JSON.stringify(withRequestId(sent)), ms, retryOf(path, sent), undefined, budget);
     } else {
       if (path === "/oc2/step/refused") return report(session, "refused", fields!);
       if (path === "/oc2/step/rendered") return report(session, "rendered", fields!);
       // Every request says the plugin keeps a report queue.
-      answer = await send(path, JSON.stringify({ ...withRequestId(body) as object, outbox: 1 }), ms, retryOf(path, body), session);
+      answer = await send(path, JSON.stringify({ ...withRequestId(body) as object, outbox: 1 }), ms, retryOf(path, body), session, budget);
     }
     if (step && !mediaAsk && id !== undefined) {
       const seen = namedOf(id);
@@ -1908,6 +1946,11 @@ export function createThalamus({
         const page = set === undefined ? { from: texts.length } : { from: texts.length, set };
         const answer = await call("/oc2/rows", { session_id: sessionID, marker, page });
         if (answer?.refused === "rows_changed") break;
+        // The session changed while the module read the rows. Reading them again is harmless.
+        if (answer?.reason === "shim_unavailable" && restart < 2) {
+          await new Promise((resolve) => setTimeout(resolve, RETRY_MS));
+          break;
+        }
         const part = answer?.row_texts;
         if (!Array.isArray(part) || !part.every((text) => typeof text === "string")) throw failure("thalamus_rows_unavailable");
         texts.push(...part);

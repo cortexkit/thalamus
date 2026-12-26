@@ -114,6 +114,7 @@ fn an_interrupted_pi_base_must_name_a_failed_attempt_of_the_same_fork() {
         policy: Default::default(),
         attempts: 1,
         answer: Some(decide_reply("ask-first", ForkReply::failed(RunUsage::new())).reply),
+        written: None,
         run_id: Some(prior_run.into()),
         flight: None,
     };
