@@ -132,6 +132,7 @@ pub fn record_host_parity_sample(name: &str, body: &Value) {
 /// Compare `samples` with the published set in the folder `published`, its README and its sums
 /// included, or write them into the folder that the environment variable `record` names.
 pub fn check_samples(published: &str, record: &str, mut samples: BTreeMap<String, String>) {
+    use sha2::{Digest, Sha256};
     use std::path::Path;
 
     for (name, text) in &samples {
