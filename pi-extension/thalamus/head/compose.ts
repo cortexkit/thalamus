@@ -14,7 +14,7 @@ import { createKeptRequests, modelRoute, registerForks } from "./forks.ts";
 import type { MediaLimits } from "./media.ts";
 import { capPayload } from "./output-cap.ts";
 import { temperaturePayload } from "./temperature.ts";
-import { copyCachePolicy, installRouting, validCachePolicy, validOutputCap, validTurnNotes } from "./routing.ts";
+import { copyCachePolicy, installRouting, registerFailureReports, validCachePolicy, validOutputCap, validTurnNotes } from "./routing.ts";
 import { clearChosenTier, fastHeaders, tierPayload } from "./service-tier.ts";
 import { createStep, loadPiHelpers, renderRestored } from "./step.ts";
 import type { Clean, PiHelpers } from "./step.ts";
@@ -398,6 +398,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
   });
   registerPreUser(pi, { session: (id) => managed.session(id), onError });
   registerWordlessMedia(pi, { session: (id) => managed.session(id) });
+  registerFailureReports(pi);
   pi.registerCommand("thalamus-resume", {
     description: "Resume an interrupted turn when instructed by Thalamus",
     async handler(args, ctx) {

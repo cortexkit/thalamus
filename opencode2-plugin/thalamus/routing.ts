@@ -21,6 +21,33 @@ import { hasTiers, rememberChosenTier } from "./service-tier.ts";
 
 export const MAX_DEADLINE_MS = 2000;
 
+// The reports on their way to the module, per session. The module hears of a failed request from
+// OpenCode, by another way, and a report about the same request can say what the failure means:
+// that the plan's limit is used up, and until when. So OpenCode's failure waits for the reports
+// that were made before it (sends.ts), but never for longer than this.
+const REPORT_WAIT_MS = 1000;
+const underWay = new Map<string, Set<Promise<unknown>>>();
+
+function onItsWay<T>(sessionId: string, report: Promise<T>): Promise<T> {
+  const reports = underWay.get(sessionId) ?? new Set();
+  underWay.set(sessionId, reports.add(report));
+  const over = () => {
+    reports.delete(report);
+    if (reports.size === 0 && underWay.get(sessionId) === reports) underWay.delete(sessionId);
+  };
+  report.then(over, over);
+  return report;
+}
+
+export async function reportsTaken(sessionId: string): Promise<void> {
+  const reports = underWay.get(sessionId);
+  if (!reports) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<void>((resolve) => { timer = setTimeout(resolve, REPORT_WAIT_MS); });
+  await Promise.race([Promise.allSettled([...reports]), late]);
+  clearTimeout(timer);
+}
+
 const ROUTING = "/oc2/routing";
 
 // What an auth plugin passes when it asks for an account: the provider and model the
@@ -246,7 +273,8 @@ export function installRouting(call: ModuleCall) {
   function send(sessionId: string, report: unknown) {
     const sequence = (sequences.get(sessionId) ?? 0) + 1;
     sequences.set(sessionId, sequence);
-    return call(ROUTING, { session_id: sessionId, op: "report", sequence, report: reportFields(report) });
+    return onItsWay(sessionId,
+      call(ROUTING, { session_id: sessionId, op: "report", sequence, report: reportFields(report) }));
   }
   function deliver(sessionId: string, touch: Touch) {
     touch.failed = false;

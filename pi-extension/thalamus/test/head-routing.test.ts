@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHeadConnector } from "../head/connect.ts";
-import { installRouting, MAX_DEADLINE_MS, validOutputCap, validTurnNotes } from "../head/routing.ts";
+import { installRouting, MAX_DEADLINE_MS, registerFailureReports, validOutputCap, validTurnNotes } from "../head/routing.ts";
+import type { ExtensionAPI } from "../host.ts";
 import { createPlanNotes } from "../head/plan-notes.ts";
 import { clearChosenTier, tierPayload } from "../head/service-tier.ts";
 import type { RoutingAccessor } from "../head/routing.ts";
@@ -535,4 +536,28 @@ test("max_output_tokens_answers_the_runs_cap_and_null_for_none_a_detached_head_o
   cap = 2048;
   current = undefined;
   assert.equal(handle.max_output_tokens(), null, "a detached head answers null");
+});
+
+// The module reads a failed reply from Pi's session file, and what the failure means from the
+// report. The report has to be there first, or a used-up plan looks like any other failure.
+test("a_failed_reply_is_stored_only_after_the_reports_made_before_it", async () => {
+  let taken!: () => void;
+  rig(() => new Promise((resolve) => { taken = () => resolve({}); }));
+  let ended!: (event: unknown, ctx: unknown) => Promise<undefined>;
+  registerFailureReports(fake<ExtensionAPI>({ on: (_event: string, handler: typeof ended) => { ended = handler; } }));
+  const ctx = { sessionManager: { getSessionId: () => "attached" } };
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const store = (stopReason: string) => {
+    const seen = { stored: false };
+    void ended({ message: { role: "assistant", stopReason } }, ctx).then(() => { seen.stored = true; });
+    return seen;
+  };
+  routing("attached")!.report({ outcome: "exhausted" });
+  const failed = store("error");
+  const whole = store("stop");
+  await settle();
+  assert.deepEqual([failed.stored, whole.stored], [false, true]);
+  taken();
+  await settle();
+  assert.equal(failed.stored, true);
 });

@@ -29,6 +29,7 @@
 // MAX_DEADLINE_MS, because an account choice sits in front of the provider request. It
 // may also pass `signal`: once that aborts, the ask answers `null` at once, and a choice
 // the module answers after the abort, or in the same moment, goes unused.
+import type { ExtensionAPI } from "../host.ts";
 import type { HeadSession } from "./bootstrap.ts";
 import type { HeadConnection } from "./connect.ts";
 import type { HeldPlanNote, PlanNotes } from "./plan-notes.ts";
@@ -82,6 +83,43 @@ export type RoutingHandle = {
 export type RoutingAccessor = (sessionId: string) => RoutingHandle | null;
 const ACCESSOR = Symbol.for("cortexkit.routing");
 const shared = globalThis as { [ACCESSOR]?: RoutingAccessor };
+
+// The reports on their way to the module, per session. The module learns of a failed request
+// from Pi, by another way, and a report about the same request can say what the failure means:
+// that the plan's limit is used up, and until when. So Pi stores a failed reply only once the
+// reports made before it have arrived (`registerFailureReports`), but never waits longer than this.
+const REPORT_WAIT_MS = 1000;
+const underWay = new Map<string, Set<Promise<unknown>>>();
+
+function onItsWay(sessionId: string, report: Promise<unknown>) {
+  const reports = underWay.get(sessionId) ?? new Set();
+  underWay.set(sessionId, reports.add(report));
+  const over = () => {
+    reports.delete(report);
+    if (reports.size === 0 && underWay.get(sessionId) === reports) underWay.delete(sessionId);
+  };
+  report.then(over, over);
+}
+
+export async function reportsTaken(sessionId: string): Promise<void> {
+  const reports = underWay.get(sessionId);
+  if (!reports) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<void>((resolve) => { timer = setTimeout(resolve, REPORT_WAIT_MS); });
+  await Promise.race([Promise.allSettled([...reports]), late]);
+  clearTimeout(timer);
+}
+
+// Pi waits for its `message_end` handlers before it stores a message or tells the module of it.
+export function registerFailureReports(pi: ExtensionAPI) {
+  pi.on("message_end", async (event, ctx) => {
+    const message = event?.message;
+    if (message?.role !== "assistant" || message.stopReason !== "error") return undefined;
+    const session = ctx?.sessionManager?.getSessionId?.();
+    if (typeof session === "string") await reportsTaken(session);
+    return undefined;
+  });
+}
 
 function deadline(options: { deadlineMs?: number } | undefined) {
   const asked = options?.deadlineMs;
@@ -292,7 +330,7 @@ export function installRouting({ session, turnNotes = () => [], planNotes = () =
           }
           const sequence = (sequences.get(connection) ?? 0) + 1;
           sequences.set(connection, sequence);
-          void connection.routing({ op: "report", sequence, report: reportFields(sent), ...named }).catch(() => {});
+          onItsWay(sessionId, connection.routing({ op: "report", sequence, report: reportFields(sent), ...named }));
         } catch {}
       },
       // Every live turn note the module placed in this session, in landing order, as
