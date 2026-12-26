@@ -178,6 +178,14 @@ async fn real_opencode2_import_keeps_the_prompts_that_a_plugin_marked() {
                 let count = if chat == LOST { count - own } else { count };
                 let sessions = listed["sessions"].as_array().unwrap();
                 let row = sessions.iter().find(|row| row["session"] == chat).unwrap();
+                // It ends with the answer that holds the summary, which OpenCode 2 has no row
+                // of, so it is listed as OpenCode 1 has it.
+                let (count, read_from) = if chat == OWN {
+                    (3, json!("opencode1"))
+                } else {
+                    (count, Value::Null)
+                };
+                assert_eq!(row["read_from"], read_from, "{chat}");
                 assert_eq!(row["message_count"], count, "{chat}");
             }
             let find = |id: &str| landed.iter().find(|row| row["id"] == id).unwrap();

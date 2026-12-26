@@ -231,6 +231,10 @@ pub struct AskRecord {
     pub attempts: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<ForkAskReply>,
+    /// The answer as the model wrote it, where `answer` left out numbers of messages that the
+    /// model had copied from its request. The fork's next request repeats this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written: Option<String>,
     /// The run identity the answer's spend is recorded under.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
@@ -283,14 +287,12 @@ pub fn unsupported() -> Refusal {
     )
 }
 
-fn held(routing_code: Option<&str>, mismatch: Option<&str>) -> Refusal {
-    let mut detail = Map::new();
-    if let Some(code) = routing_code {
-        detail.insert("routing_code".into(), json!(code));
-    }
-    if let Some(mismatch) = mismatch {
-        detail.insert("mismatch".into(), json!(mismatch));
-    }
+fn held(mismatch: Option<&str>) -> Refusal {
+    let mismatch = mismatch.map(|which| ("mismatch".to_owned(), json!(which)));
+    account_held(mismatch.into_iter().collect())
+}
+
+fn account_held(detail: Map<String, Value>) -> Refusal {
     Refusal::new(
         errors::FORK_ACCOUNT_HELD,
         "routing can't supply the head's account for the fork now",
@@ -689,8 +691,11 @@ impl Runner {
             .iter()
             .filter_map(|ask_id| {
                 let ask = asks.get(ask_id)?;
-                let answer = ask.answer.as_ref()?;
-                Some((ask.question.clone(), answer.answer.clone()))
+                let answer = ask
+                    .written
+                    .clone()
+                    .or(Some(ask.answer.as_ref()?.answer.clone()))?;
+                Some((ask.question.clone(), answer))
             })
             .collect()
     }

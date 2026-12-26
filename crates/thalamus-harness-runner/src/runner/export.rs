@@ -265,12 +265,7 @@ pub fn hex(bytes: &[u8]) -> String {
 
 /// Make the folder's entries durable: a rename is only on disk once its folder is.
 pub(super) fn sync_folder(folder: &Path) {
-    #[cfg(unix)]
-    if let Ok(folder) = std::fs::File::open(folder) {
-        let _ = folder.sync_all();
-    }
-    #[cfg(not(unix))]
-    let _ = folder;
+    let _ = thalamus_harness::files::sync_dir(folder);
 }
 
 /// What the answer and the side file name, read under the session's lock. The export is
@@ -466,7 +461,7 @@ pub fn call_row(
 
 /// The name all files share: the module, the session and a fresh id, in characters any
 /// file system takes, so two exports of one session never meet.
-fn export_name(harness: &str, session: &str) -> String {
+fn export_name(session: &str) -> String {
     let clean: String = session
         .chars()
         .take(64)
@@ -480,7 +475,7 @@ fn export_name(harness: &str, session: &str) -> String {
         .collect();
     format!(
         "{}-{clean}-{}",
-        crate::runner_module(harness),
+        crate::MODULE_ID,
         uuid::Uuid::new_v4().simple()
     )
 }
@@ -526,7 +521,7 @@ impl Runner {
 
         let folder = import_folder().map_err(unavailable)?;
         ensure_folder(&folder).map_err(unavailable)?;
-        let name = export_name(&session.harness, &session.session);
+        let name = export_name(&session.session);
         let mut staged = ExportFile::stage(&folder, &name).map_err(unavailable)?;
         staged.left_out = self
             .excluded_host_messages(&reference)

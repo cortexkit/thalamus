@@ -1,0 +1,8 @@
+{
+  "code": "invalid_params",
+  "detail": {
+    "field": "plan.model",
+    "reason": "unsupported_model"
+  },
+  "message": "the plan's model can't be selected on this host"
+}
