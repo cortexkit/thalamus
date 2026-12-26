@@ -13,6 +13,10 @@ use super::store::uploads::Place;
 /// asked again. A model list changes while a chat lives.
 const MODEL_INPUT_MS: u64 = 300_000;
 
+/// How often one `session.media_read` tries to answer while the session keeps changing
+/// during its reads of the host. After the last try the caller is told to ask again.
+const MEDIA_PASSES: usize = 3;
+
 fn input_key(session: &SessionRecord, host: &SessionHandle, model: &OpenModel) -> String {
     format!(
         "{}\n{:?}\n{}\n{}",
@@ -277,10 +281,34 @@ impl Runner {
             decode_strict(params, &["sha256", "offset", "length"])?;
         request.check(u64::MAX).map_err(Refusal::invalid)?;
         let key = binding.session_ref()?;
-        let mut _guard = Some(self.lock(&key).await);
-        self.observe_locked(&key, &mut _guard).await;
+        let mut guard = Some(self.lock(&key).await);
+        self.observe_locked(&key, &mut guard).await;
+        let mut passes = 1;
+        loop {
+            match self.media_read_pass(&key, &request, &mut guard).await {
+                // The picture's message may have been cut or replaced while the host was
+                // read without the lock. A pass writes nothing, so it can start again from
+                // the history as it is now.
+                Err(refusal)
+                    if super::io_phase::stale_refusal(&refusal) && passes < MEDIA_PASSES =>
+                {
+                    passes += 1;
+                }
+                answer => return answer,
+            }
+        }
+    }
+
+    /// One try of [`Self::media_read`] under the session's lock in `guard`, which
+    /// [`Self::harness_media`] releases while the host is read.
+    async fn media_read_pass(
+        &self,
+        key: &str,
+        request: &wire::MediaReadRequest,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<Value, Refusal> {
         let session = self
-            .readable_snapshot(&key)
+            .readable_snapshot(key)
             .map_err(|refusal| {
                 if refusal.code == errors::UNKNOWN_SESSION {
                     refused(errors::UNKNOWN_MEDIA)
@@ -294,11 +322,11 @@ impl Runner {
         // record); upload digests were accumulated as the bytes arrived. A read looks
         // the digest up, then reads one stored data URL or the upload chunks that
         // overlap the requested range, and hashes nothing.
-        let (source, mime, size) = match self.media_source(&key, &session, &request.sha256) {
+        let (source, mime, size) = match self.media_source(key, &session, &request.sha256) {
             Err(unknown) if unknown.code == errors::UNKNOWN_MEDIA => {
-                drop(_guard.take());
+                drop(guard.take());
                 return self
-                    .closed_media_read(&key, &session, &request, unknown)
+                    .closed_media_read(key, &session, request, unknown)
                     .await;
             }
             source => source?,
@@ -309,7 +337,7 @@ impl Runner {
             let start = request.offset;
             let end = start.saturating_add(request.length).min(size);
             let bytes = self
-                .media_bytes(&key, &session, &request.sha256, source, start, end)
+                .media_bytes(key, &session, &request.sha256, source, start..end, guard)
                 .await?;
             reply = reply.with_data(STANDARD.encode(bytes));
         }
@@ -383,7 +411,7 @@ impl Runner {
     ) -> Result<(String, Vec<u8>), Refusal> {
         let (source, mime, size) = self.media_source(key, session, sha256)?;
         let bytes = self
-            .media_bytes(key, session, sha256, source, 0, size)
+            .media_bytes(key, session, sha256, source, 0..size, &mut None)
             .await?;
         if cortexkit_role_llm_runner::content_digest::sha256_hex(&bytes) != sha256 {
             return Err(Refusal::transient(
@@ -393,15 +421,18 @@ impl Runner {
         Ok((mime, bytes))
     }
 
+    /// The bytes `range` of the media at `source`. `guard` holds the session's lock, or
+    /// nothing when the caller reads without it.
     async fn media_bytes(
         &self,
         key: &str,
         session: &SessionRecord,
         sha256: &str,
         source: Source,
-        start: u64,
-        end: u64,
+        range: std::ops::Range<u64>,
+        guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<Vec<u8>, Refusal> {
+        let (start, end) = (range.start, range.end);
         Ok(match source {
             Source::Stored { mid, path } => {
                 let held = self
@@ -409,21 +440,10 @@ impl Runner {
                     .snapshot(key, |tx| tx.held_entry_value(&session.lineage, &mid, &path))?;
                 let url = match held {
                     Some(value) => value,
-                    // The harness holds the message: its body is read back with no
-                    // store connection held, checked against its intake digest, and
-                    // the one value is taken from it.
-                    None => match self
-                        .store
-                        .entry_later(key, false, |tx| {
-                            tx.entry_index_by_mid(&session.lineage, &mid)
-                        })
-                        .await?
-                    {
-                        Some(entry) => self
-                            .store
-                            .snapshot(key, |tx| tx.json_value(&entry.raw, &path))?,
-                        None => None,
-                    },
+                    None => {
+                        self.harness_media(key, session, sha256, &mid, &path, guard)
+                            .await?
+                    }
                 }
                 .ok_or_else(|| refused(errors::UNKNOWN_MEDIA))?;
                 data_url_range(&url, start, end)
@@ -460,6 +480,55 @@ impl Runner {
                 tx.imported_media_range(sha256, start, end.saturating_sub(start))
             })?,
         })
+    }
+
+    /// The value at `path` of message `mid`, whose body the harness holds: the body is read
+    /// back with no store connection held, checked against its intake digest, and the one
+    /// value is taken from it.
+    ///
+    /// The harness can take long to answer, so a session's lock in `guard` is released for
+    /// the read. Unless the same message still holds the same media afterwards, the read is
+    /// refused as stale ([`super::io_phase::stale_refusal`]): a picture that was cut from
+    /// the history meanwhile must not be served. Other changes, such as the words a running
+    /// reply adds, don't touch the picture and don't stop the read.
+    async fn harness_media(
+        &self,
+        key: &str,
+        session: &SessionRecord,
+        sha256: &str,
+        mid: &str,
+        path: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<Option<String>, Refusal> {
+        let body = self.store.entry_later(key, false, |tx| {
+            tx.entry_index_by_mid(&session.lineage, mid)
+        });
+        let entry = if guard.is_some() {
+            let place = || {
+                self.store.snapshot(key, |tx| {
+                    Ok((
+                        tx.indexed_media(&session.lineage, sha256)?,
+                        tx.line_digest(&session.lineage, mid)?,
+                    ))
+                })
+            };
+            let before = place()?;
+            let read = self.session_io_host(key, guard, body).await?;
+            // Compared before the read's own error is looked at: a message replaced
+            // meanwhile also fails its digest check, and the next pass can find the new one.
+            if place()? != before {
+                return Err((Box::new(super::io_phase::Stale) as crate::Error).into());
+            }
+            read?
+        } else {
+            body.await?
+        };
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        Ok(self
+            .store
+            .snapshot(key, |tx| tx.json_value(&entry.raw, path))?)
     }
 
     /// An upload with digest `sha256` that a send named, while the message that send

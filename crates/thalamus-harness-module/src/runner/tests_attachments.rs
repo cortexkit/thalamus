@@ -606,6 +606,13 @@ fn uploads_a_data_url_range_decodes_only_its_bytes() {
 struct Opencode2Server {
     messages: std::sync::Mutex<std::collections::HashMap<String, Value>>,
     asked: std::sync::Mutex<Vec<String>>,
+    /// Makes the next read say that it started, then wait until it may answer.
+    pause: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    >,
 }
 
 impl store::harness_content::HarnessContent for Opencode2Server {
@@ -614,6 +621,13 @@ impl store::harness_content::HarnessContent for Opencode2Server {
             .lock()
             .unwrap()
             .extend(mids.iter().map(|mid| (*mid).to_owned()));
+        let pause = self.pause.lock().unwrap().take();
+        if let Some((entered, released)) = pause {
+            let _ = entered.send(());
+            released
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .map_err(|error| error.to_string())?;
+        }
         let held = self.messages.lock().unwrap();
         Ok(mids
             .iter()
@@ -1091,4 +1105,84 @@ async fn a_read_describes_an_opencode2_entry_without_a_record_by_its_own_codec()
         .unwrap()["data"],
         PIXEL
     );
+}
+
+/// A `session.media_read` asks the host for the picture's message with the session's lock
+/// released, so a slow host holds up nothing else in the chat. Words that a running reply
+/// adds meanwhile don't disturb the read. A picture whose message was cut from the history
+/// meanwhile is not served, though the host still answered with its bytes.
+#[tokio::test]
+async fn a_media_read_waits_for_the_host_without_the_lock_and_serves_only_media_still_there() {
+    use store::truncate::{CutOutcome, LineCut};
+    for cut in [false, true] {
+        let f = fixture();
+        admit(&f, &owner()).await;
+        let folder = tempfile::tempdir().unwrap();
+        let server = Arc::new(Opencode2Server::default());
+        let key = on_opencode2(
+            &f,
+            &owner(),
+            folder.path(),
+            "ses_image",
+            &server,
+            &[tool_image_reply("msg_image", 5_000)],
+        );
+        server.asked.lock().unwrap().clear();
+        let (entered, reading) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        *server.pause.lock().unwrap() = Some((entered, released));
+        let png = STANDARD.decode(PIXEL).unwrap();
+        let params = json!({"sha256": sha256_hex(&png), "offset": 0, "length": png.len()});
+        let runner = f.runner.clone();
+        let read = tokio::spawn(async move { runner.media_read(&owner(), &params).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), reading)
+            .await
+            .expect("the read asks the host for the message")
+            .unwrap();
+
+        let guard = f.runner.try_lock(&key);
+        assert!(
+            guard.is_some(),
+            "the session's lock was held while the host was asked"
+        );
+        let lineage = f.runner.session(&key).unwrap().unwrap().lineage;
+        f.runner
+            .store
+            .write(&key, |tx| {
+                if cut {
+                    let end = tx.entry_catalog(&lineage)?.end;
+                    let cut = LineCut {
+                        lineage: lineage.clone(),
+                        end,
+                        keep_end: end - 1,
+                    };
+                    let outcome = tx.cut_current_line(&cut, 1_000_000)?;
+                    assert_eq!(outcome, CutOutcome::Cut(vec!["msg_image".to_owned()]));
+                } else {
+                    tx.event(json!({"event": "written_elsewhere"}));
+                }
+                Ok(())
+            })
+            .unwrap();
+        drop(guard);
+        release.send(()).unwrap();
+
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(10), read)
+            .await
+            .expect("the read finishes once the host answered")
+            .unwrap();
+        if cut {
+            assert_eq!(answer.unwrap_err().code, errors::UNKNOWN_MEDIA);
+        } else {
+            assert_eq!(
+                answer.unwrap(),
+                json!({"size": png.len(), "mime": "image/png", "data": PIXEL})
+            );
+        }
+        assert_eq!(
+            *server.asked.lock().unwrap(),
+            ["msg_image"],
+            "the host was asked for the message more than once"
+        );
+    }
 }
