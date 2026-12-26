@@ -21,6 +21,15 @@ use cortexkit_role_llm_runner::{
 /// The send's member that asks for the wait.
 pub(super) const FIELD: &str = "wait_for_account";
 
+/// Whether a send asks to wait until the plan's limit is over.
+pub(super) fn requested(send: &Map<String, Value>) -> Result<bool, Refusal> {
+    match send.get(FIELD) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(waits)) => Ok(*waits),
+        Some(_) => Err(Refusal::invalid(FIELD)),
+    }
+}
+
 /// How long a wait goes without another look. A limit can be over before its time: the person
 /// takes a saved reset, or another account comes free.
 const LOOK_MS: u64 = 60_000;

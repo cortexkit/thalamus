@@ -459,15 +459,6 @@ fn route_decision_id(object: &Map<String, Value>) -> Result<Option<String>, Refu
     }
 }
 
-/// Whether the message waits here while the plan's limit is used up ([`super::plan_wait`]).
-fn wait_for_account(object: &Map<String, Value>) -> Result<bool, Refusal> {
-    match object.get(super::plan_wait::FIELD) {
-        None | Some(Value::Null) => Ok(false),
-        Some(Value::Bool(waits)) => Ok(*waits),
-        Some(_) => Err(Refusal::invalid(super::plan_wait::FIELD)),
-    }
-}
-
 /// The send's `model` as the host's model and its optional variant.
 pub(super) fn parse_model(
     value: Option<&Value>,
@@ -1244,7 +1235,7 @@ impl Runner {
         if object.contains_key(super::plan_wait::FIELD) && !self.takes_plan_waits() {
             return Err(Refusal::invalid(super::plan_wait::FIELD));
         }
-        wait_for_account(&object)?;
+        super::plan_wait::requested(&object)?;
         // A runner declaring `cache_policy` takes `cache`, checked above.
         let takes_cache = self.declares_cache_policy(binding.harness());
         if let Some(name) = REFUSED_FIELDS.iter().find(|f| {
@@ -3484,7 +3475,7 @@ impl Runner {
             agent_id,
             structured_request: structured_request.clone(),
             routing_checked: None,
-            wait_for_account: wait_for_account(&object)?,
+            wait_for_account: own.waits_for_plan,
             interrupt_target,
             interrupt_started: interrupting,
             model: (!joins).then(|| run_model.clone()).flatten(),
