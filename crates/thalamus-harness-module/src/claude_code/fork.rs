@@ -116,17 +116,7 @@ impl ForkHost for ClaudeCodeHost {
         if let Some(hint) = record.effort_hint {
             step["effort"] = json!(hint.effort);
         }
-        Arc::new(Flight::new(
-            fork.fork_id.clone(),
-            ask_id.to_owned(),
-            record.attempt,
-            record.run_id.clone(),
-            fork.session_ref.clone(),
-            fork.child.clone(),
-            step,
-            fork.account.clone(),
-            Value::Null,
-        ))
+        Arc::new(Flight::of(fork, ask_id, record, step, Value::Null))
     }
 
     /// Take the fork's base, have routing admit the head's account, and send the question
@@ -214,16 +204,21 @@ impl ForkHost for ClaudeCodeHost {
                 )
                 .await;
         }
+        runner.fork_grant_legacy_step(flight)?;
         let sent = lane.ask(&base, ask).await;
         let sent = match sent {
             Ok(sent) => sent,
-            Err(super::gateway::NotSent::Untrusted(refusal)) => return Err(refusal.refusal()),
             Err(why) => {
+                runner.fork_step_not_bought(flight, 1)?;
+                if let super::gateway::NotSent::Untrusted(refusal) = why {
+                    return Err(refusal.refusal());
+                }
                 tracing::warn!(target: "runner", fork = %fork.fork_id, %why,
                     "a fork's request couldn't be sent; the question fails");
                 return Ok(ForkReply::failed(RunUsage::new()));
             }
         };
+        note_unbought(runner, flight, 1, &sent)?;
         tracing::info!(target: "runner", fork = %fork.fork_id, attempt = flight.attempt,
             status = ?sent.status, answer_joins = base.answer_joins(), model = %base.model(),
             "a fork's request was sent through the Claude Code gateway");
@@ -304,6 +299,7 @@ impl ToolAsk<'_> {
     }
 
     pub(crate) fn report(&self, step: u64, sent: &ForkSent) -> Result<bool, Refusal> {
+        note_unbought(self.runner, self.flight, step, sent)?;
         self.runner.fork_step_report(
             crate::runner::host::CLAUDE_CODE,
             &self.flight.fork_id,
@@ -313,7 +309,12 @@ impl ToolAsk<'_> {
             &sent.model,
             step_usage(sent),
             claude_code_fork_payer(self.runner, self.fork, self.flight, sent),
+            sent.outcome == crate::payer::report::names::COMPLETED,
         )
+    }
+
+    pub(crate) fn not_bought(&self, step: u64) -> Result<(), Refusal> {
+        self.runner.fork_step_not_bought(self.flight, step)
     }
 
     pub(crate) async fn execute(
@@ -346,6 +347,22 @@ impl ToolAsk<'_> {
         );
         reply
     }
+}
+
+fn note_unbought(
+    runner: &Runner,
+    flight: &Flight,
+    step: u64,
+    sent: &ForkSent,
+) -> Result<(), Refusal> {
+    if (!sent.reached && sent.status.is_none())
+        || sent
+            .status
+            .is_some_and(|status| (400..500).contains(&status) && status != 408)
+    {
+        runner.fork_step_not_bought(flight, step)?;
+    }
+    Ok(())
 }
 
 fn step_usage(sent: &ForkSent) -> StepUsage {
@@ -411,15 +428,17 @@ fn payer_row(fork: &ForkRecord, run_id: &str, sent: &ForkSent) -> Row {
     )
 }
 
-/// The payer row of the attempt's request, when the payer store is open and the
-/// provider answered the request. A request that never reached the provider is not billed.
+/// The payer row of the attempt's request, when the payer store is open and the provider got
+/// at least some of the request.
 fn claude_code_fork_payer(
     runner: &Runner,
     fork: &ForkRecord,
     flight: &Flight,
     sent: &ForkSent,
 ) -> Option<Row> {
-    sent.status?;
+    if !sent.reached {
+        return None;
+    }
     let payer = runner.payer()?;
     // Declared before its first row, should the prepare's declaration have failed.
     payer.observe_fork(fork);

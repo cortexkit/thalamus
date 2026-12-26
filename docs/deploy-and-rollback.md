@@ -118,6 +118,11 @@ The rollback executable for Claude Code 2.1.358 is 2.1.357. An older rollback fr
 2.1.335 to 2.1.332 renames a historical message carrying text sent while the turn
 was running. The delivery receipt still points at the old name.
 
+A rollback to 0.1.0 does not honor a session hold. The chat can start work, and
+the older build drops the hold if it rewrites the session. Set the hold again
+after updating. A move to an older receiver likewise leaves the chat awake; set
+the hold after arrival on a receiver that supports it.
+
 ### 2.1 The store's migration chains
 
 The store's schema is a set of migration chains, each a namespace with its own version
@@ -143,6 +148,10 @@ can reopen the upgraded store and ignores the new records. A store created fresh
 the squash build has no old records and is not a rollback target for a pre-squash
 binary. The separate payer store is unchanged.
 
+A rollback to 0.1.0 can reopen a restored chat's stale local copy without checking which
+computer has it. Before rolling back, list those held copies on a consistent store backup
+with `SELECT session_ref, state, reason FROM harness_runner_bring_back WHERE held_files = 1;`.
+
 **Payer schema 2 has a separate rollback floor.** The rollback-floor probe does not
 measure `payer.db`. Before placement, use Astrocyte to read an isolated SQLite payer
 database migrated from schema 1 with the new build. Compare the reader result against the
@@ -159,7 +168,7 @@ adds `payer_record.admission_id` when it opens the store. A build that knows onl
 adds nullable columns without advancing the `payer` chain or the schema marker.
 A schema-2 rollback build reads and writes the same database, leaving the new columns
 NULL on rows it writes. Before placing a build that writes those columns, check Astrocyte's
-join with the [payer Runs sample](../crates/thalamus-harness-module/test-vectors/payer-runs-v1/).
+join with the [payer Runs sample](../crates/thalamus-harness-module/test-vectors/payer-runs-v1.1/).
 
 Keep the currently placed binary as the rollback copy (the whole app for a bundled
 macOS release), then run, for the module's live store:
@@ -478,6 +487,10 @@ the session-reference backfill at its own cursor. A store upgrading from before 
 `thalamus_agent_data` migration namespace, which tracks the store schema for move
 state, applies its existing version 1. The move-enabled build does not revise that chain.
 
+Before reverting to a build without `thalamus_import_deletion`, leave the current module
+running until re-imports and releases of never-started imports finish, then retry the
+check. Completed imports do not prevent rollback.
+
 A same-computer harness switch is a separate cut, created by `harness_move.translate`,
 not an `agent-data/v1` computer move. Abort an unconsumed translation with
 `harness_move.abort`; do not prepare or abort it through `agent-data`. Scoped
@@ -522,8 +535,9 @@ ends (§3.2): the copy is another image, so the check runs the copy's
 
 Placing an older `store.db` is a separate operation from rolling back a build; use
 [`restore-install`](../crates/thalamus-harness-module/README.md#operator-placing-a-restored-store).
-For an Engram capture, use `ck-thalamus-harness restore-install --from-backup <restored-db>`.
-The next start completes the journaled removal of sessions with a frozen `backup: false`
+For an Engram capture, use `ck-thalamus-harness restore <folder>`, or
+`restore-install --from-backup <restored-db>` for its store alone. The next start ends what
+the copy still had open, so that nothing runs a second time, and completes the journaled removal of sessions with a frozen `backup: false`
 policy before serving anything; any host copy still present is cleaned up after its log
 reader permits it. For a local pre-deploy snapshot, use `--rollback-snapshot` instead:
 those sessions are kept. A plain local snapshot copy-back also keeps them; opening an

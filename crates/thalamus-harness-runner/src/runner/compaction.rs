@@ -316,7 +316,7 @@ impl Runner {
         };
         let reference =
             cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
-                runner: crate::runner_module(&session.harness),
+                runner: crate::MODULE_ID,
                 harness: &session.harness,
                 session: &session.session,
             });
@@ -1114,7 +1114,12 @@ impl Runner {
         }
         let rows = match host.transcript_after(&session.key, &handle.id, after).await {
             Ok(rows) => Ok(rows),
-            Err(thalamus_harness::read_surface::ReadError::Unsupported) => {
+            // A host that answers only for the chats in its memory has nothing of an idle one. Its
+            // finished messages are all written, and the harness's store has them.
+            Err(
+                thalamus_harness::read_surface::ReadError::Unsupported
+                | thalamus_harness::read_surface::ReadError::SessionGone,
+            ) => {
                 let reader = self
                     .store
                     .read(session_ref, |tx| tx.content_reader())
@@ -1255,6 +1260,12 @@ impl Runner {
             let entries = self.map_rows(session_ref, session, rows, base).await?;
             return Ok((entries, None));
         };
+        // Antigravity's window is mapped whole at each read until its mapping lists its
+        // inputs for the kept-entries cache.
+        if session.harness == crate::runner::host::ANTIGRAVITY {
+            let entries = self.map_rows(session_ref, session, rows, base).await?;
+            return Ok((entries, None));
+        }
         let known = {
             let _span = span("known");
             self.compaction_known(session_ref, session, rows).await?
@@ -1320,12 +1331,6 @@ impl Runner {
                         crate::neutral::claude_code::entry(index, row, ordinal, &known, &results)
                     },
                 )
-            }
-            // Antigravity's window is mapped whole at each read until its mapping lists
-            // its inputs for the kept-entries cache.
-            crate::runner::host::ANTIGRAVITY => {
-                let entries = self.map_rows(session_ref, session, rows, base).await?;
-                return Ok((entries, None));
             }
             other => {
                 return Err(unavailable(format!(
@@ -3224,7 +3229,7 @@ impl Runner {
         };
         if !compaction
             .sessions
-            .media_ride_ready(session_ref, &facts)
+            .may_ride_for_media(session_ref, &facts)
             .map_err(unavailable)?
         {
             return Ok(None);
@@ -3697,11 +3702,16 @@ pub(super) fn length_refusal_of(error: Option<&Value>) -> Option<Option<u64>> {
 /// or an app did for the person, and otherwise a notice of the module that sent it. A
 /// provider leaves notices out of its summaries as the person's words, so a person's message
 /// must never become one.
+///
+/// A host can join several sends into one stored message. With a turn of the person's among
+/// them it is no notice, and one kept notice keeps the whole message.
 pub(super) fn notice_origins(
     owner: Option<&str>,
     delivered: Vec<super::store::DeliveredMessage>,
 ) -> HashMap<String, cortexkit_role_compaction::read::NoticeOrigin> {
-    let mut notices = HashMap::new();
+    let mut notices: HashMap<String, cortexkit_role_compaction::read::NoticeOrigin> =
+        HashMap::new();
+    let mut persons_turns = HashSet::new();
     for message in delivered {
         let Some(sender) = message.sender else {
             continue;
@@ -3710,10 +3720,16 @@ pub(super) fn notice_origins(
         let persons = message.from_app
             || owner.is_some_and(|owner| crate::module_identity::same_module(owner, &sender));
         if persons && !marked {
+            notices.remove(&message.mid);
+            persons_turns.insert(message.mid);
             continue;
         }
-        let mut origin =
-            cortexkit_role_compaction::read::NoticeOrigin::new(sender).with_keep(message.keep);
+        if persons_turns.contains(&message.mid) {
+            continue;
+        }
+        let kept = notices.get(&message.mid).is_some_and(|origin| origin.keep);
+        let mut origin = cortexkit_role_compaction::read::NoticeOrigin::new(sender)
+            .with_keep(message.keep || kept);
         if let Some(template) = message.template {
             origin = origin.with_template(template);
         }
@@ -3818,6 +3834,30 @@ mod notice_tests {
         assert_eq!(found, ["kept", "marked", "module", "template"]);
     }
 
+    /// A host that stores several sends as one message: the person's own turn wins over any
+    /// notice in it, whichever came first, and a kept notice isn't lost to a later plain one.
+    #[test]
+    fn a_message_of_several_sends_is_a_notice_only_without_a_persons_turn() {
+        let owner = Some("prefrontal-core");
+        let inbox = |mid| delivered(mid, owner, None, false, true);
+        let notices = super::notice_origins(
+            owner,
+            vec![
+                delivered("turn_first", owner, None, false, false),
+                inbox("turn_first"),
+                inbox("turn_last"),
+                delivered("turn_last", owner, None, false, false),
+                delivered("kept_first", owner, None, true, true),
+                inbox("kept_first"),
+                inbox("notices"),
+                inbox("notices"),
+            ],
+        );
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(notices["kept_first"].keep);
+        assert!(!notices["notices"].keep);
+    }
+
     /// An owner's send marked `notice` whose mark counts, such as core's inbox bundle,
     /// is a notice naming the owner (and its template, when it has one), not kept. The
     /// same send with its mark not counted (its record is older than `notice_maps`)
@@ -3852,6 +3892,8 @@ pub(super) mod before;
 mod before_tests;
 #[cfg(test)]
 mod cost_tests;
+#[cfg(test)]
+mod first_view_tests;
 mod gone;
 #[cfg(test)]
 mod gone_tests;

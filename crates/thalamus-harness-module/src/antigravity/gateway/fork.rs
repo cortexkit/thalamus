@@ -28,6 +28,7 @@ use crate::runner::{
     host::{ModelToolCall, ToolPosition},
     Refusal,
 };
+use crate::upload::Progress;
 use cortexkit_role_llm_runner::usage::RunUsage;
 use hyper::header::{HeaderValue, CONTENT_TYPE};
 use hyper::StatusCode;
@@ -182,6 +183,8 @@ impl std::fmt::Display for NotSent {
 pub(crate) struct ForkSent {
     /// Google's HTTP status, or `None` when no answer came.
     pub status: Option<u16>,
+    /// How far the last request came: Google can have worked on one that it got some of.
+    pub progress: Arc<Progress>,
     pub reply: Reply,
     pub finish: ReplyFinish,
     pub model: String,
@@ -314,6 +317,7 @@ impl ForkLane {
                     .last_mut()
                     .and_then(|results| results["parts"].as_array_mut())
                 else {
+                    run.not_bought(step)?;
                     return Ok(failed());
                 };
                 results.push(json!({"text": instruction}));
@@ -321,6 +325,7 @@ impl ForkLane {
             let body = match asked.with(&suffix) {
                 Ok(body) => body,
                 Err(why) => {
+                    run.not_bought(step)?;
                     tracing::warn!(target: "antigravity", %why, "the fork's continuation couldn't be built");
                     return Ok(failed());
                 }
@@ -329,8 +334,14 @@ impl ForkLane {
             ask.limit = deadline.saturating_duration_since(tokio::time::Instant::now());
             let sent = match self.send(base, &ask, &body).await {
                 Ok(sent) => sent,
-                Err(NotSent::Untrusted(refusal)) if step == 1 => return Err(refusal.refusal()),
                 Err(why) => {
+                    run.not_bought(step)?;
+                    if let NotSent::Untrusted(refusal) = why {
+                        if step == 1 {
+                            return Err(refusal.refusal());
+                        }
+                        return Ok(failed());
+                    }
                     tracing::warn!(target: "antigravity", %why, "the fork's request couldn't be sent");
                     return Ok(failed());
                 }
@@ -367,6 +378,7 @@ impl ForkLane {
         let account = ask.account.clone().unwrap_or_else(|| base.account.clone());
         let mut sent = ForkSent {
             status: None,
+            progress: Arc::default(),
             reply: Reply::default(),
             finish: ReplyFinish::ModelError,
             model: base.model.clone(),
@@ -431,6 +443,7 @@ impl ForkLane {
         let at_ms = crate::now().0;
         let (mut reread, mut renewed) = (false, false);
         loop {
+            sent.progress = Arc::default();
             let response = deps
                 .forward
                 .send_fork(ForkCall {
@@ -452,6 +465,7 @@ impl ForkLane {
                     body,
                     trajectory: ask.fork_session,
                     at_ms,
+                    progress: &sent.progress,
                 })
                 .await;
             let response = match response {

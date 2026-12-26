@@ -8,6 +8,8 @@ use serde::Deserializer;
 use std::num::NonZeroU64;
 use tokio::time::Instant;
 
+mod unheld;
+
 /// Only `Forward` permits forwarding a request that has a lease.
 #[derive(Debug, PartialEq)]
 pub enum Answer {
@@ -74,6 +76,37 @@ pub enum Question {
 }
 
 impl Question {
+    pub(super) fn for_hold(
+        hold: &crate::routing::PlacedHold,
+        run_id: &str,
+        ordinal: u64,
+        credential_id: &str,
+        agent_id: Option<String>,
+        price: Option<u64>,
+        ask_unpriced: bool,
+    ) -> Option<Self> {
+        let request_id = verdict_id(&hold.admission_id, run_id, ordinal, credential_id);
+        match price {
+            Some(0) => None,
+            Some(price) => {
+                let mut question =
+                    VerdictRequest::new(request_id, Kind::Model, price.min(MAX_NANOS))
+                        .with_hold_id(&hold.hold_id)
+                        .with_credential_id(credential_id);
+                question.agent_id = agent_id;
+                Some(Self::Priced(question))
+            }
+            None if ask_unpriced => {
+                let mut question = UnpricedVerdictRequest::new(request_id, Kind::Model)
+                    .with_hold_id(&hold.hold_id)
+                    .with_credential_id(credential_id);
+                question.agent_id = agent_id;
+                Some(Self::Unpriced(question))
+            }
+            None => None,
+        }
+    }
+
     pub fn request_id(&self) -> &str {
         match self {
             Self::Priced(question) => &question.request_id,
@@ -306,12 +339,24 @@ impl RunRecord {
 }
 
 impl Runner {
-    pub(super) fn record_spend_pause_in(
+    /// Whether the session's run waits at a spending limit, so that nothing more may be spent
+    /// for it. Records that can't be read count as such a wait.
+    pub fn stopped_at_spending_limit(&self, session: &str) -> bool {
+        self.store
+            .read(session, |tx| tx.live_runs::<RunRecord>())
+            .map_or(true, |runs| runs.iter().any(RunRecord::is_spend_paused))
+    }
+
+    pub(super) fn record_spend_denial_in(
         &self,
         tx: &mut store::Tx<'_>,
         run: &mut RunRecord,
         pause: SpendPause,
     ) -> rusqlite::Result<Stop> {
+        if run.refuses_limit {
+            self.end_at_spend_limit_in(tx, run, Some(pause.as_ref().limit()))?;
+            return Ok(Stop::RunEnded);
+        }
         let detail = pause.as_ref().limit().clone();
         let stop = Stop::Paused(pause.as_ref().refusal());
         let now = self.now();
@@ -351,7 +396,7 @@ impl Runner {
         let Some(run) = self.admitted_run_in(tx)? else {
             return Ok(Err(Stop::RunEnded));
         };
-        if run.run_id != run_id || run.cancel_requested {
+        if run.run_id != run_id || run.cancel_requested || run.is_plan_paused() {
             return Ok(Err(Stop::RunEnded));
         }
         if let Some(stop) = run.spend_stop() {
@@ -374,12 +419,35 @@ impl Runner {
         deadline: Instant,
         relay: &Relay,
     ) -> Result<(), Stop> {
+        let step = plugin_request_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let mut revision = revision;
+        if let Some(credential_id) = credential_id {
+            let found = self
+                .find_limit(
+                    session,
+                    run_id,
+                    revision,
+                    credential_id,
+                    &step,
+                    plugin_request_id,
+                    deadline,
+                    Some(relay),
+                )
+                .await?;
+            let Some(found) = found else {
+                return Ok(());
+            };
+            revision = found;
+        }
         self.check_spend_until(
             session,
             run_id,
             revision,
             credential_id,
             plugin_request_id,
+            step,
             false,
             deadline,
             Some(relay),
@@ -412,23 +480,37 @@ impl Runner {
                 // a stored spend pause (above) takes precedence.
                 return Ok(Checked::default());
             };
-            if run.budget_hold.is_none() {
-                return Ok(Checked::default());
-            }
             let relay = self
                 .store
                 .routing
                 .read()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
+            let deadline = Instant::now() + VERDICT_WAIT;
+            let found = self
+                .find_limit(
+                    session,
+                    run_id,
+                    run.spend_revision(),
+                    credential_id,
+                    messages_digest,
+                    None,
+                    deadline,
+                    relay.as_deref(),
+                )
+                .await?;
+            let Some(revision) = found else {
+                return Ok(Checked::default());
+            };
             self.check_spend_until(
                 session,
                 run_id,
-                run.spend_revision(),
+                revision,
                 Some(credential_id),
-                Some(messages_digest),
+                None,
+                messages_digest.to_owned(),
                 true,
-                Instant::now() + VERDICT_WAIT,
+                deadline,
                 relay.as_deref(),
             )
             .await
@@ -453,15 +535,13 @@ impl Runner {
         run_id: &str,
         revision: u64,
         credential_id: Option<&str>,
-        request_key: Option<&str>,
+        plugin_request_id: Option<&str>,
+        key: String,
         claude: bool,
         deadline: Instant,
         relay: Option<&Relay>,
     ) -> Result<Checked, Stop> {
         let deadline = deadline.min(Instant::now() + VERDICT_WAIT);
-        let key = request_key
-            .map(str::to_owned)
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let plan = self
             .store
             .snapshot(session, |tx| {
@@ -580,29 +660,20 @@ impl Runner {
                         .ok_or(rusqlite::Error::InvalidQuery)?;
                     let hold_id = hold.hold_id.clone();
                     let agent_id = run.scope.as_ref().and(run.agent_id.clone());
-                    let saved = stored.and_then(|step| step.question(&request_id));
-                    let question = match estimate {
-                        _ if saved.is_some() => saved,
-                        Some(estimate) => {
-                            let mut question = VerdictRequest::new(
-                                request_id,
-                                Kind::Model,
-                                estimate.get().min(MAX_NANOS),
-                            )
-                            .with_hold_id(&hold_id)
-                            .with_credential_id(credential_id);
-                            question.agent_id = agent_id;
-                            Some(Question::Priced(question))
-                        }
-                        None if unpriced && later_on_hold => {
-                            let mut question = UnpricedVerdictRequest::new(request_id, Kind::Model)
-                                .with_hold_id(&hold_id)
-                                .with_credential_id(credential_id);
-                            question.agent_id = agent_id;
-                            Some(Question::Unpriced(question))
-                        }
-                        None => None,
-                    };
+                    let question =
+                        stored
+                            .and_then(|step| step.question(&request_id))
+                            .or_else(|| {
+                                Question::for_hold(
+                                    hold,
+                                    run_id,
+                                    ordinal,
+                                    credential_id,
+                                    agent_id,
+                                    estimate.map(NonZeroU64::get),
+                                    unpriced && later_on_hold,
+                                )
+                            });
                     let state = run.spend_checks.get_or_insert_with(Checks::default);
                     if let Some(token) = step_token.as_ref().filter(|_| record_placement) {
                         state.claude_placements.insert(
@@ -659,7 +730,7 @@ impl Runner {
         let answer = match relay {
             Some(relay) => {
                 relay
-                    .budget_verdict(run.scope.as_ref(), &question, deadline)
+                    .budget_verdict(run.scope.as_ref(), &question, run.refuses_limit, deadline)
                     .await
             }
             None => None,
@@ -682,12 +753,12 @@ impl Runner {
                 };
                 let pause = VerdictPause {
                     ordinal,
-                    plugin_request_id: request_key.filter(|_| !claude).map(str::to_owned),
+                    plugin_request_id: plugin_request_id.map(str::to_owned),
                     question,
                     spend_limit,
                     budget_verdict,
                 };
-                Ok(Err(self.record_spend_pause_in(
+                Ok(Err(self.record_spend_denial_in(
                     tx,
                     &mut run,
                     SpendPause::Verdict(pause),

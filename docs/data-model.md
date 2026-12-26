@@ -108,6 +108,7 @@ versions as JSON, without opening a store.
 | `thalamus_delivery_session_index` | `thalamus-harness-module` | [Delivery lookup by host session for retirement](../crates/thalamus-harness-module/src/runner/store/delivery_session_index.sql). |
 | `thalamus_import` | `thalamus-harness-module` | [Import receipts, claims, installed chats and numbered-part ranges](../crates/thalamus-harness-module/src/runner/import/store.rs) |
 | `thalamus_import_prepare` | `thalamus-harness-runner` | [Import preparations](../crates/thalamus-harness-runner/src/runner/import/prepare.sql): the metadata of each sealed source snapshot (request key and digest, source, floor, state, expiry and checksums), never message bodies. Rows stay as tombstones after a discard or expiry. Local to the store; older builds ignore the namespace. |
+| `thalamus_import_deletion` | `thalamus-harness-runner` | [Import deletions](../crates/thalamus-harness-runner/src/runner/import/deletion.sql): one persistent deletion count per source harness and session, with no text, title or folder. When the installed row goes, the count advances in the same transaction. The count and source determine the next session identity; request retries use that same identity. A separate local marker keeps a never-started release pending through restarts until its native copy and staging files are removed. |
 | `thalamus_budget_release` | `thalamus-harness-module` | [Pending budget releases](../crates/thalamus-harness-module/src/runner/store/budget_release.sql). A release commits with a run ending or hold replacement and survives run and session erasure. |
 | `thalamus_held_steps` | `thalamus-harness-module` | [Held model steps](../crates/thalamus-harness-module/src/runner/store/held_steps.sql). A held run's step facts and placement admission commit with the step and are removed by session erasure. Older builds ignore the namespace. |
 | `thalamus_payer_pending_run` | `thalamus-harness-runner` | [Pending payer matches](../crates/thalamus-harness-runner/src/runner/store/payer_pending_run.sql). A reply's run ID is kept until its pending match is removed. Older builds can still open the main store. |
@@ -122,10 +123,16 @@ versions as JSON, without opening a store.
 | `thalamus_post_tool` | `thalamus-harness-runner` | [Which calls' results the plan's hooks see first](../crates/thalamus-harness-runner/src/runner/store/post_tool.sql) (`harness_runner_post_tool`). See *Hooked tool results* below. Older builds ignore the namespace. |
 | `thalamus_step_pictures` | `thalamus-harness-runner` | [Pictures of Antigravity steps](../crates/thalamus-harness-runner/src/runner/store/step_pictures.sql). `harness_runner_step_picture` holds one row per picture of a step: whose it is (`person` or `tool`), its type, decoded size, SHA-256 and dimensions, the line of the result's text in which the agent names its own file, and the digests of the message and its part with the picture's bytes, which readers get. The bytes stay with the agent, in the step or in a file of the chat's folder. The rows are written in the transaction that stores the step and name the digest of the step they were taken from, so they never show on another step that takes the same id after an undo. A step without rows is served as it is stored. The rows are erased with the session and go along to another computer. Older builds ignore the namespace: they serve such a step as the agent stored it, without its pictures and with the agent's lines, and steps they take in have no rows. |
 | `thalamus_journal_position` | `thalamus-harness-runner` | [How far a backup has read a chat's own database](../crates/thalamus-harness-runner/src/agent_streams/journal_position.sql) (`harness_runner_journal_position`), one row for each stream of an Antigravity chat. The row counts only while it names the same end as its stream, so a stream that an older build changed is compared from the start again. It stays with this computer and is erased with the session. Older builds ignore the namespace. |
-| `thalamus_bring_back` | `thalamus-harness-runner` | [Chats that come back after a restore](../crates/thalamus-harness-runner/src/agent_streams/bring_back.sql). `harness_runner_bring_back` holds one row per session whose harness data were missing when a restored store was opened: its state (`waiting`, `importing`, `elsewhere` or `not_backed_up`), when the session was last used, how often it was tried, when it is due again, and the last reason. The row goes when the data are back or the session is erased. `harness_runner_bring_back_owed` has a row from the restore until the sessions were listed. `harness_runner_stream_version` remembers up to which end an OpenCode 2 stream names the server version that writes it. None of them travels with a move. Older builds ignore the namespace, and serve a session that isn't back yet as one without data. |
+| `thalamus_bring_back` | `thalamus-harness-runner` | [Chats that come back after a restore](../crates/thalamus-harness-runner/src/agent_streams/bring_back.sql). `harness_runner_bring_back` lists missing data and agent chats whose residence needs checking. The row records the state (`check`, `waiting`, `importing`, `elsewhere` or `not_backed_up`), ordering time, tries, next due time and last code and reason. A `check` row holds no callers back. `held_files` marks files left from an earlier stay whose replacement needs proof; for these and `check` rows `used_at_ms` records the restore time, not the chat's last use. `needs_folder` names the former folder in `reason`; `chosen_folder` holds the canonical path of the folder that the person picked on this computer, which clears that refusal and makes the row due at once. An OpenCode 2 import stays `importing` until the history can be read back; a replacement keeps the verified input in a private spool until then. Rows go when checking or intake finishes, or the session is erased. A session erased while `elsewhere` keeps its name held by a row that is never due, until a move brings the chat here. `harness_runner_bring_back_owed` has a row from the restore until the sessions are listed. `harness_runner_stream_version` records the last known version of the server writing a stream. None of these tables travels with a move. Older builds ignore the namespace: they serve a session that isn't back yet as one without data, and start a new chat under a held name. |
+| `thalamus_bring_back_chosen_folder` | `thalamus-harness-runner` | [A folder chosen for a returning chat](../crates/thalamus-harness-runner/src/agent_streams/chosen_folder.sql). Adds the nullable `chosen_folder` column after `thalamus_bring_back`, without changing existing rows. Older builds ignore the column. |
+| `thalamus_bring_back_held_files` | `thalamus-harness-runner` | [Adds `held_files`](../crates/thalamus-harness-runner/src/agent_streams/bring_back_held_files.sql) to the restore list. Existing rows default to zero, preserving their earlier meaning. |
 | `thalamus_open_turn_notes` | `thalamus-harness-runner` | [Turn notes that no skip ended](../crates/thalamus-harness-runner/src/runner/store/open_turn_notes.sql), by the call each one follows. The auth plugin's report of a skipped note reads only the notes at that call. Older builds maintain the index on writes. |
 | `thalamus_ride_refs` | `thalamus-harness-runner` | [Sends on a tool result whose receipt names no message yet](../crates/thalamus-harness-runner/src/runner/store/ride_refs.sql), by the reply that made the call. The transaction that stores the message holding the result finds the sends that rode it here and adds the message's id to their receipts (`$.delivered.ref`), which takes them out of the index. Receipts of older builds always have a `ref`, so none of them is in it. Older builds maintain the index on writes, but add no id to a receipt that has none. |
 | `thalamus_tool_result` | `thalamus-harness-runner` | [Tool-result format proofs and cut facts](../crates/thalamus-harness-runner/src/runner/store/tool_result.sql) (`harness_runner_tool_result`, with its part index and the trigger that drops a format proof with its call record). See *Tool-result cut facts* below. Older builds ignore the namespace. |
+
+An import also skips and counts a deleted destination that an older build left without a
+count, but only if no live session, import claim or move still holds the route. The
+stored replies to past installs are not used to reconstruct old deletion counts.
 
 Version 1 of the first three chains reproduces the schema of the squash point: the 59 chains as builds `d298bf681`
 through `fed625f31` record them (`fed625f31` is the placed release of that chain set). An
@@ -148,12 +155,12 @@ the squash.
 | Session events | Event bodies retained for retrieval and, until acknowledged, for publication retry. The [publisher's retention sweep](harness-session-events.md#module-publication-and-retrieval) prunes only acknowledged bodies. |
 | Compaction replay | `runner_part_omission` keeps OpenCode 2 replay decisions keyed by `(session_ref, mid, part)`. A part is kept (`0`), omitted (`1`), or was shown still running (`2`). Only the running observation can change, once the part settles; omission also requires proof that no rendered number moves. |
 | Agent streams | The cursor records the container, the durable end with its SHA-256 state, the position in the harness data, and frame ends not yet confirmed in the cloud. The record index lists the IDs, sizes and digests of OpenCode 2 messages and of the rows of Antigravity's chat databases, not their bodies. The position in such a database (the highest key of each table and the pictures already sent) is in `harness_runner_journal_position`, and the stream's own row holds an empty position in its place. A build from before that table can't read the new kind of position, and one row it can't read would make `agent_streams.restore` fail for every session. The producer starts when the runner is ready. It uses `harness_runner_move_stream` and `harness_runner_move_stream_id` and names each container by session reference. The earlier `harness_runner_agent_stream` and `harness_runner_agent_stream_id` tables remain separate for rollback; their containers used hashed names. |
-| Head stream discard | `harness_runner_stream_discard` records a released head's Entorhinal check, outstanding Engram containers, and retry state. After retirement is confirmed it also fences the producer across restart, so a discarded stream is never written again by that runner. It stays with the runner that owns the stream binding and is not copied by either move path. It stores no chat data and is in its own migration chain, `thalamus_stream_discard`, which older builds ignore. |
+| Head stream discard | `harness_runner_stream_discard` records a released head's Entorhinal check, outstanding Engram containers, and retry state. A row without an agent is for a session whose stream ends with it: it stays unconfirmed until Engram has said that the stream isn't another computer's, and is deleted if it is. After retirement is confirmed it also fences the producer across restart, so a discarded stream is never written again by that runner. It stays with the runner that owns the stream binding and is not copied by either move path. It stores no chat data and is in its own migration chain, `thalamus_stream_discard`, which older builds ignore. |
 | Superseded head backup cleanup | `harness_runner_legacy_discard` records local retry and completion state for each old container. Cleanup only runs with session-reference naming, after Engram confirms the replacement is fully uploaded. Retirement uses the completion marker to skip duplicates. The separate chain lets rollback builds ignore the journal. |
 | Routing relay | Account observations (`route.account_observe`) not yet sent to routing, keyed by event id and kept in the order they happened. A row is deleted once routing has it or routing itself refuses it, never on the daemon's refusal, and waits while routing is away, across a stop and across a crash. A row whose answer couldn't be read, that the daemon refuses for a reason no wait changes, or that can't be read back is kept, marked parked, and tried again at the next start. The sender recovers the run's scope from the durable run, not the current session or the queued wire body. Rows without a surviving run scope keep unscoped delivery. |
 | Open routing admissions | `harness_runner_routing_admissions` keeps the session, run, admission, routing module, provider, model and account, with the optional upstream origin, whether the session is a head, and whether the relay recorded an account limit. The row commits with its `admission_started` observation and is removed in the same write that queues its `run_finished`. On restart, the relay queues remaining finishes for runs already ended and restores admissions for runs that have not ended. Session retention erases any rows left for the session. `move-sessions` leaves the admissions with the source module's routing identity and outbox. |
-| Agent-data moves and runner imports | `runner_move_cut`, `runner_move_reply` and `runner_move_freeze` hold the runner's move state. `runner_move_receive` holds the receiver's staged cut metadata and native import intent and fences the moved stream until handoff. `harness_runner_pending_import` holds a staged runner snapshot by session reference, separately from admitted session records. `harness_runner_imported_display` and `harness_runner_imported_media` hold imported display and media data. These tables and the session-ref stream cursors are in version 1 of `thalamus_agent_data`. |
-| Tool-result cut facts | `harness_runner_tool_result` holds no payloads. Its key is `(session_ref, call_key)`. A pending dispatch records the negotiated result format, incarnation, dispatch count and provider key until the answer is known or the late notice is handled. If the runner shortens the first answer, it records how much it left out (`lines_omitted` and `bytes_omitted`) in the same transaction as the answer. The answer itself is kept in the call's record until its host has stored the result: the provider's whole reply, with only its text for the model shortened. A `tool-result/v1` answer that the older reply rules would read differently is kept with its `result_format`, which older builds ignore. Repeats and late notices never replace those counts. Display serves them as `ToolResultPart.cut`, independent of display limits and any shorter preview the host makes. OpenCode 2 uses the call key embedded in the same part. For separate results the index is `(session_ref, result_mid, result_part)`. Pi verifies the parent chain and suppresses counts if two results claim the same call. Claude Code uses the journal row that identifies the call. Antigravity reserves the exact tool step at dispatch and checks the stored response ID on read. Counts survive call record pruning and moves between computers. Removing the call removes its row, including for Pi's session-prefixed keys. Removing only its result clears the counts and binding but preserves the format for pending late replies. Reused keys start fresh. Session erasure removes all rows. Older builds ignore the table, so their truncations can leave rows until erasure. Upgrades do not backfill counts. |
+| Agent-data moves and runner imports | `runner_move_cut`, `runner_move_reply` and `runner_move_freeze` hold the runner's move state. `runner_move_receive` holds the receiver's staged cut metadata and native import intent and fences the moved stream until handoff. For a chat with sealed older messages, `runner_move_reply` also keeps, under names that begin with `internal.`, the references that `prepare` was told belong to the same move (one move is a cut, `runner_move_cut`), how far this computer filled the stream of a sealed part, and how a part came here: its header with the owner, and whether the session that writes it is still to come. `runner_move_receive.metadata` says when the chat went live here (`activated_at`). `harness_runner_pending_import` holds a staged runner snapshot by session reference, separately from admitted session records. `harness_runner_imported_display` and `harness_runner_imported_media` hold imported display and media data. These tables and the session-ref stream cursors are in version 1 of `thalamus_agent_data`. When a chat changes harness without sealed parts, the staged snapshot also has a row of `harness_runner_mid_owner` for each message that had a run, and the intake gives the message that run. The run's record doesn't come along. The calls of each reply come along in a row of `harness_runner_imported_display` of the kind `calls`, under the reply's new message id and in the reply's order: every fact that `session.read` and the display rows served for them, with the runner that made each key. Reads and live events answer from it. Nothing is written or looked up under a brought key. An older build doesn't ask for the row and serves such a call under a key of its own; it refuses a chat from another computer that brings one. |
+| Tool-result cut facts | `harness_runner_tool_result` holds no payloads. Its key is `(session_ref, call_key)`. A pending dispatch records the negotiated result format, incarnation, dispatch count and provider key until the answer is known or the late notice is handled. If the runner shortens the first answer, it records how much it left out (`lines_omitted` and `bytes_omitted`) in the same transaction as the answer. The answer itself is kept in the call's record until its host has stored the result: the provider's whole reply, with only its text for the model shortened. A `tool-result/v1` answer that the older reply rules would read differently is kept with its `result_format`, which older builds ignore. Repeats and late notices never replace those counts. Display serves them as `ToolResultPart.cut`, independent of display limits and any shorter preview the host makes. OpenCode 2 uses the call key embedded in the same part. For separate results the index is `(session_ref, result_mid, result_part)`. Pi verifies the parent chain and suppresses counts if two results claim the same call. Claude Code uses the journal row that identifies the call. Antigravity reserves the exact tool step at dispatch and checks the stored response ID on read. Counts survive call record pruning and moves between computers. Removing the call removes its row, including for Pi's session-prefixed keys. Removing only its result clears the counts and binding but preserves the format for pending late replies. Reused keys start fresh. Session erasure removes all rows. The whole text of a cut result isn't in the store: it lies in a file for up to seven days ([saved tool outputs](module-surface.md#saved-tool-outputs)), which the note in the stored result names. A stored note never changes, also when its file is gone. Older builds ignore the table, so their truncations can leave rows until erasure. Upgrades do not backfill counts. |
 
 The portable runner snapshot remains version 1 for heads without a harness translation
 seed. A translated head writes its immutable `translated_seed` member in
@@ -182,13 +189,28 @@ and erasure of the frozen source. This snapshot version does not change the SQLi
 `harness_outbox` and `harness_callback_refusal` are no longer written or read. They
 stay so a rollback build still opens the store.
 
+A run waiting for a plan reset is still indexed as `active`. Its restart record
+has an optional `plan` member with the first pause's error and start time, the known
+reset, the most recent attempt and its backoff, and whether the run is going on.
+It also keeps the most recent host error so startup can release an admission if
+the previous process stopped after writing the pause. The polling schedule itself
+is not stored: a recovered wait checks routing again. The restart kind is not
+changed, so a build without plan waits reads it as an ordinary restart and can
+continue the turn without honoring the new pause.
+
+An in-flight fork question can record its own spending hold, the checks it sent to the
+Spending Tracker and which granted steps are accounted for. Older builds ignore these optional
+members; there is no new table. A native fork reply can use the existing held-step
+index so its bill can still be matched to the hold after the question ends.
+
 ### Adding a migration
 
 Add the next version of the owning crate's chain; never edit a version that shipped.
 A store never reruns a recorded version. The schema-baseline test starts a copy of
-`test-vectors/store-schema-baseline.sql` and a fresh store and compares their stored
-schema text. Run it with `THALAMUS_WRITE_SCHEMA_BASELINE=1` only to move the baseline
-on deliberately. Raising a chain version also raises the rollback floor (§5).
+`test-vectors/store-schema-baseline.sql`, one of `store-schema-0.1.0.sql` (the first
+public version, never rewritten) and a fresh store, and compares their stored schema
+text. Run it with `THALAMUS_WRITE_SCHEMA_BASELINE=1` only to move the first of these on
+deliberately. Raising a chain version also raises the rollback floor (§5).
 
 ## 3. Removals journal
 
@@ -218,7 +240,16 @@ At start the module compares the store with that file. When the store was replac
 an older copy, it moves every counter past what was handed out before, moves the
 affected sessions onto new history lines and records a `store_restored` event, before
 anything is served. [The module README](../crates/thalamus-harness-module/README.md#operator-placing-a-restored-store)
-describes placing a restored store with `restore-install`.
+describes placing a whole backup with `restore` and a single store with
+`restore-install`. On a new computer `restore` leaves no `store.high-water` beside the
+backup's store: nothing says how much was handed out since, so every counter jumps past
+what it can have reached. The payer store has a file of its own for this, and gets a new
+incarnation the same way. It also notes when that was (`restored_at_ms` in `payer_meta`): a
+reader's watermark from before then deletes none of its rows.
+
+A failed read of `store.high-water` holds the start and is tried again, without rewriting
+the file or treating the store as restored. If the file can be read but its contents are
+invalid, the module repairs the store as it does when the file is missing.
 
 The same repair runs after the computer stopped without a clean stop of the module and
 then started again, because the last numbers may not have reached the disk. In both cases
@@ -227,8 +258,8 @@ host for the others: each is marked, and the first operation that needs its host
 message, a history read, a side question, a move) first takes in what the host holds beyond
 the store.
 
-`restore-install` checks holder records before taking the store lease and again after
-taking it, before placing the copy. It refuses with `hosts-may-be-alive` (exit `1`) if a
+`restore` and `restore-install` check holder records before taking the store lease and again after
+taking it, before placing the copy. They refuse with `hosts-may-be-alive` (exit `1`) if a
 record cannot be read or names processes not proven gone. A refusal on the second check
 can leave the lease epoch advanced, but the store is not replaced. Kept hosts can outlive
 the module and carry runs and messages newer than the restored store. Stop the module
@@ -258,7 +289,9 @@ missing, or whose journal ends before what the store has applied. An unmeasurabl
 rollback binary is an error. For a rollback build known to predate `--migration-chains`,
 `--rollback-predates-chains` lets the check continue with unknown rollback versions if
 the binary cannot report them. It still refuses advancing shared chains and pruned
-runner history. The check opens the store read-only. Exit codes: `0` safe, `1` refused,
+runner history. An unfinished re-import or a pending release of a never-started import
+requires both builds to report `thalamus_import_deletion`. The check opens the store
+read-only. Exit codes: `0` safe, `1` refused,
 `2` could not measure, which must be treated as refused. Its cases are tested by
 `probes/test_rollback_floor_check.py`. The procedure is in
 [deploy and roll back](deploy-and-rollback.md).
@@ -292,10 +325,12 @@ deletion rule below.
   sequence. A copy with no loss keeps its incarnation.
 - **Sessions.** `payer_session` is written for the hosts the module configuration's
   `payer.declare` names ([module surface](module-surface.md#21-configuration);
-  `claude_code`, `opencode`, and `pi` by default): in the runner write that records a
-  session with its host session (created, adopted or relaunched), and at start for every session already
+  `claude_code`, `opencode`, and `pi` by default): right after the commit of the runner
+  write that records a session with its host session (created, adopted or relaunched),
+  before that write returns, and at start for every session already
   recorded, so it exists before the session's first request goes out, and a host added
-  to the setting has its live sessions declared at the start that adds it.
+  to the setting has its live sessions declared at the start that adds it. A runner write
+  that is rolled back changes neither the declaration nor which sessions count as ended.
   `harness` is the step feed's host name (`claude-code`, `opencode`, `pi`), `session`
   the host's own session id, `owner_principal` the attested owner. Rows of a host the
   setting leaves out are written all the same.
@@ -357,7 +392,7 @@ deletion rule below.
   for tools. That request is charged to the run when the gateway knows it is still
   waiting at send time. Session-level warming, fork requests and reports without a
   known run leave both columns NULL. See the
-  [head and worker capture](../crates/thalamus-harness-module/test-vectors/payer-runs-v1/).
+  [head and worker capture](../crates/thalamus-harness-module/test-vectors/payer-runs-v1.1/).
 - **Deletion.** A finished session's rows are deleted once Astrocyte's `watermark.get`
   is at or past each row's `recorded_at_ms` plus 60 seconds. If the daemon catalog
   confirms Astrocyte is not installed, the same 60-second row age is measured against

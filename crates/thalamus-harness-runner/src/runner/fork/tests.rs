@@ -602,6 +602,67 @@ async fn oversized_fork_tool_and_replayed_ask_do_not_write_the_head() {
         .is_none());
 }
 
+/// The model copies the numbers that its request shows before each message. A caller never sees
+/// them, also when it asks again for the stored answer. The fork's next request repeats what the
+/// model wrote.
+#[tokio::test]
+async fn a_side_answer_is_told_without_message_numbers_and_repeated_to_the_model_as_written() {
+    let written = "\u{a7}12\u{a7} The file is empty, see \u{a7}7\u{a7}.";
+    for (numbered, told) in [(true, "The file is empty, see."), (false, written)] {
+        let f = crate::runner::stand_in::fixture();
+        let forks = Arc::new(super::stand_in::StandInForks::default());
+        assert!(f.host.forks.set(forks.clone()).is_ok());
+        f.host
+            .serves_admitted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (f, owner, reference) = forkable_with(f, json!(["prefrontal-core"])).await;
+        let mut session = f.runner.session(&reference).unwrap().unwrap();
+        session.render_tags = numbered;
+        f.runner
+            .store
+            .write(&reference, |tx| tx.put_session(&session, 0))
+            .unwrap();
+        f.runner.store.content.forget_cleans(&reference);
+        let prepared = f
+            .call(&owner, ops::SESSION_FORK_PREPARE, json!({}))
+            .await
+            .unwrap();
+        let fork_id = prepared["fork_id"].as_str().unwrap();
+        let stored = || -> ForkRecord {
+            let read = f.runner.store.read(&reference, |tx| tx.fork(fork_id));
+            read.unwrap().unwrap()
+        };
+        let ask: AskRecord = serde_json::from_value(json!({
+            "question": "What is in it?", "attempts": 1,
+            "flight": {"attempt": 1, "run_id": "fork-run", "question_mid": "side", "steps": 1},
+        }))
+        .unwrap();
+        f.runner
+            .store
+            .write(&reference, |tx| tx.put_fork_ask(fork_id, "side", &ask))
+            .unwrap();
+        let reply = assistant(
+            "fork-reply",
+            json!([{"type": "text", "text": written}]),
+            "stop",
+        );
+        let mut answer = decide("side", &[reply]);
+        answer.kept = vec!["side".into()];
+        f.runner
+            .fork_answered(forks.as_ref(), &stored(), "side", "fork-run", &mut answer)
+            .unwrap();
+        assert_eq!(answer.reply.answer, told, "numbered: {numbered}");
+        let request = json!({"fork_id": fork_id, "ask_id": "side", "question": "What is in it?"});
+        let again = f
+            .call(&owner, ops::SESSION_FORK_ASK, request)
+            .await
+            .unwrap();
+        assert_eq!(again, json!(answer.reply));
+        let branch = f.runner.fork_branch(&stored());
+        assert_eq!(branch, [("What is in it?".to_owned(), written.to_owned())]);
+    }
+}
+
 /// A refresh of generation `generation` whose plan lets `callers` prepare forks.
 fn refresh_with_callers(callers: Value, generation: u64) -> Value {
     let mut plan = crate::runner::tests::worker_plan();
@@ -767,4 +828,385 @@ async fn a_fork_is_prepared_only_on_a_head_with_a_served_request() {
     f.observe(&reference).await;
     let prepared = f.call(&owner, ops::SESSION_FORK_PREPARE, json!({})).await;
     assert!(prepared.is_ok(), "{prepared:?}");
+}
+
+fn retired(session_ref: &str) -> ForkRecord {
+    serde_json::from_value(json!({
+        "fork_id": "fork_old", "session_ref": session_ref, "principal": "caller",
+        "head": "ses_head", "child": "ses_forkx", "at": "msg_1", "model": {},
+        "prepared_at_ms": 1, "active_at_ms": 1,
+    }))
+    .unwrap()
+}
+
+/// The record of a chat that was over when its computer's backup was made names the folders of
+/// that computer. Whatever lies there on this one isn't the module's to delete, and the
+/// fork's clean-up doesn't wait for it.
+#[tokio::test]
+async fn a_forks_files_are_erased_only_in_the_modules_folder() {
+    use crate::runner::host::PrivateHostPaths;
+    use crate::runner::store::harness_content::ContentLocator;
+
+    let f = crate::runner::stand_in::fixture_for(crate::runner::host::PI);
+    let mut owner = crate::runner::stand_in::owner();
+    owner.identity = subc_protocol::BindIdentity::new(crate::runner::host::PI, "forked");
+    let hello = json!({"prompt": "hello", "send_id": "first"});
+    f.call(&owner, "session.send", hello).await.unwrap();
+    let reference = owner.session_ref().unwrap();
+    f.handover_finished(&reference).await;
+    let root = f._dir.path().canonicalize().unwrap();
+    let (data, elsewhere) = (root.join("data"), root.join("another-computers-data"));
+    std::fs::create_dir(&data).unwrap();
+    f.runner.set_harness_move_root(data.clone());
+    let fork = retired(&reference);
+    let id = "0c5c1f0e-0000-4000-8000-000000000001".to_owned();
+    for (folder, erased) in [(&data, true), (&elsewhere, false)] {
+        let chat = folder.join(&id);
+        let claude = chat
+            .join("config/projects/-work")
+            .join(format!("{id}.jsonl"));
+        let steps = chat.join("home/.gemini/antigravity-cli/conversations");
+        for content in [
+            ContentLocator::Pi {
+                file: chat.join("session.jsonl"),
+                session: id.clone(),
+            },
+            ContentLocator::ClaudeCode {
+                file: claude,
+                session: id.clone(),
+            },
+            ContentLocator::Antigravity {
+                file: steps.join(format!("{id}.db")),
+                session: id.clone(),
+                executable: "/agent".into(),
+                version: "1".into(),
+                sha256: "0".into(),
+            },
+        ] {
+            let harness = content.harness();
+            let mut session = f.runner.session(&reference).unwrap().unwrap();
+            session.content = Some(content);
+            session.launch.private_host_paths = Some(PrivateHostPaths {
+                holder_id: "pi-forked".into(),
+                session_dir: chat.clone(),
+            });
+            f.runner
+                .store
+                .write(&reference, |tx| tx.put_session(&session, 1))
+                .unwrap();
+            let base = match harness {
+                crate::runner::host::PI => chat.join(".thalamus-fork_old.json"),
+                crate::runner::host::CLAUDE_CODE => {
+                    claude_code::base_path(&f.runner, &fork).unwrap().unwrap()
+                }
+                _ => antigravity::base_path(&f.runner, &fork).unwrap().unwrap(),
+            };
+            assert!(base.starts_with(folder), "{base:?}");
+            std::fs::create_dir_all(base.parent().unwrap()).unwrap();
+            std::fs::write(&base, b"{}").unwrap();
+            let done = match harness {
+                crate::runner::host::PI => pi::remove_base(&f.runner, &fork),
+                crate::runner::host::CLAUDE_CODE => claude_code::erase_base(&f.runner, &fork),
+                _ => antigravity::erase_base(&f.runner, &fork),
+            };
+            assert!(done, "{harness}: the clean-up goes on");
+            assert_eq!(!base.exists(), erased, "{harness}: {base:?}");
+        }
+    }
+}
+
+/// After a restart of the module, the account of a head that hasn't run since isn't known.
+/// Routing is asked all the same: without an answer the plugin would take a sign-in of its own.
+#[tokio::test]
+async fn a_fork_without_a_known_account_goes_out_on_the_one_routing_names() {
+    let f = crate::runner::stand_in::fixture();
+    let forks = Arc::new(super::stand_in::StandInForks::default());
+    assert!(f.host.forks.set(forks).is_ok());
+    let (f, _owner, reference) = forkable_with(f, json!(["prefrontal-core"])).await;
+    let fake = crate::routing::tests::Fake::new();
+    *fake.answer.lock().unwrap() =
+        Ok(json!({"account": {"account_id": "a", "credential_id": "c"}}));
+    f.runner
+        .set_routing(crate::routing::Relay::new(fake.clone()));
+    let flight = |model: Value| {
+        let mut fork = retired(&reference);
+        fork.model = model;
+        let ask: AskRecord = serde_json::from_value(json!({
+            "question":"side", "attempts":1,
+            "flight":{"attempt":1,"run_id":"fork-run","question_mid":"msg_question"},
+        }))
+        .unwrap();
+        f.runner
+            .store
+            .write(&reference, |tx| tx.put_fork_ask(&fork.fork_id, "ask", &ask))
+            .unwrap();
+        Flight::of(
+            &fork,
+            "ask",
+            ask.flight.as_ref().unwrap(),
+            json!({}),
+            json!({}),
+        )
+    };
+    let known = flight(json!({"providerID": "anthropic", "id": "opus"}));
+    f.runner.fork_admit(&known).await.unwrap();
+    assert_eq!(known.routing_reply()["choice"]["account_id"], "a");
+    let asked = fake.account_requests().pop().unwrap();
+    assert_eq!(asked["provider"], "anthropic");
+    assert_eq!(asked["model"], "opus");
+    assert!(asked.get("requested_account").is_none(), "{asked}");
+
+    // A company gateway's model is named by the provider it serves; routing gets its own name.
+    let gateway = std::collections::BTreeMap::from([("acme".to_owned(), "anthropic".to_owned())]);
+    f.runner.serves.1.replace(gateway);
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            let mut session = tx.session::<SessionRecord>()?.unwrap();
+            session.head_selection = Default::default();
+            session.launch.model = Some(crate::management::OpenModel {
+                provider: "acme".into(),
+                id: "opus".into(),
+            });
+            tx.put_session(&session, f.runner.now())
+        })
+        .unwrap();
+    for (model, provider) in [("opus", "acme"), ("haiku", "anthropic")] {
+        let asks = flight(json!({"providerID": "anthropic", "id": model}));
+        f.runner.fork_admit(&asks).await.unwrap();
+        let asked = fake.account_requests().pop().unwrap();
+        assert_eq!(
+            (&asked["provider"], &asked["model"]),
+            (&json!(provider), &json!(model))
+        );
+    }
+
+    *fake.answer.lock().unwrap() = Err(json!({"code": "account_pool_exhausted"}));
+    let refused = flight(json!({"providerID": "anthropic", "id": "opus"}));
+    f.runner.fork_admit(&refused).await.unwrap_err();
+    assert_eq!(refused.routing_reply(), json!({"choice": null}));
+}
+
+#[test]
+fn fork_flight_reads_an_older_record_without_a_budget_hold() {
+    let old = json!({"attempt":1,"run_id":"side-run","question_mid":"side"});
+    let record: FlightRecord = serde_json::from_value(old.clone()).unwrap();
+    assert!(record.budget_hold.is_none());
+    assert_eq!(json!(record), old);
+}
+
+fn held_fork_ask(steps: u64, settled: &[u64]) -> AskRecord {
+    serde_json::from_value(json!({
+        "question":"side", "attempts":1, "allowed_tools":[],
+        "flight":{"attempt":1,"run_id":"side-run","question_mid":"side","steps":steps,
+            "settled_steps":settled,
+            "budget_hold":{"hold_id":"fork-hold","expires_at_ms":2000000,"admission_id":"fork-admission"}},
+    })).unwrap()
+}
+
+#[tokio::test]
+async fn stopped_fork_gives_back_only_holds_with_no_unaccounted_request() {
+    let (f, _, reference) = forkable(json!([])).await;
+    let host = super::stand_in::StandInForks::default();
+    let fork = retired(&reference);
+    for (steps, settled, releases) in [
+        (0, &[][..], true),
+        (1, &[1][..], true),
+        (1, &[][..], false),
+        (2, &[1][..], false),
+        (2, &[2][..], false),
+        (2, &[1, 2][..], true),
+    ] {
+        let ask = held_fork_ask(steps, settled);
+        f.runner
+            .store
+            .write(&reference, |tx| {
+                tx.put_fork(&fork.fork_id, &fork.child, &fork)?;
+                tx.put_fork_ask(&fork.fork_id, "side", &ask)
+            })
+            .unwrap();
+        let mut stopped = decide_reply("side", ForkReply::failed(RunUsage::new()));
+        f.runner
+            .fork_answered(&host, &fork, "side", "side-run", &mut stopped)
+            .unwrap();
+        let release = f.runner.store.next_budget_release().unwrap();
+        assert_eq!(
+            release.is_some(),
+            releases,
+            "grants={steps}, accounted={settled:?}"
+        );
+        if let Some(release) = release {
+            assert_eq!(release.hold_id, "fork-hold");
+            f.runner
+                .store
+                .settle_budget_release(&release, true, 1_000)
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn fork_restart_does_not_queue_an_already_settled_release_again() {
+    let (f, _, reference) = forkable(json!([])).await;
+    let host = super::stand_in::StandInForks::default();
+    let fork = retired(&reference);
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            tx.put_fork(&fork.fork_id, &fork.child, &fork)?;
+            tx.put_fork_ask(&fork.fork_id, "side", &held_fork_ask(1, &[1]))
+        })
+        .unwrap();
+    f.runner.fork_recover(&host, &fork).await.unwrap();
+    let release = f.runner.store.next_budget_release().unwrap().unwrap();
+    assert_eq!(release.hold_id, "fork-hold");
+    f.runner
+        .store
+        .settle_budget_release(&release, true, 1_000)
+        .unwrap();
+    f.runner.fork_recover(&host, &fork).await.unwrap();
+    assert!(f.runner.store.next_budget_release().unwrap().is_none());
+}
+
+async fn later_fork_step(verdict: Value) -> (Value, u64) {
+    let f = crate::runner::stand_in::fixture();
+    let host = Arc::new(super::stand_in::StandInForks::default());
+    assert!(f.host.forks.set(host.clone()).is_ok());
+    let (f, owner, reference) = forkable_with(f, json!(["prefrontal-core"])).await;
+    let fake = crate::routing::tests::Fake::new();
+    fake.budget_lists
+        .lock()
+        .unwrap()
+        .insert(cortexkit_role_budget::BUDGET_UNPRICED_EXTEND_CAPABILITY.into());
+    *fake.verdict_reply.lock().unwrap() = Ok(verdict);
+    f.runner
+        .set_routing(crate::routing::Relay::new(fake.clone()));
+    let fork = retired(&reference);
+    let ask = held_fork_ask(1, &[1]);
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            tx.put_fork(&fork.fork_id, &fork.child, &fork)?;
+            tx.put_fork_ask(&fork.fork_id, "side", &ask)
+        })
+        .unwrap();
+    let record = ask.flight.as_ref().unwrap();
+    let flight = Arc::new(Flight::of(&fork, "side", record, json!({}), json!({})));
+    flight.admit(crate::routing::ForkAdmitted {
+        module: "router".into(),
+        admission_id: "fork-admission".into(),
+        service_tier: None,
+        account: crate::routing::Choice {
+            account_id: "a".into(),
+            credential_id: "fork-credential".into(),
+            method: None,
+            provider: None,
+        },
+        budget_hold: record.budget_hold.clone(),
+    });
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    assert!(flight
+        .tool_run
+        .set(Arc::new(tools::ToolRun::new(&flight, ask.policy, deadline)))
+        .is_ok());
+    let mut claim = host.forks().claim(&fork.fork_id).unwrap();
+    claim.fly(flight.clone());
+    let decision = f
+        .runner
+        .fork_step_for(owner.harness(), &fork.fork_id, &flight.run_id)
+        .await;
+    let calls = fake.calls.lock().unwrap();
+    let asked: Vec<_> = calls
+        .iter()
+        .filter(|(_, op, _)| op == "budget.verdict")
+        .collect();
+    let [(_, _, question)] = asked.as_slice() else {
+        panic!("expected one verdict before the grant, got {asked:?}")
+    };
+    assert_eq!(question["hold_id"], "fork-hold");
+    assert_eq!(question["credential_id"], "fork-credential");
+    assert_eq!(
+        question["request_id"],
+        crate::runner::spend_check::verdict_id("fork-admission", "side-run", 2, "fork-credential")
+    );
+    assert!(question.get("est_cost_nanos").is_none());
+    assert!(!f.runner.stopped_at_spending_limit(&reference));
+    (decision, flight.steps())
+}
+
+#[tokio::test]
+async fn second_fork_step_asks_the_budget_owner_on_the_forks_own_hold() {
+    for verdict in [json!({"decision":"allow"}), json!({"unreadable":"answer"})] {
+        let (grant, steps) = later_fork_step(verdict).await;
+        assert_eq!(grant["step"], 2);
+        assert_eq!(steps, 2);
+    }
+}
+
+#[tokio::test]
+async fn a_denied_fork_step_ends_the_question_with_what_it_spent() {
+    let f = crate::runner::stand_in::fixture();
+    let host = Arc::new(super::stand_in::StandInForks::default());
+    host.two_steps
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(f.host.forks.set(host).is_ok());
+    let (f, owner, reference) = forkable_with(f, json!(["prefrontal-core"])).await;
+    f.runner.set_fork_tools_on(owner.harness(), true);
+    let prepared = f
+        .call(&owner, ops::SESSION_FORK_PREPARE, json!({}))
+        .await
+        .unwrap();
+    let fork_id = prepared["fork_id"].as_str().unwrap();
+    let fake = crate::routing::tests::Fake::new();
+    fake.budget_lists
+        .lock()
+        .unwrap()
+        .insert(cortexkit_role_budget::BUDGET_UNPRICED_EXTEND_CAPABILITY.into());
+    *fake.answer.lock().unwrap() = Ok(json!({"account":{"account_id":"a","credential_id":"c"},
+        "budget_hold":{"hold_id":"fork-hold","expires_at_ms":2000000}}));
+    f.runner
+        .set_routing(crate::routing::Relay::new(fake.clone()));
+    let limit = json!({"scope":"overall", "period":"month", "limit_nanos":80_000,
+        "spent_nanos":80_000, "resets_at_ms":2_000_000});
+    for (index, verdict) in [
+        json!({"decision":"refuse", "limit":limit}),
+        json!({"decision":"pending", "limit":limit, "card_id":"card-a"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        *fake.verdict_reply.lock().unwrap() = Ok(verdict);
+        let ask_id = format!("side-{index}");
+        let question = json!({"fork_id":fork_id, "ask_id":ask_id, "question":"side",
+            "allowed_tools":["test"]});
+        let reply = f
+            .call(&owner, ops::SESSION_FORK_ASK, question.clone())
+            .await
+            .unwrap();
+        assert_eq!(reply["finish"], "model_error", "{reply}");
+        assert_eq!(reply["answer"], "");
+        assert_eq!(reply["usage"]["input_tokens"], 8, "{reply}");
+        let again = f
+            .call(&owner, ops::SESSION_FORK_ASK, question)
+            .await
+            .unwrap();
+        assert_eq!(
+            again, reply,
+            "the answer is kept, so it isn't asked and paid twice"
+        );
+        assert!(!f.runner.stopped_at_spending_limit(&reference));
+        let ask = f
+            .runner
+            .store
+            .read(&reference, |tx| tx.fork_ask::<AskRecord>(fork_id, &ask_id))
+            .unwrap()
+            .unwrap();
+        assert!(ask.flight.is_none(), "a refused ask no longer has a flight");
+        let release = f.runner.store.next_budget_release().unwrap().unwrap();
+        assert_eq!(release.hold_id, "fork-hold");
+        f.runner
+            .store
+            .settle_budget_release(&release, true, 1_000)
+            .unwrap();
+    }
 }

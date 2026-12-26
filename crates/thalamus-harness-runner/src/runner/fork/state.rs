@@ -42,6 +42,8 @@ pub struct Flight {
     pub step: Value,
     /// The head's account the fork must be served on, when the head's was routed.
     pub account: Option<super::FrozenAccount>,
+    /// The provider and model that the fork's request goes to, as routing names them.
+    route: Option<(String, String)>,
     /// The head's system text and tools, which the child's sessions offer.
     pub tools: Value,
     pub effort_change: Option<super::effort::Change>,
@@ -67,6 +69,43 @@ pub struct Flight {
 }
 
 impl Flight {
+    /// The attempt `record` of the ask `ask_id` on `fork`, as every host makes it.
+    pub fn of(
+        fork: &super::ForkRecord,
+        ask_id: &str,
+        record: &super::FlightRecord,
+        step: Value,
+        tools: Value,
+    ) -> Self {
+        let fleet = crate::runner::provider_names::fleet_provider;
+        // A fork that an earlier build prepared can name the account's provider as Pi does.
+        let account = fork.account.clone().map(|mut account| {
+            account.provider = fleet(&account.provider).to_owned();
+            account
+        });
+        let mut flight = Self::new(
+            fork.fork_id.clone(),
+            ask_id.to_owned(),
+            record.attempt,
+            record.run_id.clone(),
+            fork.session_ref.clone(),
+            fork.child.clone(),
+            step,
+            account,
+            tools,
+        );
+        // The head's account names its provider and model itself, when the module knows it.
+        flight.route = flight.route.or_else(|| {
+            let provider = fork.model["providerID"].as_str()?;
+            let model = fork.model["id"].as_str()?;
+            Some((fleet(provider).to_owned(), model.to_owned()))
+        });
+        flight.steps.store(record.steps, Ordering::SeqCst);
+        flight
+    }
+
+    /// An attempt without a stored fork, as tests need it. Hosts use [`Self::of`], which also
+    /// says what to ask routing for.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         fork_id: String,
@@ -87,6 +126,9 @@ impl Flight {
             session_ref,
             child,
             step,
+            route: account
+                .as_ref()
+                .map(|account| (account.provider.clone(), account.model.clone())),
             account,
             tools,
             effort_change: None,
@@ -105,6 +147,11 @@ impl Flight {
     pub fn with_effort(mut self, change: Option<super::effort::Change>) -> Self {
         self.effort_change = change;
         self
+    }
+
+    /// The provider and model to ask routing for.
+    pub fn route(&self) -> Option<(String, String)> {
+        self.route.clone()
     }
 
     pub fn effort_sent(&self) {
@@ -158,9 +205,16 @@ impl Flight {
         self.steps.load(Ordering::SeqCst)
     }
 
-    /// Preserve the first refusal of the initial request. Refusals after that request
-    /// do not replace the error recorded here.
+    /// Preserve the first refusal of the initial request. A spending denial of a later
+    /// request is kept, too: it ends the question, whatever the host makes of it.
     pub fn refuse(&self, refusal: crate::runner::Refusal) {
+        if refusal.code == cortexkit_role_budget::SPEND_LIMIT_REACHED {
+            // A host can echo the code, but only the budget check knows the limit.
+            if super::spending::is_budget_refusal(&refusal) {
+                *self.refusal.lock().unwrap_or_else(|p| p.into_inner()) = Some(refusal);
+            }
+            return;
+        }
         // A question one of whose requests went out has an answer, if a failed one.
         let sent = refusal.code == cortexkit_role_llm_runner::errors::CATALOG_WITHDRAWN
             && self

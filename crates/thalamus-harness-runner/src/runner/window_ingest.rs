@@ -3,9 +3,9 @@ use super::dispatched_calls::DispatchMark;
 use super::host_journal::PiHostFacts;
 use super::window::unreadable;
 use super::{store, Runner};
-use crate::bridge::shim_v4::{Assigned, Batch, BatchAck, Step};
+use crate::bridge::shim_v4::{Assigned, Batch, BatchAck, Step, StepFacts};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod opencode_steers;
 pub use opencode_steers::OpencodeOrder;
@@ -14,10 +14,55 @@ pub use opencode_steers::OpencodeOrder;
 pub enum Observe<'a> {
     Default,
     Publish(PiHostFacts<'a>),
-    Opencode(&'a OpencodeOrder),
-    /// Store the messages and leave it to the caller to have the runs observed: more of
-    /// what the host wrote for the turn has to be taken in first.
-    Later(Option<&'a OpencodeOrder>),
+    /// One of the batches a read of the host's history is stored in.
+    Part(PartOfRead<'a>),
+}
+
+/// One batch of a read of the host's history that is stored in several.
+#[derive(Clone, Copy)]
+pub struct PartOfRead<'a> {
+    /// The rows' places in OpenCode's ordered history. It may also name messages already
+    /// stored, as witnesses, not as writes.
+    pub order: Option<&'a OpencodeOrder>,
+    /// The same one for every batch of the read, in the order they are stored.
+    pub so_far: &'a ReadSoFar,
+    /// What the read goes on with after this batch.
+    pub then: Then,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Then {
+    /// Nothing: the runs are observed.
+    End,
+    /// The person's next prompt. The runs are observed if the turn before it is over, so
+    /// that a long history's runs end as it is taken in, and not all in one write.
+    Prompt,
+    /// More of the same turn, or a reply the caller has yet to look at. The runs are not
+    /// observed: they would be seen without the rest of the turn's replies.
+    MoreOfTheTurn,
+}
+
+/// What the batches of a read stored so far say about the rows after them, so that how a
+/// read is cut into batches doesn't decide which of its turns are runs of their own.
+#[derive(Default)]
+pub struct ReadSoFar {
+    /// When the turn of the last row stored ended, by the reply that ended it.
+    turn_ended_at: std::sync::Mutex<Option<u64>>,
+}
+
+impl ReadSoFar {
+    fn turn_ended_at(&self) -> Option<u64> {
+        *self.turn_ended_at.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn set_turn_ended_at(&self, at: Option<u64>) {
+        *self.turn_ended_at.lock().unwrap_or_else(|p| p.into_inner()) = at;
+    }
+
+    /// The next row follows one that isn't stored.
+    pub fn row_left_out(&self) {
+        self.set_turn_ended_at(None);
+    }
 }
 
 impl Runner {
@@ -81,43 +126,21 @@ impl Runner {
             .await
     }
 
-    /// Take in a batch read from OpenCode's ordered native history. `order` may also
-    /// include already stored messages from the same read as witnesses, not as writes.
-    pub async fn batch_opencode_read_at(
+    /// Take in one batch of a read of the host's history that is stored in several. When
+    /// the last of them says [`Then::MoreOfTheTurn`], the caller reports the host once it
+    /// has dealt with what follows ([`Runner::host_reported`]).
+    pub async fn batch_of_read(
         &self,
         session_ref: &str,
         batch: Batch,
         read_at: DispatchMark,
-        order: &OpencodeOrder,
+        part: PartOfRead<'_>,
     ) -> Result<BatchAck, &'static str> {
         let mut guard = Some(self.bridge_lock(session_ref).await?);
         Box::pin(self.batch_locked_inner(
             session_ref,
             batch,
-            Some(Observe::Opencode(order)),
-            &mut guard,
-            None,
-            read_at,
-        ))
-        .await
-    }
-
-    /// Take in the messages before a reply that the host wrote as stopped. No run ends
-    /// here, so that the runner has the reply's usage before its run's end
-    /// ([`Runner::drop_stopped_reply`]). The caller reports the host once it is done
-    /// ([`Runner::host_reported`]). `order` is as for [`Self::batch_opencode_read_at`].
-    pub async fn batch_before_stopped_reply(
-        &self,
-        session_ref: &str,
-        batch: Batch,
-        read_at: DispatchMark,
-        order: Option<&OpencodeOrder>,
-    ) -> Result<BatchAck, &'static str> {
-        let mut guard = Some(self.bridge_lock(session_ref).await?);
-        Box::pin(self.batch_locked_inner(
-            session_ref,
-            batch,
-            Some(Observe::Later(order)),
+            Some(Observe::Part(part)),
             &mut guard,
             None,
             read_at,
@@ -247,7 +270,11 @@ impl Runner {
         if session.expired_at.is_some() {
             return Err("session_expired");
         }
-        if session.parked {
+        // A chat that is being brought back from the backup takes in what its host's store
+        // holds beyond this index. All of it was written on the computer that the backup is
+        // from, so it is over: it belongs to no run here and starts none.
+        let history = self.store.cuts.gate.settling(session_ref);
+        if session.parked && !history {
             return Err("host_parked");
         }
         if !session.excluded_message_ids.is_empty() {
@@ -292,9 +319,9 @@ impl Runner {
         };
         // The plan carries a removed entry's run, write time and delivery for the same
         // message stored again, including a new id mapped by earlier_ids. The surviving
-        // mid_owner table is consulted only for user ids and parent ids below: a reply
-        // with no parent needs the plan's run, or it would take the newest kept entry's
-        // run. Usage/step marks, recorded calls and part numbers survive the cut separately
+        // mid_owner table is consulted below only for user ids, parent ids and the messages a
+        // change of harness brought along: any other reply with no parent needs the plan's
+        // run, or it would take the newest kept entry's run. Usage/step marks, recorded calls and part numbers survive the cut separately
         // (store::truncate's module notes); they don't supply that reply's run.
         let replayed = match (moving.is_none(), observe) {
             (true, Some(Observe::Publish(PiHostFacts { replay, .. }))) => {
@@ -333,6 +360,8 @@ impl Runner {
         {
             return Err("invalid_message");
         }
+        #[cfg(any(test, feature = "test-seams"))]
+        let part = super::tests_intake_cost::part("batch: decode");
         let now = self.now();
         let codec = store::entry_codec::for_session(&session).map_err(unreadable!())?;
         let mut decoded: Vec<_> = batch
@@ -342,16 +371,15 @@ impl Runner {
                 store::entry_codec::decode_with_id(codec, &message.message, &message.mid)
             })
             .collect();
-        for facts in batch.steps.iter().flat_map(|step| &step.step_facts) {
-            for (message, entry) in batch.messages.iter().zip(&mut decoded) {
-                if message.mid == facts.mid {
-                    fill_step_facts(&mut entry.run_facts, facts);
-                    if facts.continues_turn {
-                        entry.turn = false;
-                    }
-                    if facts.pictures.is_some() {
-                        entry.pictures.clone_from(&facts.pictures);
-                    }
+        let facts_of = facts_by_mid(&batch.steps);
+        for (message, entry) in batch.messages.iter().zip(&mut decoded) {
+            for facts in facts_of.get(message.mid.as_str()).into_iter().flatten() {
+                fill_step_facts(&mut entry.run_facts, facts);
+                if facts.continues_turn {
+                    entry.turn = false;
+                }
+                if facts.pictures.is_some() {
+                    entry.pictures.clone_from(&facts.pictures);
                 }
             }
         }
@@ -407,6 +435,10 @@ impl Runner {
             }
             return Err("invalid_message");
         }
+        #[cfg(any(test, feature = "test-seams"))]
+        drop(part);
+        #[cfg(any(test, feature = "test-seams"))]
+        let part = super::tests_intake_cost::part("batch: attribute before the write");
         // A turn stored earlier without an owner may have one by now. Settle it first, so
         // the entries below follow its run (a rewrite settled it before planning its cut or copy).
         if moving.is_none() {
@@ -463,13 +495,15 @@ impl Runner {
             _ => None,
         };
         let native_order = match observe {
-            Some(Observe::Opencode(order) | Observe::Later(Some(order)))
-                if opencode && moving.is_none() =>
-            {
-                Some(order)
-            }
+            Some(Observe::Part(PartOfRead {
+                order: Some(order), ..
+            })) if opencode && moving.is_none() => Some(order),
             _ => None,
         };
+        // The runs of the messages that a change of harness brought into this session. They
+        // ended on the other harness, so a message has the one that it had there: none of
+        // them passes to the messages that follow it.
+        let mut brought: BTreeMap<String, String> = BTreeMap::new();
         let (mut current, fresh_users, mut active_run, limit_stop, promotion_owners) = self
             .store
             .snapshot(session_ref, |tx| {
@@ -477,6 +511,12 @@ impl Runner {
                     // The planned cut or copy has not been written yet.
                     Some((moving, _)) => moving.newest_kept_run(),
                     None => tx.newest_entry_run(&session.lineage)?.flatten(),
+                };
+                // A run without a record ended before the chat came here, so nothing new belongs
+                // to it. Only a history that is still being brought back can go on with one.
+                let current = match current {
+                    Some(run) if !history && !tx.has_run_record(&run)? => None,
+                    current => current,
                 };
                 let active_run = if session.head {
                     tx.live_runs::<super::RunRecord>()?
@@ -495,6 +535,9 @@ impl Runner {
                     } else {
                         entry.parent_mid
                     };
+                    let from_before = tx.brought_run(&message.mid)?;
+                    let parent =
+                        parent.filter(|mid| from_before.is_none() || *mid != message.mid.as_str());
                     if let Some(mid) = parent {
                         if let Some((owner, delivery)) = tx.mid_owner(mid)? {
                             messages.insert(mid.into(), owner);
@@ -502,6 +545,12 @@ impl Runner {
                                 deliveries.insert(mid.into(), delivery);
                             }
                         }
+                    }
+                    // A send delivered here can have been stored under the id that a brought
+                    // message has, where ids follow from the content. Its receipt says so.
+                    if let Some(run) = from_before.filter(|_| !messages.contains_key(&message.mid))
+                    {
+                        brought.insert(message.mid.clone(), run);
                     }
                     let unnumbered = match tx.message_assignment(&message.mid)? {
                         None => true,
@@ -569,7 +618,11 @@ impl Runner {
         // completed is a new loop, and so a new run, not part of the active one. A turn
         // typed before it completed was folded into the running loop and joins it.
         let mut latest_user: Option<String> = None;
-        let mut loop_ended_at: Option<u64> = None;
+        let so_far = match observe {
+            Some(Observe::Part(part)) => Some(part.so_far),
+            _ => None,
+        };
+        let mut loop_ended_at = so_far.and_then(ReadSoFar::turn_ended_at);
         // Whether the newest user turn came after the loop before it ended.
         let mut new_loop = false;
         // Turns that would start or join a person's run while a delivery handed to the host
@@ -613,6 +666,8 @@ impl Runner {
                 // the entries of the turn that the matched trigger started.
                 current = Some(owner.clone());
                 current.clone()
+            } else if let Some(owner) = brought.get(&m.mid) {
+                Some(owner.clone())
             } else if entry.role == Some("user") && entry.turn {
                 let earlier_run = restored(&m.mid).map(|removed| removed.run_id.clone());
                 let mut owner = match &earlier_run {
@@ -639,6 +694,7 @@ impl Runner {
                 if earlier_run.is_none()
                     && owner.is_none()
                     && session.head
+                    && !history
                     && fresh_users.contains(&m.mid)
                     && session
                         .hosted_since
@@ -785,9 +841,18 @@ impl Runner {
         } else {
             self.person_effort_fact(&session)
         };
+        #[cfg(any(test, feature = "test-seams"))]
+        drop(part);
         let harness = session.harness.clone();
+        let rows = if self.intake_running(session_ref) {
+            super::subscribe::WindowRows::History {
+                more: matches!(observe, Some(Observe::Part(part)) if part.then != Then::End),
+            }
+        } else {
+            super::subscribe::WindowRows::Live
+        };
         let (assigned, commit_seq, cut_ready) = self
-            .write_sealed_window(session_ref, &harness, block_order_at, |tx| {
+            .write_sealed_window(session_ref, &harness, block_order_at, rows, |tx| {
                 if let Some((moving, earlier)) = &moving {
                     moving.write(tx, now)?;
                     super::lineage::rewrite_step(session_ref, super::lineage::RewriteStep::Moved)?;
@@ -839,13 +904,15 @@ impl Runner {
                     })
                     .collect::<rusqlite::Result<_>>()?;
                 let assigned = tx.ingest_decoded_window(&session, &inputs, &decoded, None)?;
+                let assigned_mids: BTreeSet<&str> =
+                    assigned.iter().map(|entry| entry.mid.as_str()).collect();
                 if moving.is_some() {
                     super::lineage::rewrite_step(session_ref, super::lineage::RewriteStep::Stored)?;
                 }
                 for (at, message) in batch.messages.iter().enumerate() {
                     if decoded[at].run_facts.errored
                         && session.harness == crate::runner::host::CLAUDE_CODE
-                        && assigned.iter().any(|entry| entry.mid == message.mid)
+                        && assigned_mids.contains(message.mid.as_str())
                     {
                         if let Some(owner) = &owners[at] {
                             if let Some(mut run) = tx.run_state::<super::RunRecord>(owner)? {
@@ -897,7 +964,7 @@ impl Runner {
                 }
                 let mut fresh = fresh;
                 for (at, message) in batch.messages.iter().enumerate() {
-                    if !assigned.iter().any(|entry| entry.mid == message.mid) {
+                    if !assigned_mids.contains(message.mid.as_str()) {
                         fresh[at] = false;
                     }
                 }
@@ -906,9 +973,9 @@ impl Runner {
                 let stored: Vec<_> = deferred
                     .iter()
                     .filter(|turn| {
-                        assigned
-                            .iter()
-                            .any(|entry| turn["mid"] == entry.mid.as_str())
+                        turn["mid"]
+                            .as_str()
+                            .is_some_and(|mid| assigned_mids.contains(mid))
                     })
                     .collect();
                 if !stored.is_empty() {
@@ -928,6 +995,10 @@ impl Runner {
                 let call_keys = super::call_identity::CallKeys::of(&session);
                 for ((message, fresh), owner) in batch.messages.iter().zip(&fresh).zip(&owners) {
                     if *fresh {
+                        // No reader waits for the calls of a run that ended elsewhere.
+                        let owner = owner
+                            .as_ref()
+                            .filter(|_| !brought.contains_key(&message.mid));
                         super::call_records::results_stored(tx, codec, &message.message, now)?;
                         super::call_records::bind_chained_result(
                             tx,
@@ -942,7 +1013,7 @@ impl Runner {
                             super::subscribe::record_stored_opencode2(
                                 tx,
                                 &message.message,
-                                owner.as_deref(),
+                                owner.map(String::as_str),
                                 stored_order,
                                 batch.historical,
                             )?;
@@ -952,20 +1023,18 @@ impl Runner {
                             // Pi's extension reports its own lifecycle as canonical frames.
                             let entry = super::subscribe::AnthropicEntry {
                                 mid: &message.mid,
-                                owner: owner.as_deref(),
+                                owner: owner.map(String::as_str),
                                 order: stored_order,
-                                facts: batch
-                                    .steps
-                                    .iter()
-                                    .flat_map(|step| &step.step_facts)
-                                    .find(|facts| facts.mid == message.mid),
+                                facts: facts_of
+                                    .get(message.mid.as_str())
+                                    .and_then(|facts| facts.first().copied()),
                             };
                             super::subscribe::record_anthropic(tx, &message.message, &entry)?;
                         } else if antigravity {
                             super::subscribe::record_stored_step(
                                 tx,
                                 &message.message,
-                                owner.as_deref(),
+                                owner.map(String::as_str),
                                 stored_order.expect("an Antigravity batch has an order"),
                             )?;
                         } else if session.harness == crate::runner::host::PI {
@@ -1025,11 +1094,9 @@ impl Runner {
                     if !fresh {
                         continue;
                     }
-                    if let Some(step) = batch
-                        .steps
-                        .iter()
-                        .flat_map(|step| &step.step_facts)
-                        .find(|facts| facts.mid == message.mid)
+                    if let Some(step) = facts_of
+                        .get(message.mid.as_str())
+                        .and_then(|facts| facts.first())
                         .and_then(|facts| facts.submit_step.as_ref())
                     {
                         super::structured::finish_split_step(tx, step, &session.lineage, now)?;
@@ -1038,7 +1105,8 @@ impl Runner {
                     let Some(run) = tx.run_state::<super::RunRecord>(owner)? else {
                         continue;
                     };
-                    if run.calls_lineage_changed {
+                    // No call of a finished history is still to be answered here.
+                    if run.calls_lineage_changed || history {
                         continue;
                     }
                     for call in super::tool_calls::calls(
@@ -1226,12 +1294,29 @@ impl Runner {
             #[cfg(feature = "runner-crash-hooks")]
             super::crash_hook::reached(cortexkit_role_llm_runner::points::TOOL_RESULT_RECORDED);
         }
+        if let Some(so_far) = so_far {
+            so_far.set_turn_ended_at(loop_ended_at);
+        }
         let observes = match observe {
-            None | Some(Observe::Later(_)) => false,
+            None => false,
             Some(Observe::Publish(facts)) => facts.observes,
-            Some(Observe::Default | Observe::Opencode(_)) => true,
+            Some(Observe::Default) => true,
+            Some(Observe::Part(PartOfRead { then, .. })) => match then {
+                Then::End => true,
+                Then::MoreOfTheTurn => false,
+                Then::Prompt => {
+                    loop_ended_at.is_some()
+                        && !self
+                            .store
+                            .snapshot(session_ref, |tx| tx.live_runs::<super::RunRecord>())
+                            .map_err(unreadable!())?
+                            .is_empty()
+                }
+            },
         };
         if observes {
+            #[cfg(any(test, feature = "test-seams"))]
+            let _part = super::tests_intake_cost::part("batch: observe the runs");
             Box::pin(self.observe_locked(session_ref, guard)).await;
         }
         self.settle_output_refs(&session, session_ref);
@@ -1416,6 +1501,7 @@ fn person_run(
         agent_id: None,
         budget_hold: None,
         spend_checks: None,
+        refuses_limit: false,
         state: "active".into(),
         reason: None,
         error: None,
@@ -1437,6 +1523,7 @@ fn person_run(
         rich_ui_steps: Vec::new(),
         reply_method: super::reply_method::for_start(session),
         reply_method_steps: Vec::new(),
+        turn_end_stamp: super::turn_end_stamp::Recorded::for_start(session),
         // A run the person started in the host carries no decision, and runs under
         // whatever model the host has in use.
         route_decision_id: None,
@@ -1517,6 +1604,18 @@ impl Runner {
     }
 }
 
+/// The facts reported with a batch by the message they are about, in the order the host gave
+/// them. A host that rewrote a long history sends one batch of thousands of messages with
+/// facts for each, and part of the batch is written while no other session can write, so no
+/// message may search all the facts for its own.
+fn facts_by_mid(steps: &[Step]) -> BTreeMap<&str, Vec<&StepFacts>> {
+    let mut found: BTreeMap<&str, Vec<&StepFacts>> = BTreeMap::new();
+    for facts in steps.iter().flat_map(|step| &step.step_facts) {
+        found.entry(facts.mid.as_str()).or_default().push(facts);
+    }
+    found
+}
+
 /// Lay the facts a host reported about the model step that wrote a message (see
 /// [`crate::bridge::shim_v4::StepFacts`]) over what the message's codec read from its body,
 /// filling only what the body didn't say: a body that names its provider or model keeps
@@ -1582,8 +1681,35 @@ pub fn fill_step_facts(
 #[cfg(test)]
 mod step_facts_tests {
     use super::*;
-    use crate::bridge::shim_v4::StepFacts;
     use cortexkit_role_llm_runner::run::StepUsage;
+
+    /// A message's facts are found without searching the batch's. More than one report about
+    /// a message keeps the host's order, also across the batch's steps: the first one counts
+    /// where a single one is asked for.
+    #[test]
+    fn a_batchs_facts_are_kept_by_message_in_the_hosts_order() {
+        let facts = |mid: &str, model: &str| StepFacts {
+            mid: mid.into(),
+            model: model.into(),
+            ..Default::default()
+        };
+        let step = |step_facts| Step {
+            step_facts,
+            ..Default::default()
+        };
+        let steps = [
+            step(vec![facts("a", "first"), facts("b", "only")]),
+            step(vec![facts("a", "second")]),
+        ];
+        let found = facts_by_mid(&steps);
+        let models = |mid: &str| -> Vec<&str> {
+            let facts = found.get(mid).into_iter().flatten();
+            facts.map(|facts| facts.model.as_str()).collect()
+        };
+        assert_eq!(models("a"), ["first", "second"]);
+        assert_eq!(models("b"), ["only"]);
+        assert!(models("c").is_empty());
+    }
 
     /// Facts a host reports for message `m`, each unlike what any body below says.
     fn reported() -> StepFacts {
@@ -1640,6 +1766,9 @@ mod step_facts_tests {
                 "{profile}"
             );
             assert_eq!(filled.run_facts.step_timing, None, "{profile}");
+            let ended = filled.run_facts.finished_at();
+            assert!(ended.is_some(), "{profile}");
+            assert_eq!(ended, read.finished_at, "{profile}");
             assert_eq!(
                 filled.run_facts.errored, read.run_facts.errored,
                 "{profile}"
@@ -1669,6 +1798,7 @@ mod step_facts_tests {
             ..reported()
         };
         fill_step_facts(&mut entry.run_facts, &facts);
+        assert_eq!(entry.run_facts.finished_at(), Some(20));
         assert_eq!(
             summary(&entry.run_facts),
             (

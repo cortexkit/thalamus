@@ -24,6 +24,7 @@ use super::{
 use crate::claude_code::fork::ToolAsk;
 use crate::payer::report::names;
 use crate::runner::fork::{effort::Hint, ForkReply, ReplyFinish};
+use crate::upload::{Progress, Reached};
 use crate::{native_tools::Outcome, runner::Refusal};
 use bytes::Bytes;
 use cortexkit_role_llm_runner::fork_answer::ForkEffort;
@@ -148,6 +149,8 @@ pub(crate) struct ForkSent {
     /// The provider's HTTP status, or `None` when no answer came (unreachable, or the
     /// request was dropped before its response began).
     pub status: Option<u16>,
+    /// Whether the provider got at least some of the request, so that it can have worked on it.
+    pub reached: bool,
     /// The answer's text before its first tool call.
     pub text: String,
     pub finish: ReplyFinish,
@@ -337,6 +340,7 @@ impl ForkLane {
                     .last_mut()
                     .and_then(|user| user["content"].as_array_mut())
                 else {
+                    run.not_bought(step)?;
                     return Ok(failed());
                 };
                 results.push(json!({"type": "text", "text": instruction}));
@@ -347,6 +351,7 @@ impl ForkLane {
                 match append_messages(&ask_body, &suffix, None) {
                     Ok(body) => body,
                     Err(why) => {
+                        run.not_bought(step)?;
                         tracing::warn!(target: "claude_code", %why, "the fork's continuation couldn't be built");
                         return Ok(failed());
                     }
@@ -356,8 +361,14 @@ impl ForkLane {
             ask.limit = deadline.saturating_duration_since(tokio::time::Instant::now());
             let sent = match self.send(base, &ask, body, effort).await {
                 Ok(sent) => sent,
-                Err(NotSent::Untrusted(refusal)) if step == 1 => return Err(refusal.refusal()),
                 Err(why) => {
+                    run.not_bought(step)?;
+                    if let NotSent::Untrusted(refusal) = why {
+                        if step == 1 {
+                            return Err(refusal.refusal());
+                        }
+                        return Ok(failed());
+                    }
                     tracing::warn!(target: "claude_code", %why, "the fork's request couldn't be sent");
                     return Ok(failed());
                 }
@@ -447,6 +458,7 @@ impl ForkLane {
         let mut sent = ForkSent {
             effort_applied: effort,
             status: None,
+            reached: false,
             text: String::new(),
             finish: ReplyFinish::ModelError,
             blocks: Vec::new(),
@@ -461,22 +473,32 @@ impl ForkLane {
         let cleared = forward::clear(&*self.sessions, &base.request.catalog)
             .await
             .map_err(NotSent::Untrusted)?;
+        // The question's own deadline ends the wait for an answer that isn't streamed.
+        let progress = Arc::<Progress>::default();
+        let wait = forward::Wait {
+            since: tokio::time::Instant::now(),
+            streamed: false,
+            progress: progress.clone(),
+        };
         let response = tokio::select! {
             biased;
-            _ = stop.wait_for(|stopped| *stopped) => return Ok(sent),
+            _ = stop.wait_for(|stopped| *stopped) => None,
             () = tokio::time::sleep_until(deadline) => {
                 tracing::warn!(target: "claude_code", "a fork's request had no answer within its limit; it is dropped");
-                return Ok(sent);
+                None
             }
-            response = self.sender.send(cleared, &lease.upstream, &base.request.path, headers, Bytes::from(body)) => response,
+            response = self.sender.send(cleared, &lease.upstream, &base.request.path, headers, Bytes::from(body), wait) => match response {
+                Ok(response) => Some(response),
+                Err(refusal) => {
+                    tracing::warn!(target: "claude_code", reason = %refusal.message,
+                        "a fork's request got no answer");
+                    None
+                }
+            },
         };
-        let response = match response {
-            Ok(response) => response,
-            Err(refusal) => {
-                tracing::warn!(target: "claude_code", reason = %refusal.message,
-                    "a fork's request didn't reach the provider");
-                return Ok(sent);
-            }
+        sent.reached = progress.reached() != Reached::Nothing;
+        let Some(response) = response else {
+            return Ok(sent);
         };
         let status = response.status().as_u16();
         sent.status = Some(status);

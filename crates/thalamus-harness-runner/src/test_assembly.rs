@@ -12,7 +12,6 @@
 //! rather than the crate root, so the module's tests, which see this crate's
 //! `test-support` items, keep resolving `crate::RunnerAssembly` to the module's own trait.
 
-use crate::agent_data::receive::MoveFallbacks;
 use crate::management::OpenModel;
 use crate::management::SharedLedger;
 use crate::native_tools::Provider;
@@ -40,13 +39,6 @@ use std::{
 use thalamus_high_water::HighWater;
 use uuid::Uuid;
 
-/// The host versions a move falls back to when a file names none: the same pinned
-/// versions the module passes in (Pi 1.11.0, Claude Code 2.1.358).
-pub const TEST_MOVE_FALLBACKS: MoveFallbacks = MoveFallbacks {
-    pi: "1.11.0",
-    claude_code: "2.1.358",
-};
-
 fn unavailable(what: &str) -> ! {
     panic!(
         "{what} reads a host's native store, which the runner crate's tests can't reach; \
@@ -63,7 +55,6 @@ fn unavailable(what: &str) -> ! {
 pub struct ModuleAssembly {
     pub adapters: &'static dyn ContentAdapters,
     pub move_hosts: MoveHostsFor,
-    pub fallbacks: MoveFallbacks,
 }
 
 /// Builds the move hosts for a runner from the hosts it is given.
@@ -84,21 +75,13 @@ pub fn use_module_assembly(assembly: ModuleAssembly) {
 /// once installed, the stand-ins otherwise.
 fn parts(
     hosts: &BTreeMap<String, Arc<dyn Host>>,
-) -> (
-    &'static dyn ContentAdapters,
-    Box<dyn MoveHosts>,
-    MoveFallbacks,
-) {
+) -> (&'static dyn ContentAdapters, Box<dyn MoveHosts>) {
     #[cfg(feature = "test-seams")]
     if let Some(module) = MODULE.get() {
-        return (
-            module.adapters,
-            (module.move_hosts)(hosts),
-            module.fallbacks,
-        );
+        return (module.adapters, (module.move_hosts)(hosts));
     }
     let _ = hosts;
-    (&TEST_ADAPTERS, Box::new(TestMoveHosts), TEST_MOVE_FALLBACKS)
+    (&TEST_ADAPTERS, Box::new(TestMoveHosts))
 }
 
 /// Content adapters for the runner crate's tests: none of them reaches a host.
@@ -224,11 +207,11 @@ impl MoveHosts for TestMoveHosts {
         unavailable("Pi's private host paths")
     }
 
-    fn import_pi_rows(&self, _path: &Path, _native: &str) -> Result<Vec<Value>, String> {
+    fn import_pi_rows(&self, _path: &Path, _native: &str) -> std::io::Result<Vec<Value>> {
         unavailable("a Pi journal's rows")
     }
 
-    fn pi_header(&self, _path: &Path) -> Option<Value> {
+    fn pi_header(&self, _path: &Path) -> std::io::Result<Option<Value>> {
         unavailable("a Pi journal's header")
     }
 
@@ -355,19 +338,7 @@ impl RunnerAssembly for Runner {
         plans: Option<Arc<dyn Provider>>,
         clock: Clock,
     ) -> Result<Arc<Self>, crate::Error> {
-        let (adapters, move_hosts, fallbacks) = parts(&hosts);
-        Self::build(
-            store,
-            high_water,
-            ledger,
-            hosts,
-            plans,
-            clock,
-            Default::default(),
-            adapters,
-            move_hosts,
-            fallbacks,
-        )
+        build_test_runner(store, high_water, ledger, hosts, plans, clock, None)
     }
 
     fn with_upgrade(
@@ -378,7 +349,7 @@ impl RunnerAssembly for Runner {
         plans: Option<Arc<dyn Provider>>,
         upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
     ) -> Result<Arc<Self>, crate::Error> {
-        let (adapters, move_hosts, fallbacks) = parts(&hosts);
+        let (adapters, move_hosts) = parts(&hosts);
         Self::build(
             store,
             high_water,
@@ -389,7 +360,32 @@ impl RunnerAssembly for Runner {
             upgrade,
             adapters,
             move_hosts,
-            fallbacks,
         )
     }
+}
+
+pub(crate) fn build_test_runner(
+    store: Arc<SqliteStore>,
+    high_water: Arc<HighWater>,
+    ledger: SharedLedger,
+    hosts: BTreeMap<String, Arc<dyn Host>>,
+    plans: Option<Arc<dyn Provider>>,
+    clock: Clock,
+    move_hosts: Option<Box<dyn MoveHosts>>,
+) -> Result<Arc<Runner>, crate::Error> {
+    let (adapters, standard_moves) = parts(&hosts);
+    let runner = Runner::build(
+        store,
+        high_water,
+        ledger,
+        hosts,
+        plans,
+        clock,
+        Default::default(),
+        adapters,
+        move_hosts.unwrap_or(standard_moves),
+    )?;
+    // Many of the tests' chats have a made-up folder.
+    runner.look_for_folders(|_| false);
+    Ok(runner)
 }

@@ -28,9 +28,10 @@ from that harness's lists in `runner.rs`, and the `role.describe` tests pin them
 |---|---|---|
 | major | `llm-runner/v1`, stability `alpha` | the same |
 | ops | `role.describe`, `session.baseline`, `session.send`, `session.send_status`, `send.status`, `session.read`, `session.plan_view`, `session.history`, `session.head`, `session.release`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `session.user_command`, `session.user_command_status`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read`, `run.tool_calls`, `session.export`, `session.stop_all`, `session.promote`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` | `session.retract`, `session.user_command`, `session.user_command_status`, `role.describe`, `session.baseline`, `session.adopt`, `session.send`, `session.send_status`, `send.status`, `run.status`, `run.result`, `session.read`, `session.plan_view`, `session.head`, `session.release`, `session.history`, `session.subscribe`, `run.cancel`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `run.tool_calls`, `session.export`, `session.stop_all`, `session.promote`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` |
-| capabilities | `tool_routes`, `session_retention`, `structured_output`, `submit_streamed_siblings`, `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `retract_own_send`, `send_status`, `run_status`, `run_awaits`, `held_calls`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `step_events`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `run_tool_calls`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `tool_versions`, `refresh_relaunch`, `plan_notes`, `plan_view`, `turn_end_word`, `head_selection`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `history_intake`, `call_yield`, `notice_yield`, `held_release`, `stop_all`, `send_promote`, `fork_answer`, `admission_reports`, `tool_media_refs`, `fork_effort`, `block_order`, `reply_method`, `stopped_reply`, `hook_plan_id`, `hook_structured`, `hooks_at_acceptance`, `pre_user_replace`, `serves`, `agent-data/v1`, `harness_move`, `ordered_hook_phases`, `service_tier` | `tool_routes`, `plan_notes`, `head_sender`, `turn_directives`, `rich_ui_stamp`, `system_text_default`, `run_usage`, `session_usage`, `retract`, `retract_own_send`, `interrupt`, `user_commands`, `streaming`, `retention`, `session_retention`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`, `plans`, `adopt`, `queue`, `attachments`, `media_only_send`, `media_refs`, `send_status`, `run_status`, `run_awaits`, `held_calls`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `client_message_id`, `finish_reason`, `step_events`, `structured_output`, `submit_streamed_siblings`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `send_promote`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `session_change`, `tool_versions`, `refresh_relaunch`, `call_identity`, `run_tool_calls`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `head_selection`, `call_yield`, `notice_yield`, `held_release`, `stop_all`, `admission_reports`, `interrupt_reason`, `fork_answer`, `plan_view`, `turn_end_word`, `tool_media_refs`, `output_refs`, `fork_effort`, `block_order`, `reply_method`, `stopped_reply`, `hook_plan_id`, `hook_structured`, `hooks_at_acceptance`, `pre_user_replace`, `serves`, `agent-data/v1`, `harness_move`, `ordered_hook_phases`, `service_tier` |
+| capabilities | `tool_routes`, `session_retention`, `structured_output`, `submit_streamed_siblings`, `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `retract_own_send`, `send_status`, `run_status`, `run_awaits`, `held_calls`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `step_events`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `run_tool_calls`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `saved_output`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `tool_versions`, `refresh_relaunch`, `plan_notes`, `plan_view`, `turn_end_word`, `head_selection`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `history_intake`, `call_yield`, `notice_yield`, `held_release`, `scope_end_wait`, `stop_all`, `send_promote`, `fork_answer`, `admission_reports`, `tool_media_refs`, `fork_effort`, `block_order`, `reply_method`, `stopped_reply`, `hook_plan_id`, `hook_structured`, `hooks_at_acceptance`, `pre_user_replace`, `serves`, `agent-data/v1`, `harness_move`, `ordered_hook_phases`, `service_tier` | `tool_routes`, `plan_notes`, `head_sender`, `turn_directives`, `rich_ui_stamp`, `system_text_default`, `run_usage`, `session_usage`, `retract`, `retract_own_send`, `interrupt`, `user_commands`, `streaming`, `retention`, `session_retention`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`, `plans`, `adopt`, `queue`, `attachments`, `media_only_send`, `media_refs`, `send_status`, `run_status`, `run_awaits`, `held_calls`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `client_message_id`, `finish_reason`, `step_events`, `structured_output`, `submit_streamed_siblings`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `send_promote`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `session_change`, `tool_versions`, `refresh_relaunch`, `call_identity`, `run_tool_calls`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `head_selection`, `call_yield`, `notice_yield`, `held_release`, `scope_end_wait`, `stop_all`, `admission_reports`, `interrupt_reason`, `fork_answer`, `plan_view`, `turn_end_word`, `tool_media_refs`, `output_refs`, `saved_output`, `fork_effort`, `block_order`, `reply_method`, `stopped_reply`, `hook_plan_id`, `hook_structured`, `hooks_at_acceptance`, `pre_user_replace`, `serves`, `agent-data/v1`, `harness_move`, `ordered_hook_phases`, `service_tier` |
 | `delivery_order_modes` | `tool_result`, `turn_system_cleared`, `steer`, `idle_start` (`turn_system` in place of `turn_system_cleared` only with `runner::TURN_SYSTEM_CLEARED` off; see Sends and runs) | the same |
 | `service_tiers` | `openai.chatgpt_responses`: `fast`, `ultrafast`; served level `unknown` | the same |
+| `service_tiers_by_provider` | `openai`: as above; `openai-platform` on `openai.responses`: `fast`, `ultrafast`; `anthropic-platform` on `anthropic.messages`: `fast`; served level `unknown` | the same |
 | `max_bytes` | default 1 MiB, maximum 3 MiB | the same |
 | `session_capabilities_from` | `admission` | the same |
 | `retention` | `max_seconds` 31,536,000 (one year), `delete_within_ms` 300,000 | the same; a listed head refuses a send's `retention` |
@@ -59,7 +60,7 @@ and the freeze answer name those that a chat's own files need. They leave the na
 the files can't be read just now, and Agent Coordination then offers no move to another
 runner. `exports` and
 `imports` then name OpenCode 2, Claude Code, Pi and Antigravity
-([both answers as recorded](../crates/thalamus-harness-module/test-vectors/thalamus-sealed-history-describe-v5.2/)).
+([both answers as recorded](../crates/thalamus-harness-module/test-vectors/thalamus-sealed-history-describe-v5.5/)).
 It lists `harness_move.freeze`, `harness_move.export`,
 `harness_move.import`, `harness_move.abort`, `harness_move.package_page`,
 `harness_move.media_page`, `harness_move.release_package`, `sealed_history.leave`,
@@ -95,7 +96,8 @@ Antigravity sessions declare less. Their ops are `role.describe`,
 `session.promote`, `session.stop_all`, `session.release`, `run.tool_calls`,
 `session.fork_prepare`, `session.fork_ask`, `session.fork_end`, `session.upload_begin`,
 `session.upload_append`, `session.upload_status`, `session.upload_commit`,
-`session.media_read`, `session.user_command` and `session.user_command_status`. Their
+`session.media_read`, `session.output_refs`, `session.output_ref_read`,
+`session.user_command` and `session.user_command_status`. Their
 capabilities are `tool_routes`, `plans`, `adopt`, `structured_output`,
 `submit_streamed_siblings`, `queue`, `steer`, `send_status`, `run_status`,
 `run_awaits`, `held_calls`, `run_ops`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`,
@@ -104,14 +106,17 @@ capabilities are `tool_routes`, `plans`, `adopt`, `structured_output`,
 `plan_view`, `turn_end_word`, `head_selection`, `step_events`, `run_usage`,
 `session_usage`, `message_marks`,
 `notice_with_speaks_for`, `notice_keep`, `notices`, `call_yield`, `notice_yield`,
-`held_release`, `client_message_id`, `retract`, `retract_own_send`, `send_promote`, `interrupt`, `interrupt_reason`, `stop_all`,
+`held_release`, `scope_end_wait`, `client_message_id`, `retract`, `retract_own_send`, `send_promote`,
+`interrupt`, `interrupt_reason`, `stop_all`,
 `send_ids`, `head_sender`, `sender_succession`, `template_datetime`,
 `system_text_default`, `rich_ui_stamp`, `streaming`, `live_events`, `message_senders`,
 `run_tool_calls`, `finish_reason`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`,
 `turn_directives`, `user_commands`, `tag_read`, `tag_read_history`,
 `admission_reports`, `retention`, `session_retention`, `fork_answer`, `attachments`,
-`media_refs`, `tool_media_refs`, `reply_method`, `stopped_reply`,
-`serves`, `agent-data/v1` and `harness_move`. With `app_readers`, the modules a plan
+`media_only_send`, `media_refs`, `tool_media_refs`, `output_refs`, `saved_output`,
+`reply_method`, `stopped_reply`, `block_order`, `hooks_at_acceptance`, `hook_plan_id`,
+`hook_structured`, `pre_user_replace`, `ordered_hook_phases`, `serves`, `agent-data/v1` and
+`harness_move`. With `app_readers`, the modules a plan
 names in `readers` (Chat Views, say) may read the session's head, its raw and display pages, a
 run's status, result and tool calls, and its subscription; any other module is refused
 `scope_owner_mismatch`, and a reader may not send. The delivery modes are `tool_result`,
@@ -148,8 +153,10 @@ These work as on the other hosts, with what is particular to Antigravity:
   if that is at most two minutes away. The run shows this as a provider retry wait. After the last
   try, or at once for any other refusal, the run ends with Google's status and words. An
   answer that Google's safety rules block ends it with `content_filter`. Google has eleven
-  minutes from the end of the upload to its first byte. A request it took and didn't answer
-  isn't sent again, nor to a second host, and its billing row has no counts.
+  minutes from the end of the upload to its first byte. A request that it left without an
+  answer for so long isn't sent again, nor to a second host, and its billing row has no counts.
+  A connection that breaks is another matter: the request is asked again even if all of it had
+  gone out, because the answer is lost either way. Google can then count both.
 - **Long chats.** The agent sends its whole history with every request until it writes its own
   checkpoint. Past 12 MiB (64 MiB without a compaction provider) the gateway reports a nearly
   full context to it, so that it writes one. With a compaction provider the model never sees
@@ -179,7 +186,8 @@ These work as on the other hosts, with what is particular to Antigravity:
   without tools the gateway takes them out, so no request has `tools` or `toolConfig`. A call
   that the model makes anyway is answered with an error and runs nothing. A run that asks for
   structured output in `submit_tool` mode is offered `submit_result` and nothing else, as on
-  OpenCode 2 and Claude Code.
+  OpenCode 2 and Claude Code. In a session with tools, the plan's tools and those three stay.
+  A tool that a newer agent declares beside them is taken out, and the log names it once.
 - **"/" commands** (`user_commands`) are relayed from the session's owner alone. The agent
   shows no menu of them and never hears of one.
 - **`stop_when.max_steps`** counts the model steps the agent stored for the run, before and
@@ -328,10 +336,16 @@ Samples: [`thalamus-antigravity-plan-changes-v1`](../crates/thalamus-harness-mod
 recorded while these sessions took changes only under `immediately`: the two refusals in it
 no longer happen.
 
-OpenCode 2 and Pi declare Fast and Ultrafast for models that use
-`openai.chatgpt_responses`. Standard is the default and does not need a declaration.
+OpenCode 2 and Pi declare Fast and Ultrafast for a ChatGPT sign-in and for an OpenAI API key
+(`openai-platform`), and Fast for an Anthropic API key (`anthropic-platform`): by provider in
+`service_tiers_by_provider`, and in `service_tiers` for the ChatGPT wire alone. A Claude
+subscription has no faster speed. Standard is the default and does not need a declaration.
 Claude Code and Antigravity do not declare speed choices. A `role.describe` request
 without a harness gets the union of speed levels across the hosted harnesses.
+Fast goes out as `service_tier: "priority"` to OpenAI, and as `speed: "fast"` with the beta
+`fast-mode-2026-02-01` to Anthropic. A provider that refuses the speed ends the run with
+`provider_code: "service_tier_unavailable"`, class `permanent`, and its own words; the run
+isn't sent again at Standard.
 
 On every harness, `retract_own_send` lets a submission's recorded sender
 withdraw it before it starts, using the caller's daemon-attested identity and
@@ -363,7 +377,13 @@ catalog is using. Without a running Pi there is no such refresh signal; the cata
 not start a Pi periodically to check for changes. Claude Code lists `anthropic` plus each
 active vault gateway account that serves Anthropic models. It excludes Opus and Sonnet
 5.6 until the executable reports Claude Code 2.1.354 or later. A harness left out of
-the answer is not read yet; an empty list means it serves nothing. For OpenCode 2, after its plugins
+the answer is not read yet; an empty list means it serves nothing. `absent` stands beside
+the lists, also when it is empty, and says why no program can run for a harness (llm-runner
+0.10.83): `not_installed`, `switched_off` (the settings switch it off, or the deployment
+file), `broken` (a program is there and can't be used on this computer; `harness.status`
+has the reason) or `not_allowed` (a company's settings on this computer keep CortexKit from
+running it; a message to such a chat is refused with what they say). An empty list without a reason there means that the harness runs and no
+login fits it, or that it waits until somebody needs it. For OpenCode 2, after its plugins
 settle, the runner waits up to a minute for all enabled, supported providers to list
 models, except a provider whose sign-in plugin the vault holds no login for. It can publish a partial list at that point if a catalog read succeeded, or
 retry a failed read later. The answer's `generation` changes whenever a list does. A
@@ -465,26 +485,57 @@ Reader samples: [`thalamus-tag-read-history-v1`](../crates/thalamus-harness-modu
   native session if the scope's folder cannot be resolved. It checks before admitting
   the plan, and again before creating the native session. A missing folder does not
   prevent attaching to an existing OpenCode 2 native session. Claude Code requires the
-  folder to resolve when registering the session with the host. A folder refusal is
-  `invalid_params {field: "scope", problem: "workdir_missing"}`.
-- **A scope that ends.** A scope can end and be registered again under a later epoch, and the
-  daemon opens no route under the earlier one. The session and its live runs take the later
-  epoch from any call of the owner. They also take it from the daemon: when a route of the
-  session is refused with `scope_ended` or `scope_not_live`, the runner asks the daemon
-  `scope.describe`, and opens that route once more if a later epoch is live. Nothing was
-  sent on the refused route. The runner asks once at a time for each scope, and never on a
-  turn whose routes open. While no epoch is live it asks again after 1, 2, 4 and 8 seconds,
-  then every 15 seconds, as long as something wants a route or a run is live. Each answer is
-  logged as `asked the daemon which epoch of a scope is live`. A later epoch whose stamp
-  names a flow, a run or another agent isn't followed. If the daemon doesn't list
-  `scope.describe`, the session waits for its owner's next call.
+  folder to resolve when registering the session with the host, and Pi when it starts for the
+  chat. For Pi a file in the folder's place counts as a missing folder. A folder refusal is
+  `invalid_params {field: "scope", problem: "workdir_missing", path}`, where `path` is the folder.
+  A message to a chat that this runner already has gets the same refusal, on every host, while
+  the chat's folder isn't there. Nothing of the message is kept, and it can be sent again once
+  the folder is back. A message that joins a running turn goes out, and a send that was
+  recorded before is answered from its record.
+- **A model that no turn can run on** (llm-runner §12.1, every host). A message is refused as
+  `provider_not_signed_in {provider, model}` when the credential vault answered and holds no
+  active key or sign-in that the host would use for the provider, and as
+  `model_unknown {provider, model}` when the host doesn't have the model. It is judged by the
+  model that its turn would run on: its own, else the session's. As with the folder, nothing of
+  it is kept, the same `send_id` works later, a message that joins a running turn goes out, and
+  a recorded send is answered from its record.
+
+  The vault's listing answers for a minute when it shows a login. When it is older, was
+  overtaken by a notice of the vault, or shows none, the vault is asked again before the message
+  is judged, for at most two seconds. A vault that doesn't answer refuses nothing. A model is
+  unknown when the harness's `serves` list names its provider without it, when the host can't
+  select it, or when the host says so at the launch. A list that is missing or doesn't name the
+  provider says nothing, and neither does one that lacks a model which a running Pi offers.
+
+  A message that waited is judged again when its turn starts. If no turn can run on its model
+  then, it ends `not_delivered` with reason `start_refused`, and its run ends `error` before
+  anything reaches the host, with class `permanent`, the same code as `provider_code`, and the
+  same `detail`. The messages behind it go on. A plan that is
+  being admitted is judged before the message and keeps
+  `invalid_params {field: "plan.model", reason: "unsupported_model"}` in all these cases: at
+  `harness.host_start`, at `session.refresh`, and on a send that creates a session.
+
+  Reader samples: [`thalamus-model-unavailable-v1.1`](../crates/thalamus-harness-module/test-vectors/thalamus-model-unavailable-v1.1/).
+- **A scope that ends** (`scope_end_wait`, every host). A scope can end and be registered
+  again under a later epoch, and the daemon opens no route under the earlier one. The
+  session and its live runs take the later epoch from any call of the owner. They also take
+  it from the daemon: when a route of the session is refused with `scope_ended` or
+  `scope_not_live`, the runner asks the daemon `scope.describe`, and opens that route once
+  more if a later epoch is live. Nothing was sent on the refused route. The runner asks once
+  at a time for each scope, and never on a turn whose routes open. While no epoch is live it
+  asks again after 1, 2, 4 and 8 seconds, then every 15 seconds, as long as something wants
+  a route or a run is live. Each answer is logged as `asked the daemon which epoch of a
+  scope is live`. A later epoch whose stamp names a flow, a run or another agent isn't
+  followed. If the daemon doesn't list `scope.describe`, the session waits for its owner's
+  next call.
 - **A run whose scope is gone.** A live run ends `error` once the daemon has named no live
   epoch for 60 seconds, with class `permanent`, `provider_code: "scope_ended"` and the
   message "This chat's access has ended. Send a new message to go on." The host's turn is
   stopped as `run.cancel` stops it, and the log line is
   `a run ended because its scope has ended`. The 60 seconds count only while the answers say
-  `owner_synced: true`. An answer that says otherwise, or none, starts them again, so a run
-  waits for an owner that hasn't registered its scopes since the daemon started.
+  `owner_synced: true` or `owner_configured: false`. An answer that says otherwise, or none,
+  starts them again, so a run waits for an owner that hasn't registered its scopes since the
+  daemon started.
 - **OpenCode 2 workers.** The first `session.send` admits the session: the runner checks
   and fetches the plan (below), creates the native session and freezes the plan in its
   record. A send that would start a run is refused as `invalid_params` on `model` unless
@@ -538,13 +589,19 @@ A plan has the shape core's `PlanSpec` produces: `tool_items`, `system_text_item
    route's scope, and checks the answer against the composition;
 3. fetches the system-text items and joins them in plan order;
 4. checks each step-transform item against its provider's declaration
-   (`transform.declare`). The hooks `pre_user`, `pre_tool` and `post_tool` are served, and
-   of `pre_tool` the phases `mutate` and `validate`. Any other hook or phase, and `ops` on
+   (`transform.declare`). A provider that can't be reached or doesn't answer in time
+   refuses the plan as `fetch_unavailable {provider, reason: "timeout"}`. When the
+   provider answered with a refusal, `reason` is `refused` and the detail also has `op`,
+   `provider_code`, `message`, `field` when the provider named one, and `retryable`: with
+   `false`, sending the same plan again can't help. An answer that isn't a declaration has
+   the code `invalid_answer`. A preset that the provider doesn't know makes the plan
+   `plan_stale`. The hooks `pre_user`, `pre_tool` and `post_tool` are served, and of
+   `pre_tool` the phases `mutate` and `validate`. Any other hook or phase, and `ops` on
    `pre_tool`, are refused with the member's place in `plan.step_transform_items`. The
    user's grants are read from `plan.user_grants` and nowhere else; a malformed list is
    refused `invalid_params` naming that member. The runner takes a grant as it stands and
-   doesn't ask the user about it. Of `pre_user`, only a provider with a grant and the plan's
-   compaction provider may name `replace`;
+   doesn't ask the user about it. Of `pre_user`, only a provider with a grant and the
+   plan's compaction provider may name `replace`;
 5. refuses a `compaction_item` unless the host renders each step from a compaction view.
 
 The frozen tools are the session's whole tool surface: the host's built-in tools are
@@ -727,20 +784,28 @@ there is one, and otherwise places the note according to the provider's message-
   Antigravity run no OpenAI model.
 - **Delivery modes.** `queue` (the default) waits in the module until the running turn
   ends. `steer` joins the running turn as the host's own steer, or starts a turn when
-  none is running. On OpenCode 2, `interrupt` stops the running turn and starts the
-  message. A delivery list may put `tool_result` first: the send then rides the next tool
-  result a model request carries and is served as a notice on the message holding that
-  result, with no transcript entry of its own. A list may put `turn_system_cleared`
-  first: at that same request, a send rendered from a plan template goes out as a turn
-  note, a turn-scoped system message the session's Anthropic auth plugin places after
-  that tool result and the provider clears at the next user message, once the plugin has
-  reported that the request's model takes notes; otherwise the list falls through to its
-  next mode. A note is also served as a notice on that message, with
-  `delivered_as: "turn_system_cleared"`, and its live `notice_delivered` event carries
-  the same `delivered_as`; a ride's event leaves the member out, which means
-  `tool_result`. The plugins list every live note through the routing accessor's
-  `turn_notes()`, except on a request to a model the auth plugin reported takes no
-  notes, which leaves the note out.
+  none is running. `interrupt` stops the running turn as `run.cancel` does and starts the
+  message as a run of its own. A tool call that runs at that moment is cancelled at once,
+  without waiting for its provider to finish. On Pi, a call of the stopped turn that
+  hadn't reached its provider yet is refused, and so is the turn's next model request,
+  until Pi reports that the turn ended. A module restart in between doesn't lift that. A
+  delivery list may put `tool_result` first: the send then rides the next tool result a
+  model request carries and is served as a notice on the message holding that result, with
+  no transcript entry of its own. A list may put `turn_system_cleared` first: at that same
+  request, a send rendered from a plan template goes out as a turn note, a turn-scoped
+  system message the session's Anthropic auth plugin places after that tool result and the
+  provider clears at the next user message, once the plugin has reported that the
+  request's model takes notes; otherwise the list falls through to its next mode. A note
+  is also served as a notice on that message, with `delivered_as: "turn_system_cleared"`,
+  and its live `notice_delivered` event carries the same `delivered_as`; a ride's event
+  leaves the member out, which means `tool_result`. The plugins list every live note
+  through the routing accessor's `turn_notes()`, except on a request to a model the auth
+  plugin reported takes no notes, which leaves the note out.
+- **A stopped run starts no tool call.** Once a stop of the running run is recorded
+  (`run.cancel`, `session.stop_all` or an interrupting send), a plan tool call that hasn't
+  gone to its provider is refused on every host with "The turn was stopped before the call
+  ran.", for as long as the host still ends that turn. A call that its provider already has
+  is cancelled.
 - **Datetime templates (llm-runner §9.7).** OpenCode 2, Pi and Claude Code declare
   `template_datetime` in `role.describe`. Composers send plans with these slots
   only to runners declaring the group. A slot declared as
@@ -876,23 +941,26 @@ there is one, and otherwise places the note according to the provider's message-
   Code reports that the arguments could not be parsed as JSON. OpenCode 2's Chat
   Completions driver can also fail calls that had complete arguments because it has
   no separate end-of-tool marker.
-- **Tool loops.** The runner looks for cycles of 1–8 calls among the last 152
-  settled calls in the run. A cycle repeats the same tool names and arguments in
-  the same order, with byte-identical results at each position. JSON object member
+- **Tool loops.** The runner looks for cycles of 1–8 rounds among the last 160
+  rounds of calls in the run. A round is the calls of one step of the model; the order in
+  which they run doesn't count. A cycle repeats the same rounds in the same order: the same
+  tool names and arguments, with byte-identical results. JSON object member
   order in the arguments does not matter. After 19 repetitions, the runner refuses
-  the next call if its tool and arguments would continue the cycle. It does not
-  dispatch that call and ends the run with a permanent `tool_loop` error. For one
+  the call that begins the cycle again. It does not
+  dispatch that call and ends the run with a permanent `tool_loop` error. When a round of
+  several calls comes next, it runs a 20th time first, because its first calls don't tell
+  yet whether the step also asks for something new. For one
   repeated call the message is “The same tool call returned the same result 19 times
   in a row; the next call was not run.” For a longer cycle it is “The same {k} tool
   calls returned the same results 19 times in a row, in the same order; the next call
-  was not run.” Calls with the same known host step ID, or calls that overlap,
-  reset the streak. When no step ID is supplied, calls that run one after another
-  can't be grouped by a host step.
+  was not run.” For the calls of one step it leaves out the order. A host step ID tells which calls belong to one round. Without one, calls that
+  run at the same time do, and a call that runs alone is a round of its own. A call of another
+  step that starts while calls still run resets the streak.
 
   After the third repetition and on every later result while the cycle continues,
   the model receives `Tool repetition guidance:` in the tool result. The note names
   the tool for a one-call cycle; for a longer cycle it says how many calls repeated
-  with the same arguments, order and results. Both advise using different arguments
+  with the same arguments and results, and in the same order if they came in several steps. Both advise using different arguments
   or another tool, or answering with what the model already has. The runner prefers
   the shortest matching cycle for both the note and the stop and compares raw results
   before adding the note. On OpenCode 2, Pi and Claude Code, the note is appended to
@@ -923,6 +991,20 @@ there is one, and otherwise places the note according to the provider's message-
   `[The runner cut this result: 12 more lines (840 bytes) were left out.]`. The note is not
   counted. Images stay, a failed result stays failed, and a refusal keeps its code while
   its message is cut the same way. The tool is never run again to see the rest.
+
+  The whole text of a cut result is kept in a file (`saved_output`), and the note names it:
+  `The output is saved in <path> until <date> at the latest; read it with a line range.`
+  It is the text after the last `post_tool` hook. There is a file only if the session's
+  frozen catalog has a tool with the tag `output.read/v1` that runs on this computer. A
+  session with `keep: "none"` has none, and neither has a result that a hook got only in
+  part because it was over 1 MiB. The file's folder belongs to the harness and session that
+  the call's tool route carries, so only that session's calls can open it. A chat that moved
+  to another harness, and one from another computer, keeps the notes but not the files.
+
+  A call waits one second for its file. If that isn't enough, or the disk refuses, the
+  result goes on with the short note, and the module logs a warning with the kind of the
+  error and the call's key. A result within the limits touches no disk. The files are
+  described under [saved tool outputs](module-surface.md#saved-tool-outputs).
 
   Some hosts shorten long text results themselves. The runner fits those results, with
   the note, to the host's own limit first, so the model sees one cut and one note: 11,024
@@ -1057,13 +1139,21 @@ there is one, and otherwise places the note according to the provider's message-
    running one) as an immediate `run.cancel` does. It polls for the run to be terminal or
    absent before asking providers on the session's own route (`tool.stop_session`). A
    failed store read also ends polling. The provider set includes the session plan's
-   tool providers and, when `run_id` is explicit, the providers recorded for that run's
-   calls. The reply copies valid provider items and
-   counts, or reports an outcome such as `not_declared`, `unreachable` or `no_answer`.
+   tool providers, those on the other computers that its `routes` name, and, when `run_id`
+   is explicit, the providers recorded for that run's calls. The reply copies valid
+   provider items and counts, or reports an outcome such as `not_declared`, `unreachable`
+   or `no_answer`. An entry for another computer has that computer's name in the plan as
+   `peer`; one that isn't connected is `unreachable`.
    Cancellation, polling for the run's end and provider calls share a 15-second budget.
-   The first complete reply is stored before it is sent. An authorized retry after that
-   write gets the stored reply; concurrent requests that miss the stored reply can both
-   do the work. The runner lists none of its own work yet (`runner.items` is empty).
+   Until every provider has answered or the budget is over, no waiting message starts a
+   turn: a provider stops whatever runs for the session when it is asked. If the turn
+   hasn't ended within the budget, no provider is asked and nothing is stored, and the
+   refusal is `stop_all_turn_not_ended` (transient); the same request can be sent again. Once the
+   session has begun a later turn, that repeat is refused for good (`stop_all_superseded`),
+   because the providers would stop the later turn's work, too. The first complete reply is
+   stored before it is sent, and an authorized repeat gets it, also one that came while the
+   first was still at work. The runner lists none of its own work yet (`runner.items` is
+   empty).
 - **Routed accounts.** When routing admitted the account a run's model requests went
   out on, the runner reports on that admission (`route.account_observe`, under its
   `admission_id`). Handing on a chosen account queues one `admission_started`, naming
@@ -1111,7 +1201,10 @@ there is one, and otherwise places the note according to the provider's message-
   upstreams](claude-code-gateway-upstreams.md#forwarding-errors-and-pricing)). A refused
   subscription sign-in (`oauth`, `chatgpt`,
   `antigravity`) needs signing in again and sends nothing, and so does an admission whose
-  answer named no method, since its kind can't be told. The run's end then releases each
+  answer named no method, since its kind can't be told. The run's error says the same to
+  apps: a refused key, also a company gateway's, has `cause: "key_refused"` beside
+  `auth_required`, and so has its `awaits.person`, because the person has no sign-in to
+  renew. The run's end then releases each
   of its admissions with `run_finished`. A run routing admitted nothing for sends nothing.
   A committed start survives module restart. The module treats a recovered admission as
   used, since it cannot know whether the request went out. If the run already ended, the
@@ -1130,6 +1223,7 @@ there is one, and otherwise places the note according to the provider's message-
   | Routing refused the request an account and the module sent nothing: `account_pool_exhausted`, `account_pool_reserve_limited`, `account_hold`, `account_quota_unknown`, `no_eligible_account` | `account_limit_exhausted` | `transient` | routing's code | routing's wait, as `retry_after_secs` |
   | The same, with `account_selection_unavailable`, `pin_generation_conflict`, `store_error`, `internal_error` | `account_selection_refused` | `transient` | routing's code | routing's wait, as `retry_after_secs` |
   | The same, with any other code, including one this module doesn't know | `account_selection_final` | `permanent` | routing's code | routing's wait, as `retry_after_secs` |
+  | The same, with `account_unservable` for the reason `spending_placement_changed`: the spending limit was checked for another sign-in or a lower cost than the request has now. The error has that word as its `cause` too, also when the run was paused at a spending limit and asked again. The check's hold stays, because another request may use it | `account_selection_final` | `permanent` | `account_unservable` | absent |
   | Routing couldn't be reached, didn't answer in time or answered something unreadable, and the module sent nothing | `account_selection_refused` | `transient` | absent | absent |
   | The same, on a run that held no account yet, while the module held the request to ask again (see "When routing doesn't answer" below) | `account_selection_refused` | `transient` | `account_selection_unavailable` | absent |
   | Routing answered `auth_required` (the only usable account needs a new sign-in) and the module sent nothing | `auth_required` | `auth_required` | `auth_required` | absent |
@@ -1196,12 +1290,12 @@ neither. On every harness:
 - **Its usage counts as before.** The provider bills what it wrote before the stop, so the
   run's and the session's usage, `run.status`, the `step.finished` event and the payer
   record all include the stopped step.
-- **Live readers** hear `run_finished` with `cancelled`, and no `message_finished` for the
-  reply. They may keep showing the words they had, and get no more of them. One that
-  attaches later gets none.
+- **Live readers** hear `display_reset`, then `run_finished` with `cancelled`, and no
+  `message_finished` for the reply. A reader that shows the part it had seen keeps
+  what the reset withdrew until the run's next event. One that attaches later gets none.
 
-`crates/thalamus-harness-module/test-vectors/thalamus-stopped-reply-v1/` holds one recorded
-stopped answer each for OpenCode 2, Pi and Antigravity.
+`crates/thalamus-harness-module/test-vectors/thalamus-stopped-reply-v2/` holds recorded
+stopped answers for all four harnesses.
 
 A reply stays an ordinary message, stored whole, when it ended by itself in the moment of
 the stop, or when one of its calls was already handed to a tool: the model has to know what
@@ -1209,6 +1303,83 @@ was done. The rule says nothing about a run that the module ends itself (at a st
 output cap or a refusal), nor about a reply that a restart or a lost connection cut. A
 stopped reply that an earlier version stored stays too, since leaving it out now would
 change requests that already went out.
+
+### A message that waits for an account (`wait_for_account`)
+
+The runner does not offer this group by default. When it is off, the runner refuses the member
+as unknown. Send `wait_for_account: true` only if `role.describe` declares the group. It requires
+a `send_id`; `false`, `null` and other values are refused. Repeating an accepted send with or
+without the member keeps the original send and its choice to wait.
+
+A send with `wait_for_account: true` doesn't start its turn while the plan's limit closes every
+path of the chat's model. It stays `pending`, and its `send_awaits` says so:
+
+```json
+{"party": "runner", "reason": "account_limit", "since_ms": 1000, "next_ms": 2000}
+```
+
+`next_ms` is the next reset that routing knows of. It isn't there when routing names none, and it
+is no promise: another limit can still stand in the way.
+
+A sign-in that has ended but can be renewed also leaves the send pending. Its `send_awaits` has
+`party: "person"`, `reason: "auth_required"` and `person.action: "sign_in"`, without `next_ms`.
+Only readers who may see the account in a run's wait may see `person.on` here. A missing key or
+a provider without any login is not a renewable sign-in.
+The first send to a new chat can still be refused if the host cannot identify its model while
+signed out, even where a later send to an existing chat would wait.
+
+The runner asks routing before it hands the message to the program (`route.pool_block`, on a
+router that names `pool_block_runner`), because nobody can take a message back out of the
+program's own history. Routing gives out no account for this. The program's own first request
+asks for the account as always, so the chat keeps the account whose prompt cache is warm.
+
+- The runner looks again within a minute, sooner when it knows the reset is due, when routing
+  names a shorter delay, or when the vault reports a change. It also checks after another send,
+  a chat model change, or a restart. A message that names its own model keeps it.
+- The chat's later sends wait behind the first one, in their order. A `session.retract` takes a
+  waiting message back. One with `expires_at_ms` ends `expired` at that time. The runner sets no
+  deadline of its own. If the model or the last usable sign-in is removed, the send ends
+  `not_delivered` with `start_refused`; the run's error says why.
+- If routing or the vault can't answer, a send already waiting on that answer keeps waiting.
+  One that doesn't wait yet starts its turn as without the member. A change between waiting for
+  a limit and waiting for sign-in keeps the original `since_ms`.
+- `session.head.waiting_send` gives the oldest account-waiting send's `{send_id, since_ms, awaits}`.
+  The wait is the one shown in `session.send_status`. A session hold hides it without resetting
+  its age, and no new turn starts while the hold is in force. Changes notify the sender.
+
+A send without `wait_for_account` does not wait in the queue for routing to prove
+the plan is used up. It starts as today. If its turn later receives a usage-limit
+error, it follows the rules below.
+
+### An answer that waits for the plan's reset
+
+If the provider's usage limit stops a turn in a person's chat, the runner keeps
+the same run open and continues it automatically. Worker jobs, a spent balance,
+spending limits, sign-in failures and ordinary rate or concurrency limits do not
+enter this wait. The failed request's account admission is released and the next
+request makes a fresh choice. Tool calls and their results already received stay
+part of the run; the program's failed reply is not an answer to the chat.
+
+- `run.status` and `run.result` say `state: "paused"`, `reason: "account_limit"`,
+  with the structured account error. Both have `awaits` with `party: "runner"`,
+  `reason: "account_limit"`, `since_ms` and, when there is a known time, `next_ms`.
+- `run.status` and the head's `last_run_state` also carry `resume_not_before_ms`
+  when the time is known. The stream records `run_paused` with the same reason,
+  wait and time. If routing changes the time, the stream sends a durable
+  `run_status` control with the updated wait. The time is not a promise that an
+  account will be available then.
+- The run resumes on its own at the reset, or earlier when routing had proved the
+  limit and no longer finds it. A run that meets the limit again waits longer
+  between attempts. Restarting the module does not clear the wait.
+- An ordinary message waits behind the run. A send naming another model ends the
+  wait with the original account error and can start its own turn. The person can
+  cancel the waiting run. After 14 days without progress the run ends with the
+  original error. The pause itself does not emit a turn ending. An attempt to
+  freeze the chat for a move or program change answers `paused: "account_limit"`;
+  the caller can stop the run and request the freeze again.
+
+A run that ends with the account error without resuming has no structured output,
+just like a run whose restart wait ends without resuming.
 
 ### Runs cut by a restart
 
@@ -1240,7 +1411,9 @@ The run ends instead when continuing could repeat or lose work:
 - `interrupted`, with the stop's reason, when the host could not record a result
   for a dispatched tool call before the cut;
 - `interrupted` with `restart_loop` when the same step is cut a third time;
-- `interrupted` with `restart_expired` after an hour without continuing;
+- `interrupted` with `restart_expired` when it couldn't go on within 14 days of the cut, in a
+  chat that a person talks to (the daemon stamps its scope `head`), or within an hour in any
+  other session;
 - `cancelled` when its owner had asked to cancel it.
 
 An OpenCode 2 server or a hosted Pi that a module restart keeps running is not cut at
@@ -1262,6 +1435,15 @@ stream and are taken back with a `display_reset`. The reply is in no message rea
 no ordinal. A reply that a person's Stop ended keeps the words it had.
 
 ### Runs paused at a spending limit
+
+When a runner declares `on_spend_limit`, a `session.send` with `on_spend_limit: "refuse"`
+ends its own run at the person's spending limit instead of waiting; omitting the member
+or setting it to `"wait"` keeps the pause, and a steer doesn't change the run it joins.
+The runner asks the Spending Tracker and routing (if it lists `account_for_card`) not to
+show the person a card asking them to approve more spending.
+Before hand-over the send ends `not_delivered`; after hand-over it keeps the host's receipt
+because its words may already be in the chat's history.
+An older auth plugin that doesn't ask to receive refusals can't stop a request this way.
 
 A pay-per-use account can come with a budget hold when the person set a spending limit.
 Routing returns the hold with its chosen account. Thalamus stores the hold on the run
@@ -1436,7 +1618,8 @@ the reply can't be read, or when the module can't read its own records of the ru
 llm-runner contract (§12.1) counts that as `account_selection_unavailable`: the run must
 not go out on a credential the runner chose itself. Only routing's answered
 `account_selection_disabled` means "use your own credential", as does a stack with no
-routing module at all.
+routing module at all. A routing module that is installed and restarts, or has stopped by
+itself, gives no answer; only one that is missing or switched off means that there is none.
 
 - **A run that already holds an account** keeps it: the plugin is answered `null` as
   before and goes on with the login it is using, and the Claude Code gateway answers
@@ -1455,6 +1638,9 @@ routing module at all.
   `{refused: {code: "account_selection_refused", routing_code:
   "account_selection_unavailable", retry_after_secs}}`, with the same 1 s to 30 s
   backoff, and asks again after that long. The run shows the same `awaits` meanwhile.
+  A step of the conversation itself (`step: "main"`) whose run the module doesn't know yet
+  gets the same answer for up to a minute. After that its run has ended, and it is told to
+  send nothing.
 - **A plugin that doesn't send `waits_for_selection`** is still answered `null`, and may
   send on a login of its own. This is a deliberate transition: a plugin that can't wait
   would fail the run on the refusal instead. It ends once every pinned auth plugin
@@ -1702,7 +1888,9 @@ reports from the plugin or gateway.
   while the session's run is in progress with no real request on its way: a Claude Code
   run then waits on a plan tool call, or on an account for its next request. Claude Code
   sends a real request after each call, so each wait starts its cost cap afresh. A due
-  warm finding the run ended stops warming (`run-ended`). Each warm is a `keep_warm`
+  warm finding the run ended stops warming (`run-ended`). Whatever the mode, a warm that
+  finds the run waiting at a spending limit stops warming (`session-ended`), and the next
+  real request starts it again. Each warm is a `keep_warm`
   payer row and a
   `warm` cache touch. A warm that reads no cache, or an account the vault no longer
   serves, stops warming (`unsupported`). Each warming session's last request, account
@@ -1798,7 +1986,8 @@ saved in the session's private folder: `[Image: source: <path>]` and `[Image sou
 WxH, displayed at wxh. Multiply coordinates by F to map to original image.]`. The
 gateway takes the notes out of every request it forwards, and the session-file reader
 out of every message it reads, by one rule, so the model and every read see the same
-messages. A note's text typed by the person stays. Version 2 takes out two more things
+messages. That holds for a chat from another computer, too, whose notes name the folder it
+had there. A note's text typed by the person stays. Version 2 takes out two more things
 the same way, on both sides by one rule each. The same notes Claude Code writes inside a
 tool's result, after the result's images, go as they do from a prompt. And when a run's
 output cap held Claude Code's own request to go on with a cut answer (see Claude Code
@@ -1909,7 +2098,10 @@ id>`, which the Pi extension sends too when it runs the call in the module; on
 Antigravity it is `g:<conversation id>/<message id>/<call id>`. A session
 moved here from another runner with `move-sessions` keeps that runner's keys for the
 calls it held, and each such call is served with `call_carrier` naming that runner (`call_identity`, `imported_call_carrier`). A call made after the move has this
-module's key and no carrier.
+module's key and no carrier. A chat that changes its harness here keeps its calls' keys in the
+same way, together with their pins, times and reasons: in the new session each of them is served
+with `call_carrier`, also when this module made the key. So a chat that changes its harness again,
+or moves to another computer, still names the runner that made each key first.
 
 `run.tool_calls` (`run_tool_calls`, every host) lists a run's calls in the order the
 model made them, each at its reply's ordinal and its position among that reply's calls,
@@ -1981,6 +2173,22 @@ asks no host or provider.
   Readers following a live turn start with `last_run_reply_method` at the head's cursor
   and follow `run_started` and `reply_method_changed`. A pending plan never changes
   the method. The method is for display only and does not change model requests.
+- `turn_end_stamp` (llm-runner §9.32) is stored even before rollout. A reply
+  keeps the closing word in force when its step was sent: a string, `null` for
+  a plan with no word, or absent when there was no plan or the word is unknown.
+  The runner does not use today's plan to fill in an old reply's missing stamp.
+  With the rollout switch on, display history and `run_started` carry
+  `turn_end_word`; `session.read` carries it only with `include_turn_end_word: true`.
+  `session.head` reports `plan_reply` from the applied plan, without fetching
+  the plan or moving `history_version` or `updated_at`. Live readers start with
+  that value at the head's cursor, or with `run_started`, then follow
+  `turn_end_word_changed` at durable mid-run applies before the next step.
+  The switch is off by default and does not change `role.describe`. Readers
+  already accept stamps on incoming computer moves and harness move packages;
+  exports to other builds leave them out until the switch is on. A change of
+  harness within the same runner keeps stamps beside messages transferred after
+  a sealed border. The older move path without a border requires the switch:
+  a rolled-back source build would reject those display facts on a later move.
 - `turn_end_word` (the `turn_end_word` group, llm-runner §9.27, on all four harnesses)
   is the current plan's end-of-turn word, the fixed word its guidance tells
   the model to end a turn with when it has already answered through a tool. Apps hide a
@@ -1992,8 +2200,8 @@ asks no host or provider.
   word clears it then. A change that differs from the plan in force only in its word
   touches no surface: under every rung it applies at the next run's start, never idle or
   at a mid-run riding point, and writes no plan note and asks for no surface-change
-  ride. The word is display data: it never reaches the model, a run, a
-  stored message or a read, though it is part of the plan's identity like any member.
+  ride. The word is display data: it never reaches the model, though it is
+  part of the plan's identity like any other member.
   At admission (`plan::PlanSpec::decode_with`, before anything is fetched or written) a
   word is refused `invalid_params {field: "plan.turn_end_word"}` unless it is a string
   of 1 to 32 bytes with no leading or trailing whitespace, control character or line
@@ -2020,7 +2228,9 @@ display lane carrying the text and reasoning a reply is writing. Every frame has
 `seq` per subscription; a `display_gap`, or a gap in `seq`, tells the reader to reattach.
 An open subscription waits on the session's change signal instead of polling. A cursor
 from another session, an earlier history line or before a store restore is
-`cursor_expired`.
+`cursor_expired`. A subscription ends with the refusal that a new one would get when its
+caller may no longer read the session, or the chat went to live
+[elsewhere](#a-chat-that-lives-elsewhere).
 
 With `block_order: true` each block of a reply is announced with its position before its
 words, and words wait until every block up to theirs has started. When a reply's words
@@ -2105,6 +2315,16 @@ A send accepted before a withdrawal stays queued until its own turn is due. If n
 start then, it ends `not_delivered` with reason `catalog_withdrawn`, and its run ends `error`
 with the same code and no model step, in one write. If only the session's program has to be
 replaced, the send waits for the replacement, as during a host update.
+
+A send also ends `not_delivered`, with reason `host_unavailable`, when no host took it within
+five minutes of its turn being due. `error.cause` on its run says why: `switched_off` when the
+person switched the harness off while the message waited, with the sentence and the `detail`
+that a new send would be refused with. Such a send doesn't go out later by itself.
+
+Reason `start_refused` says that the send's own run was refused before its first step, and the
+run's error says why: no turn can run on its model any more, the session's scope ended, the
+program couldn't start with a plan change that the turn needs, or the send waited for the plan's
+limit for 14 days. A run whose routing decision was refused ends its send with `routing_refused`.
 
 A `session.entries` read that needs messages from before the session's window (the
 messages after its cut) reads just those messages from the host, and numbers their parts
@@ -2192,8 +2412,10 @@ active or paused or a send is queued, it returns `run_active` with `detail.state
 set to `active`, `paused` or `queued`. Neither refusal records a release or
 schedules cleanup. Read the head and decide again instead of retrying the same
 request. Conditional release is still owner-only; pending and absent sessions
-answer as they do for unconditional release. Omit `expect` to keep the existing
-behavior, including release while a run is active.
+answer as they do for unconditional release. For a chat that lives on another
+computer or in an archive it is refused as held elsewhere, because only an old copy
+is here to compare with; without `expect` that copy is deleted. Omit `expect` to keep
+the existing behavior, including release while a run is active.
 
 Releasing a streamed head also schedules a separate check of the agent's identity.
 The runner asks Entorhinal `agent.resolve` for the agent from the head's own scope
@@ -2201,10 +2423,40 @@ stamp. It keeps Engram history on a merge or if the agent is still live. Only tw
 `retired` answers with reason `deleted`, at least one minute apart, authorize
 discard. The runner stops writing that head's stream, then asks Engram to discard
 its active container and any distinct legacy container recorded for the same head.
-Transient failures retry with bounded backoff; a permanent refusal or exhausted
-retries are shown in the `agent_stream_discard` health component. The scheduled
+Transient failures retry with bounded backoff, and once an hour after the twelfth in
+a row, for as long as they last. The `agent_stream_discard` health component shows
+that they last, and it shows a permanent refusal, which ends the retries. The scheduled
 check and confirmation survive restart. This does not change the release reply
 or delay removal of the local session.
+
+### A chat that lives elsewhere
+
+When a chat has moved to another computer or into an archive
+([agent moves](module-surface.md#agent-moves)), this computer keeps a copy, so that the chat
+can come back without being sent whole. The copy is out of date from the first message
+elsewhere, so it answers nobody. Every operation on the session is refused
+`session_held_elsewhere`, which isn't retryable, before a host is started: sends, reads, media
+and uploads, every status and `run.result`, side questions, the compaction provider's
+`session.entries` and `session.apply_view`, the calls of a change of harness and new
+subscriptions. A subscription that is open when the copy is closed ends with the same refusal.
+`detail` holds `holder`, the other computer's box id if it is known, or `archive`. While a
+move isn't final, reads are still answered. The same holds for a session of a restored store
+whose chat is known to be in use on another computer. `events_get` still answers: it names an
+event that was published, not a session.
+
+Two operations are left: `role.describe`, and `session.release` from the session's owner,
+which the coordinator sends once the agent is retired. It deletes what is left here: the
+session's records, its harness's own files as at any other release, and its sealed part unless
+another session or part names it. The answer is `deleted`, `pending` while the deletion has to
+wait (it goes on by itself, also after a restart), and `absent` on a repeat. The name stays
+held, so a send never begins a new chat under it. Only a move or a restore that brings the chat
+here ends that.
+
+This release never discards the chat's stream in Engram, because the computer that has the
+chat writes it. The check of the agent's identity goes on as described above: it begins when
+a move closes the copy, and for a restored session with its release. So the stream of an
+agent that is confirmed as deleted is still cleared when the computer that had the chat is
+lost.
 
 ## Forks (`fork_answer`)
 
@@ -2348,9 +2600,16 @@ request prefix so a provider can serve that prefix from its prompt cache.
   (`fork_of`) instead of `requested_account`, and routing admits on that exact account;
   any routing refusal of such a request is `fork_account_held`, with routing's detail. With
   no such admission (after a module restart, before the head runs) the request is as
-  above. Another account, credential or tier, or a hold, is refused `fork_account_held`;
+  above. Another account, credential or tier, or a routing account hold, is refused `fork_account_held`;
   any other routing refusal `fork_account_blocked`. Every admission is released with
-  `run_finished`.
+  `run_finished`. A fork prepared after a module restart, before the head has run again, has
+  no account to ask for: the attempt goes out on the one routing names, and is held when
+  routing doesn't answer.
+  A pay-per-use side question can have a spending hold of its own. Later requests that
+  use that hold are checked before they go out. A limit reached there ends the question
+  rather than pausing it: the answer is `finish: "model_error"` with the usage of the
+  requests that went out, and the log names the limit. An ended question releases its hold
+  unless a granted request may have begun a reply whose usage was not recorded.
 - **OpenCode 2 billing and cleanup.** A fork's child session is declared to Astrocyte
   in the billing roots file's shared entry before it is created, as its own item:
   `session_ref` is the fork's id and `owner_principal` the head's owner. Once the fork takes no more questions
@@ -2469,10 +2728,12 @@ The observations below that explicitly name 2.1.318 were made on that earlier re
   Code by design.
 - **`run.tool_calls`.** A finished call names the ordinal of the message holding its
   result (`result_ordinal`).
-- **A steer that joins a running turn.** Claude Code hands it to the model as a `role:
-  system` message of its own: `The user sent a new message while you were working:`, the
-  steer's words, then a sentence about how it surfaces such messages. The history keeps
-  that message as Claude Code sent it, and the model gets it unchanged. The reads apps
+- **A steer that joins a running turn.** Claude Code adds it to the person's own turn, as a
+  text block behind the results of the calls that just ended, never inside a result: `The
+  user sent a new message while you were working:`, the steer's words, then a sentence
+  about how it surfaces such messages. Releases up to 2.1.331 send a `role: system` message
+  of its own instead. The history keeps the message as Claude Code sent it, and the model
+  gets it unchanged. The reads apps
   use (`session.read`, `session.history` entries and display rows) serve it as the
   sender's own message when the delivery of a send that joined the run landed at it with
   exactly its words: `role: user`, with that send's `sender`, `send_id` and
@@ -2480,7 +2741,7 @@ The observations below that explicitly name 2.1.318 were made on that earlier re
   Claude Code's wrapper is left out of the app row, because the stored message is one
   block under the one part key `"0"`, and splitting it would need part keys no stored
   message has. `session.entries`, digests, ids and ordinals stay as stored. A wrapper no
-  recorded steer matches stays a system message.
+  recorded steer matches stays as it was stored.
 - **A steer that comes as the turn's last request is already on its way.** No later
   request of that turn can carry it, so Claude Code ends the turn with its `result` and
   then runs one more turn for the steer, which reaches the model as a plain `role: user`
@@ -2759,13 +3020,15 @@ The codes are the contract's. The ones this runner gives most often:
 | `plan_stale`, `tool_name_collision` | The fetched tools or digests disagree with the plan, or two providers offer the same tool name. |
 | `plan_drift`, `generation_stale` | A later plan differs from the frozen one, or a plan change names an old generation. |
 | `pre_user_unavailable` | A `pre_user` hook could not answer and its item refuses on that. |
+| `provider_not_signed_in`, `model_unknown` | No turn can run on the model of a send: no active key or sign-in is left for its provider, or the host doesn't have it. `detail` is `{provider, model}`. Nothing was recorded. Not retried: the person adds a sign-in or takes another model. |
 | `unknown_mid`, `unknown_run`, `cursor_expired` | A read names a message, run or cursor the session does not hold. |
 | `reply_too_large` | One message does not fit a 4 MiB frame. |
 | `expired` | The session is past its retention. |
+| `session_held_elsewhere` | The chat [lives on another computer or in an archive](#a-chat-that-lives-elsewhere). Not retried here. |
 | `session_busy`, `session_not_held` | `session.export` while a run is active, or while something is still on its way to the session. |
 | `unknown_fork`, `fork_ended`, `fork_busy`, `ask_id_reuse` | A fork that isn't the caller's (or expired, or revoked), an ended fork, a question already in flight on the fork, or an `ask_id` reused with another question. |
 | `fork_base_unavailable` | The head stores no message yet; or the head has sent more requests since the prepare than are kept; or a head with no kept request stored a message after the prepare; or the head no longer holds the messages the base carried or the message it stored at the prepare. Prepare a new fork. |
-| `fork_account_held`, `fork_account_blocked` | Routing couldn't supply the head's account for a fork's question now (retryable), or refused it. |
-| `transient` | The host is unavailable, its transport failed, or the module can't start yet (the message says why); retrying may succeed. When the host's launch failed, `detail.host_error` names the host's own code, including one this runner doesn't know. |
+| `fork_account_held`, `fork_account_blocked` | Routing couldn't supply the head's account for a fork's question now (retryable), or refused it. Where routing says how long its hold lasts, `fork_account_held` has that time as `detail.retry_after_s` and `retry_after_secs`. |
+| `transient` | The host is unavailable, its transport failed, or the module can't start yet (the message says why); retrying may succeed. When the host's launch failed, `detail.host_error` names the host's own code, including one this runner doesn't know. `detail.cause` is `disk_full` when this computer has no room to store what the request needs. |
 | `host_unavailable` | The host can't start sessions until an operator fixes it: its configuration is invalid, its version or platform is unsupported, or its executable is missing. `detail.host_error` names the host's code (`host_configuration_invalid`, `host_version_unsupported`, `host_platform_unsupported`, `host_executable_missing`). Not retried. When a session's host is relaunched after a module restart and meets one of these faults, the runner stops retrying: it parks the session, recording why the relaunch failed, and the session's next send tries the relaunch again. |
 | `catalog_withdrawn` | The [model catalog](model-facts.md#trust) lets no turn start (llm-runner §14.8). Nothing was recorded, so the same `send_id` or `ask_id` can be used again. `detail.cause` is absent while the catalog is withdrawn; otherwise it is `trust_record_unreadable` (neither the trust file nor Model Catalog can tell), `model_list_refresh_failed` (a new catalog is trusted but couldn't be read yet) or, for a fork's question, `model_list_replaced` (the catalog changed since the base was prepared: prepare a new fork). |

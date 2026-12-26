@@ -67,11 +67,7 @@ async fn payer_runs_sample_records_head_and_worker_rows_with_their_turn_events()
         let host = session.host.as_mut().unwrap();
         host.host.harness = identity;
         host.native_id.0 = native.into();
-        let reference = SessionRef::of(
-            crate::runner_module(harness),
-            event_harness,
-            &session.session,
-        );
+        let reference = SessionRef::of(crate::MODULE_ID, event_harness, &session.session);
         let reference = reference.as_str();
         let run = format!("run_sample_{role}");
         let mid = format!("entry_sample_{role}");
@@ -147,7 +143,9 @@ async fn payer_runs_sample_records_head_and_worker_rows_with_their_turn_events()
             .collect();
         assert_eq!(event_bodies[0]["session_ref"], reference);
         assert_eq!(event_bodies[0]["turn_id"], event_bodies[1]["turn_id"]);
-        turns.push(json!({"role":role, "run_id":run, "events":event_bodies}));
+        let headers: Vec<_> = events.iter().map(|event| event.headers()).collect();
+        assert!(headers.iter().all(|headers| headers["run_id"] == run));
+        turns.push(json!({"role":role, "run_id":run, "events":event_bodies, "headers":headers}));
     }
 
     assert_eq!(rig.store.payer_drain(&rig.payer).unwrap(), 3);
@@ -185,7 +183,7 @@ async fn payer_runs_sample_records_head_and_worker_rows_with_their_turn_events()
     } else {
         assert_eq!(
             bytes,
-            include_str!("../../../../test-vectors/payer-runs-v1/payer-turns.json")
+            include_str!("../../../../test-vectors/payer-runs-v1.1/payer-turns.json")
         );
     }
 }

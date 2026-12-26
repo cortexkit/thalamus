@@ -221,18 +221,167 @@ fn a_chat_made_through_the_newer_api_of_opencode_1_shows_its_messages() {
     assert_eq!(row["title"], "Asked through the API");
 }
 
-/// OpenCode 2 has converted such a store and keeps its chats in tables of its own.
+/// The store has OpenCode 2's tables, but this chat isn't in them, and OpenCode 2 won't convert
+/// it any more.
 #[test]
-fn a_store_that_opencode_2_opened_is_not_read_as_one_of_opencode_1() {
+fn a_chat_that_opencode_2_did_not_convert_is_listed_like_one_of_opencode_1_alone() {
     let rig = Rig::new(store::SCHEMA_1_19);
-    store::chat(&rig.conn, "ses_a", "Title", "1.19.6", 1);
-    assert!(is_store(&rig.conn).unwrap());
+    store::open_opencode_2(&rig.conn);
+    assert!(!is_store(&rig.conn).unwrap());
+    store::chat(&rig.conn, "ses_a", "", "1.19.6", 20_000);
+    store::turns(&rig.conn, "ses_a", 3);
+    assert_eq!(origin(&rig.conn, "ses_a").unwrap(), Origin::OpenCode1);
+    assert_eq!(
+        rig.sessions(),
+        [json!({
+            "session": "ses_a", "title": "user 0 of ses_a", "folder": "/work/chat",
+            "created_at_ms": 1, "updated_at_ms": 20_000, "message_count": 6,
+            "subagent": "no", "writer_version": "1.19.6", "supported": true,
+            "unsupported": null, "installed": null
+        })]
+    );
+    store::chat(&rig.conn, "ses_b", "Beta", "1.4.0-beta.1", 1);
+    assert_eq!(rig.sessions()[1]["unsupported"]["code"], "unproven_version");
+}
+
+impl Rig {
+    /// Chats of two turns each that OpenCode 2 has converted.
+    fn converted(chats: &[&str]) -> Self {
+        let rig = Self::new(store::SCHEMA_1_19);
+        for (at, id) in chats.iter().enumerate() {
+            store::chat(&rig.conn, id, "Title", "1.19.6", at as i64);
+            store::turns(&rig.conn, id, 2);
+        }
+        store::open_opencode_2(&rig.conn);
+        rig
+    }
+
+    /// The id, the state it is read from, the time and the number of messages of each row.
+    fn found(&self, limit: u16) -> Vec<(String, bool, i64, i64)> {
+        let mut found = Vec::new();
+        let mut page = self.page(None, limit);
+        loop {
+            for row in page["sessions"].as_array().unwrap() {
+                let read_from = row.get("read_from");
+                assert!(read_from.is_none_or(|from| from == "opencode1"), "{row}");
+                found.push((
+                    row["session"].as_str().unwrap().to_owned(),
+                    read_from.is_some(),
+                    row["updated_at_ms"].as_i64().unwrap(),
+                    row["message_count"].as_i64().unwrap(),
+                ));
+            }
+            if page["next"].is_null() {
+                return found;
+            }
+            page = self.page(Some(&page["next"]), limit);
+        }
+    }
+}
+
+#[test]
+fn a_chat_that_went_on_is_listed_once_with_the_state_that_has_the_newer_last_message() {
+    let rig = Rig::converted(&[
+        "as_converted",
+        "on_in_1",
+        "on_in_2",
+        "both_1_last",
+        "both_2_last",
+        "both_1_last_then_named_in_2",
+        "named_in_1",
+        "on_in_2_then_named_in_1",
+    ]);
+    let conn = &rig.conn;
+    store::go_on(conn, "on_in_1", 20_000);
+    store::go_on_in_2(conn, "on_in_2", 21_000);
+    store::go_on_in_2(conn, "both_1_last", 22_000);
+    store::go_on(conn, "both_1_last", 23_000);
+    store::go_on(conn, "both_2_last", 24_000);
+    store::go_on_in_2(conn, "both_2_last", 25_000);
+    store::go_on(conn, "both_1_last_then_named_in_2", 26_000);
+    store::touch(conn, "session_v2", "both_1_last_then_named_in_2", 27_000);
+    store::touch(conn, "session", "named_in_1", 28_000);
+    store::go_on_in_2(conn, "on_in_2_then_named_in_1", 29_000);
+    store::touch(conn, "session", "on_in_2_then_named_in_1", 30_000);
+    store::chat(conn, "new_in_1", "Title", "1.19.6", 28_500);
+    let expected = [
+        ("on_in_2_then_named_in_1", false, 29_000, 5),
+        ("new_in_1", false, 28_500, 0),
+        ("named_in_1", true, 28_000, 4),
+        ("both_1_last_then_named_in_2", true, 26_006, 6),
+        ("both_2_last", false, 25_000, 5),
+        ("both_1_last", true, 23_006, 6),
+        ("on_in_2", false, 21_000, 5),
+        ("on_in_1", true, 20_006, 6),
+        ("as_converted", false, 0, 4),
+    ];
+    for limit in [1, 2, 500] {
+        let found = rig.found(limit);
+        let found: Vec<_> = found
+            .iter()
+            .map(|(id, from_1, updated, count)| (id.as_str(), *from_1, *updated, *count))
+            .collect();
+        assert_eq!(found, expected, "{limit} on a page");
+    }
+}
+
+/// OpenCode 2 leaves some messages out when it converts a chat. At the end of a chat that looks
+/// as if the chat had gone on in OpenCode 1. OpenCode 1 has all of it, so it is read there. But
+/// if the person undid the end in OpenCode 2, the chat must not come back with it.
+#[test]
+fn an_end_that_opencode_2_lacks_is_no_new_message_if_the_person_undid_it() {
+    let rig = Rig::converted(&["ses_a"]);
+    let from_1 = || rig.sessions()[0].get("read_from").is_some();
+    assert!(!from_1());
     rig.conn
-        .execute_batch(
-            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, title TEXT,
-                directory TEXT, time_created INTEGER, time_updated INTEGER, version TEXT)",
+        .execute(
+            "DELETE FROM session_message WHERE id LIKE 'msg_ses_a_000001_%'",
+            [],
         )
         .unwrap();
-    assert!(!is_store(&rig.conn).unwrap());
-    assert_eq!(rig.page(None, 10)["sessions"], json!([]));
+    assert!(from_1());
+    store::touch(&rig.conn, "session_v2", "ses_a", 20_000);
+    assert!(!from_1());
+    assert_eq!(rig.sessions()[0]["message_count"], 2);
+
+    store::go_on(&rig.conn, "ses_a", 21_000);
+    store::touch(&rig.conn, "session_v2", "ses_a", 22_000);
+    assert!(from_1());
+    assert_eq!(rig.sessions()[0]["message_count"], 6);
+}
+
+/// The ids decide, not the times alone.
+#[test]
+fn a_message_that_opencode_2_has_is_not_new_whatever_its_time() {
+    let rig = Rig::converted(&["ses_a"]);
+    rig.conn
+        .execute("UPDATE message SET time_created=time_created+50000", [])
+        .unwrap();
+    store::touch(&rig.conn, "session", "ses_a", 60_000);
+    assert_eq!(rig.found(10), [("ses_a".to_owned(), false, 0, 4)]);
+}
+
+/// Every chat that changed since the conversion is looked at for a page. One with 100,000
+/// messages must not take longer than the others, nor may a message be read for it.
+#[test]
+fn the_end_of_a_chat_is_found_through_the_indexes() {
+    let rig = Rig::converted(&["ses_a"]);
+    for (query, index) in [
+        (NEWEST_IN_1, "message_session_time_created_id_idx"),
+        (NEWEST_IN_2, "session_message_session_time_created_id_idx"),
+    ] {
+        let plan: Vec<String> = rig
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+            .unwrap()
+            .query_map(["ses_a"], |row| row.get(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(plan.len(), 1, "{plan:?}");
+        assert!(
+            plan[0].starts_with("SEARCH") && plan[0].contains(&format!("COVERING INDEX {index}")),
+            "{plan:?}"
+        );
+    }
 }

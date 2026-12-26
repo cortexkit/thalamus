@@ -243,6 +243,7 @@ impl EntryCodec for OpenCode2 {
                 variant: value["model"]["variant"].as_str().map(str::to_owned),
                 usage,
                 step_timing: None,
+                body_finished_at: value["time"]["completed"].as_u64(),
                 reply_marker: value["time"]["firstToken"].is_number(),
                 ..EntryFacts::none()
             },

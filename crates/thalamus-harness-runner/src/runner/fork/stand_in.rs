@@ -1,5 +1,5 @@
 //! A fork host for the shared runner's stand-in host ([`crate::runner::stand_in`]), so
-//! tests can prepare forks on a stand-in session. It creates nothing and asks no question;
+//! tests can prepare forks on a stand-in session. It sends nothing to a provider;
 //! it decides a fork's base from the head's rows as OpenCode 2 does, and names the head's
 //! model, a read a test can hold open to change the session while `session.fork_prepare`
 //! waits on the host.
@@ -8,6 +8,8 @@ use super::*;
 #[derive(Default)]
 pub struct StandInForks {
     forks: Arc<Forks>,
+    /// Simulate a host that reports its first reply and asks to send a continuation.
+    pub(super) two_steps: std::sync::atomic::AtomicBool,
     /// Pause the next model read: it says it was asked, then waits to be let go.
     pub pause_next_model: std::sync::Mutex<
         Option<(
@@ -62,23 +64,49 @@ impl ForkHost for StandInForks {
 
     fn flight(
         &self,
-        _runner: &Runner,
-        _fork: &ForkRecord,
-        _ask_id: &str,
+        runner: &Runner,
+        fork: &ForkRecord,
+        ask_id: &str,
         _question: &str,
-        _record: &FlightRecord,
+        record: &FlightRecord,
     ) -> Arc<Flight> {
-        unreachable!("the stand-in's forks take no questions")
+        runner.fork_flight(fork, ask_id, record)
     }
 
     async fn turn(
         &self,
-        _runner: &Runner,
-        _fork: &ForkRecord,
-        _flight: &Arc<Flight>,
+        runner: &Runner,
+        fork: &ForkRecord,
+        flight: &Arc<Flight>,
         _question: &str,
     ) -> Result<ForkReply, Refusal> {
-        unreachable!("the stand-in's forks take no questions")
+        assert!(self.two_steps.load(std::sync::atomic::Ordering::Relaxed));
+        let session = runner.session(&fork.session_ref)?.expect("the head exists");
+        let harness = &session.harness;
+        let grant = || runner.fork_step_for(harness, &fork.fork_id, &flight.run_id);
+        assert_eq!(grant().await["step"], 1);
+        let mut usage = cortexkit_role_llm_runner::run::StepUsage::unreported();
+        usage.input_tokens = Some(8);
+        assert!(runner.fork_step_report(
+            harness,
+            &fork.fork_id,
+            &flight.run_id,
+            1,
+            "test-provider",
+            "test-model",
+            usage,
+            None,
+            true,
+        )?);
+        let second = grant().await;
+        assert!(second.get("refused").is_some(), "{second}");
+        // A host can echo the refusal code without knowing the budget owner's detail.
+        flight.refuse(Refusal::new(
+            second["refused"].as_str().unwrap(),
+            "step refused",
+            None,
+        ));
+        Ok(ForkReply::failed(RunUsage::new()))
     }
 
     async fn resume(

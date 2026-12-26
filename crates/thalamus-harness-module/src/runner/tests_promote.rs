@@ -83,6 +83,23 @@ fn stored_send(f: &Fixture, send_id: &str) -> SendRecord {
         .unwrap()
 }
 
+/// The look that hands a promoted message over can be thrown away, because the session changed
+/// while the host was asked. The host is asked again at once: the running turn may be about to
+/// take its next step.
+#[tokio::test]
+async fn a_promoted_send_is_handed_over_although_the_session_changed_meanwhile() {
+    let f = fixture();
+    f.host.delivered_steers.store(true, Ordering::SeqCst);
+    running(&f).await;
+    queued(&f, "queued", "Send this now", json!({})).await;
+    // The first one is the look before the decision.
+    f.runner.throw_away_looks(2);
+    let promoted = promote(&f, "queued", "promote-1").await;
+    assert_eq!(promoted, json!({"outcome": "promoted"}));
+    assert_eq!(f.runner.throw_away_looks(0), 0);
+    assert_eq!(user_rows_saying(&f, "Send this now"), 1);
+}
+
 /// A queued send promoted during a run goes to the host as a steer of that run at once,
 /// without waiting for the turn to end, and settles as an ordinary steer of that run
 /// does. A repeat of the same request answers the first answer without acting again,
@@ -825,6 +842,50 @@ fn append_pi_promotion_row(f: &Fixture, row: Value) {
         .open(f._dir.path().join("pi.jsonl"))
         .unwrap();
     writeln!(journal, "{row}").unwrap();
+}
+
+#[tokio::test]
+async fn a_pi_promotion_waits_through_a_session_hold_then_resumes_once() {
+    let (f, binding, _, mid) = pi_with_a_stored_promoted_send(None, true).await;
+    let reference = binding.session_ref().unwrap();
+    observe_pi_receipt(&f, &reference).await;
+    let (successor, resume) = f.runner.pending_pi_promotion(&reference).unwrap().unwrap();
+    let deadline = stored_pi_promotion(&f, &reference)
+        .reconcile_deadline_ms
+        .unwrap();
+    f.runner.set_session_holds(true);
+    f.call(&binding, "session.hold", json!({"on":true,"rev":1}))
+        .await
+        .unwrap();
+    f.clock.store(deadline + 1, Ordering::SeqCst);
+    observe_pi_receipt(&f, &reference).await;
+    assert_eq!(f.host.restart_offers.load(Ordering::SeqCst), 0);
+    assert!(stored_pi_promotion(&f, &reference)
+        .reconcile_deadline_ms
+        .is_none());
+    assert!(f.runner.pending_pi_promotion(&reference).unwrap().is_some());
+
+    f.call(&binding, "session.hold", json!({"on":false,"rev":2}))
+        .await
+        .unwrap();
+    observe_pi_receipt(&f, &reference).await;
+    assert_eq!(f.host.restart_offers.load(Ordering::SeqCst), 1);
+    append_pi_promotion_row(
+        &f,
+        json!({"type":"custom_message", "id":"wake", "parentId":mid,
+        "customType":"thalamus_resume", "details":{"trigger":resume.trigger}}),
+    );
+    append_pi_promotion_row(
+        &f,
+        json!({"type":"message", "id":"answered", "parentId":"wake",
+        "message":{"role":"assistant", "stopReason":"stop", "content":[{"type":"text", "text":"It ran"}]}}),
+    );
+    f.host.stop_turn(&f.host.only());
+    observe_pi_receipt(&f, &reference).await;
+    let stored = stored_pi_promotion(&f, &reference);
+    assert_eq!(stored.run_id, successor);
+    assert_eq!(stored.delivered.unwrap().r#as, "turn");
+    assert_eq!(f.host.restart_offers.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

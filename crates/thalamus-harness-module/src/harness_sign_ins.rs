@@ -60,9 +60,12 @@ impl SignIns {
 
 /// Antigravity's gateway takes the login that routing chose and has no rule of its own for
 /// which rows are one. The vault relay has: it gives these rows to the Antigravity plugin.
-fn is_antigravity_login(row: &ListedCredential) -> bool {
-    row.state == "active"
-        && row.operations.iter().any(|op| op == "read")
+pub(crate) fn is_antigravity_login(row: &ListedCredential) -> bool {
+    row.state == "active" && takes_antigravity_login(row)
+}
+
+pub(crate) fn takes_antigravity_login(row: &ListedCredential) -> bool {
+    row.operations.iter().any(|op| op == "read")
         && Plugin::Antigravity.shares(&Row {
             categories: row.categories.clone(),
             credential_type: row.credential_type.clone(),

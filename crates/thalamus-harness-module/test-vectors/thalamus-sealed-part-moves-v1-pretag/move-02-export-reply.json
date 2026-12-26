@@ -1,0 +1,14 @@
+{
+  "result": {
+    "items": [
+      {
+        "endOffset": 4096,
+        "sessionRef": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      {
+        "endOffset": 4096,
+        "sessionRef": "000000000000000000000000000000b0"
+      }
+    ]
+  }
+}

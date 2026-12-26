@@ -118,7 +118,7 @@ fn pi_on_demand_a_session_folder_is_found_after_the_data_folder_moved() {
     let new = old.with_file_name("new");
     fs::rename(&old, &new).unwrap();
 
-    let found = stored_paths(&new, &stored).unwrap();
+    let found = checked_stored_paths(&new, &stored).unwrap();
     assert_eq!(fs::read_to_string(&found.session_file).unwrap(), "journal");
     assert_eq!(found.host_id, paths.host_id);
     let expected = plan_paths(&new, "runner:one:1").unwrap();
@@ -131,15 +131,18 @@ fn pi_on_demand_a_session_folder_is_found_after_the_data_folder_moved() {
 
     let mut other_holder = stored.clone();
     other_holder.holder_id = "pi-demo".into();
-    assert!(stored_paths(&new, &other_holder).is_none());
+    assert!(checked_stored_paths(&new, &other_holder)
+        .is_err_and(|error| error.kind() != io::ErrorKind::NotFound));
     // A link in the folder's place leads out of the tree.
     let folder = found.session_file.parent().unwrap();
     let outside = new.join("outside");
     fs::rename(folder, &outside).unwrap();
     std::os::unix::fs::symlink(&outside, folder).unwrap();
-    assert!(stored_paths(&new, &stored).is_none());
+    assert!(checked_stored_paths(&new, &stored)
+        .is_err_and(|error| error.kind() != io::ErrorKind::NotFound));
     fs::remove_file(folder).unwrap();
-    assert!(stored_paths(&new, &stored).is_none());
+    assert!(checked_stored_paths(&new, &stored)
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound));
 }
 
 fn command(data: &Path, path: &SessionPaths) -> SessionLaunch {

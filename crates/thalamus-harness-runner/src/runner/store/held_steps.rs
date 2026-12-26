@@ -101,6 +101,30 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// Keep a fork child's native reply attached to the admission even if its billing
+    /// report arrives after the ask has stopped owning the hold.
+    pub(super) fn record_fork_held_step(
+        &self,
+        mid: &str,
+        run_id: &str,
+        ordinal: usize,
+        row: &serde_json::Value,
+        admission_id: &str,
+    ) -> rusqlite::Result<()> {
+        let ordinal = i64::try_from(ordinal).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        self.tx.prepare_cached(
+            "INSERT OR IGNORE INTO harness_runner_held_step
+                (session_ref, mid, step_ref, run_id, step_number, provider, model, usage, admission_id)
+             VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )?.execute(params![
+            self.session_ref, mid, run_id, ordinal,
+            row["model"]["providerID"].as_str().unwrap_or_default(),
+            row["model"]["id"].as_str().unwrap_or_default(),
+            encode(&StoredUsage::from(crate::runner::usage::step(row)))?, admission_id,
+        ])?;
+        Ok(())
+    }
+
     /// Fetch n-1 only if it is the newest stored step in this snapshot. Selecting any
     /// earlier record would let a late step fill the gap for the wrong check ordinal.
     pub fn previous_held_step(

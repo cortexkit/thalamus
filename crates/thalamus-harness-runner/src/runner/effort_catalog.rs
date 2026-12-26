@@ -35,6 +35,9 @@ pub const POLL: Duration = Duration::from_secs(15 * 60);
 /// How soon it is asked again while it doesn't answer, or serves only its first part.
 const POLL_INCOMPLETE: Duration = Duration::from_secs(15);
 const READ_BUDGET: Duration = Duration::from_secs(2);
+/// How long one page of the model list may take. Only the refresh in the background reads
+/// pages, and what waits for that refresh has a limit of its own.
+const PAGE_BUDGET: Duration = Duration::from_secs(30);
 const RETRY: Duration = Duration::from_secs(15);
 const NO_COVERAGE: &str = "no_coverage";
 
@@ -460,14 +463,14 @@ impl Catalog {
     }
 
     pub async fn get(&self, arguments: Value) -> Option<CatalogGetResponse> {
-        self.call("catalog.get", arguments).await
+        self.call("catalog.get", arguments, PAGE_BUDGET).await
     }
 
     pub async fn get_plane(&self, arguments: Value) -> Option<PlaneRead> {
         let body = tool_call_body("catalog.get", arguments);
         let reply = self
             .transport
-            .request_with_refusal(body, READ_BUDGET, Some(NO_COVERAGE))
+            .request_with_refusal(body, PAGE_BUDGET, Some(NO_COVERAGE))
             .await;
         if matches!(&reply, Err(Error::Refused { code, .. }) if code == NO_COVERAGE) {
             // The catalog answered: it has no facts for this billing plane.
@@ -478,11 +481,16 @@ impl Catalog {
             .map(|reply| PlaneRead::Covered(Box::new(reply)))
     }
 
-    async fn call<T: DeserializeOwned>(&self, name: &str, arguments: Value) -> Option<T> {
+    async fn call<T: DeserializeOwned>(
+        &self,
+        name: &str,
+        arguments: Value,
+        budget: Duration,
+    ) -> Option<T> {
         let body = tool_call_body(name, arguments);
         let reply = self
             .transport
-            .request_with_refusal(body, READ_BUDGET, Some(CATALOG_WITHDRAWN))
+            .request_with_refusal(body, budget, Some(CATALOG_WITHDRAWN))
             .await;
         if matches!(&reply, Err(Error::Refused { code, .. }) if code == CATALOG_WITHDRAWN) {
             self.outage.observe("Fusiform", true);
@@ -598,8 +606,7 @@ impl Catalog {
                     "fact_prefixes": &[FACT, PRESERVED_REASONING, IMAGE_COUNT, IMAGE_EDGE, REQUEST_BYTES, IMAGE_BYTES, IMAGE_FORMATS,
                         super::temperature::SUPPORTED, super::temperature::BOUNDS,
                         super::persistent::SUPPORTED][..],
-                }),
-            )
+                }), READ_BUDGET)
             .await
         else {
             let mut state = self.state();

@@ -284,9 +284,19 @@ fn digest_file(mut file: &fs::File, deadline: Option<Instant>) -> Result<String,
 }
 
 pub(super) fn verified(path: &Path, expected: &str) -> Result<fs::File, Refusal> {
+    verify(path, expected, || {
+        unavailable(format!("move output at {} does not match the recorded digest; restore the recorded bytes to retry, or abort", path.display()))
+    })
+}
+
+pub(super) fn verify(
+    path: &Path,
+    expected: &str,
+    mismatch: impl FnOnce() -> Refusal,
+) -> Result<fs::File, Refusal> {
     let mut file = crate::private_fs::open_regular(path).map_err(unavailable)?;
     if digest_file(&file, None)? != expected {
-        return Err(unavailable(format!("move output at {} does not match the recorded digest; restore the recorded bytes to retry, or abort", path.display())));
+        return Err(mismatch());
     }
     file.rewind().map_err(unavailable)?;
     Ok(file)

@@ -2,7 +2,7 @@
 //! tool calls, and module-level queries such as Astrocyte's billing watermark. A
 //! step-transform route uses the session's scope when one is available.
 use async_trait::async_trait;
-use serde::{de::DeserializeOwned, Serialize};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -20,6 +20,7 @@ pub enum Error {
     Refused {
         code: String,
         message: String,
+        detail: Option<Value>,
     },
 }
 
@@ -37,6 +38,16 @@ pub trait Transport: Send + Sync {
         body: Vec<u8>,
         budget: Duration,
         _code: Option<&str>,
+    ) -> Result<Vec<u8>, Error> {
+        self.request(body, budget).await
+    }
+
+    /// Keep every refusal that the module itself answered, whatever its code: the caller
+    /// tells the plan's owner why, or decides that asking again may help.
+    async fn request_with_refusals(
+        &self,
+        body: Vec<u8>,
+        budget: Duration,
     ) -> Result<Vec<u8>, Error> {
         self.request(body, budget).await
     }
@@ -97,6 +108,16 @@ impl Transport for SubcTransport {
             .await
             .map_err(|error| failure(&self.provider, error, code))
     }
+
+    async fn request_with_refusals(
+        &self,
+        body: Vec<u8>,
+        budget: Duration,
+    ) -> Result<Vec<u8>, Error> {
+        self.attempt(body, budget)
+            .await
+            .map_err(|error| any_failure(&self.provider, error))
+    }
 }
 
 impl SubcTransport {
@@ -129,24 +150,39 @@ impl SubcTransport {
     }
 }
 
+fn refused(body: &subc_protocol::ErrorBody) -> Error {
+    Error::Refused {
+        code: body.code.clone(),
+        message: body.message.clone(),
+        detail: body.detail.clone(),
+    }
+}
+
+/// `error` for a caller that handles every refusal of the module's own. The service's
+/// refusals arrive as other errors, so they stay failures of the route.
+fn any_failure(provider: &str, error: subc_client_rs::CallError) -> Error {
+    match &error {
+        subc_client_rs::CallError::Module(body) => refused(body),
+        _ => failure(provider, error, None),
+    }
+}
+
 fn failure(provider: &str, error: subc_client_rs::CallError, code: Option<&str>) -> Error {
     // Apart from refusals the caller handles, only `invalid_params` is definitive.
     if let subc_client_rs::CallError::Module(body) = &error {
         let handled = code == Some(body.code.as_str());
         if handled || body.code == "invalid_params" {
             if !handled {
-                tracing::warn!(target: "compaction", reason = "provider_refused", %provider, code = %body.code, refusal_message = %body.message, "compaction provider refused the request");
+                tracing::warn!(target: "compaction", reason = "provider_refused", %provider, code = %body.code, refusal_message = %body.message, "a module refused the request");
             }
-            return Error::Refused {
-                code: body.code.clone(),
-                message: body.message.clone(),
-            };
+            return refused(body);
         }
     }
+    // The model catalog and the billing reader are asked over these routes, too.
     if provider == "astrocyte" {
         tracing::info!(target: "runner", reason = "provider_call_failed", %provider, %error, "billing watermark provider call failed");
     } else {
-        tracing::warn!(target: "compaction", reason = "provider_call_failed", %provider, %error, "compaction provider call failed");
+        tracing::warn!(target: "compaction", reason = "provider_call_failed", %provider, %error, "a call to a module failed");
     }
     Error::Unavailable
 }
@@ -246,6 +282,29 @@ impl Transport for LazyTransport {
         budget: Duration,
         code: Option<&str>,
     ) -> Result<Vec<u8>, Error> {
+        self.replayed(body, budget)
+            .await
+            .map_err(|error| self.told(error, |provider, error| failure(provider, error, code)))
+    }
+
+    async fn request_with_refusals(
+        &self,
+        body: Vec<u8>,
+        budget: Duration,
+    ) -> Result<Vec<u8>, Error> {
+        self.replayed(body, budget)
+            .await
+            .map_err(|error| self.told(error, any_failure))
+    }
+}
+
+impl LazyTransport {
+    /// Send `body`, and again within `budget` when the service was replaced meanwhile.
+    async fn replayed(
+        &self,
+        body: Vec<u8>,
+        budget: Duration,
+    ) -> Result<Vec<u8>, subc_client_rs::CallError> {
         use crate::runner::daemon_upgrade::Budget;
         self.routes
             .upgrade
@@ -269,17 +328,22 @@ impl Transport for LazyTransport {
                 }
             })
             .await
-            .map_err(|error| {
-                if self.routes.consumer.get().is_some() {
-                    failure(&self.provider, error, code)
-                } else {
-                    Error::Unavailable
-                }
-            })
     }
-}
 
-impl LazyTransport {
+    /// What a caller is told of `error`. Without a connection yet, there is no module to
+    /// name in the log.
+    fn told(
+        &self,
+        error: subc_client_rs::CallError,
+        judge: impl FnOnce(&str, subc_client_rs::CallError) -> Error,
+    ) -> Error {
+        if self.routes.consumer.get().is_some() {
+            judge(&self.provider, error)
+        } else {
+            Error::Unavailable
+        }
+    }
+
     async fn transport(
         &self,
         scope: Option<crate::management::SessionScope>,
@@ -309,29 +373,22 @@ impl Client {
         Self { transport }
     }
 
-    async fn call<P: Serialize + Sync, R: DeserializeOwned>(
-        &self,
-        method: &str,
-        params: &P,
-        budget: Duration,
-    ) -> Result<R, Error> {
-        let body = serde_json::to_vec(&json!({"method": method, "params": params}))
-            .map_err(|_| Error::Malformed)?;
-        let bytes = tokio::time::timeout(budget, self.transport.request(body, budget))
-            .await
-            .map_err(|_| Error::Unavailable)??;
-        serde_json::from_slice(&bytes).map_err(|_| Error::Malformed)
-    }
-
     /// Run an op on the provider's route. Its answer may come bare or as the role
-    /// reply `{"result": answer}`.
+    /// reply `{"result": answer}`. A refusal of the provider's keeps its code, message and
+    /// detail.
     pub(crate) async fn step_transform<P: Serialize + Sync>(
         &self,
         method: &str,
         params: &P,
         budget: Duration,
     ) -> Result<Value, Error> {
-        let answer: Value = self.call(method, params, budget).await?;
+        let body = serde_json::to_vec(&json!({"method": method, "params": params}))
+            .map_err(|_| Error::Malformed)?;
+        let sent = self.transport.request_with_refusals(body, budget);
+        let bytes = tokio::time::timeout(budget, sent)
+            .await
+            .map_err(|_| Error::Unavailable)??;
+        let answer: Value = serde_json::from_slice(&bytes).map_err(|_| Error::Malformed)?;
         Ok(match answer {
             Value::Object(mut object) if object.len() == 1 && object.contains_key("result") => {
                 object.remove("result").unwrap_or(Value::Null)
@@ -374,6 +431,7 @@ mod tests {
         let kept = |code: &str| Error::Refused {
             code: code.into(),
             message: "refused".into(),
+            detail: None,
         };
         tracing::subscriber::with_default(subscriber, || {
             let handled = Some("no_coverage");
@@ -403,6 +461,18 @@ mod tests {
                 Error::Unavailable
             );
             assert_eq!(warnings.load(Ordering::Relaxed), 4);
+
+            // A caller that handles every refusal gets the module's own, and no other error.
+            assert_eq!(
+                any_failure("provider", refusal("different_code")),
+                kept("different_code")
+            );
+            assert_eq!(warnings.load(Ordering::Relaxed), 4);
+            let route_error = subc_client_rs::CallError::RouteDead(Box::new(
+                subc_protocol::ErrorBody::new("different_code", "route died"),
+            ));
+            assert_eq!(any_failure("provider", route_error), Error::Unavailable);
+            assert_eq!(warnings.load(Ordering::Relaxed), 5);
         });
     }
 }

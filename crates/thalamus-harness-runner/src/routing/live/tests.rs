@@ -162,6 +162,7 @@ fn live(connections: Vec<Result<Arc<dyn Connection>, Failure>>) -> (Arc<Live>, A
         Arc::new(Live {
             module_id: crate::MODULE_ID,
             attested: true,
+            names_final_refusals: false,
             connector: Box::new(Connector {
                 calls: calls.clone(),
                 connections: Mutex::new(connections.into()),
@@ -1228,4 +1229,85 @@ async fn a_budget_owner_capability_is_read_anew_from_the_catalog_and_must_be_the
         Ok(false)
     );
     assert_eq!(connections.load(Ordering::SeqCst), 1);
+}
+
+/// A chat goes out on a sign-in of the host's own choice when there is no router, so a router
+/// that only restarts must not count as none.
+#[test]
+fn a_router_that_restarts_or_has_stopped_is_away_and_not_absent() {
+    let listed = |modules: Value| -> Vec<CatalogEntry> { serde_json::from_value(modules).unwrap() };
+    let entry = |id: &str, state: &str, role: &str| {
+        json!({"module_id": id, "state": state, "roles": [], "control_ops": [],
+            "capabilities": {"provides": [role]}})
+    };
+    let router = "routing/v1";
+    for state in [
+        "starting",
+        "restarting",
+        "stopped",
+        "failed",
+        "something-new",
+    ] {
+        let modules = listed(json!([entry("striatum", state, router)]));
+        assert!(
+            matches!(offering(&modules, true, router), Err(Failure::Daemon(_))),
+            "{state}"
+        );
+    }
+    let off = listed(json!([
+        entry("striatum", "disabled", router),
+        entry("other", "running", "budget/v1")
+    ]));
+    assert!(matches!(
+        offering(&off, true, router),
+        Err(Failure::Unprovided)
+    ));
+    assert!(matches!(
+        offering(&[], true, router),
+        Err(Failure::Unprovided)
+    ));
+    // The daemon reads its settings again, and the router is missing for a moment.
+    assert!(matches!(
+        offering(&[], false, router),
+        Err(Failure::Daemon(_))
+    ));
+
+    let renamed = listed(json!([
+        entry("old", "stopped", router),
+        entry("new", "running", router)
+    ]));
+    assert_eq!(offering(&renamed, true, router).unwrap(), "new");
+    let two = listed(json!([
+        entry("a", "running", router),
+        entry("b", "running", router)
+    ]));
+    assert!(matches!(
+        offering(&two, true, router),
+        Err(Failure::Refusal(_))
+    ));
+}
+
+/// Routing sends a paused run its final refusal only on a route that names this. It's named only
+/// once the readers of such an ending are ready for it.
+#[tokio::test]
+async fn a_route_names_final_refusals_only_when_that_is_switched_on() {
+    for on in [false, true] {
+        let fake = Fake::new("router");
+        let (mut live, _) = live(vec![Ok(fake.clone())]);
+        Arc::get_mut(&mut live).unwrap().names_final_refusals = on;
+        assert_eq!(live.discover().await.as_deref(), Ok("router"));
+        let refused = Reply::Fail(refused("account_hold"));
+        fake.replies.lock().unwrap().push_back(refused);
+        let _ = live.call("router", "route.account_for", json!({})).await;
+        let options = fake.requests.lock().unwrap()[0].options.clone();
+        let mut expected = CallOptions::default();
+        if on {
+            expected = expected
+                .with_consumer_capability("account-final-on-resume/v1")
+                .unwrap();
+        }
+        assert_eq!(options.reverse_requests, expected.reverse_requests);
+    }
+    // The word goes to routing with the version that brings the readers.
+    const { assert!(!NAMES_FINAL_REFUSALS) };
 }
