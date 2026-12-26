@@ -1,15 +1,21 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import type { HostContext, SessionContext, SessionPrompt } from "../host.ts";
 import { createClient, createThalamus, DELIVERY_KEY, OUTAGE_MS, registryKey } from "../index.ts";
+import { installRouting } from "../routing.ts";
+import type { RoutingAccessor } from "../routing.ts";
 import type { ModuleCall } from "../wire.ts";
 import { fake } from "./fakes.ts";
 
 const TOKEN = "c".repeat(64);
+const routing = (session: string) => ((globalThis as { [key: symbol]: unknown })[Symbol.for("cortexkit.routing")] as RoutingAccessor)(session)!;
 // Short pauses, so a test's outage is measured in milliseconds.
 const fast = { retryMs: 5, attemptMinMs: 1, sleep: (ms: number) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 20))) };
 
@@ -60,6 +66,32 @@ test("an attempt with a budget shorter than the module's answer still gets the a
   const call = createClient({ url, token: TOKEN }, fetch, { retryMs: 5, outageMs: 1_000 });
   const answer = await call("/oc2/surface", { session_id: "ses_1", step: true }, 1);
   assert.deepEqual(answer, { accepted: false, reason: "session_busy" });
+});
+
+// The provider request waits behind an account choice, so the choice ends at its caller's
+// deadline, while other requests wait the outage out.
+test("an account choice during an outage ends within its deadline", async () => {
+  let clock = 0, attempts = 0;
+  const away = (async () => { attempts += 1; return Response.json({ error: "recovering" }, { status: 503 }); }) as typeof fetch;
+  installRouting(createClient({ url: "http://127.0.0.1:1", token: TOKEN }, away,
+    { now: () => clock, sleep: async (ms) => { clock += ms; } }));
+  const choice = await routing("ses_1").accountFor({ provider: "openai", modelId: "m" }, { deadlineMs: 1_500 });
+  assert.equal(choice, null);
+  assert.equal(clock, 1_500);
+  assert.ok(attempts > 1);
+});
+
+test("an account choice doesn't wait for a report queue longer than its deadline", async (t) => {
+  const asked: string[] = [];
+  const folder = mkdtempSync(join(tmpdir(), "thalamus-queue-"));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  // The queue's request is never answered.
+  const module = await holder(t, (path) => { asked.push(path); return path === "/oc2/outbox" ? null : [200, {}]; });
+  installRouting(createClient({ url: module.url, token: TOKEN }, fetch, { ...fast, outboxDir: folder }));
+  const began = performance.now();
+  assert.equal(await routing("ses_1").accountFor({ provider: "openai", modelId: "m" }, { deadlineMs: 200 }), null);
+  assert.ok(performance.now() - began < 2_000);
+  assert.deepEqual(asked, ["/oc2/outbox"], "nothing is asked once the caller is gone");
 });
 
 // A route with effects answers a repeat of a request id with the answer it gave, so a

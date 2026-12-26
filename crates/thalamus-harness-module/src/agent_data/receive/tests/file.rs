@@ -1,6 +1,7 @@
 use super::*;
 use crate::agent_data::value;
 use crate::agent_streams::door::Door;
+use crate::runner::program_refusal::NoProgram;
 use crate::runner_snapshot;
 use cortexkit_role_agent_data::errors::ErrorBody;
 use cortexkit_role_agent_data::errors::RefusalCode;
@@ -138,12 +139,16 @@ impl FileCut {
     }
 
     fn configure(&self, receiver: Option<&str>) {
+        self.configure_version(receiver.map(|version| Ok(version.to_owned())));
+    }
+
+    fn configure_version(&self, receiver: Option<Result<String, NoProgram>>) {
         let root = self.local._dir.path();
         let host = receiver.map(|version| {
             let host = Arc::new(crate::journal_hosts::FixtureHost {
                 kind: self.harness,
                 root: root.to_owned(),
-                version: version.into(),
+                version,
             });
             if self.harness == crate::agent_data::receive::Kind::Pi {
                 FileHost::Pi(host)
@@ -328,33 +333,38 @@ async fn file_move_refuses_unavailable_hosts_by_name() {
     }
 }
 
+/// Whether a chat that `writer` wrote last is staged on a computer that runs `receiver`, and that
+/// nothing is written before its move is accepted.
+async fn stages(kind: crate::agent_data::receive::Kind, writer: &str, receiver: &str) -> bool {
+    let rig = FileCut::new(kind, writer, Some(receiver), false).await;
+    let answer = rig.call("import").await;
+    assert!(!rig.target.exists(), "import must only stage the cut");
+    let Err(error) = answer else {
+        return true;
+    };
+    assert_eq!(error.code, RefusalCode::IncompatibleVersion, "{kind:?}");
+    let format = |version| crate::agent_data::format(kind.harness(), version, 1);
+    assert_eq!(
+        error.detail.unwrap(),
+        json!({"found": format(writer), "required": format(receiver)})
+    );
+    false
+}
+
+/// People's own copies update by themselves, so two computers seldom run the same release. A
+/// newer one goes on with the chat; an older one might not read all of it.
 #[tokio::test]
-async fn file_move_refuses_mismatched_and_unproven_pairs() {
+async fn a_chat_moves_to_a_newer_release_of_its_program_and_never_to_an_older_one() {
     for (kind, pin, old) in CASES {
-        for receiver in [pin, old] {
-            let rig = FileCut::new(kind, old, Some(receiver), false).await;
-            let error = rig.call("import").await.unwrap_err();
-            assert_eq!(error.code, RefusalCode::IncompatibleVersion, "{kind:?}");
-            let format = |version| crate::agent_data::format(kind.harness(), version, 1);
-            // A receiver whose own release supports no moves names the default release the
-            // module would launch instead.
-            let required = match (kind, receiver == old) {
-                (crate::agent_data::receive::Kind::ClaudeCode, true) => "2.1.358",
-                (crate::agent_data::receive::Kind::Pi, true) => "1.11.0",
-                _ => pin,
-            };
-            assert_eq!(
-                error.detail.unwrap(),
-                json!({"found":format(old),"required":format(required)})
-            );
-            assert!(!rig.target.exists());
-        }
+        assert!(!stages(kind, pin, old).await, "{kind:?} {pin} to {old}");
+        assert!(stages(kind, old, pin).await, "{kind:?} {old} to {pin}");
+        assert!(stages(kind, old, old).await, "{kind:?} {old}");
     }
 }
 
 #[tokio::test]
 async fn file_move_activates_a_pi_cut_on_a_matching_pi_host() {
-    for version in ["1.8.0", "1.9.0", "1.9.1", "1.10.0", "1.11.0"] {
+    for version in ["1.8.0", "1.9.0", "1.9.1", "1.10.0", "1.11.0", "1.12.0"] {
         let rig = FileCut::new(
             crate::agent_data::receive::Kind::Pi,
             version,
@@ -369,109 +379,30 @@ async fn file_move_activates_a_pi_cut_on_a_matching_pi_host() {
     }
 }
 
+/// The coordinator goes by what a computer declares to read, before it freezes the chat.
 #[tokio::test]
-async fn file_move_rejects_a_pi_cut_against_a_different_pi_receiver_format() {
-    for (writer, receiver) in [
-        ("1.7.0", "1.8.0"),
-        ("1.8.0", "1.9.0"),
-        ("1.9.0", "1.8.0"),
-        ("1.9.0", "1.9.1"),
-        ("1.9.1", "1.9.0"),
-        ("1.9.1", "1.10.0"),
-        ("1.10.0", "1.9.1"),
-        ("1.10.0", "1.11.0"),
-        ("1.11.0", "1.10.0"),
-    ] {
-        let rig = FileCut::new(
-            crate::agent_data::receive::Kind::Pi,
-            writer,
-            Some(receiver),
-            false,
-        )
-        .await;
-        let error = rig.call("import").await.unwrap_err();
-        assert_eq!(error.code, RefusalCode::IncompatibleVersion);
-        assert_eq!(
-            error.detail.unwrap(),
-            json!({"found":format!("pi/{writer}/1"),"required":format!("pi/{receiver}/1")})
-        );
-        assert!(!rig.target.exists());
-    }
-}
-
-#[tokio::test]
-async fn claude_move_formats_follow_the_receiver_without_allowing_cross_version_cuts() {
+async fn a_computer_declares_the_releases_whose_chats_it_takes() {
     let kind = crate::agent_data::receive::Kind::ClaudeCode;
-    for (writer, receiver) in [
-        ("2.1.335", "2.1.332"),
-        ("2.1.332", "2.1.335"),
-        ("2.1.336", "2.1.335"),
-        ("2.1.335", "2.1.336"),
-        ("2.1.337", "2.1.336"),
-        ("2.1.336", "2.1.337"),
-        ("2.1.341", "2.1.337"),
-        ("2.1.337", "2.1.341"),
-        ("2.1.346", "2.1.341"),
-        ("2.1.341", "2.1.346"),
-        ("2.1.347", "2.1.346"),
-        ("2.1.346", "2.1.347"),
-        ("2.1.348", "2.1.347"),
-        ("2.1.347", "2.1.348"),
-        ("2.1.349", "2.1.348"),
-        ("2.1.348", "2.1.349"),
-        ("2.1.350", "2.1.349"),
-        ("2.1.349", "2.1.350"),
-        ("2.1.351", "2.1.350"),
-        ("2.1.350", "2.1.351"),
-        ("2.1.352", "2.1.351"),
-        ("2.1.351", "2.1.352"),
-        ("2.1.353", "2.1.352"),
-        ("2.1.352", "2.1.353"),
-        ("2.1.354", "2.1.353"),
-        ("2.1.353", "2.1.354"),
-        ("2.1.355", "2.1.354"),
-        ("2.1.354", "2.1.355"),
-        ("2.1.356", "2.1.355"),
-        ("2.1.355", "2.1.356"),
-        ("2.1.357", "2.1.356"),
-        ("2.1.356", "2.1.357"),
-        ("2.1.358", "2.1.357"),
-        ("2.1.357", "2.1.358"),
-    ] {
-        let rig = FileCut::new(kind, writer, Some(receiver), false).await;
-        let description = rig
-            .local
-            .runner
-            .agent_data(Request::decode("agent_data.describe", &json!({})).unwrap())
-            .await
-            .unwrap();
-        let format = |version| format!("claude-code/{version}/1");
-        assert_eq!(
-            description["formats"],
-            json!({
-                "writes": {"claude-code-session": format(receiver)},
-                "reads": [format(receiver)],
-            })
-        );
-        let error = rig.call("import").await.unwrap_err();
-        assert_eq!(error.code, RefusalCode::IncompatibleVersion);
-        assert_eq!(
-            error.detail.unwrap(),
-            json!({
-                "found": format(writer), "required": format(receiver),
-            })
-        );
-        assert!(!rig.target.exists());
+    for (older, newer) in [("2.1.332", "2.1.335"), ("2.1.357", "2.1.358")] {
+        for (writer, receiver) in [(older, newer), (newer, older), (newer, newer)] {
+            let rig = FileCut::new(kind, writer, Some(receiver), false).await;
+            let describe = Request::decode("agent_data.describe", &json!({})).unwrap();
+            let description = rig.local.runner.agent_data(describe).await.unwrap();
+            let format = |version| format!("claude-code/{version}/1");
+            let formats = &description["formats"];
+            assert_eq!(
+                formats["writes"],
+                json!({"claude-code-session": format(receiver)})
+            );
+            let reads = formats["reads"].as_array().unwrap();
+            assert_eq!(reads[0], format(receiver));
+            assert_eq!(
+                reads.contains(&json!(format(writer))),
+                (writer, receiver) != (newer, older),
+                "{receiver} reads {writer}"
+            );
+        }
     }
-
-    let unproven = FileCut::new(kind, "2.1.332", Some("2.1.331"), false).await;
-    let description = unproven
-        .local
-        .runner
-        .agent_data(Request::decode("agent_data.describe", &json!({})).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(description["formats"], json!({"writes": {}, "reads": []}));
 }
 
 /// The record of a restored store waits for its chat, which another computer has. The move
@@ -573,6 +504,31 @@ async fn file_move_rolls_forward_after_the_journal_is_written() {
 }
 
 #[tokio::test]
+async fn file_move_keeps_activation_pending_when_the_version_probe_cannot_answer() {
+    for (kind, pin, _) in CASES {
+        let mut rig = FileCut::new(kind, pin, Some(pin), false).await;
+        rig.call("import").await.unwrap();
+        rig.local.restart();
+        rig.configure_version(Some(Err(NoProgram::NoAnswer(
+            "version probe timed out".into(),
+        ))));
+        assert_eq!(
+            rig.call("activate").await.unwrap_err().code,
+            RefusalCode::Unavailable
+        );
+        assert_eq!(
+            rig.call("status").await.unwrap(),
+            json!({"step": "imported"})
+        );
+        assert!(!rig.target.exists());
+        rig.local.restart();
+        rig.configure(Some(pin));
+        rig.call("activate").await.unwrap();
+        assert_eq!(fs::read(&rig.target).unwrap(), rig.bytes);
+    }
+}
+
+#[tokio::test]
 async fn file_move_checks_the_runtime_version_again_on_activate() {
     for (kind, pin, old) in CASES {
         let mut rig = FileCut::new(kind, pin, Some(pin), false).await;
@@ -592,21 +548,4 @@ async fn file_move_checks_the_runtime_version_again_on_activate() {
         assert!(!rig.target.exists());
         rig.call("abort").await.unwrap();
     }
-}
-
-/// A Pi release the host keeps only for rollback has never passed a real move test, so it
-/// declares no move format; the releases that passed do.
-#[test]
-fn pi_moves_are_declared_only_at_proven_releases() {
-    use crate::agent_data::receive::Kind;
-    assert!(crate::agent_data::receive::write_format(Kind::Pi, "1.7.0").is_some());
-    assert!(crate::agent_data::receive::write_format(Kind::Pi, "1.8.0").is_some());
-    assert_eq!(
-        crate::agent_data::receive::write_format(Kind::Pi, "1.6.1"),
-        None
-    );
-    assert_eq!(
-        crate::agent_data::receive::write_format(Kind::Pi, "1.6.0"),
-        None
-    );
 }

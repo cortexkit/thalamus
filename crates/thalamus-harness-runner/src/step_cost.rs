@@ -1,23 +1,19 @@
-//! Test-only, process-wide counters for measuring runner work. The Pi step-cost test
-//! records work around a `runner.batch` ingest; the bridge does not record shim requests.
+//! Test-only, process-wide counters for measuring runner work during batch ingest.
 //!
 //! Unlike the store's thread-local `runner::store::entries::Visits`, these totals can
-//! include work from Tokio workers and blocking threads. Each record captures how much
-//! the totals changed while the measured operation ran.
+//! include work from Tokio workers and blocking threads. A measurement captures how
+//! much the totals changed while the batch ran.
 //!
-//! None of this exists outside `cfg(test)`: shipped builds compile no counter and no
-//! recording. Inside test builds nothing is recorded until a test calls [`start`].
+//! The counters are only compiled in test builds or with the `test-seams` feature.
+//! Nothing is counted until a test calls [`start`].
 //!
-//! A record can include unrelated work from the same process, such as a history watcher
-//! running concurrently with the measured operation.
+//! A measurement can include unrelated runner work in the same process.
 
-use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Running totals since [`start`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Totals {
     /// Runner store entry bodies read, and their stored bytes.
     pub store_rows_read: u64,
@@ -33,13 +29,6 @@ pub struct Totals {
     pub store_media_rows: u64,
     /// Write (and read-through-write) transactions on the runner store.
     pub store_write_transactions: u64,
-    /// Full host-history reads and, in the next two totals, their rows and bytes.
-    /// These fields are not currently populated by the host adapters.
-    pub host_history_reads: u64,
-    pub host_rows_read: u64,
-    pub host_bytes_read: u64,
-    /// Synchronous calls recorded by the recorder's unit-test shim path.
-    pub shim_sync_calls: u64,
     /// Send, run, and call records touched at the metadata store seams.
     pub metadata_decoded: [u64; 3],
     pub metadata_encoded: [u64; 3],
@@ -68,10 +57,6 @@ impl Totals {
                 self.store_write_transactions,
                 before.store_write_transactions,
             ),
-            host_history_reads: moved(self.host_history_reads, before.host_history_reads),
-            host_rows_read: moved(self.host_rows_read, before.host_rows_read),
-            host_bytes_read: moved(self.host_bytes_read, before.host_bytes_read),
-            shim_sync_calls: moved(self.shim_sync_calls, before.shim_sync_calls),
             metadata_decoded: std::array::from_fn(|i| {
                 moved(self.metadata_decoded[i], before.metadata_decoded[i])
             }),
@@ -85,42 +70,6 @@ impl Totals {
             view_encoded_bytes: moved(self.view_encoded_bytes, before.view_encoded_bytes),
         }
     }
-
-    /// No runner work at all: no store row or transaction and no host read. A shim
-    /// request by itself does not prove that the runner counters are connected.
-    pub(crate) fn is_idle(&self) -> bool {
-        let mut work = *self;
-        work.shim_sync_calls = 0;
-        work == Totals::default()
-    }
-}
-
-/// One operation measured by the recorder.
-#[derive(Clone, Debug, Serialize)]
-pub struct StepRecord {
-    /// Wall-clock start, in Unix nanoseconds.
-    pub start_ns: u64,
-    pub elapsed_ns: u64,
-    /// Whether this was a final step page. An ingest batch is always marked final.
-    #[serde(rename = "final")]
-    pub last: bool,
-    /// The request body size, in bytes.
-    pub request_bytes: u64,
-    /// The status and response body size reported by the caller.
-    pub status: u16,
-    pub response_bytes: u64,
-    pub counters: Totals,
-}
-
-/// Find final records with a 200 status and no measured runner work. The recorder's
-/// unit test uses this to flag a simulated successful step with no counter updates.
-pub(crate) fn unwired(steps: &[StepRecord]) -> Vec<usize> {
-    steps
-        .iter()
-        .enumerate()
-        .filter(|(_, step)| step.last && step.status == 200 && step.counters.is_idle())
-        .map(|(index, _)| index)
-        .collect()
 }
 
 /// The recording state. One process-wide instance serves the module; the unit test below
@@ -128,7 +77,6 @@ pub(crate) fn unwired(steps: &[StepRecord]) -> Vec<usize> {
 pub(crate) struct Recorder {
     recording: AtomicBool,
     totals: Mutex<Totals>,
-    steps: Mutex<Vec<StepRecord>>,
 }
 
 const ZERO: Totals = Totals {
@@ -140,10 +88,6 @@ const ZERO: Totals = Totals {
     store_projection_writes: 0,
     store_media_rows: 0,
     store_write_transactions: 0,
-    host_history_reads: 0,
-    host_rows_read: 0,
-    host_bytes_read: 0,
-    shim_sync_calls: 0,
     metadata_decoded: [0; 3],
     metadata_encoded: [0; 3],
     metadata_written: [0; 3],
@@ -162,25 +106,18 @@ impl Recorder {
         Self {
             recording: AtomicBool::new(false),
             totals: Mutex::new(ZERO),
-            steps: Mutex::new(Vec::new()),
         }
     }
 
-    /// Zero the totals, forget earlier steps, and begin recording.
+    /// Zero the totals and begin recording.
     pub(crate) fn start(&self) {
         *self.totals.lock().unwrap_or_else(|e| e.into_inner()) = ZERO;
-        self.steps.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.recording.store(true, Ordering::SeqCst);
     }
 
-    /// Stop recording and return the steps recorded since [`Recorder::start`].
-    pub(crate) fn finish(&self) -> Vec<StepRecord> {
+    /// Stop recording.
+    pub(crate) fn finish(&self) {
         self.recording.store(false, Ordering::SeqCst);
-        self.take()
-    }
-
-    fn take(&self) -> Vec<StepRecord> {
-        std::mem::take(&mut *self.steps.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Add work to the totals; does nothing unless recording.
@@ -194,57 +131,13 @@ impl Recorder {
         *self.totals.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Serve one shim step request of `request_bytes` through `serve`, recording its time,
-    /// the answer `answer` reads off the result (status and body bytes), and how far the
-    /// totals moved while it ran.
-    pub(crate) async fn record_step<T>(
-        &self,
-        request_bytes: usize,
-        last: bool,
-        serve: impl std::future::Future<Output = T>,
-        answer: impl FnOnce(&T) -> (u16, u64),
-    ) -> T {
-        self.record_work(request_bytes, last, true, serve, answer)
-            .await
-    }
-
-    async fn record_work<T>(
-        &self,
-        request_bytes: usize,
-        last: bool,
-        synchronous: bool,
-        serve: impl std::future::Future<Output = T>,
-        answer: impl FnOnce(&T) -> (u16, u64),
-    ) -> T {
+    async fn record_batch<T>(&self, batch: impl std::future::Future<Output = T>) -> (T, Totals) {
         if !self.recording.load(Ordering::Relaxed) {
-            return serve.await;
+            return (batch.await, ZERO);
         }
-        let start_ns = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos() as u64;
         let before = self.totals();
-        if synchronous {
-            self.add(|totals| totals.shim_sync_calls += 1);
-        }
-        let started = Instant::now();
-        let out = serve.await;
-        let elapsed_ns = started.elapsed().as_nanos() as u64;
-        let (status, response_bytes) = answer(&out);
-        let record = StepRecord {
-            start_ns,
-            elapsed_ns,
-            last,
-            request_bytes: request_bytes as u64,
-            status,
-            response_bytes,
-            counters: self.totals().since(before),
-        };
-        self.steps
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(record);
-        out
+        let out = batch.await;
+        (out, self.totals().since(before))
     }
 }
 
@@ -254,7 +147,7 @@ pub fn start() {
 }
 
 /// See [`Recorder::finish`].
-pub fn finish() -> Vec<StepRecord> {
+pub fn finish() {
     GLOBAL.finish()
 }
 
@@ -296,94 +189,43 @@ pub(crate) fn phase(name: &'static str, elapsed: std::time::Duration) {
     }
 }
 
-/// An asynchronously drained batch records ingest work, not a model-hook wait.
-pub async fn record_batch<T>(
-    request_bytes: usize,
-    serve: impl std::future::Future<Output = T>,
-    answer: impl FnOnce(&T) -> (u16, u64),
-) -> T {
-    GLOBAL
-        .record_work(request_bytes, true, false, serve, answer)
-        .await
+/// Return the batch's result and the counter changes while it ran, or zero counts
+/// if recording is off.
+pub async fn record_batch<T>(batch: impl std::future::Future<Output = T>) -> (T, Totals) {
+    GLOBAL.record_batch(batch).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn none(_: &()) -> (u16, u64) {
-        (200, 0)
-    }
-
     #[tokio::test]
-    async fn records_only_while_started_and_only_the_movement_inside_a_step() {
-        let r = Recorder::new();
-        r.add(|t| t.store_rows_read += 5);
-        r.start();
-        assert_eq!(r.totals(), Totals::default(), "work before start counted");
-        r.add(|t| t.host_rows_read += 7);
-        r.record_step(
-            300,
-            true,
-            async {
-                r.add(|t| {
-                    t.store_rows_read += 2;
-                    t.host_bytes_read += 100;
-                });
-            },
-            none,
-        )
-        .await;
-        r.record_step(40, false, async {}, |_| (503, 9)).await;
-        let steps = r.finish();
-        assert_eq!(steps.len(), 2);
-        assert!(steps[0].last && !steps[1].last);
-        assert_eq!((steps[0].request_bytes, steps[0].status), (300, 200));
-        assert_eq!(
-            (
-                steps[1].request_bytes,
-                steps[1].status,
-                steps[1].response_bytes
-            ),
-            (40, 503, 9)
-        );
-        assert_eq!(steps[0].counters.store_rows_read, 2);
-        assert_eq!(steps[0].counters.host_bytes_read, 100);
-        assert_eq!(steps[0].counters.shim_sync_calls, 1);
-        assert_eq!(
-            steps[0].counters.host_rows_read, 0,
-            "work before the step counted"
-        );
-        let mut second_step = steps[1].counters;
-        assert_eq!(second_step.shim_sync_calls, 1);
-        second_step.shim_sync_calls = 0;
-        assert_eq!(second_step, Totals::default());
-        r.record_step(1, true, async { r.add(|t| t.store_rows_read += 1) }, none)
-            .await;
-        assert!(r.finish().is_empty(), "recorded after finish");
-        assert_eq!(r.totals().store_rows_read, 2, "counted after finish");
-    }
-
-    #[test]
-    fn a_completed_step_without_runner_work_is_unwired() {
-        let step = |last: bool, status: u16, rows: u64| StepRecord {
-            start_ns: 0,
-            elapsed_ns: 0,
-            last,
-            request_bytes: 10,
-            status,
-            response_bytes: 10,
-            counters: Totals {
-                store_rows_written: rows,
-                ..Totals::default()
-            },
+    async fn records_only_the_work_inside_a_batch_while_started() {
+        let r = &Recorder::new();
+        let batch = || async move {
+            r.add(|t| t.store_rows_read += 2);
+            "ack"
         };
-        let steps = [
-            step(true, 200, 1),
-            step(true, 200, 0),
-            step(false, 200, 0),
-            step(true, 503, 0),
-        ];
-        assert_eq!(unwired(&steps), [1]);
+        assert_eq!(r.record_batch(batch()).await, ("ack", Totals::default()));
+        assert_eq!(r.totals(), Totals::default(), "counted before start");
+
+        r.start();
+        r.add(|t| t.store_rows_read += 7);
+        assert_eq!(
+            r.record_batch(batch()).await,
+            (
+                "ack",
+                Totals {
+                    store_rows_read: 2,
+                    ..Totals::default()
+                }
+            )
+        );
+        r.finish();
+        assert_eq!(r.record_batch(batch()).await, ("ack", Totals::default()));
+        assert_eq!(r.totals().store_rows_read, 9, "counted after finish");
+
+        r.start();
+        assert_eq!(r.totals(), Totals::default(), "did not reset totals");
     }
 }
