@@ -740,3 +740,35 @@ impl Runner {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(key: &str, words: &str) -> (String, Block) {
+        let block = Block {
+            kind: block_kinds::TEXT,
+            call: None,
+            name: None,
+            delta_part: None,
+            words: Some(words.to_owned()),
+        };
+        (key.to_owned(), block)
+    }
+
+    /// Words that a program adds to a finished reply cost no part its order, and every read of
+    /// the chat would warn about them again. A part that no order was recorded for is worth it.
+    #[test]
+    fn only_a_part_without_an_order_is_worth_a_warning() {
+        let written = vec![text("a", "first"), text("b", "second")];
+        let row = (
+            "[2,5]".to_owned(),
+            serde_json::to_string(&signature(&written)).unwrap(),
+        );
+        assert_eq!(resolve(Some(&row), &written), (Some(vec![2, 5]), false));
+        let longer = vec![text("a", "first"), text("b", "second\n")];
+        assert_eq!(resolve(Some(&row), &longer), (Some(vec![2, 5]), false));
+        let more = vec![text("a", "first"), text("b", "second"), text("c", "third")];
+        assert!(resolve(Some(&row), &more).1);
+    }
+}
