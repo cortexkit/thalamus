@@ -259,6 +259,7 @@ impl Runner {
             return None;
         }
         let error = run.error.as_mut()?;
+        // Somebody who saved a key has nothing to sign in to again.
         if crate::routing::refuses_credential(error)
             && error["cause"].is_null()
             && relay.runs_on_key(reference, &run.run_id)
@@ -266,6 +267,8 @@ impl Runner {
             error["cause"] = json!(crate::routing::KEY_REFUSED);
         }
         let event = relay.account_wait(reference, &run.run_id)?;
+        // A limit that the provider itself named already has its code and the provider's reset,
+        // which can differ from routing's.
         if super::read::is_chatgpt_usage_limit(error)
             || (matches!(event, crate::routing::AccountEvent::Limit { .. })
                 && error["class"] == "provider_unavailable"
@@ -278,7 +281,8 @@ impl Runner {
         tracing::info!(target: "runner", session = reference, run = %run.run_id,
             provider_code = %built.provider_code, routing_code = ?built.routing_code,
             host_error_code = error["provider_code"].as_str().unwrap_or("unknown"),
-            "routing named the account refusal that stopped the host's turn");
+            host_error_class = error["class"].as_str().unwrap_or("unknown"),
+            "the run ended for want of an account; its error says so by routing's answer in place of the host's");
         run.error
             .replace(serde_json::to_value(built).expect("run error is JSON"))
     }

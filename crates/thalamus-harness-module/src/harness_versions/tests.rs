@@ -584,8 +584,8 @@ fn a_newer_opencode_is_offered_unless_it_needs_a_newer_build() {
     assert_eq!(offered(&opencode_list(&["2.0.0"])), none);
 
     // The newest one that also has what this build needs of an entry.
-    let mut value = opencode_list(&["2.6.6", "2.6.7"]);
-    value["harnesses"]["opencode"]["versions"][1] =
+    let mut value = opencode_list(&["2.6.7", "2.6.6"]);
+    value["harnesses"]["opencode"]["versions"][0] =
         json!({"version": "2.6.7", "label": "known_broken", "reason": "test"});
     assert_eq!(offered(&value).0.as_deref(), Ok("2.6.6"));
     let mut value = opencode_list(&["2.6.7"]);

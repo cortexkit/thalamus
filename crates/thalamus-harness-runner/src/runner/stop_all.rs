@@ -430,7 +430,7 @@ mod tests {
             .store
             .with_conn(|conn| conn.query_row(read, [run], |row| row.get(0)))
             .unwrap();
-        write("{");
+        write("{}");
         assert!(!ended().await);
         write(&record);
         f.host.answer(&f.host.only(), "answer");

@@ -332,12 +332,13 @@ async fn a_changed_plugin_file_makes_the_installed_copy_unusable() {
     }
 }
 
-/// A list goes on to versions that an older build can't run. That build keeps what works.
+/// A list goes on to versions that need a newer CortexKit. An older build keeps what works.
 #[tokio::test]
 async fn an_older_build_keeps_the_newest_opencode_it_can_run() {
     let npm = Registry::start().await;
     let known = npm.opencode("2.6.7", "20261224-1");
-    let newer = npm.opencode("99.0.0", "20270101-1");
+    let mut newer = npm.opencode("99.0.0", "20270101-1");
+    newer["min_level"] = json!(crate::harness_versions::HARNESS_LIST_LEVEL + 1);
     let mut rig = rig(only(vec![known, newer.clone()]));
     let ready = installed(&rig).await;
     assert_eq!(

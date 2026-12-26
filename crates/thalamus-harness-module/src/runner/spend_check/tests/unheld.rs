@@ -105,6 +105,28 @@ async fn a_limit_set_in_the_middle_of_a_run_holds_from_its_next_step() {
     assert_eq!(calls.len(), 4);
     assert_eq!(calls[3]["hold_id"], "hold-late");
     assert_eq!(owed(&rig), None);
+    assert_samples(&calls[1..]);
+}
+
+/// The three questions of a run that gets its hold in the middle, as Astrocyte reads them:
+/// `test-vectors/thalamus-budget-bodies-v2`.
+fn assert_samples(calls: &[Value]) {
+    let names = ["without-a-hold", "on-the-new-hold", "next-step"];
+    let mut bodies = serde_json::Map::new();
+    for (index, (name, call)) in names.iter().zip(calls).enumerate() {
+        let mut body = call.clone();
+        // The run's own ids differ in every run of this test.
+        body["request_id"] = json!(format!("00000000-0000-4000-8000-00000000000{}", index + 1));
+        bodies.insert((*name).to_owned(), body);
+    }
+    let recorded = serde_json::to_string_pretty(&bodies).unwrap() + "\n";
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("test-vectors/thalamus-budget-bodies-v2/requests.json");
+    if std::env::var_os("THALAMUS_BUDGET_BODIES_WRITE").is_some() {
+        std::fs::write(file, recorded).unwrap();
+        return;
+    }
+    assert_eq!(recorded, std::fs::read_to_string(file).unwrap());
 }
 
 /// The limit is already passed when the run hears of it: it stops there, and goes on once the

@@ -334,6 +334,7 @@ fn install_state_restored_folder_is_still_ours_only_with_its_exact_files() {
 
 /// What can't be compared with its record may be ours: the record stays, so that a later removal
 /// finds the folder, and the folder stays too.
+#[cfg(unix)]
 #[test]
 fn install_state_keeps_the_record_of_a_restored_folder_that_cant_be_compared() {
     let rig = Rig::new();
