@@ -330,15 +330,15 @@ impl HeadTools {
         Value,
         Option<cortexkit_role_llm_runner::tool_result_limit::ResultCut>,
     ) {
-        let settings = self.runner.cut_settings(reference);
+        let settings = self.runner.cut_settings(reference, None);
         let mut result = refusal_result(text);
         // Kept with the call's record. A host gets only the text.
         result["errorCode"] = json!(reason);
         // The runner's own words: no tool ran, so there is nothing for a `post_tool` hook.
-        let intake = Policy::with(Format::Legacy, settings).runner_made(result);
+        let intake = Policy::with(Format::Legacy, settings.clone()).runner_made(result);
         let mut outcome = intake.recorded();
         if let Some(ticket) = loop_ticket {
-            ticket.answered_within(&mut outcome, |noted| settings.host_passes(noted));
+            ticket.answered_within(&mut outcome, None, |noted| settings.host_passes(noted));
         }
         (outcome, intake.cut)
     }

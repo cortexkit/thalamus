@@ -1,0 +1,37 @@
+[
+ {
+  "name": "oc-control",
+  "file": "opencode2-plugin/thalamus/vault.ts",
+  "from": "const limit = retryRead ? Math.min(outageMs, refusedMs) : outageMs;",
+  "to": "const limit = retryRead ? Math.min(outageMs, refusedMs) : outageMs;",
+  "dir": "opencode2-plugin/thalamus"
+ },
+ {
+  "name": "oc-refused-read-waits-long",
+  "file": "opencode2-plugin/thalamus/vault.ts",
+  "from": "const limit = retryRead ? Math.min(outageMs, refusedMs) : outageMs;",
+  "to": "const limit = outageMs;",
+  "dir": "opencode2-plugin/thalamus"
+ },
+ {
+  "name": "oc-speed-only-for-sign-ins",
+  "file": "opencode2-plugin/thalamus/service-tier.ts",
+  "from": "const OPENAI = [CHATGPT, \"openai-platform\"];",
+  "to": "const OPENAI = [CHATGPT];",
+  "dir": "opencode2-plugin/thalamus"
+ },
+ {
+  "name": "pi-refused-read-waits-long",
+  "file": "pi-extension/thalamus/head/vault.ts",
+  "from": "const limit = retryRead ? Math.min(outageMs, refusedMs) : outageMs;",
+  "to": "const limit = outageMs;",
+  "dir": "pi-extension/thalamus"
+ },
+ {
+  "name": "pi-speed-any-claude",
+  "file": "pi-extension/thalamus/head/service-tier.ts",
+  "from": "return isClaudeKey(model) && tier === \"priority\" ? { speed: \"fast\" } : undefined;",
+  "to": "return tier === \"priority\" ? { speed: \"fast\" } : undefined;",
+  "dir": "pi-extension/thalamus"
+ }
+]

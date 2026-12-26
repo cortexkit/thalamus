@@ -1,0 +1,435 @@
+[
+ {
+  "name": "control",
+  "file": "crates/thalamus-harness-runner/src/head_tools/loops.rs",
+  "from": "let enough = next.len() == 1 || repeats > STOP_AT;",
+  "to": "let enough = next.len() == 1 || repeats > STOP_AT;",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store"
+ },
+ {
+  "name": "update-retries-same-list",
+  "file": "crates/thalamus-harness-module/src/harness_ops/updates.rs",
+  "from": "return self.list != list;",
+  "to": "return true;",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store"
+ },
+ {
+  "name": "update-beside-persons-copy",
+  "file": "crates/thalamus-harness-module/src/harness_ops/updates.rs",
+  "from": "Selection::Ready(copy) => copy.source == Source::Thalamus,",
+  "to": "Selection::Ready(_) => true,",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store"
+ },
+ {
+  "name": "expiry-erases-shared-part",
+  "file": "crates/thalamus-harness-runner/src/runner/held_elsewhere.rs",
+  "from": "if session.released.is_some() && !self.erase_own_sealed_part",
+  "to": "if !self.erase_own_sealed_part",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store"
+ },
+ {
+  "name": "loop-stops-at-once",
+  "file": "crates/thalamus-harness-runner/src/head_tools/loops.rs",
+  "from": "let enough = next.len() == 1 || repeats > STOP_AT;",
+  "to": "let enough = true;",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store"
+ },
+ {
+  "name": "hold-asked-twice",
+  "file": "crates/thalamus-harness-runner/src/runner/spend_check/unheld.rs",
+  "from": "if run.budget_hold.is_some() {",
+  "to": "if false {",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store"
+ },
+ {
+  "name": "import-into-gone-folder",
+  "file": "crates/thalamus-harness-runner/src/runner/import/new_place.rs",
+  "from": "if self.folder_is_gone(&to).await {",
+  "to": "if false {",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store"
+ },
+ {
+  "name": "company-list-ignored",
+  "file": "crates/thalamus-harness-module/src/antigravity/company.rs",
+  "from": "if tools[\"mcpEnabled\"] == false || lists_some {",
+  "to": "if tools[\"mcpEnabled\"] == false {",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store"
+ },
+ {
+  "name": "one-off-waits-14-days",
+  "file": "crates/thalamus-harness-runner/src/runner/restart.rs",
+  "from": "let limit = if in_chat {",
+  "to": "let limit = if in_chat || now > 0 {",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store"
+ },
+ {
+  "name": "moved-chat-asked-again",
+  "file": "crates/thalamus-harness-runner/src/agent_streams/producer.rs",
+  "from": ".is_some_and(|left| !left.contains(&head.session_ref))",
+  "to": ".is_some()",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store"
+ },
+ {
+  "name": "handed-off-silent",
+  "file": "crates/thalamus-harness-runner/src/agent_streams/producer.rs",
+  "from": "if super::refusals::ownership_stop(code) && !stream.asked_again => {",
+  "to": "if super::refusals::ownership_stop(code) => {",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store"
+ },
+ {
+  "name": "stop-all-lets-turn-start",
+  "file": "crates/thalamus-harness-runner/src/runner/stop_all.rs",
+  "from": ".any(|(session, _)| session == session_ref)",
+  "to": ".any(|(session, _)| session == session_ref && session.is_empty())",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store"
+ },
+ {
+  "name": "stop-all-forgets-repeat",
+  "file": "crates/thalamus-harness-runner/src/runner/stop_all.rs",
+  "from": "            .entry(request.clone())\n            .or_default()\n            .clone();",
+  "to": "            .insert(request.clone(), Default::default())\n            .unwrap_or_default();",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store"
+ },
+ {
+  "name": "kept-key-for-any-call",
+  "file": "crates/thalamus-harness-runner/src/runner/closed/native.rs",
+  "from": "kept.shown.is_some() && kept.call.call_key.is_some()",
+  "to": "kept.shown.is_some()",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store"
+ },
+ {
+  "name": "ended-login-counts",
+  "file": "crates/thalamus-harness-module/src/vault_relay/server.rs",
+  "from": "row.state.as_deref().is_none_or(|state| state == \"active\")\n                    && plugin.signs_in(row, provider)",
+  "to": "plugin.signs_in(row, provider)",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store"
+ },
+ {
+  "name": "switched-off-send-goes-on",
+  "file": "crates/thalamus-harness-runner/src/runner/program_refusal.rs",
+  "from": "if let Ok(Some(off)) = self.method_switched_off(binding, method) {",
+  "to": "if let Some(off) = self.method_switched_off(binding, method).ok().flatten().filter(|_| false) {",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store"
+ },
+ {
+  "name": "unreadable-look-is-gone",
+  "file": "crates/thalamus-harness-runner/src/agent_data/receive/chat.rs",
+  "from": "match self.place.symlink_metadata() {\n            Ok(_) => Ok(true),\n            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),\n            Err(error) => Err(stage::io_error(error)),",
+  "to": "match self.place.symlink_metadata() {\n            Ok(_) => Ok(true),\n            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),\n            Err(_) => Ok(false),",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store"
+ },
+ {
+  "name": "plan-pause-for-jobs",
+  "file": "crates/thalamus-harness-runner/src/runner/events.rs",
+  "from": "                        && session.head_scope\n                        && self.takes_plan_pauses()",
+  "to": "                        && self.takes_plan_pauses()",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store"
+ },
+ {
+  "name": "plan-proof-ignored",
+  "file": "crates/thalamus-harness-runner/src/runner/plan_pause.rs",
+  "from": "                if self.proved_blocked {\n                    self.next_ms = None;",
+  "to": "                if self.proved_blocked && now == 0 {\n                    self.next_ms = None;",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store"
+ },
+ {
+  "name": "plan-keeps-account",
+  "file": "crates/thalamus-harness-runner/src/runner/events.rs",
+  "from": "                        tx.plan_pause_for_routing(&run.run_id, now, error.clone());",
+  "to": "                        let _ = error;",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store"
+ },
+ {
+  "name": "plan-failed-reply-shown",
+  "file": "crates/thalamus-harness-runner/src/runner/events.rs",
+  "from": "session.excluded_message_ids.extend(paused_runs.values().filter_map(|(reply, _)| reply.clone()));",
+  "to": "let _ = paused_runs.values().filter_map(|(reply, _)| reply.clone()).count();",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store"
+ },
+ {
+  "name": "folder-ambiguous",
+  "file": "crates/thalamus-harness-runner/src/agent_data/receive/folder.rs",
+  "from": "    let roots = project_folders(registry, project, None).await?;",
+  "to": "    let roots = project_folders(registry, project, None).await?;\n    if roots.len() > 1 { return Err(failed(\"receiver_folder_ambiguous\", \"more than one project folder\")); }",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store"
+ },
+ {
+  "name": "folder-choice-lost",
+  "file": "crates/thalamus-harness-runner/src/runner/returning/choose_folder.rs",
+  "from": "SET chosen_folder=?2, due_at_ms=0, code=NULL, reason=NULL",
+  "to": "SET chosen_folder=NULL, due_at_ms=0, code=NULL, reason=NULL",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store"
+ },
+ {
+  "name": "folder-chain-skipped",
+  "file": "crates/thalamus-harness-runner/src/store_schema.rs",
+  "from": "        apply(store, namespace, migrations)?;",
+  "to": "        if namespace == \"thalamus_bring_back_chosen_folder\" && store.with_read(|conn| conn.query_row(\"SELECT EXISTS(SELECT 1 FROM harness_runner_bring_back)\", [], |row| row.get::<_, bool>(0))).unwrap() { continue; }\n        apply(store, namespace, migrations)?;",
+  "pkgs": [
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store"
+ },
+ {
+  "name": "copies-unmarked",
+  "file": "crates/thalamus-harness-runner/src/agent_streams/journal/write.rs",
+  "from": "aside.push(put_aside(folder, moving)?);",
+  "to": "aside.push(put_aside(folder, false)?);",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store"
+ },
+ {
+  "name": "copies-older-left",
+  "file": "crates/thalamus-harness-module/src/antigravity/host.rs",
+  "from": "for folder in older.iter().chain(&current) {",
+  "to": "for folder in &current {",
+  "pkgs": [
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store"
+ },
+ {
+  "name": "copies-never-pruned",
+  "file": "crates/thalamus-harness-module/src/antigravity/host.rs",
+  "from": "crate::agent_streams::journal::prune_move_copies(&folders)",
+  "to": "crate::agent_streams::journal::prune_move_copies(&folders[..0])",
+  "pkgs": [
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store"
+ },
+ {
+  "name": "words-only-warn",
+  "file": "crates/thalamus-harness-runner/src/runner/block_order.rs",
+  "from": "                (current.is_empty() || !orders.is_empty()).then_some(orders),\n                mismatch,",
+  "to": "                (current.is_empty() || !orders.is_empty()).then_some(orders),\n                mismatch || true,",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store"
+ },
+ {
+  "name": "fork-hold-time-lost",
+  "file": "crates/thalamus-harness-runner/src/runner/fork/ops_impl.rs",
+  "from": "if let Some(seconds) = crate::routing::hold_seconds(&error, crate::now().0) {\n                    detail.insert(\"retry_after_s\"",
+  "to": "if let Some(seconds) = crate::routing::hold_seconds(&error, crate::now().0).filter(|_| false) {\n                    detail.insert(\"retry_after_s\"",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store forks choose_folder places stop_all_other tests_call_yield tests_routing import_install residence tests_folder_gone live restart sessions list_pi"
+ },
+ {
+  "name": "stop-all-only-here",
+  "file": "crates/thalamus-harness-runner/src/runner/stop_all.rs",
+  "from": "if tool_routes::on_another_computer(&route.provider) {",
+  "to": "if false && tool_routes::on_another_computer(&route.provider) {",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store forks choose_folder places stop_all_other tests_call_yield tests_routing import_install residence tests_folder_gone live restart sessions list_pi"
+ },
+ {
+  "name": "stop-all-forgets-routed-calls",
+  "file": "crates/thalamus-harness-runner/src/runner/stop_all.rs",
+  "from": "for (module, computer) in routed {",
+  "to": "for (module, computer) in routed.into_iter().take(0) {",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store forks choose_folder places stop_all_other tests_call_yield tests_routing import_install residence tests_folder_gone live restart sessions list_pi"
+ },
+ {
+  "name": "folder-write-refused",
+  "file": "crates/thalamus-harness-runner/src/runner/returning/choose_folder.rs",
+  "from": "self.store.write_past_gate(reference, |tx| {",
+  "to": "self.store.write(reference, |tx| {",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store forks choose_folder places stop_all_other tests_call_yield tests_routing import_install residence tests_folder_gone live restart sessions list_pi"
+ },
+ {
+  "name": "pi-unreadable-folder-idle",
+  "file": "crates/thalamus-harness-module/src/pi_hosted/sessions.rs",
+  "from": "        io::ErrorKind::NotFound | io::ErrorKind::InvalidData\n",
+  "to": "        io::ErrorKind::NotFound | io::ErrorKind::InvalidData | _\n",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store forks choose_folder places stop_all_other tests_call_yield tests_routing import_install residence tests_folder_gone live restart sessions list_pi"
+ },
+ {
+  "name": "headerless-journal-hides",
+  "file": "crates/thalamus-harness-runner/src/runner/import/list_pi.rs",
+  "from": "return if found.unread == 0 {",
+  "to": "return if found.skipped == 0 {",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store forks choose_folder places stop_all_other tests_call_yield tests_routing import_install residence tests_folder_gone live restart sessions list_pi"
+ },
+ {
+  "name": "unread-journal-is-absence",
+  "file": "crates/thalamus-harness-runner/src/runner/import/list_pi.rs",
+  "from": "return if found.unread == 0 {",
+  "to": "return if found.unread < 99 {",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store forks choose_folder places stop_all_other tests_call_yield tests_routing import_install residence tests_folder_gone live restart sessions list_pi"
+ },
+ {
+  "name": "key-refused-unsaid",
+  "file": "crates/thalamus-harness-runner/src/runner/read.rs",
+  "from": "if error.cause.as_deref() == Some(crate::routing::KEY_REFUSED) {",
+  "to": "if false && error.cause.as_deref() == Some(crate::routing::KEY_REFUSED) {",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store forks choose_folder places stop_all_other tests_call_yield tests_routing import_install residence tests_folder_gone live restart sessions list_pi"
+ },
+ {
+  "name": "cc-second-look-fresh",
+  "file": "crates/thalamus-harness-module/src/claude_code/host/lifecycle.rs",
+  "from": "resume: interrupted_prompt.is_some() || session.file.exists(),",
+  "to": "resume: session.file.exists(),",
+  "pkgs": [
+   "thalamus-harness-runner",
+   "thalamus-harness-module"
+  ],
+  "tests": "updates harness_ops held_elsewhere loops spend_check import company restart agent_streams stop_all kept calls model_unavailable switched_off program_refusal logins receive plan_pause plan_wait unheld service_tier stopped folder antigravity_return antigravity_chat ordered_tests block_order set_aside released_store forks choose_folder places stop_all_other tests_call_yield tests_routing import_install residence tests_folder_gone live restart sessions list_pi"
+ },
+ {
+  "name": "caller-served",
+  "file": "crates/thalamus-harness-module/src/claude_code/journal.rs",
+  "from": "if block[\"caller\"] == json!({\"type\": \"direct\"}) {",
+  "to": "if block[\"caller\"] == json!({\"type\": \"never\"}) {",
+  "pkgs": [
+   "thalamus-harness-module"
+  ],
+  "tests": "journal::tests"
+ },
+ {
+  "name": "callers-digest-forgotten",
+  "file": "crates/thalamus-harness-runner/src/runner/store/harness_content.rs",
+  "from": "    (calls > 0).then_some(named)",
+  "to": "    (calls > 1000).then_some(named)",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ],
+  "tests": "harness_content"
+ },
+ {
+  "name": "refused-key-ends-with-nobody",
+  "file": "crates/thalamus-harness-runner/src/runner/plan_pause.rs",
+  "from": "            error[\"provider_code\"] = json!(crate::routing::AUTH_REQUIRED);\n",
+  "to": "",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ],
+  "tests": "tests_routing"
+ }
+]

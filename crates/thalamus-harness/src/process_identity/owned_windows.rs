@@ -292,7 +292,7 @@ fn crt_pipe_descriptors(pipes: [BorrowedHandle<'_>; 4]) -> io::Result<[u8; CRT_T
     flags.fill(0x01 | 0x08);
     for (pipe, slot) in pipes
         .into_iter()
-        .zip(handles.chunks_exact_mut(size_of::<HANDLE>()))
+        .zip(handles.as_chunks_mut::<{ size_of::<HANDLE>() }>().0)
     {
         let handle = pipe.as_raw_handle();
         // SAFETY: the borrowed handle is live and GetFileType only inspects it.

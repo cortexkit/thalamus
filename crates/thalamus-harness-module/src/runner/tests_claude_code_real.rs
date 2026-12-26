@@ -57,6 +57,7 @@ mod output_refs;
 pub(super) mod pages;
 mod parity;
 mod payer_refusal_sample;
+mod plan_pause;
 mod post_tool;
 mod pre_tool;
 mod queue_controls;

@@ -1,0 +1,70 @@
+name: Planted faults
+
+# Not for main.
+on:
+  push:
+    branches: ['faults-*']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  fault:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      max-parallel: 14
+      matrix: { name: ["control", "update-retries-same-list", "update-beside-persons-copy", "expiry-erases-shared-part", "loop-stops-at-once", "hold-asked-twice", "import-into-gone-folder", "company-list-ignored", "one-off-waits-14-days", "moved-chat-asked-again", "handed-off-silent", "stop-all-lets-turn-start", "stop-all-forgets-repeat", "kept-key-for-any-call", "ended-login-counts", "switched-off-send-goes-on", "unreadable-look-is-gone", "plan-pause-for-jobs", "plan-proof-ignored", "plan-keeps-account", "plan-failed-reply-shown", "folder-ambiguous", "folder-choice-lost", "folder-chain-skipped", "copies-unmarked", "copies-older-left", "copies-never-pruned", "words-only-warn", "fork-hold-time-lost", "stop-all-only-here", "stop-all-forgets-routed-calls", "folder-write-refused", "pi-unreadable-folder-idle", "headerless-journal-hides", "unread-journal-is-absence", "key-refused-unsaid", "cc-second-look-fresh", "caller-served", "callers-digest-forgotten", "refused-key-ends-with-nobody"] }
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: Tests
+        shell: bash {0}
+        run: |
+          python3 - "${{ matrix.name }}" > filter <<'P'
+          import json,sys
+          f=next(f for f in json.load(open('docs/faults.json')) if f['name']==sys.argv[1])
+          s=open(f['file']).read(); assert s.count(f['from'])==1; open(f['file'],'w').write(s.replace(f['from'],f['to']))
+          open('pkgs','w').write(' '.join(f['pkgs'])); print(f['tests'])
+          P
+          git diff --stat; F=$(cat filter); bad=0
+          for p in $(cat pkgs); do
+            X=; [ $p = thalamus-harness-module ] && X="--features thalamus-harness-module/test-support"
+            cargo test --locked -p $p $X --lib --no-run || { echo "DOESN'T COMPILE"; exit 1; }
+            cargo test --locked -p $p $X --lib --no-fail-fast -- $F > out 2>&1 || bad=1
+            grep -aE "FAILED|^test result" out | sort -u | head -30
+          done
+          [ $bad -ne 0 ] && echo "NOTICED" || { echo "NOT NOTICED"; exit 1; }
+  plugin:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: { name: ["oc-control", "oc-refused-read-waits-long", "oc-speed-only-for-sign-ins", "pi-refused-read-waits-long", "pi-speed-any-claude"] }
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v5
+        with: { node-version: 24 }
+      - name: Tests
+        shell: bash {0}
+        run: |
+          D=$(python3 - "${{ matrix.name }}" <<'P'
+          import json,sys
+          f=next(f for f in json.load(open('docs/faults-ts.json')) if f['name']==sys.argv[1])
+          s=open(f['file']).read(); assert s.count(f['from'])==1; open(f['file'],'w').write(s.replace(f['from'],f['to']))
+          print(f['dir'])
+          P
+          )
+          git diff --stat; npm ci --ignore-scripts --no-audit --no-fund --prefix $D
+          node --test $D/test/*.test.ts > out 2>&1; bad=$?
+          grep -aE "^not ok|^# (pass|fail)|✖|^ℹ (pass|fail)" out | sort -u | head -30
+          [ $bad -ne 0 ] && echo "NOTICED" || { echo "NOT NOTICED"; exit 1; }
