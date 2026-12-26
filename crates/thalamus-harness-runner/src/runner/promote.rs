@@ -213,6 +213,7 @@ impl Runner {
         // Reservations carried over from an older image may not have a deadline.
         let deadline = match send.reconcile_deadline_ms {
             Some(deadline) => deadline,
+            None if self.held(reference) => u64::MAX,
             None => {
                 let deadline = self.now().saturating_add(DELIVERY_RECONCILE_WAIT_MS);
                 let mut send = send.clone();
@@ -223,7 +224,7 @@ impl Runner {
             }
         };
         let expired = self.now() >= deadline;
-        if !expired && !matches!(state, Idle | Ended) {
+        if !expired && !self.held(reference) && !matches!(state, Idle | Ended) {
             return Ok(Busy);
         }
         let proof = || {
@@ -237,6 +238,24 @@ impl Runner {
         if matches!(evidence, PromotionEvidence::Answered) {
             self.confirm_pi_promotion_in(reference, session, &send.run_id, resume)?;
             return Ok(state);
+        }
+        if self.held(reference) && !matches!(evidence, PromotionEvidence::Triggered) {
+            // Until the host has the resume prompt, it is the hold, not a missing
+            // host answer, that keeps this promotion from settling.
+            if send.reconcile_deadline_ms.is_some() {
+                self.store.write(reference, |tx| {
+                    if let Some(mut current) =
+                        tx.send::<SendRecord>(&send.send_id)?.filter(|current| {
+                            current.delivery_id == send.delivery_id && current.run_id == send.run_id
+                        })
+                    {
+                        current.reconcile_deadline_ms = None;
+                        tx.put_send(&current.send_id, &current)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            return Ok(Busy);
         }
         if self.now() >= deadline
             || state == Ended

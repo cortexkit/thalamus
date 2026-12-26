@@ -46,6 +46,7 @@ pub(crate) fn carry_concurrent_writes(
         retention: _,
         retention_policy: _,
         released: _,
+        hold: _,
         compaction: _,
         serving_facts: _,
         excluded_message_ids: _,
@@ -124,6 +125,7 @@ pub(crate) fn carry_concurrent_writes(
     carry!(turn_notes);
     carry!(head_selection);
     carry!(head_scope);
+    carry!(hold);
     carry!(retention);
     carry!(retention_policy);
     carry!(released);

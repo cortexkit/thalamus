@@ -3324,11 +3324,8 @@ async fn serve_control<R: AsyncRead + Unpin>(
                             .as_ref()
                             .is_some_and(|runner| !runner.serves_route_method(&identity.harness, &identity.session, &method))
                         {
-                            send(
-                                tx,
-                                refusal_frame(&frame, &crate::runner::Refusal::invalid("method"))?,
-                            )
-                            .await?;
+                            let answer = unserved_runner_method(&frame, &method)?;
+                            send(tx, answer).await?;
                             continue;
                         }
                         // Subscriptions run in `runner_jobs` too; each is bounded on its own.
@@ -3372,10 +3369,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                                     {
                                         return Some((runner, frame));
                                     }
-                                    Ok(_) => refusal_frame(
-                                        &frame,
-                                        &crate::runner::Refusal::invalid("method"),
-                                    ),
+                                    Ok(_) => unserved_runner_method(&frame, &checked),
                                     Err(why) => error(&frame, "transient", &why),
                                 };
                                 if let Ok(answer) = answer {
@@ -3506,6 +3500,13 @@ pub(crate) fn runner_operation(
         .map(serde_json::Value::take)
         .unwrap_or(serde_json::json!({}));
     Some(Ok((method, params)))
+}
+
+fn unserved_runner_method(frame: &Frame, method: &str) -> Result<Frame, Error> {
+    if method == crate::runner::SESSION_HOLD {
+        return error(frame, "invalid_request", unknown_method(frame));
+    }
+    refusal_frame(frame, &crate::runner::Refusal::invalid("method"))
 }
 
 /// The RESPONSE frame of a `compaction-runner/v1` reply contains the answer object
@@ -3889,6 +3890,25 @@ async fn control(frame: &Frame, health: &Arc<Health>) -> Result<Frame, Error> {
 mod runner_wire_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn session_hold_is_recognized_but_unserved_routes_get_the_unknown_method_reply() {
+        let frame = Frame::build(
+            FrameType::Request,
+            flags(),
+            7,
+            1,
+            1,
+            br#"{"method":"session.hold","params":{"on":true,"rev":1}}"#.to_vec(),
+        )
+        .unwrap();
+        let (method, params) = runner_operation(&frame).unwrap().unwrap();
+        assert_eq!(method, "session.hold");
+        assert_eq!(params, json!({"on":true,"rev":1}));
+        let rejected = unserved_runner_method(&frame, &method).unwrap();
+        let unknown = error(&frame, "invalid_request", unknown_method(&frame)).unwrap();
+        assert_eq!(rejected.body, unknown.body);
+    }
 
     async fn launch_for_wire_test(
         root: &std::path::Path,

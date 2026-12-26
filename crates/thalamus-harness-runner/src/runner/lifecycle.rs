@@ -387,6 +387,7 @@ impl Runner {
                     lineage,
                     lineage_no,
                     history_version: self.history_floor(&reference),
+                    hold: None,
                     head_scope: false,
                     owner: Owner {
                         principal: Principal::Reserved {

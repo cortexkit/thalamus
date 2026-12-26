@@ -888,6 +888,7 @@ impl Receiver {
         let mut rejected = None;
         let mut replaced = Vec::new();
         let mut freed = Vec::new();
+        let mut holds = Vec::new();
         let written = cuts.db.with_conn_fenced(|tx| {
             runner.record_parts(tx, id, &placed, runner.now())?;
             for (key, raw, state, pending, mode, seed) in &snapshots {
@@ -945,6 +946,7 @@ impl Receiver {
                     }
                     _ => return Err(rusqlite::Error::InvalidQuery),
                 }
+                holds.push((key.as_str(), crate::runner::hold::in_db(tx, key)?));
             }
             put_activated_at(tx, id, runner.now())?;
             cuts::forget_arrivals(tx, Some(id))?;
@@ -954,6 +956,11 @@ impl Receiver {
             return Err(error);
         }
         written.map_err(cuts::store_error)?;
+        // An exact return writes the session state directly in the receive transaction.
+        // Publish the hold before the returning session is available to the scheduler.
+        for (key, on) in holds {
+            runner.remember_received_hold(key, on);
+        }
         for (key, _, _, pending, mode, _) in &snapshots {
             if let Some(closed) = &pending.closed {
                 runner.finish_return(key, *mode == Some(Return::Rebuild));

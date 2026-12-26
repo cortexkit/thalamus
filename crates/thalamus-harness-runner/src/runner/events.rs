@@ -1152,7 +1152,7 @@ impl Runner {
             .read(session_ref, |tx| tx.live_sends_on(&session.lineage))?;
         // Keep this pass's idle read with its starter. Even if another pass settles
         // that send during host I/O, the next starter needs a fresh boundary read.
-        let starter_head = if holder_managed {
+        let starter_head = if holder_managed || session.hold.is_some() {
             self.store.snapshot(session_ref, |tx| {
                 Ok(self
                     .starter_head_in(tx, &session, &sends)?
@@ -1236,6 +1236,7 @@ impl Runner {
         // pending run so its steers can be staged before that input starts the
         // host, rather than racing the first model request's transform.
         let starting = (!starts_held
+            && !self.held(session_ref)
             && state == host::HostState::Idle
             && !runs.iter().any(|run| run.state == "active"))
         .then(|| {
@@ -1541,12 +1542,12 @@ impl Runner {
                     continue;
                 }
                 if mode == cortexkit_role_llm_runner::delivery_order::Mode::IdleStart
-                    && (!starter_turn(send)
+                    && (self.held(session_ref) || !starter_turn(send)
                         // Idle can precede the transaction below that ends the
                         // previous run. A new gateway request would still see it.
                         || (self.host_for(&session)?.needs_settled_predecessor()
                             && runs.iter().any(|r| r.lineage == session.lineage && !r.terminal()))
-                        || (holder_managed
+                         || ((holder_managed || session.hold.is_some())
                             && !self.starter_has_turn(session_ref, &session, send)?))
                 {
                     continue;
@@ -4369,6 +4370,18 @@ impl Runner {
             stats.reason("now/recovery");
             return (Next::Now, false);
         }
+        let held = self.held(session_ref);
+        let held_deadline = if held {
+            match self.expire_held_sends(session_ref) {
+                Ok(next) => Next::At(next),
+                Err(error) => {
+                    tracing::warn!(target: "runner", session_ref, %error, "expiring held sends will retry");
+                    Next::Now
+                }
+            }
+        } else {
+            Next::At(None)
+        };
         let mut state = self.sweep_work(session_ref, &session);
         if state.as_ref().is_ok_and(|work| work.plan_paused) {
             match self.look_at_plan_pause(session_ref, &mut _guard).await {
@@ -4398,8 +4411,9 @@ impl Runner {
                         tracing::warn!(target: "budget", session_ref, %error, "could not schedule the spend re-ask");
                         Some(self.now().saturating_add(30_000))
                     });
-                    return (Next::At(due), false);
+                    return (Next::At(due).and(held_deadline), false);
                 }
+                Ok(true) if held => return (held_deadline.and(display), false),
                 Ok(true) => {
                     stats.reason("now/restart");
                     return (Next::Now, false);
@@ -4433,7 +4447,8 @@ impl Runner {
         if outstanding || unquiet {
             // A queued send is still outstanding, but only a foreground wake should
             // retry a relaunch that failed for good.
-            if session.parked()
+            if !held
+                && session.parked()
                 && !session
                     .relaunch_failure
                     .as_deref()
@@ -4519,6 +4534,7 @@ impl Runner {
             .and(display)
             .and(reseal)
             .and(change)
+            .and(held_deadline)
             .and(Next::At(work.send_expiry))
             .and(Next::At(work.plan_look));
         for (reason, need) in [

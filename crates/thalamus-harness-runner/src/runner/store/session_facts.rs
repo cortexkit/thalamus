@@ -14,6 +14,7 @@ pub(super) const MAX_PROJECTION_BYTES: usize = 4 * 1024;
 pub(super) struct Cache {
     generation: u64,
     entries: HashMap<String, Entry>,
+    held: BTreeSet<String>,
 }
 
 #[derive(Default)]
@@ -55,15 +56,20 @@ impl Cache {
 /// from before the commit. Dropping this on rollback leaves the cache unchanged.
 pub(super) struct Commit<'a> {
     cache: MutexGuard<'a, Cache>,
-    touched: BTreeSet<String>,
+    touched: Vec<(String, bool)>,
 }
 
 impl Commit<'_> {
     pub(super) fn publish(mut self) {
-        for reference in self.touched {
+        for (reference, on) in self.touched {
             // Removing the entry also retires its generation; it cannot be reused
             // by an in-flight reader or another fill for the same reference.
             self.cache.entries.remove(&reference);
+            if on {
+                self.cache.held.insert(reference);
+            } else {
+                self.cache.held.remove(&reference);
+            }
         }
     }
 }
@@ -73,11 +79,55 @@ impl Store {
         self.session_facts.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    pub(super) fn session_record_commit(&self, touched: BTreeSet<String>) -> Option<Commit<'_>> {
-        (!touched.is_empty()).then(|| Commit {
+    pub(super) fn session_record_commit(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        touched: BTreeSet<String>,
+    ) -> rusqlite::Result<Option<Commit<'_>>> {
+        if touched.is_empty() {
+            return Ok(None);
+        }
+        let touched = touched
+            .into_iter()
+            .map(|reference| {
+                let on = crate::runner::hold::in_store(&Tx::detached(tx, &reference))?;
+                Ok((reference, on))
+            })
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Some(Commit {
             cache: self.session_facts(),
             touched,
-        })
+        }))
+    }
+
+    pub(in crate::runner) fn load_session_holds(&self) -> Result<(), crate::Error> {
+        let holds = self.db.with_read(|conn| {
+            let mut query = conn.prepare(
+                "SELECT session_ref FROM harness_runner_session
+                 WHERE CASE WHEN json_valid(record) THEN json_extract(record,'$.hold.on')=1 ELSE 0 END",
+            )?;
+            let rows = query.query_map([], |row| row.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()
+        })?;
+        self.session_facts().held = holds;
+        Ok(())
+    }
+
+    pub(in crate::runner) fn session_held(&self, reference: &str) -> bool {
+        self.session_facts().held.contains(reference)
+    }
+
+    pub(super) fn forget_session_facts(&self, reference: &str) {
+        self.session_facts().entries.remove(reference);
+    }
+
+    pub(in crate::runner) fn remember_session_hold(&self, reference: &str, on: bool) {
+        let mut facts = self.session_facts();
+        if on {
+            facts.held.insert(reference.to_owned());
+        } else {
+            facts.held.remove(reference);
+        }
     }
 
     #[cfg_attr(any(test, feature = "test-seams"), track_caller)]

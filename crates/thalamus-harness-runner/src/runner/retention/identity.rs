@@ -66,6 +66,7 @@ pub(super) fn forget_session_content(session: &mut SessionRecord) {
         imported_calls: _,
         serves_server_fallback: _,
         changed_messages: _,
+        hold: _,
     } = session;
     forget_launch_content(launch);
     // The plan and what its providers answered: system text, tools and their parameters, which

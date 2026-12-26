@@ -72,6 +72,7 @@ fn an_hours_window_is_half_open_and_may_cross_midnight() {
 struct Sessions {
     policy: Mutex<Option<Cache>>,
     ended: AtomicBool,
+    held: AtomicBool,
     /// Whether the session's run is in progress, for `tool_waits`.
     running: AtomicBool,
     /// The run ends right after the next look at it.
@@ -165,6 +166,9 @@ impl GatewaySessions for Sessions {
     fn warmable(&self, _session_ref: &str) -> Result<bool, NotRead> {
         self.read(0)?;
         Ok(!self.ended.load(Ordering::SeqCst))
+    }
+    fn warm_held(&self, _session_ref: &str) -> bool {
+        self.held.load(Ordering::SeqCst)
     }
     fn warm_run(&self, _session_ref: &str) -> Result<Option<String>, NotRead> {
         self.read(2)?;
@@ -484,6 +488,23 @@ async fn a_warm_whose_run_ends_before_it_goes_out_is_not_sent() {
 }
 
 /// The model catalog is checked last before a warm goes out, and that can wait as well.
+#[tokio::test]
+async fn a_session_hold_suppresses_warming_without_losing_the_request() {
+    let rig = rig_with(KeepWarm::Auto).await;
+    let sessions = rig.sessions.clone();
+    *rig.sessions.during_check.lock().unwrap() = Some(Box::new(move || {
+        sessions.held.store(true, Ordering::SeqCst);
+    }));
+    rig.fire().await;
+    assert!(rig.provider.received.lock().unwrap().is_empty());
+    assert_eq!(rig.clock_of().unwrap().retries, 0);
+    rig.fire().await;
+    assert!(rig.provider.received.lock().unwrap().is_empty());
+    rig.sessions.held.store(false, Ordering::SeqCst);
+    rig.fire().await;
+    assert_eq!(rig.provider.received.lock().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn a_warm_overtaken_while_its_catalog_is_checked_is_not_sent() {
     // Its run ended.

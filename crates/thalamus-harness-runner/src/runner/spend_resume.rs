@@ -409,6 +409,9 @@ impl Runner {
         if !applicable {
             return Ok(None);
         }
+        if self.held(session) && run.is_waiting_for_restart() {
+            return Err(Stop::Paused(grant.refusal.clone()));
+        }
         let request = request.ok_or_else(|| Stop::Paused(grant.refusal.clone()))?;
         if grant.request.is_some() {
             return Ok(Some(grant.kind.clone()));
@@ -431,6 +434,9 @@ impl Runner {
                 else {
                     return Ok(Err(Stop::RunEnded));
                 };
+                if super::hold::in_store(tx)? {
+                    return Ok(Err(Stop::Paused(grant.refusal.clone())));
+                }
                 match grant.applicable(Some(request), main, plugin) {
                     Err(stop) => return Ok(Err(stop)),
                     Ok(false) => return Ok(Ok(None)),

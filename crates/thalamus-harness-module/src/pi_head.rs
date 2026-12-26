@@ -1499,13 +1499,12 @@ impl PiHeadHost {
                 _ => return Err(DeliverError::TransportUnavailable),
             }
             ledger
-                .transition(
-                    &request.delivery_id,
-                    ReceiptState::HandedToHost,
-                    crate::now(),
-                )
+                .hand_to_host(&request.delivery_id, crate::now())
                 .map_err(delivery_error)?
         };
+        if handed.state == ReceiptState::Accepted {
+            return Ok(handed);
+        }
         let id = request.delivery_id.0.clone();
         // What Pi is given, stores and lists from its queue.
         let text = to_pi(&request.text).into_owned();
@@ -2528,13 +2527,12 @@ impl PiHeadHost {
                 )
                 .map_err(delivery_error)?;
             ledger
-                .transition(
-                    &request.delivery_id,
-                    ReceiptState::HandedToHost,
-                    crate::now(),
-                )
+                .hand_to_host(&request.delivery_id, crate::now())
                 .map_err(delivery_error)?
         };
+        if receipt.state == ReceiptState::Accepted {
+            return Ok(ModelStep::Wait);
+        }
         if let Some(current) = self.attached.lock().unwrap().get_mut(key) {
             current.refused.insert(
                 message,
@@ -3442,6 +3440,8 @@ impl Host for PiHeadHost {
     /// Select the run's model before handing a new prompt to Pi ([`Self::run_model`],
     /// [`Self::hand`]). A steer uses the model of the running turn it joins.
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
+        #[cfg(test)]
+        crate::runner::host::pause_admission(&request.delivery_id.0).await;
         let (reference, _) = self
             .bound(key, &request.session)
             .ok_or(DeliverError::SessionGone)?;

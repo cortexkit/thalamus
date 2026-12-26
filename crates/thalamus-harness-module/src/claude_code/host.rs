@@ -3553,6 +3553,10 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
             && !runner.stopped_at_spending_limit(session_ref))
     }
 
+    fn warm_held(&self, session_ref: &str) -> bool {
+        self.runner().is_some_and(|runner| runner.held(session_ref))
+    }
+
     fn warm_report(&self, session_ref: &str, report: Value) {
         if let Some(runner) = self.runner() {
             runner.take_cache_report(session_ref, &report);
@@ -4728,9 +4732,12 @@ impl Host for ClaudeCodeHost {
                 return Ok(receipt);
             }
             ledger
-                .transition(&id, ReceiptState::HandedToHost, crate::now())
+                .hand_to_host(&id, crate::now())
                 .map_err(|_| DeliverError::TransportUnavailable)?
         };
+        if receipt.state == ReceiptState::Accepted {
+            return Ok(receipt);
+        }
         let uuid = delivery_uuid(&id);
         let steer = request.class == DeliveryClass::Steer;
         session.mark(|state| {

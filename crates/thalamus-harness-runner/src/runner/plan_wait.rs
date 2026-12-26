@@ -168,6 +168,9 @@ impl Runner {
         if run.is_some_and(|run| run.send_id != send.send_id) {
             return Ok(true); // It joins a run under way.
         }
+        if self.held(session_ref) {
+            return Ok(false);
+        }
         let key = (session_ref.to_owned(), send.run_id.clone());
         let Some(_asking) = self.route_preflight(key) else {
             return Ok(false);
@@ -180,6 +183,9 @@ impl Runner {
         let mut look = None;
         let mut over = false;
         let starts = self.store.write(session_ref, |tx| {
+            if super::hold::in_store(tx)? {
+                return Ok(false);
+            }
             let Some(mut stored) = unstarted(tx, send)? else {
                 return Ok(false);
             };

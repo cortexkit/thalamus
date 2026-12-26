@@ -441,9 +441,12 @@ impl AntigravityHost {
                 return Ok(proposed);
             }
             ledger
-                .transition(&id, ReceiptState::HandedToHost, crate::now())
+                .hand_to_host(&id, crate::now())
                 .map_err(|_| DeliverError::TransportUnavailable)?
         };
+        if receipt.state == ReceiptState::Accepted {
+            return Ok(receipt);
+        }
         // A pending run is visible to admission only after its receipt reaches the host.
         let run = runner.admitted_run(&session.reference).ok().flatten();
         if let Some(run) = &run {

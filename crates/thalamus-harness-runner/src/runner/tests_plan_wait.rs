@@ -149,6 +149,27 @@ const EVERY: [(&str, bool); 5] = [
 
 /// The program doesn't get the message before the reset, and gets it once then.
 #[tokio::test]
+async fn session_hold_keeps_an_accepted_send_from_asking_the_plan_router() {
+    let rig = Rig::new(OPENCODE2, false).await;
+    rig.send("second").await;
+    assert_eq!(rig.asked().len(), 1);
+    rig.f.runner.set_session_holds(true);
+    rig.call("session.hold", json!({"on":true,"rev":1})).await;
+    rig.says(json!({"blocked":false}));
+    rig.after(LOOK * 2).await;
+    assert_eq!(rig.asked().len(), 1);
+    assert_eq!(rig.given(), ["first"]);
+    assert_eq!(
+        rig.status("second").await["send_awaits"]["reason"],
+        "session_hold"
+    );
+    rig.call("session.hold", json!({"on":false,"rev":2})).await;
+    rig.settle().await;
+    assert_eq!(rig.asked().len(), 2);
+    assert_eq!(rig.given(), ["first", "second"]);
+}
+
+#[tokio::test]
 async fn a_message_waits_for_the_plans_reset_and_goes_out_by_itself() {
     for (harness, held) in EVERY {
         let rig = Rig::new(harness, held).await;

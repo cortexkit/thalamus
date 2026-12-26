@@ -78,6 +78,10 @@ impl PlanPause {
         self.since_ms.saturating_add(restart::MAX_CHAT_PAUSE_MS)
     }
 
+    pub(super) fn exclude_hold_time(&mut self, held_since: u64, now: u64) {
+        super::hold::shift_since(&mut self.since_ms, held_since, now);
+    }
+
     pub(super) fn awaits(&self) -> RunAwaits {
         let mut wait = RunAwaits::new(AwaitParty::Runner, self.since_ms);
         wait.reason = Some(RunReason::AccountLimit);
@@ -319,6 +323,9 @@ impl Runner {
         reference: &str,
         guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<Option<u64>, Error> {
+        if self.held(reference) {
+            return Ok(None);
+        }
         let Some((run, model)) = self.store.snapshot(reference, |tx| {
             let Some(session) = tx.session::<SessionRecord>()? else {
                 return Ok(None);
@@ -373,6 +380,9 @@ impl Runner {
         let now = self.now();
         let mut next = None;
         self.store.write(reference, |tx| {
+            if super::hold::in_store(tx)? {
+                return Ok(());
+            }
             let Some(mut current) = tx
                 .run_state::<RunRecord>(&run.run_id)?
                 .filter(RunRecord::is_plan_paused)

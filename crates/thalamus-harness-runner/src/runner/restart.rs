@@ -282,6 +282,19 @@ impl Restart {
                 .is_some_and(|since| now.saturating_sub(since) >= limit)
     }
 
+    pub(super) fn exclude_hold_time(&mut self, held_since: u64, now: u64) -> bool {
+        let mut changed = false;
+        if let Some(since) = self.since_ms.as_mut() {
+            super::hold::shift_since(since, held_since, now);
+            changed = true;
+        }
+        if let Some(plan) = self.plan_mut() {
+            plan.exclude_hold_time(held_since, now);
+            changed = true;
+        }
+        changed
+    }
+
     /// The id of the resume prompt chosen for this cut, once one was offered.
     pub(super) fn trigger(&self) -> Option<&str> {
         self.trigger.as_deref()
@@ -576,11 +589,12 @@ impl Runner {
         let now = self.now();
         self.store.write(session_ref, |tx| {
             let mut waiting = false;
+            let held = super::hold::in_store(tx)?;
             for mut run in tx.live_runs::<RunRecord>()? {
                 let Some(restart) = run.restart.as_ref().filter(|r| r.awaits_restart()) else {
                     continue;
                 };
-                if run.is_plan_paused() {
+                if held || run.is_plan_paused() {
                     waiting = true;
                     continue;
                 }
@@ -802,8 +816,7 @@ impl Runner {
         if !self.waits_for_restart(reference)? {
             return Ok(false);
         }
-        // A provider that is still being asked to stop would stop this turn's commands, too.
-        if self.stops_everything(reference) {
+        if self.held(reference) {
             return Ok(true);
         }
         let offered = self.waiting_trigger(reference)?;
@@ -847,6 +860,9 @@ impl Runner {
         }
         let Some((run_id, trigger, original_delivery, awaiting_step)) =
             self.store.write(reference, |tx| {
+                if super::hold::in_store(tx)? {
+                    return Ok(None);
+                }
                 let Some(mut run) = tx
                     .live_runs::<RunRecord>()?
                     .into_iter()
@@ -891,9 +907,9 @@ impl Runner {
                 )))
             })?
         else {
-            return Ok(false);
+            return Ok(self.held(reference));
         };
-        if self.restart_shutdown.load(Ordering::Acquire) || self.stops_everything(reference) {
+        if self.restart_shutdown.load(Ordering::Acquire) || self.held(reference) {
             return Ok(true);
         }
         drop(guard.take());
@@ -904,6 +920,10 @@ impl Runner {
                 gate.arrived.notify_one();
                 let _ = gate.release.clone().wait_for(|go| *go).await;
             }
+        }
+        if self.held(reference) {
+            *guard = Some(self.lock(reference).await);
+            return Ok(true);
         }
         let answer = host
             .restart_turn(

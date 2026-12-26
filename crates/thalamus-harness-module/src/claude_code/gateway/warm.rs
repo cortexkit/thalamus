@@ -128,6 +128,7 @@ struct Target {
 /// How a warm went.
 #[derive(Debug, PartialEq)]
 enum Outcome {
+    Held,
     /// The provider read the cache (or wrote it): it lives on.
     Kept,
     /// The provider took the warm and touched no cache: there is nothing left to keep.
@@ -336,6 +337,9 @@ impl Warmer {
                 Some(reasons::DEADLINE_MISSED),
             );
         }
+        if self.sessions.warm_held(&session_ref) {
+            return self.wait_for_hold(&session_ref, generation, clock, now);
+        }
         match self.sessions.warmable(&session_ref) {
             Ok(true) => {}
             Ok(false) => {
@@ -398,6 +402,7 @@ impl Warmer {
             )
             .await
         {
+            Outcome::Held => self.wait_for_hold(&session_ref, generation, clock, (self.now)()),
             Outcome::Kept => {
                 let now = (self.now)();
                 let clock = Clock {
@@ -429,6 +434,12 @@ impl Warmer {
             }
             Outcome::Failed => self.again(&session_ref, generation, clock, (self.now)()),
         }
+    }
+
+    fn wait_for_hold(&self, session_ref: &str, generation: u64, clock: Clock, now: u64) {
+        // A hold isn't a failed warm: don't use up the retries needed after it lifts.
+        let at = now.saturating_add(RETRY_MS[0]).min(clock.expires_at_ms);
+        self.rearm(session_ref, generation, at, clock);
     }
 
     /// The warm at `now` couldn't go out or failed: try again on the retry schedule, or
@@ -500,6 +511,9 @@ impl Warmer {
             }
             if (self.now)().saturating_add(MARGIN_MS) >= clock.expires_at_ms {
                 return Outcome::Late;
+            }
+            if self.sessions.warm_held(session_ref) {
+                return Outcome::Held;
             }
             let response = match self
                 .sender

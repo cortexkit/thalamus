@@ -1615,6 +1615,8 @@ impl Host for AntigravityHost {
     }
 
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
+        #[cfg(test)]
+        crate::runner::host::pause_admission(&request.delivery_id.0).await;
         let session = self
             .session(key, &request.session)
             .ok_or(DeliverError::SessionGone)?;

@@ -95,9 +95,7 @@ impl Store {
                 .unwrap_or_else(|p| p.into_inner())
                 .update(reference, None);
         }
-        if let Some(facts) = self.session_record_commit(BTreeSet::from([reference.to_owned()])) {
-            facts.publish();
-        }
+        self.forget_session_facts(reference);
     }
 
     pub(crate) fn live_native_session(&self, harness: &str, native: &str) -> Option<String> {

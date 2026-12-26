@@ -64,6 +64,8 @@ pub use host_drain::CALLS_SETTLE_WITHIN;
 mod ended_scope;
 pub mod from_backup;
 pub(crate) use send::newer_scope;
+pub(crate) mod hold;
+pub use hold::OP as SESSION_HOLD;
 pub mod host_journal;
 pub mod host_parts;
 pub mod host_retry;
@@ -1847,6 +1849,7 @@ pub fn serves(method: &str, _params: Option<&Value>) -> bool {
         || OPS_PI.contains(&method)
         || method == HOST_START_EXTENSION
         || method == export::SESSION_EXPORT
+        || method == SESSION_HOLD
         || fork::OPS.contains(&method)
         || compaction::COMPACTION_RUNNER_OPS.contains(&method)
 }
@@ -2208,6 +2211,8 @@ pub struct SessionRecord {
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     stopped_message_ids: std::collections::BTreeSet<String>,
     pub owner: Owner,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hold: Option<hold::State>,
     /// True when the daemon stamped this session's own scope as a head scope: the
     /// session is a long-lived agent a person talks to. The routing relay tells the
     /// router so on each account question (`head_turn`), and the router ranks a head's
@@ -2854,6 +2859,7 @@ pub struct Runner {
     /// Whether a send may ask for that wait. Off until the contract names the member: a runner
     /// that takes a member which it doesn't declare misleads its callers.
     plan_waits: std::sync::atomic::AtomicBool,
+    session_holds: std::sync::atomic::AtomicBool,
     plan_pauses: std::sync::atomic::AtomicBool,
     /// The exact output cap last answered to each session's host plugin, if any.
     answered_output_caps: Mutex<BTreeMap<String, Option<u64>>>,
@@ -3145,6 +3151,9 @@ impl Runner {
     /// harness's sessions are served every op this surface recognizes. Which caller may
     /// use them is decided per route at dispatch.
     pub(crate) fn serves_method(&self, harness: &str, method: &str) -> bool {
+        if method == hold::OP {
+            return self.takes_session_holds();
+        }
         harness != crate::runner::host::PI
             || OPS_PI.contains(&method)
             || compaction::COMPACTION_RUNNER_OPS.contains(&method)
@@ -3179,6 +3188,7 @@ impl Runner {
         crash_hook::arm_handoff();
         let wake = Arc::new(tokio::sync::Notify::new());
         let store = Store::open_with_adapters(store, adapters)?.with_high_water(high_water);
+        store.load_session_holds()?;
         let restart_display_gaps = subscribe::restart_display_gaps(&store)?;
         // A late result of a call whose record still waits for it is kept however old it
         // gets, since the record takes it only once the module runs again.
@@ -3209,6 +3219,7 @@ impl Runner {
                 plans.as_ref().map(Arc::downgrade),
             ));
             held.before_receipt_commit(Arc::new(send_events::receipt_changed));
+            held.set_handover_gate(Arc::new(hold::handover_allowed));
             held.receipts()
         };
         let waiting = store.snapshot("", |tx| tx.unsettled_deliveries())?;
@@ -3323,6 +3334,7 @@ impl Runner {
             route_preflights: Mutex::new(std::collections::BTreeSet::new()),
             plan_looks: Default::default(),
             plan_waits: Default::default(),
+            session_holds: Default::default(),
             plan_pauses: Default::default(),
             answered_output_caps: Mutex::default(),
             delivery_offers: Mutex::new(std::collections::BTreeSet::new()),
@@ -4017,6 +4029,13 @@ impl Runner {
         }
         if !self.serves_route_method(binding.harness(), &binding.identity.session, method) {
             return Err(self.unserved_method(binding, method)?);
+        }
+        // A hold only changes stored scheduling state, even when the host is missing.
+        if method == hold::OP {
+            return self
+                .session_hold(binding, &params)
+                .await
+                .map(|v| v.to_string());
         }
         if matches!(
             method,

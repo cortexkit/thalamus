@@ -893,6 +893,16 @@ impl Tx<'_> {
         }
         Ok(())
     }
+
+    pub(super) fn set_session_hold(&self, hold: &super::hold::State) -> rusqlite::Result<()> {
+        let hold = serde_json::to_string(hold)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        self.change_session_record(
+            self.session_ref,
+            "UPDATE harness_runner_session SET record=json_set(record,'$.hold',json(?2)) WHERE session_ref=?1",
+            &[&hold],
+        )
+    }
     pub fn put_session<T: Serialize + 'static>(
         &self,
         record: &T,
@@ -927,6 +937,19 @@ impl Tx<'_> {
         if next["ended_reason"].is_null() && next["expired_at"].is_null() {
             if let Some(notes) = old.get("media_notes") {
                 next["media_notes"] = notes.clone();
+            }
+        }
+        // A host operation can write a copy it read before the owner set a hold.
+        // Only the hold operation changes the hold of a session that still lives.
+        if let Some(next) = next.as_object_mut() {
+            next.remove("hold");
+            if ["released", "ended_reason", "expired_at"]
+                .iter()
+                .all(|field| next.get(*field).is_none_or(serde_json::Value::is_null))
+            {
+                if let Some(hold) = old.get("hold") {
+                    next.insert("hold".into(), hold.clone());
+                }
             }
         }
         if !next["ended_reason"].is_null() || !next["expired_at"].is_null() {
@@ -2300,7 +2323,7 @@ impl Store {
                 let payer_observed = handle.payer_observed.take();
                 budget_release_added.set(handle.budget_release_added.get());
                 let appended = handle.flush()?;
-                let session_records = self.session_record_commit(touched);
+                let session_records = self.session_record_commit(tx, touched)?;
                 // Hold publication until the commit returns, in writer order. Readers
                 // see neither an uncommitted host move nor an older move published late.
                 let native = native.map(|next| {
@@ -2528,7 +2551,7 @@ impl Store {
                 budget_release_added.set(handle.budget_release_added.get());
                 let appended = handle.flush()? || lifetime;
                 flushed.set(Some(std::time::Instant::now()));
-                let session_records = self.session_record_commit(touched);
+                let session_records = self.session_record_commit(tx, touched)?;
                 let native = native.map(|next| {
                     (
                         self.native_sessions

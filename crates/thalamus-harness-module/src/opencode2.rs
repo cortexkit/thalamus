@@ -4538,10 +4538,13 @@ impl Host for Opencode2Host {
                 )
                 .map_err(|_| DeliverError::TransportUnavailable)?;
             let receipt = ledger
-                .transition(&id, ReceiptState::HandedToHost, crate::now())
+                .hand_to_host(&id, crate::now())
                 .map_err(|_| DeliverError::TransportUnavailable)?;
             (receipt, message)
         };
+        if receipt.state == ReceiptState::Accepted {
+            return Ok(receipt);
+        }
         // The stored message names its delivery: how it went in (the contract's entry
         // delivery mode) and which receipt it settles.
         let mode = match request.class {

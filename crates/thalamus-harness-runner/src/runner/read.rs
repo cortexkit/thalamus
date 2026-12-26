@@ -3921,6 +3921,30 @@ impl Runner {
             }
         }
         let mut value = serde_json::to_value(status).expect("run status is JSON");
+        if let Some(hold) = session
+            .hold
+            .as_ref()
+            .filter(|hold| hold.on && !run.terminal())
+        {
+            if let Some(since) = self.store.snapshot(session_ref, |tx| {
+                let send = tx.send::<SendRecord>(&run.send_id)?;
+                Ok(match send {
+                    Some(send)
+                        if super::hold::paused_in(tx, &run.run_id)?
+                            || super::hold::waiting_send(
+                                &send,
+                                Some(run),
+                                super::hold::handed_in(tx, &send)?,
+                            ) =>
+                    {
+                        Some(send.accepted_at)
+                    }
+                    _ => None,
+                })
+            })? {
+                value["awaits"] = hold.awaits(since);
+            }
+        }
         run.include_indeterminate_calls(&mut value);
         if run.terminal() {
             if let Some(finish) = &facts.final_finish {

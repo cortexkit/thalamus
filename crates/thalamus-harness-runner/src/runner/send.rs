@@ -751,7 +751,25 @@ impl Runner {
             })?;
         // Status reads the records currently stored; unlike observation, it does not
         // deliver queued work or update retention.
-        self.recorded_reply(&session_ref, &send.send_id)
+        let mut reply = self.recorded_reply(&session_ref, &send.send_id)?;
+        if let Some(hold) = session
+            .as_ref()
+            .and_then(|session| session.hold.as_ref())
+            .filter(|hold| hold.on)
+        {
+            let run = self.store.snapshot(&session_ref, |tx| {
+                tx.run_summary::<read::RunMeta>(&send.run_id)
+            })?;
+            if super::hold::waiting_send(&send, run.as_ref(), self.handed(&send))
+                || run.as_ref().is_some_and(|run| run.send_id == send.send_id)
+                    && self
+                        .store
+                        .snapshot(&session_ref, |tx| super::hold::paused_in(tx, &send.run_id))?
+            {
+                reply["send_awaits"] = hold.awaits(send.accepted_at);
+            }
+        }
+        Ok(reply)
     }
 
     pub(super) fn submission_id(send: &SendRecord) -> String {
@@ -2513,6 +2531,7 @@ impl Runner {
             retention,
             retention_policy: retention_policy.map(super::retention::FrozenPolicy::starter),
             released: None,
+            hold: None,
             last_activity: now,
             parked: false,
             parked_recovery: false,

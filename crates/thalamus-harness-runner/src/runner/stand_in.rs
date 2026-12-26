@@ -1158,9 +1158,10 @@ impl host::Host for StandInHost {
         let message = metadata.message_id.clone();
         let mut ledger = self.ledger.lock().unwrap();
         ledger.bind_host_metadata(&id, metadata).unwrap();
-        let handed = ledger
-            .transition(&id, ReceiptState::HandedToHost, now)
-            .unwrap();
+        let handed = ledger.hand_to_host(&id, now).unwrap();
+        if handed.state == ReceiptState::Accepted {
+            return Ok(handed);
+        }
         if queued
             || (request.class != DeliveryClass::Steer
                 && std::mem::take(&mut *self.inbox_next_start.lock().unwrap()))

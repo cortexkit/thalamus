@@ -12,6 +12,12 @@ pub struct HostWait {
     cause: String,
 }
 
+impl HostWait {
+    pub(super) fn ends_at(&self) -> u64 {
+        self.due_at_ms.saturating_add(WAIT_MS)
+    }
+}
+
 /// A session with a wait past its time. It is kept only in memory: after a restart the host is
 /// tried anew anyway.
 pub(super) struct Overdue {
@@ -188,7 +194,8 @@ impl Runner {
         lineage: Option<&str>,
         look: Look,
     ) -> Result<(), Error> {
-        if self.intake_running(reference) {
+        let held = self.held(reference);
+        if self.intake_running(reference) && !held {
             return Ok(());
         }
         // The model catalog's trust state can hold a session's starts too. Their waiting
@@ -198,7 +205,7 @@ impl Runner {
                 .store
                 .snapshot(reference, |tx| tx.session::<SessionRecord>())?
                 .is_some_and(|session| self.host_drain_phase(&session).is_some());
-        let cause = if draining { None } else { cause };
+        let cause = if draining || held { None } else { cause };
         let now = self.now();
         let (begins, overdue) = self.store.snapshot(reference, |tx| {
             let sends: Vec<SendRecord> = match lineage {
@@ -213,7 +220,7 @@ impl Runner {
             }) {
                 match &send.host_wait {
                     Some(wait) => {
-                        overdue |= draining || now >= wait.due_at_ms.saturating_add(WAIT_MS);
+                        overdue |= draining || now >= wait.ends_at();
                     }
                     None => begins |= cause.is_some(),
                 }
@@ -242,7 +249,9 @@ impl Runner {
                 Ok(())
             });
         }
-        let ends = overdue && self.overdue_ends(reference, look, now);
+        // The last host retry cannot run during a hold, but the send's recorded deadline
+        // still retires it. The write below requires the same evidence of non-delivery.
+        let ends = overdue && (held || self.overdue_ends(reference, look, now));
         if !begins && !ends {
             return Ok(());
         }
@@ -297,6 +306,7 @@ impl Runner {
             let mut sends: Vec<SendRecord> = tx.live_sends_on(&session.lineage)?;
             let mut runs: Vec<RunRecord> = tx.live_runs_on(&session.lineage)?;
             let busy = paused || runs.iter().any(|run| run.state == "active");
+            let held = session.hold.as_ref().is_some_and(|hold| hold.on);
             let first_start = sends
                 .iter()
                 .find(|send| {
@@ -354,7 +364,23 @@ impl Runner {
                                 == Some(cortexkit_role_llm_runner::delivery_order::Mode::IdleStart)
                     });
                 let first = first_start.as_ref().is_none_or(|id| id == &send.send_id);
-                if !joining && (busy || !first || (!own_pending && !ordered_due)) {
+                let held_due = held
+                    && refused.is_none()
+                    && overdue_ends
+                    && send
+                        .host_wait
+                        .as_ref()
+                        .is_some_and(|wait| now >= wait.ends_at());
+                if held_due
+                    && send
+                        .ordered
+                        .as_ref()
+                        .and_then(|order| order.expires_at_ms)
+                        .is_some_and(|at| now >= at)
+                {
+                    continue;
+                }
+                if !held_due && !joining && (busy || !first || (!own_pending && !ordered_due)) {
                     continue;
                 }
                 // The turn a send joins is stopped by its own next model request.
@@ -376,7 +402,7 @@ impl Runner {
                         tx.put_send(&send.send_id, send)?;
                     }
                     let wait = send.host_wait.as_ref().expect("the host wait was recorded");
-                    if !overdue_ends || now < wait.due_at_ms.saturating_add(WAIT_MS) {
+                    if !overdue_ends || now < wait.ends_at() {
                         continue;
                     }
                     // The harness can have been switched off after the wait began.

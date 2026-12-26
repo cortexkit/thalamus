@@ -647,6 +647,11 @@ pub trait GatewaySessions: Send + Sync {
         Ok(false)
     }
 
+    /// A hold defers warms but keeps their saved request until the cache expires.
+    fn warm_held(&self, _session_ref: &str) -> bool {
+        false
+    }
+
     /// The session's run in progress: it hasn't ended, so between its model
     /// requests it waits on a tool call (or on an account for its next request). A run
     /// asking `keep_warm: "tool_waits"` is warmed only then.
