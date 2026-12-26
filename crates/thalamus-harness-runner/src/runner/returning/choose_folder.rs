@@ -58,7 +58,8 @@ impl Runner {
         let folder = self.valid_return_folder(&session, path).await?;
 
         let _gate = self.send_gate(reference).await;
-        let recorded = self.store.write(reference, |tx| {
+        // The gate refuses writes to a chat that waits, and this chat waits for this one.
+        let recorded = self.store.write_past_gate(reference, |tx| {
             if self.moves(reference).is_some() || self.is_arriving(reference) {
                 return Ok(false);
             }

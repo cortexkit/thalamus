@@ -355,13 +355,14 @@ impl Elsewhere {
     }
 }
 
-/// A quick session belongs to no agent. Its scope names the project, whose one folder here it
-/// takes. Without a project it waits, whatever folders others have.
+/// A quick session belongs to no agent. Its scope names the project, and it takes that
+/// project's folder here, the first in order when none is like the one it had. Without a
+/// project it waits, whatever folders others have.
 #[tokio::test]
-async fn a_quick_session_takes_the_one_folder_of_the_project_that_its_scope_names() {
+async fn a_quick_session_takes_a_folder_of_the_project_that_its_scope_names() {
     for (project, folders, comes) in [
         (Some("the-project"), &["project-a"][..], true),
-        (Some("the-project"), &["project-a", "project-b"], false),
+        (Some("the-project"), &["project-a", "project-b"], true),
         (Some("one-without-a-folder"), &["project-a"], false),
         (None, &["project-a"], false),
     ] {
