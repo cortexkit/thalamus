@@ -205,8 +205,8 @@ impl Drop for Files {
 }
 
 fn listed(set: Value) -> Value {
-    json!({"pi": {"default": "1.11.0", "sign_ins": [set],
-        "versions": [{"version": "1.11.0", "label": "verified"}]}})
+    json!({"pi": {"default": "1.12.0", "sign_ins": [set],
+        "versions": [{"version": "1.12.0", "label": "verified"}]}})
 }
 
 /// A computer whose `PATH` has npm's folder and Node, and whose npm registry is this process.
@@ -255,7 +255,7 @@ async fn computer(sign_ins: &Path, prefix: &Path, node: &Path) -> Computer {
             .persons_pi()
             .await
             .unwrap_or_else(|why| panic!("{}", why.reason()));
-        assert_eq!(found.version, "1.11.0");
+        assert_eq!(found.version, "1.12.0");
         println!("found {}", found.entry.display());
     }
     let (data, reader) = in_npms_folder;
@@ -405,7 +405,7 @@ async fn scenario(source: PathBuf) {
                 .unwrap()
                 .to_str()
                 .unwrap()
-                .starts_with("own-1.11.0-")
+                .starts_with("own-1.12.0-")
         })
         .expect("the copy");
     let package = Path::new(crate::pi_program::find::PACKAGE);
@@ -440,7 +440,7 @@ async fn scenario(source: PathBuf) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs npm's Pi 1.11.0 in THALAMUS_TEST_PERSONS_PI, a set of its sign-ins in THALAMUS_TEST_PI_SIGN_INS, Node, python3 and the holder image"]
+#[ignore = "needs npm's Pi 1.12.0 in THALAMUS_TEST_PERSONS_PI, a set of its sign-ins in THALAMUS_TEST_PI_SIGN_INS, Node, python3 and the holder image"]
 async fn real_pi_that_a_person_installed_runs_without_a_deployment_file() {
     if let Some(source) = isolated(
         "runner::import::tests_real::persons_pi::real_pi_that_a_person_installed_runs_without_a_deployment_file",
