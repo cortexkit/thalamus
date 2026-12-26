@@ -1,7 +1,9 @@
 //! What the backup and the moves need to know about an Antigravity chat, for the runner's
 //! journal source ([`crate::agent_streams::journal`]), which knows only SQLite.
 //!
-//! The rows of the chat's database travel as the agent wrote them. Besides them go what a
+//! The rows of the chat's database travel as the agent wrote them, but for its newest model
+//! request: what the agent itself takes out of that row at the next request is left out
+//! ([`ONLY_IN_THE_NEWEST`]). Besides them go what a
 //! rebuilt chat can't be read or continued without: the layout of the agent that wrote the
 //! steps, the plan text the conversation started with (the agent keeps sending it, and the
 //! gateway replaces exactly that text, [`super::gateway::system`]), and the pictures that
@@ -31,7 +33,7 @@ const STEP_FOLDERS: &str = ".system_generated/steps";
 
 /// The table with one row for each model request.
 const REQUESTS: &str = "gen_metadata";
-const REQUEST: &str = ".exa.cortex_pb.CortexStepGeneratorMetadata";
+pub(super) const REQUEST: &str = ".exa.cortex_pb.CortexStepGeneratorMetadata";
 /// What only the newest row of [`REQUESTS`] holds: the request itself, whose messages are all
 /// in the steps, too. The agent takes these members out when it writes the next row, and it
 /// goes on from a chat without them. In a chat of a million tokens they are 5 MB.
@@ -187,7 +189,8 @@ impl JournalRules for Rules {
         Ok(Stand::Finished)
     }
 
-    /// A release whose names for a request this build doesn't know has its rows sent whole.
+    /// A member that the chat's release describes by another name stays in the row, while the
+    /// others are taken out. A row in which none is found is sent whole.
     fn shorten(&self, table: &str, row: &Row) -> Option<Row> {
         let data = match row.get("data") {
             Some(Column::Blob(data)) if table == REQUESTS => data,

@@ -39,6 +39,66 @@ fn parts(source: &Source) -> (PathBuf, Uuid) {
     )
 }
 
+/// Two rows of the agent that differ only in the order of a map's entries are the same. The
+/// order of any other repeated member has a meaning, and bytes that aren't described as a
+/// message can be anything.
+#[test]
+fn antigravity_only_the_order_of_a_maps_entries_is_ignored() {
+    let entry = json!({"key":{"number":1}, "value":{"number":2, "message":".a.Row"}});
+    let decoder: Decoder = serde_json::from_value(json!({
+        ".a.Row": {
+            "tool_names": {"number":1, "message":".a.Row.ToolNamesEntry"},
+            "numbers": {"number":2},
+            "opaque": {"number":3},
+            "pairs": {"number":4, "message":".a.Pair"},
+            "undescribed": {"number":5, "message":".a.Unknown"},
+        },
+        ".a.Row.ToolNamesEntry": entry.clone(),
+        // It looks like the entry of a map, but isn't one of the member that holds it.
+        ".a.Pair": entry,
+    }))
+    .unwrap();
+    let field = |number: u32, value: &[u8]| {
+        let mut out = Vec::new();
+        crate::antigravity::steps::key(&mut out, number, 2);
+        crate::antigravity::steps::varint(&mut out, value.len() as u64);
+        out.extend_from_slice(value);
+        out
+    };
+    let pair = |key: &[u8], value: &[u8]| [field(1, key), field(2, value)].concat();
+    let same = |a: &[u8], b: &[u8]| {
+        let ordered = |row| decoder.with_ordered_maps(".a.Row", row).unwrap();
+        ordered(a) == ordered(b)
+    };
+    let twice = |a: &[u8], b: &[u8]| ([a, b].concat(), [b, a].concat());
+
+    let numbers = twice(&[0x10, 0x01], &[0x10, 0x02]);
+    let (one, two) = (
+        field(1, &pair(b"a", &numbers.0)),
+        field(1, &pair(b"b", b"")),
+    );
+    let maps = twice(&one, &two);
+    assert!(same(&maps.0, &maps.1));
+    // Also in a map's value, and with other members between the entries.
+    let inner = |map: &[u8]| field(1, &pair(b"c", map));
+    assert!(same(&inner(&maps.0), &inner(&maps.1)));
+    let between = |a: &[u8], b: &[u8]| [a, &[0x10, 0x01], b].concat();
+    assert!(same(&between(&one, &two), &between(&two, &one)));
+
+    assert!(!same(&numbers.0, &numbers.1), "a repeated number");
+    let changed = field(1, &pair(b"a", &numbers.1));
+    assert!(!same(&one, &changed), "a repeated number in a map's value");
+    for bytes in [&numbers, &maps] {
+        assert!(!same(&field(3, &bytes.0), &field(3, &bytes.1)), "opaque");
+        assert!(
+            !same(&field(5, &bytes.0), &field(5, &bytes.1)),
+            "a message that isn't described"
+        );
+    }
+    let pairs = twice(&field(4, &pair(b"a", b"")), &field(4, &pair(b"b", b"")));
+    assert!(!same(&pairs.0, &pairs.1), "repeated messages");
+}
+
 /// The stream gets the text the chat started with. Once that is gone it stops by name: the
 /// text of the plan in effect in its place would restore a chat that sends its old text.
 #[test]

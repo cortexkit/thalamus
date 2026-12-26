@@ -154,7 +154,9 @@ in the transaction that takes in the arriving ones. From the first `import` unti
 activated or aborted, the chat isn't brought back from the backup.
 
 What travels of an Antigravity chat, in its backup and in a move, are the rows of the
-agent's own database, the pictures the agent stored beside it for a tool's result, the
+agent's own database (its newest model request without the members that the agent takes out
+itself at the next one, as far as the agent's program describes them by the known names), the
+pictures the agent stored beside it for a tool's result, the
 plan text the chat started with, and the description of the steps that the agent's program
 carries, so the chat can be read without that program. The rest of the agent's folder stays
 behind: its copies of long outputs, its logs and its sign-in. A line in an old message that
