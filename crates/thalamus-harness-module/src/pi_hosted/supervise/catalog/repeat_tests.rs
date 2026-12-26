@@ -447,6 +447,7 @@ async fn a_persons_pi_can_be_removed_while_its_list_holds() {
         harness_ops::tests::Rig as Person, harness_programs::Programs,
     };
 
+    crate::holder_launch::image().expect("holder image");
     let npm = Registry::start().await;
     let person = Person::searching(
         json!({"pi": {"default": "1.11.0", "sign_ins": [npm.pi_sign_ins("1", "*")],
