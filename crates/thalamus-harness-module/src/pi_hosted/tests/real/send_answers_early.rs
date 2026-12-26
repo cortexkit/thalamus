@@ -2,6 +2,91 @@ use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_hold_wins_a_delayed_handover_then_wakes_one_turn() {
+    use crate::runner::host::{AdmissionPause, ADMISSION_PAUSES};
+    use std::sync::Arc;
+
+    let rig = rig().await;
+    let hosted = rig.start().await;
+    let runner = open_tests::runner(&rig.f);
+    let core = rig.core();
+    rig.adopt(&runner, false).await;
+    let reference = core.session_ref().unwrap();
+    let ready_by = Instant::now() + Duration::from_secs(10);
+    while runner.intake_running(&reference) || runner.has_live_run(&reference) {
+        assert!(
+            Instant::now() < ready_by,
+            "the adopted session never became idle"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    runner.set_session_holds(true);
+    let session = runner.session(&reference).unwrap().unwrap();
+    let id = json!(["prefrontal-core", "hold-race"]).to_string();
+    let delivery_id = format!(
+        "{}{}:{}:{}:start",
+        crate::runner::DELIVERY_PREFIX,
+        reference,
+        session.lineage_no,
+        crate::runner::send::short(&id)
+    );
+    let pause = Arc::new(AdmissionPause::default());
+    ADMISSION_PAUSES
+        .lock()
+        .unwrap()
+        .insert(delivery_id, pause.clone());
+    let marker = "HOLD_RACE_PI";
+    let send = open_tests::call_as(
+        &runner,
+        &core,
+        "session.send",
+        json!({
+            "send_id":"hold-race","prompt":marker,"delivery":"steer",
+            "model":{"provider":"probe","model":"probe"}
+        }),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), pause.reached.notified())
+        .await
+        .unwrap();
+    let hold = open_tests::call_as(&runner, &core, "session.hold", json!({"on":true,"rev":1}))
+        .await
+        .unwrap();
+    assert_eq!(hold["waiting"], 1);
+    pause.go.notify_one();
+    runner.handover_finished_for_test(&reference).await;
+    let count = || {
+        open_tests::captures(rig.mock.1)
+            .iter()
+            .filter(|request| request["body"].to_string().contains(marker))
+            .count()
+    };
+    assert_eq!(count(), 0);
+    assert!(!std::fs::read_to_string(&rig.session_file)
+        .unwrap()
+        .contains(marker));
+    let status = open_tests::call_as(
+        &runner,
+        &core,
+        "session.send_status",
+        json!({"send_id":"hold-race"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status["send_awaits"]["reason"], "session_hold", "{status}");
+    open_tests::call_as(&runner, &core, "session.hold", json!({"on":false,"rev":2}))
+        .await
+        .unwrap();
+    let status = open_tests::run_end(&runner, &core, &send["run_id"]).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(count(), 1);
+    stored(&rig.session_file, marker, &rig.stderr).await;
+    hosted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
 async fn real_hosted_pi_first_send_answers_pending_then_runs_the_turn() {
     first_send("steer").await;
     first_send("queue").await;

@@ -105,6 +105,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module antigravity::host::tests_real::steers::real_antigravity_steers_during_the_last_answer_start_the_next_run",
     "thalamus-harness-module antigravity::host::tests_real::steers::real_antigravity_stop_between_cancel_and_prompt_ends_the_run",
     "thalamus-harness-module antigravity::host::tests_real::steers::real_antigravity_a_left_steer_no_agent_takes_reads_not_delivered",
+    "thalamus-harness-module antigravity::host::tests_real::turn_receipt::real_antigravity_hold_wins_a_delayed_handover_then_wakes_one_turn",
     "thalamus-harness-module antigravity::host::tests_real::steers::real_antigravity_restart_between_cancel_and_prompt_sends_no_steer_twice",
     "thalamus-harness-module antigravity::host::tests_real::steers::real_antigravity_steer_under_a_view_with_emptied_steps",
     "thalamus-harness-module antigravity::host::tests_real::slash_words::real_antigravity_takes_words_after_a_slash_as_a_message",
@@ -471,6 +472,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_runs_restarts_and_stops",
     "thalamus-harness-module pi_hosted::tests::real::seal::real_hosted_pi_seals_project_resources_and_uses_no_default_system_text",
     "thalamus-harness-module pi_hosted::tests::real::send_answers_early::real_hosted_pi_first_send_answers_pending_then_runs_the_turn",
+    "thalamus-harness-module pi_hosted::tests::real::send_answers_early::real_hosted_pi_hold_wins_a_delayed_handover_then_wakes_one_turn",
     "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_retract_withdraws_only_the_pending_submission",
     "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_user_command_replies_are_private_to_the_owner_relay",
     "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_stream_resumes_strictly_after_a_read_head",
@@ -660,6 +662,7 @@ LOCAL_HOST_BINARY = {
     # The creating send must pass its plan's hook before the real host asks the model.
     "thalamus-harness-module runner::tests_opencode2_real::first_send_hooks::real_opencode2_first_send_runs_pre_user_before_the_provider_request",
     "thalamus-harness-module runner::tests_opencode2_real::send_answers_early::real_opencode2_first_send_answers_pending_then_runs_the_turn",
+    "thalamus-harness-module runner::tests_opencode2_real::send_answers_early::real_opencode2_hold_wins_a_delayed_handover_then_wakes_one_turn",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_sessions_each_get_their_own_plan_tools",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_stores_argument_errors_with_the_plan_tool_name",
     # session.plan_view on real OpenCode 2: the view against what the model was sent, a
@@ -1184,6 +1187,7 @@ LOCAL_HOST_BINARY = {
     # session file holds. No real account or quota.
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_runs_a_plan_tool_and_serves_what_the_model_was_sent",
     "thalamus-harness-module runner::tests_claude_code_real::send_answers_early::real_claude_code_first_send_answers_pending_before_cold_start_then_runs_the_turn",
+    "thalamus-harness-module runner::tests_claude_code_real::send_answers_early::real_claude_code_hold_wins_a_delayed_handover_then_wakes_one_turn",
     "thalamus-harness-module runner::tests_claude_code_real::spend_limit::real_claude_code_spend_limit_pauses_then_resumes_or_cancels",
     "thalamus-harness-module runner::tests_claude_code_real::plan_pause::real_claude_code_plan_pause_resumes_the_request_after_a_tool",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_plan_view_is_what_the_model_was_sent",
