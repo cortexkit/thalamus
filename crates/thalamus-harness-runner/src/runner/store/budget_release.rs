@@ -18,6 +18,11 @@ impl Tx<'_> {
         let Some(hold) = run.get("budget_hold").filter(|hold| !hold.is_null()) else {
             return Ok(());
         };
+        // Routing refused because this hold was placed for another sign-in or cost. Whoever it
+        // was placed for may be using it.
+        if run["error"]["cause"] == crate::routing::SPENDING_PLACEMENT_CHANGED {
+            return Ok(());
+        }
         if run["lineage"]
             .as_str()
             .map(|lineage| self.last_step_stopped_after_reply(lineage, run_id))

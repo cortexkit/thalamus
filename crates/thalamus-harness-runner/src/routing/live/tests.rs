@@ -162,6 +162,7 @@ fn live(connections: Vec<Result<Arc<dyn Connection>, Failure>>) -> (Arc<Live>, A
         Arc::new(Live {
             module_id: crate::MODULE_ID,
             attested: true,
+            names_final_refusals: false,
             connector: Box::new(Connector {
                 calls: calls.clone(),
                 connections: Mutex::new(connections.into()),
@@ -1284,4 +1285,29 @@ fn a_router_that_restarts_or_has_stopped_is_away_and_not_absent() {
         offering(&two, true, router),
         Err(Failure::Refusal(_))
     ));
+}
+
+/// Routing sends a paused run its final refusal only on a route that names this. It's named only
+/// once the readers of such an ending are ready for it.
+#[tokio::test]
+async fn a_route_names_final_refusals_only_when_that_is_switched_on() {
+    for on in [false, true] {
+        let fake = Fake::new("router");
+        let (mut live, _) = live(vec![Ok(fake.clone())]);
+        Arc::get_mut(&mut live).unwrap().names_final_refusals = on;
+        assert_eq!(live.discover().await.as_deref(), Ok("router"));
+        let refused = Reply::Fail(refused("account_hold"));
+        fake.replies.lock().unwrap().push_back(refused);
+        let _ = live.call("router", "route.account_for", json!({})).await;
+        let options = fake.requests.lock().unwrap()[0].options.clone();
+        let mut expected = CallOptions::default();
+        if on {
+            expected = expected
+                .with_consumer_capability("account-final-on-resume/v1")
+                .unwrap();
+        }
+        assert_eq!(options.reverse_requests, expected.reverse_requests);
+    }
+    // The word goes to routing with the version that brings the readers.
+    const { assert!(!NAMES_FINAL_REFUSALS) };
 }

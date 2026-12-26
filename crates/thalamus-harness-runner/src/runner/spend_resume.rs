@@ -315,6 +315,13 @@ impl Runner {
                 }
                 Ok(())
             })?,
+            Answer::Ended(error) => self.store.write(session, |tx| {
+                if let Some(mut run) = current(tx)? {
+                    run.error = Some(json!(error));
+                    super::restart::end(tx, &mut run, now, "error", None)?;
+                }
+                Ok(())
+            })?,
             Answer::Verdict(question, ordinal, placed) => self.store.write(session, |tx| {
                 if let Some(mut run) = current(tx)? {
                     if let Some(hold) = &placed {
@@ -510,6 +517,7 @@ fn allow(run: &mut RunRecord, now: u64, kind: Grant) -> rusqlite::Result<()> {
 enum Answer {
     None,
     Denied(SpendPause),
+    Ended(Box<cortexkit_role_llm_runner::run::RunError>),
     /// The allowed question, its step, and the hold that the owner placed for it, when the run
     /// had none.
     Verdict(Question, u64, Option<PlacedHold>),
@@ -590,6 +598,7 @@ async fn ask(
                 .await
             {
                 Some(Reasked::Chosen(choice)) => Answer::Routing(choice),
+                Some(Reasked::Ended(error)) => Answer::Ended(error),
                 Some(Reasked::Denied(spend_limit)) => {
                     let mut pause = pause.clone();
                     pause.denial.spend_limit = spend_limit;

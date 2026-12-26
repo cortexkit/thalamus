@@ -1203,6 +1203,8 @@ pub(crate) enum AccountEvent {
         /// The usage limit routing's refusal named (`detail.limit_window`), copied onto
         /// the run error as it came.
         limit_window: Option<String>,
+        /// Why, where an app has something of its own to say: [`placement_changed`].
+        cause: Option<&'static str>,
         /// The module kept the request from being sent. When it didn't (a host plugin
         /// that, given no account, sends on one of its own), whatever ends the run
         /// afterwards is not this refusal's doing.
@@ -1248,6 +1250,18 @@ pub(crate) fn run_error_code(code: &str) -> &'static str {
         | "internal_error" => codes::ACCOUNT_SELECTION_REFUSED,
         _ => codes::ACCOUNT_SELECTION_FINAL,
     }
+}
+
+/// Routing's word that the spending check made earlier for this request was for another sign-in
+/// or a higher cost, so it can't stand for the request that goes out now. The run error's
+/// `cause` has the same word.
+pub(crate) const SPENDING_PLACEMENT_CHANGED: &str = "spending_placement_changed";
+
+/// The cause to keep from a refusal of routing that says so. The earlier check's hold and card may
+/// be in use, so nobody gives them back because of it.
+pub(crate) fn placement_changed(code: &str, reason: Option<&str>) -> Option<&'static str> {
+    (code == "account_unservable" && reason == Some(SPENDING_PLACEMENT_CHANGED))
+        .then_some(SPENDING_PLACEMENT_CHANGED)
 }
 
 /// The run-error `provider_code` of a run that ended because the only account routing
@@ -1363,6 +1377,12 @@ impl AccountEvent {
         error.limit_window = limit_window;
         if let Some(code) = routing_code {
             error = error.with_routing_code(code);
+        }
+        if let Self::Refused { cause, .. } = self {
+            error.cause = cause.map(str::to_owned);
+            if *cause == Some(SPENDING_PLACEMENT_CHANGED) {
+                error.message = "the spending limit was checked for another sign-in or a lower cost than this request has now; start the work again to check it anew".into();
+            }
         }
         error
     }
@@ -1941,6 +1961,7 @@ impl Relay {
                             provider_code
                                 == cortexkit_role_llm_runner::errors::provider_codes::ACCOUNT_LIMIT_EXHAUSTED
                         }),
+                        cause: placement_changed(code, selection.refusal_reason.as_deref()),
                         withheld,
                     })
                 }

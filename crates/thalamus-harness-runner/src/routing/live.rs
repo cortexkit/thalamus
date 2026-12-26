@@ -6,6 +6,14 @@ use subc_client_rs::{
 };
 use subc_protocol::{BindIdentity, RouteTarget};
 
+/// Tells routing that a run which comes back from a pause ends on a refusal that no later answer
+/// can change. Routing sends such a refusal only on a route that names it.
+const ENDS_ON_FINAL_REFUSAL: &str = "account-final-on-resume/v1";
+/// Off until those who read how a turn ended treat `spending_placement_changed` right: Agent
+/// Coordination and Magic Context must not ask again by themselves, and Chat Views and the apps
+/// need the words for it.
+const NAMES_FINAL_REFUSALS: bool = false;
+
 #[derive(Debug)]
 enum Failure {
     Transport,
@@ -211,6 +219,8 @@ pub(super) struct Live {
     /// harness name on the bind.
     module_id: &'static str,
     attested: bool,
+    /// Whether routes name [`ENDS_ON_FINAL_REFUSAL`].
+    names_final_refusals: bool,
     connector: Box<dyn Connect>,
     cached: Arc<Mutex<Cached>>,
     connecting: tokio::sync::Mutex<()>,
@@ -244,6 +254,7 @@ impl Live {
         Self {
             module_id,
             attested: nonce.is_some() || subc_os::registration_channel::supervised(),
+            names_final_refusals: NAMES_FINAL_REFUSALS,
             scopes: upgrade.scopes.clone(),
             connector: Box::new(DaemonConnector(connection, upgrade)),
             cached: Arc::new(Mutex::new(Cached::default())),
@@ -482,6 +493,16 @@ impl Live {
         method: &str,
         params: Value,
     ) -> Result<Vec<u8>, Failure> {
+        let mut options = CallOptions {
+            scope: scope.map(SessionScope::selector),
+            timeout: TIMEOUT,
+            ..CallOptions::default()
+        };
+        if self.names_final_refusals {
+            options = options
+                .with_consumer_capability(ENDS_ON_FINAL_REFUSAL)
+                .expect("a static capability");
+        }
         connection
             .call(
                 RouteTarget::ManagementSurface {
@@ -491,11 +512,7 @@ impl Live {
                 json!({"method":method,"params":params})
                     .to_string()
                     .into_bytes(),
-                CallOptions {
-                    scope: scope.map(SessionScope::selector),
-                    timeout: TIMEOUT,
-                    ..CallOptions::default()
-                },
+                options,
             )
             .await
     }

@@ -183,3 +183,110 @@ async fn spend_reask_losing_choices_only_finish_and_release_unheld_resources() {
     let release = f.runner.store.next_budget_release().unwrap().unwrap();
     assert_eq!(release.hold_id, "losing-hold");
 }
+
+/// Routing's word that an earlier spending check was for another sign-in or cost, as it answers an
+/// admission and as it answers the question for another account.
+fn placement_changed(continues: bool) -> Result<Value, Value> {
+    let detail = json!({"reason": "spending_placement_changed"});
+    if continues {
+        return Ok(
+            json!({"kind": "refuse", "routing_code": "account_unservable",
+            "detail": detail}),
+        );
+    }
+    Err(json!({"code": "account_unservable", "detail": detail,
+        "message": "The spending check was for a different key or cost. Start a new request to check the current cost."}))
+}
+
+/// A turn that comes back from a pause at a spending limit ends when routing says that the earlier
+/// check no longer fits. The turn doesn't ask again, gets no account, and leaves the hold with
+/// whoever it was placed for.
+#[tokio::test]
+async fn a_paused_turn_ends_when_its_spending_check_no_longer_fits() {
+    for continues in [false, true] {
+        let f = stand_in::fixture();
+        let owner = stand_in::owner();
+        let session = owner.session_ref().unwrap();
+        let fake = Fake::new();
+        let relay = Relay::open(fake.clone(), f.store.clone(), None).unwrap();
+        f.runner.set_routing(relay.clone());
+        let send = json!({"send_id": "first", "prompt": "hello",
+            "model": {"provider": "anthropic", "model": "opus"}});
+        f.call(&owner, "session.send", send).await.unwrap();
+        f.handover_finished(&session).await;
+        f.observe(&session).await;
+        *fake.answer.lock().unwrap() = Err(json!({"code": "spend_limit_reached",
+            "detail": {"limit": {"scope": "overall", "period": "month", "limit_nanos": 80_000,
+                "spent_nanos": 80_000, "resets_at_ms": 2_000_000}}}));
+        let question = json!({"op": "account_for", "provider": "anthropic", "model": "opus",
+            "request_id": "first-denied", "step": "main", "refusals": true});
+        f.runner.route_account_reply(&session, &question).await;
+        let run = f.runner.admitted_run(&session).unwrap().unwrap();
+        f.runner
+            .store
+            .write(&session, |tx| {
+                let mut run = tx.run::<RunRecord>(&run.run_id)?.unwrap();
+                run.budget_hold = Some(PlacedHold {
+                    hold_id: "earlier-hold".into(),
+                    expires_at_ms: 9_000_000,
+                    admission_id: "earlier-admission".into(),
+                });
+                tx.put_run_state(&run.run_id, &run)
+            })
+            .unwrap();
+        let run = f.runner.admitted_run(&session).unwrap().unwrap();
+        let restart = run.restart.as_ref().unwrap();
+        let id = &restart.reask.as_ref().unwrap().id;
+        let mut pause = restart.spend_pause().unwrap().owned();
+        let SpendPause::Routing(asked) = &mut pause else {
+            panic!("expected a routing pause")
+        };
+        if continues {
+            asked.denial.question["mode"] = json!("continue");
+        }
+        *fake.answer.lock().unwrap() = placement_changed(continues);
+        let selection = continues.then_some("selection");
+        let answer = ask(&relay, &session, &run, &pause, selection, &f.runner.clock).await;
+        f.runner
+            .apply_spend_reask(&relay, &session, &run, id, answer)
+            .unwrap();
+
+        let status = f.call(&owner, "run.status", json!({"run_id": run.run_id}));
+        let status = status.await.unwrap();
+        assert_eq!(status["state"], "error", "{status}");
+        assert_eq!(status["error"]["cause"], "spending_placement_changed");
+        assert_eq!(status["error"]["provider_code"], "account_selection_final");
+        assert_eq!(status["error"]["routing_code"], "account_unservable");
+        let head = f.call(&owner, "session.head", json!({})).await.unwrap();
+        let ended = &head["last_run_error"];
+        assert_eq!(ended["cause"], "spending_placement_changed", "{head}");
+        assert!(f.runner.admitted_run(&session).unwrap().is_none());
+        assert!(f.runner.store.next_budget_release().unwrap().is_none());
+    }
+}
+
+/// The same word on a turn's first question for an account: the turn ends with the cause.
+#[tokio::test]
+async fn a_first_question_names_why_its_spending_check_no_longer_fits() {
+    let f = stand_in::fixture();
+    let owner = stand_in::owner();
+    let session = owner.session_ref().unwrap();
+    let fake = Fake::new();
+    let relay = Relay::open(fake.clone(), f.store.clone(), None).unwrap();
+    f.runner.set_routing(relay.clone());
+    let send = json!({"send_id": "first", "prompt": "hello",
+        "model": {"provider": "anthropic", "model": "opus"}});
+    f.call(&owner, "session.send", send).await.unwrap();
+    f.handover_finished(&session).await;
+    f.observe(&session).await;
+    *fake.answer.lock().unwrap() = placement_changed(false);
+    let question = json!({"op": "account_for", "provider": "anthropic", "model": "opus",
+        "request_id": "first", "step": "main", "refusals": true});
+    let reply = f.runner.route_account_reply(&session, &question).await;
+    assert_eq!(reply["refused"]["code"], "account_selection_final");
+    assert_eq!(reply["refused"]["reason"], "spending_placement_changed");
+    let run = f.runner.admitted_run(&session).unwrap().unwrap();
+    let event = relay.account_wait(&session, &run.run_id).unwrap();
+    let error = event.run_error();
+    assert_eq!(error.cause.as_deref(), Some("spending_placement_changed"));
+}
