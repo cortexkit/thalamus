@@ -1764,6 +1764,9 @@ mod step_facts_tests {
                 "{profile}"
             );
             assert_eq!(filled.run_facts.step_timing, None, "{profile}");
+            let ended = filled.run_facts.finished_at();
+            assert!(ended.is_some(), "{profile}");
+            assert_eq!(ended, read.finished_at, "{profile}");
             assert_eq!(
                 filled.run_facts.errored, read.run_facts.errored,
                 "{profile}"
@@ -1793,6 +1796,7 @@ mod step_facts_tests {
             ..reported()
         };
         fill_step_facts(&mut entry.run_facts, &facts);
+        assert_eq!(entry.run_facts.finished_at(), Some(20));
         assert_eq!(
             summary(&entry.run_facts),
             (

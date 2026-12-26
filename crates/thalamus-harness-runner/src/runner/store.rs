@@ -635,8 +635,9 @@ struct HintedSession {
     surface: std::cell::OnceCell<(String, String)>,
 }
 
-/// Run, provider, model and whether the finished step completed successfully.
-type FinishedSteps = std::collections::BTreeSet<(String, String, String, bool)>;
+/// By run, provider, model and whether the step completed successfully: when the newest such
+/// step ended, by its host's time.
+type FinishedSteps = std::collections::BTreeMap<(String, String, String, bool), Option<u64>>;
 
 /// What [`Tx::retire_unhanded`] found for a delivery.
 pub enum Retired {
@@ -2935,10 +2936,10 @@ impl Store {
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
         {
-            for (run, provider, model, completed) in steps {
+            for ((run, provider, model, completed), ended) in steps {
                 relay.step_finished(session, &run, &provider, &model);
                 if completed {
-                    relay.answered(session, &run);
+                    relay.answered(session, &run, ended);
                 }
             }
             for (run, end) in finished {

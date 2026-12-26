@@ -1434,7 +1434,15 @@ pub struct Relay {
     /// admissions are released. Kept in memory only: nothing of it is written to the
     /// store, and its lock is never held while the relay writes an observation to the
     /// outbox.
-    account_events: Mutex<BTreeMap<(String, String), AccountEvent>>,
+    account_events: Mutex<AccountEvents>,
+}
+
+type AccountEvents = BTreeMap<(String, String), Noted>;
+
+/// A run's newest account event, and when it happened.
+struct Noted {
+    event: AccountEvent,
+    at_ms: u64,
 }
 
 impl Relay {
@@ -1953,7 +1961,10 @@ impl Relay {
             .unwrap_or_else(|p| p.into_inner())
             .get(&(session.to_owned(), run.to_owned()))
         {
-            Some(AccountEvent::Selection(wait)) => Some(*wait),
+            Some(Noted {
+                event: AccountEvent::Selection(wait),
+                ..
+            }) => Some(*wait),
             _ => None,
         };
         let (since_ms, delay_ms) = match previous {
@@ -1971,16 +1982,21 @@ impl Relay {
     }
 
     /// A finished model step clears stale account errors, but not a wait the request after
-    /// it is held on (capacity, or routing's silence). The host can ask for its next
-    /// request's account before the runner finishes storing the previous step. That step
-    /// cannot show that the held request resumed.
-    pub(crate) fn answered(&self, session: &str, run: &str) {
+    /// it is held on (capacity, or routing's silence), and nothing that happened after the
+    /// step finished. The host can send its next request, and be refused, before the runner
+    /// finishes storing the previous step: that step says nothing about the refusal.
+    /// `finished_at` is the host's time of the step's end, when it names one.
+    pub(crate) fn answered(&self, session: &str, run: &str, finished_at: Option<u64>) {
         let mut events = self
             .account_events
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let key = (session.to_owned(), run.to_owned());
-        if events.get(&key).and_then(AccountEvent::pause).is_none() {
+        let Some(noted) = events.get(&key) else {
+            return;
+        };
+        let later = finished_at.is_some_and(|finished| finished <= noted.at_ms);
+        if noted.event.pause().is_none() && !later {
             events.remove(&key);
         }
     }
@@ -1995,7 +2011,7 @@ impl Relay {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(&(session.to_owned(), run.to_owned()))
-            .cloned()?;
+            .map(|noted| noted.event.clone())?;
         match &event {
             AccountEvent::Refused { withheld, .. } | AccountEvent::Unreachable { withheld } => {
                 withheld.then_some(event)
@@ -2018,16 +2034,18 @@ impl Relay {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(&(session.to_owned(), run.to_owned()))?
+            .event
             .capacity_pause()
     }
 
     #[cfg(any(test, feature = "test-seams"))]
     pub(crate) fn selection_wait(&self, session: &str, run: &str) -> Option<SelectionWait> {
-        match self
+        match &self
             .account_events
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(&(session.to_owned(), run.to_owned()))?
+            .event
         {
             AccountEvent::Selection(wait) => Some(*wait),
             _ => None,
@@ -2046,6 +2064,16 @@ impl Relay {
     }
 
     fn set_account_event(&self, session: &str, run: &str, event: Option<AccountEvent>) {
+        self.set_account_event_at(session, run, event, crate::now().0);
+    }
+
+    fn set_account_event_at(
+        &self,
+        session: &str,
+        run: &str,
+        event: Option<AccountEvent>,
+        at_ms: u64,
+    ) {
         let mut events = self
             .account_events
             .lock()
@@ -2053,10 +2081,10 @@ impl Relay {
         let key = (session.to_owned(), run.to_owned());
         let next = event.as_ref().and_then(AccountEvent::pause);
         let previous = match event {
-            Some(event) => events.insert(key, event),
+            Some(event) => events.insert(key, Noted { event, at_ms }),
             None => events.remove(&key),
         };
-        if next != previous.as_ref().and_then(AccountEvent::pause) {
+        if next != previous.and_then(|noted| noted.event.pause()) {
             self.publish_account_status(session, run, next);
         }
     }
@@ -2954,7 +2982,7 @@ impl Relay {
 
     fn clear_served_events(
         &self,
-        events: &mut BTreeMap<(String, String), AccountEvent>,
+        events: &mut AccountEvents,
         session: &str,
         run: Option<&str>,
         cleared: Option<&request_reports::Route>,
@@ -2962,7 +2990,7 @@ impl Relay {
         let mut admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
         // A report from an earlier request cannot resume an account wait. Only
         // a choice actually handed to the waiting caller proves that it can send.
-        events.retain(|key, event| {
+        events.retain(|key, Noted { event, .. }| {
             if let Some(route) = admissions
                 .get(key)
                 .and_then(|record| record.limit_event.as_ref())
@@ -3304,7 +3332,7 @@ impl Relay {
                     record.exhausted = Some((admission.id.clone(), exhausted));
                     record.limit_event = Some(route);
                 }
-                self.set_account_event(
+                self.set_account_event_at(
                     session,
                     &admission.run,
                     Some(AccountEvent::Limit {
@@ -3314,6 +3342,7 @@ impl Relay {
                             .and_then(|status| u16::try_from(status).ok()),
                         limit_window: Some(limit_window),
                     }),
+                    observed.unwrap_or(now),
                 );
                 tracing::info!(target: "routing", session_ref = session,
                     credential = %admission.account.credential_id, limit_window,

@@ -428,7 +428,7 @@ async fn routing_capacity_pause_survives_a_previous_admissions_served_report() {
             .provider_code,
         "account_selection_final"
     );
-    relay.answered("s", "r");
+    relay.answered("s", "r", None);
     assert!(relay.account_wait("s", "r").is_none());
 
     *fake.answer.lock().unwrap() = Ok(json!({"account":{"account_id":"a","credential_id":"c"}}));
@@ -449,7 +449,7 @@ async fn routing_capacity_pause_survives_a_previous_admissions_served_report() {
     relay.note_selection("s", "r", &refused, true, true);
     let pause = relay.capacity_pause("s", "r").expect("a capacity pause");
     // The previous request's completed step can arrive after the next request's refusal.
-    relay.answered("s", "r");
+    relay.answered("s", "r", None);
     assert_eq!(
         relay.capacity_pause("s", "r"),
         Some(pause),
@@ -4956,7 +4956,7 @@ async fn account_events_build_a_run_error_only_when_they_explain_its_end() {
     assert_eq!(relay.account_wait("s", "r"), None);
     // A stored answer clears it.
     ask(true).await;
-    relay.answered("s", "r");
+    relay.answered("s", "r", None);
     assert_eq!(relay.account_wait("s", "r"), None);
     // No router, or no run, leaves the newest event as it was.
     ask(true).await;
@@ -5012,7 +5012,13 @@ async fn a_usage_limit_builds_the_run_error_with_the_time_it_carried() {
             limit_window: Some("seven_day"),
         })
     );
-    relay.answered("s", "r");
+    // The host sent this request, and heard of the limit, before the runner had stored the
+    // step before it. A step that ends later went out after the limit.
+    let now = crate::now().0;
+    relay.answered("s", "r", Some(now - 60_000));
+    assert!(relay.account_wait("s", "r").is_some());
+    relay.answered("s", "r", Some(now + 60_000));
+    assert!(relay.account_wait("s", "r").is_none());
     relay.rate_limited(
         "s",
         4,

@@ -93,8 +93,14 @@ const RESETS_AT: u64 = 4_102_444_800_000;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_plan_pause_resumes_the_request_after_a_tool() {
+    // Shown when the test fails: whether the plugin's report came, and what became of it.
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .with_test_writer()
+        .try_init();
     let reset = (crate::now().0 + 300_000).to_string();
-    let (rig, _, _) = routed_rig_with(
+    let (rig, _, folder) = routed_rig_with(
         "real-opencode2-plan-pause",
         false,
         false,
@@ -120,7 +126,7 @@ async fn real_opencode2_plan_pause_resumes_the_request_after_a_tool() {
     })
     .await
     .expect("OpenCode did not report the refusal");
-    assert_eq!(paused["state"], "paused", "{paused}");
+    assert_eq!(paused["state"], "paused", "{paused}\n{:#?}", seen(&folder));
     assert_eq!(paused["reason"], "account_limit");
     let request_messages = || {
         rig.captures()

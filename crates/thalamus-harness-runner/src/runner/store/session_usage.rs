@@ -101,12 +101,17 @@ impl Tx<'_> {
                          AND mid=?3 AND run_id=?2 AND origin='host')",
             )?.execute(params![self.session_ref, step.run_id, mid, step.lineage, sql_i64(step.ordinal)?])?;
         }
-        self.finished_steps.borrow_mut().insert((
-            step.run_id.to_owned(),
-            facts.provider.clone(),
-            facts.model.clone(),
-            facts.completed_step,
-        ));
+        let ended = facts.finished_at();
+        self.finished_steps
+            .borrow_mut()
+            .entry((
+                step.run_id.to_owned(),
+                facts.provider.clone(),
+                facts.model.clone(),
+                facts.completed_step,
+            ))
+            .and_modify(|newest| *newest = ended.max(*newest))
+            .or_insert(ended);
         // Match before the hint is staged. On OpenCode 2 and on Pi a report already
         // queued is matched here, so the hint can carry its cache facts. A report that
         // arrives after this write is matched later (Pi, by the provider response id) or

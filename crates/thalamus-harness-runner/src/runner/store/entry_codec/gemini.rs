@@ -117,6 +117,7 @@ impl EntryCodec for Gemini {
                 errored: assistant && !completed,
                 step: completed,
                 completed_step: completed,
+                body_finished_at: value["finishedAt"].as_u64(),
                 ..EntryFacts::none()
             },
             created: value["createdAt"].as_u64().unwrap_or_default(),
