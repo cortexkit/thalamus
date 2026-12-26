@@ -1962,6 +1962,13 @@ impl Store {
             .insert(reference.to_owned());
     }
 
+    pub(super) fn forget_installed_import(&self, reference: &str) {
+        self.imported
+            .write()
+            .expect("import records cache")
+            .remove(reference);
+    }
+
     pub(super) fn has_import(&self, reference: &str) -> bool {
         self.imported
             .read()

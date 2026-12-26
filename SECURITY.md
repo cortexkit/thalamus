@@ -223,8 +223,8 @@ data folder. The module's own store holds message indexes and digests, uploads,
 compaction views (which include summaries of the conversation), published event
 bodies and message bodies Pi reported before its journal held them. Import also writes
 module-owned copies: `imports/staging/` can contain a staged native image, and
-`imports/<list-id>.entries.json` contains mapped conversation parts. Keep all of
-them out of diagnostic bundles.
+`imports/<list-id>.entries.json` contains mapped conversation parts; both are deleted with
+the chat. Keep all of them out of diagnostic bundles.
 
 The whole text of a tool result that was cut for the model is written in plain text to
 `tool-outputs/thalamus-harness/` beside the module's data folder, also when the deployment

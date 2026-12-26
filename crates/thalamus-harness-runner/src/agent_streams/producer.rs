@@ -296,7 +296,7 @@ impl Cover {
 
     /// A session of the same name may be streamed again: the container is empty and the
     /// earlier session's cursor is gone.
-    pub(super) async fn resume(&self, session: &str) {
+    pub(crate) async fn resume(&self, session: &str) {
         let _ = self.0.send(Request::Resume(session.to_owned())).await;
     }
 }

@@ -574,6 +574,7 @@ impl Runner {
         }
         self.finish_content_erase(session_ref, &session, false)
             .await?;
+        self.erase_deleted_import(session_ref).await;
         #[cfg(feature = "runner-crash-hooks")]
         if starting {
             // The tombstone and runner content erase are durable; the host's own copy
@@ -582,6 +583,8 @@ impl Runner {
         }
         self.finish_cleanup_with(session_ref, &session, guard, false)
             .await?;
+        // Its records are kept until the harness's copy is gone too.
+        self.erase_deleted_import(session_ref).await;
         if harness_release && self.cleanup_complete(session_ref, &session.lineage)? {
             self.cleanup_released_harness_source(session_ref)
                 .map_err(|why| why.message)?;
@@ -902,8 +905,10 @@ impl Runner {
         }
         self.finish_content_erase(session_ref, &session, true)
             .await?;
+        self.erase_deleted_import(session_ref).await;
         self.finish_cleanup_with(session_ref, &session, &mut guard, true)
             .await?;
+        self.erase_deleted_import(session_ref).await;
         self.cleanup_complete(session_ref, &session.lineage)
     }
 

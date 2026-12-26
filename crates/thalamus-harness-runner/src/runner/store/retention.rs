@@ -398,7 +398,8 @@ impl Tx<'_> {
         self.tx.execute("DELETE FROM harness_adapter_checkpoint WHERE session=?1 AND adapter LIKE 'native-held:%'", [session_id])?;
         Ok(())
     }
-    /// Remove an unused move destination without retiring the ref or its native id.
+    /// Remove an unused move destination, or what is left of a deleted chat whose ref a new
+    /// chat takes, without retiring the ref or its native id.
     /// Bump the generation so a writer opened by the discarded instance stays stale.
     pub(in crate::runner) fn remove_empty_move_destination(
         &self,
