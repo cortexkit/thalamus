@@ -615,7 +615,7 @@ impl Runner {
     /// data are still being brought back.
     fn has_moving_index(&self, session_ref: &str) -> bool {
         matches!(
-            self.store.cuts.gate.check(session_ref),
+            self.store.cuts.gate.check_served(session_ref),
             Err(crate::agent_data::freeze::Frozen::Moving(_)
                 | crate::agent_data::freeze::Frozen::Returning(_))
         )
@@ -928,7 +928,7 @@ impl Runner {
         guard: &mut Option<super::session_lock::SessionGuard>,
         holds_send_gate: bool,
     ) -> Result<host::HostState, Error> {
-        self.store.cuts.gate.check(session_ref)?;
+        self.store.cuts.gate.check_served(session_ref)?;
         #[cfg(any(test, feature = "test-seams"))]
         let load = super::tests_sweep_cost::work("observe initial full record load");
         let resume = self.resume_after_restart();
@@ -1079,7 +1079,7 @@ impl Runner {
             .host_for(&session)?
             .unavailable_cause(&session.key, &host.id)
         {
-            self.host_waiting(session_ref, Some(cause))?;
+            self.host_failed_before(session_ref, cause)?;
         }
         // No step runs on an ended host, so no call of it is out. An idle host has none
         // running either, but only as of the read: a call handed out since then belongs
@@ -1482,6 +1482,9 @@ impl Runner {
                 if mode == cortexkit_role_llm_runner::delivery_order::Mode::IdleStart
                     && super::test_queue::held(session_ref)
                 {
+                    continue;
+                }
+                if self.stops_everything(session_ref) {
                     continue;
                 }
                 if mode == cortexkit_role_llm_runner::delivery_order::Mode::IdleStart
@@ -3563,6 +3566,15 @@ impl Runner {
                 .iter_mut()
                 .filter(|run| run.state == "error" && host_failed.contains(&run.run_id))
             {
+                // Somebody who saved a key has nothing to sign in to again.
+                if let Some(error) = run.error.as_mut() {
+                    if crate::routing::refuses_credential(error)
+                        && error["cause"].is_null()
+                        && relay.pays_by_use(session_ref, &run.run_id)
+                    {
+                        error["cause"] = json!(crate::routing::KEY_REFUSED);
+                    }
+                }
                 let Some(event) = relay.account_wait(session_ref, &run.run_id) else {
                     continue;
                 };

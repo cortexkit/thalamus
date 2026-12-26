@@ -8,7 +8,9 @@
 
 use super::{params, OptionalExtension, Tx};
 use crate::sqlite_integer::{read_u64, sql_i64};
-use thalamus_harness_archive::{SealedPart, SealedThrough, HARNESSES, REPLACED_KEPT_MS};
+use thalamus_harness_archive::{SealedPart, SealedThrough, REPLACED_KEPT_MS};
+
+pub(crate) mod carried;
 
 #[cfg(test)]
 mod tests;
@@ -240,17 +242,6 @@ impl Tx<'_> {
             ))?
             .query_row(params![locator], part)
             .optional()
-    }
-
-    /// Whether a chat here names this module's part at `locator` as one before its own.
-    pub(crate) fn closed_part_is_earlier(&self, locator: &str) -> rusqlite::Result<bool> {
-        self.tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM harness_runner_closed_session s, json_each(s.earlier) e
-             WHERE s.earlier<>'[]' AND json_extract(e.value,'$.store')=?1
-               AND json_extract(e.value,'$.locator')=?2)",
-            params![HARNESSES, locator],
-            |row| row.get(0),
-        )
     }
 }
 

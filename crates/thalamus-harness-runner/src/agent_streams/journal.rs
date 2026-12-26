@@ -89,8 +89,17 @@ pub trait JournalRules: Send + Sync {
     /// How the step in `row` stands. A row that the agent emptied gets back what was saved of
     /// it.
     fn stand(&self, row: &mut Row) -> Result<Stand, String>;
-    /// The files that the step in `row` names.
-    fn files(&self, row: &Row) -> Result<Vec<StepFile>, String>;
+    /// The row of `table`, which isn't the table of steps, without what the agent takes out of
+    /// it as soon as it writes the next one. `None` when there is nothing to take out. Some
+    /// agents keep a whole model request in their newest row and shorten that row at the next
+    /// request. A stream that took such rows as they are would get the whole chat again with
+    /// every request.
+    fn shorten(&self, _table: &str, _row: &Row) -> Option<Row> {
+        None
+    }
+    /// The files that the step in `row` names. `InvalidData` says that the step can't be read.
+    /// With any other error it isn't known which files there are, so the step isn't sent yet.
+    fn files(&self, row: &Row) -> std::io::Result<Vec<StepFile>>;
 }
 
 /// Where a host keeps such chats, and what it adds to one that is written back.
@@ -671,47 +680,86 @@ fn compare(
             if pass.full() {
                 return Ok(Compared::Until(after));
             }
-            let stand = if steps {
-                input.rules.stand(&mut row).map_err(unsupported)?
-            } else {
-                Stand::Finished
-            };
+            let known = held.get(&id);
+            let mut stand = Stand::Finished;
+            if steps {
+                stand = input.rules.stand(&mut row).map_err(unsupported)?;
+            } else if let Some(short) = input.rules.shorten(&table.name, &row) {
+                let whole = std::mem::replace(&mut row, short);
+                // Builds before `shorten` sent such a row whole. The stream then holds it, as a
+                // chat that comes from such a computer does. And when a restart cut the frame,
+                // only the same bytes finish it.
+                if input.partial.is_some() {
+                    put(table, &whole, &id, known, |_| Ok(()), pass)?;
+                }
+                if let Some(known) = known {
+                    if *known != digest(table, &row, &id)? && *known == digest(table, &whole, &id)?
+                    {
+                        after = Some(row.key);
+                        continue;
+                    }
+                }
+            }
             if stand == Stand::Open {
                 return Ok(Compared::Through(Some(row.key)));
             }
-            let known = held.get(&id);
             after = Some(row.key.clone());
             // Taking a step's content away is no edit of it: the stream keeps the step as it
             // has it.
             if known.is_some() && stand == Stand::Emptied {
                 continue;
             }
-            let payload = row.encode(&table.name, &id)?;
-            let digest = super::hash::digest_hex(&payload);
-            if known == Some(&digest) {
-                continue;
-            }
-            if steps {
-                files(input.rules, &row, pass)?;
-            }
-            let effect = Effect::Put {
-                put: Put {
-                    id,
-                    bytes: payload.len() as u64,
-                    digest,
-                },
-                table: table.name.clone(),
-                key: row.key,
-                new: known.is_none(),
+            let files_first = |pass: &mut Pass<'_>| match steps {
+                true => files(input.rules, &row, pass),
+                false => Ok(()),
             };
-            pass.push(Kind::RecordPut, payload, effect);
+            put(table, &row, &id, known, files_first, pass)?;
         }
     }
 }
 
+/// The digest that the stream holds `row` by.
+fn digest(table: &Table, row: &Row, id: &str) -> Result<String, SourceError> {
+    Ok(super::hash::digest_hex(&row.encode(&table.name, id)?))
+}
+
+/// Add `row` when the stream, which holds it by the digest `known`, doesn't hold it like this.
+/// `before` adds what goes before it.
+fn put(
+    table: &Table,
+    row: &Row,
+    id: &str,
+    known: Option<&String>,
+    before: impl FnOnce(&mut Pass<'_>) -> Result<(), SourceError>,
+    pass: &mut Pass<'_>,
+) -> Result<(), SourceError> {
+    let payload = row.encode(&table.name, id)?;
+    let digest = super::hash::digest_hex(&payload);
+    if known == Some(&digest) {
+        return Ok(());
+    }
+    before(pass)?;
+    let effect = Effect::Put {
+        put: Put {
+            id: id.to_owned(),
+            bytes: payload.len() as u64,
+            digest,
+        },
+        table: table.name.clone(),
+        key: row.key.clone(),
+        new: known.is_none(),
+    };
+    pass.push(Kind::RecordPut, payload, effect);
+    Ok(())
+}
+
 /// Send the files of the step in `row` that the stream doesn't hold.
 fn files(rules: &dyn JournalRules, row: &Row, pass: &mut Pass<'_>) -> Result<(), SourceError> {
-    for file in rules.files(row).map_err(unsupported)? {
+    let files = rules.files(row).map_err(|error| match error.kind() {
+        std::io::ErrorKind::InvalidData => unsupported(error.to_string()),
+        _ => busy(error),
+    })?;
+    for file in files {
         let bytes = match read_file(&file.path) {
             Ok(Some(bytes)) => bytes,
             // The step names a file that is gone. Its line stays as the agent wrote it.

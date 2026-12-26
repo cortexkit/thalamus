@@ -40,7 +40,7 @@ impl Restarted {
     async fn open(&self, generation: &Generation, launch: &str) -> (u16, Value) {
         let (status, reply) = self.endpoint.exchange_held(generation.id(), PI_OPEN, json!({
             "launch":launch, "session_file":generation.request.paths.session_file, "cwd":generation.working_dir,
-            "session_id":"native-id", "pi_version":crate::pi_head::open::SUPPORTED_PI_VERSIONS[0], "outbox":1,
+            "session_id":"native-id", "pi_version":crate::harness_versions::OLDEST_PI, "outbox":1,
             "protocol_version":PROTOCOL_VERSION, "request_id":uuid::Uuid::new_v4(),
             "model":{"provider":"mock", "id":"stand-in", "context_window":10000,"max_output_tokens":1000},
         })).await;
@@ -420,6 +420,40 @@ async fn pi_session_restart_stops_idle_holder_and_sweeps_only_orphan_launch_fold
     assert!(parked.parked && parked.host.is_none());
     assert!(first.request.paths.launch_dir.is_dir());
     assert!(!orphan.exists());
+    hosted.shutdown().await;
+}
+
+/// An undo or a damaged store puts back a copy from before the chat began. The chat's words are
+/// only in its folder then, so it isn't cleared away, however long ago its bills were read.
+#[tokio::test]
+async fn pi_session_restart_keeps_the_folder_of_a_chat_that_an_older_store_does_not_name() {
+    let mut rig = SessionRig::new();
+    let (first, pid, _) = rig.first_prompt().await;
+    rig.journal_prompt(&first, true).await;
+    rig.close().await;
+    assert!(!alive(pid));
+    let forget = |conn: &rusqlite::Connection| {
+        let chat = [&rig.reference];
+        conn.execute(
+            "DELETE FROM harness_runner_session WHERE session_ref=?1",
+            chat,
+        )
+    };
+    let forgotten = open_tests::sqlite(&rig.fixture).with_conn(forget).unwrap();
+    assert_eq!(forgotten, 1);
+
+    let next = Restarted::new(&rig).await;
+    let hosted = start_with(next.settings(&rig));
+    rig.supervisor = next.host.session_supervisor().unwrap();
+    rig.supervisor.await_startup().await.unwrap();
+    assert_eq!(
+        rig.supervisor.readers_done_for_test(),
+        0,
+        "the chat counts as over"
+    );
+    rig.supervisor.maintain_billing();
+    let journal = std::fs::read_to_string(&first.request.paths.session_file).unwrap();
+    assert!(journal.contains("first prompt"), "{journal}");
     hosted.shutdown().await;
 }
 

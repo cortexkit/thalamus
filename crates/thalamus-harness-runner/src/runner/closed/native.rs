@@ -250,30 +250,25 @@ impl<'a> Rows<'a> {
     /// saved copy; the index proves that the copy is the original.
     async fn originals(&self, mids: Vec<String>) -> Result<HashMap<String, Value>, Unread> {
         let (runner, reference, session) = (self.runner, &self.history.reference, self.session);
-        if session.harness != ANTIGRAVITY && session.host.is_some() {
-            return runner
-                .held_host_messages(reference, session, &mids)
-                .await
-                .map_err(|why| Unread::Now(why.to_owned()));
+        if session.harness == ANTIGRAVITY || session.host.is_none() {
+            return self.saved(mids).await.map_err(Unread::Broken);
         }
-        self.saved(mids).await.map_err(Unread::Broken)
+        runner
+            .held_host_messages(reference, session, &mids)
+            .await
+            .map_err(|why| Unread::Now(why.to_owned()))
     }
 
     /// The messages `mids` as the files say that the harness, or its saved copy, keeps.
     async fn saved(&self, mids: Vec<String>) -> Result<HashMap<String, Value>, String> {
         let (runner, reference, session) = (self.runner, &self.history.reference, self.session);
+        if session.harness == CLAUDE_CODE {
+            return runner.session_file_rows(reference, mids).await;
+        }
         let reader = runner
             .store
             .read(reference, |tx| tx.content_reader())
             .map_err(|error| error.to_string())?;
-        if session.harness == CLAUDE_CODE {
-            return tokio::task::spawn_blocking(move || {
-                let mids: Vec<&str> = mids.iter().map(String::as_str).collect();
-                reader.transcript_rows(&mids, super::super::store::entries::MAX_ENTRY_BYTES)
-            })
-            .await
-            .map_err(|error| error.to_string())?;
-        }
         if session.harness == ANTIGRAVITY {
             return tokio::task::spawn_blocking(move || {
                 let mids: Vec<&str> = mids.iter().map(String::as_str).collect();

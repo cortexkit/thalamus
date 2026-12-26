@@ -28,7 +28,7 @@ from that harness's lists in `runner.rs`, and the `role.describe` tests pin them
 |---|---|---|
 | major | `llm-runner/v1`, stability `alpha` | the same |
 | ops | `role.describe`, `session.baseline`, `session.send`, `session.send_status`, `send.status`, `session.read`, `session.plan_view`, `session.history`, `session.head`, `session.release`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `session.user_command`, `session.user_command_status`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read`, `run.tool_calls`, `session.export`, `session.stop_all`, `session.promote`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` | `session.retract`, `session.user_command`, `session.user_command_status`, `role.describe`, `session.baseline`, `session.adopt`, `session.send`, `session.send_status`, `send.status`, `run.status`, `run.result`, `session.read`, `session.plan_view`, `session.head`, `session.release`, `session.history`, `session.subscribe`, `run.cancel`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `run.tool_calls`, `session.export`, `session.stop_all`, `session.promote`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` |
-| capabilities | `tool_routes`, `session_retention`, `structured_output`, `submit_streamed_siblings`, `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `retract_own_send`, `send_status`, `run_status`, `run_awaits`, `held_calls`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `step_events`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `run_tool_calls`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `tool_versions`, `refresh_relaunch`, `plan_notes`, `plan_view`, `turn_end_word`, `head_selection`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `history_intake`, `call_yield`, `notice_yield`, `held_release`, `stop_all`, `send_promote`, `fork_answer`, `admission_reports`, `tool_media_refs`, `fork_effort`, `block_order`, `reply_method`, `stopped_reply`, `hook_plan_id`, `hook_structured`, `hooks_at_acceptance`, `pre_user_replace`, `serves`, `agent-data/v1`, `harness_move`, `ordered_hook_phases`, `service_tier` | `tool_routes`, `plan_notes`, `head_sender`, `turn_directives`, `rich_ui_stamp`, `system_text_default`, `run_usage`, `session_usage`, `retract`, `retract_own_send`, `interrupt`, `user_commands`, `streaming`, `retention`, `session_retention`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`, `plans`, `adopt`, `queue`, `attachments`, `media_only_send`, `media_refs`, `send_status`, `run_status`, `run_awaits`, `held_calls`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `client_message_id`, `finish_reason`, `step_events`, `structured_output`, `submit_streamed_siblings`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `send_promote`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `session_change`, `tool_versions`, `refresh_relaunch`, `call_identity`, `run_tool_calls`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `head_selection`, `call_yield`, `notice_yield`, `held_release`, `stop_all`, `admission_reports`, `interrupt_reason`, `fork_answer`, `plan_view`, `turn_end_word`, `tool_media_refs`, `output_refs`, `fork_effort`, `block_order`, `reply_method`, `stopped_reply`, `hook_plan_id`, `hook_structured`, `hooks_at_acceptance`, `pre_user_replace`, `serves`, `agent-data/v1`, `harness_move`, `ordered_hook_phases`, `service_tier` |
+| capabilities | `tool_routes`, `session_retention`, `structured_output`, `submit_streamed_siblings`, `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `retract_own_send`, `send_status`, `run_status`, `run_awaits`, `held_calls`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `step_events`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `run_tool_calls`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `saved_output`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `tool_versions`, `refresh_relaunch`, `plan_notes`, `plan_view`, `turn_end_word`, `head_selection`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `history_intake`, `call_yield`, `notice_yield`, `held_release`, `scope_end_wait`, `stop_all`, `send_promote`, `fork_answer`, `admission_reports`, `tool_media_refs`, `fork_effort`, `block_order`, `reply_method`, `stopped_reply`, `hook_plan_id`, `hook_structured`, `hooks_at_acceptance`, `pre_user_replace`, `serves`, `agent-data/v1`, `harness_move`, `ordered_hook_phases`, `service_tier` | `tool_routes`, `plan_notes`, `head_sender`, `turn_directives`, `rich_ui_stamp`, `system_text_default`, `run_usage`, `session_usage`, `retract`, `retract_own_send`, `interrupt`, `user_commands`, `streaming`, `retention`, `session_retention`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`, `plans`, `adopt`, `queue`, `attachments`, `media_only_send`, `media_refs`, `send_status`, `run_status`, `run_awaits`, `held_calls`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `client_message_id`, `finish_reason`, `step_events`, `structured_output`, `submit_streamed_siblings`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `send_promote`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `session_change`, `tool_versions`, `refresh_relaunch`, `call_identity`, `run_tool_calls`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `head_selection`, `call_yield`, `notice_yield`, `held_release`, `scope_end_wait`, `stop_all`, `admission_reports`, `interrupt_reason`, `fork_answer`, `plan_view`, `turn_end_word`, `tool_media_refs`, `output_refs`, `saved_output`, `fork_effort`, `block_order`, `reply_method`, `stopped_reply`, `hook_plan_id`, `hook_structured`, `hooks_at_acceptance`, `pre_user_replace`, `serves`, `agent-data/v1`, `harness_move`, `ordered_hook_phases`, `service_tier` |
 | `delivery_order_modes` | `tool_result`, `turn_system_cleared`, `steer`, `idle_start` (`turn_system` in place of `turn_system_cleared` only with `runner::TURN_SYSTEM_CLEARED` off; see Sends and runs) | the same |
 | `service_tiers` | `openai.chatgpt_responses`: `fast`, `ultrafast`; served level `unknown` | the same |
 | `max_bytes` | default 1 MiB, maximum 3 MiB | the same |
@@ -59,7 +59,7 @@ and the freeze answer name those that a chat's own files need. They leave the na
 the files can't be read just now, and Agent Coordination then offers no move to another
 runner. `exports` and
 `imports` then name OpenCode 2, Claude Code, Pi and Antigravity
-([both answers as recorded](../crates/thalamus-harness-module/test-vectors/thalamus-sealed-history-describe-v5.2/)).
+([both answers as recorded](../crates/thalamus-harness-module/test-vectors/thalamus-sealed-history-describe-v5.4/)).
 It lists `harness_move.freeze`, `harness_move.export`,
 `harness_move.import`, `harness_move.abort`, `harness_move.package_page`,
 `harness_move.media_page`, `harness_move.release_package`, `sealed_history.leave`,
@@ -95,7 +95,8 @@ Antigravity sessions declare less. Their ops are `role.describe`,
 `session.promote`, `session.stop_all`, `session.release`, `run.tool_calls`,
 `session.fork_prepare`, `session.fork_ask`, `session.fork_end`, `session.upload_begin`,
 `session.upload_append`, `session.upload_status`, `session.upload_commit`,
-`session.media_read`, `session.user_command` and `session.user_command_status`. Their
+`session.media_read`, `session.output_refs`, `session.output_ref_read`,
+`session.user_command` and `session.user_command_status`. Their
 capabilities are `tool_routes`, `plans`, `adopt`, `structured_output`,
 `submit_streamed_siblings`, `queue`, `steer`, `send_status`, `run_status`,
 `run_awaits`, `held_calls`, `run_ops`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`,
@@ -104,14 +105,17 @@ capabilities are `tool_routes`, `plans`, `adopt`, `structured_output`,
 `plan_view`, `turn_end_word`, `head_selection`, `step_events`, `run_usage`,
 `session_usage`, `message_marks`,
 `notice_with_speaks_for`, `notice_keep`, `notices`, `call_yield`, `notice_yield`,
-`held_release`, `client_message_id`, `retract`, `retract_own_send`, `send_promote`, `interrupt`, `interrupt_reason`, `stop_all`,
+`held_release`, `scope_end_wait`, `client_message_id`, `retract`, `retract_own_send`, `send_promote`,
+`interrupt`, `interrupt_reason`, `stop_all`,
 `send_ids`, `head_sender`, `sender_succession`, `template_datetime`,
 `system_text_default`, `rich_ui_stamp`, `streaming`, `live_events`, `message_senders`,
 `run_tool_calls`, `finish_reason`, `max_steps`, `max_output_tokens`, `temperature`, `no_tools`,
 `turn_directives`, `user_commands`, `tag_read`, `tag_read_history`,
 `admission_reports`, `retention`, `session_retention`, `fork_answer`, `attachments`,
-`media_refs`, `tool_media_refs`, `reply_method`, `stopped_reply`,
-`serves`, `agent-data/v1` and `harness_move`. With `app_readers`, the modules a plan
+`media_only_send`, `media_refs`, `tool_media_refs`, `output_refs`, `saved_output`,
+`reply_method`, `stopped_reply`, `block_order`, `hooks_at_acceptance`, `hook_plan_id`,
+`hook_structured`, `pre_user_replace`, `ordered_hook_phases`, `serves`, `agent-data/v1` and
+`harness_move`. With `app_readers`, the modules a plan
 names in `readers` (Chat Views, say) may read the session's head, its raw and display pages, a
 run's status, result and tool calls, and its subscription; any other module is refused
 `scope_owner_mismatch`, and a reader may not send. The delivery modes are `tool_result`,
@@ -465,26 +469,33 @@ Reader samples: [`thalamus-tag-read-history-v1`](../crates/thalamus-harness-modu
   native session if the scope's folder cannot be resolved. It checks before admitting
   the plan, and again before creating the native session. A missing folder does not
   prevent attaching to an existing OpenCode 2 native session. Claude Code requires the
-  folder to resolve when registering the session with the host. A folder refusal is
-  `invalid_params {field: "scope", problem: "workdir_missing"}`.
-- **A scope that ends.** A scope can end and be registered again under a later epoch, and the
-  daemon opens no route under the earlier one. The session and its live runs take the later
-  epoch from any call of the owner. They also take it from the daemon: when a route of the
-  session is refused with `scope_ended` or `scope_not_live`, the runner asks the daemon
-  `scope.describe`, and opens that route once more if a later epoch is live. Nothing was
-  sent on the refused route. The runner asks once at a time for each scope, and never on a
-  turn whose routes open. While no epoch is live it asks again after 1, 2, 4 and 8 seconds,
-  then every 15 seconds, as long as something wants a route or a run is live. Each answer is
-  logged as `asked the daemon which epoch of a scope is live`. A later epoch whose stamp
-  names a flow, a run or another agent isn't followed. If the daemon doesn't list
-  `scope.describe`, the session waits for its owner's next call.
+  folder to resolve when registering the session with the host, and Pi when it starts for the
+  chat. For Pi a file in the folder's place counts as a missing folder. A folder refusal is
+  `invalid_params {field: "scope", problem: "workdir_missing", path}`, where `path` is the folder.
+  A message to a chat that this runner already has gets the same refusal, on every host, while
+  the chat's folder isn't there. Nothing of the message is kept, and it can be sent again once
+  the folder is back. A message that joins a running turn goes out, and a send that was
+  recorded before is answered from its record.
+- **A scope that ends** (`scope_end_wait`, every host). A scope can end and be registered
+  again under a later epoch, and the daemon opens no route under the earlier one. The
+  session and its live runs take the later epoch from any call of the owner. They also take
+  it from the daemon: when a route of the session is refused with `scope_ended` or
+  `scope_not_live`, the runner asks the daemon `scope.describe`, and opens that route once
+  more if a later epoch is live. Nothing was sent on the refused route. The runner asks once
+  at a time for each scope, and never on a turn whose routes open. While no epoch is live it
+  asks again after 1, 2, 4 and 8 seconds, then every 15 seconds, as long as something wants
+  a route or a run is live. Each answer is logged as `asked the daemon which epoch of a
+  scope is live`. A later epoch whose stamp names a flow, a run or another agent isn't
+  followed. If the daemon doesn't list `scope.describe`, the session waits for its owner's
+  next call.
 - **A run whose scope is gone.** A live run ends `error` once the daemon has named no live
   epoch for 60 seconds, with class `permanent`, `provider_code: "scope_ended"` and the
   message "This chat's access has ended. Send a new message to go on." The host's turn is
   stopped as `run.cancel` stops it, and the log line is
   `a run ended because its scope has ended`. The 60 seconds count only while the answers say
-  `owner_synced: true`. An answer that says otherwise, or none, starts them again, so a run
-  waits for an owner that hasn't registered its scopes since the daemon started.
+  `owner_synced: true` or `owner_configured: false`. An answer that says otherwise, or none,
+  starts them again, so a run waits for an owner that hasn't registered its scopes since the
+  daemon started.
 - **OpenCode 2 workers.** The first `session.send` admits the session: the runner checks
   and fetches the plan (below), creates the native session and freezes the plan in its
   record. A send that would start a run is refused as `invalid_params` on `model` unless
@@ -727,20 +738,28 @@ there is one, and otherwise places the note according to the provider's message-
   Antigravity run no OpenAI model.
 - **Delivery modes.** `queue` (the default) waits in the module until the running turn
   ends. `steer` joins the running turn as the host's own steer, or starts a turn when
-  none is running. On OpenCode 2, `interrupt` stops the running turn and starts the
-  message. A delivery list may put `tool_result` first: the send then rides the next tool
-  result a model request carries and is served as a notice on the message holding that
-  result, with no transcript entry of its own. A list may put `turn_system_cleared`
-  first: at that same request, a send rendered from a plan template goes out as a turn
-  note, a turn-scoped system message the session's Anthropic auth plugin places after
-  that tool result and the provider clears at the next user message, once the plugin has
-  reported that the request's model takes notes; otherwise the list falls through to its
-  next mode. A note is also served as a notice on that message, with
-  `delivered_as: "turn_system_cleared"`, and its live `notice_delivered` event carries
-  the same `delivered_as`; a ride's event leaves the member out, which means
-  `tool_result`. The plugins list every live note through the routing accessor's
-  `turn_notes()`, except on a request to a model the auth plugin reported takes no
-  notes, which leaves the note out.
+  none is running. `interrupt` stops the running turn as `run.cancel` does and starts the
+  message as a run of its own. A tool call that runs at that moment is cancelled at once,
+  without waiting for its provider to finish. On Pi, a call of the stopped turn that
+  hadn't reached its provider yet is refused, and so is the turn's next model request,
+  until Pi reports that the turn ended. A module restart in between doesn't lift that. A
+  delivery list may put `tool_result` first: the send then rides the next tool result a
+  model request carries and is served as a notice on the message holding that result, with
+  no transcript entry of its own. A list may put `turn_system_cleared` first: at that same
+  request, a send rendered from a plan template goes out as a turn note, a turn-scoped
+  system message the session's Anthropic auth plugin places after that tool result and the
+  provider clears at the next user message, once the plugin has reported that the
+  request's model takes notes; otherwise the list falls through to its next mode. A note
+  is also served as a notice on that message, with `delivered_as: "turn_system_cleared"`,
+  and its live `notice_delivered` event carries the same `delivered_as`; a ride's event
+  leaves the member out, which means `tool_result`. The plugins list every live note
+  through the routing accessor's `turn_notes()`, except on a request to a model the auth
+  plugin reported takes no notes, which leaves the note out.
+- **A stopped run starts no tool call.** Once a stop of the running run is recorded
+  (`run.cancel`, `session.stop_all` or an interrupting send), a plan tool call that hasn't
+  gone to its provider is refused on every host with "The turn was stopped before the call
+  ran.", for as long as the host still ends that turn. A call that its provider already has
+  is cancelled.
 - **Datetime templates (llm-runner §9.7).** OpenCode 2, Pi and Claude Code declare
   `template_datetime` in `role.describe`. Composers send plans with these slots
   only to runners declaring the group. A slot declared as
@@ -924,6 +943,20 @@ there is one, and otherwise places the note according to the provider's message-
   counted. Images stay, a failed result stays failed, and a refusal keeps its code while
   its message is cut the same way. The tool is never run again to see the rest.
 
+  The whole text of a cut result is kept in a file (`saved_output`), and the note names it:
+  `The output is saved in <path> until <date> at the latest; read it with a line range.`
+  It is the text after the last `post_tool` hook. There is a file only if the session's
+  frozen catalog has a tool with the tag `output.read/v1` that runs on this computer. A
+  session with `keep: "none"` has none, and neither has a result that a hook got only in
+  part because it was over 1 MiB. The file's folder belongs to the harness and session that
+  the call's tool route carries, so only that session's calls can open it. A chat that moved
+  to another harness, and one from another computer, keeps the notes but not the files.
+
+  A call waits one second for its file. If that isn't enough, or the disk refuses, the
+  result goes on with the short note, and the module logs a warning with the kind of the
+  error and the call's key. A result within the limits touches no disk. The files are
+  described under [saved tool outputs](module-surface.md#saved-tool-outputs).
+
   Some hosts shorten long text results themselves. The runner fits those results, with
   the note, to the host's own limit first, so the model sees one cut and one note: 11,024
   UTF-16 units for failed results on Claude Code, and 49,115 bytes for failed and 10,240
@@ -1061,9 +1094,13 @@ there is one, and otherwise places the note according to the provider's message-
    calls. The reply copies valid provider items and
    counts, or reports an outcome such as `not_declared`, `unreachable` or `no_answer`.
    Cancellation, polling for the run's end and provider calls share a 15-second budget.
-   The first complete reply is stored before it is sent. An authorized retry after that
-   write gets the stored reply; concurrent requests that miss the stored reply can both
-   do the work. The runner lists none of its own work yet (`runner.items` is empty).
+   Until every provider has answered or the budget is over, no waiting message starts a
+   turn: a provider stops whatever runs for the session when it is asked. If the turn
+   hasn't ended within the budget, no provider is asked and nothing is stored, and the
+   refusal is `transient`; the same request can be sent again. The first complete reply is
+   stored before it is sent, and an authorized repeat gets it, also one that came while the
+   first was still at work. The runner lists none of its own work yet (`runner.items` is
+   empty).
 - **Routed accounts.** When routing admitted the account a run's model requests went
   out on, the runner reports on that admission (`route.account_observe`, under its
   `admission_id`). Handing on a chosen account queues one `admission_started`, naming
@@ -1111,7 +1148,9 @@ there is one, and otherwise places the note according to the provider's message-
   upstreams](claude-code-gateway-upstreams.md#forwarding-errors-and-pricing)). A refused
   subscription sign-in (`oauth`, `chatgpt`,
   `antigravity`) needs signing in again and sends nothing, and so does an admission whose
-  answer named no method, since its kind can't be told. The run's end then releases each
+  answer named no method, since its kind can't be told. The run's error says the same to
+  apps: a refused key, also a company gateway's, has `cause: "key_refused"` beside
+  `auth_required`, because the person has no sign-in to renew. The run's end then releases each
   of its admissions with `run_finished`. A run routing admitted nothing for sends nothing.
   A committed start survives module restart. The module treats a recovered admission as
   used, since it cannot know whether the request went out. If the run already ended, the
@@ -1196,12 +1235,12 @@ neither. On every harness:
 - **Its usage counts as before.** The provider bills what it wrote before the stop, so the
   run's and the session's usage, `run.status`, the `step.finished` event and the payer
   record all include the stopped step.
-- **Live readers** hear `run_finished` with `cancelled`, and no `message_finished` for the
-  reply. They may keep showing the words they had, and get no more of them. One that
-  attaches later gets none.
+- **Live readers** hear `display_reset`, then `run_finished` with `cancelled`, and no
+  `message_finished` for the reply. A reader that shows the part it had seen keeps
+  what the reset withdrew until the run's next event. One that attaches later gets none.
 
-`crates/thalamus-harness-module/test-vectors/thalamus-stopped-reply-v1/` holds one recorded
-stopped answer each for OpenCode 2, Pi and Antigravity.
+`crates/thalamus-harness-module/test-vectors/thalamus-stopped-reply-v2/` holds recorded
+stopped answers for all four harnesses.
 
 A reply stays an ordinary message, stored whole, when it ended by itself in the moment of
 the stop, or when one of its calls was already handed to a tool: the model has to know what
@@ -1798,7 +1837,8 @@ saved in the session's private folder: `[Image: source: <path>]` and `[Image sou
 WxH, displayed at wxh. Multiply coordinates by F to map to original image.]`. The
 gateway takes the notes out of every request it forwards, and the session-file reader
 out of every message it reads, by one rule, so the model and every read see the same
-messages. A note's text typed by the person stays. Version 2 takes out two more things
+messages. That holds for a chat from another computer, too, whose notes name the folder it
+had there. A note's text typed by the person stays. Version 2 takes out two more things
 the same way, on both sides by one rule each. The same notes Claude Code writes inside a
 tool's result, after the result's images, go as they do from a prompt. And when a run's
 output cap held Claude Code's own request to go on with a cut answer (see Claude Code
@@ -2201,8 +2241,9 @@ stamp. It keeps Engram history on a merge or if the agent is still live. Only tw
 `retired` answers with reason `deleted`, at least one minute apart, authorize
 discard. The runner stops writing that head's stream, then asks Engram to discard
 its active container and any distinct legacy container recorded for the same head.
-Transient failures retry with bounded backoff; a permanent refusal or exhausted
-retries are shown in the `agent_stream_discard` health component. The scheduled
+Transient failures retry with bounded backoff, and once an hour after the twelfth in
+a row, for as long as they last. The `agent_stream_discard` health component shows
+that they last, and it shows a permanent refusal, which ends the retries. The scheduled
 check and confirmation survive restart. This does not change the release reply
 or delay removal of the local session.
 
