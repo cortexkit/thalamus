@@ -1,0 +1,50 @@
+name: The spare candidate on Windows
+# Not for main.
+on:
+  push:
+    branches: ['win-spare-*']
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_TERM_COLOR: never
+  RUST_MIN_STACK: '16777216'
+jobs:
+  spare:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - name: The two groups, forty times
+        run: |
+          cargo test --locked -p thalamus-harness-module --lib --features test-support --no-run
+          bad=0
+          for i in $(seq 1 40); do
+            cargo test --locked -p thalamus-harness-module --lib --features test-support -- adopted_handoffs spend_check > out.txt 2>&1 || bad=$((bad+1))
+            grep -aE "^test result|FAILED|panicked" out.txt || true
+          done
+          echo "### $bad of 40 were red"
+          exit $((bad > 0))
+      - name: A person's own Pi
+        if: always()
+        run: |
+          command -v python3 || cp "$(command -v python)" "$(dirname "$(command -v python)")/python3.exe"
+          T="$(cygpath -m "$RUNNER_TEMP")"
+          npm install -g --prefix "$T/roaming/npm" @earendil-works/pi-coding-agent@1.11.0
+          (cd pi-extension/thalamus && npm ci --ignore-scripts --no-audit --no-fund)
+          node probes/pi-sign-ins/set.mjs 1 "$T/plugins" anthropic-auth@2.30.0 openai-auth@1.33.0 claustrum-auth@0.6.7 antigravity-auth@3.2.14
+          export THALAMUS_TEST_PERSONS_PI="$T/roaming/npm" THALAMUS_TEST_PI_SIGN_INS="$T/plugins"
+          cargo build --locked -p thalamus-harness-module --features test-support --bin ck-thalamus-harness
+          export THALAMUS_TEST_HOLDER_IMAGE="$(cygpath -w "$PWD/target/debug/ck-thalamus-harness.exe")"
+          cargo test --locked -p thalamus-harness-module --lib --features test-support -- --ignored persons_pi:: 2>&1 | tail -60
+          exit ${PIPESTATUS[0]}

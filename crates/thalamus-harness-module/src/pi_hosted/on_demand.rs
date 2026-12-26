@@ -608,6 +608,9 @@ impl Supervisor {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        // Node on Windows ends at once without it: it finds the system's random numbers there.
+        #[cfg(windows)]
+        command.envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)));
         let (status, bytes) = tokio::time::timeout(Duration::from_secs(10), async {
             let io_error = |why| format!("pi --version: {why}");
             let mut child = command.spawn().map_err(io_error)?;
