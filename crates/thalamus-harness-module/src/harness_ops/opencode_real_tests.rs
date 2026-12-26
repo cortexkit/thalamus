@@ -20,7 +20,7 @@ fn the_publishers_list_is_read_and_offered_on_every_platform() {
     let document = json!({"format": "harness-versions/v1", "seq": 1,
         "issued_at": "2040-01-01T00:00:00Z", "valid_until": "2040-01-02T00:00:00Z",
         "harnesses": serde_json::from_str::<Value>(LISTED).unwrap()});
-    let document = Document::parse(&document.to_string(), fixture::now()).unwrap();
+    let document = Document::parse(&document.to_string()).unwrap();
     for platform in [
         "darwin-arm64",
         "linux-x64",

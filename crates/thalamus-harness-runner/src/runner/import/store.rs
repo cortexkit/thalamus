@@ -69,6 +69,82 @@ pub const PREPARE_MIGRATIONS: &[Migration] = &[Migration {
     statements: include_str!("prepare.sql"),
 }];
 
+pub const DELETION_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: include_str!("deletion.sql"),
+}];
+
+pub(super) fn deletions(conn: &Connection, harness: &str, session: &str) -> rusqlite::Result<u64> {
+    Ok(conn
+        .query_row(
+            "SELECT deletions FROM thalamus_import_deletion WHERE harness=?1 AND session=?2",
+            params![harness, session],
+            |row| crate::sqlite_integer::read_u64(row, 0),
+        )
+        .optional()?
+        .unwrap_or(0))
+}
+
+/// A retired route known to the runner, but no longer held by a live session, an import,
+/// or a move. An older build may have erased its installed row without keeping a count.
+pub(super) fn spent_destination(conn: &Connection, reference: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT NOT EXISTS (
+            SELECT 1 FROM thalamus_import_installed WHERE session_ref_new=?1
+            UNION ALL SELECT 1 FROM thalamus_import_claim WHERE session_ref_new=?1
+            UNION ALL SELECT 1 FROM harness_runner_pending_import WHERE session_ref=?1
+            UNION ALL SELECT 1 FROM runner_move_receive WHERE session_ref=?1
+            UNION ALL SELECT 1 FROM runner_move_freeze WHERE session_ref=?1
+            UNION ALL SELECT 1 FROM harness_runner_session WHERE session_ref=?1
+                AND json_extract(record,'$.expired_at') IS NULL
+         ) AND EXISTS (
+            SELECT 1 FROM harness_runner_tombstone WHERE session_ref=?1 AND deleted<>0
+            UNION ALL SELECT 1 FROM harness_runner_session WHERE session_ref=?1
+                AND json_extract(record,'$.expired_at') IS NOT NULL
+            UNION ALL SELECT 1 FROM runner_retention WHERE session=?1 AND retired=1
+         )",
+        [reference],
+        |row| row.get(0),
+    )
+}
+
+pub(super) fn remember_deletions(
+    conn: &Connection,
+    harness: &str,
+    session: &str,
+    deletions: u64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO thalamus_import_deletion (harness, session, deletions) VALUES (?1,?2,?3)
+         ON CONFLICT (harness, session) DO UPDATE SET deletions=excluded.deletions",
+        params![harness, session, sql_i64(deletions)?],
+    )?;
+    Ok(())
+}
+
+/// A pending release and an expired runner session both mean that the installed claim
+/// is no longer live, even if it is still needed to finish deleting the import.
+pub(super) const DELETED: &str = "(d.session_ref_new IS NOT NULL
+    OR json_extract(s.record,'$.expired_at') IS NOT NULL)";
+
+pub(super) fn source_deleted(
+    conn: &Connection,
+    harness: &str,
+    session: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        &format!(
+            "SELECT EXISTS(
+            SELECT 1 FROM thalamus_import_installed i
+            LEFT JOIN harness_runner_session s ON s.session_ref=i.session_ref_new
+            LEFT JOIN thalamus_import_pending_release d USING (session_ref_new)
+            WHERE i.harness=?1 AND i.session=?2 AND {DELETED})"
+        ),
+        params![harness, session],
+        |row| row.get(0),
+    )
+}
+
 pub fn admitted_refs(conn: &Connection) -> rusqlite::Result<Vec<String>> {
     let mut statement = conn.prepare(
         "SELECT i.session_ref_new FROM thalamus_import_installed i
@@ -198,4 +274,59 @@ fn import_store_claim_source_and_key_are_independently_unique() {
         .unwrap(),
         1
     );
+}
+
+#[test]
+fn import_store_counts_deletions_by_an_older_writer() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(MIGRATIONS[0].statements).unwrap();
+    conn.execute_batch(DELETION_MIGRATIONS[0].statements)
+        .unwrap();
+    for (number, reference) in [(1, "first"), (2, "second")] {
+        conn.execute(
+            "INSERT INTO thalamus_import_installed
+             (session_ref_new, harness, session, native_session, folder, list_id,
+              list_path, entries_path, bytes, sha256, tag_floor, installed_at_ms)
+             VALUES (?1,'pi','source','native','/work','imp_x','/list','/entries',4,'sha',0,1234)",
+            [reference],
+        )
+        .unwrap();
+        for _ in 0..2 {
+            conn.execute(
+                "DELETE FROM thalamus_import_installed WHERE session_ref_new=?1",
+                [reference],
+            )
+            .unwrap();
+            assert_eq!(deletions(&conn, "pi", "source").unwrap(), number);
+        }
+    }
+    assert_eq!(deletions(&conn, "opencode2", "source").unwrap(), 0);
+}
+
+#[test]
+fn import_store_skips_only_unclaimed_deleted_destinations() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(MIGRATIONS[0].statements).unwrap();
+    conn.execute_batch(DELETION_MIGRATIONS[0].statements)
+        .unwrap();
+    conn.execute_batch(
+        "CREATE TABLE harness_runner_session (session_ref TEXT PRIMARY KEY, record TEXT);
+         CREATE TABLE harness_runner_pending_import (session_ref TEXT PRIMARY KEY);
+         CREATE TABLE runner_move_receive (session_ref TEXT PRIMARY KEY);
+         CREATE TABLE runner_move_freeze (session_ref TEXT PRIMARY KEY);
+         CREATE TABLE harness_runner_tombstone (session_ref TEXT PRIMARY KEY, deleted INTEGER);
+         CREATE TABLE runner_retention (session TEXT PRIMARY KEY, retired INTEGER);
+         INSERT INTO harness_runner_tombstone VALUES ('known-dead',1),('not-deleted',0),('held',1),('claimed',1);
+         INSERT INTO runner_move_freeze VALUES ('held');
+         INSERT INTO thalamus_import_claim (harness, session, request_key, request_digest, session_ref_new, phase)
+             VALUES ('pi','source','key','digest','claimed','claimed');
+         INSERT INTO harness_runner_session VALUES ('expired','{\"expired_at\":456}');
+         INSERT INTO runner_retention VALUES ('fenced',1);",
+    ).unwrap();
+    for reference in ["known-dead", "expired", "fenced"] {
+        assert!(spent_destination(&conn, reference).unwrap(), "{reference}");
+    }
+    for reference in ["not-deleted", "held", "claimed", "unknown"] {
+        assert!(!spent_destination(&conn, reference).unwrap(), "{reference}");
+    }
 }

@@ -1,0 +1,14 @@
+{
+  "result": {
+    "can_install": true,
+    "download_bytes": 16000000,
+    "harness": "opencode",
+    "label": "verified",
+    "path": "/fixture/bin/opencode.exe",
+    "sign_ins": [],
+    "source": "person",
+    "state": "not_installed",
+    "update_available": false,
+    "version": "2.6.7"
+  }
+}
