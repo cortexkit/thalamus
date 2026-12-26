@@ -374,6 +374,88 @@ async fn a_provider_that_never_answers_leaves_the_others_answered() {
     );
 }
 
+/// A turn that hasn't ended within the budget: no provider is asked, and nothing is kept, so
+/// the same request asks them once the turn has ended.
+#[tokio::test]
+async fn a_stop_whose_turn_doesnt_end_in_time_can_be_repeated() {
+    let stopping = Stopping::started("cc-stop-all-late").await;
+    let request = json!({"request_id": "cc-stop-late"});
+    let refused = stopping.stop_all(&stopping.app, request.clone()).await;
+    assert_eq!(refused.unwrap_err().code, errors::TRANSIENT);
+    assert!(stopping.stop_requests().is_empty());
+    *stopping.reporting.ended.lock().unwrap() = Some(host::TurnEnding::Interrupted);
+    stopping.reporting.busy.store(false, Ordering::SeqCst);
+    let reply = stopping.stop_all(&stopping.app, request).await.unwrap();
+    assert_eq!(
+        reply["providers"],
+        json!([answered("aft"), answered("prefrontal-core")])
+    );
+    assert_eq!(
+        stopping.state(&stopping.owner, &stopping.run).await,
+        "cancelled"
+    );
+}
+
+/// The turn ended after the refusal, and the next message has its own by the time the request is
+/// repeated. The person stopped the first one: the second goes on, and so does its work, also
+/// what still runs after that turn has ended.
+#[tokio::test]
+async fn a_repeated_stop_leaves_the_turn_that_began_after_it_alone() {
+    for over in [false, true] {
+        repeated_stop_after_the_next_turn(over).await;
+    }
+}
+
+async fn repeated_stop_after_the_next_turn(over: bool) {
+    let stopping = Stopping::started("cc-stop-all-next").await;
+    let rows = || -> i64 {
+        let count = "SELECT count(*) FROM harness_runner_stop_all";
+        let store = &stopping.f.store;
+        store
+            .with_read(|conn| conn.query_row(count, [], |row| row.get(0)))
+            .unwrap()
+    };
+    let request = json!({"request_id": "cc-stop-next"});
+    let refused = stopping.stop_all(&stopping.app, request.clone()).await;
+    assert_eq!(refused.unwrap_err().code, errors::TRANSIENT);
+    // The run that the stop is for is in the store, so a restart doesn't lose it.
+    assert_eq!(rows(), 1);
+    let interrupts = stopping.reporting.interrupts.load(Ordering::SeqCst);
+    *stopping.reporting.ended.lock().unwrap() = Some(host::TurnEnding::Interrupted);
+    stopping.reporting.busy.store(false, Ordering::SeqCst);
+    stopping.runner.catch_up(&stopping.reference).await;
+    stopping.runner.observe(&stopping.reference).await;
+    let first = stopping.state(&stopping.owner, &stopping.run).await;
+    assert_eq!(first, "cancelled");
+    *stopping.reporting.ended.lock().unwrap() = None;
+    let next = stopping.turn("cc-2", Value::Null, 1, "m-2").await;
+    if over {
+        *stopping.reporting.ended.lock().unwrap() = Some(host::TurnEnding::Interrupted);
+        stopping.reporting.busy.store(false, Ordering::SeqCst);
+        stopping.runner.catch_up(&stopping.reference).await;
+        stopping.runner.observe(&stopping.reference).await;
+    }
+    let state = stopping.state(&stopping.owner, &next).await;
+    assert_eq!(state == "active", !over, "{state}");
+
+    let reply = stopping
+        .stop_all(&stopping.app, request.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        reply["providers"],
+        json!([{"provider": "aft", "outcome": "no_answer"},
+            {"provider": "prefrontal-core", "outcome": "no_answer"}])
+    );
+    assert!(stopping.stop_requests().is_empty());
+    let now = stopping.reporting.interrupts.load(Ordering::SeqCst);
+    assert_eq!(now, interrupts, "the next turn was interrupted");
+    assert_eq!(stopping.state(&stopping.owner, &next).await, state);
+    let again = stopping.stop_all(&stopping.app, request).await.unwrap();
+    assert_eq!(again, reply);
+    assert_eq!(rows(), 1, "only the reply is kept");
+}
+
 /// Kit case `stop_all_interrupt_grant_required`: a sender the plan names without the
 /// `interrupt` grant, and a module it doesn't name, are refused `scope_owner_mismatch`
 /// before anything is written: the turn runs on, the host is never asked to stop it, and

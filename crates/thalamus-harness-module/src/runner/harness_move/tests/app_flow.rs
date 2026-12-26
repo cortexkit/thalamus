@@ -1686,3 +1686,21 @@ async fn app_harness_move_refuses_unmovable_tail_without_reopening_source() {
         );
     }
 }
+
+/// Agent Coordination opens routes for flows and runs as well. Such a route acts for the flow,
+/// and it neither freezes a chat nor cancels its move.
+#[tokio::test]
+async fn a_route_that_a_flow_or_run_carries_moves_no_chat() {
+    let (f, owner, _request) = app_source(false).await;
+    for (flow_id, run_id) in [(Some("flow-1"), None), (None, Some("run-1"))] {
+        let mut carried = owner.clone();
+        let attributes = &mut carried.stamp.as_mut().unwrap().attributes;
+        attributes.flow_id = flow_id.map(str::to_owned);
+        attributes.run_id = run_id.map(str::to_owned);
+        for method in [FREEZE, ABORT, TRANSLATE] {
+            let refused = call(&f, &carried, method, json!({}), "").await.unwrap_err();
+            assert_eq!(refused.code, "harness_move_not_permitted", "{method}");
+        }
+    }
+    freeze(&f, &owner, false, "").await;
+}

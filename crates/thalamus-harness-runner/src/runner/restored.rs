@@ -240,7 +240,9 @@ impl Runner {
         let missing = match self.host_for(&session) {
             Err(_) => true,
             Ok(host) => match host.program_refusal(Some(&session.key)) {
-                Some(check) => check.await.is_some(),
+                Some(check) => check.await.is_some_and(|why| {
+                    !matches!(why, super::program_refusal::NoProgram::NoAnswer(_))
+                }),
                 None => false,
             },
         };

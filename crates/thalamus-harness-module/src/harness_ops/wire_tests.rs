@@ -13,6 +13,8 @@ use tokio::net::TcpListener;
 mod phones;
 #[path = "sample_tests.rs"]
 mod samples;
+#[path = "switched_off_tests.rs"]
+mod switched_off;
 
 const CHANNEL: u16 = 7;
 const EPOCH: u32 = 9;

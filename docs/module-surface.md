@@ -22,7 +22,9 @@ successful reply is `{"result": ...}`; a refusal is an error frame whose body is
 | `ck-thalamus-harness doctor manifest` | Print the diagnostics manifest used by `ck doctor`. |
 | `ck-thalamus-harness model-facts render --catalog <dir> --base <file> --out <dir> [--diff]` | Render the [model facts and OpenCode model list](model-facts.md) from saved catalog replies, without starting hosts or contacting Fusiform. |
 | `ck-thalamus-harness --help`, `-h` | Print usage and exit. |
-| `ck-thalamus-harness restore-install <restored-db> [--into <dir>] [--from-backup or --rollback-snapshot]` | Place a restored copy over the stopped module's store. Use `--from-backup` for an Engram restore or `--rollback-snapshot` for a local rollback copy. One is required when the copy contains sessions marked `backup: false`. See [the module README](../crates/thalamus-harness-module/README.md#operator-placing-a-restored-store). |
+| `ck-thalamus-harness restore <folder> [--check] [--json] [--replace] [--into <dir>]` | Take the backup that Engram restored to `<folder>` into use, with the module stopped: the store, the removals journal, the closed messages and the payer store, all of them or none. Also on a computer whose module has made an empty store of its own. If that store has chats, the command refuses with `live-store-has-chats`; with `--replace` they are set aside in an undo folder and are gone from this computer until `--undo`. `--check` only says whether it would work, how many chats come back and how many are here. `--json` prints the answer as one object on the last line. Afterwards nothing that waited or ran in the backup runs a second time. See [the module README](../crates/thalamus-harness-module/README.md#a-whole-backup). |
+| `ck-thalamus-harness restore --undo <undo folder> [--json] [--into <dir>]` | Put the files of an undo folder back in place, with the module stopped. What is there now moves to an undo folder of its own. |
+| `ck-thalamus-harness restore-install <restored-db> [--into <dir>] [--from-backup or --rollback-snapshot]` | Place one restored store file over the stopped module's store. For a whole backup use `restore`. Use `--from-backup` for a file from an Engram restore or `--rollback-snapshot` for a local rollback copy. One is required when the copy contains sessions marked `backup: false`. See [the module README](../crates/thalamus-harness-module/README.md#operator-placing-a-restored-store). |
 | `ck-thalamus-harness session-rows --holder <holder-record> --session <id> [--head]` | Refused: holder secrets live in the module's private vault space, which an offline command cannot read. Use the saved-rows source with rows from a private copy of the server's store instead. |
 | `ck-thalamus-harness session-rows --harness pi --file <journal> --session <id> [--head]` | Read a Pi session journal, read-only, and print its active branch as JSON lines `{"mid", "entry", "pi"}`. With `--head`, print the newest entry and the branch's latest model with its provider rules; a journal holds no context window. |
 | `ck-thalamus-harness session-rows --rows <rows.jsonl> [--head --holder <holder-record> --model <provider>/<id> --directory <folder>]` | Read a moved OpenCode 2 session's input JSONL one row at a time, oldest first. Validate and collect all projected rows before printing; no server is contacted. The `--head` mode is refused too: its live model-limits lookup needs the holder's vault-only secret. |
@@ -39,8 +41,8 @@ successful reply is `{"result": ...}`; a refusal is an error frame whose body is
 | `ck-thalamus-harness harness-move translate --subc <connection-file> --session-ref <ref> --to <harness> --model <[provider/]id> [--session-name <name>] [--through-mid <mid>] [--dry-run]` | Translate an idle head on the running module (§4). `<harness>` is `claude-code` or `opencode2`; an unqualified model id uses `anthropic`. Pass prefrontal's prepared `session_id` as `--session-name` for Claude Code only. For a real move, pass the newest source message id recorded at `/ctx-wrapup` as `--through-mid`; a preview may omit it. |
 | `ck-thalamus-harness harness-move abort --subc <connection-file> --session-ref <ref>` | Ask the running module to remove the pending translation and lift the source freeze (§4). |
 | `ck-thalamus-harness harness-move reset-destination --subc <connection-file> --session-ref <destination-ref> --source-ref <source-ref>` | Set aside an unused Claude Code destination admitted after its move was canceled (§4). |
-| `ck-thalamus-harness harness status [--json] [--subc <connection-file>]` | Print one line per agent program: its version, whether CortexKit installed it or it was found on this computer, and for a missing one the command that installs it. |
-| `ck-thalamus-harness harness install claude-code\|antigravity\|opencode [--json] [--subc <connection-file>]` | Have the running module install a program, after the person confirmed it, and show the progress until it is done. A program that is there already is left as it is; an install that runs already is joined. |
+| `ck-thalamus-harness harness status [--json] [--subc <connection-file>]` | Print one line per agent program: its version, whether CortexKit installed it or it was found on this computer, "not verified yet" for a version that the signed version list doesn't name, the version that the list has when that is newer, with the command that gets it, and for a missing program the command that installs it. |
+| `ck-thalamus-harness harness install claude-code\|antigravity\|opencode [--json] [--subc <connection-file>]` | Have the running module install a program, after the person confirmed it, and show the progress until it is done. A program that is there already is left as it is, unless it is CortexKit's own copy and its files changed: that one is downloaded again. An install that runs already is joined. |
 | `ck-thalamus-harness harness remove claude-code\|antigravity\|opencode [--json] [--subc <connection-file>]` | Have the running module remove the copies it installed itself. A person's own copy stays. |
 | `ck-thalamus-harness --manifest` | Print the registration manifest as JSON, with the built-in defaults and without starting a host. Only here it also has `cli_faces`: the names under which `ck` runs this program. |
 | `ck-thalamus-harness reclaim-lines --data <module data folder> [--dry-run]` | Delete the dead history lines of every live session in the stopped module's store, then compact the file (§3.4). |
@@ -111,6 +113,7 @@ paths if you invoke the module's `doctor check` command directly.
 | `data.permissions` | Other accounts can read or write one or more module data paths. Not checked on Windows. |
 | `opencode.machine_config` | Machine-wide settings prevent OpenCode chats. |
 | `claude_code.managed_policy` | Machine-managed policy prevents Claude Code chats. |
+| `antigravity.managed_policy` | A company's `admin_settings.json` prevents Antigravity chats. |
 
 This release reports problems but does not apply fixes automatically.
 
@@ -132,18 +135,18 @@ The manifest and `role.describe` advertise `agent-data/v1`. Its `agent-data` ser
 uses the internal bulk transport and only admits the daemon-stamped Entorhinal
 principal. The service's own `describe` names the ref kinds and formats the destination
 can import: OpenCode 2, hosted Pi, Claude Code and Antigravity, subject to the installed
-host and the format recorded in the cut (the sealed move snapshot). A chat moves only
-between computers that run the same version of its harness, except on Antigravity: a
-computer also takes chats of the older Antigravity releases that this build knows,
-because a chat goes on when the agent is updated. A chat of a newer release is refused
-`incompatible_version`. The `thalamus_agent_data`
+host and the format recorded in the cut (the sealed move snapshot). A chat
+goes on under the release that wrote it last. A computer also takes one that an older Pi, Claude
+Code or Antigravity wrote, because these go on with their chats whenever they are updated; of
+Antigravity only the releases whose steps this build knows. A chat of a newer release, and one of
+any other OpenCode release, is refused `incompatible_version`. The `thalamus_agent_data`
 migration namespace tracks the store schema for move state. This service is separate
 from the offline `move-sessions` command and the operator's `restore-agents` command.
 
 A cut carries the messages that the chat's own harness holds. A chat that has changed its
-harness has its older messages only in sealed files, which a move doesn't carry yet, so
-`prepare` refuses it as `participant_failed` with the reason `sealed_history_not_carried`.
-Nothing is frozen then.
+harness has its older messages only in sealed files, and each of its sealed parts is an item of
+the cut beside the chat. `prepare` refuses a chat whose cut lacks a part it needs as
+`participant_failed` with the reason `sealed_history_not_carried`. Nothing is frozen then.
 
 A computer that was restored from its backup lists chats whose messages are missing there. A
 move may bring such a chat only while it is known to be in use on another computer: `busy`
@@ -151,8 +154,20 @@ then answers `idle`, `diverged` answers `at_cut`, and `activate` erases the rest
 in the transaction that takes in the arriving ones. From the first `import` until the move is
 activated or aborted, the chat isn't brought back from the backup.
 
+Once `release` has closed the copy that stays here, that copy answers nobody: a chat that
+lives on another computer or in an archive has
+[one operation left here](harness-llm-runner.md#a-chat-that-lives-elsewhere), its owner's
+`session.release`, which deletes the copy. The operations of `agent-data/v1` itself go on as
+before. A later move or restore to this computer finds the closed copy and takes it up again,
+or, after its deletion, nothing: it then imports the chat as one that was never here. While
+the copy is still being deleted, `diverged` and `import` answer `unavailable`, and the driver
+repeats them. While a move that comes back is staged, the release is refused
+`session_moving`.
+
 What travels of an Antigravity chat, in its backup and in a move, are the rows of the
-agent's own database, the pictures the agent stored beside it for a tool's result, the
+agent's own database (its newest model request without the members that the agent takes out
+itself at the next one, as far as the agent's program describes them by the known names), the
+pictures the agent stored beside it for a tool's result, the
 plan text the chat started with, and the description of the steps that the agent's program
 carries, so the chat can be read without that program. The rest of the agent's folder stays
 behind: its copies of long outputs, its logs and its sign-in. A line in an old message that
@@ -176,9 +191,22 @@ Which sessions are streamed, on OpenCode 2, Pi, Claude Code and Antigravity:
   accepted by the same check; `backup: true` on another harness is refused
   `backup_unsupported`.
 
+A chat goes on whatever Engram answers about its stream. After `lease_acquiring` and other
+answers that end by themselves the module asks again, at most a minute apart. When another
+computer has the stream (`lease_held_elsewhere`, `container_handed_off`), the chat's backup
+stands still and Engram is asked again every five minutes, unless a move took the chat away
+from here. Any other refusal stops the stream until the module's next start. Health names a
+stopped stream (`agent stream stopped: <session>: <code>`), and one that Engram has taken
+nothing of for over an hour (`not backed up for over an hour: <session>: <code>`), and drops
+it when the backup goes on. `container_handed_off` is named only from the second time, because
+it is also the usual answer right after a move.
+
 The stream of a session without an agent ends with the session. Once the session was
 released or has expired and is erased here, the module discards its container
-(`session.discard`), at once and without asking Agents and Projects. The discard is owed in
+(`session.discard`), at once and without asking Agents and Projects. Before each try it asks Engram
+where the chat is (`session.status`): a store that was restored can hold a chat that goes on
+on another computer. The stream of such a chat is left alone, also when the computer that the
+backup is from still uses it, and without an answer the module asks again. The discard is owed in
 the store and repeated until Engram takes it. An agent's stream is discarded only after
 Agents and Projects has confirmed twice that the agent is deleted.
 
@@ -195,13 +223,13 @@ in another session is left out.
 
 Until its data are back, a session refuses every operation except `role.describe`,
 `session.send_status` and `session.release`, nothing of it is recovered, and its stream isn't
-written:
+written. One that is in use on another computer refuses `session.send_status`, too:
 
 | Code | Meaning |
 |---|---|
-| `session_restoring` | It is being brought back, or waits. Repeat the call after `detail.retry_after_ms`. The message is written for the person: "This chat is being brought back from the backup." |
-| `session_held_elsewhere` | It is in use on another computer, which the message names if it is known. It isn't brought back here while that is so. |
-| `session_not_backed_up` | Its data are missing and the backup doesn't hold them. It isn't tried again. |
+| `session_restoring` | It is being brought back, or waits. Repeat the call after `detail.retry_after_ms`. The message is written for the person, and `detail.reason` names the state: `restoring` ("This chat is being brought back from the backup."), `needs_folder` ("This chat comes back once its folder is chosen on this computer. It was <old folder>."; `detail.folder` holds the old folder), `still_used` ("The computer that the backup is from still uses this chat. It comes back here a few minutes after CortexKit stops there.") or `failing` ("This chat couldn't be brought back from the backup yet. CortexKit keeps trying."). With `needs_owner`, which only a message gets and which has no `retry_after_ms`, the chat is here and can be read, but no module on this computer has registered its scope, so a turn would get no account. The chat goes on once that module's data are here, too. |
+| `session_held_elsewhere` | It is in use on another computer, which the message names if it is known. It isn't brought back here while that is so. After its `session.release` the name stays held, and only a move brings the chat here. |
+| `session_not_backed_up` | Its data are missing and the backup doesn't hold them. The backup is asked again once an hour, because the chat may reach it yet: this computer wasn't signed in to it, or the old one had not sent everything. |
 
 Before a session is brought back the module asks two questions. `agent.session_residence` of
 Agents and Projects must answer `here`, `not_registered`, or `unclaimed` at epoch 0. While it
@@ -212,7 +240,38 @@ as another computer. An Engram without this operation is asked with an empty wri
 offset that no stream has. That finds a chat that this computer handed over, but on a
 computer that never held the chat it can't tell that the chat is in use elsewhere.
 
-The work for one session is that of `agent_streams.restore` below. An OpenCode 2 stream goes
+A restored store can come from a computer whose user had other folders, so a session gets this
+computer's places before anything of it is downloaded. The folder it works in is the first of
+these that is a directory here:
+
+1. the `workdir` of its scope, as `scope.describe` gives it for the live epoch, whatever epoch
+   the session was recorded under;
+2. for an agent's chat, the one approved, bound folder of the agent's project;
+3. the recorded folder.
+
+Without any of them the session waits (`needs_folder`), and nothing is downloaded or written. It
+is looked at again every minute, when somebody calls it, and when an agent comes to this
+computer. Where the harness data belong is chosen by the harness's host, as for a session that a
+move brings: a place in the module's own data folder, and for OpenCode 2 the server with the same
+part (agents' chats or all others). A place that holds something else is refused by name
+(`receiver_journal_path_taken`). The session's record, the locator of its data and the receipt of
+an earlier move are changed in one transaction before the data are written. A session whose data
+were lost on its own computer keeps every one of them.
+
+The data can be newer than the restored store, so the messages beyond it are taken in before the
+session answers again. No harness process is started for that, except OpenCode 2's server. They
+get their numbers as any message does and belong to no run, and none of their calls is made
+again. A session whose messages can't be taken in stays on the list
+(`session_intake_failed`). Then the session is declared to the billing lists, which are in no
+backup. It gets no limit for the restore, because the reader knows a reply that it counted by the
+reply's id. The limit that an earlier move set (`imported_through_bytes`,
+`imported_through_seq`) is set again behind the same reply. In the payer store every row counts
+as written at the moment of the restore, so only a read from after that lets rows be deleted.
+
+The record of a session that was over when the backup was made keeps the old computer's paths.
+Its clean-up deletes nothing outside the module's data folder and doesn't wait for it.
+
+The data themselves are written as `agent_streams.restore` below does it. An OpenCode 2 stream goes
 only to a server that isn't older than the newest version that wrote it
 (`agent_stream_host_version_differs`). After the import every message must be readable in the
 server's database, otherwise the import is taken back (`agent_stream_import_incomplete`). A
@@ -220,7 +279,8 @@ stream that gives nothing is refused (`agent_stream_empty`), never rebuilt as an
 While Engram, the network or a server is away the module waits. After any other failure it
 tries again after a minute, and the pause doubles up to six hours. Health has the component
 `chats_from_backup`: its reason names the sessions that failed, and `chats` counts those that
-wait and names those that are in use elsewhere or not backed up.
+wait and those without a folder (`needs_folder`, which is no fault), and names those that are in
+use elsewhere or not backed up.
 
 ### 2.1 Configuration
 
@@ -229,9 +289,17 @@ deployment file describes what is installed. A harness runs only when its `enabl
 is `true`. A section in the deployment file is optional: without one, the module runs the
 copy it finds on this computer, the person's own or, except for Pi, one it installed. HELLO
 still advertises all supported
-harnesses, but a send naming a harness that is disabled, or that has neither a section nor
-this search, is refused as `invalid_params {field: "harness"}`. When the search finds no
-usable copy, the send is refused as `harness_not_installed` or `harness_broken`.
+harnesses, but a send naming a harness that the user settings switch off is refused as
+`harness_broken`, with the detail `{"subject": {"harness": ...}, "cause": "switched_off"}`
+and a message that says where to switch it on. So is all other work that needs the harness:
+starting a session, a side question, an import, and a read that only the running program can
+answer (OpenCode's). What the module has stored, or can read from the harness's files, is
+still served, and a repeated send that was accepted before gets its answer. A name that this
+module doesn't know, or a harness that only the deployment file switches off, is refused as
+`invalid_params {field: "harness"}`. When the search finds no usable copy, the send is
+refused as `harness_not_installed` or `harness_broken`. A send whose model has no sign-in left
+in the vault, or is gone, is refused as `provider_not_signed_in` or `model_unknown`
+([sessions](harness-llm-runner.md#sessions)).
 
 #### User settings
 
@@ -259,7 +327,7 @@ settings are approved.
 | `payer.declare` | Session declarations, from `antigravity`, `claude_code`, `opencode`, `pi`, without repeats. | `["antigravity", "claude_code", "opencode", "pi"]` |
 | `opencode2.enabled`, `pi.enabled`, `claude_code.enabled`, `antigravity.enabled` | Allow the module to run the host when it is installed. | `true` |
 | `opencode2.fork_tools`, `pi.fork_tools`, `claude_code.fork_tools`, `antigravity.fork_tools` | Expose the host's fork tools. | `true` |
-| `opencode2.worker_server` | Place eligible new worker sessions on a separate OpenCode 2 server. | `true` |
+| `opencode2.worker_server` | Place eligible new worker sessions on a separate OpenCode 2 server. | `false` |
 | `opencode2.drain_max_minutes`, `pi.drain_max_minutes` | Minutes to drain a host before replacing it (integer from 0 through 60). | `10` |
 | `pi.sessions_max` | Maximum number of on-demand Pi processes (positive integer). Listed heads do not count. At the limit the supervisor parks the longest-idle eligible process, or refuses the new start as retryable when none can be parked. | `6` |
 | `pi.idle_stop_minutes` | Idle minutes before parking and stopping an on-demand Pi (positive integer). An active run, held message or reservation prevents idling out. The next send starts Pi on the same journal. | `2` |
@@ -297,9 +365,10 @@ dispatched call with no journaled result keeps the run `interrupted`. After seal
 the runs, the hosted Pi heads and the shared OpenCode 2 servers are asked to stop at
 the same time, so one that does not answer cannot
 use up another's opportunity to stop. The deadline a drain notice names is for the
-daemon's wait, not the module's stop. At the next start, a carried host that is now
-disabled is stopped through its holder, ending its runs `interrupted`/`runner_shutdown`
-and accepting no new sends.
+daemon's wait, not the module's stop. A changed setting comes as a `restart`, too. At the
+next start, a carried host that is now disabled is stopped through its holder and takes no
+new sends, and its runs end as cut. Each of the two OpenCode 2 servers ends only the runs of
+its own sessions.
 A change to a carried host's loaded plugin or loader folder replaces it at once.
 Changed launch settings generally drain and replace it; a sign-in-only OpenCode 2
 update can apply in place after a trial launch, as described in the [placement
@@ -326,10 +395,48 @@ Without an `opencode2` section in the deployment file, the module looks for Open
 server it starts, and runs it with four sign-in plugins that CortexKit brings. It takes the
 person's own first: `opencode` or `opencode2` in the folders of `PATH`, then in those that
 OpenCode's installers use, then in those of the [person's terminal](#programs-that-only-the-persons-terminal-finds). An entry that is a script or a launcher is followed to its program
-and never run. OpenCode 2.3.2 and every later 2.x runs. One this build wasn't checked with is
+and never run. OpenCode 2.3.2 and every later one runs, whatever its main version. One this build wasn't checked with is
 labelled `not_verified_yet`. A version that can't run doesn't end the search. With none of
 the person's that can run, the module takes the one that `ck harness install opencode`
 installed.
+
+##### The version list and its age
+
+Which versions are tested, which ones are broken and where an install comes from is in a
+signed list that the module fetches about once an hour. It ends 30 days after it was signed
+(`valid_until`). A list that was never accepted here has to be current. The last accepted one
+stays in force after its end:
+
+- What it says of versions (`label`) and which program starts goes on following it, however
+  old it is. A version that was found to be broken stays refused.
+- An install, and the first set-up of a person's own OpenCode or Pi, can use it for 90 days
+  more. Each file is named with its SHA-256, so only an older version can come, never a wrong
+  file. After that they are refused with `list_expired`, because an old list doesn't know
+  which version was found to be harmful since.
+
+Before an install uses a list that ran out, the module asks for a newer one.
+
+##### Updates of CortexKit's own copies
+
+After each check of the list, and one program at a time, the module installs a newer default
+version of each program that runs from a copy of CortexKit's own. Another set of sign-in
+plugins counts as another version of OpenCode. It asks nobody: the person agreed to the
+program when they installed it. A person's own copy, a program that isn't installed or was
+removed, and one that `config.json` names are left alone, and so is everything while the list
+has run out.
+
+- `harness.status` shows a running update like an install (`installing`). An install or a
+  removal that a person asks for goes first: one of the same program joins the update, any
+  other one ends it, and the next check begins it again.
+- The new version counts from the next start of a process, as after an install by hand. A
+  running OpenCode server is replaced only at a moment when no turn runs on it. Nothing is
+  held back or cut off for the update, unlike after an install by hand, which replaces the
+  server after `opencode2.drain_max_minutes` at the latest. Until then `harness.status` has
+  `waits_for_idle: true`.
+- An update that fails leaves the old copy in use. It is logged once per cause, shown neither
+  by `harness.status` nor by health, and tried again after pauses that double from about an
+  hour to a day. A version that doesn't start on this computer is tried again only once the
+  list changes.
 
 ##### Programs that only the person's terminal finds
 
@@ -340,9 +447,13 @@ it: `$SHELL`, else zsh, else bash, started as a login shell and interactive, bec
 files differ, and ended after 3 seconds. It gets the usual names of the environment, none of
 the module's own. The folders are kept in `login-path.json` and searched last, so an answer
 changes nothing that is found without it. The module asks once per start, and again, at
-most every five minutes, when somebody reads `harness.status` while a harness is missing. On
-Windows nothing is asked: there a service has the person's `PATH` as it was when they signed
-in.
+most every five minutes, when somebody reads `harness.status` while a harness is missing or
+calls `harness.install` for a Pi that isn't found or can't be used.
+
+On Windows a new terminal gets its `PATH` from the registry, while a service keeps the one it
+started with. So there no shell is asked: at the same moments the module reads `Path` from
+`HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment` and
+`HKCU\Environment`. The folder that fnm makes for a single PowerShell window is in neither.
 
 ##### A person's own OpenCode
 
@@ -375,7 +486,7 @@ removal is refused as `busy` while a turn, a waiting message, a side question, a
 a read uses OpenCode. Otherwise it stops both servers first. The chats stay: until OpenCode
 is installed again, sends and reads that need it are refused with `harness_not_installed`.
 
-`opencode2.worker_server` defaults to `true`. While it is enabled, a first send with a
+`opencode2.worker_server` defaults to `false`. While it is enabled, a first send with a
 non-head scope stamp can start a new session on the workers server. Explicit
 `harness.host_start` operations still use the heads server. Existing sessions keep
 their recorded server even if the setting is turned off. See the [rollback
@@ -432,11 +543,18 @@ reported as a warning. The launcher removes `CLAUSTRUM_SUBC_CONNECTION`,
 `OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE` from the combined variables,
 regardless of their source.
 
+In its manifest the module declares to the vault that it reads the logins of model
+providers, company gateways and the key of the encrypted chat files (the categories
+`llm-provider`, `llm-gateway` and `llm-runner`). The vault takes that from a module that the
+daemon marks as CortexKit's own, so removing a row on the Permissions page doesn't cut it off.
+
 The module starts the vault relay without a configuration switch. The relay gives hosted
 auth plugins access to their accounts through the module's vault grant, without giving a
 plugin a direct vault connection.
-If the relay cannot open, hosts still start without relay access to the vault and
-health reports the relay unavailable. There is no direct-connection fallback.
+If the relay cannot open, hosts still start without relay access to the vault. Health
+reports the outage while the module retries opening it with a growing delay. Once the
+relay opens, future launches get it. Hosts already running without it are left running
+and need another launch for vault access. There is no direct-connection fallback.
 A socket's path can hold about 100 characters. If the data folder's path is longer, the
 socket lies in a private folder with a short path instead ([data folder](#22-data-folder)).
 If that isn't possible either, health says that the folder's path is too long.
@@ -492,9 +610,11 @@ The store's folder, which the daemon's storage descriptor names; by default
 |---|---|
 | `store.db` | The store, at the path the daemon's descriptor names. |
 | `store.high-water`, `removals/` | Restore detection and the removals journal; see [data model](data-model.md). |
-| `closed-history/` | The encrypted old messages of chats that changed their harness, copied after `store.db` into every backup, all but its `leases/`, which belong to this computer. `restore-install --from-backup` places it together with the store. A backup of an older version doesn't have it: the store is placed alone, and a chat whose sealed part is missing refuses those messages with `sealed_part_unreadable`. The key is in the vault and comes back with the vault's own backup. |
+| `closed-history/` | The encrypted old messages of chats that changed their harness, copied after `store.db` into every backup, all but its `leases/`, which belong to this computer. `restore` and `restore-install --from-backup` place it together with the store. If `restore.json` names the entry but the folder is missing, `restore` warns on stderr and leaves the local `closed-history/` alone. A backup of an older version doesn't have it: the store is placed alone, and a chat whose sealed part is missing refuses those messages with `sealed_part_unreadable`. The key is in the vault and comes back with the vault's own backup. |
+| `closed-history-arriving/` | The sealed parts of chats that are moving here from another computer, in a folder for each move, until `agent_data.activate` puts them into `closed-history/`. A move that ends or is refused deletes its folder, and a start deletes the ones that no move owns. No backup holds it. |
 | `engram-catalog.json` | What Engram backs up: `store.db`, `payer/payer.db`, `removals/` and `closed-history/`. |
 | `harness-sign-ins.json` | For `ck doctor`: whether the vault holds a login that Claude Code, Antigravity or OpenCode would run on; see [data model](data-model.md#7-which-programs-the-sign-ins-need). |
+| `harness-updates.json` | Which versions of CortexKit's own copies came by themselves, and which update failed and when; see [updates](#updates-of-cortexkits-own-copies). |
 | `login-path.json` | The folders of the `PATH` that the person has in their terminal; see [programs that only the terminal finds](#programs-that-only-the-persons-terminal-finds). |
 | `hosts/opencode/` | `own.json` says whether a person's own OpenCode is needed, and which program was copied. `own-<version>-<digest>/` is that copy. |
 | `harnesses/` | The programs that `harness.install` installed, and in `opencode-sign-ins/` the sign-in plugins for a person's own OpenCode. |
@@ -510,15 +630,30 @@ The store's folder, which the daemon's storage descriptor names; by default
 | `payer/payer.db`, `payer/store.high-water` | The payer store Astrocyte reads who paid for each request from, and its restore detection; see [data model](data-model.md#6-the-payer-store). |
 | `moved-views/` | First views placed by `install-moved-view`. |
 | `moved-rows/` | Owner-only. Moved sessions' rows files placed by `install-moved-rows`, as `<session id>.jsonl` while they wait, renamed `<session id>.jsonl.taken` once taken in. |
-| `imports/` | The list and mapped history for each imported chat. `imports/staging/` holds copies and metadata while an install is in progress or awaiting a retry. |
+| `imports/` | The list and mapped history for each imported chat. They are deleted with the chat, which can then be imported again. `imports/staging/` holds copies and metadata while an install is in progress or awaiting a retry. |
 | `hosted-heads/<name>.json` | One owner-only record per listed Pi head. |
 | `pi-heads/<name>/agent/` | A listed head's Pi agent folder. Pi's stdout is read as RPC, and its stderr goes to `pi-heads/<name>/pi.stderr` instead of the holder's `.host.log`. |
 | `pi-sessions-agent/` | Shared agent folder prepared on demand for Pi processes started by a send, separate from listed heads' agent folders. |
-| `pi-sessions/<key>/session.jsonl` | Journal for an on-demand Pi session. Pi writes it for a new session; for an imported chat Thalamus first places an unchanged copy of the source journal here. The holder uses the same path after a park or idle stop. |
+| `pi-sessions/<key>/session.jsonl` | Journal for an on-demand Pi session. Pi writes it for a new session; for an imported chat Thalamus first places an unchanged copy of the source journal here. Its first line gets another `cwd` when the chat's first start names another folder. The holder uses the same path after a park or idle stop. |
 | `pi/roots.json` | Billing folder declarations for send-started sessions, never listed heads. A declaration gets its native session id at attach and includes the byte cutoff for a received journal. |
 | `hosted-heads-processes/` | Process records of running hosted heads. |
 | `hosts/pi/` | The person's own Pi as CortexKit runs it ([§3.5](#35-a-persons-own-pi)): `set-up.json`, a folder `own-<version>-<digest>` per copy and `sign-ins-<revision>-<digest>` per set of sign-in plugins. Absent until something needs Pi. |
 | `pi-extension-<commit>/` | The Pi extension placed for a build, named by the first nine hex digits of its commit. |
+
+#### Saved tool outputs
+
+The whole text of a tool result that was cut lies beside the module's own folder, in
+`<data home>/cortexkit/tool-outputs/thalamus-harness/<session folder>/<file>`. Both names are
+digests: the folder's of the harness and session that the call's tool route carries, the
+file's of the call's key. The same call again replaces its own file. Folders are 0700 and
+files 0600; on Windows only the person's account can open them.
+
+A file isn't encrypted, because the tool that reads it can't decrypt it, also when the
+deployment keeps sealed history. It is no store: the backup catalog doesn't name it, and no
+move carries it. The module removes a file after seven days, and the oldest ones earlier when
+its folder is over 200,000,000 bytes. It looks at its start and after each file it writes. A
+session's folder goes when the session's rows are erased. If that fails, the module logs a
+warning, and the files go by their age.
 
 After an `agent-data/v1` move, a received OpenCode 2 session's item in the shared
 store's `sessions` array has the optional `imported_through_seq`: the largest native
@@ -565,8 +700,8 @@ attests `thalamus-harness`.
 
 Every head attaches to the module through the holder process that runs Pi; there is no
 discovery file or direct attach listener. A Pi without a connection to its holder stays
-unattached. Pi 1.6.0 and every later 1.x attaches; tested are 1.6.0, 1.6.1, 1.7.0, 1.8.0,
-1.9.0, 1.9.1, 1.10.0 and 1.11.0. The extension and the module refuse any other version
+unattached. Pi 1.6.0 and every later one attaches, whatever its main version; tested are 1.6.0, 1.6.1, 1.7.0, 1.8.0,
+1.9.0, 1.9.1, 1.10.0, 1.11.0 and 1.12.0. The extension and the module refuse any other version
 alike.
 Pi's compaction and cache warming must be switched off in every admitted version.
 
@@ -664,11 +799,36 @@ it, and sends every request to the module through that listener with the token a
 bearer. The holder checks the token and passes each request to the attached module
 instance; with none attached it answers `503 recovering`.
 
+#### New models
+
+Hosted Pis ask `https://pi.dev/api/models/providers/<provider>` for their model lists, so that
+a model released after the installed Pi is offered without a restart and without a newer Pi.
+Pi asks for each provider it has a login for; the vault's placeholders count as logins. It
+keeps the answers in `models-store.json` in its agent folder. All on-demand Pis share one such
+folder, and each listed head has its own.
+
+- A running Pi looks after its sign-in packages have registered their providers, and then
+  every 30 minutes. Pi itself sends a request for a provider at most every four hours. It does
+  not limit OpenRouter's list, so the extension asks for that one only after each four hours
+  of a Pi's life. When Pi offers other models after a look, the extension tells the module, and
+  the module reads the list again.
+- When no listed head runs, the module starts a Pi only to read its list. That Pi looks for
+  at most ten seconds first. The module starts it again every four hours, and once when an
+  on-demand Pi has learned a model that the module doesn't list. It also starts one as soon as
+  the vault gives Pi's sign-in packages another login or takes one back, so that the models of
+  a new API key are offered within a few seconds. A read that fails keeps the list that was
+  published.
+
+`PI_OFFLINE`, set to anything in `pi.env` or `pi.hosted_heads.env`, turns all of these requests
+off. Pi then offers the models it was built with and the ones in its `models-store.json`.
+Without a network the lists stay as they are, and the extension says so in the log once until
+a look succeeds again.
+
 A listed head whose Pi exits is started again after one second, doubling with each start
 that fails or exits within a minute, to at most a minute, and only once the old holder,
 keeper and Pi are proven gone. If a listed head this module instance launched hasn't
 attached within 30 s, the module stops it through its holder and starts it again. An
-on-demand Pi has 10 s from launch to attach and report its installed tools; on timeout
+on-demand Pi has 60 s from launch to attach and report its installed tools; on timeout
 the module stops it and refuses the send. An attach of a held Pi the module hasn't adopted
 yet is answered `503 recovering`. On a definitive refusal, the module requests a stop
 only for the matching on-demand launch and only if it can still verify its holder. For
@@ -703,7 +863,7 @@ Example deployment `config.json` for installed Pi heads:
 ```
 
 On Windows, `pi` names the installed npm package's `dist\bundle\cli.js`, and `node`
-names the folder containing `node.exe` (Node 22.19 or newer for Pi 1.11.0). The keeper
+names the folder containing `node.exe` (Node 22.19 or newer for Pi 1.12.0). The keeper
 runs the JavaScript entry directly with `node.exe`; `.cmd` and `.bat` shims are refused
 at configuration validation. For example:
 
@@ -810,7 +970,7 @@ running it on the live store.
 Without a `pi` section in the deployment file, Pi runs from the copy a person installed.
 The module looks for `pi` (`pi.cmd` and `pi.exe` on Windows) in the folders of `PATH`, then
 in `~/.local/bin`, `~/.pi/agent/bin`, `~/.bun/bin`, `/opt/homebrew/bin`, `/usr/local/bin`,
-`~/.npm-global/bin`, Volta's folder for Pi's package and, on Windows, `%APPDATA%\npm`, and last
+`/home/linuxbrew/.linuxbrew/bin`, `~/.npm-global/bin`, on Windows `%APPDATA%\npm`, Volta's folder for Pi's package, and last
 in those of the [person's terminal](#programs-that-only-the-persons-terminal-finds). It never
 runs the file it finds, but
 the npm package `@earendil-works/pi-coding-agent` behind it: an npm link or `.cmd`, or the
@@ -832,15 +992,24 @@ names Pi, or `harness.install` is called for `pi`. The module then
   size and time of the files of Pi's own program, so files changed by hand elsewhere in a
   package go unnoticed. Node isn't copied;
 - downloads the four sign-in plugins that the signed version list names for Pi. It takes
-  the first listed set that it can read and whose plugins say they load in that Pi. If
-  none does, Pi isn't started and the refusal says which version it needs;
+  the first listed set that it can read and whose plugins name that Pi, else the first one
+  that asks for no later Pi: nobody has tested it with a newer one, and it is tried. If
+  each set asks for a later Pi, Pi isn't started and the refusal says which version it needs;
 - asks that Pi once for its models, which the served list then has at every start.
 
-Each new process looks again, so an updated Pi or a newer set counts from the next one on.
-A running Pi keeps its files until it stops, also across a module restart, and what no Pi
-uses is deleted. `harness.remove` deletes all of it, is refused as `busy` while a Pi runs,
-and leaves the person's own Pi as it is. Stored chats don't bring it back after that; new
-work does.
+Each new process looks again, so an updated Pi counts from the next one on. A newer set of
+plugins never holds up a chat: a start waits for a download only while no set here can be
+used. Otherwise it takes the first listed set that is here, else the last one that worked, and
+the newer one is downloaded in the background, at most every 15 minutes while that fails. It
+serves from the next start on. `harness.status` tells nothing of such a download.
+`set-up.json` notes the listed sets that this version of Pi can't load, so that they aren't
+downloaded again for it. A running Pi keeps its files until it stops, also across a module restart, and what no Pi
+uses is deleted. `harness.remove` deletes all of it, also once the person's own Pi is gone,
+so `ck harness remove pi` asks the module even when no Pi is found. It first stops the Pis
+that do nothing, an agent's own included, and is refused as `busy` only while a chat works in
+one, while Pi is being set up, or when a Pi doesn't end within half a minute. The person's
+own Pi stays as it is. Stored chats don't bring it back
+after that; new work does.
 
 Its settings, sessions and sign-ins are the module's own ([data folder](#22-data-folder)).
 The person's `~/.pi/agent` is neither read nor written, except by an import, which reads the
@@ -852,7 +1021,10 @@ The module declares `events_get` (query), described in
 [session events](harness-session-events.md#events_get), and `diagnostics.findings`
 (query), described [below](#diagnosticsfindings). It also declares
 `agent_streams.restore` (mutate), which `restore-agents` calls. An unscoped operator
-can rebuild missing harness data from agent streams. An Antigravity chat counts as missing
+can rebuild missing harness data from agent streams. A chat that waits after a restore of
+the store ([above](#chats-that-come-back-after-a-restore)) comes back only if the two
+questions there are answered so: one in use elsewhere is refused `session_held_elsewhere`
+and stays closed. An Antigravity chat counts as missing
 when its database is gone, damaged, or holds fewer steps than the backup. It comes back in
 the folder it had. A folder that is still there is never written into or deleted: it is
 renamed to `<folder>.set-aside-<time>`, and only while no agent runs for the chat
@@ -883,11 +1055,54 @@ install on the phone, as the computer's safety level says: with a tap, or with "
 you". `harness.remove` stays with the computer, and every other paired device or app gets
 `caller_forbidden`.
 
+A row of these three operations has `switched_off: true` while the user settings switch that
+harness off, and lacks the member otherwise. `state` still says what is on the computer, and
+an install still installs. The
+[samples](../crates/thalamus-harness-module/test-vectors/thalamus-harness-switched-off-v1/)
+hold such rows.
+
+`harness.install` has two refusals about the version list whose messages are written for the
+person:
+
+| Code | When |
+|---|---|
+| `list_expired` | The last list ran out more than 90 days ago, or the only one offered has run out, and no newer one could be fetched. The message names the day. |
+| `clock_wrong` | The list was signed more than a day after the time of this computer's clock. The message names the day that the clock shows. |
+
+A row of `harness.status` has these members about versions besides `version` and `label`:
+
+| Member | Meaning |
+|---|---|
+| `update_available` | Whether an install would bring something newer. Never for Pi, which CortexKit doesn't install. |
+| `newer_version` | The version that the list advises, when it is newer than `version`; for a person's own Pi, too. When `update_available` is `true` without it, only OpenCode's sign-in plugins are newer. |
+| `waits_for_idle` | `true` when `version` came by itself and the running OpenCode still uses the one before it. |
+
+A `failed` row has the `reason_code` `took_too_long` for a program that was started and didn't
+answer in time. A program that was just downloaded gets two minutes for its first start, and
+20 seconds later on.
+
 At most one question for each operation, and four in all, wait for the person at a time. A
-further request is refused `busy`, and its message says which question to answer first.
+further request is refused `busy`, and its message says which question to answer first. Its
+`detail.reason` is `already_asking` when the same operation waits for its answer, and
+`too_many_questions` when others take every place.
+
+A row of `harness.status`, which `harness.install` and `harness.remove` answer too, has the
+members that the [samples](../crates/thalamus-harness-module/test-vectors/thalamus-harness-install-v1.6/)
+show. On a `failed` row, `reason_code` is the cause for an app's own text: `download_failed`,
+`checksum_mismatch`, `disk_full`, `doesnt_start`, `took_too_long`, `unsafe_path` or
+`internal`. `reason` is
+for logs then, and no contract. A `failed` row of Pi **without `reason_code`** means that the
+person's own Pi can't be used, or was changed while it was copied. Nothing was downloaded
+that doesn't start, and there `reason` is the sentence to show. Beside `download_failed`,
+`connection` says why no connection came to stand, when it was the server's certificate
+(`tls_untrusted`, `tls_expired`, `tls_wrong_host`) or the computer's proxy
+(`proxy_unreachable`, `proxy_refused`, `proxy_wants_sign_in`), in the words of a run's
+`provider_code`. An app that doesn't know a cause or a word treats it like a missing one.
 
 A decline (`operator_declined`) or an unavailable prompt (`operator_presence_unavailable`)
-leaves the operation undone. Where required, confirmation applies to one request,
+leaves the operation undone. The person has 290 seconds. When the question was shown and
+nobody answered it by then, the refusal is `operator_presence_unavailable` with
+`detail.reason` `not_answered_in_time`. Where required, confirmation applies to one request,
 including previews; an approval does not carry over to a subsequent write. The session-bound
 module routes for `harness_move.freeze`, `harness_move.translate`, `harness_move.list_page`
 and `harness_move.abort` keep their existing admission and do not ask for confirmation.
@@ -903,10 +1118,10 @@ Request: `{"method":"diagnostics.findings","params":{"window_ms":21600000}}`. `w
 may be omitted or null (six hours) and must be from 1 to 604,800,000. A value out of range
 and an unknown parameter are refused `invalid_request`.
 
-The caller needs a route from a reserved module whose stamp is owned by prefrontal with
-`owner_authorized: true`, and which is either a flow's (a `flow_id`, with or without an
-agent) or an agent's own (a head scope with an `agent_id` and no `run_id`). Workers, runs,
-and routes without a stamp are refused `caller_forbidden`.
+The caller needs a route from a reserved module whose stamp says `owner_authorized: true`.
+It is either a flow's (a `flow_id`, with or without an agent, whichever module owns the
+scope) or an agent's own (a head scope of prefrontal with an `agent_id` and no `run_id`).
+Workers, runs, and routes without a stamp are refused `caller_forbidden`.
 
 | `check` | `key` | Reported while | `severity` |
 |---|---|---|---|
@@ -945,8 +1160,8 @@ changing the source. It reads OpenCode's `opencode/opencode.db` under `$XDG_DATA
 (default `~/.local/share`) or Pi's `sessions/` under `$PI_CODING_AGENT_DIR`
 (default `~/.pi/agent`). The caller names the chat by harness and native session id,
 not by file path. Import supports main chats written by OpenCode 2.4.x, 2.5.x and 2.6.x releases,
-and version 3 Pi journals with entry types known to Pi 1.11.0 (unchanged from 1.8.0
-through 1.10.0).
+and version 3 Pi journals with entry types known to Pi 1.12.0 (unchanged from 1.8.0
+through 1.11.0).
 
 OpenCode 2.6 can store attachment bytes outside a chat, even in a chat started on
 an older release. Thalamus cannot copy those attachments. Listing checks the first
@@ -955,9 +1170,10 @@ check every message in the selected chat. A `media:` attachment reference stops 
 import with `unsupported`, detail code `opencode_media_blob` and the message ID in
 `entry`. No destination chat is installed.
 
-Import also supports main chats with a stable OpenCode `1.x` writer version. If OpenCode 2
-has opened the store, it has converted them into its own tables, and those are read. If only
-OpenCode 1 has, preparation [converts the chosen chat](#chats-of-opencode-1). Listing marks these chats
+Import also supports main chats with a stable OpenCode `1.x` writer version. OpenCode 2
+converts them into its own tables when it opens the store for the first time, and a chat that
+hasn't changed since is read from those. Any other is read from OpenCode 1's tables, and
+preparation [converts the chosen chat](#chats-of-opencode-1). Listing marks these chats
 `supported: true` based on the writer version, without checking transcript shapes.
 OpenCode 2 builds before 2.1.0 stored some members under other names (`recent` on a
 compaction, `state` on text and reasoning parts, `providerState` on tool parts).
@@ -969,18 +1185,22 @@ apply to the hosted model request.
 
 | Operation | Who can call it | What it does |
 |---|---|---|
-| `import.list_sources` | Magic Context or the operator | Lists `opencode2` or `pi` chats, newest first, with their import eligibility and installed status. OpenCode eligibility is provisional until preparation or direct install checks the selected chat. A store that only OpenCode 1 has opened is listed from its own tables. An `after` cursor continues the listing; `limit` is 1–500 (default 200). For Pi, `source.skipped` counts regular `.jsonl` files without a readable session header and id. Files with other extensions, directories and symlinks do not increment it. |
+| `import.list_sources` | Magic Context or the operator | Lists `opencode2` or `pi` chats, newest first, with their import eligibility and installed status. OpenCode eligibility is provisional until preparation or direct install checks the selected chat. A chat that OpenCode 1 has the newest state of is [listed from its tables](#chats-of-opencode-1); if OpenCode 2 has an older state of it, its row has `"read_from": "opencode1"`. An `after` cursor continues the listing; `limit` is 1–500 (default 200). For Pi, `source.skipped` counts regular `.jsonl` files without a readable session header and id. Files with other extensions, directories and symlinks do not increment it. |
 | `import.prepare` | prefrontal | Reads and checks one chat exactly as install does and seals the result in private staging, without writing the destination. Call it with `request_key`, `import_id`, `source` and `tag_floor` before creating anything for the import. It returns `prepared.prepare_id` (`prep_` and 64 lowercase hex digits) and `prepared.expires_at_ms` (UTC epoch milliseconds, one hour after the snapshot was sealed). It refuses as install does (`unsupported` with the same detail, `not_found`, `already_installed`); those refusals are kept as the reply to that key. A second preparation of a source whose earlier one is still unused and unexpired, or any concurrent work on that source, is refused `busy`. A chat of OpenCode 1 can answer `state: "running"` first, see [below](#chats-of-opencode-1). |
 | `import.discard` | prefrontal | Releases an unused preparation by `prepare_id`, or by the `request_key` of its prepare request, which also stops a conversion that still runs. Exactly one of the two is given. It returns `discarded: true` for an unused, expired, already discarded or unknown id, and `discarded: false` once an install has taken the preparation, which it never undoes. |
-| `import.install` | prefrontal | Copies one chat into Thalamus, preserving OpenCode's session, message and part ids or Pi's journal bytes. It returns the new route and session reference, a list id with the list's byte count and SHA-256, and the highest number assigned to a history part. Numbering starts just above `tag_floor`; `tag_highest` is `null` if nothing was numbered. With `prepare_id` it publishes that preparation's sealed snapshot and never reads the source again; `import_id`, `source` and `tag_floor` must equal the prepare request's (`prepare_mismatch` otherwise), an expired, discarded or unknown id is refused `prepare_gone`. A retry with the same `request_key` replays its stored reply first. Another key naming an id that an install already took gets `busy` while that install is unfinished, `already_installed` once it has installed the chat, and `prepare_gone` after it was refused for good. Without `prepare_id`, a Pi install reads the source itself; `null` is invalid. An OpenCode 2 install needs `prepare_id`: without it the install is refused `invalid_params` with field `prepare_id`, and nothing is written. The one exception is a retry, with the same `request_key`, of an OpenCode 2 install that an earlier build sealed without a preparation; it finishes that install. A claim of that kind that was never sealed is removed before the refusal, so the chat can be prepared. |
+| `import.install` | prefrontal | Copies one chat into Thalamus, preserving OpenCode's session, message and part ids or Pi's journal bytes. It returns the new route and session reference, a list id with the list's byte count and SHA-256, and the highest number assigned to a history part. Numbering starts just above `tag_floor`; `tag_highest` is `null` if nothing was numbered. With `prepare_id` it publishes that preparation's sealed snapshot and never reads the source again; `import_id`, `source` and `tag_floor` must equal the prepare request's (`prepare_mismatch` otherwise), an expired, discarded or unknown id is refused `prepare_gone`. A retry with the same `request_key` replays its stored reply first. Another key naming an id that an install already took gets `busy` while that install is unfinished, `already_installed` once it has installed the chat, and `prepare_gone` after it was refused for good. Without `prepare_id`, a Pi install reads the source itself; `null` is invalid. An OpenCode 2 install needs `prepare_id`: without it the install is refused `invalid_params` with field `prepare_id`, and nothing is written. The one exception is a retry, with the same `request_key`, of an OpenCode 2 install that an earlier build sealed without a preparation; it finishes that install. A claim of that kind that was never sealed is removed before the refusal, so the chat can be prepared. A chat that was deleted here can be imported again; until its backup is deleted too, that is refused `busy`. |
 | `harness_move.list_page` | Magic Context | On the management surface, reads the installed chat's list by `list_id`, byte `offset` and `limit`. The list gives each mapped message's id, ordinal and numbered part positions. Magic Context checks the assembled bytes against the byte count and SHA-256 from install. This does not require a bound session and does not serve harness-switch lists on the management surface. |
 | `import.install_view` | prefrontal | Saves the view that Magic Context prepared for the installed chat, with or without a cut. `tag_checkpoint` must match `tag_highest`, or `tag_floor` if no parts were numbered. |
 
 An installed chat stays staged and makes no model requests. After the view is saved,
 prefrontal calls `harness.host_start` with the head's plan and then `session.adopt`.
 Host start refuses to proceed before a view is saved and applies it before history is
-numbered. After a lost install or install-view reply, retry the same request with the
-same `request_key`; do not reuse the key for a different request.
+numbered. The chat starts in the project folder that the scope of this first start names, also
+when it was imported from another folder (one that has been renamed or moved since, or a
+subfolder or git worktree of the project); a folder that isn't on this computer is refused
+`invalid_params` with problem `workdir_missing`. After a lost install or install-view reply,
+retry the same request with the same `request_key`; do not
+reuse the key for a different request.
 
 Prefrontal prepares before it creates anything for an import: `import.prepare`, then,
 only if that succeeds, the new head and its scope, then `import.install` with the
@@ -1004,8 +1224,35 @@ be installed if the destination does not yet exist.
 
 #### Chats of OpenCode 1
 
-A store that only OpenCode 1 has opened needs a conversion, which OpenCode 2 does when it
-starts. The person needn't have OpenCode 2 or open it: `import.prepare` copies the chosen chat
+OpenCode 2 converts a store once, when it opens it for the first time, and never looks at
+OpenCode 1's tables again. So a person who tried OpenCode 2 and went on in OpenCode 1 has
+chats that OpenCode 2 doesn't know, and chats of which it has an older state. Opening OpenCode
+2 again doesn't change that. The import goes by each chat, not by the store:
+
+| The chat | Read from | Its row in `import.list_sources` |
+|---|---|---|
+| In a store that only OpenCode 1 has opened, or never converted | OpenCode 1's tables | As every other |
+| Converted, then changed in OpenCode 1 | OpenCode 1's tables | With `"read_from": "opencode1"` |
+| Changed in both since | The one with the newer last message, whole. Nothing is mixed. | With `read_from` if that is OpenCode 1's |
+| Converted, not changed in OpenCode 1 since | OpenCode 2's tables | As every other |
+
+OpenCode 2 keeps the id and the time of each message that it converts. So OpenCode 1 has a chat
+newer if its newest message has no row in OpenCode 2's tables and is newer than all of the
+chat's rows there. If neither has a newer message, OpenCode 1's later change of the chat, such
+as a new title, decides. A chat that ends with a message that OpenCode 2 leaves out when it
+converts, such as the summary of a compaction, looks like one that went on. It converts to the
+same again, so nothing is lost. If the person undid the end of a chat in OpenCode 2, that end
+doesn't come back, unless the chat changed in OpenCode 1 later. A chat that was
+deleted in OpenCode 2 alone is still there in OpenCode 1, and is listed as one that was never
+converted.
+
+A chat has the same id in both programs. Once it has been imported from one, it is refused
+`already_installed` from the other. If a chat goes on in OpenCode 1 while OpenCode 2's tables
+are read for it, the preparation is refused `source_changed`, and the next one reads it from
+OpenCode 1.
+
+A chat that is read from OpenCode 1's tables needs a conversion. The person needn't have
+OpenCode 2 or open it: `import.prepare` copies the chosen chat
 out of the store, in one read transaction and also while OpenCode 1 runs, has the OpenCode 2
 that Thalamus runs chats with convert the copy, and seals the result. The person's store is
 only read, and the copy is deleted. A chat of 30,000 messages takes about 20 seconds.
@@ -1049,7 +1296,9 @@ The [OpenCode 1 examples](../crates/thalamus-harness-module/test-vectors/thalamu
 show a listing, each answer of a preparation, and the installed chat's list. A
 [second set](../crates/thalamus-harness-module/test-vectors/thalamus-import-opencode1-v2/) shows a
 chat with such a marked message, a [third](../crates/thalamus-harness-module/test-vectors/thalamus-import-opencode1-v3/)
-also one that OpenCode 2 stores nothing of. See also the [converted-chat listing and install examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-converted-v3/),
+also one that OpenCode 2 stores nothing of. The [fourth](../crates/thalamus-harness-module/test-vectors/thalamus-import-opencode1-v4/)
+is of a store that the person went back to OpenCode 1 with: a chat that was never converted, and
+one that went on afterwards. See also the [converted-chat listing and install examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-converted-v3/),
 the [v2.3 listing examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-samples-v2.3/)
 and [v2.2 recorded install, list and view examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-samples-v2.2/recorded/)
 for the approved request and reply shapes, captured from Thalamus's handlers. The
@@ -1160,6 +1409,13 @@ On OpenCode 2 tool results become parts of their assistant entry. A source row
 containing only results maps to that assistant via `merged_into`; a row that also
 contains a person's message maps to the separate OpenCode user entry. Repeated
 content ids keep their `.<n>` suffix.
+
+Each moved message keeps the run it belonged to, and `session.read` serves it with the same
+`run_id`, so an app still shows the agent's earlier answers. The records of those runs stay
+with the source: they are over, and the last message of each is its final one. Where several
+source messages became one entry, it has the run of the message it names. An `added` entry has
+the run of the entry before it. The moved replies aren't counted in the new session's usage. A
+chat that changed harness before the module did this has no runs on its moved messages.
 
 Only prefrontal prepares and commits the switch. Between those two steps, the
 operator translates the history, runs Magic Context's `ck-mc move-in` with the exact
@@ -1315,6 +1571,14 @@ The detail contains `reason: "machine_opencode_config"` and the `path` to the no
 system directory or macOS managed preferences file. A send to an existing session is
 still recorded. If its run cannot start for this reason, the run error also names the
 path. Already-running servers are unaffected.
+
+Before Antigravity starts, the module reads the settings a company can put on the computer
+for it: `/etc/antigravity/admin_settings.json` on Linux,
+`/Library/Application Support/Antigravity/admin_settings.json` on macOS and
+`%ProgramData%\Antigravity\admin_settings.json` on Windows. A proxy, a gateway or a rule
+against the plan's tools there comes before everything the module sets, and the chat's
+requests would go to the company. The module then refuses with `host_policy_refused` and names
+the file. It refuses settings it can't read as well.
 
 ## 5. Health
 
