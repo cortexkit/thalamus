@@ -110,6 +110,22 @@ struct Replies {
     waiting: HashMap<u64, tokio::sync::oneshot::Sender<Result<Value, ClientError>>>,
     /// Answers that arrived before their request was registered.
     arrived: HashMap<u64, Result<Value, ClientError>>,
+    /// The connection to the holder ended: no further answer comes.
+    ended: bool,
+}
+
+impl Replies {
+    /// Where the answer to request `id` arrives. The receiver fails once the connection has ended
+    /// without that answer.
+    fn register(&mut self, id: u64) -> tokio::sync::oneshot::Receiver<Result<Value, ClientError>> {
+        let (sender, answer) = tokio::sync::oneshot::channel();
+        if let Some(arrived) = self.arrived.remove(&id) {
+            let _ = sender.send(arrived);
+        } else if !self.ended {
+            self.waiting.insert(id, sender);
+        }
+        answer
+    }
 }
 
 /// An attachment to a holder at one generation.
@@ -370,18 +386,11 @@ impl Attached {
         id: u64,
         within: std::time::Duration,
     ) -> Result<Result<Value, ClientError>, String> {
-        let (sender, answer) = tokio::sync::oneshot::channel();
-        {
-            let mut replies = self.replies.lock().unwrap_or_else(|p| p.into_inner());
-            match replies.arrived.remove(&id) {
-                Some(arrived) => {
-                    let _ = sender.send(arrived);
-                }
-                None => {
-                    replies.waiting.insert(id, sender);
-                }
-            }
-        }
+        let answer = self
+            .replies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .register(id);
         match tokio::time::timeout(within, answer).await {
             Ok(Ok(answer)) => Ok(answer),
             Ok(Err(_)) => Err("the holder's connection ended".into()),
@@ -535,6 +544,10 @@ async fn read(
                 false
             }
         });
+        // Dropping their senders tells the requests that still wait.
+        let mut replies = replies.lock().unwrap_or_else(|p| p.into_inner());
+        replies.ended = true;
+        replies.waiting.clear();
     };
     let reply = |id: u64, answer: Result<Value, ClientError>| {
         let mut replies = replies.lock().unwrap_or_else(|p| p.into_inner());
@@ -804,9 +817,44 @@ async fn answer_plugin(
 
 #[cfg(test)]
 mod tests {
-    use super::resent_answer;
+    use super::*;
     use base64::Engine;
-    use serde_json::json;
+
+    /// A request that waits when the connection ends is told so then, and one sent afterwards at
+    /// once. Neither waits out its time limit.
+    #[tokio::test]
+    async fn requests_fail_as_soon_as_the_holders_connection_ends() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (holder, _) = listener.accept().await.unwrap();
+        let (reader, writer) = holders::halves_for_test(stream);
+        let replies = Arc::new(Mutex::new(Replies::default()));
+        let (ended_sender, ended) = tokio::sync::watch::channel(None);
+        let (events, _events) = tokio::sync::mpsc::unbounded_channel();
+        let waiting = replies.lock().unwrap().register(1);
+        let read = tokio::spawn(read(
+            reader,
+            Arc::new(tokio::sync::Mutex::new(writer)),
+            replies.clone(),
+            ended_sender,
+            ReadContext {
+                events: events.into(),
+                revoke_relay: None,
+                execute_routes: &[],
+            },
+            None,
+        ));
+        drop(holder);
+        let within = std::time::Duration::from_secs(5);
+        let told = tokio::time::timeout(within, waiting).await;
+        assert!(told.expect("the waiting request is told").is_err());
+        assert!(matches!(*ended.borrow(), Some(End::Lost(_))));
+        read.await.unwrap();
+        let later = replies.lock().unwrap().register(2);
+        assert!(later.await.is_err());
+    }
 
     fn body(value: serde_json::Value) -> String {
         base64::engine::general_purpose::STANDARD.encode(value.to_string())
