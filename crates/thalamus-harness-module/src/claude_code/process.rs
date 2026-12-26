@@ -153,7 +153,7 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 pub fn session_file(folder: &Path, project: &Path, session: uuid::Uuid) -> PathBuf {
     let project = project.to_string_lossy();
     #[cfg(windows)]
-    let project = windows_project_for_journal(&project);
+    let project = ordinary_windows_path(&project);
     config_dir(folder)
         .join("projects")
         .join(project_slug(&project))
@@ -161,19 +161,19 @@ pub fn session_file(folder: &Path, project: &Path, session: uuid::Uuid) -> PathB
 }
 
 #[cfg(any(test, windows))]
-fn windows_project_for_journal(project: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn ordinary_windows_path(path: &str) -> std::borrow::Cow<'_, str> {
     // Rust canonicalizes Windows paths to the verbatim spelling. Claude Code
     // names its journal from the ordinary drive or UNC spelling of the working directory.
-    if let Some(unc) = project.strip_prefix(r"\\?\UNC\") {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
         return format!(r"\\{unc}").into();
     }
-    let ordinary = project.strip_prefix(r"\\?\").filter(|path| {
+    let ordinary = path.strip_prefix(r"\\?\").filter(|path| {
         matches!(
             path.as_bytes(),
             [b'A'..=b'Z' | b'a'..=b'z', b':', b'\\', ..]
         )
     });
-    ordinary.unwrap_or(project).into()
+    ordinary.unwrap_or(path).into()
 }
 
 fn project_slug(project: &str) -> String {
@@ -328,7 +328,17 @@ pub fn environment(folder: &Path) -> BTreeMap<String, String> {
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_owned(),
             "1".to_owned(),
         ),
+        // A company's policy for Claude Code counts before this environment. With this
+        // switch Claude Code takes no provider, address or key from it, so a policy that
+        // the module's own check doesn't find can't send a chat elsewhere.
+        (
+            "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST".to_owned(),
+            "1".to_owned(),
+        ),
     ]);
+    // A policy may also name a proxy for the company's network. The module's gateway and MCP
+    // server are on this computer, and the gateway uses the proxy itself where one is needed.
+    env.extend(["NO_PROXY", "no_proxy"].map(|name| (name.to_owned(), "127.0.0.1".to_owned())));
     #[cfg(unix)]
     env.extend([
         ("PATH".to_owned(), "/usr/local/bin:/usr/bin:/bin".to_owned()),
@@ -410,7 +420,8 @@ pub async fn check_version(executable: &Path, folder: &Path) -> Result<&'static 
     prepare_folder(folder).map_err(|error| format!("Claude Code's folder: {error}"))?;
     let output = tokio::time::timeout(VERSION_GRACE, probe_version(executable, folder))
         .await
-        .map_err(|_| "claude --version didn't answer".to_owned())??;
+        .map_err(|_| "claude --version didn't answer".to_owned())?
+        .map_err(|error| error.to_string())?;
     let text = String::from_utf8_lossy(&output.1);
     match SUPPORTED_VERSIONS
         .iter()
@@ -427,22 +438,38 @@ pub async fn check_version(executable: &Path, folder: &Path) -> Result<&'static 
     }
 }
 
-pub(crate) async fn move_version(executable: &Path, folder: &Path) -> Result<String, String> {
-    prepare_folder(folder).map_err(|error| format!("Claude Code's folder: {error}"))?;
+pub(crate) async fn move_version(
+    executable: &Path,
+    folder: &Path,
+) -> Result<String, crate::runner::program_refusal::NoProgram> {
+    use crate::runner::program_refusal::NoProgram;
+    prepare_folder(folder)
+        .map_err(|error| NoProgram::NoAnswer(format!("Claude Code's folder: {error}")))?;
+    if executable.is_absolute()
+        && !executable
+            .try_exists()
+            .map_err(|error| NoProgram::NoAnswer(error.to_string()))?
+    {
+        return Err(NoProgram::NotInstalled);
+    }
     let (status, stdout) = tokio::time::timeout(VERSION_GRACE, probe_version(executable, folder))
         .await
-        .map_err(|_| "claude --version didn't answer".to_owned())??;
+        .map_err(|_| NoProgram::NoAnswer("claude --version didn't answer".into()))?
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::InvalidData => NoProgram::Broken(error.to_string()),
+            _ => NoProgram::NoAnswer(error.to_string()),
+        })?;
     parse_version(&String::from_utf8_lossy(&stdout))
         .filter(|version| status.success() && !version.is_empty())
         .map(str::to_owned)
-        .ok_or_else(|| "claude --version did not report a version".into())
+        .ok_or_else(|| NoProgram::Broken("claude --version did not report a version".into()))
 }
 
 #[cfg(unix)]
 async fn probe_version(
     executable: &Path,
     folder: &Path,
-) -> Result<(std::process::ExitStatus, Vec<u8>), String> {
+) -> std::io::Result<(std::process::ExitStatus, Vec<u8>)> {
     let mut probe = tokio::process::Command::new(executable);
     probe
         .arg("--version")
@@ -453,8 +480,11 @@ async fn probe_version(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let mut child = Child::spawn_watched_with(&mut probe, &[], identity::HostEnvironment::Clear)
-        .map_err(|error| error.to_string())?;
-    let mut stdout = child.stdout.take().ok_or("no stdout")?;
+        .map_err(std::io::Error::other)?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "no stdout"))?;
     read_version_output(child.wait(), &mut stdout).await
 }
 
@@ -462,7 +492,7 @@ async fn probe_version(
 async fn probe_version(
     executable: &Path,
     folder: &Path,
-) -> Result<(std::process::ExitStatus, Vec<u8>), String> {
+) -> std::io::Result<(std::process::ExitStatus, Vec<u8>)> {
     let (child, stdin, mut stdout) = windows::spawn(
         executable,
         ["--version"],
@@ -470,7 +500,7 @@ async fn probe_version(
         environment(folder),
         |_| Ok(()),
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(std::io::Error::other)?;
     drop(stdin);
     read_version_output(child.wait(), &mut stdout).await
 }
@@ -478,23 +508,22 @@ async fn probe_version(
 async fn read_version_output(
     wait: impl std::future::Future<Output = std::io::Result<std::process::ExitStatus>>,
     stdout: &mut ChildStdout,
-) -> Result<(std::process::ExitStatus, Vec<u8>), String> {
+) -> std::io::Result<(std::process::ExitStatus, Vec<u8>)> {
     let mut bytes = Vec::new();
     let read = async {
         stdout
             .take(VERSION_STDOUT_LIMIT + 1)
             .read_to_end(&mut bytes)
-            .await
-            .map_err(|error| error.to_string())?;
+            .await?;
         if bytes.len() as u64 > VERSION_STDOUT_LIMIT {
-            return Err("claude --version exceeded 64 KiB of stdout".into());
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "claude --version exceeded 64 KiB of stdout",
+            ));
         }
         Ok(())
     };
-    let (status, ()) = tokio::try_join!(
-        async { wait.await.map_err(|error| error.to_string()) },
-        read
-    )?;
+    let (status, ()) = tokio::try_join!(wait, read)?;
     Ok((status, bytes))
 }
 
@@ -873,6 +902,14 @@ pub(crate) mod tests {
                 "{name}"
             );
         }
+        // What keeps a company's policy from sending the session's requests elsewhere.
+        for (name, value) in [
+            ("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1"),
+            ("NO_PROXY", "127.0.0.1"),
+            ("no_proxy", "127.0.0.1"),
+        ] {
+            assert_eq!(env[name], value, "{name}");
+        }
         #[cfg(unix)]
         assert!(Path::new(&env["XDG_CONFIG_HOME"]).starts_with("/data/claude-code/sessions/s/home"));
         assert_eq!(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:4100");
@@ -888,6 +925,12 @@ pub(crate) mod tests {
         for (name, value) in crate::claude_code::mcp::ENVIRONMENT {
             assert_eq!(env[*name], *value, "{name}");
         }
+        assert_eq!(
+            env["MCP_TOOL_TIMEOUT"],
+            crate::claude_code::mcp::HELD_CALL_FOR
+                .as_millis()
+                .to_string()
+        );
         // Nothing of the module's own environment reaches Claude Code.
         for name in [
             "USER",
@@ -1205,12 +1248,12 @@ pub(crate) mod tests {
             (r"C:\Work Folder\repo", "C--Work-Folder-repo"),
             (r"\\?\UNC\host\share\repo", "--host-share-repo"),
         ] {
-            assert_eq!(project_slug(&windows_project_for_journal(project)), slug);
+            assert_eq!(project_slug(&ordinary_windows_path(project)), slug);
         }
         let project = format!(r"C:\{}repo", "deep\\".repeat(45));
         let verbatim = format!(r"\\?\{project}");
         assert_eq!(
-            project_slug(&windows_project_for_journal(&verbatim)),
+            project_slug(&ordinary_windows_path(&verbatim)),
             project_slug(&project),
             "the prefix is removed before truncating and hashing long project names"
         );

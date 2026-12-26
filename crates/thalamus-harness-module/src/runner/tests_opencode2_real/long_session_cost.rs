@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::sqlite_integer::read_u64;
+mod intake_cost;
 mod number_fill_cost;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};

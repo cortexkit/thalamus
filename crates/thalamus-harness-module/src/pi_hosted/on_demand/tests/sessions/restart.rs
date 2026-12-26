@@ -40,7 +40,7 @@ impl Restarted {
     async fn open(&self, generation: &Generation, launch: &str) -> (u16, Value) {
         let (status, reply) = self.endpoint.exchange_held(generation.id(), PI_OPEN, json!({
             "launch":launch, "session_file":generation.request.paths.session_file, "cwd":generation.working_dir,
-            "session_id":"native-id", "pi_version":crate::pi_head::open::SUPPORTED_PI_VERSIONS[0], "outbox":1,
+            "session_id":"native-id", "pi_version":crate::harness_versions::OLDEST_PI, "outbox":1,
             "protocol_version":PROTOCOL_VERSION, "request_id":uuid::Uuid::new_v4(),
             "model":{"provider":"mock", "id":"stand-in", "context_window":10000,"max_output_tokens":1000},
         })).await;
@@ -357,6 +357,66 @@ async fn pi_session_restart_adopts_a_busy_holder_and_reopens_from_the_record() {
 }
 
 #[tokio::test]
+async fn pi_startup_revisits_an_unreadable_directory_without_stopping_a_busy_holder() {
+    use crate::runner::host::HeldClassification;
+    use std::{fs, os::unix::fs::symlink};
+
+    let rig = SessionRig::new();
+    let (first, pid, token) = rig.first_prompt().await;
+    rig.journal_prompt(&first, false).await;
+    let run = rig.status("first").await["run_id"].clone();
+    let next = Restarted::new(&rig).await;
+    let before = next.runner.session(&rig.reference).unwrap().unwrap();
+    let folder = first.request.paths.session_file.parent().unwrap();
+    let saved = folder.with_extension("saved");
+    fs::rename(folder, &saved).unwrap();
+    // A symlink loop is unreadable even for a test process with elevated privileges.
+    symlink(folder, folder).unwrap();
+
+    let mut settings = next.settings(&rig);
+    settings.reask = Duration::from_secs(60);
+    let hosted = start_with(settings);
+    let supervisor = next.host.session_supervisor().unwrap();
+    tokio::time::timeout(WAIT, supervisor.await_startup())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        alive(pid),
+        "an unreadable path does not make a working holder idle"
+    );
+    assert_eq!(
+        next.host.held_classification(&before.key),
+        HeldClassification::Unknown
+    );
+    assert_eq!(
+        next.runner
+            .run_origin(&rig.reference, run.as_str().unwrap())
+            .unwrap()
+            .1,
+        "active"
+    );
+    assert!(next.host.session_generation(first.id()).is_none());
+
+    tokio::time::pause();
+    tokio::task::yield_now().await;
+    fs::remove_file(folder).unwrap();
+    fs::rename(saved, folder).unwrap();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::time::resume();
+    let adopted = until(|| next.host.session_generation(first.id())).await;
+    assert!(alive(pid));
+    assert_eq!(next.open(&adopted, &token).await.0, 200);
+    assert!(adopted.is_active());
+    write_journal_prompt(&adopted, true);
+    next.endpoint.take_in(&rig.reference, false).await.unwrap();
+    next.runner.host_reported(&rig.reference).await;
+    let ended = open_tests::run_end(&next.runner, &rig.binding, &run).await;
+    assert_eq!(ended["state"], "completed", "{ended}");
+    hosted.shutdown().await;
+}
+
+#[tokio::test]
 async fn pi_session_restart_stops_a_holder_with_a_partially_written_stdin_line() {
     let rig = SessionRig::new();
     pi_that_closes_stdin_mid_line(&rig);
@@ -420,6 +480,40 @@ async fn pi_session_restart_stops_idle_holder_and_sweeps_only_orphan_launch_fold
     assert!(parked.parked && parked.host.is_none());
     assert!(first.request.paths.launch_dir.is_dir());
     assert!(!orphan.exists());
+    hosted.shutdown().await;
+}
+
+/// An undo or a damaged store puts back a copy from before the chat began. The chat's words are
+/// only in its folder then, so it isn't cleared away, however long ago its bills were read.
+#[tokio::test]
+async fn pi_session_restart_keeps_the_folder_of_a_chat_that_an_older_store_does_not_name() {
+    let mut rig = SessionRig::new();
+    let (first, pid, _) = rig.first_prompt().await;
+    rig.journal_prompt(&first, true).await;
+    rig.close().await;
+    assert!(!alive(pid));
+    let forget = |conn: &rusqlite::Connection| {
+        let chat = [&rig.reference];
+        conn.execute(
+            "DELETE FROM harness_runner_session WHERE session_ref=?1",
+            chat,
+        )
+    };
+    let forgotten = open_tests::sqlite(&rig.fixture).with_conn(forget).unwrap();
+    assert_eq!(forgotten, 1);
+
+    let next = Restarted::new(&rig).await;
+    let hosted = start_with(next.settings(&rig));
+    rig.supervisor = next.host.session_supervisor().unwrap();
+    rig.supervisor.await_startup().await.unwrap();
+    assert_eq!(
+        rig.supervisor.readers_done_for_test(),
+        0,
+        "the chat counts as over"
+    );
+    rig.supervisor.maintain_billing();
+    let journal = std::fs::read_to_string(&first.request.paths.session_file).unwrap();
+    assert!(journal.contains("first prompt"), "{journal}");
     hosted.shutdown().await;
 }
 

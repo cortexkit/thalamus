@@ -1,0 +1,54 @@
+name: The conformance kit
+# Not for main.
+on:
+  push:
+    branches: ['kit-*']
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+jobs:
+  kit:
+    name: ${{ matrix.host }} ${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [opencode2, claude-code, pi]
+        shard: [1, 2, 3, 4]
+    defaults:
+      run:
+        working-directory: thalamus
+        shell: bash -o pipefail {0}
+    steps:
+      - uses: actions/checkout@v5
+        with: { path: thalamus, persist-credentials: false }
+      - uses: actions/checkout@v5
+        with: { repository: cortexkit/subconscious, ref: 3ac7d34727c8ecb3a665d8b923a2c8b8dbbadf4b, path: subconscious, persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - run: mkdir -p "$HOME/.local/share" && chmod go-w "$HOME" "$HOME/.local" "$HOME/.local/share"
+      - name: The cases
+        run: |
+          M=probes/harness-llm-runner-conformance/Cargo.toml
+          cargo build --locked --manifest-path $M --example inventory
+          mkdir -p $RUNNER_TEMP/kit
+          cargo run --quiet --locked --manifest-path $M --example inventory > $RUNNER_TEMP/kit/inventory.log
+          python3 probes/harness-llm-runner-conformance/kit_shards.py split $RUNNER_TEMP/kit/inventory.log 4 $RUNNER_TEMP/kit
+          tr ',' '\n' < $RUNNER_TEMP/kit/cases-${{ matrix.shard }}.txt | wc -l
+      - name: Run them
+        env:
+          KIT_HOST: ${{ matrix.host }}
+          KIT_OPENCODE_VERSION: '2.6.7'
+          KIT_CASES_MAX: '1000'
+          KIT_LOADER: '1'
+        run: |
+          export KIT_SUBCONSCIOUS_SOURCE=$GITHUB_WORKSPACE/subconscious LINUX_FILTERED_EVIDENCE=$RUNNER_TEMP/kit/evidence
+          mkdir -p $LINUX_FILTERED_EVIDENCE
+          KIT_CASES=$(cat $RUNNER_TEMP/kit/cases-${{ matrix.shard }}.txt) bash probes/harness-llm-runner-conformance/filtered-kit.sh 2>&1 | cut -c1-1500
+      - name: The report
+        if: ${{ !cancelled() }}
+        run: find $RUNNER_TEMP/kit/evidence -name '*report*' -type f -exec cat {} + | cut -c1-700

@@ -7,7 +7,7 @@
 //! an old store, the two would agree, and no rewind would ever be detected.
 
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -132,31 +132,31 @@ pub(crate) enum Found {
     Usable(Body),
 }
 
-pub(crate) fn read(path: &Path, module_id: &str) -> Found {
+pub(crate) fn read(path: &Path, module_id: &str) -> io::Result<Found> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Found::Missing,
-        Err(_) => return Found::Unusable("unreadable"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Found::Missing),
+        Err(error) => return Err(error),
     };
     let Ok(serde_json::Value::Object(mut object)) = serde_json::from_slice(&bytes) else {
-        return Found::Unusable("not_json");
+        return Ok(Found::Unusable("not_json"));
     };
     let Some(serde_json::Value::String(digest)) = object.remove("digest") else {
-        return Found::Unusable("no_digest");
+        return Ok(Found::Unusable("no_digest"));
     };
     let Ok(body) = serde_json::from_value::<Body>(serde_json::Value::Object(object)) else {
-        return Found::Unusable("bad_shape");
+        return Ok(Found::Unusable("bad_shape"));
     };
     if body.digest() != digest {
-        return Found::Unusable("digest_mismatch");
+        return Ok(Found::Unusable("digest_mismatch"));
     }
     if body.format != FORMAT {
-        return Found::Unusable("other_format");
+        return Ok(Found::Unusable("other_format"));
     }
     if body.module_id != module_id {
-        return Found::Unusable("other_module");
+        return Ok(Found::Unusable("other_module"));
     }
-    Found::Usable(body)
+    Ok(Found::Usable(body))
 }
 
 #[derive(Debug, Default)]

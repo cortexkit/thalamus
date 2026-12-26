@@ -209,6 +209,7 @@ async fn open_questions_are_few_and_hold_up_nothing_else() {
         assert_eq!(refused["code"], "busy", "{refused}");
         let why = refused["message"].as_str().unwrap();
         assert!(why.contains(op) && why.contains("already waits"), "{why}");
+        assert_eq!(refused["detail"]["reason"], "already_asking");
     }
     let fifth = crate::repair_hidden_pi_replies::OPERATION;
     daemon.ask(41, fifth, &repair).await;
@@ -216,6 +217,7 @@ async fn open_questions_are_few_and_hold_up_nothing_else() {
     assert_eq!(refused["code"], "busy", "{refused}");
     let why = refused["message"].as_str().unwrap();
     assert!(why.contains("4 other operations"), "{why}");
+    assert_eq!(refused["detail"]["reason"], "too_many_questions");
 
     let health = json!({"op": "health.check"});
     daemon.send(FrameType::Request, 0, 0, 42, health).await;
@@ -345,10 +347,9 @@ async fn operator_confirmation_times_out_and_withdraws_the_question() {
         (cancel.header.ty, cancel.header.channel, cancel.header.corr),
         (FrameType::Cancel, 0, prompt)
     );
-    assert_eq!(
-        daemon.reply(FrameType::Error).await["code"],
-        "operator_presence_unavailable"
-    );
+    let refusal = daemon.reply(FrameType::Error).await;
+    assert_eq!(refusal["code"], "operator_presence_unavailable");
+    assert_eq!(refusal["detail"]["reason"], "not_answered_in_time");
     daemon.disconnect().await;
 }
 
