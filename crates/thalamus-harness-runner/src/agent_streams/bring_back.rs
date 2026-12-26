@@ -288,10 +288,31 @@ pub(crate) fn importing(store: &SqliteStore, session: &str) -> Result<bool, crat
     Ok(state.as_deref() == Some(IMPORTING))
 }
 
-pub(crate) fn begin_import(store: &SqliteStore, session: &str) -> Result<(), crate::Error> {
+/// An import of the chat starts at `now`. A chat that isn't listed, because the operator
+/// restores it with its store intact, is listed from here on: after a stop half way the next
+/// start closes it and brings it back whole. In this run the background task leaves it to the
+/// operator, so it isn't due soon.
+pub(crate) fn begin_import(
+    store: &SqliteStore,
+    session: &str,
+    now: u64,
+) -> Result<(), crate::Error> {
     store.with_conn_fenced(|tx| {
         tx.execute(
-            "UPDATE harness_runner_bring_back SET state=?2 WHERE session_ref=?1",
+            "INSERT INTO harness_runner_bring_back(session_ref, state, used_at_ms, due_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(session_ref) DO UPDATE SET state=excluded.state",
+            params![session, IMPORTING, sql(now), sql(now + LONGEST_PAUSE)],
+        )
+    })?;
+    Ok(())
+}
+
+/// The operator's import of a chat that nobody waited for is whole ([`begin_import`]).
+pub(crate) fn end_import(store: &SqliteStore, session: &str) -> Result<(), crate::Error> {
+    store.with_conn_fenced(|tx| {
+        tx.execute(
+            "DELETE FROM harness_runner_bring_back WHERE session_ref=?1 AND state=?2",
             params![session, IMPORTING],
         )
     })?;
