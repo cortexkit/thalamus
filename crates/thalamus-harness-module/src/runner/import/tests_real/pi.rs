@@ -343,3 +343,135 @@ async fn real_pi_imports_the_active_path_and_applies_views() {
         scenario(source).await;
     }
 }
+
+const OLD: &str = include_str!("old-pi.jsonl");
+const OLD_ID: &str = "01a2b0aa-9880-7166-898f-b18e5fae4aa8";
+
+/// A chat that Pi 0.87.1 wrote with the released Magic Context plugin, its two markers included.
+async fn old_chat(source: PathBuf) {
+    let rig = Rig::new();
+    let folder = PathBuf::from("/tmp/paper-lanterns");
+    fs::create_dir_all(&folder).unwrap();
+    let source = source.join("sessions/project");
+    fs::create_dir_all(&source).unwrap();
+    let fixture = open_tests::fixture();
+    let hosted = rig.start(&fixture);
+    let runner = open_tests::runner(&fixture);
+    let written: Vec<Value> = OLD
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|entry: &Value| entry["type"] == "message")
+        .collect();
+    assert_eq!(written.len(), 61);
+    let mut bad = Vec::new();
+    for (cut_at, id) in [
+        (Some("73fba5db"), OLD_ID),
+        (Some("af3153ab"), "01a2b0aa-9880-7166-898f-000000000003"),
+        (None, "01a2b0aa-9880-7166-898f-000000000002"),
+    ] {
+        println!("##### cut {cut_at:?}");
+        let text = OLD.replace(OLD_ID, id);
+        fs::write(source.join(format!("2026-12-26T04-44-59-905Z_{id}.jsonl")), &text).unwrap();
+        let listed =
+            management(&runner, "magic-context", app::LIST_SOURCES, json!({"harness":"pi"})).await;
+        let row = listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["session"] == id)
+            .unwrap_or_else(|| panic!("not listed: {listed}"));
+        println!("listed {row}");
+        let reply = management(
+            &runner,
+            "prefrontal-core",
+            app::INSTALL,
+            json!({"request_key":id,"import_id":"old-pi","tag_floor":FLOOR,
+                "source":{"harness":"pi","session":id}}),
+        )
+        .await;
+        println!("installed {reply}");
+        let installed = &reply["installed"];
+        let list = list_page(&runner, &installed["list"]).await;
+        let rows = list["messages"].as_array().unwrap();
+        let mids: Vec<&str> = rows.iter().map(|row| row["mid"].as_str().unwrap()).collect();
+        let wanted: Vec<&str> = written.iter().map(|row| row["id"].as_str().unwrap()).collect();
+        println!("list has {} rows; missing {:?}; besides {:?}", mids.len(),
+            wanted.iter().filter(|id| !mids.contains(id)).collect::<Vec<_>>(),
+            rows.iter().filter(|row| !wanted.contains(&row["mid"].as_str().unwrap())).collect::<Vec<_>>());
+        println!("first {} last {}", rows[0], rows[rows.len() - 1]);
+        let mut binding = stand_in::owner();
+        binding.identity.harness = "pi".into();
+        binding.identity.session = installed["session_id_new"].as_str().unwrap().into();
+        binding.stamp.as_mut().unwrap().kind = ScopeKind::Head;
+        binding.set_folder(folder.to_str().unwrap());
+        let reference = binding.session_ref().unwrap();
+        let known: Vec<Row<'_>> = mids.iter().map(|mid| Row { mid, numbered: &[] }).collect();
+        let chat = Chat {
+            binding,
+            reference: reference.clone(),
+            native: id,
+            rows: &known,
+            highest: installed["tag_highest"].as_u64().unwrap_or(FLOOR),
+        };
+        let cut = cut_at.map_or(0, |at| mids.iter().position(|mid| *mid == at).unwrap() + 1);
+        chat.start(&runner, &rig.mc, cut, None).await;
+        let captured = rig.model.captures().len();
+        let prompt = "And what comes after the board?";
+        let sent = open_tests::went_out(&runner, &chat.binding, &json!({"send_id":prompt,"prompt":prompt})).await;
+        println!("sent {sent}");
+        let mut status = Value::Null;
+        for _ in 0..600 {
+            status = call(&runner, &chat.binding, "run.status", json!({"run_id":sent["run_id"]})).await;
+            if !matches!(status["state"].as_str(), Some("active" | "pending" | "paused")) { break; }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        println!("ended {status}");
+        let requests = rig.model.captures();
+        let Some(request) = requests.get(captured) else {
+            bad.push(format!("{cut_at:?}: no request, {status}"));
+            continue;
+        };
+        let messages = request["body"]["messages"].as_array().unwrap();
+        println!("request has {} messages", messages.len());
+        for message in messages {
+            println!("  {}", message.to_string().chars().take(170).collect::<String>());
+        }
+        let text = request["body"]["messages"].to_string();
+        for (index, entry) in written.iter().enumerate() {
+            let content = &entry["message"]["content"];
+            let words = content.as_str().map(str::to_owned).or_else(|| {
+                content.as_array()?.iter().find_map(|part| part["text"].as_str().map(str::to_owned))
+            });
+            let Some(words) = words.filter(|words| words.len() > 20) else { continue };
+            let head: String = words.chars().take(45).collect();
+            let head = json!(head).to_string();
+            let there = text.contains(head.trim_matches('"'));
+            let ordinal = mids.iter().position(|mid| *mid == entry["id"].as_str().unwrap()).map(|at| at + 1);
+            let should = ordinal.is_some_and(|at| at > cut);
+            let repeated = written.iter().filter(|other| other["message"]["content"] == *content).count() > 1;
+            if there != should && !repeated && index > 0 {
+                bad.push(format!("{cut_at:?}: message {} {} there={there} should={should}", index + 1, entry["id"]));
+            }
+        }
+        if status["state"] != "completed" { bad.push(format!("{cut_at:?}: {status}")); }
+        let read = call(&runner, &chat.binding, "session.read", json!({"limit":200})).await;
+        println!("read {} entries, more {}", read["entries"].as_array().or(read["messages"].as_array()).map_or(0, Vec::len), read["has_more"]);
+        println!("read keys {:?}", read.as_object().map(|map| map.keys().cloned().collect::<Vec<_>>()));
+    }
+    drop(runner);
+    hosted.shutdown().await;
+    println!("##### {} faults", bad.len());
+    for line in &bad { println!("BAD {line}"); }
+    assert!(bad.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a try of one chat"]
+async fn real_pi_old_magic_context_chat() {
+    if let Some(source) = isolated(
+        "runner::import::tests_real::pi::real_pi_old_magic_context_chat",
+        "PI_CODING_AGENT_DIR",
+    ) {
+        old_chat(source).await;
+    }
+}
