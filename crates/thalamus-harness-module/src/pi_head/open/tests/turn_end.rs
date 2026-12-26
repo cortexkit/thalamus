@@ -206,3 +206,69 @@ async fn draining_leaves_a_held_steer_in_pi_instead_of_starting_a_replay() {
     assert!(!f.pi.kinds().iter().any(|kind| kind == "clear_queue"));
     assert_eq!(given_to_pi(&f, 2).await.len(), 2);
 }
+
+/// While an interrupting send's stop is unsettled, the turn it stops starts nothing new:
+/// a call that comes then never reaches its provider, and a model request is refused. The
+/// stored send alone decides it, so a module that started since refuses both too. Once
+/// the stop is settled, the session's calls and model requests go through again.
+#[tokio::test]
+async fn an_interrupted_turn_starts_no_call_and_no_model_request() {
+    let f = fixture();
+    let token = open(&f, "pi-one").await["session_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let reference = reference("pi-one");
+    let sent = || {
+        let requests = f.provider.requests.lock().unwrap();
+        requests
+            .iter()
+            .filter(|(_, body)| body["name"] == "bash")
+            .count()
+    };
+    let execute = || {
+        let call = json!({"protocol_version":4, "session_id":"pi-one",
+            "request_id":uuid::Uuid::new_v4(), "call_id":"one", "call_key":"message/one",
+            "tool":"bash", "args":{"command":"true"}});
+        f.endpoint.exchange(&token, shim_v4::PI_TOOLS_EXECUTE, call)
+    };
+    let lineage = f.endpoint.runner.session(&reference).unwrap().unwrap();
+    let send = json!({"lineage": lineage.lineage, "state": "accepted",
+        "interrupt_target": {}, "delivery_id": "the-stop"});
+    f.store
+        .with_conn_fenced(|db| {
+            db.execute(
+                "INSERT INTO harness_runner_send(session_ref,send_id,seq,record)
+                 VALUES (?1,'interrupt',1,?2)",
+                [&reference, &send.to_string()],
+            )
+        })
+        .unwrap();
+    // The host has the abort already, so the refusal has nothing to wait for.
+    for attached in f.endpoint.host.attached.lock().unwrap().values() {
+        attached
+            .abort_written
+            .send_replace(Some("interrupt-send:the-stop".into()));
+    }
+
+    let (_, refused) = execute().await;
+    assert_eq!(refused["result"]["code"], "call_not_run", "{refused}");
+    assert_eq!(refused["step_asks"], "interrupt", "{refused}");
+    let step = pi_route(&f, &token, shim_v4::PI_STEP, json!({"at_ms": 1})).await;
+    assert_eq!(step["refused"], "run_cancelled", "{step}");
+    assert_eq!(sent(), 0);
+
+    f.store
+        .with_conn_fenced(|db| {
+            db.execute(
+                "DELETE FROM harness_runner_send WHERE session_ref=?1",
+                [&reference],
+            )
+        })
+        .unwrap();
+    let (_, ran) = execute().await;
+    assert_eq!(ran["result"]["outcome"], "completed", "{ran}");
+    assert_eq!(sent(), 1);
+    let step = pi_route(&f, &token, shim_v4::PI_STEP, json!({"at_ms": 2})).await;
+    assert!(step.get("refused").is_none(), "{step}");
+}

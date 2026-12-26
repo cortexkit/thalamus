@@ -1,7 +1,14 @@
 //! The OpenCode program a server is started from, and the version it says it has.
 
 use super::*;
+use crate::harness_ops::FileStamp;
 use crate::proxy_env::{Asked, Harness};
+
+#[derive(PartialEq, Eq)]
+pub(super) struct Executable {
+    path: PathBuf,
+    stamp: FileStamp,
+}
 
 impl Opencode2Host {
     /// The configuration of a server started now, and what keeps its program from being
@@ -64,9 +71,30 @@ impl Opencode2Host {
             .launch_config()
             .await
             .map_err(|refused| refused.to_string())?;
-        launcher::executable_version(&self.host_config(&found.config))
+        let path = &found.config.executable;
+        let read_stamp = || FileStamp::read(path).map_err(|error| error.to_string());
+        let executable = Executable {
+            path: path.clone(),
+            stamp: read_stamp()?,
+        };
+        if let Some((_, version)) = self
+            .probed
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(of, _)| *of == executable)
+        {
+            return Ok(version.clone());
+        }
+        let version = launcher::executable_version(&self.host_config(&found.config))
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        // A replacement while --version was running makes the answer ambiguous.
+        if executable.stamp != read_stamp()? {
+            return Err("the executable changed during the version probe".into());
+        }
+        *self.probed.lock().unwrap() = Some((executable, version.clone()));
+        Ok(version)
     }
 
     /// The version of the server that runs, or else of the executable the next one starts
@@ -77,14 +105,7 @@ impl Opencode2Host {
                 return Some(version);
             }
         }
-        let executable = self.launch_config().await.ok()?.config.executable;
-        let probed = self.probed.lock().unwrap().clone();
-        if let Some((_, version)) = probed.filter(|(of, _)| *of == executable) {
-            return Some(version);
-        }
-        let version = self.executable_version().await.ok()?;
-        *self.probed.lock().unwrap() = Some((executable, version.clone()));
-        Some(version)
+        self.executable_version().await.ok()
     }
 }
 

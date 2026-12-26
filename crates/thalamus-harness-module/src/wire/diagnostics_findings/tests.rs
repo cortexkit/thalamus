@@ -26,11 +26,20 @@ fn agent() -> ScopeAttributes {
     ScopeAttributes::new().with_agent_id(Some("watcher".into()))
 }
 
+fn basal() -> Principal {
+    Principal::Reserved {
+        module_id: "basal".into(),
+    }
+}
+
+/// The scope of an installed flow, which the module that runs flows owns.
 fn flow() -> ScopeStamp {
-    stamp(
-        ScopeKind::Ephemeral,
+    let mut stamp = stamp(
+        ScopeKind::Head,
         ScopeAttributes::new().with_flow_id(Some("stuck-chats".into())),
-    )
+    );
+    stamp.owner = basal();
+    stamp
 }
 
 /// A module whose health is good, with the runner of `fixture`.
@@ -181,19 +190,23 @@ async fn a_flow_and_an_agents_route_are_answered_and_a_workers_is_refused() {
 
 #[test]
 fn only_a_stamp_the_daemon_authorizes_for_an_agent_or_a_flow_is_admitted() {
-    let basal = Principal::Reserved {
-        module_id: "basal".into(),
-    };
+    let basal = basal();
     let refused = |principal: Option<&Principal>, stamp: ScopeStamp| {
         let (code, _) = admit(principal, Some(&stamp)).expect_err("admitted");
         assert_eq!(code, "caller_forbidden");
     };
     assert!(admit(Some(&basal), Some(&flow())).is_ok());
+    // A flow of an agent's own, and a call that a flow makes for one agent out of several.
+    for kind in [ScopeKind::Head, ScopeKind::Ephemeral] {
+        let mut own = stamp(kind, agent().with_flow_id(Some("stuck-chats".into())));
+        own.owner = basal.clone();
+        assert!(admit(Some(&basal), Some(&own)).is_ok());
+    }
     assert!(admit(Some(&basal), Some(&stamp(ScopeKind::Head, agent()))).is_ok());
     refused(None, flow());
     refused(Some(&Principal::Direct), flow());
     refused(Some(&basal), flow().with_owner_authorized(false));
-    let mut foreign = flow();
+    let mut foreign = stamp(ScopeKind::Head, agent());
     foreign.owner = basal.clone();
     refused(Some(&basal), foreign);
     refused(

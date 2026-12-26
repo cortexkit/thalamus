@@ -9,10 +9,14 @@ use subc_protocol::{
 };
 use tokio::net::TcpListener;
 
+#[path = "choose_folder_tests.rs"]
+mod choose_folder;
 #[path = "phone_tests.rs"]
 mod phones;
 #[path = "sample_tests.rs"]
 mod samples;
+#[path = "switched_off_tests.rs"]
+mod switched_off;
 
 const CHANNEL: u16 = 7;
 const EPOCH: u32 = 9;
@@ -170,6 +174,7 @@ fn harness_management_manifest_declares_queries_and_mutations() {
         ("harness.status", "query"),
         ("harness.install", "mutate"),
         ("harness.remove", "mutate"),
+        ("agent_streams.choose_folder", "mutate"),
     ] {
         let operation = roles
             .iter()

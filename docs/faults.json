@@ -1,0 +1,52 @@
+[
+ {
+  "name": "old-copy-kept-in-memory",
+  "file": "crates/thalamus-harness-runner/src/runner/agent_data.rs",
+  "from": "        self.store.returned(key, rebuilt);\n        self.forget_display(key);",
+  "to": "        self.forget_display(key);",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ],
+  "tests": "native_session a_chat_whose_records"
+ },
+ {
+  "name": "side-question-without-its-model",
+  "file": "crates/thalamus-harness-runner/src/runner/fork/state.rs",
+  "from": "        flight.route = flight.route.or_else(|| {",
+  "to": "        let _: Option<(String, String)> = flight.route.clone().or_else(|| {",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ],
+  "tests": "a_fork_without_a_known_account"
+ },
+ {
+  "name": "gateway-asked-by-the-served-name",
+  "file": "crates/thalamus-harness-runner/src/runner/fork/ops_impl.rs",
+  "from": "                provider = chosen.provider;",
+  "to": "                let _ = &mut provider;",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ],
+  "tests": "a_fork_without_a_known_account"
+ },
+ {
+  "name": "refused-start-reads-as-finished",
+  "file": "crates/thalamus-harness-runner/src/runner/send.rs",
+  "from": "                        super::events::mark_not_delivered(&mut send, reason);",
+  "to": "                        send.prompt = None;\n                        send.delivered = Some(Delivered::new(\"not_sent\"));",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ],
+  "tests": "tests_model_unavailable tests_plan_wait ended_scope"
+ },
+ {
+  "name": "words-only-warn",
+  "file": "crates/thalamus-harness-runner/src/runner/block_order.rs",
+  "from": "                (current.is_empty() || !orders.is_empty()).then_some(orders),\n                mismatch,",
+  "to": "                (current.is_empty() || !orders.is_empty()).then_some(orders),\n                mismatch || true,",
+  "pkgs": [
+   "thalamus-harness-runner"
+  ],
+  "tests": "block_order"
+ }
+]

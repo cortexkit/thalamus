@@ -199,12 +199,20 @@ export function createBaseFiles(dir: string | undefined, now: () => number = Dat
         onError(error);
       }
     },
-    // Fork `id`'s base as it was written, or undefined when there is none to read.
+    // Fork `id`'s base as it was written, or undefined when there is none. Throws when it is
+    // there and can't be read now: another base must not take its place.
     load(id: string): ForkBase | undefined {
       const path = file(id);
       if (path === undefined) return undefined;
+      let text: string;
       try {
-        const base = JSON.parse(readFileSync(path, "utf8")) as Partial<ForkBase> | null;
+        text = readFileSync(path, "utf8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+        throw error;
+      }
+      try {
+        const base = JSON.parse(text) as Partial<ForkBase> | null;
         if (!base || typeof base.head !== "object" || base.head === null || !Array.isArray(base.messages)) return undefined;
         const generation = Number.isSafeInteger(base.generation) ? { generation: base.generation } : {};
         return { head: base.head, messages: base.messages, notes: Array.isArray(base.notes) ? base.notes : undefined, ...generation };

@@ -26,14 +26,29 @@ fn session_event_manifest_declares_filter_headers() {
             .iter()
             .find(|event| event.name == name)
             .expect("each session event must be declared");
-        assert_eq!(
-            event.headers,
-            vec!["session_ref".to_owned(), "agent".to_owned()],
-            "{name}"
-        );
+        let headers: &[&str] = match name {
+            "turn_started" | "turn_ended" => &["session_ref", "agent", "run_id"],
+            _ => &["session_ref", "agent"],
+        };
+        assert_eq!(event.headers, headers, "{name}");
         let summary = event.summary.as_deref().expect("a card needs its words");
         assert!(!summary.ends_with('.') && !summary.contains('_'), "{name}");
     }
+}
+
+/// The vault gives the module what it declares, so a person who removes a row on the Permissions
+/// page can't cut every chat off from its login. It declares reading and nothing else.
+#[test]
+fn manifest_declares_to_the_vault_what_the_module_reads() {
+    let manifest = serde_json::to_value(wire::manifest(None)).unwrap();
+    assert_eq!(
+        manifest["provider_declarations"],
+        serde_json::json!({"claustrum": {"v": 1, "grants": [
+            {"category": "llm-provider", "operation": "read"},
+            {"category": "llm-gateway", "operation": "read"},
+            {"category": "llm-runner", "operation": "read"},
+        ]}})
+    );
 }
 
 /// The CortexKit apps and `ck` show a module by its manifest's `display_name`, on their

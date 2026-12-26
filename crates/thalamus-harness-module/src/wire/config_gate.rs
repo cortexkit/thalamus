@@ -222,7 +222,12 @@ impl Replies {
         Ok(Loaded {
             config: LaunchConfig::resolve(deployment, settings).beside(user_path),
             report: selected.report,
-            unapproved: None,
+            unapproved: selected.refused.map(|reason| {
+                (
+                    format!("the approved settings can't be used as a whole: {reason}; what this version doesn't know gets its default"),
+                    start_hold::partly_approved_sentence(&reason),
+                )
+            }),
         })
     }
 
@@ -321,9 +326,16 @@ fn select(reply: ConfigGetReply) -> Selection {
         if !last_view {
             return None;
         }
-        let settings = view_settings(&view)
-            .map_err(|reason| refused = Some(reason))
-            .ok()?;
+        let settings = match view_settings(&view) {
+            Ok(settings) => settings,
+            Err(reason) => {
+                refused = Some(reason);
+                // With no stamp the person's file is the only authority, and a mistake in it
+                // starts nothing.
+                return (view.status != ConfigStatus::Unstamped && is_ours(&view))
+                    .then(|| settings::usable(&view.effective))?;
+            }
+        };
         if report.is_none()
             && reply.declaration_pending.is_some()
             && view.status == ConfigStatus::Active
@@ -344,21 +356,25 @@ fn select(reply: ConfigGetReply) -> Selection {
     }
 }
 
-fn view_settings(view: &ConfigView) -> Result<settings::Settings, String> {
-    if view.project_id.is_some()
-        || view.layers.iter().any(|snapshot| {
-            snapshot.layer != ConfigLayer::User
-                || snapshot.module_id != MODULE_ID
-                || snapshot.project_id.is_some()
-                || snapshot.workspace_id.is_some()
+/// Whether `view` holds this module's settings from the person's own file and nothing else.
+fn is_ours(view: &ConfigView) -> bool {
+    view.project_id.is_none()
+        && view.layers.iter().all(|snapshot| {
+            snapshot.layer == ConfigLayer::User
+                && snapshot.module_id == MODULE_ID
+                && snapshot.project_id.is_none()
+                && snapshot.workspace_id.is_none()
         })
-        || view.sources.values().any(|source| {
-            !matches!(
+        && view.sources.values().all(|source| {
+            matches!(
                 source,
                 subc_config::Layer::Default | subc_config::Layer::User
             )
         })
-    {
+}
+
+fn view_settings(view: &ConfigView) -> Result<settings::Settings, String> {
+    if !is_ours(view) {
         return Err("configuration view is not for this module's user layer".into());
     }
     settings::from_effective(&view.effective)

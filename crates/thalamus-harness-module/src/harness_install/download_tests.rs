@@ -431,3 +431,56 @@ fn a_program_is_downloaded_through_the_computers_proxy() {
     std::io::Read::read_to_string(&mut read.unwrap(), &mut text).unwrap();
     assert_eq!(text, "a program");
 }
+
+#[test]
+fn a_download_that_finds_no_connection_says_why() {
+    use crate::upstream_tls::proxy_tests::{in_a_process_of_its_own, Answers, Certificate, Proxy};
+    const EXPECTED: &str = "THALAMUS_TEST_EXPECTED_FAULT";
+    let name = "harness_install::download_tests::a_download_that_finds_no_connection_says_why";
+    let folder = tempfile::tempdir().unwrap();
+    // Trusted by nobody: the process that asks isn't told of it.
+    let certificate = Certificate::new(folder.path(), &["registry.npmjs.org"]);
+    let server = certificate.server("a program");
+    for (answers, expected) in [
+        (Some(Answers::Refuses(403)), "proxy_refused"),
+        (Some(Answers::Refuses(407)), "proxy_wants_sign_in"),
+        (None, "proxy_unreachable"),
+        (Some(Answers::Connects), "tls_untrusted"),
+    ] {
+        let proxy = Proxy::start(answers.unwrap_or(Answers::Connects), server);
+        let url = match answers {
+            Some(_) => proxy.url(),
+            None => {
+                let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                format!("http://{}", closed.local_addr().unwrap())
+            }
+        };
+        let settings = [("HTTPS_PROXY", url.as_str()), (EXPECTED, expected)];
+        if in_a_process_of_its_own(name, &settings) {
+            continue;
+        }
+        let from = "https://registry.npmjs.org/@anthropic-ai/claude/-/claude.tgz";
+        let source = download::source(DiscoverableHarness::ClaudeCode, from).unwrap();
+        let file = tempfile::tempfile().unwrap();
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().build().unwrap();
+        let read = runtime
+            .block_on(async { download::verified(source, file, "", None, |_| {}).await })
+            .unwrap_err();
+        let expected = std::env::var(EXPECTED).unwrap();
+        assert_eq!(read.cause, FailureCause::DownloadFailed);
+        assert_eq!(read.connection.map(Fault::code), Some(&*expected));
+        let place = std::env::var("HTTPS_PROXY").unwrap();
+        let words = match &*expected {
+            "tls_untrusted" => "this computer doesn't trust the server's certificate",
+            _ => place.strip_prefix("http://").unwrap(),
+        };
+        assert!(read.reason.contains(words), "{read}");
+        return;
+    }
+}
+
+/// The error of a download that found no connection because of `connection`.
+pub(crate) fn not_connected(words: &str, connection: Fault) -> InstallError {
+    download::not_connected(words, Some(connection))
+}

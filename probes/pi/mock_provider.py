@@ -137,6 +137,15 @@ class Mock(BaseHTTPRequestHandler):
         users = [m for m in messages if m.get("role") == "user"]
         newest_user = _text_of(users[-1]) if users else ""
         has_tool_result = bool(messages) and messages[-1].get("role") == "tool"
+        if "PI_PLAN_PAUSE" in newest_user and has_tool_result:
+            with Mock.lock:
+                # The tool result reaches the upstream once at the limit and once after it.
+                first = sum("PI_PLAN_PAUSE" in json.dumps(r["body"]) and
+                            r["body"].get("messages", [{}])[-1].get("role") == "tool"
+                            for r in Mock.requests) == 1
+            if first:
+                return self._error(429, "PROBE_PI_PLAN_LIMIT", "usage_limit_reached",
+                                   resets_at=int(time.time()) + 300)
         if "HOLD_FIRST_REPLY" in newest_user:
             with Mock.lock:
                 first = not Mock.held_first_reply
@@ -451,8 +460,8 @@ class Mock(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
-    def _error(self, status, message):
-        raw = json.dumps({"error": {"message": message, "type": "invalid_request_error"}}).encode()
+    def _error(self, status, message, kind="invalid_request_error", **other):
+        raw = json.dumps({"error": {"message": message, "type": kind, **other}}).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))

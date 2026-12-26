@@ -237,9 +237,31 @@ impl Opencode2Host {
             let landed = match client.message(&input.session, &input.subject).await {
                 Ok(Some(row)) => {
                     self.land_found(&row, &input.subject);
+                    // Asked after the read: a stop that comes later finds the prompt itself.
+                    if let Some((runner, reference)) =
+                        self.stopped_resume(&input.session, &input.subject)
+                    {
+                        runner.stop_late_trigger(&reference, &input.subject).await;
+                    }
                     true
                 }
                 Ok(None) => {
+                    // It can wait in the session's inbox, where the next message would run it.
+                    if self
+                        .stopped_resume(&input.session, &input.subject)
+                        .is_some()
+                    {
+                        if let Err(error) = super::ended_runs::withdraw_unstored(
+                            &client,
+                            &input.session,
+                            &input.subject,
+                        )
+                        .await
+                        {
+                            tracing::debug!(target: "opencode2", op = %op_id, %error,
+                                "a stopped run's resume prompt couldn't be taken back yet");
+                        }
+                    }
                     let now = self.unresolved.now();
                     let Some(since) = input.absent_since else {
                         if let Some(noted) = self
