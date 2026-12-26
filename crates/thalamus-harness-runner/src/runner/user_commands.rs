@@ -289,16 +289,6 @@ impl Runner {
                     .write(session_ref, |tx| tx.put_user_command(&record))?;
                 continue;
             }
-            // Runner CONTRACT §9.10: stop pulling after an
-            // hour and say no result arrived. It does not establish failure.
-            if now.saturating_sub(record.started_ms) >= HOUR_MS {
-                record.cutoff(now);
-                self.store
-                    .write(session_ref, |tx| tx.put_user_command(&record))?;
-                self.command_tasks
-                    .forget_call(session_ref, &record.call_key);
-                continue;
-            }
             if now < self.command_tasks.started_ms.saturating_add(PULL_MS) {
                 continue;
             }
@@ -396,6 +386,7 @@ impl Runner {
     }
 
     async fn pull_user_command(&self, session_ref: &str, key: &str) -> Result<bool, Refusal> {
+        let began = self.now();
         let (record, route) = {
             let _guard = self.lock(session_ref).await;
             let Some(session) = self.session(session_ref)? else {
@@ -411,13 +402,6 @@ impl Runner {
                 return Ok(false);
             };
             if !record.active() {
-                return Ok(false);
-            }
-            if self.now().saturating_sub(record.started_ms) >= HOUR_MS {
-                let mut record = record;
-                record.cutoff(self.now());
-                self.store
-                    .write(session_ref, |tx| tx.put_user_command(&record))?;
                 return Ok(false);
             }
             (record, CommandRoute::from(&session))
@@ -469,10 +453,12 @@ impl Runner {
             return Ok(false);
         }
         let before = latest.clone();
-        if received.saturating_sub(latest.started_ms) >= HOUR_MS {
+        latest.apply_late(&stored, received);
+        // Runner CONTRACT §9.10: stop pulling after an hour and say no result arrived. It does
+        // not establish failure. The hour can pass in a sleep, with the result in the feed since
+        // before it, so a pull that began after the hour comes first.
+        if latest.active() && began.saturating_sub(latest.started_ms) >= HOUR_MS {
             latest.cutoff(received);
-        } else {
-            latest.apply_late(&stored, received);
         }
         if latest != before {
             self.store

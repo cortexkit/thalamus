@@ -1079,7 +1079,7 @@ impl Runner {
             .host_for(&session)?
             .unavailable_cause(&session.key, &host.id)
         {
-            self.host_waiting(session_ref, Some(cause))?;
+            self.host_failed_before(session_ref, cause)?;
         }
         // No step runs on an ended host, so no call of it is out. An idle host has none
         // running either, but only as of the read: a call handed out since then belongs
