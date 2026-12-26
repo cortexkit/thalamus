@@ -814,10 +814,17 @@ impl Runner {
                     .as_str()
                     .unwrap_or_default()
                     .to_owned();
+                // A harness that takes in the history of a changed chat can report its calls.
+                let kept = self.store.snapshot(&subscription.session_ref, |tx| {
+                    Ok(tx.kept_calls(&mid)?.take(&call))
+                })?;
                 let own = event["event"]["call_key"].as_str().map(str::to_owned);
                 // The key the call is served under, replays included: a call a moved
                 // session imported keeps its old runner's key and names that runner.
                 let served = self.store.snapshot(&subscription.session_ref, |tx| {
+                    if kept.is_some() {
+                        return Ok(None);
+                    }
                     let index = super::call_identity::index_of(tx);
                     let keyed = if pi && !call.is_empty() {
                         Some(keys.pi_named(&index, &mid, &call)?)
@@ -858,6 +865,9 @@ impl Runner {
                     if let Some(pin) = pin {
                         event["event"]["schema_pin"] = json!(pin);
                     }
+                }
+                if let Some(kept) = kept {
+                    super::read::kept::announce(&mut event["event"], &kept);
                 }
             }
             if event["event"]["type"] == "tool_started" {

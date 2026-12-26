@@ -410,6 +410,14 @@ impl<'a, W: Write> Destination<'a, W> {
         }
     }
 
+    /// Whether a session of this runner goes on with the chat, and so serves its calls.
+    fn keeps_calls(&self) -> bool {
+        match self {
+            Self::OpenCode(transcript) => !transcript.is_for_broca(),
+            Self::Claude(..) | Self::Antigravity(_) | Self::Pi(_) => true,
+        }
+    }
+
     fn finish(self, numbers: Numbers) -> Result<Finished, Refusal> {
         match self {
             Self::Claude(mut mapping, mut transcript) => {
@@ -1978,6 +1986,12 @@ impl Runner {
     ) -> Result<Finished, Refusal> {
         let forward = head.session.harness == OPENCODE2;
         let carry_cuts = destination.carries_cuts();
+        // After a border the facts of the calls go along beside their messages.
+        let keeps_calls = border.is_none() && destination.keeps_calls();
+        // A body without an id of its own holds the message apart from what stands beside it.
+        let bare = super::store::entry_codec::for_session(&head.session)
+            .map_err(|_| unavailable("the source's harness has no entry codec"))?
+            .ids_from_index();
         let parked = (!forward && (head.session.host.is_none() || head.session.content.is_some()))
             .then(|| ParkedJournal::open(reference, &head.session, &self.store.content))
             .transpose()?;
@@ -2078,7 +2092,7 @@ impl Runner {
                 next = entry.ordinal + 1;
                 let body = body.map(Arc::new);
                 let source = mapping::Source {
-                    mid: entry.mid,
+                    mid: entry.mid.clone(),
                     ordinal: line.mapped(entry.ordinal),
                 };
                 if let Some(detail) = destination.detail() {
@@ -2091,6 +2105,14 @@ impl Runner {
                         detail.source(ordinal, body.clone())?;
                     }
                     detail.moved.push(source.mid.clone());
+                }
+                if let Some(body) = body.as_deref().filter(|_| keeps_calls) {
+                    let message = if bare { &body["message"] } else { body };
+                    let calls = self.served_calls(reference, &head.session, &entry, message)?;
+                    destination
+                        .spool()
+                        .keep_calls(&source.mid, &calls)
+                        .map_err(unavailable)?;
                 }
                 let suffixes = rides.remove(&source.mid).unwrap_or_default();
                 let cuts = bound.remove(&source.mid).unwrap_or_default();

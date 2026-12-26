@@ -5,7 +5,10 @@ use super::{
     result_cuts::CarriedCut,
     transcript::{MoveRow, Position},
 };
-use crate::runner::store::moved_messages::MovedMessage;
+use crate::runner::store::{
+    kept_calls::{self, KeptCall},
+    moved_messages::MovedMessage,
+};
 use crate::runner_snapshot::display::Delivery;
 use crate::sqlite_integer::{optional_sql_i64, read_optional_u64, read_u64, sql_i64};
 use cortexkit_role_llm_runner::tool_result_limit::ResultCut;
@@ -659,6 +662,26 @@ impl Spool {
         self.db.execute_batch("COMMIT")
     }
 
+    /// Keep what the source serves for `calls`, the calls of its message `mid`. The destination's
+    /// reply made from that message gets them ([`Self::publish_display`]).
+    pub(super) fn keep_calls(&self, mid: &str, calls: &[KeptCall]) -> io::Result<()> {
+        if calls.is_empty() {
+            return Ok(());
+        }
+        self.check_deadline()?;
+        let value = serde_json::to_string(calls)?;
+        if value.len() > crate::runner_snapshot::display::FACT_BYTES {
+            return Err(io::Error::other(
+                "the facts of a message's calls exceed the move byte limit",
+            ));
+        }
+        self.db
+            .prepare_cached("INSERT INTO facts(kind,source,value,element) VALUES (?1,?2,?3,0)")
+            .and_then(|mut insert| insert.execute(params![kept_calls::KIND, mid, value]))
+            .map(drop)
+            .map_err(io_error)
+    }
+
     /// The sends that wrote source message `mid`, in their order.
     pub(super) fn deliveries(&self, mid: &str) -> io::Result<Vec<Delivery>> {
         let mut statement = self
@@ -813,8 +836,8 @@ impl Spool {
             .db
             .prepare(
                 "SELECT f.kind, f.source, dest.mid, f.value, f.element FROM facts f
-             LEFT JOIN moves src ON src.source_mid=f.source AND f.kind IN ('message','cut_calls','reply_method')
-             LEFT JOIN moves dest ON dest.entry=CASE WHEN f.kind='reply_method' THEN src.entry
+             LEFT JOIN moves src ON src.source_mid=f.source AND f.kind IN ('message','cut_calls','reply_method','calls')
+             LEFT JOIN moves dest ON dest.entry=CASE WHEN f.kind IN ('reply_method','calls') THEN src.entry
                                                 ELSE coalesce(src.entry,src.merged_into) END
             WHERE f.kind='rich_ui' OR dest.mid IS NOT NULL
             ORDER BY f.kind,coalesce(dest.mid,f.source),f.source,f.seq",
@@ -869,7 +892,7 @@ struct DisplayRow {
 
 impl DisplayRow {
     fn is_scalar(kind: &str) -> bool {
-        matches!(kind, "rich_ui" | "reply_method")
+        matches!(kind, "rich_ui" | "reply_method" | kept_calls::KIND)
     }
 
     fn new(kind: String, id: String) -> Self {

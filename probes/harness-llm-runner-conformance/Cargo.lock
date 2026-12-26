@@ -2395,6 +2395,7 @@ dependencies = [
  "base64 0.23.1",
  "indexmap",
  "quick-xml",
+ "serde",
  "time",
 ]
 
@@ -3329,6 +3330,7 @@ dependencies = [
  "jiff",
  "jsonschema",
  "libc",
+ "plist",
  "rand 0.8.7",
  "rusqlite",
  "rustix",

@@ -324,6 +324,9 @@ fn opencode2_target(
                 .find(|registration| registration.names.iter().any(|n| n == name))
                 .map(|r| r.module_id.clone())
         });
+    if let (Some(mid), Some(id)) = (message["id"].as_str(), item["id"].as_str()) {
+        super::read::kept::refer(tx, mid, id, &mut result)?;
+    }
     if result.content.is_empty() {
         if let Some((mime, bytes)) = blocks.iter().find_map(|block| {
             let mime = block["mime"]
@@ -1007,6 +1010,9 @@ impl Runner {
             let found = registrations.find(|registration| own(&registration.names))?;
             Some(found.module_id.clone())
         });
+        self.store.snapshot(session_ref, |tx| {
+            super::read::kept::refer(tx, mid, part, &mut target)
+        })?;
         if output.is_empty() {
             let stored = |step: &str, sha256: &str| {
                 super::attachments::step_picture(reader.as_deref()?, step, 0, sha256)

@@ -1467,6 +1467,8 @@ async fn harness_move_costs_the_same_whatever_lies_below_the_border() {
 
 #[path = "list.rs"]
 mod list;
+#[path = "plain_calls.rs"]
+mod plain_calls;
 #[path = "runs.rs"]
 mod runs;
 #[path = "to_pi.rs"]

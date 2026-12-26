@@ -2000,7 +2000,10 @@ id>`, which the Pi extension sends too when it runs the call in the module; on
 Antigravity it is `g:<conversation id>/<message id>/<call id>`. A session
 moved here from another runner with `move-sessions` keeps that runner's keys for the
 calls it held, and each such call is served with `call_carrier` naming that runner (`call_identity`, `imported_call_carrier`). A call made after the move has this
-module's key and no carrier.
+module's key and no carrier. A chat that changes its harness here keeps its calls' keys in the
+same way, together with their pins, times and reasons: in the new session each of them is served
+with `call_carrier`, also when this module made the key. So a chat that changes its harness again,
+or moves to another computer, still names the runner that made each key first.
 
 `run.tool_calls` (`run_tool_calls`, every host) lists a run's calls in the order the
 model made them, each at its reply's ordinal and its position among that reply's calls,

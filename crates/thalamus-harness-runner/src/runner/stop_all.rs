@@ -422,15 +422,13 @@ mod tests {
         assert!(!ended().await);
         let write = |record: &str| {
             let sql = "UPDATE harness_runner_run SET record=?1 WHERE run_id=?2";
-            let changed = f
-                .store
-                .with_conn(|conn| Ok(conn.execute(sql, [record, run])?));
+            let changed = f.store.with_conn(|conn| conn.execute(sql, [record, run]));
             assert_eq!(changed.unwrap(), 1);
         };
         let read = "SELECT record FROM harness_runner_run WHERE run_id=?1";
         let record: String = f
             .store
-            .with_conn(|conn| Ok(conn.query_row(read, [run], |row| row.get(0))?))
+            .with_conn(|conn| conn.query_row(read, [run], |row| row.get(0)))
             .unwrap();
         write("{");
         assert!(!ended().await);

@@ -252,7 +252,7 @@ It checks CortexKit and says what is wrong and what to do. It also works while C
 
 **Claude Code, OpenCode or Antigravity is refused on a computer that a company manages.** The company's own rules for these programs can prevent what CortexKit needs, or send your chats to the company's own address or proxy instead of the account you chose. `ck doctor` says so, and whoever manages the computer can change it. If your company only watches how Claude Code is used, your chats work, and the company can see them as well.
 
-**A Fonso can't move to another computer because of its program.** For OpenCode, both computers need the same version. For Pi, Claude Code and Antigravity, the new computer needs the same version or a newer one. An idle Pi chat with no version seen since this module started uses the version that would open it now. Your own copy may have updated itself on one of the computers. Update it on the other, then move the Fonso again.
+**A Fonso can't move to another computer because of its program.** For OpenCode, both computers need the same version. For Pi, Claude Code and Antigravity, the new computer needs the same version or a newer one. Your own copy may have updated itself on one of the computers. Update it on the other, then move the Fonso again. Keep CortexKit itself at the same version on both computers, too: a Fonso that has changed its program once may not move to a computer with an older CortexKit. Its chat stays whole where it is.
 
 **A Pi chat is refused because too many are running.** Wait until one has finished, or raise "Concurrent Pi sessions" in Settings.
 

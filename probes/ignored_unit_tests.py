@@ -1533,6 +1533,8 @@ LOCAL_HOST_BINARY = {
     # alive by the server's progress, and its long description and result arrive whole.
     "thalamus-harness-module claude_code::mcp::tests::real::real_claude_code_runs_a_plan_tool_and_its_requests_carry_only_the_plan",
     "thalamus-harness-module claude_code::mcp::tests::real::real_claude_code_waits_out_a_held_call_and_reads_its_whole_result",
+    # The real program gives up on a held call when the time that the module sets for it is over.
+    "thalamus-harness-module claude_code::mcp::tests::real::real_claude_code_ends_a_held_call_at_the_time_its_environment_names",
     # How the pinned Claude Code in `THALAMUS_CLAUDE_CODE_BIN` stores a call refused under
     # `--permission-mode dontAsk` (its row's permission decision) and the calls the
     # module's gate refuses (its fixed texts).
@@ -1698,6 +1700,12 @@ WINDOWS_ONLY = {
     "thalamus-harness process_identity::owned_windows::tests::node_reads_the_inherited_token_from_descriptor_three",
 }
 
+# Tests that need a company's policy on the computer, which only the systems with a place for one
+# of their own compile. Run by name on a throwaway machine that has such a policy.
+SYSTEM_POLICY = {
+    "thalamus-harness-module claude_code::host::managed_settings::tests::real_policy_that_the_system_keeps_is_found",
+}
+
 REGISTERED = (
     CORPUS_REPLAYS | LOCAL_ROLLBACK_PROBES | LOCAL_HOST_BINARY | NATIVE_SIGN_IN | LOCAL_BENCHMARKS | LOCAL_CAPACITY | MODULE_PROCESSES | LIVE_CANARIES | LOCAL_STRESS
 )
@@ -1742,6 +1750,8 @@ REGISTERED = on_this_platform(REGISTERED)
 TEST_SUPPORT_ONLY = on_this_platform(TEST_SUPPORT_ONLY)
 if sys.platform == "win32":
     REGISTERED |= WINDOWS_ONLY
+if sys.platform in ("win32", "darwin"):
+    REGISTERED |= SYSTEM_POLICY
 
 WORKSPACE = ["--workspace", "--lib", "--bins"]
 CONFORMANCE = [

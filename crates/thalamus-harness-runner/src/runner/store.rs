@@ -270,6 +270,7 @@ pub mod entry_codec;
 pub(super) mod event_prune;
 pub(crate) mod handed_back_calls;
 mod held_steps;
+pub(crate) mod kept_calls;
 mod live_names;
 pub(crate) mod post_tool;
 pub(crate) mod pre_tool;
@@ -595,6 +596,8 @@ pub struct Tx<'a> {
     /// Rows of messages from another harness that this transaction removed with their
     /// messages, for one it stores again.
     cut_moved: moved_messages::CutMoved,
+    /// The calls kept for such messages, removed and stored again in the same way.
+    cut_calls: kept_calls::CutCalls,
     block_order_mismatches: std::cell::RefCell<std::collections::BTreeMap<String, &'static str>>,
     /// The session's window transport row as this transaction last decoded it, with its
     /// sequence number ([`Tx::transport_shared`]).
@@ -711,6 +714,7 @@ impl<'a> Tx<'a> {
             content: None,
             fresh: Default::default(),
             cut_moved: Default::default(),
+            cut_calls: Default::default(),
             block_order_mismatches: Default::default(),
             transport: Default::default(),
             hinted_session: Default::default(),
@@ -1896,6 +1900,7 @@ impl Store {
                     content: Some(&content),
                     fresh: Default::default(),
                     cut_moved: Default::default(),
+                    cut_calls: Default::default(),
                     block_order_mismatches: Default::default(),
                     transport: Default::default(),
                     hinted_session: Default::default(),
@@ -2240,6 +2245,7 @@ impl Store {
                     content: Some(&self.content),
                     fresh: Default::default(),
                     cut_moved: Default::default(),
+                    cut_calls: Default::default(),
                     block_order_mismatches: Default::default(),
                     transport: Default::default(),
                     hinted_session: Default::default(),
@@ -2486,6 +2492,7 @@ impl Store {
                     content: Some(&self.content),
                     fresh: Default::default(),
                     cut_moved: Default::default(),
+                    cut_calls: Default::default(),
                     block_order_mismatches: Default::default(),
                     transport: Default::default(),
                     hinted_session: Default::default(),
@@ -2881,6 +2888,7 @@ impl Store {
             content: Some(&self.content),
             fresh: Default::default(),
             cut_moved: Default::default(),
+            cut_calls: Default::default(),
             block_order_mismatches: Default::default(),
             transport: Default::default(),
             hinted_session: Default::default(),

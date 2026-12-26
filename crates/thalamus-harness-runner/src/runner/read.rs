@@ -21,6 +21,7 @@ use cortexkit_role_llm_runner::{
 use serde_json::value::RawValue;
 use thalamus_harness::contract::DeliveryId;
 
+pub(super) mod kept;
 mod moved;
 pub(super) mod sealed;
 
@@ -2882,9 +2883,39 @@ impl Runner {
 
     /// The facts a read serves beside the entry at `ordinal` (message `mid`, of `role`,
     /// written by run `run_id`), never inside it, as `options` asks. These come from the
-    /// stored message and runner records such as send, call dispatch and timing records.
+    /// stored message and runner records such as send, call dispatch and timing records, and
+    /// for a call that a change of harness brought here from what was kept of it.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn beside(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        ordinal: u64,
+        mid: &str,
+        role: &str,
+        message: &Value,
+        run_id: Option<&str>,
+        options: ReadOptions,
+    ) -> Result<Beside, Refusal> {
+        let mut beside = self.own_beside(
+            session_ref,
+            session,
+            ordinal,
+            mid,
+            role,
+            message,
+            run_id,
+            options,
+        )?;
+        if options.display_facts && beside.role.unwrap_or(role) == "assistant" {
+            beside.keep_times(self.store.snapshot(session_ref, |tx| tx.kept_calls(mid))?);
+        }
+        Ok(beside)
+    }
+
+    /// [`Self::beside`] from the stored message and this session's own records alone.
+    #[allow(clippy::too_many_arguments)]
+    fn own_beside(
         &self,
         session_ref: &str,
         session: &SessionRecord,

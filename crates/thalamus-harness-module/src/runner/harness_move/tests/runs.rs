@@ -80,7 +80,7 @@ fn in_order(read: &[(String, Option<String>, bool)]) -> Vec<Option<&str>> {
 }
 
 /// The started destination of `moved`, before its harness's history is taken in.
-async fn started(shape: Shape, moved: &Output) -> Rig {
+pub(super) async fn started(shape: Shape, moved: &Output) -> Rig {
     crate::runner_assembly::use_for_stand_in();
     let mut rig = Rig::new(shape, Vec::new()).await;
     let mut session = rig.runner.session(&rig.key).unwrap().unwrap();
@@ -142,7 +142,7 @@ async fn started(shape: Shape, moved: &Output) -> Rig {
 }
 
 /// Hand `rows` to the runner as the harness's intake does.
-async fn take_in(rig: &Rig, rows: &[Value]) {
+pub(super) async fn take_in(rig: &Rig, rows: &[Value]) {
     let messages = rows
         .iter()
         .map(|row| {

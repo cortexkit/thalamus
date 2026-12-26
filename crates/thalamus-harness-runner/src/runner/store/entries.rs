@@ -1579,6 +1579,7 @@ impl Tx<'_> {
         // change of harness writes can't always say it.
         let mids: Vec<&str> = inputs.iter().map(|input| input.mid).collect();
         self.return_moved_messages(&mids)?;
+        self.return_kept_calls(&mids)?;
         let moved_at = self.moved_times(&mids)?;
         for (offset, input) in inputs.iter().enumerate() {
             let written_at = moved_at.get(input.mid).copied().unwrap_or(input.written_at);
