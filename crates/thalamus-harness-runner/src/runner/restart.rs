@@ -807,6 +807,10 @@ impl Runner {
         if !self.waits_for_restart(reference)? {
             return Ok(false);
         }
+        // A provider that is still being asked to stop would stop this turn's commands, too.
+        if self.stops_everything(reference) {
+            return Ok(true);
+        }
         let offered = self.waiting_trigger(reference)?;
         if !self.settle_restart_wait(reference, None)? {
             if let (Some(trigger), Some(session)) = (
@@ -894,7 +898,7 @@ impl Runner {
         else {
             return Ok(false);
         };
-        if self.restart_shutdown.load(Ordering::Acquire) {
+        if self.restart_shutdown.load(Ordering::Acquire) || self.stops_everything(reference) {
             return Ok(true);
         }
         drop(guard.take());
@@ -2242,6 +2246,24 @@ mod tests {
             .unwrap();
         drop(guard);
         offered
+    }
+
+    /// A provider that is still being asked to stop its work would stop the commands of a turn
+    /// that goes on meanwhile.
+    #[tokio::test]
+    async fn a_cut_turn_goes_on_only_after_everything_is_stopped() {
+        let f = fixture();
+        let (_, reference, _) = cut_after_a_tool_step(&f, &[]).await;
+        let offers = || f.host.restart_offers.load(Ordering::SeqCst);
+        let before = offers();
+        let stopping = f.runner.stop_everything_turn(&reference, "stop").await;
+        assert!(offer_restart(&f, &reference).await, "the turn still waits");
+        assert_eq!(offers(), before);
+        assert!(f.runner.waits_for_restart(&reference).unwrap());
+
+        drop(stopping);
+        offer_restart(&f, &reference).await;
+        assert_eq!(offers(), before + 1);
     }
 
     /// The host finished the turn (its final answer is stored after the cut step) before

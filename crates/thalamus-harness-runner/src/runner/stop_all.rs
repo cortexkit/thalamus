@@ -9,7 +9,8 @@
 //!
 //! A provider stops whatever runs for the session at that moment. So no prompt goes out
 //! until every provider has answered: a message that waited would otherwise start its turn
-//! in between, and lose that turn's commands.
+//! in between, and lose that turn's commands. A paused turn, which another run than the stopped
+//! one can have, goes on only then, too.
 use super::*;
 use crate::native_tools::tool_routes;
 use cortexkit_role_llm_runner::stop_all::{
@@ -26,8 +27,9 @@ const TURN_END_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 /// repeats of the same request take one after the other.
 pub(super) type InProgress = BTreeMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
 
-/// A `session.stop_all` in progress. While one is there, no prompt of its session goes out.
-struct Stopping<'a> {
+/// A `session.stop_all` in progress. While one is there, no prompt of its session goes out, and
+/// no turn that waited goes on.
+pub(super) struct Stopping<'a> {
     runner: &'a Runner,
     request: (String, String),
     turn: Option<tokio::sync::OwnedMutexGuard<()>>,
@@ -68,7 +70,11 @@ impl Runner {
 
     /// Wait for the same request, if it is still in progress: its reply is this one's too. It
     /// ends soon after its budget.
-    async fn stop_everything_turn(&self, session_ref: &str, request_id: &str) -> Stopping<'_> {
+    pub(super) async fn stop_everything_turn(
+        &self,
+        session_ref: &str,
+        request_id: &str,
+    ) -> Stopping<'_> {
         let request = (session_ref.to_owned(), request_id.to_owned());
         let lock = self
             .stopping_everything
