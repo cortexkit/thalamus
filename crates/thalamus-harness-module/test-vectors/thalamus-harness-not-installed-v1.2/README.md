@@ -21,8 +21,8 @@ In these three files only Claude Code is switched on, so the other three always 
 
 A refusal is the body of an ERROR frame. Nothing is recorded for a refused request, so the
 same request, with the same `send_id` or `request_key`, goes on once a program is there.
-`detail.subject.harness` names the harness to install. Only `claude-code` and
-`antigravity` can be installed with `harness.install`.
+`detail.subject.harness` names the harness to install (`opencode2` is `opencode` in
+`harness.install`). For `pi`, an install sets up the person's own Pi.
 
 | File | What it is |
 |---|---|

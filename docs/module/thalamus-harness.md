@@ -13,7 +13,7 @@ If you use none of these, you need nothing from this page. Chats that run in Mod
 
 If you already have Claude Code, Antigravity or OpenCode 2, CortexKit finds your copy and uses it. If you don't, CortexKit can install one for you. Pi you install yourself.
 
-In Antigravity chats you can send photos, ask side questions and use the `/` commands. They also take a limit on the length of a reply and tasks without tools. A side question is a quick question about a chat that isn't added to it. A Pi chat is gone as soon as you delete it.
+In Antigravity chats you can send photos, ask side questions and use the `/` commands. They also take a limit on the length of a reply and tasks without tools. A side question is a quick question about a chat that isn't added to it.
 
 ## See, install and remove the programs
 
@@ -374,7 +374,7 @@ Everything except the settings and the saved tool outputs is in the module's dat
 - `antigravity/step-layouts/` holds one file for each Antigravity executable that wrote a chat, so that the chat can still be read after that executable is updated or removed.
 - The module's own store keeps message indexes and digests, uploads, compaction views (which include summaries of the conversation), published event bodies, and message bodies Pi reported before its journal held them. A separate payer store records who paid for each model request.
 - `tool-outputs/thalamus-harness/`, beside the module's data folder, holds the whole text of tool results that were too long for the model, unencrypted, for up to seven days. [Saved tool outputs](../module-surface.md#saved-tool-outputs) has the details.
-- `harnesses/` holds the copies of Claude Code and Antigravity that CortexKit installed.
+- `harnesses/` holds the copies of the programs that CortexKit installed or made for itself.
 - Host logs in `holders/` have the module's launch secrets masked, but other credentials and conversation content that a harness prints can remain in them.
 
 Keep all of these out of diagnostic bundles, along with OpenCode's private data folder, where its own sign-in methods can save login state.
