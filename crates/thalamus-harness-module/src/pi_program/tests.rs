@@ -256,6 +256,49 @@ async fn a_damaged_copy_is_made_again() {
 }
 
 #[tokio::test]
+async fn a_damaged_set_of_plugins_is_fetched_again() {
+    let npm = Registry::start().await;
+    let set = npm.pi_sign_ins("1", "*");
+    let rig = Rig::searching(listed(json!([set])), &["bin"]);
+    rig.npm_pi(".", "1.11.0", "v24.1.0");
+    let (hosted, hold) = started(&Programs::new(rig.reader.clone())).await;
+    drop(hold);
+    let plugin = &hosted.plugins.as_ref().unwrap()[0];
+    let names = kept(&rig);
+    let set = names.iter().find(|name| name.starts_with("sign-ins-"));
+    let count = rig.path("hosts/pi").join(set.unwrap()).join("copied.json");
+    assert!(!npm.asked().is_empty());
+    // A set that an earlier version of CortexKit fetched has no count.
+    for (counted, damaged, again) in [
+        (true, None, false),
+        (true, Some("package.json"), true),
+        (true, Some("index.js"), true),
+        (false, None, false),
+        (false, Some("package.json"), true),
+    ] {
+        if !counted {
+            fs::remove_file(&count).unwrap();
+        }
+        let file = plugin.join(damaged.unwrap_or("package.json"));
+        let whole = fs::read(&file).unwrap();
+        if damaged.is_some() {
+            // As a computer that lost power can leave it.
+            fs::write(&file, "").unwrap();
+        }
+        let (now, _hold) = started(&Programs::new(rig.reader.clone())).await;
+        let case = format!("counted: {counted}, damaged: {damaged:?}");
+        assert_eq!(now.plugins, hosted.plugins, "{case}");
+        assert_eq!(fs::read(&file).unwrap(), whole, "{case}");
+        assert_eq!(!npm.asked().is_empty(), again, "{case}");
+        assert_eq!(kept(&rig), names, "{case}");
+        if !counted && !again {
+            // Give the last case a set whose count is there to be removed.
+            fs::write(&count, "").unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn plugins_that_this_pi_cant_load_are_not_taken() {
     let npm = Registry::start().await;
     let sets = json!([
