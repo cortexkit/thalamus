@@ -4703,37 +4703,57 @@ impl Runner {
         )
         .with_reason(UNKNOWN_DECISION);
         error.provider = Some(provider);
-        self.end_run_before_delivery(session_ref, &run.run_id, error)?;
+        let reason = cortexkit_role_llm_runner::send::REASON_ROUTING_REFUSED;
+        self.end_run_before_delivery(session_ref, &run.run_id, reason, error)?;
         Ok(true)
     }
 
+    /// End a run that hasn't begun with `error`. Its message never reached a host and never will:
+    /// it ends `not_delivered` for `reason`, which tells its sender whether to send it again.
     pub(super) fn end_run_before_delivery(
         &self,
         session_ref: &str,
         run_id: &str,
+        reason: &str,
         error: cortexkit_role_llm_runner::run::RunError,
     ) -> Result<(), Refusal> {
         let error = serde_json::to_value(error).expect("run error is JSON");
         let now = self.now();
-        self.store.write(session_ref, |tx| {
+        let ledger = self.ledger.lock().map_err(|_| "ledger mutex poisoned")?;
+        let notice = self.store.write(session_ref, |tx| {
             let Some(mut run) = tx.run::<RunRecord>(run_id)? else {
-                return Ok(());
+                return Ok(None);
             };
             if run.terminal() {
-                return Ok(());
+                return Ok(None);
             }
             run.state = "error".into();
             run.error = Some(error.clone());
             run.ended_at = Some(now);
             tx.put_run(run_id, &run)?;
+            let mut notice = None;
             if let Some(mut send) = tx.send::<SendRecord>(&run.send_id)? {
-                send.prompt = None;
-                send.delivered = Some(Delivered::new("not_sent"));
+                match tx.retire_unhanded(&ledger, &send.delivery_id, now)? {
+                    store::Retired::Handed => {
+                        send.prompt = None;
+                        send.delivered = Some(Delivered::new("not_sent"));
+                    }
+                    retired => {
+                        super::events::mark_not_delivered(&mut send, reason);
+                        if let store::Retired::Now(retired) = retired {
+                            notice = Some(retired);
+                        }
+                    }
+                }
                 tx.put_send(&run.send_id, &send)?;
             }
             tx.event(json!({"event": "run_ended", "run_id": run_id, "state": "error"}));
-            Ok(())
+            Ok(notice)
         })?;
+        drop(ledger);
+        if let Some(notice) = notice {
+            notice.publish();
+        }
         Ok(())
     }
 }

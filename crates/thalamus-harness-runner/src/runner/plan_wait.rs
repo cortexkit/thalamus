@@ -16,6 +16,7 @@ use cortexkit_role_llm_runner::{
     awaits::{AwaitParty, RunAwaits},
     errors::provider_codes,
     run::{RunError, RunReason},
+    send::REASON_START_REFUSED,
 };
 
 /// The send's member that asks for the wait.
@@ -244,7 +245,7 @@ impl Runner {
                 "the message waited for the plan's limit for 14 days",
                 provider_codes::ACCOUNT_LIMIT_EXHAUSTED,
             );
-            self.end_run_before_delivery(session_ref, &send.run_id, error)?;
+            self.end_run_before_delivery(session_ref, &send.run_id, REASON_START_REFUSED, error)?;
         }
         Ok(starts)
     }

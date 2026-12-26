@@ -2100,6 +2100,7 @@ impl Runner {
                 self.end_run_before_delivery(
                     session_ref,
                     &send.run_id,
+                    cortexkit_role_llm_runner::send::REASON_START_REFUSED,
                     cortexkit_role_llm_runner::run::RunError::new(class, reason, class),
                 )?;
                 Ok(false)

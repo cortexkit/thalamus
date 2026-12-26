@@ -2,6 +2,7 @@
 //! the model is gone.
 use super::host::ModelUnavailable::{self, NotSignedIn, Unknown};
 use super::*;
+use cortexkit_role_llm_runner::send::REASON_START_REFUSED;
 use sha2::{Digest, Sha256};
 use std::{path::Path, sync::atomic::Ordering::SeqCst};
 
@@ -224,6 +225,11 @@ async fn a_waiting_message_ends_undelivered_with_the_cause_and_the_next_one_goes
                 "provider_code": expected.code, "provider": PROVIDER, "detail": expected.detail}))
         );
         assert_eq!(send.delivered.unwrap().r#as, "not_sent");
+        let told = ask(&rig, "session.send_status", json!({"send_id": "second"})).await;
+        let told = told.unwrap();
+        assert_eq!(told["state"], "not_delivered", "{told}");
+        assert_eq!(told["reason"], REASON_START_REFUSED);
+        assert_eq!(told["run_id"], json!(run.run_id));
         assert!(!in_program(&rig, "second"));
 
         let (run, _) = run_of(&rig, "third");
@@ -348,7 +354,7 @@ async fn a_model_is_unknown_only_when_a_list_that_has_its_provider_lacks_it() {
 
 const VECTORS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../thalamus-harness-module/test-vectors/thalamus-model-unavailable-v1"
+    "/../thalamus-harness-module/test-vectors/thalamus-model-unavailable-v1.1"
 );
 
 /// The bodies that readers of the two codes see, compared with the published set, or written
@@ -384,6 +390,10 @@ async fn the_published_samples_are_what_the_runner_answers() {
         let _: cortexkit_role_llm_runner::run::RunStatus =
             serde_json::from_value(status.clone()).unwrap();
         add(&format!("run-status-{name}"), status);
+        let sent = ask(&rig, "session.send_status", json!({"send_id": "second"}));
+        let sent = sent.await.unwrap();
+        assert_eq!(sent["reason"], REASON_START_REFUSED, "{sent}");
+        add(&format!("send-status-{name}"), sent);
     }
     let rig = stand_in::fixture();
     set(&rig, AT.0, AT.1, Some(NotSignedIn));

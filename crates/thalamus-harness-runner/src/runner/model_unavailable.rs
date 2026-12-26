@@ -9,6 +9,7 @@ use super::*;
 use crate::management::OpenModel;
 use cortexkit_role_llm_runner::{
     errors::ModelUnavailableDetail, head_selection::PlanModelProblem, run::RunError,
+    send::REASON_START_REFUSED,
 };
 use std::{future::Future, pin::Pin, task::Poll};
 use thalamus_harness::ledger::RunModel;
@@ -215,7 +216,8 @@ impl Runner {
         tracing::info!(target: "runner", session = %session_ref, run = %run.run_id,
             provider = %model.provider, model = %model.id, ?why,
             "a waiting message ends undelivered: no turn can run on its model any more");
-        self.end_run_before_delivery(session_ref, &run.run_id, why.run_error(&model))?;
+        let error = why.run_error(&model);
+        self.end_run_before_delivery(session_ref, &run.run_id, REASON_START_REFUSED, error)?;
         self.wake.notify_one();
         Ok(false)
     }

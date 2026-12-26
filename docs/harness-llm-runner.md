@@ -508,13 +508,14 @@ Reader samples: [`thalamus-tag-read-history-v1`](../crates/thalamus-harness-modu
   provider says nothing, and neither does one that lacks a model which a running Pi offers.
 
   A message that waited is judged again when its turn starts. If no turn can run on its model
-  then, its run ends `error` before anything reaches the host, with class `permanent`, the same
-  code as `provider_code`, and the same `detail`. The messages behind it go on. A plan that is
+  then, it ends `not_delivered` with reason `start_refused`, and its run ends `error` before
+  anything reaches the host, with class `permanent`, the same code as `provider_code`, and the
+  same `detail`. The messages behind it go on. A plan that is
   being admitted is judged before the message and keeps
   `invalid_params {field: "plan.model", reason: "unsupported_model"}` in all these cases: at
   `harness.host_start`, at `session.refresh`, and on a send that creates a session.
 
-  Reader samples: [`thalamus-model-unavailable-v1`](../crates/thalamus-harness-module/test-vectors/thalamus-model-unavailable-v1/).
+  Reader samples: [`thalamus-model-unavailable-v1.1`](../crates/thalamus-harness-module/test-vectors/thalamus-model-unavailable-v1.1/).
 - **A scope that ends** (`scope_end_wait`, every host). A scope can end and be registered
   again under a later epoch, and the daemon opens no route under the earlier one. The
   session and its live runs take the later epoch from any call of the owner. They also take
@@ -2272,6 +2273,11 @@ A send also ends `not_delivered`, with reason `host_unavailable`, when no host t
 five minutes of its turn being due. `error.cause` on its run says why: `switched_off` when the
 person switched the harness off while the message waited, with the sentence and the `detail`
 that a new send would be refused with. Such a send doesn't go out later by itself.
+
+Reason `start_refused` says that the send's own run was refused before its first step, and the
+run's error says why: no turn can run on its model any more, the session's scope ended, the
+program couldn't start with a plan change that the turn needs, or the send waited for the plan's
+limit for 14 days. A run whose routing decision was refused ends its send with `routing_refused`.
 
 A `session.entries` read that needs messages from before the session's window (the
 messages after its cut) reads just those messages from the host, and numbers their parts
